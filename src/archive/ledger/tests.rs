@@ -1,0 +1,215 @@
+use super::*;
+use std::{
+    fs,
+    io::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// 2026-12-20, 07:40:00.
+const AT: i64 = 1_797_752_400;
+const LONG: Duration = Duration::from_secs(60);
+
+struct Logs(PathBuf);
+impl Drop for Logs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Logs {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ortak-ledger-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn log(&self) -> PathBuf {
+        self.0.join("a1.jsonl")
+    }
+    fn add(&self, path: &Path, rows: &[String]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut options = fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(path).unwrap();
+        file.write_all((rows.join("\n") + "\n").as_bytes()).unwrap();
+    }
+}
+fn chat(provider: Provider) -> Chat {
+    Chat::new(provider, None).unwrap()
+}
+fn at(seconds: i64) -> String {
+    let (m, s) = (40 + seconds / 60, seconds % 60);
+    let (h, m) = (7 + m / 60, m % 60);
+    format!(r#""timestamp":"2026-12-20T{h:02}:{m:02}:{s:02}.250Z""#)
+}
+fn asks(seconds: i64, text: &str) -> String {
+    format!(
+        r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},{},"sessionId":"a1"}}"#,
+        at(seconds)
+    )
+}
+fn result(seconds: i64) -> String {
+    format!(
+        r#"{{"type":"user","message":{{"content":[{{"tool_use_id":"t","type":"tool_result","content":"tamam"}}]}},{},"sessionId":"a1"}}"#,
+        at(seconds)
+    )
+}
+/// A record of an answer: the id of the call to the model, its output, and a tool.
+fn says(seconds: i64, id: &str, output: u64, tool: &str) -> String {
+    let part = match tool {
+        "" => r#"{"type":"text","text":"Oldu."}"#.into(),
+        _ => format!(r#"{{"type":"tool_use","id":"t","name":"{tool}","input":{{}}}}"#),
+    };
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-opus-5-6","content":[{part}],"usage":{{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":{output}}}}},{},"sessionId":"a1"}}"#,
+        at(seconds)
+    )
+}
+
+#[test]
+fn a_chat_of_claude_is_added_up_with_its_sub_agents() {
+    let logs = Logs::new();
+    let log = logs.log();
+    logs.add(
+        &log,
+        &[
+            asks(0, "İlk soru"),
+            // One call stands there once for each part of its answer.
+            says(4, "m1", 1, "Bash"),
+            says(5, "m1", 50, "mcp__depo__ara"),
+            result(15),
+            says(20, "m2", 30, ""),
+            // Nobody works between two questions.
+            asks(1000, "İkinci soru"),
+            says(1005, "m3", 20, "Bash"),
+            // Nor while the user is asked.
+            says(1006, "m4", 5, "AskUserQuestion"),
+            result(1500),
+            says(1502, "m5", 5, ""),
+        ],
+    );
+    let sub = log.with_extension("").join("subagents/agent-x.jsonl");
+    logs.add(&sub, &[says(10, "s1", 7, "Read")]);
+    let mut ledgers = Ledgers::default();
+    let told = ledgers.read(&log, &chat(Provider::Claude), LONG).unwrap();
+    assert!(told.whole);
+    let (t, calls) = (told.stats.tokens, 6);
+    assert_eq!(
+        (t.input, t.read, t.write, t.output),
+        (1110 * calls, 1000 * calls, 100 * calls, 117)
+    );
+    assert_eq!((told.stats.sub, told.agents), (1117, 1));
+    assert!(told.stats.usd > 0. && !told.stats.unpriced);
+    let tools: Vec<_> = told.tools.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+    let all = [("Bash", 2), ("AskUserQuestion", 1), ("Read", 1), ("ara", 1)];
+    assert_eq!((tools, told.calls()), (all.to_vec(), 5));
+    assert_eq!(told.seconds, 20 + 6 + 2);
+    let turns: Vec<_> = told
+        .turns
+        .iter()
+        .map(|t| (t.at - AT, t.stats.tokens.output, t.tools))
+        .collect();
+    // What the sub-agent did belongs to the turn that it ran in.
+    assert_eq!(turns, [(0, 87, 3), (1000, 30, 2)]);
+    // The next look reads only what is new.
+    logs.add(&log, &[asks(2000, "Üç"), says(2003, "m6", 9, "")]);
+    let told = ledgers.read(&log, &chat(Provider::Claude), LONG).unwrap();
+    assert_eq!(told.stats.tokens.output, 126);
+    assert_eq!((told.turns.len(), told.seconds), (3, 31));
+}
+
+#[test]
+fn a_look_that_is_too_short_goes_on_later() {
+    let logs = Logs::new();
+    let log = logs.log();
+    logs.add(&log, &[asks(0, "Soru"), says(4, "m1", 50, "Bash")]);
+    let mut ledgers = Ledgers::default();
+    let chat = chat(Provider::Claude);
+    let told = ledgers.read(&log, &chat, Duration::ZERO).unwrap();
+    assert!(!told.whole && told.stats.count == 0);
+    let told = ledgers.read(&log, &chat, LONG).unwrap();
+    assert!(told.whole && told.stats.count == 1);
+    // A chat without an id has used nothing.
+    assert!(ledgers.look(&chat, LONG).is_none());
+}
+
+#[test]
+fn a_chat_of_codex_is_added_up() {
+    let logs = Logs::new();
+    let log = logs.log();
+    let row = |seconds, kind: &str, payload: &str| {
+        format!(r#"{{{},"type":"{kind}","payload":{payload}}}"#, at(seconds))
+    };
+    let used = |seconds, output| {
+        row(
+            seconds,
+            "event_msg",
+            &format!(
+                r#"{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":60,"output_tokens":{output},"total_tokens":{}}}}}}}"#,
+                100 + output
+            ),
+        )
+    };
+    let asks = |seconds, text| {
+        let text = format!(r#"{{"type":"user_message","message":"{text}"}}"#);
+        row(seconds, "event_msg", &text)
+    };
+    logs.add(
+        &log,
+        &[
+            row(0, "session_meta", r#"{"id":"a1","cwd":"/tmp"}"#),
+            row(1, "turn_context", r#"{"model":"gpt-6.2-sol"}"#),
+            asks(1, "Bir"),
+            row(
+                2,
+                "event_msg",
+                r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"text":"Bir"}]}}"#,
+            ),
+            row(
+                5,
+                "response_item",
+                r#"{"type":"function_call","name":"exec_command","call_id":"c"}"#,
+            ),
+            row(9, "response_item", r#"{"type":"function_call_output"}"#),
+            used(10, 40),
+            row(500, "turn_context", r#"{"model":"gpt-6.2-sol"}"#),
+            asks(500, "İki"),
+            used(504, 70),
+        ],
+    );
+    let mut ledgers = Ledgers::default();
+    let told = ledgers.read(&log, &chat(Provider::Codex), LONG).unwrap();
+    assert_eq!(
+        (told.stats.tokens.total, told.stats.tokens.output),
+        (170, 70)
+    );
+    assert_eq!(told.tools, [("exec_command".to_owned(), 1)]);
+    let turns: Vec<_> = told.turns.iter().map(|t| (t.at - AT, t.tools)).collect();
+    assert_eq!(turns, [(1, 1), (500, 0)]);
+    assert_eq!(told.turns[1].stats.tokens.output, 30);
+    assert_eq!(told.seconds, 8 + 4 + 1);
+}
+
+/// `ORTAK_TRY_LOG` names a real log, which is only read.
+#[test]
+#[ignore = "needs a real log"]
+fn a_real_log_is_added_up_in_time() {
+    let log = PathBuf::from(std::env::var_os("ORTAK_TRY_LOG").unwrap());
+    let mut ledgers = Ledgers::default();
+    for _ in 0..2 {
+        let since = Instant::now();
+        let told = ledgers.read(&log, &chat(Provider::Claude), LONG).unwrap();
+        let tools = &told.tools[..told.tools.len().min(12)];
+        println!(
+            "{:?} whole {} {:?} agents {} seconds {} turns {} {tools:?}",
+            since.elapsed(),
+            told.whole,
+            told.stats,
+            told.agents,
+            told.seconds,
+            told.turns.len(),
+        );
+    }
+}

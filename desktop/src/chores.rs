@@ -1,0 +1,297 @@
+//! Commands that the assistant of a chat left running, such as a server: a part of the
+//! panel at the right and a line over the message box. They end with the assistant's
+//! process, so with the chat. Some assistants go on by themselves when one is done.
+use crate::{
+    app::{App, Doc, Msg, Tab},
+    details,
+    fit::fit,
+    kit::{Look, press},
+    theme::Ink,
+    turn::Attempt,
+    view::{El, glyph, small},
+    worker::{Command, Input, Message},
+};
+use huddlemux_core::{agents::Agent, archive::follow::News, catalog::Catalog, chores::Chore, time};
+use iced::{
+    Alignment::Center,
+    Length::Fill,
+    Task,
+    widget::{Column, column, container, row},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+#[cfg(test)]
+mod tests;
+
+/// How long the button says that the command is being ended.
+const ENDS: Duration = Duration::from_secs(10);
+const WHY: &str = "Asistan bunları başlatıp beklemeden devam etti. Sohbet kapanınca durur.";
+/// Over an answer that nobody has asked for.
+pub(crate) const OWN: &str = "Arkadaki iş bitince asistan kendisi devam etti";
+
+#[derive(Clone, Debug)]
+pub enum Act {
+    End(String),
+    /// Opens the panel that lists them.
+    Show,
+}
+impl From<Act> for Msg {
+    fn from(act: Act) -> Self {
+        Self::Chore(act)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Chores {
+    rows: Vec<Chore>,
+    /// The user has just ended this one.
+    ending: Option<(String, Instant)>,
+}
+fn since(at: Instant) -> String {
+    match at.elapsed().as_secs() / 60 {
+        0 => "yeni başladı".into(),
+        n @ 1..60 => format!("{n} dakikadır"),
+        n => format!("{} saattir", n / 60),
+    }
+}
+pub(crate) fn many(n: usize) -> String {
+    format!("{n} komut arkada çalışıyor")
+}
+
+/// The sub-agents that a new message takes along, and how their list was shown.
+#[derive(Default)]
+pub(crate) struct Leaving {
+    rows: Vec<Agent>,
+    shown: Option<(bool, Option<u64>)>,
+}
+impl Leaving {
+    /// They stand in the turn of that message from now on.
+    pub(crate) fn join(self, doc: &mut Doc) {
+        if self.rows.is_empty() {
+            return;
+        }
+        doc.agents(self.rows);
+        if let (Some(a), Some(shown)) = (&mut doc.attempt, self.shown) {
+            (a.roster_open, a.selected) = shown
+        }
+    }
+}
+
+impl Tab {
+    /// Without a worker nobody is left who would run them.
+    pub(crate) fn chores(&self) -> &[Chore] {
+        self.worker.as_ref().map_or(&[], |_| &self.chores.rows)
+    }
+    pub(crate) fn left_running(&mut self, rows: Vec<Chore>) {
+        let runs = |id: &String| rows.iter().any(|c| c.id == *id);
+        self.chores.ending = self.chores.ending.take().filter(|(id, _)| runs(id));
+        self.chores.rows = rows
+    }
+    /// The last turn, and those before it back to the one that the user asked for. All
+    /// share one list of sub-agents.
+    pub(crate) fn own_chain(&self) -> impl Iterator<Item = &Attempt> {
+        let mut over = false;
+        let all = self.docs.iter().rev().take_while(|d| !d.user);
+        let all = all.filter_map(|d| d.attempt.as_deref());
+        all.take_while(move |a| !std::mem::replace(&mut over, !a.own))
+    }
+    pub(crate) fn crews(&mut self) -> impl Iterator<Item = &mut Attempt> {
+        let mut over = false;
+        let all = self.docs.iter_mut().rev().take_while(|d| !d.user);
+        let all = all.filter_map(|d| d.attempt.as_deref_mut());
+        all.take_while(move |a| !std::mem::replace(&mut over, !a.own))
+    }
+    /// A new message begins. What still works for this window goes on beside it; of what
+    /// works anywhere else nobody will hear any more.
+    pub(crate) fn crew_leaves(&mut self) -> Leaving {
+        let ours = self.worker.is_some() && self.ssh.is_none() && self.log.is_none();
+        let (mut leaving, mut moved) = (Leaving::default(), Vec::new());
+        for a in self.crews() {
+            if !ours {
+                a.agents.iter_mut().for_each(Agent::lost);
+                continue;
+            }
+            let all = std::mem::take(&mut a.agents).into_iter();
+            let (live, over): (Vec<_>, _) = all.partition(|row| row.status.live());
+            a.agents = over;
+            if !live.is_empty() {
+                leaving.shown.get_or_insert((a.roster_open, a.selected));
+                moved.extend(live.iter().map(|row| (a.id, row.number)));
+                leaving.rows.extend(live)
+            }
+        }
+        leaving.rows.sort_by_key(|row| row.number);
+        self.aides.moved(&moved, self.turn);
+        leaving
+    }
+    /// The worker did not know yet that a new message took some of these rows along. One
+    /// that had ended by then stays in the turn before.
+    fn stayed(&mut self, after: usize, rows: &mut Vec<Agent>) {
+        let later = self.docs[after + 1..].iter();
+        let mut turns = later.filter_map(|d| Some(d.attempt.as_ref()?.id));
+        // A terminal counts its sub-agents by itself.
+        let there = turns.find(|turn| self.shows_crew(*turn));
+        let later = self.docs[after + 1..].iter_mut();
+        let turns = later.filter_map(|d| d.attempt.as_mut());
+        for a in turns.filter(|a| Some(a.id) != there) {
+            rows.retain(|row| {
+                let same = |a: &Agent| a.number == row.number && ["", row.id()].contains(&a.id());
+                let Some(k) = a.agents.iter().position(same) else {
+                    return true;
+                };
+                match row.status.live() {
+                    true => a.agents[k] = row.clone(),
+                    false => drop(a.agents.remove(k)),
+                }
+                !row.status.live()
+            })
+        }
+    }
+    /// The list of sub-agents. Each stays with the turn that has begun it, until a message
+    /// takes it along.
+    pub(crate) fn crewed(&mut self, turn: u64, mut rows: Vec<Agent>) {
+        let of = |d: &Doc| d.attempt.as_ref().is_some_and(|a| a.id == turn);
+        let Some(last) = self.docs.iter().rposition(of) else {
+            return;
+        };
+        self.stayed(last, &mut rows);
+        let mut first = last;
+        while first > 0
+            && let Some(a) = &self.docs[first].attempt
+            && a.own
+            && self.docs[first - 1].attempt.is_some()
+        {
+            first -= 1
+        }
+        for d in &mut self.docs[first..last] {
+            let known = d.attempt.as_ref().map_or(&[][..], |a| &a.agents);
+            let known: Vec<_> = known.iter().map(|a| a.number).collect();
+            let (own, rest) = rows.into_iter().partition(|r| known.contains(&r.number));
+            rows = rest;
+            if !known.is_empty() {
+                d.agents(own)
+            }
+        }
+        let d = &mut self.docs[last];
+        d.agents(rows);
+        if let Some(a) = d.attempt.as_mut().filter(|a| a.end.is_none()) {
+            a.heard();
+        }
+    }
+    /// What came to the log is from the assistant of this window, which goes on by itself.
+    /// Whoever writes in a terminal begins with a message.
+    pub(crate) fn wrote_itself(&self, news: &News) -> bool {
+        let ours = self.worker.as_ref().is_some_and(|w| w.attends());
+        ours && !self.outgrown && !self.runs_there() && !news.fresh.iter().any(|e| e.user)
+    }
+    /// The assistant has begun to answer without a message. That is shown as a turn. False
+    /// when it has to wait; the worker tells again.
+    pub(crate) fn listen(&mut self, catalog: &Arc<Catalog>) -> bool {
+        let held = self.busy || self.loading || self.transfer.is_some() || self.approval.is_some();
+        if held || self.outgrown || self.worker.is_none() {
+            return false;
+        }
+        self.leave_terminal();
+        // Its sub-agents go on, and stay where they stand.
+        let crews: Vec<_> = self
+            .crews()
+            .map(|a| std::mem::take(&mut a.agents))
+            .collect();
+        self.turn += 1;
+        self.busy = true;
+        self.streaming = false;
+        self.start = Some(Instant::now());
+        self.notice.clear();
+        self.begin_turn(Message::default(), Some(self.turn), Some(time::now()));
+        if let Some(a) = self.attempt() {
+            a.own = true
+        }
+        let before = self.crews().skip(1);
+        before.zip(crews).for_each(|(a, rows)| a.agents = rows);
+        let input = Input {
+            chat: self.chat.clone(),
+            turn: self.turn,
+            cmd: Command::Listen,
+            outgrown: false,
+            catalog: catalog.clone(),
+        };
+        let asked = self.worker.as_ref().map(|worker| worker.run(input));
+        if !matches!(asked, Some(Ok(()))) {
+            self.busy = false;
+            self.start = None;
+            if let Some(a) = self.attempt() {
+                a.finish(true, false, false)
+            }
+            self.response = None
+        }
+        true
+    }
+}
+
+impl App {
+    pub(crate) fn chore_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::End(id) => {
+                let t = self.tab();
+                if let Some(worker) = &t.worker {
+                    worker.end(id.clone());
+                    t.chores.ending = Some((id, Instant::now()))
+                }
+                Task::none()
+            }
+            Act::Show => self.detail_act(details::Act::Open),
+        }
+    }
+    fn end_button(&self, chore: &Chore) -> Option<El<'_>> {
+        let ending = self.current().chores.ending.as_ref();
+        let ends = ending.is_some_and(|(id, at)| *id == chore.id && at.elapsed() < ENDS);
+        let words = if ends { "Durduruluyor…" } else { "Durdur" };
+        let msg = Msg::from(Act::End(chore.id.clone()));
+        let msg = (!ends).then_some(msg);
+        chore.ends.then(|| press(words, Look::Outline, msg))
+    }
+    /// The part of the panel.
+    pub(crate) fn chores_part(&self, c: Ink) -> Option<El<'_>> {
+        let all = self.current().chores();
+        if all.is_empty() {
+            return None;
+        }
+        let rows = all.iter().map(|chore| {
+            let words = column![
+                crate::fit::own(&chore.title)
+                    .size(13.)
+                    .color(c.fg)
+                    .width(Fill),
+                small(since(chore.since), c.muted)
+            ];
+            let row = row![words.spacing(2).width(Fill), self.end_button(chore)];
+            row.spacing(10).align_y(Center).into()
+        });
+        let rows = Column::with_children(rows).spacing(10);
+        let count = small(all.len().to_string(), c.muted);
+        let body = column![rows, small(WHY, c.muted)].spacing(10);
+        details::part("Arkada çalışanlar", Some(count), body, c)
+    }
+    /// The line over the message box while no answer is being written.
+    pub(crate) fn chores_line(&self, c: Ink) -> Option<El<'_>> {
+        let t = self.current();
+        let all = t.chores();
+        if all.is_empty() || t.busy {
+            return None;
+        }
+        let (words, button) = match all {
+            [one] => {
+                let words = format!("Arkada çalışıyor: {}", one.title);
+                (words, self.end_button(one))
+            }
+            all => {
+                let show = press("Göster", Look::Outline, Some(Act::Show.into()));
+                (many(all.len()), Some(show))
+            }
+        };
+        let words = container(fit(words).size(13.).color(c.muted)).width(Fill);
+        let line = row![glyph("tasks", c.muted, 15.), words, button];
+        Some(line.spacing(10).align_y(Center).into())
+    }
+}

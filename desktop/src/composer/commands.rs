@@ -1,0 +1,399 @@
+//! Lines that begin with "/": what Ortak does itself, what the assistant
+//! does, and what is only text.
+use super::menu::{Choice, Sign, under};
+use crate::{
+    app::{App, Msg, Tab},
+    preferences::DEPTH,
+    seek::plain,
+    view::short_name,
+};
+use huddlemux_core::{connection::Connection, jobs::SHELL_SIGN, stream::CommandInfo};
+
+/// A command with its name, its title and its drawing. A blank at the end of
+/// the name asks for more words.
+type Local = (&'static str, &'static str, &'static str);
+/// Not in every chat: some assistants have a command of their own with this name.
+const PLAN: &str = "/plan";
+/// Not called the same in every chat.
+const MODE: &str = "/mode";
+const LOCAL: &[Local] = &[
+    ("/new", "Yeni sohbet", "write"),
+    ("/model", "Model seç", "bolt"),
+    ("/effort", "Çaba düzeyi", "think"),
+    (MODE, "İzinler", "shield"),
+    (PLAN, "Plan modunu aç veya kapat", "list"),
+    ("/connect", "Asistan seç", "swap"),
+    ("/thinking", DEPTH, "eye"),
+    ("/read", "Bu sohbette ara", "search"),
+    ("/history", "Tüm sohbetlerde ara", "chat"),
+    ("/prompts", "Kayıtlı istemler", "quote"),
+    ("/queue", "Mesaj sırası", "queue"),
+    ("/diff", "Dosya farkları", "diff"),
+    ("/git", "Git paneli", "branch"),
+    ("/review", "Değişiklikleri incele", "eye"),
+    ("/undo ", "Bir bloğu geri al", "undo"),
+    ("/redo", "Geri alınanı yeniden uygula", "refresh"),
+    ("/agents", "Görevler", "tasks"),
+    ("/agent codex ", "Codex’e bağımsız görev ver", "agent"),
+    ("/agent claude ", "Claude’a bağımsız görev ver", "agent"),
+    (
+        "/run ",
+        "Yerel komut çalıştır, kabuk için ! ile başla",
+        "shell",
+    ),
+    ("/worktree ", "Projenin ayrı bir kopyasını aç", "git"),
+    ("/ask", "Yan soru sor", "ask"),
+    ("/subagents", "Bu sohbetin alt ajanları", "agent"),
+    ("/activity", "Bu turun işlemleri", "list"),
+    ("/status", "Bağlam ve kota ayrıntıları", "info"),
+    ("/hud", "Kota göstergelerini aç veya kapat", "pulse"),
+    ("/remember ", "Bunu her sohbette hatırla", "person"),
+    ("/usage", "Kullanım", "bars"),
+    ("/remote", "Uzak erişim", "phone"),
+    ("/doctor", "Bağlantıları denetle", "link"),
+    ("/options", "Ayarlar", "settings"),
+    ("/acp agy", "Antigravity ile yeni sohbet", "arc"),
+    ("/acp opencode", "OpenCode ile yeni sohbet", "frame"),
+    ("/acp copilot", "Copilot ile yeni sohbet", "goggles"),
+    ("/load", "Asistandaki geçmişi yükle", "pull"),
+];
+/// Names that work without standing in the list.
+const ALSO: &[&str] = &[
+    "/api",
+    "/sub",
+    "/acp",
+    "/resume",
+    "/settings",
+    "/agent",
+    "/output",
+    "/stop",
+    "/wait",
+];
+
+fn first(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or_default()
+}
+/// Whether Ortak does this itself. `plans`: the chat has the plan mode of Ortak.
+fn ours(line: &str, plans: bool) -> bool {
+    let word = first(line);
+    let known = ALSO.contains(&word) || LOCAL.iter().any(|(name, ..)| first(name) == word);
+    known && (plans || word != PLAN)
+}
+/// One line that begins with "!" runs in a shell. Two of them are only loud words.
+pub(crate) fn shell(text: &str) -> Option<&str> {
+    let line = text.trim().strip_prefix(SHELL_SIGN)?;
+    let first = line.chars().next()?;
+    let runs = first != SHELL_SIGN && !first.is_whitespace() && !line.contains('\n');
+    runs.then_some(line)
+}
+/// A saved prompt cannot be called so.
+pub(crate) fn taken(name: &str) -> bool {
+    ours(&format!("/{name}"), true)
+}
+/// "/Users/ali/not.md oku" is a sentence, not a command.
+fn path(line: &str) -> bool {
+    let word = first(line).trim_start_matches('/');
+    word.is_empty() || word.contains(['/', '\\', '.'])
+}
+/// A message as the assistant gets it. A second "/" at its start only kept it
+/// from being a command of ours.
+pub(crate) fn spoken(text: String) -> String {
+    let line = text.trim();
+    match line.strip_prefix('/') {
+        Some(rest) if rest.starts_with('/') => rest.to_owned(),
+        Some(_) => line.to_owned(),
+        None => text,
+    }
+}
+/// Commands whose name begins with what was typed, then those with a word in
+/// their title that does.
+pub(super) fn local(typed: &str) -> Vec<Choice> {
+    let word = plain(typed.trim_start_matches('/'));
+    let row = |(name, title, sign): &Local| {
+        Choice::new(name.trim_end(), Msg::Slash((*name).into()))
+            .note(*title)
+            .sign(Sign::Icon(sign))
+    };
+    let named = |(name, ..): &&Local| name.starts_with(typed);
+    let titled =
+        |(_, title, _): &&Local| starts(title, &word) || starts(&crate::lang::say(title), &word);
+    let first = LOCAL.iter().filter(named);
+    let more = LOCAL.iter().filter(|e| !named(e) && titled(e));
+    first.chain(more).map(row).collect()
+}
+/// The same for the commands of an assistant. Only what stands before the
+/// first blank is its name; the words after it belong to the command.
+fn theirs(typed: &str, commands: &[CommandInfo], hidden: impl Fn(&str) -> bool) -> Vec<Choice> {
+    if typed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let word = plain(typed.trim_start_matches('/'));
+    let row = |info: &CommandInfo| {
+        let name = info.name.trim_start_matches('/');
+        // One of ours has the same name: the second slash passes it on.
+        let mark = if hidden(name) { "//" } else { "/" };
+        let text = format!("{mark}{name} ");
+        Choice::new(format!("/{name}"), Msg::Slash(text))
+            .note(info.description.lines().next().unwrap_or_default())
+            .hint(&info.hint)
+            .sign(Sign::Icon("command"))
+    };
+    let named = |c: &&CommandInfo| plain(c.name.trim_start_matches('/')).starts_with(&word);
+    let told = |c: &&CommandInfo| starts(&c.name, &word) || starts(&c.description, &word);
+    let first = commands.iter().filter(named);
+    let more = commands.iter().filter(|c| !named(c) && told(c));
+    first.chain(more).map(row).collect()
+}
+/// One of the words of a text begins with this. One letter says too little.
+fn starts(text: &str, word: &str) -> bool {
+    let text = plain(text);
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    word.len() > 1 && words.any(|w| w.starts_with(word))
+}
+
+/// What becomes of a line that begins with "/".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Line {
+    Ours,
+    /// For the assistant, as it stands.
+    Message,
+    Unknown,
+}
+
+impl App {
+    pub(crate) fn judge(&self, text: &str) -> Line {
+        let line = text.trim_start();
+        let name = first(line).trim_start_matches('/');
+        let known = |c: &CommandInfo| c.name.trim_start_matches('/') == name;
+        if shell(text).is_some() {
+            return Line::Ours;
+        }
+        if !line.starts_with('/') || line.starts_with("//") {
+            Line::Message
+        } else if ours(line, self.current().plans()) || self.prompt(name).is_some() {
+            Line::Ours
+        } else if path(line) || self.their_commands().iter().any(known) {
+            Line::Message
+        } else {
+            Line::Unknown
+        }
+    }
+    /// The same for what stands in the message box.
+    pub(crate) fn drafted(&self) -> Line {
+        let draft = &self.current().draft;
+        let mut lines = draft.lines().map(|l| l.text);
+        let line = lines.find(|text| !text.trim().is_empty());
+        // A command for the shell is all of the message.
+        let line = line.filter(|text| shell(text).is_none() || lines.next().is_none());
+        line.map_or(Line::Message, |text| self.judge(&text))
+    }
+    /// The whole text is one command that needs nothing more.
+    pub(super) fn whole(&self, typed: &str) -> bool {
+        let typed = typed.trim_end();
+        let theirs = |c: &CommandInfo| typed.strip_prefix('/') == Some(&c.name);
+        LOCAL.iter().any(|(name, ..)| name.trim_end() == typed)
+            || self.their_commands().iter().any(theirs)
+    }
+    /// The commands the assistant of this chat reported. Until it has, those
+    /// it reported in another chat stand in.
+    pub(crate) fn their_commands(&self) -> &[CommandInfo] {
+        let t = self.current();
+        if t.ssh.is_some() {
+            return &t.commands;
+        }
+        let same = |u: &&Tab| u.chat.connection == t.chat.connection && u.ssh.is_none();
+        let others = self.tabs.iter().rev().filter(same).map(|u| &u.commands);
+        let mut lists = std::iter::once(&t.commands).chain(others);
+        lists.find(|c| !c.is_empty()).map_or(&[], Vec::as_slice)
+    }
+    pub(super) fn commands(&self, typed: &str) -> Vec<Choice> {
+        let t = self.current();
+        let plans = t.plans();
+        let mut rows = local(typed);
+        let loads = t.chat.connection.profile().is_some();
+        rows.retain(|row| plans || row.title != PLAN);
+        rows.retain(|row| loads || row.title != "/load");
+        if let Some(mode) = rows.iter_mut().find(|row| row.title == MODE) {
+            mode.note = t.mode_name().into()
+        }
+        let hidden = |name: &str| ours(&format!("/{name}"), plans) || self.prompt(name).is_some();
+        let theirs = theirs(typed, self.their_commands(), hidden);
+        let saved = self.prompt_rows(typed);
+        if saved.is_empty() && theirs.is_empty() {
+            return rows;
+        }
+        let name = match t.chat.connection {
+            Connection::Codex => "Codex komutları ve becerileri".into(),
+            conn => format!("{} komutları", short_name(conn)),
+        };
+        // What the user has saved comes first.
+        let mut all = under("Kayıtlı istemler", saved);
+        all.extend(under("Huddlemux", rows));
+        all.extend(under(name, theirs));
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::text_editor;
+
+    fn titles(rows: &[Choice]) -> Vec<&str> {
+        rows.iter().map(|r| r.title.as_str()).collect()
+    }
+    fn info(name: &str, description: &str) -> CommandInfo {
+        CommandInfo {
+            name: name.into(),
+            description: description.into(),
+            hint: String::new(),
+        }
+    }
+
+    #[test]
+    fn commands_are_found_by_name_and_by_turkish_title() {
+        assert_eq!(local("/").len(), LOCAL.len());
+        assert_eq!(
+            titles(&local("/mod")),
+            ["/model", "/mode", "/plan"],
+            "by name, then by title, and not twice"
+        );
+        assert_eq!(titles(&local("/çaba")), ["/effort"]);
+        assert_eq!(titles(&local("/caba")), ["/effort"]);
+        assert!(titles(&local("/geri")).contains(&"/undo"));
+        // One letter is only the start of a name.
+        assert!(local("/n").iter().all(|r| r.title.starts_with("/n")));
+        assert!(local("/agent codex düzelt").is_empty());
+        assert!(local("/yok").is_empty());
+    }
+
+    #[test]
+    fn commands_of_the_assistant_stand_under_its_name() {
+        let (mut a, _) = App::new();
+        // Only an ACP assistant keeps chats that have to be fetched.
+        let turn = a.current().turn;
+        let _ = a.slash("/load");
+        assert!(a.commands("/load").is_empty() && a.current().turn == turn);
+        assert!(!a.current().busy && !a.current().error.is_empty());
+        a.tab().error.clear();
+        assert!(a.commands("/").iter().all(|r| r.head.is_empty()));
+        a.tab().commands = vec![
+            info("compact", "Özetle ve yer aç"),
+            info("review", "Review a pull request"),
+        ];
+        let rows = a.commands("/");
+        let head = |r: &&Choice| !r.head.is_empty();
+        let heads: Vec<_> = rows.iter().filter(head).map(|r| r.head.as_str()).collect();
+        assert_eq!(heads, ["Huddlemux", "Codex komutları ve becerileri"]);
+        // Its text is only written; Enter sends it.
+        let text = |name: &str| {
+            let row = rows.iter().rfind(|r| r.title == name).unwrap();
+            match &row.msg {
+                Msg::Slash(text) => text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(text("/compact"), "/compact ");
+        assert_eq!(text("/review"), "//review ", "ours has the same name");
+        assert_eq!(titles(&a.commands("/yer")), ["/run", "/compact"]);
+        assert!(a.commands("/compact kısa tut").is_empty());
+    }
+
+    #[test]
+    fn a_new_chat_offers_what_the_assistant_told_in_another() {
+        let (mut a, _) = App::new();
+        a.tab().chat.id = Some("bir".into());
+        a.tab().commands = vec![info("compact", "")];
+        let same = a.current().chat.connection;
+        let _ = a.update(Msg::New(same));
+        assert!(a.current().commands.is_empty());
+        assert_eq!(a.their_commands().len(), 1);
+        let _ = a.update(Msg::New(huddlemux_core::connection::Connection::Claude));
+        assert!(a.their_commands().is_empty());
+    }
+
+    #[test]
+    fn a_line_is_ours_the_assistants_or_text() {
+        let (mut a, _) = App::new();
+        a.tab().commands = vec![info("compact", ""), info("model", "")];
+        let of = |line: &str| a.judge(line);
+        assert_eq!(of("/model"), Line::Ours);
+        assert_eq!(of("/agent codex düzelt"), Line::Ours);
+        assert_eq!(of("/compact"), Line::Message);
+        assert_eq!(of("//compact"), Line::Message);
+        assert_eq!(of("/Users/ali/not.md dosyasını oku"), Line::Message);
+        assert_eq!(of("/etc nerede"), Line::Unknown);
+        assert_eq!(of("/yok"), Line::Unknown);
+        assert_eq!(of("Merhaba"), Line::Message);
+        assert_eq!(spoken("//compact ".into()), "/compact");
+        assert_eq!(spoken("/compact ".into()), "/compact");
+        assert_eq!(spoken(" Merhaba ".into()), " Merhaba ");
+    }
+
+    #[test]
+    fn an_unknown_command_leaves_the_text_in_the_box() {
+        let (mut a, _) = App::new();
+        a.tab().chat.cwd = "/proje".into();
+        for (text, name) in [("/yok bunu", "/yok"), ("/remot", "/remot")] {
+            a.tab().draft = text_editor::Content::with_text(text);
+            a.hushed = true;
+            let _ = a.update(Msg::Send);
+            assert_eq!(a.current().draft.text(), text);
+            assert!(a.current().error.starts_with(name));
+        }
+    }
+
+    #[test]
+    fn a_command_typed_in_full_is_sent_with_one_enter() {
+        let (mut a, _) = App::new();
+        a.tab().commands = vec![info("compact", "")];
+        a.tab().draft = text_editor::Content::with_text("/compact");
+        assert!(a.picker().is_some() && a.chosen().is_none());
+        // A row that was reached with the arrows is taken.
+        let _ = a.update(Msg::Navigate(true));
+        assert!(a.chosen().is_some());
+        a.tab().draft = text_editor::Content::with_text("/comp");
+        a.cursor = None;
+        assert!(a.chosen().is_some());
+    }
+
+    #[test]
+    fn messages_that_begin_with_a_slash_wait_like_others() {
+        let (mut a, _) = App::new();
+        a.tab().chat.cwd = "/proje".into();
+        a.tab().commands = vec![info("compact", "")];
+        a.tab().busy = true;
+        a.tab().begin_attempt("Başla".into(), None);
+        for text in ["/compact kısa tut", "//review", "/tmp/a.txt oku"] {
+            a.tab().draft = text_editor::Content::with_text(text);
+            let _ = a.update(Msg::Send);
+            assert_eq!(a.current().error, "");
+            assert!(a.current().draft.is_empty(), "{text}");
+        }
+        let rows = a.current().followups.queue.rows();
+        let texts: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["/compact kısa tut", "/review", "/tmp/a.txt oku"]);
+    }
+
+    #[test]
+    fn every_name_of_ours_does_something() {
+        let names = LOCAL.iter().map(|(name, ..)| *name);
+        for name in names.chain(ALSO.iter().copied()) {
+            let (mut a, _) = App::new();
+            let _ = a.slash(name.trim_end());
+            let said = &a.current().error;
+            assert!(!said.contains("diye bir komut yok"), "{name}: {said}");
+        }
+    }
+
+    #[test]
+    fn one_line_with_a_sign_is_for_the_shell() {
+        assert_eq!(shell(" !npm test | head "), Some("npm test | head"));
+        for text in ["!", "!!", "!!! acil", "! dikkat", "a !b", "!a\nb", "/run a"] {
+            assert_eq!(shell(text), None, "{text:?}");
+        }
+        let (a, _) = App::new();
+        assert_eq!(a.judge("!ls | wc"), Line::Ours);
+        assert_eq!(a.judge("!!! acil"), Line::Message);
+    }
+}

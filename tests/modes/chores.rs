@@ -1,0 +1,285 @@
+//! Commands that an assistant leaves running, and what it says by itself when one ends.
+use super::*;
+use huddlemux_core::agents::Status;
+
+const INIT: &str = r#"{"init":{"model":"claude-x"}}"#;
+const TASK: &str = r#"{"task_id":"b1","task_type":"local_bash","description":"npm test"}"#;
+
+fn text(text: &str) -> String {
+    format!(
+        r#"{{"type":"stream_event","session_id":"$session","event":{{"delta":{{"type":"text_delta","text":"{text}"}}}}}}"#
+    )
+}
+fn lives(tasks: &str) -> String {
+    format!(
+        r#"{{"type":"system","subtype":"background_tasks_changed","session_id":"$session","tasks":[{tasks}]}}"#
+    )
+}
+fn result(more: &str) -> String {
+    format!(
+        r#"{{"type":"result","subtype":"success","session_id":"$session","result":"tamam","usage":{{"input_tokens":10,"output_tokens":5}},{more}}}"#
+    )
+}
+fn asked() -> String {
+    result(r#""user_message_uuids":["$message"]"#)
+}
+fn begun() -> String {
+    let state = r#"{"type":"command_lifecycle","command_uuid":"$message","state":"started","session_id":"$session"}"#;
+    format!("{state},{INIT}")
+}
+fn scenes(scenes: &[&[&str]]) -> String {
+    let scenes = scenes.iter().map(|rows| rows.join(","));
+    let scenes: Vec<_> = scenes.collect();
+    format!(r#"{{"scenes":[[{}]]}}"#, scenes.join("],["))
+}
+impl Stage {
+    /// Nothing is sent, and the window looks from time to time, until `done`.
+    fn waits(&mut self, done: impl Fn(&Engine) -> bool) {
+        let start = Instant::now();
+        while !done(&self.engine) {
+            assert!(start.elapsed() < LIMIT, "too long");
+            self.engine.idle(self.window.hud.as_mut().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// How the sub-agents stand, by name.
+    fn crew(&self) -> Vec<(&str, Status)> {
+        let rows = &self.window.hud.as_ref().unwrap().progress.agents.rows;
+        rows.iter().map(|a| (a.id(), a.status)).collect()
+    }
+    fn titles(&self) -> Vec<&str> {
+        let chores = self.engine.chores().iter();
+        chores.map(|c| c.title.as_str()).collect()
+    }
+}
+
+#[test]
+fn what_claude_says_by_itself_is_a_turn_of_its_own() {
+    let name = "chores::what_claude_says_by_itself_is_a_turn_of_its_own";
+    let quota = r#"{"type":"rate_limit_event","session_id":"$session","rate_limit_info":{}}"#;
+    let ends = r#"{"until":"go"}"#;
+    let own = result(r#""origin":{"kind":"task-notification"},"user_message_uuids":[]"#);
+    let first = [
+        &begun(),
+        &lives(TASK),
+        &text("Testler sürüyor."),
+        &asked(),
+        ends,
+        quota,
+        &lives(""),
+        INIT,
+        &text("Testler geçti."),
+        &own,
+    ];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let first = first.map(|row| row as &str);
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.text, "Testler sürüyor.");
+    assert_eq!(
+        (stage.titles(), &*stage.window.chores),
+        (vec!["npm test"], &["npm test".into()][..])
+    );
+    assert!(stage.engine.attends() && !stage.engine.speaks());
+    fs::write(stage.home.join("go"), "").unwrap();
+    stage.waits(Engine::speaks);
+    assert!(stage.titles().is_empty());
+    stage.window.text.clear();
+    let hud = &mut stage.window;
+    stage.engine.listen(&mut stage.chat, hud).unwrap();
+    assert_eq!(stage.window.text, "Testler geçti.");
+    assert!(!stage.engine.speaks());
+    // There is nothing more to hear, and the same process goes on.
+    stage
+        .engine
+        .listen(&mut stage.chat, &mut stage.window)
+        .unwrap();
+    stage.send("devam").unwrap();
+    assert_eq!((&*stage.window.text, stage.starts()), ("Yeni", 1));
+}
+
+#[test]
+fn nobody_who_does_not_listen_is_kept_waiting() {
+    let name = "chores::nobody_who_does_not_listen_is_kept_waiting";
+    let first = [
+        &*begun(),
+        &lives(TASK),
+        &asked(),
+        &text("Kendi kendine."),
+        &asked(),
+    ];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert!(!stage.engine.attends());
+    assert!(!stage.engine.idle(stage.window.hud.as_mut().unwrap()));
+    assert!(!stage.engine.speaks());
+}
+
+#[test]
+fn a_command_of_claude_is_ended_between_two_turns_and_during_one() {
+    let name = "chores::a_command_of_claude_is_ended_between_two_turns_and_during_one";
+    let stops = r#"{"wait":"stop_task"}"#;
+    let first = [&*begun(), &lives(TASK), &asked(), stops, &lives("")];
+    let next = [
+        &*begun(),
+        &lives(TASK),
+        &text("Bir"),
+        stops,
+        &lives(""),
+        &asked(),
+    ];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    let crew = Roster::default();
+    stage.engine.end("yok", &crew).unwrap();
+    stage.engine.end("b1", &crew).unwrap();
+    stage.waits(|engine| engine.chores().is_empty());
+    stage.window.ends = vec![("Bir", "b1")];
+    stage.send("devam").unwrap();
+    assert_eq!(stage.window.chores, ["npm test", ""]);
+    let stops = stage.wire("stop_task");
+    let task = |line: &String| part(line, &["request", "task_id"]);
+    assert_eq!(stops.iter().map(task).collect::<Vec<_>>(), [r#""b1""#; 2]);
+}
+
+#[test]
+fn a_sub_agent_of_claude_is_ended_while_the_turn_goes_on() {
+    let name = "chores::a_sub_agent_of_claude_is_ended_while_the_turn_goes_on";
+    let started = r#"{"type":"system","subtype":"task_started","session_id":"$session","task_id":"a1","task_type":"local_agent","description":"incele"}"#;
+    let stopped = r#"{"type":"system","subtype":"task_notification","session_id":"$session","task_id":"a1","status":"stopped"}"#;
+    let turn = [
+        &*begun(),
+        started,
+        &text("Bir"),
+        r#"{"wait":"stop_task"}"#,
+        stopped,
+        &text("İki"),
+        &asked(),
+    ];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&turn])) else {
+        return;
+    };
+    stage.window.ends = vec![("Bir", "yok"), ("Bir", "a1")];
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.text, "Birİki");
+    let stops = stage.wire("stop_task");
+    let task = |line: &String| part(line, &["request", "task_id"]);
+    assert_eq!(stops.iter().map(task).collect::<Vec<_>>(), [r#""a1""#]);
+}
+
+#[test]
+fn a_new_chat_has_its_name_while_the_first_turn_runs() {
+    let name = "chores::a_new_chat_has_its_name_while_the_first_turn_runs";
+    let turn = [&*begun(), &text("Bir"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&turn, &turn])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.named, ["demo"]);
+    assert_eq!(stage.chat.id.as_deref(), Some("demo"));
+    stage.send("devam").unwrap();
+    assert!(stage.window.named.is_empty(), "nothing new");
+}
+
+#[test]
+fn a_sub_agent_goes_on_with_the_next_message_as_long_as_its_program_runs() {
+    let name = "chores::a_sub_agent_goes_on_with_the_next_message_as_long_as_its_program_runs";
+    let task = |id: &str, kind: &str| {
+        format!(
+            r#"{{"type":"system","subtype":"{kind}","session_id":"$session","task_id":"{id}","task_type":"local_agent"}}"#
+        )
+    };
+    let started = |id| task(id, "task_started");
+    let over = |id| {
+        let line = task(id, "task_notification");
+        line.replace("$session\"", "$session\",\"status\":\"completed\"")
+    };
+    let first = [
+        &*begun(),
+        &started("a1"),
+        &started("a2"),
+        &started("a3"),
+        &over("a3"),
+        &asked(),
+    ];
+    let stops = r#"{"wait":"stop_task"}"#;
+    let next = [&*begun(), &text("Bir"), stops, &over("a1"), &asked()];
+    let last = [&*begun(), &asked()];
+    let play = scenes(&[&first, &next, &last]);
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &play) else {
+        return;
+    };
+    let goes_on = |stage: &mut Stage| {
+        stage.crew = stage.window.hud.take().unwrap().progress.agents;
+        stage.crew.move_on()
+    };
+    stage.send("dene").unwrap();
+    goes_on(&mut stage);
+    // It is heard and can be ended while the next message is answered.
+    stage.window.ends = vec![("Bir", "a1")];
+    stage.send("devam").unwrap();
+    use Status::*;
+    assert_eq!(stage.crew(), [("a1", Complete), ("a2", Running)]);
+    assert_eq!((stage.wire("stop_task").len(), stage.starts()), (1, 1));
+    // Another program is needed: with the old one its sub-agents are gone.
+    goes_on(&mut stage);
+    stage.engine.outgrow();
+    stage.send("son").unwrap();
+    assert_eq!((stage.crew(), stage.starts()), (vec![("a2", Lost)], 2));
+}
+
+#[test]
+fn a_sub_agent_of_codex_can_end_in_a_later_turn() {
+    let name = "chores::a_sub_agent_of_codex_can_end_in_a_later_turn";
+    let begun = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}}"#;
+    let over = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let does = |kind: &str| {
+        format!(
+            r#"{{"method":"item/completed","params":{{"threadId":"demo","turnId":"t1","item":{{"type":"subAgentActivity","agentThreadId":"c1","agentPath":"/root/ara","kind":"{kind}"}}}}}}"#
+        )
+    };
+    let first = [begun, &does("started"), over];
+    let next = [begun, &does("completed"), over];
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert_eq!(stage.crew(), [("c1", Status::Running)]);
+    stage.crew = stage.window.hud.take().unwrap().progress.agents;
+    stage.send("devam").unwrap();
+    assert_eq!(stage.crew(), [("c1", Status::Complete)]);
+}
+
+#[test]
+fn a_command_of_codex_goes_on_after_its_turn_and_can_be_ended() {
+    let name = "chores::a_command_of_codex_goes_on_after_its_turn_and_can_be_ended";
+    let begun = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}}"#;
+    let command = r#"{"method":"item/started","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"c","command":"npm start","processId":"7","status":"inProgress"}}}"#;
+    let over = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let ends = r#"{"wait":"thread/backgroundTerminals/terminate"}"#;
+    let gone = r#"{"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"c","command":"npm start","status":"failed"}}}"#;
+    let first = [begun, command, over, ends, gone];
+    let next = [begun, over];
+    let play = scenes(&[&first, &next]);
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    assert_eq!(stage.titles(), ["npm start"]);
+    stage.engine.end("c", &Roster::default()).unwrap();
+    stage.waits(|engine| engine.chores().is_empty());
+    let end = &stage.wire("backgroundTerminals")[0];
+    assert_eq!(part(end, &["params", "processId"]), r#""7""#);
+    stage.send("devam").unwrap();
+    assert_eq!(stage.starts(), 1);
+}

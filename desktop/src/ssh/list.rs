@@ -1,0 +1,588 @@
+//! The chats of a computer as the list shows them: by folder, the one that was used last
+//! on top, in the folders as well as among them. Which of them is open changes nothing in
+//! that: only a message of the user or of an assistant moves a row.
+use super::{
+    chats::{Event, Others, Row},
+    computers::folder,
+    *,
+};
+use crate::{
+    app::Popup,
+    layout::{CARD, HEADER, Heights},
+    navigation::entry,
+    sidebar::{
+        LAMP, LIST_TOP, Line, Standing, act::Act, chat_row, fold, heading, name_card, order::when,
+    },
+    theme::Ink,
+    view::{El, short_name, small},
+};
+use huddlemux_core::{editors::plain, time};
+use iced::{
+    Length::Fill,
+    Padding,
+    widget::{Column, container, space},
+};
+use std::{cmp::Reverse, collections::BTreeMap};
+
+/// Room of the longest menu of a row.
+const MENU_H: f32 = 420.;
+
+/// A chat on another computer.
+pub struct Far {
+    pub title: String,
+    pub conn: Connection,
+    pub tab: Option<u64>,
+    /// It runs in a terminal over there.
+    pub terminal: bool,
+    pub current: bool,
+    pub msg: Msg,
+    /// The name of its session, empty as long as it has none.
+    session: String,
+    /// An assistant works on it over there.
+    runs: bool,
+    /// An answer has come to it that was not seen yet.
+    news: bool,
+    /// When it was used last. The lowest number where nobody has told.
+    last: i64,
+}
+/// A chat of the list whose menu is open.
+#[derive(Debug)]
+pub struct Chosen {
+    open: Msg,
+    session: String,
+    title: String,
+    last: i64,
+    key: Option<String>,
+}
+/// A folder of the computer with its chats.
+struct Shelf {
+    name: String,
+    dir: String,
+    project: String,
+    chats: Vec<Far>,
+    /// Some of its chats stand on top of the list.
+    lifted: bool,
+}
+impl Shelf {
+    /// One without a chat is the open one, where the next begins.
+    fn newest(&self) -> i64 {
+        self.chats.first().map_or(i64::MAX, |far| far.last)
+    }
+}
+/// Folders with the same name are told apart by where they are.
+fn name(all: &mut [Shelf]) {
+    let dirs: Vec<_> = all.iter().map(|s| s.dir.clone()).collect();
+    for shelf in all {
+        let own = folder(&shelf.dir);
+        let same = dirs.iter().filter(|dir| folder(dir) == own).count();
+        let above = shelf.dir.trim_end_matches(['/', '\\']);
+        let above = above.rfind(['/', '\\']).map_or("", |i| folder(&above[..i]));
+        shelf.name = match same > 1 && !above.is_empty() {
+            true => format!("{own} · {above}"),
+            false => own.to_owned(),
+        }
+    }
+}
+/// The shelf of a project, a new one if it has none yet.
+fn shelf<'a>(all: &'a mut Vec<Shelf>, project: &str, dir: &str) -> &'a mut Vec<Far> {
+    let known = all.iter().position(|s| s.project == project);
+    let i = known.unwrap_or_else(|| {
+        all.push(Shelf {
+            name: String::new(),
+            dir: dir.to_owned(),
+            project: project.to_owned(),
+            chats: Vec::new(),
+            lifted: false,
+        });
+        all.len() - 1
+    });
+    &mut all[i].chats
+}
+/// The part that the connections to one computer share in their names.
+pub(crate) fn computer_of(space: &str) -> &str {
+    computer(space)
+}
+pub(crate) fn far_name(name: &str) -> &str {
+    if name.is_empty() { "uzak" } else { name }
+}
+fn computer(space: &str) -> &str {
+    space.rsplit_once('#').map_or(space, |(id, _)| id)
+}
+
+/// Where the notes of this window keep a chat of another computer.
+pub(crate) fn note_key(space: &str, conn: Connection, session: &str) -> Option<String> {
+    let own = crate::notes::key_of(conn, session);
+    (!session.is_empty()).then(|| format!("{}/{own}", computer(space)))
+}
+/// Where the notes keep an open chat of another computer.
+pub(crate) fn tab_key(t: &Tab) -> Option<String> {
+    let space = &t.ssh.as_ref()?.space;
+    note_key(space, t.chat.connection, t.chat.id.as_deref()?)
+}
+impl App {
+    pub(crate) fn far_key(&self, t: &Tab) -> Option<String> {
+        tab_key(t)
+    }
+    /// The names that the user gave stay, whatever the host calls its chats.
+    pub(crate) fn far_names(&mut self) {
+        for t in self.tabs.iter_mut().filter(|t| t.ssh.is_some()) {
+            if let Some(s) = &mut t.ssh
+                && let Some(link) = self.ssh.links.get(&s.space)
+            {
+                s.modes = link.knows("modes");
+                s.frees = link.knows(huddlemux_core::mode::AGENTS)
+            }
+            let key = tab_key(t);
+            if let Some(name) = key.as_deref().and_then(|key| self.notes.name(key))
+                && t.title != name
+            {
+                t.title = name.to_owned()
+            }
+        }
+    }
+    /// What opens the chat of the connected computer that the notes keep under this key.
+    pub(crate) fn far_opens(&self, key: &str) -> Option<Msg> {
+        let space = &self.current().ssh.as_ref()?.space;
+        let mut all = self.shelves().into_iter().flat_map(|shelf| shelf.chats);
+        let own = |far: &Far| note_key(space, far.conn, &far.session).as_deref() == Some(key);
+        all.find(own).map(|far| far.msg)
+    }
+    /// Both are on the same computer.
+    pub(crate) fn neighbours(&self, one: &Tab, two: &Tab) -> bool {
+        let space = |t: &Tab| t.ssh.as_ref().map(|s| computer(&s.space).to_owned());
+        space(one) == space(two)
+    }
+    /// The menu of a chat that is not open here.
+    pub(crate) fn far_menu(&self, c: Ink) -> Column<'_, Msg> {
+        let mut items = Column::new().spacing(2);
+        let Some(chosen) = &self.ssh.chosen else {
+            return items;
+        };
+        let was = crate::pair::Act::Far(chosen.open.clone().into(), chosen.session.clone());
+        items = items.push(entry("aside", crate::pair::TITLE, was.into(), false, c));
+        if let Some(key) = chosen.key.clone() {
+            let name = Act::NameFar(key.clone(), chosen.title.clone()).into();
+            items = items.push(entry("rename", "Yeniden adlandır", name, false, c));
+            items = items.push(self.pin_row(key.clone(), c));
+            items = items.push(if self.shelved(&key, chosen.last) {
+                let msg = Act::BringBack(key.clone()).into();
+                entry("restore", "Arşivden çıkar", msg, false, c)
+            } else {
+                let msg = Act::AwayFar(key.clone()).into();
+                entry("archive", "Arşivle", msg, false, c)
+            });
+            let msg = crate::labels::Act::Key(key).into();
+            items = items.push(entry("folder", crate::labels::TITLE, msg, false, c))
+        }
+        items
+    }
+    /// The chat stands in the list of the computer that is in view.
+    pub(crate) fn on_shelf(&self, t: &Tab) -> bool {
+        let space = |t: &Tab| t.ssh.as_ref().map(|s| s.space.clone());
+        let (Some(own), Some(here)) = (space(t), space(self.current())) else {
+            return false;
+        };
+        computer(&own) == computer(&here) && self.ssh.links.contains_key(&own)
+    }
+    /// What was said in this window since the computer was asked last counts too. A chat
+    /// that was only opened has no turn, so that its age stays what the host has told.
+    fn used(&self, tab: Option<&Tab>, told: Option<i64>, others: Option<&Others>) -> Option<i64> {
+        let heard = others.map_or(i64::MIN, |o| o.at);
+        let own = tab.filter(|t| t.turn > 0 || t.busy);
+        let own = own.map(|t| t.last_used().unwrap_or_else(time::now));
+        own.filter(|at| told.is_none() || *at > heard).max(told)
+    }
+    fn tab_row(&self, t: &Tab, last: i64) -> Far {
+        Far {
+            title: t.title.clone(),
+            conn: t.chat.connection,
+            tab: Some(t.id),
+            terminal: t.ssh.as_ref().is_some_and(|s| !s.terminal.is_empty()),
+            current: self.current().id == t.id,
+            msg: Msg::Focus(t.id),
+            session: t.chat.id.clone().unwrap_or_default(),
+            runs: false,
+            news: false,
+            last,
+        }
+    }
+    fn far_row(&self, r: &Row, others: &Others, space: &str) -> Far {
+        let space = format!("{}#{}", computer(space), r.chat.project);
+        let tab = self.tabs.iter().find(|t| r.chat.is(t, &space));
+        let last = self.used(tab, Some(r.last), Some(others));
+        let last = last.unwrap_or(r.last);
+        let runs = r.runs;
+        if let Some(t) = tab {
+            return Far {
+                terminal: r.terminal,
+                runs,
+                ..self.tab_row(t, last)
+            };
+        }
+        Far {
+            title: r.title.clone(),
+            conn: r.chat.conn,
+            tab: None,
+            terminal: r.terminal,
+            current: false,
+            msg: message(Ui::Chats(Event::Open(r.chat.clone()))),
+            session: r.chat.session.clone(),
+            runs,
+            news: others.news(r),
+            last,
+        }
+    }
+    /// The chats of the open project from its own list, which also has those that are
+    /// too new for a log. It does not say when they were used, only in which order.
+    fn near_rows(&self, link: &Link, space: &str, others: Option<&Others>) -> Vec<Far> {
+        let told = others.map_or(&[][..], |o| &o.rows);
+        let told = told.iter().filter(|r| r.chat.project == link.root);
+        let told: HashMap<_, _> = told.map(|r| (r.chat.session.as_str(), r)).collect();
+        let mut below = i64::MIN;
+        let mut rows = Vec::new();
+        for r in link.rows.iter().rev() {
+            let key = number(r, "key");
+            let Some(conn) = provider(&get(r, "provider")) else {
+                continue;
+            };
+            let session = get(r, "session");
+            let here = |t: &&Tab| {
+                let far = t.ssh.as_ref().filter(|s| s.space == space);
+                let same = !session.is_empty() && t.chat.id.as_ref() == Some(&session);
+                far.is_some_and(|s| s.key == key || same)
+            };
+            let tab = self.tabs.iter().find(here);
+            let known = told.get(session.as_str()).filter(|r| r.chat.conn == conn);
+            let terminal = !get(r, "terminal").is_empty();
+            let mut far = match (known, tab) {
+                (Some(row), _) => self.far_row(row, others.expect("told"), space),
+                (None, Some(t)) => self.tab_row(t, below),
+                (None, None) => Far {
+                    title: get(r, "title"),
+                    conn,
+                    tab: None,
+                    terminal,
+                    current: false,
+                    msg: message(Ui::Open(key)),
+                    session: session.clone(),
+                    runs: false,
+                    news: false,
+                    last: below,
+                },
+            };
+            far.terminal |= terminal;
+            if known.is_none() {
+                far.last = self.used(tab, None, others).unwrap_or(below)
+            }
+            if far.tab.is_none() {
+                far.msg = message(Ui::Open(key))
+            }
+            // One that was just written to does not lift those that nothing is known about.
+            below = below.max(known.map_or(i64::MIN, |r| r.last));
+            rows.push(far)
+        }
+        rows.reverse();
+        rows
+    }
+    /// Every chat of the computer that is in view, by folder.
+    fn shelves(&self) -> Vec<Shelf> {
+        let Some((link, own)) = self.ssh_link().zip(self.current().ssh.as_ref()) else {
+            return Vec::new();
+        };
+        let others = self.ssh.chats.of.get(&link.profile.id());
+        let near = self.near_rows(link, &own.space, others);
+        let sessions = link.rows.iter().map(|r| get(r, "session"));
+        let sessions: HashSet<_> = sessions.collect();
+        let mut all = Vec::new();
+        shelf(&mut all, &link.root, &link.dir).extend(near);
+        for (r, others) in others
+            .iter()
+            .flat_map(|o| o.rows.iter().map(move |r| (r, *o)))
+        {
+            if r.chat.project != link.root || !sessions.contains(&r.chat.session) {
+                let far = self.far_row(r, others, &own.space);
+                shelf(&mut all, &r.chat.project, &r.dir).push(far)
+            }
+        }
+        // What has begun in this window is in no list of the host yet.
+        let listed = all.iter().flat_map(|s| &s.chats).filter_map(|far| far.tab);
+        let listed: HashSet<_> = listed.collect();
+        for t in self.tabs.iter().filter(|t| self.on_shelf(t)) {
+            let s = t.ssh.as_ref().expect("on a shelf");
+            let empty = t.docs.is_empty() && s.key == 0 && !t.busy && t.draft.text().is_empty();
+            let link = &self.ssh.links[&s.space];
+            if !empty && !listed.contains(&t.id) {
+                let last = t.last_used().unwrap_or_else(time::now);
+                shelf(&mut all, &link.root, &link.dir).push(self.tab_row(t, last))
+            }
+        }
+        for shelf in &mut all {
+            for far in &mut shelf.chats {
+                let key = note_key(&own.space, far.conn, &far.session);
+                if let Some(name) = key.and_then(|key| self.notes.name(&key).map(str::to_owned)) {
+                    far.title = name
+                }
+            }
+            shelf.chats.sort_by_key(|far| Reverse(far.last))
+        }
+        all.sort_by_key(|shelf| Reverse(shelf.newest()));
+        name(&mut all);
+        all
+    }
+    /// The chats of the open project.
+    pub fn ssh_chats(&self) -> Vec<Far> {
+        let Some(link) = self.ssh_link() else {
+            return Vec::new();
+        };
+        let own = |shelf: &Shelf| shelf.project == link.root;
+        let own = self.shelves().into_iter().find(own);
+        own.map(|shelf| shelf.chats).unwrap_or_default()
+    }
+    /// Those of the other folders for the search, each with the name of its folder.
+    pub(crate) fn ssh_others(&self) -> Vec<(String, Far)> {
+        let Some(link) = self.ssh_link() else {
+            return Vec::new();
+        };
+        let others = self.shelves().into_iter();
+        let others = others.filter(|shelf| shelf.project != link.root);
+        let named = |shelf: Shelf| {
+            let name = folder(&shelf.dir).to_owned();
+            shelf.chats.into_iter().map(move |far| (name.clone(), far))
+        };
+        others.flat_map(named).collect()
+    }
+    pub fn ssh_archive(&self, c: Ink) -> El<'_> {
+        let Some(link) = self.ssh_link() else {
+            return small("Bağlantı kapalı", c.muted);
+        };
+        let mut col = Column::new()
+            .width(Fill)
+            .padding(Padding::ZERO.right(crate::kit::SCROLL_LANE));
+        let lines = self.elsewhere(c);
+        let mut above = 0.;
+        if !lines.is_empty() {
+            above += CARD * lines.len() as f32 + HEADER;
+            col = col.push(heading("Başka yerlerde", c));
+            col = lines
+                .into_iter()
+                .fold(col, |col, line| col.push(chat_row(line, c)))
+        }
+        col = self.shelf_rows(col, link, above, c);
+        crate::kit::scroll(col.push(self.ssh_shelf(link, c)))
+            .height(Fill)
+            .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y))
+            .into()
+    }
+    /// Only the rows that are in view become widgets: there can be hundreds.
+    fn shelf_rows<'a>(
+        &'a self,
+        mut col: Column<'a, Msg>,
+        link: &'a Link,
+        above: f32,
+        c: Ink,
+    ) -> Column<'a, Msg> {
+        enum Part {
+            Name(String),
+            Empty,
+            Away(usize),
+            Chat(Box<Far>, String),
+        }
+        let mut heights = Heights::default();
+        let mut parts = Vec::new();
+        let own = &self.current().ssh.as_ref().expect("a link").space;
+        let mut shelves = self.shelves();
+        // The folders of the user stand on top, whatever project a chat is from.
+        let mut filed: BTreeMap<String, Vec<(Far, String)>> = BTreeMap::new();
+        let mut away = Vec::new();
+        let mut top = Vec::new();
+        for shelf in &mut shelves {
+            let hidden = |far: &Far| {
+                let key = note_key(own, far.conn, &far.session);
+                !far.current && key.is_some_and(|key| self.shelved(&key, far.last))
+            };
+            let (gone, here) = std::mem::take(&mut shelf.chats)
+                .into_iter()
+                .partition(hidden);
+            shelf.chats = here;
+            let gone: Vec<Far> = gone;
+            away.extend(gone.into_iter().map(|far| (far, shelf.dir.clone())));
+            let pinned = |far: &Far| {
+                let key = note_key(own, far.conn, &far.session);
+                key.is_some_and(|key| self.pinned(&key))
+            };
+            let (lifted, here): (Vec<_>, _) = std::mem::take(&mut shelf.chats)
+                .into_iter()
+                .partition(pinned);
+            shelf.chats = here;
+            shelf.lifted = !lifted.is_empty();
+            top.extend(lifted.into_iter().map(|far| (far, shelf.dir.clone())));
+            let (kept, moved): (Vec<_>, Vec<_>) = std::mem::take(&mut shelf.chats)
+                .into_iter()
+                .map(|far| {
+                    let key = note_key(own, far.conn, &far.session);
+                    (
+                        key.and_then(|key| self.notes.folder(&key).map(str::to_owned)),
+                        far,
+                    )
+                })
+                .partition(|(folder, _)| folder.is_none());
+            shelf.chats = kept.into_iter().map(|(_, far)| far).collect();
+            for (folder, far) in moved {
+                let all = filed.entry(folder.unwrap_or_default()).or_default();
+                all.push((far, shelf.dir.clone()))
+            }
+        }
+        // What is pinned stands over all folders, the newest first.
+        top.sort_by_key(|(far, _)| Reverse(far.last));
+        let top = (!top.is_empty()).then(|| ("Sabitlenenler".to_owned(), top));
+        for (name, chats) in top.into_iter().chain(filed) {
+            heights.push(HEADER);
+            parts.push(Part::Name(name));
+            for (far, dir) in chats {
+                heights.push(CARD);
+                parts.push(Part::Chat(far.into(), dir))
+            }
+        }
+        for shelf in shelves {
+            heights.push(HEADER);
+            parts.push(Part::Name(shelf.name));
+            if shelf.chats.is_empty() && !shelf.lifted {
+                heights.push(HEADER);
+                parts.push(Part::Empty)
+            }
+            for far in shelf.chats {
+                heights.push(CARD);
+                parts.push(Part::Chat(far.into(), shelf.dir.clone()))
+            }
+        }
+        if !away.is_empty() {
+            heights.push(HEADER);
+            parts.push(Part::Away(away.len()));
+            for (far, dir) in away.into_iter().filter(|_| self.shelf) {
+                heights.push(CARD);
+                parts.push(Part::Chat(far.into(), dir))
+            }
+        }
+        let offset = self.archive_offset - above;
+        let (range, before, after) = heights.window(offset, self.height, false);
+        let now = time::now();
+        col = col.push(space().height(before));
+        let shown = parts.into_iter().skip(range.start).take(range.len());
+        let mut y = LIST_TOP + above + before - self.archive_offset;
+        for part in shown {
+            let at = y;
+            y += match part {
+                Part::Chat(..) => CARD,
+                _ => HEADER,
+            };
+            col = col.push(match part {
+                Part::Name(name) => heading(name, c),
+                Part::Away(n) => fold("Arşiv", n, self.shelf, Act::Shelf.into(), c),
+                Part::Empty => container(small("Bu projede henüz sohbet yok.", c.muted))
+                    .padding([0, 9])
+                    .height(HEADER)
+                    .into(),
+                Part::Chat(far, dir) => {
+                    let key = note_key(own, far.conn, &far.session);
+                    let naming = self.naming.as_ref().filter(|n| {
+                        !n.here
+                            && (n.tab.is_some() && n.tab == far.tab
+                                || n.key.is_some() && n.key == key)
+                    });
+                    match naming {
+                        Some(naming) => name_card(naming, far.conn.provider(), c),
+                        None => chat_row(self.shelf_line(*far, (&dir, at), link, now, c), c),
+                    }
+                }
+            })
+        }
+        col.push(space().height(after))
+    }
+    fn shelf_line(&self, far: Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
+        let space = self.current().ssh.as_ref().map_or("", |s| &s.space);
+        let key = note_key(space, far.conn, &far.session);
+        let tint = key.as_ref().map_or(0, |key| self.notes.tint(key));
+        let y = y.min(self.height - MENU_H).max(12.) as u32;
+        let pin = key
+            .clone()
+            .map(|key| (self.pinned(&key), Act::Pin(key).into()));
+        let works = far.runs || {
+            let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            tab.is_some_and(|t| t.busy || t.waiting())
+        };
+        let put = key.clone().filter(|_| !works).map(|key| {
+            match (self.shelved(&key, far.last), far.tab) {
+                (true, _) => (true, Act::BringBack(key).into()),
+                (_, Some(tab)) => {
+                    let tab = Some(tab);
+                    (
+                        false,
+                        Act::PutAway(crate::sidebar::act::Which { tab, row: None }).into(),
+                    )
+                }
+                _ => (false, Act::AwayFar(key).into()),
+            }
+        });
+        let menu = match far.tab {
+            Some(id) => Msg::Popup(Some(Popup::Row(Some(id), None, y))),
+            None => {
+                let chosen = Chosen {
+                    open: far.msg.clone(),
+                    session: far.session.clone(),
+                    title: far.title.clone(),
+                    last: far.last,
+                    key,
+                };
+                message(Ui::Menu(Arc::new(chosen), y))
+            }
+        };
+        let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        let opens = match (&far.msg, &self.ssh.chats.want) {
+            (Msg::Ssh(ui), Some(want)) => {
+                matches!(&**ui, Ui::Chats(Event::Open(chat)) if chat == want)
+            }
+            _ => false,
+        };
+        let state = tab.and_then(|t| t.standing(c)).unwrap_or_else(|| {
+            if opens {
+                Standing::plain("Açılıyor…", c)
+            } else if far.runs {
+                Standing::new(LAMP, "Çalışıyor", c.provider(far.conn.provider()))
+            } else if far.news {
+                Standing::new("check", "Yanıt hazır", c.success)
+            } else if far.terminal {
+                Standing::plain("Terminalde", c)
+            } else if far.last == i64::MIN {
+                Standing::plain("", c)
+            } else {
+                Standing::plain(when(far.last, now), c)
+            }
+        });
+        Line {
+            tint: crate::labels::tone(tint),
+            provider: far.conn.provider(),
+            picked: false,
+            number: None,
+            hint: format!(
+                "{}\n{} · {}\n{}",
+                far.title,
+                far.conn,
+                link.profile.name,
+                plain(dir)
+            ),
+            title: far.title,
+            place: short_name(far.conn).into(),
+            apart: false,
+            state,
+            fresh: far.news || tab.is_some_and(Tab::calls),
+            current: far.current,
+            open: far.msg,
+            pin,
+            shelf: put,
+            menu: Some(menu),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

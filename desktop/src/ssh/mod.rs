@@ -1,0 +1,1088 @@
+//! A remote tab deliberately has no local cwd, file path, Engine or command
+//! handle. The SSH session nonce is checked inside Pipe. Here we additionally
+//! bind every response to its connection generation, tab and revision.
+mod access;
+mod aide;
+mod ask;
+mod chats;
+mod computers;
+pub(crate) mod devices;
+mod events;
+pub(crate) mod fetch;
+pub(crate) mod files;
+pub(crate) mod folders;
+mod follow;
+pub(crate) mod install;
+mod ledger;
+pub(crate) mod list;
+mod moved;
+mod once;
+mod place;
+mod rounds;
+mod steps;
+#[cfg(any(test, feature = "visual-test"))]
+mod stub;
+#[cfg(test)]
+mod tests;
+mod transport;
+mod ui;
+mod way;
+pub(crate) mod window;
+mod wizard;
+mod work;
+use crate::{
+    app::{App, Msg, Page, Tab, blocking, focus},
+    remote::Channel,
+    toast::Toast,
+    worker::Command,
+};
+pub use access::{Access, page};
+pub(crate) use aide::Asked;
+use devices::Edit;
+use huddlemux_core::{
+    chat::Chat,
+    connection::Connection,
+    model::{clean, safe_id},
+    remote::Request,
+};
+use iced::{Task, widget::operation};
+pub use list::Far;
+pub(crate) use moved::moved;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
+#[cfg(any(test, feature = "visual-test"))]
+pub(crate) use transport::Trouble;
+use transport::{Cancel, Pipe};
+
+#[derive(Clone, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub port: String,
+    pub last: String,
+    /// The ids it had at other addresses, the last one first. What is kept for one of them
+    /// is about this computer.
+    pub before: Vec<String>,
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            user: String::new(),
+            port: "22".into(),
+            last: String::new(),
+            before: Vec::new(),
+        }
+    }
+}
+impl Profile {
+    /// The first field that cannot be right, and what is wrong with it.
+    fn flaw(&self) -> Option<(u8, &'static str)> {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        };
+        if self.host.parse::<std::net::IpAddr>().is_err()
+            && (self.host.len() > 253
+                || !self
+                    .host
+                    .split('.')
+                    .all(|s| valid(s) && s.len() <= 63 && !s.ends_with('-')))
+        {
+            return Some((HOST, "Cihaz adı, IP adresi ya da kullanıcı@cihaz yaz."));
+        }
+        if self.port.parse::<u16>().unwrap_or(0) == 0
+            || !self.port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some((PORT, "1 ile 65535 arasında"));
+        }
+        if !valid(&self.user) {
+            return Some((USER, "Uzak bilgisayardaki hesabının adını yaz."));
+        }
+        if self.name.trim().is_empty()
+            || self.name.len() > 96
+            || self.name.chars().any(char::is_control)
+        {
+            return Some((NAME, "Listede görünecek kısa bir ad yaz."));
+        }
+        None
+    }
+    /// A name for a computer that was given none.
+    fn guess(&self) -> String {
+        match self.host.parse::<std::net::IpAddr>() {
+            Ok(_) => self.host.clone(),
+            Err(_) => self.host.split('.').next().unwrap_or_default().into(),
+        }
+    }
+    fn named(&mut self) {
+        let wrong = self.flaw().is_some_and(|(field, _)| field == HOST);
+        if self.name.trim().is_empty() && !wrong {
+            self.name = self.guess()
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        self.flaw().map_or(Ok(()), |(_, why)| Err(why.into()))
+    }
+    /// How it is written for people.
+    fn address(&self) -> String {
+        format!("{}@{}", self.user, self.place())
+    }
+    pub(crate) fn id(&self) -> String {
+        format!(
+            "{}@{}:{}",
+            self.user,
+            self.host.to_ascii_lowercase(),
+            self.port
+        )
+    }
+    fn encode(&self) -> Value {
+        let mut v = json!({"name":self.name,"host":self.host,"user":self.user,"port":self.port,"project":self.last});
+        if !self.before.is_empty() {
+            v["before"] = json!(self.before)
+        }
+        v
+    }
+    fn decode(list: &[Value]) -> Vec<Self> {
+        list.iter()
+            .take(48)
+            .map(|v| Self {
+                name: get(v, "name"),
+                user: get(v, "user"),
+                host: get(v, "host"),
+                port: get(v, "port"),
+                last: get(v, "project"),
+                before: {
+                    let ids = items(&v["before"]).iter().filter_map(Value::as_str);
+                    ids.take(devices::BEFORE).map(clean).collect()
+                },
+            })
+            .filter(|p| p.validate().is_ok())
+            .collect()
+    }
+}
+/// What to do before a message can go to a project that is only read.
+pub(crate) const READS: &str = "Mesaj göndermek için önce yukarıdan yazmayı aç";
+pub fn get(v: &Value, k: &str) -> String {
+    clean(v[k].as_str().unwrap_or_default())
+}
+fn number(v: &Value, k: &str) -> u64 {
+    v[k].as_u64().unwrap_or_default()
+}
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub(crate) fn provider(bin: &str) -> Option<Connection> {
+    Connection::ALL
+        .iter()
+        .copied()
+        .find(|c| !c.api() && c.provider().bin() == bin)
+}
+pub(crate) fn message(event: Ui) -> Msg {
+    Msg::Ssh(Arc::new(event))
+}
+/// The fields of the form.
+const NAME: u8 = 0;
+const HOST: u8 = 1;
+const USER: u8 = 2;
+const PORT: u8 = 3;
+/// A device that Tailscale named; it goes into the address as it is.
+const DEVICE: u8 = 4;
+
+#[derive(Clone)]
+pub enum Ui {
+    Step(Step),
+    /// On to the next step, or the connection after the last one.
+    Next,
+    Peers,
+    Listed(u64, Result<Vec<String>, String>),
+    PublicKey,
+    PublicReady(u64, Result<String, String>),
+    /// The list of the file, as it was after so many changes of this window.
+    Profiles(u64, Vec<Profile>),
+    Saved(u64, Result<Option<Vec<Profile>>, String>),
+    Page(Access),
+    Field(u8, String),
+    Test(Option<Profile>),
+    Abort,
+    Local,
+    Edit(Profile),
+    /// Keeps what was changed, without a connection.
+    Save,
+    /// Shows or hides what to do about a key that the user changed himself.
+    Moved,
+    /// The old record is gone: the new key is compared like that of a new computer.
+    Anew,
+    /// Shows what else can be done with a computer, or puts it away.
+    Unfold(String),
+    /// Asks before a computer is forgotten; `None` leaves it.
+    Doubt(Option<String>),
+    Forget(Profile),
+    Disconnect(String),
+    Reconnect,
+    Projects(Profile),
+    Select(String),
+    /// The window of a computer was opened: true. It was there: false.
+    Opened(Profile, bool, Result<bool, String>),
+    /// This window is wanted in front, maybe to choose another project.
+    Called(bool),
+    /// The same, with the list of the file as `Profiles` has it. None: it cannot be read.
+    Comes(bool, u64, Option<Vec<Profile>>),
+    Tested(u64, Result<(Arc<Pipe>, Value), String>),
+    Selected(u64, String, Result<Value, String>),
+    Open(u64),
+    /// The menu of a chat that is not open here, at this height.
+    Menu(Arc<list::Chosen>, u32),
+    Grant(bool),
+    Refresh,
+    Handoff,
+    Pulse,
+    /// The chats of the other open folders.
+    Chats(chats::Event),
+    /// The folders that have chats and are not open.
+    Folders(folders::Event),
+    /// Ortak is put on the other computer, or a newer one.
+    Install(install::Event),
+    /// The files of a message are there, or did not get there.
+    Brought(u64, u64, Result<Vec<String>, String>),
+    /// The copy of a file from there, and that nobody waits for it any more.
+    Fetched(u64, Result<PathBuf, String>),
+    FetchStop,
+    Result(u64, String, u64, u64, Op, Result<(u64, Value), String>),
+}
+impl std::fmt::Debug for Ui {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH")
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Op {
+    RefreshJobs,
+    Queue,
+    Steer,
+    Mode,
+    Work(bool),
+    Release,
+    List,
+    Grant,
+    Read(bool),
+    Run,
+    Poll,
+    Cancel,
+    Decision,
+    Watch,
+    Follow,
+    /// What a sub-agent did, for the sheet with this number.
+    Aide(u64),
+    /// What the chat has used.
+    Ledger,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Step {
+    #[default]
+    Device,
+    Key,
+    Verify,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub access: Access,
+    /// The chat whose menu is open.
+    chosen: Option<Arc<list::Chosen>>,
+    pub guide: bool,
+    pub step: Step,
+    pub peers: Vec<String>,
+    pub hint: String,
+    pub listing: bool,
+    pub form: Profile,
+    /// The field that keeps the form from being used; `error` tells why.
+    flaw: Option<u8>,
+    pub profiles: Vec<Profile>,
+    /// The computer whose other actions are in view.
+    unfolded: Option<String>,
+    /// The computer that is forgotten after a yes.
+    pub(crate) doubt: Option<String>,
+    /// What to do about a changed key is unfolded.
+    moved: bool,
+    pub error: String,
+    pub testing: bool,
+    pub hello: Value,
+    /// The computer that this window is for (window.rs).
+    own: Option<window::Own>,
+    /// A computer that is in this window because no other one could be opened.
+    here: Option<String>,
+    /// Computers whose window is just being opened.
+    opening: HashSet<String>,
+    cancel: Option<Cancel>,
+    candidate: Option<Arc<Pipe>>,
+    direct: bool,
+    chats: chats::Chats,
+    /// The projects in which the user has allowed writing. A new connection to one of them
+    /// begins with that again, as long as this window is open.
+    granted: HashSet<String>,
+    pub(crate) folders: folders::Folders,
+    install: install::Install,
+    fetching: Option<fetch::Fetching>,
+    edit: Option<String>,
+    pub links: HashMap<String, Link>,
+    generation: u64,
+    save: u64,
+}
+pub struct Link {
+    /// The host sends whole requests and takes more than a yes or no.
+    pub(crate) asks: bool,
+    pub queue: bool,
+    pub review: bool,
+    /// The host lets a review look at one subject.
+    pub focus: bool,
+    pub steer: bool,
+    /// The words with which the host names what it can do.
+    pub features: Vec<String>,
+    /// The Ortak that answered over there.
+    version: String,
+    /// The id of the computer when it was reached. Its address may have been corrected since.
+    reached: String,
+    /// Why the host takes no files.
+    pub lacks: Option<String>,
+    /// The host knows the chats of all open folders.
+    tells: bool,
+    /// The host tells what a terminal there does.
+    pub follow: follow::There,
+    pub profile: Profile,
+    pub root: String,
+    pub dir: String,
+    pub providers: Value,
+    pub rows: Vec<Value>,
+    pub pipe: Arc<Pipe>,
+    pub generation: u64,
+    pub write: bool,
+    grant_seq: u64,
+    pub list: crate::work::TaskList,
+    pub input: String,
+    pub last_check: Instant,
+}
+#[derive(Default)]
+pub struct Target {
+    pub queue_version: String,
+    pub steer_serial: u64,
+    pub claim: Option<u64>,
+    pub(crate) bringing: Option<files::Bringing>,
+    /// The files that are there for the message that goes now.
+    pub files: Vec<String>,
+    pub changed: usize,
+    pub space: String,
+    pub key: u64,
+    pub revision: u64,
+    pub before: String,
+    pub offset: usize,
+    pub terminal: String,
+    /// The terminal that this window takes the chat from.
+    pub taken: String,
+    pub live_turn: u64,
+    pub released: bool,
+    pub previous: bool,
+    pub polling: bool,
+    pub seq: u64,
+    pub tokens: HashMap<u64, String>,
+    /// The last notice of the host. Every poll brings it again.
+    pub told: String,
+    pub serial: u64,
+    pub uncertain: bool,
+    pub lost: bool,
+    pub starting: bool,
+    /// The connection was lost before the host said that it has the last message.
+    pub unsure: bool,
+    pub working: bool,
+    /// The last thing the host was asked to do.
+    pub sent: Value,
+    /// The message box as it was, while the command in it is carried out.
+    pub typed: Option<iced::widget::text_editor::Content>,
+    /// What to look at when the answer that is awaited has come.
+    pub next: Option<(Value, bool)>,
+    /// The last frame carried the host's provider event counter. Older
+    /// hosts do not send it, so a running command's output is not seen.
+    pub event_counter: bool,
+    pub follow: follow::Watch,
+    /// How far its steps are known here.
+    pub(crate) steps: steps::Known,
+    /// The host takes a mode with each message.
+    pub(crate) modes: bool,
+    /// It gives an ACP agent full access when it is asked to.
+    pub(crate) frees: bool,
+}
+impl State {
+    /// Closes the form of a computer that was opened to be changed.
+    fn changed(&mut self) -> Option<Edit> {
+        let old = self.edit.take()?;
+        self.abort();
+        self.error.clear();
+        self.guide = false;
+        self.access = Access::Connect;
+        Some(Edit::Put(self.form.clone(), old))
+    }
+    /// The list from the file. A computer that got another name in another window has it here
+    /// as well from now on, or the next connection would bring the old one back.
+    fn take(&mut self, list: Vec<Profile>) {
+        let name = |id: &str| list.iter().find(|p| p.id() == id).map(|p| p.name.clone());
+        // The form shows the name of the list until somebody types another one.
+        let id = self.edit.clone().unwrap_or_else(|| self.form.id());
+        let shown = self.saved(&id).is_some_and(|p| p.name == self.form.name);
+        if let Some(name) = name(&id).filter(|_| shown) {
+            self.form.name = name
+        }
+        let open = self.links.values_mut().map(|link| &mut link.profile);
+        let own = self.own.iter_mut().map(|own| &mut own.profile);
+        for profile in open.chain(own) {
+            if let Some(name) = name(&profile.id()) {
+                profile.name = name
+            }
+        }
+        self.profiles = list
+    }
+    /// Changes the list here and in the file. `then` is done when it stands there.
+    fn change(&mut self, edit: Edit, then: impl FnOnce() + Send + 'static) -> Task<Msg> {
+        edit.apply(&mut self.profiles);
+        self.save += 1;
+        let n = self.save;
+        devices::hand_over(edit);
+        let save = || devices::save().inspect(|_| then());
+        blocking(save, move |r| message(Ui::Saved(n, r)))
+    }
+    /// How often the list was changed here.
+    pub(crate) fn turn(&self) -> u64 {
+        self.save
+    }
+    /// Something is on its way that the next press would get in the way of.
+    fn busy(&self) -> bool {
+        self.testing || self.install.runs()
+    }
+    /// The saved computer that is being connected to.
+    fn trying(&self) -> Option<String> {
+        self.testing.then(|| self.form.id())
+    }
+    fn saved(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id() == id)
+    }
+    /// The form as it is cannot be used; the cursor goes where it is wrong.
+    fn refuse(&mut self, (field, why): (u8, &str)) -> Task<Msg> {
+        self.step = Step::Device;
+        self.flaw = Some(field);
+        self.error = why.into();
+        operation::focus(way::FIELDS[field as usize])
+    }
+    /// What went wrong at the last try is over with the next step, but a changed key
+    /// stays a warning until somebody has dealt with it.
+    fn settle(&mut self) {
+        if !transport::changed(&self.error) {
+            self.error.clear()
+        }
+    }
+    pub(crate) fn abort(&mut self) {
+        self.generation += 1;
+        self.testing = false;
+        self.peers.clear();
+        self.hint.clear();
+        self.listing = false;
+        if let Some(stop) = self.cancel.take() {
+            stop.store(true, Ordering::Release)
+        }
+        self.candidate = None;
+        self.chats.want = None;
+        self.folders.rest();
+        self.install.rest();
+        self.hello = Value::Null;
+    }
+    pub fn close(&mut self) {
+        self.abort();
+        for link in self.links.values() {
+            link.pipe.close()
+        }
+    }
+}
+impl App {
+    pub fn ssh_link(&self) -> Option<&Link> {
+        self.ssh.links.get(&self.current().ssh.as_ref()?.space)
+    }
+    /// Connects to a computer that is known, or with what the form says.
+    /// `direct` goes on to the project of the last time.
+    fn ssh_test(&mut self, known: Option<Profile>, direct: bool) -> Task<Msg> {
+        let s = &mut self.ssh;
+        s.abort();
+        s.direct = direct;
+        s.error.clear();
+        s.flaw = None;
+        s.doubt = None;
+        s.access = Access::Ssh;
+        if let Some(profile) = known {
+            s.edit = None;
+            s.guide = false;
+            s.step = Step::Device;
+            // A saved computer tells in its row how it goes.
+            if s.saved(&profile.id()).is_some() {
+                s.access = Access::Connect
+            }
+            s.form = profile;
+        }
+        s.form.named();
+        let form = s.form.clone();
+        self.projects = false;
+        self.popup = None;
+        if !self.settings_open() {
+            self.return_page = Page::Chat
+        }
+        self.page = Page::Remote;
+        self.settings_index = false;
+        if let Some(flaw) = form.flaw() {
+            self.ssh.access = Access::Ssh;
+            return self.ssh.refuse(flaw);
+        }
+        let cancel = Cancel::default();
+        self.ssh.cancel = Some(cancel.clone());
+        self.ssh.testing = true;
+        let gen_id = self.ssh.generation;
+        blocking(
+            move || Pipe::connect(&form, cancel),
+            move |r| message(Ui::Tested(gen_id, r)),
+        )
+    }
+    pub fn ssh_event(&mut self, event: Ui) -> Task<Msg> {
+        let state = &mut self.ssh;
+        match event {
+            Ui::Step(step) if state.guide && !state.busy() => {
+                state.abort();
+                state.settle();
+                state.step = step;
+            }
+            Ui::Moved => state.moved = !state.moved,
+            Ui::Anew => {
+                state.abort();
+                state.error = transport::UNKNOWN.into();
+                state.step = Step::Verify
+            }
+            Ui::Next if !state.testing => match state.step {
+                Step::Device => {
+                    state.form.named();
+                    if let Some(flaw) = state.form.flaw() {
+                        return state.refuse(flaw);
+                    }
+                    state.abort();
+                    state.step = Step::Key;
+                }
+                Step::Key => {
+                    state.abort();
+                    state.settle();
+                    state.step = Step::Verify;
+                }
+                Step::Verify => return self.ssh_test(None, false),
+            },
+            // The list is open: this closes it.
+            Ui::Peers if !state.peers.is_empty() || !state.hint.is_empty() => state.abort(),
+            Ui::Peers if !state.listing => {
+                let id = state.generation;
+                state.listing = true;
+                let dir = self.current().chat.cwd.clone();
+                return blocking(
+                    move || huddlemux_core::remote::ssh_devices(&dir, true),
+                    move |r| message(Ui::Listed(id, r)),
+                );
+            }
+            Ui::Listed(id, r) if state.generation == id && state.listing => {
+                state.listing = false;
+                state.hint.clear();
+                match r {
+                    Ok(v) if !v.is_empty() => state.peers = v,
+                    Ok(_) => state.hint = "Çevrimiçi başka cihaz yok. Adresi elle yaz.".into(),
+                    Err(e) => state.hint = e,
+                }
+            }
+            Ui::PublicKey => {
+                let id = state.generation;
+                return blocking(wizard::public_key, move |r| message(Ui::PublicReady(id, r)));
+            }
+            Ui::PublicReady(id, r) if state.generation == id && state.guide => match r {
+                Ok(key) => {
+                    state.hint.clear();
+                    let told = self.toast(Toast::new("Açık anahtar kopyalandı."));
+                    return Task::batch([told, iced::clipboard::write(key)]);
+                }
+                Err(e) => state.hint = e,
+            },
+
+            Ui::Profiles(n, list) | Ui::Saved(n, Ok(Some(list))) if n == state.save => {
+                return self.ssh_listed(list);
+            }
+            Ui::Saved(_, Err(e)) => state.error = e,
+            Ui::Page(p) => {
+                self.projects = false;
+                self.popup = None;
+                state.abort();
+                // Nobody has to know the steps before the first computer.
+                state.guide = p == Access::Ssh;
+                state.step = Step::Device;
+                state.access = p;
+                state.error.clear();
+                state.flaw = None;
+                state.doubt = None;
+                if p == Access::Ssh {
+                    state.edit = None;
+                    state.form = Profile::default()
+                }
+                return self.update(Msg::Page(Page::Remote));
+            }
+            Ui::Field(i, s) if !state.testing => {
+                state.abort();
+                state.error.clear();
+                state.flaw = None;
+                let f = &mut state.form;
+                if i == HOST
+                    && let Some((user, host)) = s.trim().split_once('@')
+                {
+                    let mut copy = f.clone();
+                    copy.user = user.into();
+                    copy.host = host.into();
+                    copy.named();
+                    if copy.validate().is_ok() {
+                        *f = copy;
+                        return Task::none();
+                    }
+                }
+                let device = i == DEVICE;
+                *match i {
+                    NAME => &mut f.name,
+                    HOST | DEVICE => &mut f.host,
+                    USER => &mut f.user,
+                    _ => &mut f.port,
+                } = s;
+                if device {
+                    f.named()
+                }
+            }
+            Ui::Edit(p) => {
+                state.abort();
+                state.access = Access::Ssh;
+                state.guide = false;
+                state.step = Step::Device;
+                state.error.clear();
+                state.flaw = None;
+                state.doubt = None;
+                state.edit = Some(p.id());
+                state.form = p;
+                return self.update(Msg::Page(Page::Remote));
+            }
+            Ui::Save if !state.testing => {
+                state.form.named();
+                if let Some(flaw) = state.form.flaw() {
+                    return state.refuse(flaw);
+                }
+                let Some(edit) = state.changed() else {
+                    return Task::none();
+                };
+                return Task::batch(self.ssh_put(edit));
+            }
+            Ui::Unfold(id) => state.unfolded = (state.unfolded.as_ref() != Some(&id)).then_some(id),
+            Ui::Doubt(id) => state.doubt = id,
+            Ui::Forget(p) => {
+                state.doubt = None;
+                for l in state.links.values().filter(|v| v.profile.id() == p.id()) {
+                    l.pipe.close()
+                }
+                state.revoke(&p.id());
+                state.form = Profile::default();
+                state.edit = None;
+                return Task::batch(self.ssh_put(Edit::Forget(p.id())));
+            }
+            Ui::Disconnect(id) => {
+                for link in state.links.values().filter(|l| l.profile.id() == id) {
+                    link.pipe.close()
+                }
+                state.revoke(&id);
+                // A chat that is still being opened would connect again.
+                state.stay();
+                self.projects = false;
+                return self.ssh_pulse();
+            }
+            Ui::Abort => state.abort(),
+            Ui::Test(p) => {
+                if let Some(profile) = &p
+                    && let Some((key, _)) = self.ssh.links.iter().find(|(key, l)| {
+                        l.profile.id() == profile.id()
+                            && l.root == profile.last
+                            && self.ssh_serves(key)
+                    })
+                {
+                    let key = key.clone();
+                    if let Some(t) = self
+                        .tabs
+                        .iter()
+                        .rev()
+                        .find(|t| t.ssh.as_ref().is_some_and(|s| s.space == key))
+                    {
+                        let id = t.id;
+                        return Task::batch([
+                            self.update(Msg::Focus(id)),
+                            self.ssh_request(id, Op::List, json!({"op":"list"})),
+                        ]);
+                    }
+                }
+                let direct = p.is_some();
+                return match p {
+                    Some(p) if !self.ssh_stays(&p.id()) => self.ssh_window(p, false),
+                    p => self.ssh_test(p, direct),
+                };
+            }
+            Ui::Projects(p) => {
+                return match self.ssh_stays(&p.id()) {
+                    true => self.ssh_test(Some(p), false),
+                    false => self.ssh_window(p, true),
+                };
+            }
+            Ui::Opened(p, projects, done) => return self.ssh_opened(p, projects, done),
+            Ui::Called(projects) => return self.ssh_called(projects),
+            Ui::Comes(projects, turn, list) => return self.ssh_comes(projects, turn, list),
+            Ui::Reconnect => {
+                let Some(link) = self.ssh_link() else {
+                    return Task::none();
+                };
+                return self.ssh_test(Some(link.profile.clone()), true);
+            }
+            Ui::Tested(g, result) if g == state.generation => {
+                state.testing = false;
+                match result {
+                    Err(e) => {
+                        state.moved = false;
+                        state.step = transport::help_step(&e);
+                        // What a press can mend is no error any more.
+                        state.error = state.install.mends(e);
+                        state.guide = true;
+                        state.access = Access::Ssh;
+                        // What is wrong may be what was saved.
+                        let id = state.form.id();
+                        if state.edit.is_none() && state.saved(&id).is_some() {
+                            state.edit = Some(id)
+                        }
+                    }
+                    Ok((pipe, hello)) => {
+                        state.candidate = Some(pipe);
+                        state.hello = hello;
+                        if state.direct
+                            && !state.form.last.is_empty()
+                            && items(&state.hello["projects"])
+                                .iter()
+                                .any(|p| p["id"] == state.form.last)
+                        {
+                            let id = state.form.last.clone();
+                            return self.ssh_event(Ui::Select(id));
+                        }
+                        state.access = Access::Ssh;
+                        return self.ssh_reached();
+                    }
+                }
+            }
+            Ui::Select(id) if !state.busy() => {
+                let Some(pipe) = state.candidate.clone() else {
+                    return Task::none();
+                };
+                if !items(&state.hello["projects"])
+                    .iter()
+                    .any(|p| p["id"] == id)
+                {
+                    return Task::none();
+                }
+                let g = state.generation;
+                state.testing = true;
+                let req = json!({"op":"select","project":id});
+                return blocking(
+                    move || pipe.exchange(req).map(|(_, v)| v),
+                    move |r| message(Ui::Selected(g, id.clone(), r)),
+                );
+            }
+            Ui::Selected(g, root, reply) if g == state.generation => {
+                state.testing = false;
+                let data = match reply {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state.error = e;
+                        return Task::none();
+                    }
+                };
+                let dir = data["dir"].as_str().unwrap_or_default().to_string();
+                if dir.is_empty()
+                    || !items(&state.hello["projects"])
+                        .iter()
+                        .any(|p| p["dir"] == dir && p["id"] == root)
+                {
+                    state.error = "Proje değişti. Yeniden bağlan.".into();
+                    state.abort();
+                    return Task::none();
+                }
+                let Some(pipe) = state.candidate.take() else {
+                    return Task::none();
+                };
+                state.cancel = None;
+                let mut profile = state.form.clone();
+                profile.last = root.clone();
+                let space = format!("{}#{}", profile.id(), root);
+                state.access = Access::Connect;
+                let edit = Edit::Front(profile.clone(), state.edit.take());
+                // It listens for as long as the window is there, so nothing waits for its end.
+                let [save, listen] = self.ssh_put(edit);
+                if !self.ssh_stays(&profile.id()) {
+                    // Now it is known, so it gets its window.
+                    pipe.close();
+                    self.ssh.abort();
+                    let open = self.ssh_window(profile, false);
+                    return Task::batch([listen, save.chain(open)]);
+                }
+                // What was updated over there only answers a new connection.
+                let listen = Task::batch([listen, self.ssh_outgrow(&space)]);
+                let there = |t: &&Tab| t.ssh.as_ref().is_some_and(|s| s.space == space);
+                let there = self.tabs.iter().find(there).map(|t| t.id);
+                if let Some(id) = there.filter(|_| self.ssh_serves(&space)) {
+                    pipe.close();
+                    return Task::batch([save, listen, self.update(Msg::Focus(id))]);
+                }
+                let save = Task::batch([save, self.ssh_leave(&space)]);
+                let state = &mut self.ssh;
+                let rows = items(&data["list"]["sessions"]).to_vec();
+                state.links.insert(
+                    space.clone(),
+                    Link {
+                        asks: ask::whole(&state.hello),
+                        queue: items(&state.hello["features"]).iter().any(|v| v == "queue"),
+                        review: items(&state.hello["features"])
+                            .iter()
+                            .any(|v| v == "selected-review"),
+                        focus: work::focuses(&state.hello),
+                        steer: items(&state.hello["features"]).iter().any(|v| v == "steer"),
+                        version: chats::version(&state.hello),
+                        reached: profile.id(),
+                        lacks: files::lacks(&state.hello),
+                        tells: chats::tells(&state.hello),
+                        follow: follow::There::of(&state.hello),
+                        features: work::features(&state.hello),
+                        profile,
+                        root,
+                        dir,
+                        pipe,
+                        generation: g,
+                        providers: data["providers"].clone(),
+                        rows: rows.clone(),
+                        write: false,
+                        grant_seq: 0,
+                        input: String::new(),
+                        list: Default::default(),
+                        last_check: Instant::now(),
+                    },
+                );
+                self.tasks = false;
+                let look = self.ssh_meet(&space);
+                let active = self.tabs[self.active].id;
+                let mut focus_id = None;
+                let mut reload = Vec::new();
+                for tab in &mut self.tabs {
+                    if tab.ssh.as_ref().is_none_or(|s| s.space != space) {
+                        continue;
+                    }
+                    let known = moved::rejoin(tab, &space, &rows);
+                    if known {
+                        reload.push(tab.id)
+                    }
+                    if tab.id == active || known && focus_id.is_none() {
+                        focus_id = Some(tab.id)
+                    }
+                }
+                if let Some(id) = focus_id {
+                    let mut tasks = vec![save, self.update(Msg::Focus(id))];
+                    for tab in reload {
+                        tasks.push(self.ssh_read(tab, false));
+                    }
+                    let again = self.ssh_grant_again(&space);
+                    let quota = if cfg!(test) {
+                        Task::none()
+                    } else {
+                        self.ask_quotas()
+                    };
+                    return Task::batch([listen, again, quota, Task::batch(tasks).chain(look)]);
+                }
+                let conn = items(&data["providers"])
+                    .iter()
+                    .find(|p| p["installed"] == true)
+                    .and_then(|p| provider(&get(p, "bin")))
+                    .unwrap_or(Connection::Codex);
+                let id = self.ssh_tab(&space, conn, None);
+                let shown = Task::batch([save, self.update(Msg::Focus(id))]);
+                let again = self.ssh_grant_again(&space);
+                let quota = if cfg!(test) {
+                    Task::none()
+                } else {
+                    self.ask_quotas()
+                };
+                return Task::batch([listen, again, quota, shown.chain(look)]);
+            }
+            Ui::Open(key) => return self.ssh_open(key),
+            Ui::Menu(chosen, y) => {
+                self.ssh.chosen = Some(chosen);
+                return self.update(Msg::Popup(Some(crate::app::Popup::Far(y))));
+            }
+            Ui::Local if self.is_far() => {}
+            Ui::Local => {
+                if let Some(tab) = self.tabs.iter().rev().find(|t| t.ssh.is_none()) {
+                    return self.update(Msg::Focus(tab.id));
+                }
+                self.serial += 1;
+                let partner = self.prefs.usual.partner.unwrap_or(Connection::Codex);
+                let chat = self.fresh_chat(partner, self.prefs.dir.clone());
+                self.tabs
+                    .push(Tab::new(self.serial, chat, "Yeni sohbet".into()));
+                self.active = self.tabs.len() - 1;
+                return self.activate();
+            }
+            Ui::Refresh => {
+                self.projects = false;
+                return self.ssh_request(self.current().id, Op::List, json!({"op":"list"}));
+            }
+            Ui::Grant(write) => {
+                // What the user has said counts, also when the connection breaks now.
+                let space = self.current().ssh.as_ref().map(|s| s.space.clone());
+                if let Some(space) = space {
+                    match write {
+                        true => self.ssh.granted.insert(space),
+                        false => self.ssh.granted.remove(&space),
+                    };
+                }
+                return self.ssh_request(
+                    self.current().id,
+                    Op::Grant,
+                    json!({"op":"grant","write":write}),
+                );
+            }
+            Ui::Handoff => {
+                let takes = self.takes_over();
+                let t = self.tab().ssh.as_mut();
+                let Some(t) = t.filter(|s| s.released || takes) else {
+                    return Task::none();
+                };
+                t.taken = std::mem::take(&mut t.terminal);
+                t.released = false;
+                t.previous = true;
+                let id = self.current().id;
+                return self.ssh_request(id, Op::List, json!({"op":"list"}));
+            }
+            Ui::Pulse => return self.ssh_pulse(),
+            Ui::Chats(event) => return self.chats_event(event),
+            Ui::Folders(event) => return self.folders_event(event),
+            Ui::Install(event) => return self.install_event(event),
+            Ui::Result(g, space, id, turn, Op::List, result) => {
+                let space = self.ssh.heard(g, space);
+                let look = self.ssh_look(&space);
+                let listed = self.ssh_reply(g, &space, id, turn, Op::List, result);
+                return Task::batch([listed, look]);
+            }
+            Ui::Brought(id, n, done) => self.files_brought(id, n, done),
+            Ui::Fetched(n, done) => return self.fetched(n, done),
+            Ui::FetchStop => return self.fetch_stops(),
+            Ui::Result(g, space, id, turn, op, result) => {
+                let space = self.ssh.heard(g, space);
+                return self.ssh_reply(g, &space, id, turn, op, result);
+            }
+            _ => (),
+        }
+        Task::none()
+    }
+    fn ssh_tab(&mut self, space: &str, conn: Connection, row: Option<&Value>) -> u64 {
+        self.serial += 1;
+        let mut chat = Chat::at(conn, Default::default(), None).expect("empty");
+        chat.thinking = self.prefs.detail;
+        if let Some(row) = row {
+            let id = get(row, "session");
+            if safe_id(&id) {
+                chat.id = Some(id)
+            }
+            let model = get(row, "model");
+            if !model.is_empty() {
+                chat.model = Some(model)
+            }
+        }
+        let mut tab = Tab::new(
+            self.serial,
+            chat,
+            row.map_or_else(|| "Yeni sohbet".into(), |v| get(v, "title")),
+        );
+        let knows = |word| self.ssh.links.get(space).is_some_and(|l| l.knows(word));
+        tab.ssh = Some(Target {
+            space: space.into(),
+            key: row.map_or(0, |v| number(v, "key")),
+            terminal: row.map_or_else(String::new, |v| get(v, "terminal")),
+            modes: knows("modes"),
+            frees: knows(huddlemux_core::mode::AGENTS),
+            ..Default::default()
+        });
+        self.tabs.push(tab);
+        if self.is_far() {
+            // The empty chat that every start brings is not needed any more.
+            self.tabs.retain(|t| t.ssh.is_some());
+            self.active = self.active.min(self.tabs.len() - 1)
+        }
+        self.serial
+    }
+    fn ssh_open(&mut self, key: u64) -> Task<Msg> {
+        let Some(target) = &self.current().ssh else {
+            return Task::none();
+        };
+        let space = target.space.clone();
+        let Some(row) = self
+            .ssh_link()
+            .and_then(|l| l.rows.iter().find(|r| number(r, "key") == key))
+            .cloned()
+        else {
+            return Task::none();
+        };
+        let Some(conn) = provider(&get(&row, "provider")) else {
+            return Task::none();
+        };
+        if let Some(t) = self.tabs.iter().find(|t| {
+            t.ssh
+                .as_ref()
+                .is_some_and(|s| s.space == space && s.key == key)
+        }) {
+            let id = t.id;
+            return self.update(Msg::Focus(id));
+        }
+        let id = self.ssh_tab(&space, conn, Some(&row));
+        Task::batch([self.update(Msg::Focus(id)), self.ssh_read(id, false)])
+    }
+    pub fn ssh_new(&mut self, c: Connection) -> Task<Msg> {
+        let Some(s) = &self.current().ssh else {
+            return Task::none();
+        };
+        if c.api() {
+            self.tab().error = "SSH’ta yerel API anahtarı kullanılmaz.".into();
+            return Task::none();
+        }
+        let space = s.space.clone();
+        if let Some(t) = self.tabs.iter().rev().find(|t| {
+            t.ssh
+                .as_ref()
+                .is_some_and(|s| s.space == space && s.key == 0)
+                && t.welcome()
+                && t.chat.fork.is_none()
+                && t.chat.connection == c
+                && t.draft.text().is_empty()
+                && !t.laden()
+        }) {
+            return self.update(Msg::Focus(t.id));
+        }
+        let id = self.ssh_tab(&space, c, None);
+        self.update(Msg::Focus(id))
+    }
+}

@@ -1,0 +1,234 @@
+use super::*;
+
+/// How a thread begins for a user who has configured Codex.
+pub(super) const THREAD: &str = r#"{"model":"gpt-x","reasoningEffort":"high","approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"workspaceWrite","writableRoots":["/data"],"networkAccess":true}}"#;
+const DONE: &str = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+
+/// The same scene for each message.
+fn play(thread: &str, answers: &str, scene: &str) -> String {
+    let scenes = [format!("[{scene}]"), format!("[{scene}]")].join(",");
+    let scenes = [scenes.clone(), scenes].join(",");
+    format!(r#"{{"thread":{thread},"answers":{answers},"scenes":[{scenes}]}}"#)
+}
+/// What every message said about how far the turn may reach.
+fn settings(stage: &Stage) -> Vec<[String; 3]> {
+    let turns = stage.wire(r#""turn/start""#);
+    let keys = ["approvalPolicy", "approvalsReviewer", "sandboxPolicy"];
+    let read = |line: &String| keys.map(|key| part(line, &["params", key]));
+    turns.iter().map(read).collect()
+}
+
+#[test]
+fn a_mode_is_said_with_every_message_and_taken_back() {
+    let name = "codex::a_mode_is_said_with_every_message_and_taken_back";
+    let play = play(THREAD, "{}", DONE);
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    let none = ["null"; 3].map(str::to_owned);
+    let ask = [r#""untrusted""#, r#""user""#, r#"{"type":"readOnly"}"#];
+    let own = [
+        r#""on-request""#,
+        r#""auto_review""#,
+        r#"{"type":"workspaceWrite","writableRoots":["/data"],"networkAccess":true}"#,
+    ];
+    stage.run(Mode::Provider, false);
+    assert_eq!(
+        (settings(&stage), stage.trace()),
+        (vec![none.clone()], "".into())
+    );
+    stage.run(Mode::Ask, false);
+    // Whoever opens the session after a crash finds this.
+    assert_eq!(stage.trace(), "workspace-write");
+    stage.run(Mode::Ask, false);
+    stage.run(Mode::Provider, false);
+    assert_eq!(
+        settings(&stage),
+        [
+            none,
+            ask.map(str::to_owned),
+            ask.map(str::to_owned),
+            own.map(str::to_owned)
+        ]
+    );
+    assert_eq!((stage.starts(), stage.trace()), (1, "".into()));
+}
+
+#[test]
+fn a_thread_that_only_reads_gets_the_folders_of_the_configuration() {
+    let name = "codex::a_thread_that_only_reads_gets_the_folders_of_the_configuration";
+    let reads = THREAD.replace("workspaceWrite", "readOnly");
+    let config = r#"{"config/read":[{"config":{"sandbox_workspace_write":{"writable_roots":["/srv/veri"],"network_access":true}}}]}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(&reads, config, DONE)) else {
+        return;
+    };
+    stage.run(Mode::Edits, false);
+    stage.run(Mode::Auto, false);
+    let write = r#"{"type":"workspaceWrite","writableRoots":["/srv/veri"],"networkAccess":true,"excludeSlashTmp":false,"excludeTmpdirEnvVar":false}"#;
+    let ask = r#""on-request""#;
+    assert_eq!(
+        settings(&stage),
+        [[ask, r#""user""#, write], [ask, r#""auto_review""#, write]]
+    );
+    assert_eq!(stage.wire("config/read").len(), 1);
+}
+
+#[test]
+fn a_plan_reaches_the_window_and_the_next_message_leaves_plan_mode() {
+    let name = "codex::a_plan_reaches_the_window_and_the_next_message_leaves_plan_mode";
+    let plan = r##"{"method":"item/plan/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"p","delta":"# Tas"}},
+        {"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"plan","id":"p","text":"# Plan\n\n1. Oku"}}},"##;
+    let modes = r#"{"collaborationMode/list":[{"data":[{"name":"Plan","mode":"plan"},{"name":"Default","mode":"default"}]}]}"#;
+    let play = play(THREAD, modes, &(plan.to_owned() + DONE));
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    let window = stage.run(Mode::Full, true);
+    assert_eq!(window.told, ["plan # Plan\n\n1. Oku"]);
+    assert_eq!(window.text, "");
+    stage.run(Mode::Full, true);
+    stage.run(Mode::Full, false);
+    stage.run(Mode::Full, false);
+    let turns = stage.wire(r#""turn/start""#);
+    let mode = |line: &String| part(line, &["params", "collaborationMode"]);
+    let together = |mode: &str| {
+        format!(
+            r#"{{"mode":"{mode}","settings":{{"model":"gpt-x","reasoning_effort":"high","developer_instructions":null}}}}"#
+        )
+    };
+    let modes: Vec<_> = turns.iter().map(mode).collect();
+    let plan = together("plan");
+    assert_eq!(
+        modes,
+        [plan.clone(), plan, together("default"), "null".into()]
+    );
+    // A plan only reads, also in a chat that may do everything.
+    let sandboxes: Vec<_> = settings(&stage)
+        .into_iter()
+        .map(|[.., sandbox]| sandbox)
+        .collect();
+    let (reads, all) = (r#"{"type":"readOnly"}"#, r#"{"type":"dangerFullAccess"}"#);
+    assert_eq!(sandboxes, [reads, reads, all, all]);
+    assert_eq!(stage.wire("collaborationMode/list").len(), 1);
+    let hello = &stage.wire(r#""initialize""#)[0];
+    assert_eq!(
+        part(hello, &["params", "capabilities"]),
+        r#"{"experimentalApi":true}"#
+    );
+}
+
+#[test]
+fn a_codex_without_plan_mode_starts_no_turn() {
+    let name = "codex::a_codex_without_plan_mode_starts_no_turn";
+    let old =
+        r#"{"collaborationMode/list":[{"error":{"code":-32601,"message":"unknown method"}}]}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, old, DONE)) else {
+        return;
+    };
+    stage.chat.plan = true;
+    for _ in 0..2 {
+        let why = stage.send("planla").unwrap_err();
+        assert!(why.contains("plan modunu desteklemiyor"), "{why}");
+        assert_eq!(stage.window.told, [why]);
+    }
+    assert!(stage.wire("turn/start").is_empty());
+    // Nothing is wrong with the connection.
+    stage.run(Mode::Provider, false);
+    assert_eq!((stage.starts(), stage.trace()), (1, "".into()));
+    assert_eq!(settings(&stage)[0], ["null"; 3]);
+}
+
+#[test]
+fn nothing_of_a_mode_is_left_for_whoever_opens_the_chat_next() {
+    let name = "codex::nothing_of_a_mode_is_left_for_whoever_opens_the_chat_next";
+    // The user has given Codex full access, but this thread began with less.
+    let config = r#"{"config/read":[{"config":{"sandbox_mode":"danger-full-access"}}]}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, config, DONE)) else {
+        return;
+    };
+    stage.run(Mode::Full, false);
+    // The window is closed, or crashes: the file says the same then.
+    stage.engine = Engine::default();
+    assert_eq!(stage.trace(), "workspace-write");
+    stage.run(Mode::Provider, false);
+    let resumed = &stage.wire(r#""thread/resume""#)[0];
+    let back =
+        ["approvalPolicy", "approvalsReviewer", "sandbox"].map(|k| part(resumed, &["params", k]));
+    assert_eq!(
+        back,
+        [r#""on-request""#, r#""user""#, r#""workspace-write""#]
+    );
+    assert_eq!(settings(&stage)[1], ["null"; 3]);
+    assert_eq!(stage.trace(), "");
+    // Nothing is left now, so the next one asks for nothing.
+    stage.engine = Engine::default();
+    stage.run(Mode::Provider, false);
+    let resumed = &stage.wire(r#""thread/resume""#)[1];
+    assert_eq!(part(resumed, &["params", "sandbox"]), "null");
+    assert_eq!((stage.starts(), stage.wire("config/read").len()), (3, 1));
+}
+
+#[test]
+fn a_window_remembers_a_mode_that_its_file_has_lost() {
+    let name = "codex::a_window_remembers_a_mode_that_its_file_has_lost";
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, "{}", DONE)) else {
+        return;
+    };
+    stage.chat.model = Some("gpt-x".into());
+    stage.run(Mode::Full, false);
+    for file in fs::read_dir(stage.home.join(".ortak/locks")).unwrap() {
+        fs::write(file.unwrap().path(), "").unwrap()
+    }
+    // Only a new connection forgets a model.
+    stage.chat.model = None;
+    stage.run(Mode::Provider, false);
+    assert_eq!(stage.starts(), 2);
+    let resumed = &stage.wire(r#""thread/resume""#)[0];
+    let back = ["approvalsReviewer", "sandbox"].map(|k| part(resumed, &["params", k]));
+    assert_eq!(back, [r#""user""#, r#""read-only""#]);
+    let own = r#"{"type":"workspaceWrite","writableRoots":["/data"],"networkAccess":true}"#;
+    assert_eq!(settings(&stage)[1][2], own);
+    assert_eq!(stage.trace(), "");
+}
+
+#[test]
+fn a_background_chat_only_reads() {
+    let name = "codex::a_background_chat_only_reads";
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, "{}", DONE)) else {
+        return;
+    };
+    stage.chat.background = true;
+    stage.run(Mode::Full, true);
+    let start = &stage.wire(r#""thread/start""#)[0];
+    let kept = ["approvalPolicy", "sandbox"].map(|k| part(start, &["params", k]));
+    assert_eq!(kept, [r#""never""#, r#""read-only""#]);
+    assert_eq!(settings(&stage), [["null"; 3]]);
+    assert!(stage.wire("collaborationMode").is_empty() && stage.wire("experimental").is_empty());
+}
+
+#[test]
+fn a_mode_that_codex_turns_down_is_told_and_never_a_freer_one() {
+    let name = "codex::a_mode_that_codex_turns_down_is_told_and_never_a_freer_one";
+    let refuses = r#"{"turn/start":[{"error":{"code":-32600,"message":"approvals_reviewer is not allowed"}},{}]}"#;
+    let report = r#"{"method":"thread/settings/updated","params":{"threadId":"demo","threadSettings":{"approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite","writableRoots":["/data"],"networkAccess":true}}}},"#;
+    let play = play(THREAD, refuses, &(report.to_owned() + DONE));
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    stage.chat.mode = Mode::Auto;
+    stage.send("dene").unwrap_err();
+    let told = &stage.window.told;
+    assert!(
+        told[0].starts_with("failure") && told[1].contains("“Otomatik” modunu"),
+        "{told:?}"
+    );
+    // The second time it is taken, but the user is asked all the same.
+    let told = &stage.run(Mode::Auto, false).told;
+    assert_eq!(told[0], "mode edits");
+    assert!(
+        told[1].contains("“Düzenlemeler serbest” modunda"),
+        "{told:?}"
+    );
+    assert!(stage.run(Mode::Auto, false).told.is_empty());
+    assert_eq!(stage.run(Mode::Edits, false).told, ["mode edits"]);
+}

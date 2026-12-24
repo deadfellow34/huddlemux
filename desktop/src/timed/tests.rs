@@ -1,0 +1,159 @@
+use super::*;
+use crate::testing::Window as Screen;
+
+#[test]
+fn an_order_is_written_down_and_goes_out_in_a_chat_of_its_own() {
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    let _ = a.update(Act::Open.into());
+    let _ = a.update(Act::New.into());
+    let _ = a.update(Act::Keep.into());
+    let seen = Screen::new().texts(&a);
+    assert!(seen.iter().any(|t| t == "Ne yapılacağını yaz."));
+    let paste = |words: &str| {
+        let words = std::sync::Arc::new(words.to_owned());
+        Action::Edit(iced::widget::text_editor::Edit::Paste(words))
+    };
+    let _ = a.update(Act::Text(paste("Testleri çalıştır")).into());
+    let _ = a.update(Act::At("25:00".into()).into());
+    let _ = a.update(Act::Keep.into());
+    assert!(a.timed.all.is_empty());
+    let _ = a.update(Act::At("8:30".into()).into());
+    let _ = a.update(Act::Day(1 << 6).into());
+    let _ = a.update(Act::Keep.into());
+    let order = a.timed.all[0].clone();
+    assert_eq!((order.at, order.days, order.on), (510, 0b011_1111, true));
+    let seen = Screen::new().texts(&a);
+    assert!(
+        seen.iter()
+            .any(|t| t.contains("08:30") && t.contains("Cmt")),
+        "{seen:?}"
+    );
+    let _ = a.update(Act::On(order.id, false).into());
+    assert!(!a.timed.all[0].on);
+    let _ = a.update(Act::Drop(order.id).into());
+    assert!(a.timed.all.is_empty());
+
+    // Its folder is gone, so nothing is opened.
+    let tabs = a.tabs.len();
+    let gone = Timed {
+        dir: "/yok/boyle/klasor".into(),
+        ..order
+    };
+    let _ = a.update(Act::Read(Ok((Vec::new(), vec![gone]))).into());
+    assert_eq!(a.tabs.len(), tabs);
+    assert!(a.toast.as_ref().unwrap().words().contains("yerinde yok"));
+}
+#[test]
+fn days_are_named_shortly() {
+    assert_eq!(days(ALL_DAYS), "Her gün");
+    assert_eq!(days(0b11111), "Hafta içi");
+    assert_eq!(days(0b101), "Pzt, Çar");
+}
+#[test]
+fn an_order_for_another_computer_begins_a_chat_there() {
+    let mut a = App::new().0;
+    a.far("Ofis", std::env::temp_dir());
+    let _ = a.update(Act::New.into());
+    let paste = std::sync::Arc::new("Testleri çalıştır".to_owned());
+    let paste = Action::Edit(iced::widget::text_editor::Edit::Paste(paste));
+    let _ = a.update(Act::Text(paste).into());
+    let _ = a.update(Act::To(Connection::Claude).into());
+    let _ = a.update(Act::Where(false).into());
+    let _ = a.update(Act::Keep.into());
+    let order = a.timed.all[0].clone();
+    assert_eq!(order.dir, "/home/deniz/magaza");
+    assert_eq!(order.far.as_ref().unwrap().1, "Ofis");
+    let seen = Screen::new().texts(&a);
+    assert!(seen.iter().any(|t| t.contains("magaza · Ofis")), "{seen:?}");
+    let (open, tabs) = (a.current().id, a.tabs.len());
+    let send = |a: &mut App, task: Task<Msg>| {
+        for msg in crate::testing::answers(task) {
+            if matches!(msg, Msg::Timed(_)) {
+                let _ = a.update(msg);
+            }
+        }
+    };
+    let task = a.update(Act::Read(Ok((Vec::new(), vec![order]))).into());
+    send(&mut a, task);
+    assert_eq!((a.current().id, a.tabs.len()), (open, tabs + 1));
+    let new = a.tabs.last().unwrap();
+    assert!(new.ssh.is_some() && new.busy);
+    assert_eq!(new.docs[0].raw, "Testleri çalıştır");
+
+    // The history knows it, and gets the answer and the chat.
+    a.tabs.last_mut().unwrap().chat.id = Some("s9".into());
+    let task = a.jobs_follow();
+    send(&mut a, task);
+    let first = a.timed.past.all.last().unwrap().clone();
+    assert_eq!(first["state"], "runs", "{first}");
+    assert!(first["key"].as_str().unwrap().ends_with("s9"));
+    let t = a.tabs.last_mut().unwrap();
+    t.add_doc(crate::app::Doc::new(false, "Hepsi geçti.".into()));
+    t.busy = false;
+    let task = a.jobs_follow();
+    send(&mut a, task);
+    let v = a.timed.past.all.last().unwrap().clone();
+    assert_eq!(
+        (&v["state"], &v["words"]),
+        (&"done".into(), &"Hepsi geçti.".into())
+    );
+    assert!(a.extra.jobs.is_empty());
+    let task = a.update(Act::Past.into());
+    send(&mut a, task);
+    let id = v["id"].as_u64().unwrap();
+    let _ = a.update(Act::Show(id).into());
+    let seen = Screen::new().texts(&a);
+    assert!(seen.iter().any(|t| t == "Hepsi geçti."), "{seen:?}");
+    let _ = a.update(Act::PastGo(id).into());
+    assert!(a.timed.open.is_none() && a.current().chat.id.as_deref() == Some("s9"))
+}
+#[test]
+fn the_other_computer_sends_by_itself_what_was_put_there() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let heard = a.far_tells_back(|v| {
+        let mut order = v["order"].clone();
+        if !order.is_object() {
+            order = serde_json::json!({"id":1,"provider":"codex","text":"Eski iş","at":540,"days":127,"on":true})
+        }
+        serde_json::json!({"orders":[order],"runs":[{"id":5,"provider":"codex","title":"Gece işi",
+            "at":1_700_000_000,"end":1_700_000_090,"state":"done","words":"Her şey yolunda.","session":"s4"}]})
+    });
+    let send = |a: &mut App, act: Act| {
+        let task = a.update(act.into());
+        for msg in crate::testing::answers(task) {
+            if matches!(msg, Msg::Timed(_)) {
+                let _ = a.update(msg);
+            }
+        }
+    };
+    let sees = |a: &App, words: &str| Screen::new().texts(a).iter().any(|t| t.contains(words));
+    send(&mut a, Act::Open);
+    assert!(sees(&a, "Eski iş") && sees(&a, "uzakta kendisi çalışır"));
+    send(&mut a, Act::New);
+    assert!(sees(&a, "Ben bağlı değilken de çalışsın"));
+    let paste = std::sync::Arc::new("Testleri çalıştır".to_owned());
+    let paste = Action::Edit(iced::widget::text_editor::Edit::Paste(paste));
+    send(&mut a, Act::Text(paste));
+    send(&mut a, Act::Edits(true));
+    send(&mut a, Act::Keep);
+    assert!(a.timed.all.is_empty(), "nothing is kept on this computer");
+    let put = heard.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&put["op"], &put["action"]),
+        (&"timed".into(), &"put".into())
+    );
+    assert_eq!(put["order"]["edits"], true);
+    assert!(sees(&a, "Testleri çalıştır"));
+    send(&mut a, Act::Past);
+    send(&mut a, Act::Show(5));
+    assert!(sees(&a, "Gece işi") && sees(&a, "Her şey yolunda."));
+
+    // An older Ortak over there cannot, and the user reads what to do.
+    let mut a = App::new().0;
+    a.far_from("Ofis", std::env::temp_dir(), true);
+    let _ = a.update(Act::New.into());
+    assert!(sees(&a, "uzak bilgisayardaki Huddlemux’u güncelle"))
+}

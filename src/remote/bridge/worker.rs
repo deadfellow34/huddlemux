@@ -1,0 +1,719 @@
+//! One engine and one revision at a time per SSH conversation. The ordinary
+//! HTTPS sink remains deny-only. This sink is reachable only over stdio.
+use super::{
+    BAD, Reply, Root, STALE, ask, branch, commands, files,
+    follow::Watched,
+    random_code, roots,
+    story::{Kept, Steps},
+};
+use crate::{
+    chat::{Chat, Message},
+    engine::Engine,
+    failure::{Failure, Kind},
+    fork,
+    hud::Hud,
+    json::quote,
+    mode::Mode,
+    model::{Provider, safe},
+    refusal,
+    stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink},
+    subscription::summary_told,
+    takeover,
+};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+pub(super) enum Action {
+    /// A message and the files that came for it.
+    Send(String, Vec<PathBuf>),
+    Load,
+    Configure(String, String),
+}
+pub(super) struct Slot {
+    pub chat: Chat,
+    pub record: Option<u64>,
+    pub revision: u64,
+    /// Its log, while a window looks at what a terminal does.
+    pub follow: Option<Watched>,
+    /// The log of a sub-agent, while a window shows what that one does.
+    pub aide: Option<super::aide::Opened>,
+    pub progress: Shared,
+    worker: Option<(mpsc::SyncSender<Job>, thread::JoinHandle<()>)>,
+}
+pub(super) type Shared = Arc<Mutex<State>>;
+struct Job {
+    capacity: Option<u64>,
+    asks: bool,
+    action: Action,
+    chat: Chat,
+    state: Shared,
+    dir: PathBuf,
+    project: String,
+    rights: Rights,
+}
+/// The mode and the plan that go with one message.
+pub(super) type Rights = (Mode, bool);
+/// The word in the answer to hello, and that of a mode for the running answer.
+pub const MODES: &str = "modes";
+/// How long the user has. The client shows the same time.
+const PATIENCE: Duration = Duration::from_secs(120);
+struct Permit {
+    key: u64,
+    token: String,
+    ask: Ask,
+    at: Instant,
+    answer: Option<Answer>,
+}
+impl Permit {
+    fn open(&self) -> bool {
+        self.answer.is_none() && self.at.elapsed() < PATIENCE
+    }
+}
+#[derive(Default)]
+pub(super) struct State {
+    steering: Option<crate::stream::Steering>,
+    serial: u64,
+    direction: Option<String>,
+    /// Another mode that the user picked while the answer runs.
+    picked: Option<Mode>,
+    /// The mode in force, as the assistant has told it. None inside: one without a name here.
+    in_force: Option<Option<Mode>>,
+    pub agents: Vec<crate::agents::Agent>,
+    metrics: crate::remote::metrics::Metrics,
+    /// For a window that wants to see what is in a step.
+    steps: Kept,
+    active: bool,
+    cancelled: bool,
+    pub chat: Option<Chat>,
+    /// How the assistant has named the chat in this turn. The client is told at the end.
+    pub session: Option<String>,
+    text: String,
+    bytes: usize,
+    replay: VecDeque<Message>,
+    failure: Option<Failure>,
+    locked: bool,
+    permits: Vec<Permit>,
+    /// What the user has to know about an answer that did not arrive whole, or about a message
+    /// that did not go out.
+    notice: String,
+    /// The notice says why the turn failed.
+    refused: bool,
+    settings: Settings,
+    /// What the assistant offers, if it said so during this message.
+    commands: Vec<CommandInfo>,
+    /// Where the turn ends in the session.
+    mark: branch::Told,
+}
+fn options(o: &OptionList) -> String {
+    let items = o
+        .items
+        .iter()
+        .take(128)
+        .map(|(id, s)| format!("[{},{}]", quote(id), quote(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"current":{},"items":[{}]}}"#, quote(&o.current), items)
+}
+impl Slot {
+    pub fn new(chat: Chat) -> Self {
+        Self {
+            chat,
+            record: None,
+            revision: 0,
+            follow: None,
+            aide: None,
+            progress: Default::default(),
+            worker: None,
+        }
+    }
+    pub fn matches(&self, c: &Chat) -> bool {
+        self.chat.id == c.id && self.chat.connection == c.connection && self.chat.cwd == c.cwd
+    }
+    pub fn active(&self) -> bool {
+        self.progress.lock().is_ok_and(|s| s.active)
+    }
+    pub fn merge_limits(&self, report: &mut crate::allowance::Dashboard) {
+        if let Ok(state) = self.progress.lock()
+            && let Some(cards) = &state.metrics.limits
+        {
+            report.merge(cards)
+        }
+    }
+    pub fn release(&mut self) {
+        self.worker = None;
+    }
+    pub fn stop(&mut self) {
+        if let Ok(mut s) = self.progress.lock() {
+            s.cancelled = true;
+            s.permits.clear()
+        }
+    }
+    pub(super) fn launch(
+        &mut self,
+        action: Action,
+        root: &Root,
+        capacity: Option<u64>,
+        asks: bool,
+        rights: Rights,
+    ) -> Result<String, String> {
+        let state = Arc::new(Mutex::new(State {
+            active: true,
+            ..State::default()
+        }));
+        let job = Job {
+            capacity,
+            asks,
+            action,
+            chat: self.chat.clone(),
+            state: state.clone(),
+            dir: root.dir.clone(),
+            project: root.id.clone(),
+            rights,
+        };
+        let launch = if let Some((tx, _)) = &self.worker {
+            match tx.try_send(job) {
+                Ok(()) => None,
+                Err(mpsc::TrySendError::Disconnected(j)) => Some(j),
+                Err(mpsc::TrySendError::Full(_)) => return Err(STALE.into()),
+            }
+        } else {
+            Some(job)
+        };
+        if let Some(job) = launch {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(job).map_err(|_| BAD)?;
+            let handle = thread::Builder::new()
+                .name("ortak-ssh".into())
+                .spawn(move || run(rx))
+                .map_err(|_| BAD)?;
+            self.worker = Some((tx, handle));
+        }
+        self.progress = state;
+        self.revision += 1;
+        Ok(format!(r#"{{"revision":{},"active":true}}"#, self.revision))
+    }
+    /// Claude Code changes its mode in the middle of an answer. For an agent it is Ortak
+    /// that says yes to its steps.
+    pub fn pick(&mut self, mode: &str) -> Result<String, String> {
+        let offered = crate::mode::offered(self.chat.connection);
+        let mode = Mode::picked(mode)
+            .filter(|m| offered.contains(m))
+            .ok_or(BAD)?;
+        let mut s = self.progress.lock().map_err(|_| STALE)?;
+        let agent = self.chat.connection.profile().is_some();
+        let able = agent || self.chat.connection.provider() == Provider::Claude;
+        if !s.active || s.cancelled || !able {
+            return Err(STALE.into());
+        }
+        s.picked = Some(mode);
+        Ok("{}".into())
+    }
+    pub fn steer(&mut self, text: &str, serial: u64) -> Result<String, String> {
+        crate::queue::validate(text)?;
+        let mut s = self.progress.lock().map_err(|_| STALE)?;
+        if !s.active
+            || s.cancelled
+            || !s.permits.is_empty()
+            || s.direction.is_some()
+            || s.serial != serial
+            || !matches!(
+                s.steering,
+                Some(crate::stream::Steering::Ready | crate::stream::Steering::Accepted)
+            )
+        {
+            return Err("Etkin tur yönlendirmeye açık değil.".into());
+        }
+        s.serial += 1;
+        s.steering = None;
+        s.direction = Some(text.to_string());
+        Ok("{}".into())
+    }
+    /// What the client says does not count before it fits what it was asked.
+    pub fn answer(&mut self, token: &str, answer: Answer) -> Result<String, String> {
+        let mut s = self.progress.lock().map_err(|_| STALE)?;
+        if !s.active || s.cancelled {
+            return Err(STALE.into());
+        }
+        let mut permits = s.permits.iter_mut();
+        let permit = permits.find(|p| p.token == token && p.open());
+        let permit = permit.ok_or(STALE)?;
+        permit.answer = Some(permit.ask.settle(answer));
+        Ok("{}".into())
+    }
+    /// With `seen` also the steps that have changed since then, with all they hold.
+    pub fn poll(&mut self, offset: usize, seen: Option<(u64, Steps)>) -> Result<String, String> {
+        let s = self.progress.lock().map_err(|_| STALE)?;
+        if let Some(chat) = &s.chat {
+            self.chat = chat.clone()
+        }
+        let (steps, until) = seen.map_or((String::new(), usize::MAX), |(seen, steps)| {
+            s.steps.since(seen, steps)
+        });
+        // At the end all of the text goes: nobody asks for the rest.
+        let end = match s.active {
+            true => until.max(offset).min(s.text.len()),
+            false => s.text.len(),
+        };
+        let reply = Reply {
+            revision: self.revision,
+            active: s.active,
+            delta: s.text.get(offset..end).ok_or(STALE)?.into(),
+            offset: end,
+            messages: if s.active {
+                vec![]
+            } else {
+                s.replay.iter().cloned().collect()
+            },
+            notice: s.notice.clone(),
+            ..Default::default()
+        };
+        let permits = s
+            .permits
+            .iter()
+            .filter(|p| p.open())
+            .map(|p| format!(r#"{{"token":{},{}}}"#, quote(&p.token), ask::write(&p.ask)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let steering = match s.steering {
+            Some(crate::stream::Steering::Ready) => "ready",
+            Some(crate::stream::Steering::Accepted) => "accepted",
+            Some(crate::stream::Steering::Unconfirmed) => "unknown",
+            None => "",
+        };
+        let serial = s.serial;
+        let changed = if s.active {
+            0
+        } else {
+            self.chat.last_diff.as_ref().map_or(0, |p| p.count())
+        };
+        let agents = crate::agents::encode(&s.agents);
+        let mode = s.in_force.map_or(String::new(), |real| {
+            format!(r#""mode":"{}","#, real.map_or("?", Mode::name))
+        });
+        let metrics = s.metrics.fields() + &steps + &mode;
+        // Once is enough, and nobody can use it before.
+        let commands = if s.active {
+            String::new()
+        } else {
+            let refused = if s.refused { r#""refused":true,"# } else { "" };
+            s.mark.fields() + refused + &commands::field(&s.commands)
+        };
+        Ok(format!(
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{metrics}{commands}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            reply.encode(),
+            quote(self.chat.id.as_deref().unwrap_or("")),
+            quote(s.failure.as_ref().map_or("", |f| f.code)),
+            s.failure.as_ref().and_then(|f| f.retry_after).unwrap_or(0),
+            s.failure.as_ref().and_then(|f| f.number).unwrap_or(0),
+            s.locked,
+            options(&s.settings.model),
+            options(&s.settings.effort),
+            options(&s.settings.mode)
+        ))
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some((tx, h)) = self.worker.take() {
+            drop(tx);
+            let start = Instant::now();
+            while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(10))
+            }
+        }
+    }
+}
+struct Output {
+    hud: Hud,
+    progress: Shared,
+    start: Instant,
+    /// The client can show questions and plans, and send more than yes or no.
+    asks: bool,
+}
+impl Sink for Output {
+    fn steering(&mut self, status: crate::stream::Steering) {
+        // Clients of all versions know this from Codex chats only.
+        if self.hud.connection.provider() != Provider::Codex {
+            return;
+        }
+        if let Ok(mut s) = self.progress.lock() {
+            s.steering = Some(status)
+        }
+    }
+    fn take_mode(&mut self) -> Option<Mode> {
+        self.progress.lock().ok()?.picked.take()
+    }
+    fn take_direction(&mut self) -> Option<String> {
+        let mut s = self.progress.lock().ok()?;
+        if s.cancelled || !s.permits.is_empty() {
+            return None;
+        }
+        s.direction.take()
+    }
+    fn state(&mut self) -> &mut Hud {
+        &mut self.hud
+    }
+    fn cancelled(&self) -> bool {
+        !self.progress.lock().is_ok_and(|p| !p.cancelled)
+    }
+    fn session(&mut self, chat: &Chat) {
+        let mut chat = chat.clone();
+        chat.restrain();
+        self.progress.lock().expect("SSH session").chat = Some(chat)
+    }
+    fn push(&mut self, text: &str) {
+        let mut p = self.progress.lock().expect("SSH turn");
+        let text = safe(text);
+        if p.text.len() + text.len() > 1024 * 1024 {
+            p.cancelled = true;
+            p.failure = Some(Failure::of(Kind::Length))
+        } else {
+            p.text.push_str(&text);
+            let length = p.text.len();
+            p.steps.said(length)
+        }
+    }
+    fn refresh(&mut self) {
+        let mut p = self.progress.lock().expect("SSH turn");
+        p.metrics.refresh(&self.hud);
+        p.steps.refresh(&self.hud.progress);
+    }
+    fn event(&mut self, e: Event) {
+        let mut p = self.progress.lock().expect("SSH turn");
+        match e {
+            Event::Agents(rows) => p.agents = rows,
+            Event::Limits(cards) => p.metrics.limits = Some(cards),
+            Event::Failure(f) => p.failure = Some(f),
+            Event::Options(opts, _) => p.settings = *opts,
+            Event::Commands(list) => p.commands = list,
+            Event::Mark(mark) => p.mark.hear(mark),
+            Event::Mode(real) => p.in_force = Some(real),
+            Event::Session(id) => p.session = Some(id),
+            Event::Plan(items) => {
+                p.steps.plan(&items);
+                p.metrics.plan(&items)
+            }
+            // Other windows are told the latest one in the numbers.
+            Event::Remark(text) => p.steps.remark(&text),
+            // Only such a client gives answers that can fail to arrive.
+            Event::Notice(text) if self.asks && known(&text) => p.notice = text,
+            // The diffs of Claude Code go only to a window that asks for them.
+            Event::Tool(t) => {
+                let patch = self.hud.connection.provider() != Provider::Claude;
+                p.steps.step(&t);
+                p.metrics.tool(&t, patch)
+            }
+            Event::History(user, text) => {
+                p.bytes += text.len();
+                // ACP replays carry no message time.
+                p.replay.push_back(Message {
+                    user,
+                    text,
+                    ..Default::default()
+                });
+                while (p.bytes > 256 * 1024 || p.replay.len() > 100)
+                    && let Some(old) = p.replay.pop_front()
+                {
+                    p.bytes -= old.text.len()
+                }
+            }
+            _ => (),
+        }
+    }
+    fn questions(&self) -> bool {
+        self.asks
+    }
+    fn patience(&self) -> Option<Duration> {
+        Some(PATIENCE)
+    }
+    fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
+        let shown = if self.asks {
+            Some(ask.clone())
+        } else {
+            ask::before(ask)
+        };
+        let (Some(ask), Ok(token)) = (shown.filter(Ask::fits), random_code()) else {
+            return Some(Answer::Deny);
+        };
+        if self.cancelled() {
+            return Some(Answer::Deny);
+        }
+        let Ok(mut s) = self.progress.lock() else {
+            return Some(Answer::Deny);
+        };
+        if s.permits.len() >= 8 || s.permits.iter().any(|p| p.key == key) {
+            return Some(Answer::Deny);
+        }
+        s.permits.push(Permit {
+            key,
+            token,
+            ask,
+            at: Instant::now(),
+            answer: None,
+        });
+        None
+    }
+    fn withdraw(&mut self, key: u64) {
+        if let Ok(mut s) = self.progress.lock() {
+            s.permits.retain(|p| p.key != key)
+        }
+    }
+    fn decision(&mut self) -> Option<(u64, Answer)> {
+        let mut s = self.progress.lock().ok()?;
+        let i = s.permits.iter().position(|p| !p.open())?;
+        let p = s.permits.remove(i);
+        let late = s.cancelled || p.at.elapsed() >= PATIENCE;
+        let answer = p.answer.filter(|_| !late).unwrap_or_default();
+        Some((p.key, answer))
+    }
+    fn ask(&mut self, ask: &Ask, alive: &mut dyn FnMut() -> bool) -> Answer {
+        if self.request(0, ask).is_some() {
+            return Answer::Deny;
+        }
+        while !self.cancelled() && alive() {
+            if let Some((0, answer)) = self.decision() {
+                return if alive() && !self.cancelled() {
+                    answer
+                } else {
+                    Answer::Deny
+                };
+            }
+            thread::sleep(Duration::from_millis(25))
+        }
+        self.withdraw(0);
+        Answer::Deny
+    }
+}
+/// What a client is told in words. Anything else is only for whoever sits here.
+fn known(notice: &str) -> bool {
+    refusal::lost(notice) || fork::told(notice) || summary_told(notice)
+}
+fn rx_is_idle(rx: &mpsc::Receiver<Job>, next: &mut Option<Job>) -> bool {
+    match rx.recv_timeout(Duration::from_millis(200)) {
+        Ok(j) => {
+            *next = Some(j);
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => true,
+        Err(_) => false,
+    }
+}
+/// The next message. None after a while without one. Until then the chat goes to whoever
+/// has a message for it.
+fn rest(rx: &mpsc::Receiver<Job>, engine: &mut Engine) -> Option<Job> {
+    let since = Instant::now();
+    loop {
+        match rx.recv_timeout(takeover::LOOK) {
+            Err(mpsc::RecvTimeoutError::Timeout) if since.elapsed().as_secs() < 300 => {
+                engine.hand_over(false);
+            }
+            next => return next.ok(),
+        }
+    }
+}
+fn run(rx: mpsc::Receiver<Job>) {
+    let mut engine = Engine::default();
+    let mut next = None;
+    let mut previous = None;
+    while let Some(job) = next.take().or_else(|| rest(&rx, &mut engine)) {
+        let mut chat = job.chat;
+        (chat.mode, chat.plan) = job.rights;
+        let mut sink = Output {
+            hud: Hud::new(&chat, &Default::default()),
+            progress: job.state.clone(),
+            start: Instant::now(),
+            asks: job.asks,
+        };
+        if let Some((model, ctx, limits)) = previous.take() {
+            let ctx: crate::indicators::Context = ctx;
+            sink.hud.limits = limits;
+            if sink.hud.model == model {
+                sink.hud.context = ctx.used;
+                sink.hud.capacity = ctx.capacity;
+                sink.hud.estimated = ctx.estimated;
+                sink.hud.measured = ctx.at;
+            }
+        }
+        sink.hud.capacity = sink.hud.capacity.or(job.capacity);
+        let result = (|| {
+            if sink.cancelled()
+                || !roots()?
+                    .iter()
+                    .any(|r| r.id == job.project && r.dir == job.dir && r.valid())
+                || chat.cwd.canonicalize().ok() != Some(job.dir)
+            {
+                return Err(STALE.to_owned());
+            }
+            match job.action {
+                Action::Send(text, paths) => {
+                    files::send(&mut engine, &mut chat, (&text, &paths), &mut sink)
+                }
+                Action::Load => {
+                    engine = Engine::default();
+                    engine.open(&mut chat, true, &mut sink)
+                }
+                Action::Configure(k, v) => engine.configure(&mut chat, &k, &v, &mut sink),
+            }
+        })();
+        sink.refresh();
+        previous = Some((
+            sink.hud.model.clone(),
+            sink.hud.snapshot(),
+            sink.hud.limits.clone(),
+        ));
+        let mut s = job.state.lock().expect("SSH result");
+        s.refused = result.as_ref().is_err_and(|why| *why == s.notice);
+        if s.failure.is_none() {
+            if s.cancelled {
+                s.failure = Some(Failure::of(Kind::Cancelled))
+            } else if let Err(e) = result {
+                s.locked = e.starts_with("Oturum kilitli");
+                let kind = if s.text.is_empty() {
+                    Kind::Unknown
+                } else {
+                    Kind::Interrupted
+                };
+                s.failure = Failure::told(&e).or(Some(Failure::of(kind)))
+            }
+        }
+        if let Some(acp) = &engine.local {
+            s.settings = acp.settings.clone()
+        }
+        chat.restrain();
+        s.chat = Some(chat);
+        s.active = false;
+        s.permits.clear();
+        drop(s);
+        while sink.hud.progress.agents.running() {
+            if !rx_is_idle(&rx, &mut next) {
+                break;
+            }
+            if sink.start.elapsed() > Duration::from_secs(300) {
+                sink.hud.progress.agents.disconnected();
+                sink.agents();
+                break;
+            }
+            engine.hand_over(true);
+            if engine.idle(&mut sink.hud) {
+                sink.agents()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod permits;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{connection::Profile, stream::Tool};
+
+    fn output(provider: Provider) -> Output {
+        let chat = Chat::new(provider, None).unwrap();
+        Output {
+            hud: Hud::new(&chat, &Default::default()),
+            progress: Shared::default(),
+            start: Instant::now(),
+            asks: true,
+        }
+    }
+    fn wire(provider: Provider, kind: &str) -> String {
+        let mut out = output(provider);
+        out.refresh();
+        out.event(Event::Tool(Tool {
+            id: "a".into(),
+            kind: kind.into(),
+            status: "Tamamlandı".into(),
+            patch: "YAMA".into(),
+            input: "GİRDİ".into(),
+            output: "ÇIKTI".into(),
+            reason: "NEDEN".into(),
+            ..Default::default()
+        }));
+        out.progress.lock().unwrap().metrics.fields()
+    }
+
+    #[test]
+    fn an_ssh_host_sends_the_diffs_it_always_sent_and_no_local_text() {
+        for (provider, kind, patch) in [
+            (Provider::Codex, "fileChange", true),
+            (Provider::Acp(Profile::Antigravity), "edit", true),
+            (Provider::Claude, "Edit", false),
+            (Provider::Claude, "Araç", false),
+        ] {
+            let wire = wire(provider, kind);
+            assert!(wire.contains(&format!(r#""kind":"{kind}""#)), "{wire}");
+            assert_eq!(wire.contains("YAMA"), patch, "{wire}");
+            for local in ["GİRDİ", "ÇIKTI", "NEDEN"] {
+                assert!(!wire.contains(local), "{local}: {wire}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_asks_gets_the_whole_step_once() {
+        let mut out = output(Provider::Claude);
+        out.hud.progress.summary = "Neden = bu".into();
+        out.refresh();
+        out.event(Event::Tool(Tool {
+            id: "a".into(),
+            kind: "Edit".into(),
+            status: "Tamamlandı".into(),
+            patch: "YAMA".into(),
+            input: "GİRDİ".into(),
+            output: "ÇIKTI".into(),
+            ..Default::default()
+        }));
+        out.event(Event::Remark("Şimdi derliyorum.".into()));
+        out.event(Event::Plan(vec!["Bekliyor · TOKEN=abc ile dene".into()]));
+        let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
+        slot.progress = out.progress.clone();
+        let plain = slot.poll(0, None).unwrap();
+        let held = [
+            "Neden = bu",
+            "YAMA",
+            "GİRDİ",
+            "ÇIKTI",
+            "Şimdi derliyorum.",
+            "TOKEN=abc",
+            "\"told\"",
+        ];
+        assert!(held.iter().all(|w| !plain.contains(w)), "{plain}");
+        let whole = slot.poll(0, Some((0, Steps::Full))).unwrap();
+        assert!(held.iter().all(|w| whole.contains(w)), "{whole}");
+        let v = crate::json::parse(whole.as_bytes()).unwrap();
+        assert!(v["entries"].items()[0]["thought"].exists());
+        let told = v["told"].number().unwrap();
+        let next = slot.poll(0, Some((told, Steps::Short))).unwrap();
+        assert!(next.contains(r#""entries":[],"told":4,"left":false,"#));
+        assert!(held[..6].iter().all(|w| !next.contains(w)), "{next}");
+    }
+
+    #[test]
+    fn a_client_steers_codex_only_and_picks_a_mode_for_claude_only() {
+        for provider in [Provider::Codex, Provider::Claude] {
+            let mut out = output(provider);
+            out.steering(crate::stream::Steering::Ready);
+            let told = out.progress.lock().unwrap().steering.is_some();
+            assert_eq!(told, provider == Provider::Codex);
+            assert_eq!(out.take_mode(), None);
+            let mut slot = Slot::new(Chat::new(provider, None).unwrap());
+            slot.progress = out.progress.clone();
+            assert!(slot.pick("ask").is_err(), "nothing runs");
+            out.progress.lock().unwrap().active = true;
+            assert!(slot.pick("bypassPermissions").is_err());
+            let picks = slot.pick("ask").is_ok();
+            assert_eq!(picks, provider == Provider::Claude);
+            assert_eq!(out.take_mode(), picks.then_some(Mode::Ask));
+            assert_eq!(out.take_mode(), None);
+            assert!(!slot.poll(0, None).unwrap().contains(r#""mode":""#));
+            out.event(Event::Mode(None));
+            assert!(slot.poll(0, None).unwrap().contains(r#""mode":"?""#));
+        }
+    }
+}

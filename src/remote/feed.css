@@ -1,0 +1,290 @@
+/* The messages of a chat in both pages. The colours come from look.css. */
+.feed {
+  position: relative;
+  overflow-anchor: none;
+}
+.feed > .column {
+  max-width: var(--column);
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 20px max(16px, env(safe-area-inset-right)) 24px max(16px, env(safe-area-inset-left));
+}
+/* Words in the middle of a chat without messages. */
+.bare {
+  position: absolute;
+  inset: 0;
+}
+.bare:empty {
+  display: none;
+}
+.feed .press {
+  display: flex;
+  margin: 0 auto 20px;
+}
+.feed .column > .quiet {
+  margin-bottom: 20px;
+  text-align: center;
+}
+article + article {
+  margin-top: 28px;
+}
+.line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.bubble {
+  min-width: 0;
+  max-width: 85%;
+  padding: 11px 17px;
+  border-radius: 18px;
+  background: var(--active);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 -8px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.more > .sign {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.foot {
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+:is(.line, .foot, figcaption) > .tool > .sign {
+  width: 1rem;
+  height: 1rem;
+}
+.mine > .foot {
+  justify-content: flex-end;
+  padding: 4px 6px 0;
+}
+.answer > .foot {
+  min-height: 44px;
+  margin: 2px 0 -12px;
+}
+/* The sign, not the target around it, stands at the edge of the text. */
+.foot > .tool:first-child {
+  margin-left: -14px;
+}
+@media (hover: hover) {
+  .line > .tool,
+  .foot > .tool {
+    opacity: 0;
+  }
+  article:hover .tool,
+  article:focus-within .tool {
+    opacity: 1;
+  }
+}
+/* What an assistant thought is one quiet line until it is opened. */
+.think > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 44px;
+  margin: -8px 0 0;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 0.875rem;
+  list-style: none;
+  cursor: pointer;
+}
+.think > summary::-webkit-details-marker {
+  display: none;
+}
+.think > summary > .sign {
+  width: 1rem;
+  height: 1rem;
+}
+.think .who {
+  color: var(--muted);
+}
+.live .think .who {
+  color: var(--who);
+}
+.think > summary > .turn {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.think[open] > summary > .turn {
+  rotate: 180deg;
+}
+.aside {
+  margin: 0 0 16px 7px;
+  padding-left: 16px;
+  border-left: 2px solid var(--edge);
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+.unthinking .think:not(.recap) {
+  display: none;
+}
+.ending:not(:empty) {
+  margin-top: 12px;
+}
+
+/* An answer is plain prose. */
+.plain {
+  white-space: pre-wrap;
+}
+:is(.body, .aside, .body li, .aside li, blockquote, .task > div) > * + * {
+  margin-top: 12px;
+}
+:is(.body, .aside) p {
+  white-space: pre-line;
+}
+:is(.body, .aside) > * + :is(h3, h4, h5, h6) {
+  margin-top: 22px;
+}
+:is(.body, .aside) :is(h3, h4, h5, h6) {
+  font-size: 1rem;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.body h3 {
+  font-size: 1.375rem;
+}
+.body h4 {
+  font-size: 1.1875rem;
+}
+.body h5 {
+  font-size: 1.0625rem;
+}
+:is(.body, .aside) > :is(h3, h4, h5, h6) + * {
+  margin-top: 7px;
+}
+strong,
+th {
+  font-weight: 650;
+}
+code {
+  font-family: var(--mono);
+}
+:is(p, li, td, th, h3, h4, h5, h6, .aside) code:not(pre code) {
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-size: 0.875em;
+  white-space: pre-wrap;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+:is(.body, .aside) :is(ul, ol) {
+  padding-left: 1.625rem;
+  list-style: disc;
+}
+:is(.body, .aside) ol {
+  padding-left: 2.125rem;
+  list-style: decimal;
+}
+:is(.body, .aside) li::marker {
+  color: var(--muted);
+}
+:is(.body, .aside) li + li {
+  margin-top: 5px;
+}
+:is(.body, .aside) li > :is(ul, ol) {
+  margin-top: 5px;
+}
+.task {
+  position: relative;
+  list-style: none;
+}
+.task > .sign {
+  position: absolute;
+  top: 0.25rem;
+  left: -1.625rem;
+  color: var(--muted);
+}
+.task.done > .sign {
+  color: var(--success);
+}
+blockquote {
+  padding-left: 14px;
+  border-left: 2px solid var(--strong);
+}
+hr {
+  height: 1px;
+  margin: 20px 0;
+  border: 0;
+  background: var(--edge);
+}
+.wide {
+  overflow-x: auto;
+  scrollbar-color: var(--strong) transparent;
+  scrollbar-width: thin;
+}
+.code {
+  border-radius: 10px;
+  background: var(--sunken);
+}
+.code > figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding-left: 16px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.code > pre {
+  margin: 0;
+  padding: 0 16px 14px;
+  border-radius: 0 0 10px 10px;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+.table {
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+table {
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+}
+td,
+th {
+  min-width: 5rem;
+  max-width: 20rem;
+  padding: 8px 12px;
+  overflow-wrap: break-word;
+  text-align: left;
+  vertical-align: top;
+}
+tbody tr {
+  border-top: 1px solid var(--edge);
+}
+.right {
+  text-align: right;
+}
+.middle:is(td, th) {
+  text-align: center;
+}
+
+@media (min-width: 60rem) {
+  .bubble {
+    max-width: 78%;
+  }
+}
+@media (forced-colors: active) {
+  .bubble,
+  .code {
+    border: 1px solid;
+  }
+}

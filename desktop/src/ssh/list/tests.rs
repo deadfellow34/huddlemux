@@ -1,0 +1,358 @@
+use super::*;
+use crate::{
+    app::{App, Doc},
+    ssh::chats::Want,
+    testing::Window,
+};
+
+const NOW: i64 = 60;
+fn app() -> App {
+    let mut a = App::new().0;
+    a.left = true;
+    a.ssh_saved();
+    a.far("Ofis", "/srv/proje".into());
+    a.page = Page::Chat;
+    a
+}
+fn listed(key: u64, session: &str, title: &str) -> Value {
+    json!({"key":key,"provider":"claude","session":session,"title":title,"model":"","terminal":""})
+}
+fn told(rows: &[(&str, &str, i64)]) -> Value {
+    let now = time::now();
+    let rows = rows.iter().map(|(project, id, age)| {
+        json!({"project":project,"session":id,"provider":"claude","title":format!("Sohbet {id}"),
+            "model":"","last":now - age,"terminal":false})
+    });
+    let dir = |id: &str| json!({"id":id,"dir":format!("/home/deniz/{id}")});
+    json!({"projects":[dir("proje"), dir("not"), dir("kargo")],"rows":rows.collect::<Vec<_>>()})
+}
+/// The same rows as the project itself lists them.
+fn lists(a: &mut App, rows: &[(u64, &str)]) {
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let rows = rows
+        .iter()
+        .map(|(key, id)| listed(*key, id, &format!("Sohbet {id}")));
+    a.ssh.links.get_mut(&space).unwrap().rows = rows.collect();
+}
+fn host() -> Value {
+    json!({"version":"0.13.0","features":["chats"]})
+}
+/// The names of the folders and the chats from top to bottom.
+fn order(a: &App) -> Vec<String> {
+    let shelves = a.shelves().into_iter();
+    let names = |s: Shelf| std::iter::once(s.name).chain(s.chats.into_iter().map(|f| f.title));
+    shelves.flat_map(names).collect()
+}
+fn full() -> App {
+    let mut a = app();
+    lists(&mut a, &[(1, "p1"), (2, "p2"), (3, "p3")]);
+    let rows = [
+        ("kargo", "k1", NOW),
+        ("proje", "p1", 2 * NOW),
+        ("not", "n1", 3 * NOW),
+        ("proje", "p2", 4 * NOW),
+        ("kargo", "k2", 5 * NOW),
+        ("proje", "p3", 6 * NOW),
+    ];
+    a.far_tells(host(), Some(told(&rows)));
+    a
+}
+const FULL: [&str; 9] = [
+    "kargo",
+    "Sohbet k1",
+    "Sohbet k2",
+    "magaza",
+    "Sohbet p1",
+    "Sohbet p2",
+    "Sohbet p3",
+    "not",
+    "Sohbet n1",
+];
+
+#[test]
+fn a_press_on_a_chat_moves_no_row() {
+    let mut a = full();
+    assert_eq!(order(&a), FULL);
+    // The oldest ones of the open project, one after the other.
+    for key in [3, 2, 3] {
+        let _ = a.ssh_event(Ui::Open(key));
+        assert_eq!(order(&a), FULL, "{key}");
+        let far = a.ssh_chats().into_iter().find(|far| far.current).unwrap();
+        assert_eq!(far.title, format!("Sohbet p{key}"));
+        // Its history has come, with the day of every message.
+        let mut doc = Doc::new(true, "Eski soru".into());
+        doc.at = Some(time::now() - 6 * NOW + 3);
+        a.tab().add_doc(doc);
+        assert_eq!(order(&a), FULL, "{key}");
+    }
+    // One of another folder brings its project along.
+    let want = Want {
+        project: "not".into(),
+        conn: Connection::Claude,
+        session: "n1".into(),
+    };
+    let _ = a.chats_event(Event::Open(want));
+    let dir = "/home/deniz/not";
+    let hello = json!({"projects":[{"id":"not","dir":dir}],"features":["chats"]});
+    let data = json!({"dir":dir,"providers":[],"list":{"sessions":[listed(1, "n1", "Sohbet n1")]}});
+    let pipe = Pipe::to(|_| Err("Yok.".into()));
+    let _ = a.chats_event(Event::Arrived(a.ssh.generation, Ok((pipe, hello, data))));
+    assert_eq!(a.ssh_link().unwrap().root, "not");
+    let now = order(&a);
+    let after: Vec<_> = now.iter().map(|w| w.replace("proje", "magaza")).collect();
+    assert_eq!(after, FULL);
+    assert!(a.ssh_chats()[0].current);
+    // The list on the screen is this one, with its times.
+    let texts = Window::of(iced::Size::new(1200., 900.)).texts(&a);
+    let at = |words: &str| texts.iter().rposition(|t| t == words);
+    assert!(at("Sohbet k2") < at("Sohbet p1") && at("Sohbet p3") < at("not"));
+}
+#[test]
+fn a_message_brings_its_chat_and_its_folder_to_the_top() {
+    let mut a = full();
+    let _ = a.ssh_event(Ui::Open(2));
+    a.tab().turn += 1;
+    let mut doc = Doc::new(true, "Yeni soru".into());
+    doc.at = Some(time::now() + 1);
+    a.tab().add_doc(doc);
+    let first = ["magaza", "Sohbet p2", "Sohbet p1", "Sohbet p3", "kargo"];
+    assert_eq!(order(&a)[..5], first);
+    // From then on the computer says when it was used.
+    let rows = [
+        ("kargo", "k1", 0),
+        ("proje", "p2", 5),
+        ("proje", "p1", 2 * NOW),
+    ];
+    a.ssh.chats.of.values_mut().for_each(|o| o.at = 0);
+    a.far_tells(host(), Some(told(&rows)));
+    a.ssh.chats.of.values_mut().for_each(|o| o.at += 9);
+    let first = ["kargo", "Sohbet k1", "magaza", "Sohbet p2", "Sohbet p1"];
+    assert_eq!(order(&a)[..5], first);
+}
+#[test]
+fn what_an_agent_writes_over_there_moves_the_list_too() {
+    let mut a = full();
+    let mut rows = told(&[("not", "n1", 1), ("kargo", "k1", NOW), ("not", "n2", NOW)]);
+    rows["rows"][0]["runs"] = true.into();
+    a.far_tells(host(), Some(rows.clone()));
+    assert_eq!(order(&a)[..2], ["not", "Sohbet n1"]);
+    let mut w = Window::of(iced::Size::new(1200., 900.));
+    let says = |w: &mut Window, a: &App, words: &str| w.texts(a).iter().any(|t| t == words);
+    assert!(says(&mut w, &a, "Çalışıyor") && !says(&mut w, &a, "Yanıt hazır"));
+    // The answer is there, and nobody has seen it. A chat that is new says so too.
+    rows["rows"][0]["runs"] = false.into();
+    rows["rows"][0]["answered"] = time::now().into();
+    a.far_tells(host(), Some(rows));
+    assert!(!says(&mut w, &a, "Çalışıyor") && says(&mut w, &a, "Yanıt hazır"));
+}
+#[test]
+fn an_answer_from_before_the_first_look_is_no_news() {
+    let mut a = app();
+    let mut rows = told(&[("not", "n1", 1)]);
+    rows["rows"][0]["answered"] = (time::now() - 1).into();
+    a.far_tells(host(), Some(rows));
+    assert!(a.ssh_others().iter().all(|(_, far)| !far.news));
+}
+#[test]
+fn an_older_host_keeps_its_own_order() {
+    let mut a = app();
+    lists(&mut a, &[(1, "p1"), (2, "p2"), (3, "p3")]);
+    a.far_tells(json!({"version":"0.9.2"}), None);
+    let same = ["magaza", "Sohbet p1", "Sohbet p2", "Sohbet p3"];
+    assert_eq!(order(&a), same);
+    let _ = a.ssh_event(Ui::Open(3));
+    assert_eq!(order(&a), same);
+    a.tab().turn += 1;
+    a.tab().add_doc(Doc::new(true, "Yeni soru".into()));
+    assert_eq!(order(&a)[..2], ["magaza", "Sohbet p3"]);
+}
+#[test]
+fn folders_of_the_same_name_are_told_apart() {
+    let dirs = ["/ev/bir/web", r"C:\Isler\web", "/ev/notlar", "/web"];
+    let mut all = Vec::new();
+    for dir in dirs {
+        shelf(&mut all, dir, dir);
+    }
+    name(&mut all);
+    let names: Vec<_> = all.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["web · bir", "web · Isler", "notlar", "web"]);
+}
+#[test]
+fn the_list_is_asked_for_again_while_nothing_else_is() {
+    let mut a = full();
+    let asked = |a: &App| a.ssh.chats.of.values().next().unwrap().asked;
+    let before = asked(&a);
+    let _ = a.ssh_look_again();
+    assert_eq!(asked(&a), before, "it has just answered");
+    let long = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .unwrap();
+    let old = |a: &mut App| {
+        let all = a.ssh.chats.of.values_mut();
+        all.for_each(|o| o.since = Some(long))
+    };
+    old(&mut a);
+    let busy = a.ssh_link().unwrap().pipe.clone();
+    let _ = a.ssh_look_again();
+    assert_eq!(asked(&a), before, "somebody waits for an answer");
+    drop(busy);
+    // With each pulse, and before a chat that is followed takes the line.
+    let _ = a.ssh_pulse();
+    assert_eq!(asked(&a), before + 1);
+    old(&mut a);
+    let _ = a.ssh_look_again();
+    assert_eq!(asked(&a), before + 1, "this one is not answered yet");
+}
+#[test]
+fn a_chat_there_gets_a_folder_and_a_label_and_stands_beside_another() {
+    use crate::{labels, pair};
+    let mut a = full();
+    let far = a.ssh_chats().into_iter().find(|far| far.session == "p2");
+    let far = far.unwrap();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = note_key(&space, far.conn, &far.session);
+    assert!(key.as_ref().unwrap().starts_with("deniz@ofis"));
+    let chosen = Chosen {
+        open: far.msg,
+        title: "Eski".into(),
+        last: 0,
+        session: far.session,
+        key: key.clone(),
+    };
+    let _ = a.update(message(Ui::Menu(Arc::new(chosen), 200)));
+    let seen = Window::new().texts(&a);
+    for words in ["Yanda aç", "Klasör ve etiket…"] {
+        assert!(seen.iter().any(|t| t == words), "{words}: {seen:?}")
+    }
+    let _ = a.update(labels::Act::Key(key.clone().unwrap()).into());
+    let _ = a.update(labels::Act::Folder("Acil".into()).into());
+    let _ = a.update(labels::Act::Tint(1).into());
+    let _ = a.update(labels::Act::Keep.into());
+    assert_eq!(a.notes.tint(&key.unwrap()), 1);
+    let seen = Window::new().texts(&a);
+    let at = |words: &str| seen.iter().position(|t| t == words).expect(words);
+    assert_eq!(at("Sohbet p2"), at("Acil") + 1);
+
+    a.tab().add_doc(Doc::new(true, "İlk sohbet".into()));
+    let first = a.current().id;
+    let _ = a.update(pair::Act::Far(message(Ui::Open(2)).into(), "p2".into()).into());
+    assert_eq!(a.current().id, first);
+    let other = a
+        .tabs
+        .iter()
+        .find(|t| t.id != first && t.chat.id.as_deref() == Some("p2"));
+    assert!(other.is_some() && a.panel_shows(crate::panel::Tab::Pair));
+}
+
+#[test]
+fn a_chat_over_there_gets_a_name_and_is_put_away() {
+    use crate::sidebar::act::Act;
+    let mut a = full();
+    a.left = true;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = note_key(&space, Connection::Claude, "k2").unwrap();
+    let _ = a.update(Act::NameFar(key.clone(), "Sohbet k2".into()).into());
+    let _ = a.update(Act::Typed("Kargo planı".into()).into());
+    let _ = a.update(Act::Named.into());
+    assert!(order(&a).contains(&"Kargo planı".into()));
+    let sees = |a: &App, what: &str| Window::new().texts(a).iter().any(|t| t == what);
+    assert!(sees(&a, "Kargo planı"));
+    let _ = a.update(Act::AwayFar(key.clone()).into());
+    assert!(!sees(&a, "Kargo planı") && sees(&a, "Arşiv"));
+    let _ = a.update(Act::Shelf.into());
+    assert!(sees(&a, "Kargo planı"));
+    let _ = a.update(Act::BringBack(key).into());
+    assert!(!sees(&a, "Arşiv"));
+    // The open one gets its name from the header, and keeps it when the host tells its own.
+    let _ = a.ssh_event(Ui::Open(1));
+    a.tab().chat.id = Some("p1".into());
+    let _ = a.update(Act::NameThis.into());
+    let _ = a.update(Act::Typed("Mağaza".into()).into());
+    let _ = a.update(Act::Named.into());
+    a.tab().title = "Sohbet p1".into();
+    let _ = a.update(Msg::Ssh(Arc::new(Ui::Moved)));
+    assert_eq!(a.current().title, "Mağaza");
+}
+
+fn marks_at(a: &mut App) -> Arc<std::sync::Mutex<Vec<Value>>> {
+    let heard = a.far_hears();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.features.push(huddlemux_core::marks::FEATURE.into());
+    heard
+}
+fn lines(a: &App) -> Vec<String> {
+    Window::of(iced::Size::new(1200., 900.)).texts(a)
+}
+
+#[test]
+fn a_pin_and_the_archive_are_kept_by_the_other_computer() {
+    use crate::{sidebar::act::Act, testing::answers};
+    let mut a = full();
+    let heard = marks_at(&mut a);
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = |id: &str| note_key(&space, Connection::Claude, id).unwrap();
+    let run = |a: &mut App, act: Act| {
+        let task = a.update(act.into());
+        drop(answers(task));
+        std::mem::take(&mut *heard.lock().unwrap())
+    };
+    let asks = |heard: Vec<Value>| -> Vec<Value> {
+        heard.into_iter().filter(|v| v["op"] == "mark").collect()
+    };
+    let told = asks(run(&mut a, Act::Pin(key("n1"))));
+    assert_eq!(
+        told,
+        [json!({"op":"mark","provider":"claude","session":"n1","pin":true})]
+    );
+    // It stands on top at once, and nothing of it stays with this window.
+    let seen = lines(&a);
+    let at = |words: &str| seen.iter().position(|t| t == words);
+    assert_eq!(at("Sohbet n1"), at("Sabitlenenler").map(|i| i + 1));
+    assert!(a.prefs.pinned.is_empty() && at("Sohbet n1") < at("kargo"));
+    let told = asks(run(&mut a, Act::AwayFar(key("k2"))));
+    assert_eq!(told[0]["away"], true);
+    assert!(!a.notes.away(&key("k2"), 0) && !lines(&a).iter().any(|t| t == "Sohbet k2"));
+    assert!(lines(&a).iter().any(|t| t == "Arşiv"));
+    let told = asks(run(&mut a, Act::BringBack(key("k2"))));
+    assert_eq!(told[0]["away"], false);
+    let told = asks(run(&mut a, Act::Pin(key("n1"))));
+    assert_eq!(told[0]["pin"], false);
+    assert_eq!(order(&a), FULL);
+    assert!(!lines(&a).iter().any(|t| t == "Sabitlenenler"));
+
+    // What the phone pinned and put away there is seen here with the next list.
+    let mut rows = told_marks();
+    rows["rows"][4]["pin"] = json!(true);
+    rows["rows"][0]["away"] = json!(true);
+    a.far_tells(host(), Some(rows));
+    let seen = lines(&a);
+    let at = |words: &str| seen.iter().position(|t| t == words);
+    assert_eq!(at("Sohbet k2"), at("Sabitlenenler").map(|i| i + 1));
+    assert!(at("Sohbet k1").is_none());
+}
+fn told_marks() -> Value {
+    told(&[
+        ("kargo", "k1", NOW),
+        ("proje", "p1", 2 * NOW),
+        ("not", "n1", 3 * NOW),
+        ("proje", "p2", 4 * NOW),
+        ("kargo", "k2", 5 * NOW),
+    ])
+}
+
+#[test]
+fn an_older_computer_leaves_pins_and_archive_to_this_window() {
+    use crate::{sidebar::act::Act, testing::answers};
+    let mut a = full();
+    let heard = a.far_hears();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = note_key(&space, Connection::Claude, "n1").unwrap();
+    let task = a.update(Act::Pin(key.clone()).into());
+    drop(answers(task));
+    assert!(heard.lock().unwrap().iter().all(|v| v["op"] != "mark"));
+    assert_eq!(a.prefs.pinned, std::slice::from_ref(&key));
+    assert!(lines(&a).iter().any(|t| t == "Sabitlenenler"));
+    let _ = a.update(Act::Pin(key).into());
+    assert!(a.prefs.pinned.is_empty() && order(&a) == FULL);
+}

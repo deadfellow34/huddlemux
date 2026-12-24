@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<!-- Two that hold each other and make one O: "ortak" is Turkish for partner. -->
+<defs>
+ <linearGradient id="tile" x1=".15" y1="0" x2=".75" y2="1">
+  <stop offset="0" stop-color="#28867c"/><stop offset="1" stop-color="#0d3743"/>
+ </linearGradient>
+ <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset=".45" stop-color="#fff" stop-opacity=".06"/><stop offset="1" stop-color="#fff" stop-opacity=".1"/>
+ </linearGradient>
+ <linearGradient id="one" gradientUnits="userSpaceOnUse" x1="244" y1="0" x2="780" y2="0">
+  <stop offset="0" stop-color="#e6c596"/><stop offset=".62" stop-color="#fffaf0"/>
+ </linearGradient>
+ <linearGradient id="other" gradientUnits="userSpaceOnUse" x1="780" y1="0" x2="244" y2="0">
+  <stop offset="0" stop-color="#d04d1f"/><stop offset="1" stop-color="#ffb86d"/>
+ </linearGradient>
+ <radialGradient id="below-one" gradientUnits="userSpaceOnUse" cx="780" cy="512" r="139">
+  <stop offset="0.540" stop-color="#04161c" stop-opacity=".62"/><stop offset=".78" stop-color="#04161c" stop-opacity=".2"/><stop offset="1" stop-color="#04161c" stop-opacity="0"/>
+ </radialGradient>
+ <radialGradient id="below-other" gradientUnits="userSpaceOnUse" cx="244" cy="512" r="139">
+  <stop offset="0.540" stop-color="#04161c" stop-opacity=".62"/><stop offset=".78" stop-color="#04161c" stop-opacity=".2"/><stop offset="1" stop-color="#04161c" stop-opacity="0"/>
+ </radialGradient>
+ <radialGradient id="under">
+  <stop offset="0.104" stop-color="#04161c" stop-opacity="0"/><stop offset="0.516" stop-color="#04161c" stop-opacity=".5"/>
+  <stop offset="0.758" stop-color="#04161c" stop-opacity=".5"/><stop offset="0.869" stop-color="#04161c" stop-opacity=".17"/><stop offset="1" stop-color="#04161c" stop-opacity="0"/>
+ </radialGradient>
+ <clipPath id="band"><path d="M169 512a343 343 0 0 1 686 0a343 343 0 0 1 -686 0ZM319 512a193 193 0 0 0 386 0a193 193 0 0 0 -386 0Z"/></clipPath>
+ <clipPath id="near"><path d="M0 0H512V1024H0Z"/></clipPath>
+</defs>
+<path d="M352 40H672C900 40 984 124 984 352V672C984 900 900 984 672 984H352C124 984 40 900 40 672V352C40 124 124 40 352 40Z" fill="url(#tile)"/>
+<path d="M352 45H672C896 45 979 128 979 352V672C979 896 896 979 672 979H352C128 979 45 896 45 672V352C45 128 128 45 352 45Z" fill="none" stroke="url(#edge)" stroke-width="10"/>
+<circle cx="512" cy="536" r="413" fill="url(#under)"/>
+<g transform="rotate(-56 512 512)" fill="none" stroke-width="150" stroke-linecap="round">
+ <path d="M780 512A268 268 0 0 1 244 512" stroke="url(#other)"/>
+ <g clip-path="url(#band)"><circle cx="780" cy="512" r="139" fill="url(#below-one)" stroke="none"/></g>
+ <path d="M244 512A268 268 0 0 1 780 512" stroke="url(#one)"/>
+ <g clip-path="url(#band)"><circle cx="244" cy="512" r="139" fill="url(#below-other)" stroke="none"/></g>
+ <path d="M780 512A268 268 0 0 1 244 512" stroke="url(#other)" clip-path="url(#near)"/>
+</g>
+</svg>

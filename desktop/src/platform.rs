@@ -1,0 +1,936 @@
+pub(crate) mod many;
+use crate::{alert::Level, composer::usual::Usual, preferences::ZOOMS};
+use huddlemux_core::{
+    connection::Connection,
+    http::Transport,
+    json::{self, quote},
+    model::Provider,
+    progress::Detail,
+    system,
+};
+use std::{
+    env,
+    path::{MAIN_SEPARATOR, Path, PathBuf},
+};
+#[derive(Clone, Debug)]
+pub struct Prefs {
+    /// The panel stands beside the chat, until somebody closes it.
+    pub aside: bool,
+    pub recent: Vec<PathBuf>,
+    /// Commands the user kept for a project: its folder and what was typed.
+    pub commands: Vec<(String, String)>,
+    /// The command that makes a new copy of a project ready.
+    pub setup: Vec<(PathBuf, String)>,
+    pub subagents: bool,
+    pub warn_low: bool,
+    /// How much may be spent before somebody hears of it.
+    pub cap: crate::cap::Cap,
+    pub gauges: u8,
+    pub summary: bool,
+    hidden_summaries: Vec<Provider>,
+    pub expand: bool,
+    pub collapse: bool,
+    pub steps: bool,
+    /// Message clocks, day headings and turn lengths in the chat.
+    pub clock: bool,
+    pub detail: Detail,
+    pub dir: PathBuf,
+    pub theme: u8,
+    /// The dark and the light one that the system, or a change of the mode, leads to.
+    pub night: u8,
+    pub day: u8,
+    /// Colours of the user, for the dark and for the light half.
+    pub paint: [crate::theme::Paint; 2],
+    /// Size of the interface, in percent.
+    pub zoom: u16,
+    pub font: u16,
+    pub left: f32,
+    pub right: f32,
+    /// Width of the panel when it shows lines; 0 until somebody draws it.
+    pub beside: f32,
+    /// Old and new lines of a file stand beside each other.
+    pub split: bool,
+    /// What the panel shows.
+    pub tab: crate::panel::Tab,
+    pub bottom: f32,
+    pub pinned: Vec<String>,
+    /// The only project the sidebar lists; None lists all of them.
+    pub scope: Option<PathBuf>,
+    /// The list stands by project, not by time.
+    pub grouped: bool,
+    /// The faces for text and for code; empty for the ones of the system.
+    pub face: String,
+    pub code_face: String,
+    /// One of [`crate::theme::ACCENTS`].
+    pub accent: u8,
+    /// Projects whose chats are folded there.
+    pub folded: Vec<PathBuf>,
+    /// Folders of the user that are closed there.
+    pub closed: Vec<String>,
+    /// The id of the editor that opens projects; empty for the first one.
+    pub editor: String,
+    /// What reaches the notifications of the system.
+    pub alerts: Level,
+    /// The next run starts with the chats and the drafts of this one (keep.rs).
+    pub resume: bool,
+    /// What a new chat starts with.
+    pub usual: Usual,
+    /// A new chat begins in a copy of its project.
+    pub apart: bool,
+    /// Menus and dialogs slide into their place.
+    pub motion: bool,
+    /// The computer does not go to sleep while something runs.
+    pub awake: bool,
+    /// Enter sends a message. Otherwise it begins a new line, and Ctrl+Enter sends.
+    pub enter: bool,
+    /// The language of the window.
+    pub language: crate::lang::Language,
+    /// An assistant reads the changes before they become a commit.
+    pub checks: bool,
+    /// A line over the message box offers a cheaper model for light work.
+    pub cheaper: bool,
+    /// What is sent during an answer goes into it. Otherwise it waits.
+    pub direct: bool,
+    /// What Ortak does outside its window (shell/wishes.rs).
+    pub outside: crate::shell::Outside,
+    /// Keys that the user gave to commands.
+    pub keys: crate::shortcuts::Own,
+    /// Copies of projects, each with the folder it stands for. The last one is the newest.
+    pub copies: Vec<(PathBuf, PathBuf)>,
+    /// Projects in no repository, each with the one below it that the user looks at.
+    pub nested: Vec<(String, String)>,
+    /// Local files that new copies of a project get, as the user picked them.
+    pub along: Vec<(PathBuf, Vec<String>)>,
+    /// What stands in the file as far as this window knows (many.rs).
+    seen: Option<serde_json::Map<String, serde_json::Value>>,
+}
+/// So many folded projects are remembered.
+pub const FOLDED: usize = 200;
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            aside: true,
+            recent: Vec::new(),
+            commands: Vec::new(),
+            setup: Vec::new(),
+            nested: Vec::new(),
+            along: Vec::new(),
+            summary: true,
+            subagents: true,
+            warn_low: true,
+            cap: Default::default(),
+            gauges: 0,
+            hidden_summaries: Vec::new(),
+            expand: true,
+            collapse: true,
+            steps: true,
+            clock: true,
+            motion: true,
+            awake: true,
+            enter: true,
+            language: Default::default(),
+            checks: false,
+            cheaper: true,
+            direct: false,
+            detail: Default::default(),
+            dir: PathBuf::new(),
+            theme: 0,
+            night: 1,
+            day: 2,
+            paint: Default::default(),
+            zoom: 100,
+            font: 16,
+            left: 256.,
+            right: 340.,
+            beside: 0.,
+            split: false,
+            tab: Default::default(),
+            bottom: 248.,
+            pinned: vec![],
+            scope: None,
+            grouped: false,
+            face: String::new(),
+            code_face: String::new(),
+            accent: 0,
+            folded: Vec::new(),
+            closed: Vec::new(),
+            editor: String::new(),
+            alerts: Level::default(),
+            resume: true,
+            usual: Usual::default(),
+            apart: false,
+            outside: Default::default(),
+            keys: Default::default(),
+            copies: Vec::new(),
+            seen: None,
+        }
+    }
+}
+/// Whether this run may write into the home folder of Ortak. A test would write
+/// over the settings of whoever runs it, unless it was given a home of its own.
+pub fn keeps() -> bool {
+    !cfg!(test)
+        || std::env::var_os("HUDDLEMUX_HOME").is_some()
+        || std::env::var_os("ORTAK_HOME").is_some()
+}
+impl Prefs {
+    pub fn provider_enabled(&self, provider: Provider) -> bool {
+        !self.hidden_summaries.contains(&provider)
+    }
+    pub fn show_summary(&self, connection: Connection) -> bool {
+        self.summary && self.provider_enabled(connection.provider())
+    }
+    pub fn set_provider(&mut self, provider: Provider, show: bool) {
+        self.hidden_summaries.retain(|&p| p != provider);
+        if !show {
+            self.hidden_summaries.push(provider)
+        }
+    }
+    /// desktop.json contents. Keys an older Ortak did not write keep their
+    /// defaults; a file that does not parse gives the defaults.
+    pub fn parse(data: &[u8]) -> Self {
+        let mut p = Self::default();
+        if let Some(v) = json::parse(data) {
+            p.dir = v["project"].text().into();
+            p.aside = !v["aside"].exists() || v["aside"].yes();
+            p.gauges = v["gauges"].number::<u8>().unwrap_or(0).min(2);
+            p.warn_low = !v["low"].exists() || v["low"].yes();
+            p.cap = crate::cap::Cap::read(&v["cap"]);
+            p.subagents = !v["subagents"].exists() || v["subagents"].yes();
+            p.summary = !v["summary"].exists() || v["summary"].yes();
+            p.hidden_summaries = Connection::providers()
+                .filter(|p| {
+                    v["hidden_summaries"]
+                        .items()
+                        .iter()
+                        .any(|s| s.text() == p.bin())
+                })
+                .collect();
+            p.expand = !v["expand"].exists() || v["expand"].yes();
+            p.collapse = !v["collapse"].exists() || v["collapse"].yes();
+            p.steps = !v["steps"].exists() || v["steps"].yes();
+            p.clock = !v["clock"].exists() || v["clock"].yes();
+            p.motion = !v["motion"].exists() || v["motion"].yes();
+            p.awake = !v["awake"].exists() || v["awake"].yes();
+            p.language = crate::lang::Language::read(v["language"].text());
+            p.enter = !v["enter"].exists() || v["enter"].yes();
+            p.checks = v["checks"].yes();
+            p.cheaper = !v["cheaper"].exists() || v["cheaper"].yes();
+            p.direct = v["direct"].yes();
+            p.detail = Detail::parse(v["detail"].text()).unwrap_or_default();
+            if p.detail == Detail::Low {
+                // What an older Ortak called "low" is the same as no summary now.
+                (p.summary, p.detail) = (false, Detail::default())
+            }
+            p.recent = v["recent"]
+                .items()
+                .iter()
+                .map(|v| PathBuf::from(v.text()))
+                .filter(|p| p.is_absolute())
+                .take(6)
+                .collect();
+            p.commands = v["commands"]
+                .items()
+                .iter()
+                .filter_map(|v| {
+                    let pair = v.items();
+                    Some((pair.first()?.text().into(), pair.get(1)?.text().into()))
+                })
+                .filter(|(dir, line): &(String, String)| !dir.is_empty() && !line.is_empty())
+                .take(crate::tasks::KEPT)
+                .collect();
+            p.setup = v["setup"]
+                .items()
+                .iter()
+                .filter_map(|v| {
+                    let pair = v.items();
+                    Some((
+                        PathBuf::from(pair.first()?.text()),
+                        pair.get(1)?.text().into(),
+                    ))
+                })
+                .filter(|(dir, line): &(PathBuf, String)| dir.is_absolute() && !line.is_empty())
+                .take(crate::apart::setup::KEPT)
+                .collect();
+            p.along = crate::apart::along::read(&v["along"]);
+            p.nested = v["nested"]
+                .items()
+                .iter()
+                .filter_map(|v| {
+                    let pair = v.items();
+                    Some((pair.first()?.text().into(), pair.get(1)?.text().into()))
+                })
+                .filter(|(home, name): &(String, String)| {
+                    !home.is_empty() && huddlemux_core::git::nested::below(name).is_some()
+                })
+                .take(crate::git::below::KEPT)
+                .collect();
+            let half = |name: &str, dark: bool, usual: u8| {
+                let id = v[name].number::<u8>().filter(|id| *id > 0);
+                let id = id.filter(|id| (*id as usize) < crate::theme::THEMES.len());
+                id.filter(|id| crate::theme::is_dark(*id) == dark)
+                    .unwrap_or(usual)
+            };
+            (p.night, p.day) = (half("night", true, 1), half("day", false, 2));
+            p.paint = [0, 1].map(|at| {
+                let paint = v["paint"].items().get(at);
+                paint.map(crate::theme::Paint::decode).unwrap_or_default()
+            });
+            p.theme = v["theme"]
+                .number::<u8>()
+                .filter(|i| (*i as usize) < crate::theme::THEMES.len())
+                .unwrap_or(0);
+            p.zoom = v["zoom"]
+                .number::<u16>()
+                .filter(|n| ZOOMS.contains(n))
+                .unwrap_or(p.zoom);
+            p.font = v["font"].number::<u16>().unwrap_or(16).clamp(13, 22);
+            p.left = v["left"]
+                .number::<f32>()
+                .unwrap_or(p.left)
+                .clamp(216., 380.);
+            p.right = v["right"]
+                .number::<f32>()
+                .unwrap_or(p.right)
+                .clamp(300., 520.);
+            p.beside = v["beside"]
+                .number::<f32>()
+                .unwrap_or(p.beside)
+                .clamp(0., 4000.);
+            p.tab = crate::panel::Tab::named(v["panel"].text());
+            p.split = v["split"].yes();
+            p.bottom = v["bottom"]
+                .number::<f32>()
+                .unwrap_or(p.bottom)
+                .clamp(146., 500.);
+            p.scope = Some(PathBuf::from(v["scope"].text())).filter(|dir| dir.is_absolute());
+            p.grouped = v["grouped"].yes();
+            p.face = v["face"].text().into();
+            p.code_face = v["code_face"].text().into();
+            p.accent = v["accent"]
+                .number::<u8>()
+                .filter(|i| (*i as usize) < crate::theme::ACCENTS.len())
+                .unwrap_or(0);
+            p.folded = v["folded"]
+                .items()
+                .iter()
+                .map(|v| PathBuf::from(v.text()))
+                .filter(|dir| dir.is_absolute())
+                .take(FOLDED)
+                .collect();
+            let closed = v["closed"].items().iter().take(FOLDED);
+            p.closed = closed.map(|v| v.text().into()).collect();
+            p.editor = v["editor"].text().into();
+            p.alerts = v["alerts"]
+                .number::<u8>()
+                .map_or(Level::default(), Level::read);
+            p.resume = !v["resume"].exists() || v["resume"].yes();
+            p.usual = Usual::read(&v["usual"]);
+            p.apart = v["apart"].yes();
+            p.outside = crate::shell::Outside::read(&v["outside"]);
+            p.keys = crate::shortcuts::Own::read(&v["keys"]);
+            p.copies = v["copies"]
+                .items()
+                .iter()
+                .filter_map(|v| {
+                    let pair = v.items();
+                    Some((pair.first()?.text().into(), pair.get(1)?.text().into()))
+                })
+                .filter(|(copy, home): &(PathBuf, PathBuf)| {
+                    copy.is_absolute() && home.is_absolute() && copy != home
+                })
+                .take(crate::apart::KEPT)
+                .collect();
+            p.pinned = v["pins"]
+                .items()
+                .iter()
+                .map(|id| id.text().into())
+                .collect();
+            p.seen = Some(many::seen(data, &p))
+        }
+        p
+    }
+    /// desktop.json contents; `parse` reads them back.
+    pub fn encode(&self) -> String {
+        let pins = self
+            .pinned
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            quote(&self.dir.to_string_lossy()),
+            self.theme,
+            self.night,
+            self.day,
+            self.paint[0].encode(),
+            self.paint[1].encode(),
+            self.zoom,
+            self.font,
+            self.left,
+            self.right,
+            self.beside,
+            self.split,
+            quote(self.tab.name()),
+            self.bottom,
+            pins,
+            self.summary,
+            self.subagents,
+            self.warn_low,
+            self.cap.write(),
+            self.gauges,
+            self.hidden_summaries
+                .iter()
+                .map(|p| quote(p.bin()))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.aside,
+            self.expand,
+            self.collapse,
+            self.steps,
+            self.clock,
+            self.motion,
+            self.awake,
+            self.enter,
+            quote(self.language.code()),
+            self.checks,
+            self.cheaper,
+            self.direct,
+            quote(self.detail.name()),
+            quote(
+                &self
+                    .scope
+                    .as_deref()
+                    .unwrap_or("".as_ref())
+                    .to_string_lossy()
+            ),
+            self.grouped,
+            quote(&self.face),
+            quote(&self.code_face),
+            self.accent,
+            self.folded
+                .iter()
+                .map(|dir| quote(&dir.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.closed
+                .iter()
+                .map(|name| quote(name))
+                .collect::<Vec<_>>()
+                .join(","),
+            quote(&self.editor),
+            self.alerts as u8,
+            self.resume,
+            self.usual.write(),
+            self.apart,
+            self.outside.write(),
+            self.keys.write(),
+            self.recent
+                .iter()
+                .map(|p| quote(&p.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.commands
+                .iter()
+                .map(|(dir, line)| format!("[{},{}]", quote(dir), quote(line)))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.setup
+                .iter()
+                .map(|(dir, line)| format!("[{},{}]", quote(&dir.to_string_lossy()), quote(line)))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.copies
+                .iter()
+                .map(|(copy, home)| {
+                    let word = |dir: &PathBuf| quote(&dir.to_string_lossy());
+                    format!("[{},{}]", word(copy), word(home))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            crate::apart::along::write(&self.along),
+            self.nested
+                .iter()
+                .map(|(home, name)| format!("[{},{}]", quote(home), quote(name)))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+pub fn transport() -> Option<fn() -> Box<dyn Transport>> {
+    #[cfg(windows)]
+    {
+        Some(|| Box::new(Tls))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+#[cfg(windows)]
+struct Tls;
+#[cfg(windows)]
+fn https_only(url: &std::ffi::CStr) -> bool {
+    #[cfg(test)]
+    if url.to_bytes().starts_with(b"http://127.0.0.1:") {
+        return false;
+    }
+    let _ = url;
+    true
+}
+#[cfg(windows)]
+impl Transport for Tls {
+    fn post(
+        &mut self,
+        url: &std::ffi::CStr,
+        headers: &[String],
+        body: &str,
+        receive: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), String> {
+        Self::send(
+            url,
+            headers,
+            Some(body),
+            huddlemux_core::http::SILENCE,
+            receive,
+        )
+    }
+}
+#[cfg(windows)]
+impl Tls {
+    /// A POST with a body, or a GET without one. An answer counts as lost after
+    /// so many seconds without a byte.
+    fn send(
+        url: &std::ffi::CStr,
+        headers: &[String],
+        body: Option<&str>,
+        silence: u64,
+        receive: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), String> {
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            let mut builder = reqwest::Client::builder();
+            if url.to_bytes().ends_with(b"/rpc") {
+                builder = builder.no_proxy();
+            }
+            let client = builder
+                .https_only(https_only(url))
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(silence))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let url = url.to_str().map_err(|_| "Geçersiz URL.")?;
+            let mut request = match body {
+                Some(body) => client.post(url).body(body.to_owned()),
+                None => client.get(url),
+            };
+            for h in headers {
+                let (k, v) = h.split_once(':').ok_or("HTTP başlığı geçersiz.")?;
+                request = request.header(k, v.trim());
+            }
+            let mut future = Box::pin(request.send());
+            let mut res = loop {
+                if !receive(&[]) {
+                    return Err("Durduruldu.".into());
+                }
+                if let Ok(r) = tokio::time::timeout(Duration::from_millis(40), &mut future).await {
+                    break r.map_err(
+                        |_| "HTTPS bağlantısı kurulamadı. TLS sertifikasını ve ağı denetle.",
+                    )?;
+                }
+            };
+            if !res.status().is_success() {
+                return Err(huddlemux_core::http::status_message(res.status().as_u16()));
+            }
+            loop {
+                let mut next = Box::pin(res.chunk());
+                loop {
+                    if !receive(&[]) {
+                        return Err("Durduruldu.".into());
+                    }
+                    if let Ok(chunk) =
+                        tokio::time::timeout(Duration::from_millis(40), &mut next).await
+                    {
+                        match chunk.map_err(|_| "API akışı kesildi.")? {
+                            Some(bytes) if receive(&bytes) => break,
+                            Some(_) => return Err("Durduruldu.".into()),
+                            None => return Ok(()),
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Reads a page of so many bytes at most. It is only asked for when the user
+/// wants it, and nothing about the user goes with it.
+pub fn fetch(url: &str, most: usize) -> Result<Vec<u8>, String> {
+    /// Seconds without a byte.
+    const SILENCE: u64 = 15;
+    let url = std::ffi::CString::new(url).map_err(|_| "Geçersiz URL.")?;
+    let headers = ["User-Agent: huddlemux".to_owned()];
+    let mut page = Vec::new();
+    let mut keep = |bytes: &[u8]| {
+        page.extend_from_slice(bytes);
+        page.len() <= most
+    };
+    #[cfg(windows)]
+    Tls::send(&url, &headers, None, SILENCE, &mut keep)?;
+    #[cfg(not(windows))]
+    huddlemux_core::http::Client::new()?.get(&url, &headers, SILENCE, &mut keep)?;
+    Ok(page)
+}
+
+#[cfg(all(windows, test))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        ffi::CString,
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    #[test]
+    fn fragmented_sse_and_cancellation_while_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url =
+            CString::new(format!("http://{}/events", listener.local_addr().unwrap())).unwrap();
+        let (notify, progress) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let _ = peer.read(&mut buf).unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: \xc5").unwrap();
+            progress.recv_timeout(Duration::from_secs(3)).unwrap();
+            peer.write_all(b"\x9f\n\n").unwrap();
+            drop(peer);
+            let (_waiting, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(2))
+        });
+        let mut bytes = vec![];
+        Tls.post(&url, &[], "{}", &mut |data| {
+            bytes.extend_from_slice(data);
+            if bytes.len() == 7 {
+                let _ = notify.send(());
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(bytes, "data: ş\n\n".as_bytes());
+        let time = Instant::now();
+        let error = Tls
+            .post(&url, &[], "{}", &mut |_| {
+                time.elapsed() < Duration::from_millis(300)
+            })
+            .unwrap_err();
+        assert!(error.contains("Durduruldu") && time.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
+    }
+    #[test]
+    fn a_page_is_read_without_a_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let read = peer.read(&mut buf).unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        });
+        assert_eq!(fetch(&url, 100).unwrap(), b"ok");
+        let asked = server.join().unwrap().to_lowercase();
+        assert!(asked.starts_with("get /page ") && asked.contains("user-agent: huddlemux\r\n"));
+    }
+    #[test]
+    fn no_https_downgrade_on_invalid_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = CString::new(format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        });
+        assert!(
+            Tls.post(&url, &[], "{}", &mut |_| true)
+                .unwrap_err()
+                .contains("TLS")
+        );
+        server.join().unwrap();
+    }
+}
+
+pub fn reveal(dir: PathBuf) -> Result<(), String> {
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("Klasör bulunamadı.".into());
+    }
+    // Explorer opens another folder when it is given a "/".
+    let dir: PathBuf = dir.components().collect();
+    open_target(dir.into_os_string())
+}
+/// The folder of the user on this computer.
+pub fn home() -> Option<PathBuf> {
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map(PathBuf::from).filter(|home| home.is_absolute())
+}
+/// Opens a file in the program that the system has for it. The caller knows
+/// that its kind cannot run anything.
+pub fn open_file(path: &Path) -> Result<(), String> {
+    explorer(path, "")
+}
+/// Shows a text where there is no editor. The Notepad of Windows runs nothing; elsewhere the
+/// file is shown in its folder.
+pub fn read_text(path: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return point_at(path);
+    }
+    let root = env::var_os("SystemRoot").ok_or("Windows yolu bulunamadı.")?;
+    let shown = std::process::Command::new(PathBuf::from(root).join("notepad.exe"))
+        .arg(path)
+        .spawn();
+    shown.map(|_| ()).map_err(|_| "Hedef açılamadı.".into())
+}
+/// Shows a file in its folder.
+pub fn point_at(path: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        return explorer(path, "/select,");
+    }
+    reveal(path.parent().unwrap_or(path).to_owned())
+}
+/// The Explorer ends a name at its first comma unless it stands in quotes. No
+/// name on Windows has a quote in it.
+#[cfg(windows)]
+fn explorer(path: &Path, order: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let mut line = std::ffi::OsString::from(format!("{order}\""));
+    line.push(path);
+    line.push("\"");
+    let root = env::var_os("SystemRoot").ok_or("Windows yolu bulunamadı.")?;
+    let bin = PathBuf::from(root).join("explorer.exe");
+    let shown = system::background(&mut std::process::Command::new(bin))
+        .raw_arg(line)
+        .status();
+    // It ends with an error also when it did what it was asked.
+    shown.map(|_| ()).map_err(|_| "Hedef açılamadı.".into())
+}
+#[cfg(not(windows))]
+fn explorer(path: &Path, _: &str) -> Result<(), String> {
+    open_target(path.into())
+}
+/// An address the system may open: a plain web address, nothing that starts a
+/// program or reads a file. Addresses in an answer are not ours.
+pub fn web_address(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric() || c == '['))
+        && !url.contains(|c: char| c.is_control() || c.is_whitespace() || "\"<>\\^`{|}".contains(c))
+}
+pub fn open_target(value: std::ffi::OsString) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let bin = PathBuf::from("/usr/bin/open");
+    #[cfg(windows)]
+    let bin = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows yolu bulunamadı.")?)
+        .join("explorer.exe");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let bin = PathBuf::from("/usr/bin/xdg-open");
+    system::background(&mut std::process::Command::new(bin))
+        .arg(value)
+        .status()
+        .map(|_| ())
+        .map_err(|_| "Hedef açılamadı.".to_owned())
+}
+/// Opens the window of Windows in which people set environment variables.
+pub fn open_variables() -> Result<(), String> {
+    let root = env::var_os("SystemRoot").filter(|_| cfg!(windows));
+    let root = PathBuf::from(root.ok_or("Bu pencere yalnızca Windows’ta var.")?);
+    let bin = root.join("System32").join("rundll32.exe");
+    let mut window = std::process::Command::new(bin);
+    window.arg("sysdm.cpl,EditEnvironmentVariables");
+    // It stays open for as long as the user likes, so nobody waits for it.
+    let opened = system::background(&mut window).spawn();
+    opened.map(|_| ()).map_err(|_| "Pencere açılamadı.".into())
+}
+/// A folder as people write it: "~/projeler/kargo-takip".
+pub fn tilde(path: &Path) -> String {
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    under(path, home.map(PathBuf::from).unwrap_or_default().as_path())
+}
+fn under(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if !home.as_os_str().is_empty() => {
+            if rest.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~{MAIN_SEPARATOR}{}", rest.display())
+            }
+        }
+        _ => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// desktop.json as Ortak 0.9.2 writes it: no "clock".
+    const OLD: &str = r#"{"project":"/proje","theme":2,"font":17,"left":256,"right":340,"bottom":214,"pins":["a"],"summary":true,"subagents":false,"warn_low":true,"gauges":1,"hidden_summaries":["claude"],"drawer":true,"expand":true,"collapse":false,"steps":true,"detail":"high","recent":["/proje"]}"#;
+    #[test]
+    fn only_plain_web_addresses_are_opened() {
+        for good in [
+            "https://ornek.dev/havuz?a=1&b=%20#son",
+            "http://localhost:3000/",
+            "http://[::1]:8080/",
+            "https://örnek.com.tr",
+        ] {
+            assert!(web_address(good), "{good}")
+        }
+        for bad in [
+            "",
+            "https://",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ornek.dev",
+            "HTTPS//ornek.dev",
+            "https://-a",
+            "https:// ornek.dev",
+            "https://ornek.dev/a b",
+            "https://ornek.dev/\"&calc",
+            "https://ornek.dev\\..",
+            "https://ornek.dev/\n",
+            "-a Terminal",
+        ] {
+            assert!(!web_address(bad), "{bad}")
+        }
+    }
+    #[test]
+    fn old_desktop_json_keeps_clock_on() {
+        let old = Prefs::parse(OLD.as_bytes());
+        assert!(old.clock);
+        assert_eq!((old.theme, old.font, old.gauges), (2, 17, 1));
+        assert!(!old.subagents && old.warn_low && old.aside && !old.collapse);
+        assert!(!old.provider_enabled(Provider::Claude));
+        assert!(!Prefs::parse(br#"{"aside":false}"#).aside);
+        assert!(!Prefs::parse(br#"{"clock":false}"#).clock);
+        assert!(Prefs::parse(br#"{"clock":true}"#).clock);
+        assert!(!Prefs::parse(br#"{"motion":false}"#).motion && Prefs::parse(b"{}").motion);
+        assert!(Prefs::parse(b"bozuk").clock);
+        // Saving writes the new key and keeps every old one.
+        let mut off = old.clone();
+        off.clock = false;
+        let saved = Prefs::parse(off.encode().as_bytes());
+        assert!(!saved.clock);
+        assert_eq!(saved.encode(), off.encode());
+        assert_eq!(Prefs::parse(old.encode().as_bytes()).encode(), old.encode());
+    }
+
+    #[test]
+    fn the_old_level_low_means_that_the_work_is_off() {
+        use crate::preferences::Depth;
+        let old = Prefs::parse(br#"{"summary":true,"detail":"low"}"#);
+        assert_eq!((Depth::of(&old), old.detail), (Depth::Off, Detail::Medium));
+        assert_eq!(
+            Depth::of(&Prefs::parse(old.encode().as_bytes())),
+            Depth::Off
+        );
+        for (text, depth) in [
+            (r#"{"detail":"high"}"#, Depth::High),
+            (r#"{"detail":"full"}"#, Depth::Full),
+            (r#"{"summary":false,"detail":"high"}"#, Depth::Off),
+            ("{}", Depth::Medium),
+        ] {
+            assert_eq!(Depth::of(&Prefs::parse(text.as_bytes())), depth, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_the_system_is_told_survives_a_restart() {
+        // Files of older versions do not know the setting.
+        assert_eq!(Prefs::parse(OLD.as_bytes()).alerts, Level::All);
+        for (alerts, _) in Level::EACH {
+            let prefs = Prefs {
+                alerts,
+                ..Prefs::default()
+            };
+            assert_eq!(Prefs::parse(prefs.encode().as_bytes()).alerts, alerts);
+        }
+        for odd in ["9", "-1", "\"kapalı\"", "null"] {
+            let text = format!(r#"{{"alerts":{odd}}}"#);
+            assert_eq!(Prefs::parse(text.as_bytes()).alerts, Level::All, "{odd}");
+        }
+    }
+    #[test]
+    fn the_faces_and_the_accent_survive_a_restart() {
+        let old = Prefs::parse(OLD.as_bytes());
+        assert!(old.face.is_empty() && old.code_face.is_empty() && old.accent == 0);
+        let prefs = Prefs {
+            face: "Verdana".into(),
+            code_face: "Cascadia Mono".into(),
+            accent: 3,
+            ..Prefs::default()
+        };
+        let read = Prefs::parse(prefs.encode().as_bytes());
+        assert_eq!((read.face, read.code_face), (prefs.face, prefs.code_face));
+        assert_eq!(read.accent, 3);
+        assert_eq!(Prefs::parse(br#"{"accent":99}"#).accent, 0);
+    }
+    #[test]
+    fn the_order_of_the_list_survives_a_restart() {
+        let old = Prefs::parse(OLD.as_bytes());
+        assert!(!old.grouped && old.folded.is_empty());
+        let dir = std::env::temp_dir().join("iş \"1\"");
+        let prefs = Prefs {
+            grouped: true,
+            folded: vec![dir.clone(), "göreli".into()],
+            ..Prefs::default()
+        };
+        let read = Prefs::parse(prefs.encode().as_bytes());
+        assert_eq!((read.grouped, read.folded), (true, vec![dir]));
+    }
+    #[test]
+    fn the_size_of_the_interface_survives_a_restart() {
+        assert_eq!(Prefs::parse(OLD.as_bytes()).zoom, 100);
+        for zoom in ZOOMS {
+            let prefs = Prefs {
+                zoom,
+                ..Prefs::default()
+            };
+            assert_eq!(Prefs::parse(prefs.encode().as_bytes()).zoom, zoom);
+        }
+        // A size that is not offered could leave a window nobody can use.
+        for odd in ["0", "5000", "-1", "1.5", "null"] {
+            let text = format!(r#"{{"zoom":{odd}}}"#);
+            assert_eq!(Prefs::parse(text.as_bytes()).zoom, 100, "{odd}");
+        }
+    }
+    #[test]
+    fn the_listed_project_survives_a_restart() {
+        // Files of older versions list every project.
+        assert!(Prefs::parse(OLD.as_bytes()).scope.is_none());
+        let dir = std::env::temp_dir().join("kargo \"takip\"");
+        let prefs = Prefs {
+            scope: Some(dir.clone()),
+            ..Prefs::default()
+        };
+        assert_eq!(Prefs::parse(prefs.encode().as_bytes()).scope, Some(dir));
+        assert!(Prefs::parse(br#"{"scope":"kargo"}"#).scope.is_none());
+    }
+    #[test]
+    fn a_path_in_the_home_folder_is_shortened_and_others_stay() {
+        let home = Path::new("/Users/deniz");
+        let shown = |path: &str| under(Path::new(path), home);
+        assert_eq!(
+            shown("/Users/deniz/projeler/kargo"),
+            format!("~{MAIN_SEPARATOR}projeler/kargo")
+        );
+        assert_eq!(shown("/Users/deniz"), "~");
+        assert_eq!(shown("/Users/denizhan/x"), "/Users/denizhan/x");
+        assert_eq!(under(Path::new("/srv/x"), Path::new("")), "/srv/x");
+    }
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- The drawing for 32 px and below: no shadows, a cut between the two. -->
+<defs>
+ <linearGradient id="tile" x1=".15" y1="0" x2=".75" y2="1">
+  <stop offset="0" stop-color="#28867c"/><stop offset="1" stop-color="#11454f"/>
+ </linearGradient>
+ <clipPath id="band"><path d="M4 16a12 12 0 0 1 24 0a12 12 0 0 1 -24 0ZM10 16a6 6 0 0 0 12 0a6 6 0 0 0 -12 0Z"/></clipPath>
+ <clipPath id="near"><path d="M0 0H16V32H0Z"/></clipPath>
+</defs>
+<path d="M9 0H23C29.8 0 32 2.2 32 9V23C32 29.8 29.8 32 23 32H9C2.2 32 0 29.8 0 23V9C0 2.2 2.2 0 9 0Z" fill="url(#tile)"/>
+<g transform="rotate(-56 16 16)" fill="none" stroke-width="6" stroke-linecap="round">
+ <path d="M25 16A9 9 0 0 1 7 16" stroke="#f58442"/>
+ <g clip-path="url(#band)"><circle cx="25" cy="16" r="4.6" fill="#0f4a50"/></g>
+ <path d="M7 16A9 9 0 0 1 25 16" stroke="#fff3df"/>
+ <g clip-path="url(#band)"><circle cx="7" cy="16" r="4.6" fill="#0f4a50"/></g>
+ <path d="M25 16A9 9 0 0 1 7 16" stroke="#f58442" clip-path="url(#near)"/>
+</g>
+</svg>

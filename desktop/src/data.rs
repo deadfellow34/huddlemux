@@ -1,0 +1,185 @@
+use huddlemux_core::{
+    archive::fold,
+    catalog::Catalog,
+    chat::Chat,
+    connection::Connection,
+    index::{Filter, Index, Lively, Pulse},
+    model::clean,
+    system, time,
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub title: String,
+    pub query: String,
+    pub key: String,
+    pub chat: Chat,
+    pub last: i64,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Library {
+    pub cards: Vec<huddlemux_core::allowance::Card>,
+    pub rows: Vec<Row>,
+    pub catalog: Arc<Catalog>,
+    pub warning: String,
+    /// The chats that somebody may be working on now.
+    pub lively: Vec<Lively>,
+    /// What all chats of this day would have cost over the API.
+    pub today: f64,
+    /// The same for each chat up to now, by its key.
+    pub spent: HashMap<String, f64>,
+}
+pub type Store = Arc<Mutex<Option<Index>>>;
+pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
+    let mut guard = store.lock().map_err(|_| "Arşiv kilitli.")?;
+    if guard.is_none() {
+        *guard = Some(Index::new()?)
+    }
+    let index = guard.as_mut().ok_or("Arşiv açılamadı.")?;
+    if full {
+        index.refresh()
+    } else {
+        index.preview()
+    }
+    let lively = index.written_to();
+    let report = index.snapshot(
+        &Filter {
+            all: true,
+            ..Default::default()
+        },
+        0,
+        time::now(),
+    );
+    let day = time::since(time::now(), 1);
+    let today = report.daily.iter().filter(|((at, _), _)| *at == day);
+    let today = today.map(|(_, stats)| stats.usd).sum();
+    let spent = report.sessions.iter().filter(|s| s.usage.usd > 0.);
+    let spent = spent.map(|s| {
+        let key = format!("{}:{}", s.log.connection, s.log.id);
+        (key, s.usage.usd)
+    });
+    let spent = spent.collect();
+    let rows = report
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            let chat = Chat::snapshot(s).ok()?;
+            let key = format!("{}:{}", chat.connection, s.log.id);
+            let title = if chat.remote.is_some() && s.log.title.is_empty() {
+                format!(
+                    "{} · {}",
+                    chat.connection.provider().bin(),
+                    report.short_id(&s.log.id)
+                )
+            } else {
+                clean(s.label)
+            };
+            let query = fold(&format!(
+                "{} {} {} {}",
+                title,
+                key,
+                s.log.model,
+                chat.cwd.display()
+            ));
+            Some(Row {
+                chat,
+                key,
+                title,
+                query,
+                last: s.last,
+            })
+        })
+        .collect();
+    Ok(Arc::new(Library {
+        cards: huddlemux_core::allowance::cached(index),
+        rows,
+        catalog: Arc::new(Catalog::load(index)),
+        warning: report.warning().unwrap_or_default(),
+        lively,
+        today,
+        spent,
+    }))
+}
+/// What has come to the logs since the last look. None while a scan is under way.
+pub fn pulse(store: &Store) -> Option<Pulse> {
+    let pulse = store.try_lock().ok()?.as_mut()?.pulse();
+    (pulse != Pulse::default()).then_some(pulse)
+}
+/// Where Codex or Claude Code keeps the log of a chat.
+pub fn log(store: &Store, chat: &Chat) -> Option<PathBuf> {
+    let (provider, id) = (chat.connection.provider(), chat.id.as_deref()?);
+    let guard = store.lock().ok()?;
+    guard.as_ref()?.transcript(provider, id, &chat.cwd)
+}
+#[derive(Default, Clone, Debug)]
+pub struct Usage {
+    pub days: u32,
+    pub model: String,
+    pub report: huddlemux_core::allowance::Dashboard,
+    pub filter: Option<Connection>,
+    pub owner: String,
+    pub loading: bool,
+    pub error: String,
+    pub day: Option<i64>,
+    /// Every model is listed, not only the most used ones.
+    pub more: bool,
+    /// Which of the three lists of where it went is open.
+    pub part: usize,
+    pub last: Option<std::time::Instant>,
+}
+pub fn usage(
+    store: Store,
+    dir: PathBuf,
+    all: bool,
+    settings: Usage,
+) -> Result<huddlemux_core::allowance::Dashboard, String> {
+    let mut guard = store.lock().map_err(|_| "Arşiv kilitli.")?;
+    let index = guard.as_mut().ok_or("Arşiv hazırlanıyor. Tekrar dene.")?;
+    index.refresh();
+    let filter = Filter {
+        all,
+        dir,
+        connection: settings.filter,
+        model: (!settings.model.is_empty()).then_some(settings.model),
+        ..Default::default()
+    };
+    let mut report = huddlemux_core::allowance::Dashboard::read(index, &filter, settings.days);
+    drop(guard);
+    report.merge(&settings.report.cards);
+    Ok(report)
+}
+/// Starts the provider and asks it who it is. This sends no message.
+pub fn diagnose(
+    c: Connection,
+    dir: PathBuf,
+    action: &crate::probes::Probe,
+) -> Result<crate::probes::Found, String> {
+    use crate::probes::{Found, Probe};
+    let chat = Chat::at(c, dir, None)?;
+    let Some(profile) = c.profile() else {
+        huddlemux_core::subscription::check(&chat)?;
+        let version = system::version(c.provider(), &chat.cwd);
+        return Ok(Found {
+            version: version.unwrap_or_default(),
+            words: "Abonelik girişi doğrulandı.".into(),
+        });
+    };
+    let mut sink = huddlemux_core::engine::Probe::new(&chat);
+    let mut acp = huddlemux_core::acp::Client::initialize(profile, &chat.cwd, &mut sink)?;
+    // The rest of the text is for the terminal.
+    let status = acp.status();
+    let version = status.split(" · ").next().unwrap_or_default().to_owned();
+    let words = match action {
+        Probe::Sync(all) => match acp.sync(*all, &mut sink)? {
+            0 => "Yeni oturum yok.".into(),
+            n => format!("{n} oturum yenilendi."),
+        },
+        _ => "Bağlantı hazır. Program, hesabın türünü bildirmiyor.".into(),
+    };
+    Ok(Found { version, words })
+}

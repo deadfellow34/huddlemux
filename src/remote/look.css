@@ -1,0 +1,717 @@
+/* The look of both pages: the colours of desktop/src/theme.rs, the radii and
+   the quiet surfaces of the app. The colour of an assistant says who works,
+   gold marks what waits for the user, copper is for the logo only. How the
+   messages look stands in feed.css. */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --panel: #f4f5f6;
+  --layer: #ffffff;
+  --sunken: #f4f5f6;
+  --edge: #dfe2e4;
+  --strong: #838c91;
+  --fg: #1e2224;
+  --muted: #596267;
+  --gold: #855009;
+  --red: #b00f42;
+  --success: #19703f;
+  --active: #dfe3e6;
+  --send: #23282a;
+  --copper: #b3512a;
+  --codex: #4650be;
+  --claude: #9c4522;
+  --antigravity: #0a675f;
+  --opencode: #4a5155;
+  --copilot: #7d3299;
+  --who: var(--muted);
+  --column: 47.5rem;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Roboto Mono", monospace;
+  --tall: 100vh;
+  --below: max(12px, env(safe-area-inset-bottom));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1e20;
+    --panel: #151718;
+    --layer: #25282b;
+    --sunken: #151718;
+    --edge: #33383b;
+    --strong: #737e84;
+    --fg: #ecedea;
+    --muted: #a3abaf;
+    --gold: #e9bc6c;
+    --red: #ff7d95;
+    --success: #7fd9a6;
+    --active: #34393d;
+    --send: #e6e8e5;
+    --copper: #ef9465;
+    --codex: #a9b6ff;
+    --claude: #f0a988;
+    --antigravity: #6bd8cc;
+    --opencode: #cdd2d6;
+    --copilot: #dfb0f0;
+  }
+}
+@supports (height: 100dvh) {
+  :root {
+    --tall: 100dvh;
+  }
+}
+/* The keyboard covers the strip below that the phone keeps for itself. */
+.typing {
+  --below: 8px;
+}
+
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+html {
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+/* The page is a window: only what is inside it scrolls. */
+body {
+  position: fixed;
+  inset: var(--shift, 0) 0 auto;
+  height: var(--view, var(--tall));
+  margin: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    1rem/1.6 system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  overflow-wrap: anywhere;
+  -webkit-tap-highlight-color: transparent;
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p,
+ul,
+ol,
+figure,
+blockquote {
+  margin: 0;
+  padding: 0;
+}
+ul,
+ol {
+  list-style: none;
+}
+::selection {
+  background: color-mix(in srgb, var(--fg) 22%, transparent);
+}
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+/* A heading takes the focus when a screen opens. It is not a control. */
+[tabindex="-1"]:focus {
+  outline: none;
+}
+/* For ears only. */
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Signs. */
+.sign {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sign.solid {
+  fill: currentColor;
+}
+.sign.muted {
+  color: var(--muted);
+}
+.sign.good {
+  color: var(--success);
+}
+.sign.bad {
+  color: var(--red);
+}
+.sign.wait {
+  color: var(--gold);
+}
+.sign.copper {
+  color: var(--copper);
+}
+.sign.who {
+  color: var(--who);
+}
+.sign.codex {
+  color: var(--codex);
+}
+.sign.claude {
+  color: var(--claude);
+}
+.sign.antigravity {
+  color: var(--antigravity);
+}
+.sign.opencode {
+  color: var(--opencode);
+}
+.sign.copilot {
+  color: var(--copilot);
+}
+
+/* Buttons. Every one is at least 44 px high and wide, also when it looks smaller. */
+button {
+  position: relative;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.tool {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--muted);
+}
+.press {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 16px;
+  border: 1px solid var(--edge);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: normal;
+}
+.press.first {
+  border-color: var(--send);
+  background: var(--send);
+  color: var(--bg);
+}
+.press.danger {
+  border-color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  color: var(--red);
+}
+.tool:active,
+.press:active,
+.rows button:active {
+  background: var(--active);
+}
+.press.first:active {
+  background: var(--send);
+  opacity: 0.84;
+}
+@media (hover: hover) {
+  .tool:hover,
+  .press:hover,
+  .rows button:hover {
+    background: color-mix(in srgb, var(--active) 70%, transparent);
+  }
+  .press.first:hover {
+    background: var(--send);
+    opacity: 0.84;
+  }
+}
+/* Not possible now. The button keeps its place, and its words say why. */
+button[aria-disabled="true"] {
+  cursor: default;
+}
+.tool[aria-disabled="true"] {
+  background: none;
+  color: var(--strong);
+}
+.press[aria-disabled="true"],
+.press.first[aria-disabled="true"] {
+  border-color: var(--edge);
+  background: none;
+  color: var(--muted);
+  opacity: 1;
+}
+input,
+textarea {
+  margin: 0;
+  color: inherit;
+  /* Smaller letters make a phone zoom into the box. */
+  font: inherit;
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.field {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--sunken);
+}
+.field:focus {
+  border-color: var(--strong);
+  outline: 1px solid var(--strong);
+  outline-offset: 0;
+}
+
+/* Words that stand out: a sign, what happened, what to do. */
+.notice {
+  --tone: var(--muted);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-color: color-mix(in srgb, var(--tone) 32%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tone) 9%, transparent);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.notice.bad {
+  --tone: var(--red);
+}
+.notice.wait {
+  --tone: var(--gold);
+}
+.notice > .sign {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+}
+.notice > p {
+  flex: 1;
+}
+.notice > .tool {
+  margin: -11px -12px -11px -6px;
+}
+.quiet {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  max-width: 27rem;
+  min-height: 100%;
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+  text-wrap: balance;
+}
+.empty > .sign {
+  width: 1.625rem;
+  height: 1.625rem;
+}
+.empty > h2 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.empty > p {
+  color: var(--muted);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+.empty > .press {
+  margin-top: 8px;
+}
+/* The line that says what is shown may be old. */
+#lost {
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+}
+#lost > .sign {
+  margin: 0;
+}
+/* Large letters need the whole width. Then the button goes below. */
+#lost > p {
+  flex-basis: 8.5rem;
+}
+#now {
+  margin-left: auto;
+}
+
+/* The bar at the top of a screen. */
+.bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: calc(52px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) 0
+    max(8px, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--edge);
+}
+.brand {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  padding-left: 8px;
+  font-size: 1.0625rem;
+  font-weight: 650;
+}
+.brand > .sign {
+  width: 1.375rem;
+  height: 1.375rem;
+}
+.names {
+  flex: 1;
+  min-width: 0;
+  padding: 4px;
+}
+.names > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.names > h1 {
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.names > p {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+}
+
+/* The screen before a device is let in. */
+.gate {
+  overflow-y: auto;
+}
+.gate > .middle {
+  width: min(100%, 26rem);
+  margin: auto;
+  padding: 24px max(20px, env(safe-area-inset-left)) calc(24px + var(--below));
+}
+.gate > .middle > * + * {
+  margin-top: 16px;
+}
+.gate > .middle > .press {
+  width: 100%;
+  margin-top: 24px;
+}
+.gate h1 {
+  font-size: 1.5rem;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.gate > .middle > p {
+  color: var(--muted);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+.gate > .middle > p code {
+  white-space: nowrap;
+}
+.steps {
+  display: grid;
+  gap: 12px;
+  counter-reset: step;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+.steps > li {
+  display: grid;
+  grid-template-columns: 1.5rem 1fr;
+  gap: 10px;
+  counter-increment: step;
+}
+.steps > li::before {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 1px solid var(--edge);
+  border-radius: 50%;
+  background: var(--sunken);
+  color: var(--muted);
+  content: counter(step);
+  font-size: 0.8125rem;
+}
+
+/* The list of chats. In a wide window it stands beside the open one. */
+.side,
+.room,
+.gate {
+  display: none;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--strong) transparent;
+  scrollbar-width: thin;
+}
+.side > .scroll {
+  padding: 16px max(8px, env(safe-area-inset-right)) var(--below) max(8px, env(safe-area-inset-left));
+}
+.side > .scroll > * {
+  max-width: var(--column);
+  margin-inline: auto;
+}
+.side .notice {
+  margin-bottom: 16px;
+}
+.side h1 {
+  padding: 0 12px 8px;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.rows button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 12px;
+  text-align: left;
+}
+.rows b,
+.rows small {
+  display: block;
+  overflow: hidden;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rows b {
+  font-weight: 500;
+}
+.rows small {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.rows button[aria-current="true"] {
+  background: var(--active);
+}
+
+/* Below the messages: what happens now, what waits, and the box to write in. */
+.dock {
+  position: relative;
+  flex: none;
+  width: 100%;
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 0 max(16px, env(safe-area-inset-right)) var(--below) max(16px, env(safe-area-inset-left));
+}
+.dock > .place > * {
+  margin-bottom: 8px;
+}
+.end {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 16px 0 12px;
+  border: 1px solid var(--strong);
+  border-color: color-mix(in srgb, var(--strong) 60%, transparent);
+  border-radius: 22px;
+  background: var(--layer);
+  box-shadow: 0 5px 18px rgb(0 0 0 / 15%);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  translate: -50%;
+}
+.stage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 0 4px 16px;
+  font-size: 0.875rem;
+}
+.stage > .sign {
+  width: 1rem;
+  height: 1rem;
+}
+.stage > p {
+  flex: 1;
+}
+.stage.wait {
+  color: var(--gold);
+}
+/* Without a box to write in, a line parts the messages from what is below. */
+.watches > .feed {
+  border-bottom: 1px solid var(--edge);
+}
+.watches > .dock {
+  padding-top: 8px;
+}
+.compose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  padding: 5px 5px 5px 16px;
+  border: 1px solid var(--edge);
+  border-radius: 18px;
+  background: var(--layer);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 5.5%);
+}
+.compose:focus-within {
+  border-color: var(--strong);
+}
+.compose > textarea {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  max-height: calc(var(--view, var(--tall)) / 3);
+  padding: 10px 8px 10px 0;
+  border: 0;
+  outline: none;
+  background: none;
+  line-height: 1.5;
+  resize: none;
+  field-sizing: content;
+}
+/* A round face inside a target of 44 px. */
+.round {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  color: var(--bg);
+}
+.round::before {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: var(--send);
+  content: "";
+}
+.round > .sign {
+  position: relative;
+}
+.round.stop {
+  color: var(--fg);
+}
+.round.stop::before {
+  border: 1px solid var(--strong);
+  background: none;
+}
+.round[aria-disabled="true"] {
+  color: var(--muted);
+}
+.round:not(.stop)[aria-disabled="true"]::before {
+  background: var(--edge);
+  background: color-mix(in srgb, var(--edge) 70%, transparent);
+}
+.round:focus-visible {
+  border-radius: 50%;
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .round:not([aria-disabled="true"]):hover::before {
+    opacity: 0.84;
+  }
+}
+.note {
+  display: flex;
+  gap: 8px;
+  padding: 8px 16px 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.note > .sign {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.08rem;
+}
+
+/* Until a chat is chosen a wide window has nothing beside the list. */
+#none {
+  flex: 1;
+}
+[data-view="list"] > .room > :not(#none),
+[data-view="room"] #none {
+  display: none;
+}
+[data-view="gate"] > .gate,
+[data-view="list"] > .side,
+[data-view="room"] > .room {
+  display: flex;
+}
+@media (min-width: 60rem) {
+  body:not([data-view="gate"]) {
+    grid-template-columns: 18rem minmax(0, 1fr);
+  }
+  body:not([data-view="gate"]) > :is(.side, .room) {
+    display: flex;
+  }
+  .side {
+    border-right: 1px solid var(--edge);
+    background: var(--panel);
+  }
+  .room .back,
+  .rows button > .sign:last-child {
+    display: none;
+  }
+  .room .names {
+    padding-left: 12px;
+  }
+}
+/* A phone on its side, or a keyboard that takes half of the screen. */
+@media (max-height: 30rem) {
+  .bar {
+    min-height: calc(44px + env(safe-area-inset-top));
+  }
+  .room:not(.watches) .note {
+    display: none;
+  }
+}
+.typing .room:not(.watches) .note {
+  display: none;
+}
+/* Fills are gone in a theme of forced colours. */
+@media (forced-colors: active) {
+  .press,
+  .round::before {
+    border: 1px solid;
+  }
+}

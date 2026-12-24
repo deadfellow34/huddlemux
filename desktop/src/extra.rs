@@ -1,0 +1,109 @@
+//! Small windows over the page, one at a time, and what they need to know.
+use crate::{
+    app::{App, Msg, focus},
+    git::roads,
+    remind,
+    theme::Ink,
+    view::El,
+};
+use iced::Task;
+
+pub enum Card {
+    Merge(roads::Taking),
+    Remind(remind::Form),
+    Before(crate::git::before::Form),
+    Digest(crate::digest::Form),
+    Pdf(crate::pdf::Shown),
+    Compare(crate::compare::Both),
+    Author(crate::author::Form),
+    Board(crate::board::Form),
+    Week(crate::usage::week::Form),
+}
+#[derive(Default)]
+pub struct Extra {
+    pub card: Option<Card>,
+    pub roads: roads::Roads,
+    pub reminders: remind::Reminders,
+    /// The next commit was read already.
+    pub checked: bool,
+    /// The window is small and shows only what runs.
+    pub mini: Option<crate::mini::Mini>,
+    /// Chats that are offered no cheaper model any more.
+    pub dear: std::collections::HashSet<u64>,
+    /// Questions about a line so far.
+    pub tries: u64,
+    pub board: crate::board::Board,
+    /// What was begun for a list and is followed.
+    pub jobs: Vec<crate::jobs::Job>,
+    pub consoles: crate::console::Consoles,
+    pub shells: crate::shells::Known,
+    pub typed: crate::preferences::Typed,
+    pub persona: crate::preferences::Own,
+    pub bar: crate::titlebar::Bar,
+}
+#[derive(Clone, Debug)]
+pub enum Act {
+    Leave,
+    Roads(roads::Act),
+    Console(crate::console::Act),
+    Shells(crate::shells::Act),
+    Colors(crate::preferences::ColorAct),
+    Persona(crate::preferences::PersonaAct),
+    Remind(remind::Act),
+    Before(crate::git::before::Act),
+    Digest(crate::digest::Act),
+    Pdf(crate::pdf::Act),
+    Compare(crate::compare::Act),
+    Author(crate::author::Act),
+    Board(crate::board::Act),
+    Week(crate::usage::week::Act),
+    Cheaper(crate::composer::cheaper::Act),
+    Mini(crate::mini::Act),
+    Sheet(crate::sheets::Act),
+    Bar(crate::titlebar::Act),
+}
+impl From<Act> for Msg {
+    fn from(act: Act) -> Self {
+        Self::Extra(act)
+    }
+}
+impl App {
+    pub(crate) fn extra_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::Leave => {
+                self.extra.card = None;
+                focus()
+            }
+            Act::Roads(act) => self.roads_act(act),
+            Act::Compare(act) => self.compare_act(act),
+            Act::Author(act) => self.author_act(act),
+            Act::Board(act) => self.board_act(act),
+            Act::Week(act) => self.week_act(act),
+            Act::Cheaper(act) => self.cheaper_act(act),
+            Act::Mini(act) => self.mini_act(act),
+            Act::Sheet(act) => self.sheet_act(act),
+            Act::Bar(act) => self.bar_act(act),
+            Act::Digest(act) => self.digest_act(act),
+            Act::Pdf(act) => self.pdf_act(act),
+            Act::Before(act) => self.before_act(act),
+            Act::Remind(act) => self.remind_act(act),
+            Act::Console(act) => self.console_act(act),
+            Act::Shells(act) => self.shells_act(act),
+            Act::Colors(act) => self.colors_act(act),
+            Act::Persona(act) => self.persona_act(act),
+        }
+    }
+    pub(crate) fn extra_window(&self, c: Ink) -> Option<El<'_>> {
+        Some(match self.extra.card.as_ref()? {
+            Card::Merge(taking) => self.taking_card(taking, c),
+            Card::Compare(both) => self.compare_card(both, c),
+            Card::Author(form) => self.author_card(form, c),
+            Card::Board(form) => self.board_card(form, c),
+            Card::Week(form) => self.week_card(form, c),
+            Card::Digest(form) => self.digest_card(form, c),
+            Card::Pdf(shown) => self.pdf_card(shown, c),
+            Card::Before(form) => self.before_card(form, c),
+            Card::Remind(form) => self.remind_card(form, c),
+        })
+    }
+}

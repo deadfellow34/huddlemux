@@ -1,0 +1,343 @@
+use crate::terminal::{Guard, input};
+use huddlemux_core::{
+    json::quote,
+    model::clean,
+    remote::{
+        Client, Host, Reply, Request, WARNING,
+        folders::{self, Folder},
+    },
+    time,
+};
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    thread,
+    time::Duration,
+};
+
+const HELP: &str =
+    "huddlemux remote allow [KLASÖR]      Bu hesabın SSH proje listesine ekle\nhuddlemux remote remove [KLASÖR]     Proje erişimini kaldır\nhuddlemux remote folders              Sohbeti olan klasörler, açık olan ve olmayan\nhuddlemux remote allow --id KİMLİK…   O listeden klasör aç\nhuddlemux remote timed [--clear]      SSH penceresinin buraya bıraktığı zamanlanmış işler\nhuddlemux remote stdio                SSH makine protokolü (-T)\nhuddlemux remote serve [--write] [--all]   Bu projeyi paylaş (varsayılan salt okunur)
+huddlemux remote connect https://cihaz.ornek.ts.net:8743   Kodu terminalde gir
+Telefon için aynı adresi Tailscale açıkken tarayıcıda aç.
+SSH ile bağlıysan ana bilgisayarda doğrudan huddlemux --all kullan.";
+fn flush() -> Result<(), String> {
+    io::stdout().flush().map_err(|e| e.to_string())
+}
+fn line(prompt: &str) -> Result<String, String> {
+    print!("{prompt}");
+    flush()?;
+    let mut s = String::new();
+    if io::stdin().read_line(&mut s).map_err(|e| e.to_string())? == 0 {
+        return Ok("/çık".into());
+    }
+    Ok(s.trim().into())
+}
+fn secret() -> Result<String, String> {
+    let _mode = Guard::open().map_err(|e| e.to_string())?;
+    print!("Paylaşım kodu › ");
+    flush()?;
+    let mut code = String::new();
+    let mut reader = input(false);
+    let mut buf = [0; 256];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        for &b in &buf[..n] {
+            match b {
+                3 | 4 | 27 => return Err("Vazgeçildi.".into()),
+                8 | 127 => {
+                    code.pop();
+                }
+                b'\r' | b'\n' => {
+                    print!("\r\n");
+                    flush()?;
+                    return Ok(code);
+                }
+                c if c.is_ascii_hexdigit() && code.len() < 24 => code.push(c.into()),
+                _ => {}
+            }
+        }
+    }
+}
+fn messages(r: &Reply) {
+    for m in &r.messages {
+        let speaker = if m.user { "Sen" } else { "Asistan" };
+        println!("\n{speaker}  ·  {}", m.text)
+    }
+    if !r.notice.is_empty() {
+        println!("\n{}", r.notice)
+    }
+}
+fn watch(client: &Client, key: u64, mut reply: Reply) -> Result<Reply, String> {
+    let _mode = Guard::streaming().map_err(|e| e.to_string())?;
+    let mut input = input(true);
+    let mut buf = [0u8; 128];
+    let mut cancelling = false;
+    println!("Yanıt bekleniyor  ·  Ctrl+C durdur");
+    while reply.active {
+        if let Ok(n) = input.read(&mut buf)
+            && buf[..n].contains(&3)
+            && !cancelling
+        {
+            client.call(&Request::Cancel(key, reply.revision))?;
+            cancelling = true
+        }
+        reply = client.call(&Request::Poll(key, reply.revision, reply.offset))?;
+        if !reply.delta.is_empty() {
+            print!("{}", reply.delta);
+            flush()?
+        }
+        if reply.active {
+            thread::sleep(Duration::from_millis(140))
+        }
+    }
+    println!();
+    messages(&reply);
+    Ok(reply)
+}
+fn connect(client: Client) -> Result<(), String> {
+    let mut query = String::new();
+    loop {
+        let list = client.call(&Request::List(query.clone()))?;
+        println!(
+            "\nHUDDLEMUX  /  Uzak konuşmalar  ·  {}",
+            if list.writable {
+                "Yazma açık"
+            } else {
+                "Salt okunur"
+            }
+        );
+        for s in &list.sessions {
+            println!(
+                "  {}  {}  ·  {}  ·  {}  ·  {}",
+                s.key, s.title, s.connection, s.model, s.project
+            )
+        }
+        messages(&list);
+        let selection = line("Numara, /ara METİN, /çık › ")?;
+        if matches!(selection.as_str(), "q" | "/exit" | "/çık") {
+            return Ok(());
+        }
+        if let Some(q) = selection.strip_prefix("/ara") {
+            query = q.trim().into();
+            continue;
+        }
+        let Some(row) = list
+            .sessions
+            .iter()
+            .find(|s| s.key.to_string() == selection)
+        else {
+            continue;
+        };
+        let k = row.key;
+        let mut reply = client.call(&Request::Read(k, String::new()))?;
+        let mut older = reply.older.clone();
+        println!("\n{}  ·  {}  ·  {}", row.connection, row.project, row.model);
+        messages(&reply);
+        if reply.active {
+            reply = watch(&client, k, reply)?
+        }
+        println!(
+            "\n/önceki  /yenile  /liste  /çık{}",
+            if row.acp && list.writable {
+                "  /yükle"
+            } else {
+                ""
+            }
+        );
+        if list.writable {
+            println!("{WARNING}")
+        }
+        loop {
+            let text = line("Sen › ")?;
+            let req = match text.as_str() {
+                "/liste" | "/list" => break,
+                "/çık" | "/exit" => return Ok(()),
+                "/önceki" if !older.is_empty() => {
+                    let page = client.call(&Request::Read(k, older.clone()))?;
+                    messages(&page);
+                    older = page.older;
+                    continue;
+                }
+                "/önceki" => {
+                    println!("Daha eski mesaj yok.");
+                    continue;
+                }
+                "/yenile" => Request::Read(k, String::new()),
+                "/yükle" if row.acp && list.writable => Request::Load(k, reply.revision),
+                "" => continue,
+                s if s.starts_with('/') && !s.starts_with("//") => {
+                    println!("Uzak komut desteklenmiyor. Düz metin için // kullan.");
+                    continue;
+                }
+                _ if !list.writable => {
+                    println!("Salt okunur paylaşım.");
+                    continue;
+                }
+                _ => Request::Send(
+                    k,
+                    reply.revision,
+                    if text.starts_with("//") {
+                        text[1..].into()
+                    } else {
+                        text
+                    },
+                ),
+            };
+            match client.call(&req) {
+                Ok(r) => {
+                    messages(&r);
+                    if matches!(req, Request::Read(..)) {
+                        older = r.older.clone()
+                    }
+                    reply = if r.active { watch(&client, k, r)? } else { r };
+                }
+                Err(e) => {
+                    println!("{e}");
+                    break;
+                }
+            }
+        }
+    }
+}
+/// For people in a terminal, and in one line for the window of another computer.
+fn show(all: Result<Vec<Folder>, String>) -> Result<u8, String> {
+    if !io::stdout().is_terminal() {
+        let (line, code) = match all {
+            Ok(all) => (folders::encode(&all), 0),
+            Err(e) => (format!(r#"{{"v":1,"error":{}}}"#, quote(&clean(&e))), 1),
+        };
+        println!("{line}");
+        return Ok(code);
+    }
+    let all = all?;
+    if all.is_empty() {
+        println!("Sohbeti olan klasör yok.");
+        return Ok(0);
+    }
+    let now = time::now();
+    for f in &all {
+        println!(
+            "{}  {}  {} sohbet · {}  {}",
+            f.id,
+            if f.project.is_some() {
+                "açık  "
+            } else {
+                "kapalı"
+            },
+            f.chats,
+            time::ago(now - f.last),
+            clean(&f.dir.to_string_lossy())
+        )
+    }
+    println!(
+        "\nAçık klasörlerin sohbetlerini, bu hesaba SSH ile Huddlemux’tan giren her cihaz görür.\nAçmak için: huddlemux remote allow --id KİMLİK…   Kapatmak için klasörde: huddlemux remote remove"
+    );
+    Ok(0)
+}
+pub fn run(args: Vec<String>) -> Result<u8, String> {
+    let Some(command) = args.first() else {
+        println!("{HELP}");
+        return Ok(0);
+    };
+    if command == "--help" || command == "help" {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    if command == "stdio" && args.len() == 1 {
+        if io::stdin().is_terminal() || io::stdout().is_terminal() {
+            return Err("SSH için PTY kapalı olmalı (-T).".into());
+        }
+        huddlemux_core::remote::bridge::serve(io::stdin().lock(), io::stdout().lock())?;
+        return Ok(0);
+    }
+    if command == "keep" && args.len() == 1 {
+        huddlemux_core::remote::bridge::keeper::keep()?;
+        return Ok(0);
+    }
+    if command == "timed" && args.len() <= 2 {
+        use huddlemux_core::remote::bridge::keeper;
+        match args.get(1).map(String::as_str) {
+            None => {
+                let all = keeper::told()?;
+                if all.is_empty() {
+                    println!("Bu bilgisayarın kendiliğinden yapacağı bir iş yok.")
+                }
+                all.iter().for_each(|line| println!("{line}"));
+            }
+            Some("--clear") => {
+                keeper::clear()?;
+                println!("Zamanlanmış işler silindi.")
+            }
+            Some(_) => return Err("huddlemux remote timed [--clear]".into()),
+        }
+        return Ok(0);
+    }
+    if command == "folders" && args.len() == 1 {
+        return show(folders::list());
+    }
+    if command == "allow" && args.get(1).is_some_and(|a| a == "--id") {
+        return show(folders::open(&args[2..]));
+    }
+    if matches!(command.as_str(), "allow" | "remove") && args.len() <= 2 {
+        let path = std::path::Path::new(args.get(1).map_or(".", String::as_str));
+        let root = huddlemux_core::remote::bridge::register(path, command == "allow")?;
+        println!(
+            "SSH · {} · {}",
+            if command == "allow" {
+                "Proje eklendi"
+            } else {
+                "Erişim kaldırıldı"
+            },
+            huddlemux_core::model::clean(&root.display().to_string())
+        );
+        return Ok(0);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("Paylaşım için etkileşimli terminal gerekli.".into());
+    }
+    match command.as_str() {
+        "serve" if args[1..].iter().all(|s| s == "--all" || s == "--write") => {
+            let all = args.iter().any(|s| s == "--all");
+            let write = args.iter().any(|s| s == "--write");
+            let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+            println!(
+                "Paylaşım  ·  {}",
+                if all {
+                    "Tüm projeler".into()
+                } else {
+                    huddlemux_core::model::clean(&dir.to_string_lossy())
+                }
+            );
+            if write {
+                println!("Yazma açık. {WARNING}")
+            } else {
+                println!("Salt okunur · Mesaj göndermek için --write kullan.")
+            }
+            let mode = Guard::streaming().map_err(|e| e.to_string())?;
+            let host = Host::start(dir, all, write, crate::transport())?;
+            println!(
+                "{}\nPaylaşım kodu  {}\nEnter veya Ctrl+C ile kapat. En fazla 8 saat.",
+                host.url,
+                host.code()
+            );
+            flush()?;
+            let mut input = input(true);
+            let mut buf = [0; 64];
+            while host.active() {
+                let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                if buf[..n].iter().any(|b| matches!(b, 3 | 4 | 10 | 13 | 27)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100))
+            }
+            host.shutdown();
+            drop(mode);
+            println!("Paylaşım kapandı.")
+        }
+        "connect" if args.len() == 2 => {
+            huddlemux_core::remote::endpoint(args[1].trim_end_matches('/'))?;
+            connect(Client::new(&args[1], &secret()?, crate::transport())?)?
+        }
+        _ => return Err(HELP.into()),
+    }
+    Ok(0)
+}

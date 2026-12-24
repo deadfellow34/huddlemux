@@ -1,0 +1,203 @@
+//! A chat that a terminal of this computer writes to, for a window on another one:
+//! what came to its log since the last question. Nothing here writes to it.
+use super::{
+    Project, STALE,
+    story::{Room, Steps, encode},
+};
+use crate::{
+    agents::{self, Agent},
+    archive::{
+        follow::{Follow, Look, News, State},
+        story::{Entry, Part},
+    },
+    chat::Message,
+    index::Index,
+    json::Value,
+    remote::Reply,
+    time,
+};
+use std::{collections::VecDeque, path::PathBuf};
+
+/// What the hello of a host names that has this operation.
+pub const FEATURE: &str = "follow";
+/// The log of a chat, and what of it still has to be told.
+pub(super) struct Watched {
+    log: Follow,
+    left: VecDeque<Entry>,
+    state: State,
+    /// When the last row was logged.
+    last: Option<i64>,
+}
+impl Watched {
+    fn new(log: Follow) -> Self {
+        Self {
+            log,
+            left: VecDeque::new(),
+            state: State::Done,
+            last: None,
+        }
+    }
+    /// One of its sub-agents.
+    pub(super) fn member(&self, number: u64) -> Option<&Agent> {
+        self.log.member(number)
+    }
+    fn hear(&mut self, news: News) {
+        self.left.extend(news.fresh);
+        (self.state, self.last) = (news.state, news.last)
+    }
+    /// The next messages, and what was done between them if the window asks for that. Also
+    /// how the turn stands after them.
+    fn tell(&mut self, revision: u64, steps: Option<Steps>) -> String {
+        if steps.is_none() {
+            self.left.retain(|e| said(e).is_some())
+        }
+        let (mut messages, mut rows) = (Vec::new(), Vec::new());
+        let (mut room, mut at) = (Room::of(steps), None);
+        while let Some(entry) = self.left.front() {
+            let row = steps.map(|_| encode(entry, steps));
+            let size = row.as_deref().or(said(entry)).map_or(0, str::len);
+            if !room.takes(size) {
+                break;
+            }
+            at = entry.at;
+            let entry = self.left.pop_front();
+            match row {
+                Some(row) => rows.push(row),
+                None => messages.extend(entry.and_then(message)),
+            }
+        }
+        let (state, last) = match self.left.front() {
+            None => (self.state, self.last),
+            // A question ends the turn before it. A message without a mark came into it.
+            Some(next) if next.user && next.mark.is_some() => (State::Done, at),
+            Some(_) => (State::Runs, at),
+        };
+        let more = !self.left.is_empty();
+        let reply = Reply {
+            messages,
+            revision,
+            active: state == State::Runs,
+            ..Default::default()
+        };
+        let state = match state {
+            State::Runs => "runs",
+            State::Done => "done",
+            State::Stopped => "stopped",
+            State::Lost => "lost",
+        };
+        // The clocks of two computers differ.
+        let last = last.map_or("null".into(), |at| at.to_string());
+        let (now, reply) = (time::now(), reply.encode());
+        let rows = steps.map(|_| format!(r#""entries":[{}],"#, rows.join(",")));
+        let rows = rows.unwrap_or_default();
+        format!(
+            r#"{rows}"reply":{reply},"state":"{state}","last":{last},"now":{now},"more":{more}"#
+        )
+    }
+}
+
+/// The words of a message.
+fn said(entry: &Entry) -> Option<&str> {
+    match &entry.part {
+        Part::Text(text) => Some(text),
+        _ => None,
+    }
+}
+fn message(entry: Entry) -> Option<Message> {
+    let Part::Text(text) = entry.part else {
+        return None;
+    };
+    Some(Message {
+        user: entry.user,
+        text,
+        at: entry.at,
+        pictures: entry.pictures,
+        mark: entry.mark,
+    })
+}
+
+impl Project {
+    /// The log of a chat. One that began here may not be in the list yet.
+    fn log(&self, key: u64) -> Option<PathBuf> {
+        let slot = self.slots.get(&key)?;
+        if let Some(chat) = slot.record.and_then(|record| self.board.snapshot(record)) {
+            return chat.source;
+        }
+        let (chat, id) = (&slot.chat, slot.chat.id.as_deref()?);
+        let index = Index::new().ok()?;
+        index.transcript(chat.connection.provider(), id, &chat.cwd)
+    }
+    /// Follows it from now on, and gives the place where its finished turns end.
+    pub(super) fn begin_to_follow(&mut self, key: u64) -> Option<String> {
+        let log = self.log(key)?;
+        let slot = self.slots.get_mut(&key).filter(|s| !s.active())?;
+        slot.follow = Follow::open(&log, &slot.chat).ok().map(Watched::new);
+        Some(format!("{}.0", slot.follow.as_ref()?.log.at()))
+    }
+    /// What is new. With "behind" only what comes after a turn of Ortak itself.
+    pub(super) fn follow(&mut self, key: u64, v: &Value<'_>) -> Result<String, String> {
+        let behind = v["behind"].yes().then(|| self.log(key));
+        let slot = self.slots.get_mut(&key).ok_or(STALE)?;
+        if slot.active() {
+            return Ok("{}".into());
+        }
+        if let Some(log) = behind {
+            let log = log.and_then(|log| Follow::behind(&log, &slot.chat).ok());
+            slot.follow = log.map(Watched::new)
+        }
+        let (revision, steps) = (slot.revision, Steps::asked(v));
+        let watched = slot.follow.as_mut().ok_or(STALE)?;
+        let mut told = Vec::new();
+        // The log may be moved just now. The next look will tell.
+        match watched.log.read().unwrap_or(Look::Same) {
+            Look::Same if watched.left.is_empty() => {}
+            Look::Same => told.push(watched.tell(revision, steps)),
+            Look::Anew => return Ok(r#"{"anew":true}"#.into()),
+            Look::News(news) => {
+                watched.hear(news);
+                told.push(watched.tell(revision, steps))
+            }
+        }
+        // They belong to the last turn, which may still have to be told.
+        if watched.left.is_empty()
+            && let Some(rows) = watched.log.crew()
+        {
+            told.push(format!(r#""agents":[{}]"#, agents::encode(&rows)))
+        }
+        Ok(format!("{{{}}}", told.join(",")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chat::Chat, connection::Connection};
+
+    #[test]
+    fn a_page_that_ends_before_a_message_does_not_end_the_turn_it_came_into() {
+        let folder = std::env::temp_dir();
+        let chat = Chat::at(Connection::Claude, folder.clone(), None).unwrap();
+        let asks = r#"{"type":"user","uuid":"u-1","message":{"content":"Uzun iş"}}"#;
+        let says = r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"text","text":"Bakıyorum: @"}]}}"#;
+        let along = r#"{"type":"attachment","uuid":"u-2","attachment":{"type":"queued_command","prompt":"Bir de bunu","commandMode":"prompt","origin":{"kind":"human"}}}"#;
+        for (n, (next, state)) in [(along, "runs"), (asks, "done")].into_iter().enumerate() {
+            let path = folder.join(format!("ortak-page-{}-{n}.jsonl", std::process::id()));
+            // The first page takes a hundred messages.
+            let mut rows = vec![asks.to_owned()];
+            rows.extend((1..100).map(|n| says.replace('@', &n.to_string())));
+            std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+            let mut watched = Watched::new(Follow::open(&path, &chat).unwrap());
+            rows.extend([next.to_owned(), says.to_owned()]);
+            std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+            let Look::News(news) = watched.log.read().unwrap() else {
+                panic!("{state}: news")
+            };
+            watched.hear(news);
+            assert_eq!(watched.left.len(), 102, "{state}");
+            let told = watched.tell(0, None);
+            let _ = std::fs::remove_file(&path);
+            assert!(told.contains(&format!(r#""state":"{state}""#)), "{told}");
+            assert!(told.contains(r#""more":true"#));
+        }
+    }
+}

@@ -1,0 +1,706 @@
+//! The menus that open over the message box: commands, models, effort and
+//! mode. They all stand on its top edge, so they never cover its buttons.
+use crate::{
+    app::{App, Menu, Msg, Page, SettingsTab},
+    busy_line::tokens,
+    fit::fit,
+    header::HEADER_H,
+    kit::{badge, field, mark, scroll, scroll_beside, searching, switch},
+    layer::pointed,
+    navigation::card,
+    preferences::{DEPTH, Depth},
+    seek::plain,
+    theme::{Ink, control, weight},
+    view::{El, glyph, icon, line, pays, small},
+    worker::Command,
+};
+use huddlemux_core::{
+    catalog::{self, ULTRACODE},
+    chat::Chat,
+    connection::Connection,
+    failure::Kind,
+    model::Provider,
+};
+use iced::{
+    Alignment::Center,
+    Length::{Fill, Shrink},
+    Padding, Task,
+    font::Weight,
+    widget::{Column, button, column, container, operation, row, scrollable, space},
+};
+use std::borrow::Cow;
+
+/// Height of a row, of one with a sentence below its title, and of the heading over a
+/// group of rows.
+const ROW: f32 = 32.;
+const TALL: f32 = 46.;
+const HEAD: f32 = 28.;
+/// Room between a menu and the parts over and under it, and to the edge of
+/// the window.
+const GAP: f32 = 6.;
+const EDGE: f32 = 12.;
+/// Most of a title that has a note beside it.
+const TITLE: f32 = 300.;
+/// Width of the menu whose rows explain themselves.
+const MODES: f32 = 500.;
+/// What ultracode does.
+const ABOUT: &str = "İşi ajanlara böler, daha çok kota harcar";
+
+/// The drawing in front of a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sign {
+    Mark(Provider),
+    Icon(&'static str),
+}
+/// One row of a menu.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub title: String,
+    /// Beside the title, and at the end of the row.
+    pub note: String,
+    pub hint: String,
+    /// Below the title, on one line.
+    pub about: Cow<'static, str>,
+    pub msg: Msg,
+    /// In use now.
+    pub on: bool,
+    /// Turned on and off beside the other rows. The menu stays open for it.
+    pub switch: bool,
+    /// Cannot be chosen; the hint says why.
+    pub off: bool,
+    pub sign: Option<Sign>,
+    /// Heading over this row.
+    pub head: String,
+}
+impl Choice {
+    pub fn new(title: impl Into<String>, msg: Msg) -> Self {
+        Self {
+            title: title.into(),
+            note: String::new(),
+            hint: String::new(),
+            about: Cow::Borrowed(""),
+            msg,
+            on: false,
+            switch: false,
+            off: false,
+            sign: None,
+            head: String::new(),
+        }
+    }
+    /// A model by the name people use, and what tells it from the others.
+    pub(crate) fn model(id: &str) -> Self {
+        let title = crate::titles::model(id);
+        let hint = match () {
+            _ if catalog::newest(id) => "Her zaman en yenisi",
+            // The complete name finds the model too, and a command takes it.
+            _ if title.to_lowercase() != id => id,
+            _ => "",
+        };
+        Self::new(title, Msg::Pick("model".into(), id.into())).hint(hint)
+    }
+    /// The model is left to the assistant.
+    pub(crate) fn no_model() -> Self {
+        Self::new("Otomatik", Msg::Pick("model".into(), "auto".into()))
+            .hint("Asistanın varsayılanı")
+    }
+    /// An effort level, with the provider's own word for it when that differs.
+    pub fn effort(level: &str) -> Self {
+        let name = effort_name(level);
+        let hint = match level {
+            "auto" => "Modelin varsayılanı",
+            _ if name.eq_ignore_ascii_case(level) => "",
+            _ => level,
+        }
+        .to_owned();
+        Self::new(name, Msg::Pick("effort".into(), level.into())).hint(hint)
+    }
+    /// The rows of an effort menu: the levels, and ultracode beside them. `both` says
+    /// that they go together, an older SSH host takes only one of them.
+    pub(crate) fn efforts<'a>(
+        levels: impl Iterator<Item = &'a str>,
+        now: Option<&str>,
+        both: bool,
+    ) -> Vec<Self> {
+        let (level, ultra) = match both {
+            true => now.map_or((None, false), catalog::parts),
+            false => (now, false),
+        };
+        fn word(level: Option<&str>, ultra: bool) -> String {
+            catalog::join(level, ultra).unwrap_or_else(|| "auto".into())
+        }
+        let mut rows = vec![Self::effort("auto").on(level.is_none())];
+        let mut offered = false;
+        for one in levels {
+            if both && one == ULTRACODE {
+                offered = true;
+                continue;
+            }
+            rows.push(Self::effort(one).on(level == Some(one)))
+        }
+        for row in &mut rows {
+            let Msg::Pick(_, value) = &mut row.msg else {
+                continue;
+            };
+            let own = std::mem::take(value);
+            *value = word(Some(own.as_str()).filter(|v| *v != "auto"), ultra)
+        }
+        if offered {
+            let msg = Msg::Pick("effort".into(), word(level, !ultra));
+            let mut row = Self::new(effort_name(ULTRACODE), msg)
+                .about(ABOUT)
+                .on(ultra);
+            (row.switch, row.head) = (true, "Her düzeyle birlikte".into());
+            rows.push(row)
+        }
+        rows
+    }
+    /// The id a row picks.
+    #[cfg(any(test, feature = "visual-test"))]
+    pub fn id(&self) -> &str {
+        match &self.msg {
+            Msg::Pick(_, id) => id,
+            _ => "",
+        }
+    }
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+    pub(crate) fn about(mut self, about: impl Into<Cow<'static, str>>) -> Self {
+        self.about = about.into();
+        self
+    }
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
+        self
+    }
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+    pub(crate) fn off(mut self, off: bool) -> Self {
+        self.off = off;
+        self
+    }
+    pub(crate) fn sign(mut self, sign: Sign) -> Self {
+        self.sign = Some(sign);
+        self
+    }
+    fn row(&self) -> f32 {
+        if self.about.is_empty() { ROW } else { TALL }
+    }
+    fn height(&self) -> f32 {
+        self.row() + if self.head.is_empty() { 0. } else { HEAD }
+    }
+}
+/// Puts a heading over the first row.
+pub(crate) fn under(head: impl Into<String>, mut rows: Vec<Choice>) -> Vec<Choice> {
+    if let Some(first) = rows.first_mut() {
+        first.head = head.into()
+    }
+    rows
+}
+
+/// What an effort level is called. A level without a Turkish name is the name
+/// of a product feature and stays as it is.
+pub fn effort_name(level: &str) -> String {
+    if let (Some(level), true) = catalog::parts(level) {
+        return format!("{} + {ULTRACODE}", effort_name(level));
+    }
+    match level {
+        "" | "auto" => "Otomatik",
+        "none" => "Kapalı",
+        "minimal" => "En düşük",
+        "low" => "Düşük",
+        "medium" => "Orta",
+        "high" => "Yüksek",
+        "xhigh" => "Çok yüksek",
+        "max" => "En yüksek",
+        other => {
+            let mut rest = other.chars();
+            let first = rest.next().map(|c| c.to_ascii_uppercase());
+            return first.into_iter().chain(rest).collect();
+        }
+    }
+    .into()
+}
+
+impl App {
+    /// The rows of the open menu, or of the list a typed "/" opens.
+    pub(crate) fn picker(&self) -> Option<Vec<Choice>> {
+        let t = self.current();
+        if t.approval.is_some() || self.page != Page::Chat {
+            return None;
+        }
+        let mut rows = match self.menu {
+            Some(Menu::Add) => self.additions(),
+            Some(Menu::Commands) => self.commands("/"),
+            None if self.hushed => return None,
+            None if self.mention.is_some() => return self.mentions(),
+            None => {
+                let typed = t.draft.line(0).filter(|_| t.draft.line_count() == 1)?;
+                if !t.slash() {
+                    return None;
+                }
+                let rows = self.commands(&typed.text);
+                if rows.is_empty() {
+                    return None;
+                }
+                rows
+            }
+            Some(Menu::Providers) => Connection::ALL
+                .iter()
+                .map(|&conn| provider(conn).on(conn == t.chat.connection))
+                .collect(),
+            Some(Menu::Detail) => self.details(),
+            Some(Menu::Place) => self.place_rows(),
+            Some(Menu::Drafts) => self.draft_rows(),
+            Some(m @ (Menu::Model | Menu::Effort | Menu::Mode)) => self.options(m),
+        };
+        if t.ssh.is_some() {
+            rows.retain(|r| !matches!(r.msg, Msg::Switch(conn) if !self.ssh_installed(conn)))
+        }
+        if matches!(self.menu, Some(Menu::Model | Menu::Providers)) {
+            let q = plain(&t.model_query);
+            let own = plain(t.chat.connection.label()).contains(&q);
+            rows.retain(|r| {
+                plain(&r.title).contains(&q)
+                    || plain(&crate::lang::say(&r.title)).contains(&q)
+                    || plain(&r.hint).contains(&q)
+                    || own && matches!(r.msg, Msg::Pick(..))
+            });
+        }
+        Some(rows)
+    }
+    fn details(&self) -> Vec<Choice> {
+        let t = self.current();
+        let conn = t.chat.connection;
+        let p = &self.prefs;
+        let now = Depth::of(p);
+        let level = |one: Depth| {
+            let row = Choice::new(one.title(), one.set(p).into());
+            row.about(one.hint()).on(one == now)
+        };
+        let mut rows: Vec<_> = Depth::ALL.map(level).into();
+        if now != Depth::Off {
+            let (word, value) = match p.provider_enabled(conn.provider()) {
+                true => ("gizle", "off"),
+                false => ("göster", "on"),
+            };
+            let title = format!("{} özetini {word}", short(conn));
+            rows.push(Choice::new(
+                title,
+                Msg::Pick("thinking".into(), value.into()),
+            ));
+        }
+        let page = Msg::Preferences(SettingsTab::Chat);
+        rows.push(Choice::new("Tüm görünüm ayarları", page));
+        rows
+    }
+    fn options(&self, menu: Menu) -> Vec<Choice> {
+        let t = self.current();
+        let conn = t.chat.connection;
+        let chat = t.next_chat();
+        let mut rows = if menu == Menu::Mode && t.governed() {
+            let mut rows = self.mode_rows();
+            if conn.profile().is_some() {
+                let head = format!("{} çalışma modu", short(conn));
+                rows.extend(under(head, self.reported(menu)))
+            }
+            rows
+        } else if conn.profile().is_some() {
+            self.reported(menu)
+        } else if t.ssh.is_some() && menu != Menu::Mode {
+            self.ssh_models()
+        } else {
+            match menu {
+                Menu::Model => self.models(&chat),
+                Menu::Effort => self.levels(&chat),
+                _ => vec![],
+            }
+        };
+        if menu == Menu::Model {
+            rows = under(format!("{} modelleri", short(conn)), rows);
+            for row in &mut rows {
+                row.sign = Some(Sign::Mark(conn.provider()))
+            }
+            let others = Connection::ALL.iter().filter(|&&v| v != conn);
+            let head = if t.docs.is_empty() {
+                "Diğer asistanlar"
+            } else {
+                "Sohbeti başka asistanla sürdür"
+            };
+            rows.extend(under(head, others.map(|&v| provider(v)).collect()));
+        }
+        rows
+    }
+    pub(super) fn models(&self, chat: &Chat) -> Vec<Choice> {
+        let t = self.current();
+        let catalog = &self.library.catalog;
+        let denied = |id: &str| {
+            let attempts = t.docs.iter().rev().filter_map(|d| d.attempt.as_ref());
+            attempts.filter(|a| a.model == id).any(|a| {
+                let failure = a.failure.as_ref();
+                failure.is_some_and(|f| f.kind == Kind::Model)
+            })
+        };
+        let auto = Choice::no_model().on(chat.model.is_none());
+        let models = catalog.models(chat).into_iter().map(|m| {
+            let off = denied(&m.id);
+            let window = m.window.map(|n| format!("{} bağlam", tokens(n)));
+            let row = Choice::model(&m.id);
+            let about = Some(row.hint.clone()).filter(|hint| !hint.is_empty());
+            let hint = match off {
+                true => "Hesap erişimi yok".into(),
+                false => about
+                    .into_iter()
+                    .chain(window)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            row.hint(hint)
+                .on(chat.model.as_ref() == Some(&m.id))
+                .off(off)
+        });
+        std::iter::once(auto).chain(models).collect()
+    }
+    /// Automatic, then what the model of `chat` offers.
+    fn levels(&self, chat: &Chat) -> Vec<Choice> {
+        let model = self.library.catalog.current(chat);
+        let level = self.current().effort(&model);
+        // A model without levels has nothing to choose.
+        if model.levels.is_empty() {
+            return vec![];
+        }
+        let levels = model.levels.iter().map(String::as_str);
+        let mut rows = Choice::efforts(levels, chat.effort.as_deref(), true);
+        if rows[0].on
+            && let (Some(level), _) = catalog::parts(&level)
+        {
+            rows[0].hint = format!("Şu an {}", effort_name(level).to_lowercase())
+        }
+        rows
+    }
+    /// The options an ACP agent reports about itself.
+    fn reported(&self, menu: Menu) -> Vec<Choice> {
+        let t = self.current();
+        let (key, list) = match menu {
+            Menu::Model => ("model", &t.options.model),
+            Menu::Mode => ("mode", &t.options.mode),
+            _ => ("effort", &t.options.effort),
+        };
+        let load = list.items.is_empty() && (t.worker.is_none() || t.chat.remote.is_none());
+        let load = load.then(|| {
+            let msg = Msg::Start(Command::Open(t.chat.remote.is_some()));
+            Choice::new("Seçenekleri asistandan yükle", msg)
+        });
+        let current = t.picked(key).unwrap_or(&list.current);
+        let items = list.items.iter().map(|(id, title)| {
+            Choice::new(title.clone(), Msg::Pick(key.into(), id.clone()))
+                .hint(if id == title { "" } else { id })
+                .on(id == current)
+        });
+        load.into_iter().chain(items).collect()
+    }
+    /// The row Enter takes, unless a whole command was typed.
+    pub(crate) fn chosen(&self) -> Option<Msg> {
+        let rows = self.picker()?;
+        if self.menu.is_none() && self.cursor.is_none() {
+            let typed = self.current().draft.text();
+            if self.mention.is_none() && self.whole(&typed) {
+                return None;
+            }
+        }
+        let row = rows.get(self.highlighted(&rows))?;
+        (!row.off).then(|| row.msg.clone())
+    }
+    fn highlighted(&self, rows: &[Choice]) -> usize {
+        let on = || rows.iter().position(|r| r.on && !r.switch);
+        // A row above may only say why something is missing.
+        let first = || rows.iter().position(|r| !r.off);
+        self.cursor.or_else(on).or_else(first).unwrap_or(0)
+    }
+    /// Moves the highlight and keeps it in view.
+    pub(crate) fn navigate(&mut self, down: bool) -> Task<Msg> {
+        let Some(rows) = self.picker().filter(|rows| !rows.is_empty()) else {
+            return Task::none();
+        };
+        let (n, i) = (rows.len(), self.highlighted(&rows));
+        let index = (if down { i + 1 } else { i + n - 1 }) % n;
+        self.cursor = Some(index);
+        let above: f32 = rows[..index].iter().map(Choice::height).sum();
+        let y = (above - 2. * ROW).max(0.);
+        operation::scroll_to("choices", scrollable::AbsoluteOffset { x: 0., y })
+    }
+
+    pub fn choices(&self, c: Ink) -> Option<El<'_>> {
+        let t = self.current();
+        let rows = self.picker()?;
+        let search = matches!(self.menu, Some(Menu::Model | Menu::Providers));
+        let title = match self.menu {
+            Some(Menu::Effort) => "Çaba düzeyi",
+            Some(Menu::Mode) => t.mode_name(),
+            Some(Menu::Detail) => DEPTH,
+            Some(Menu::Place) => "Nerede çalışsın?",
+            Some(Menu::Drafts) => "Kenardaki taslaklar",
+            _ => "",
+        };
+        let at = self.highlighted(&rows);
+        let tall: f32 = rows.iter().map(Choice::height).sum();
+        let mut list = Column::new().width(Fill);
+        if rows.is_empty() {
+            let words = match self.menu {
+                Some(Menu::Mode) if t.ssh.is_some() => {
+                    "İzinleri uzak bilgisayardaki ayarlar belirler."
+                }
+                Some(Menu::Mode) => "Bu sohbette araç çalışmaz, izin de gerekmez.",
+                _ => "Eşleşen seçenek yok.",
+            };
+            list = list.push(container(small(words, c.muted)).padding(12))
+        }
+        for (i, choice) in rows.into_iter().enumerate() {
+            if !choice.head.is_empty() {
+                if i > 0 {
+                    list = list.push(line(c))
+                }
+                list = list.push(
+                    container(small(choice.head.clone(), c.muted))
+                        .padding([0, 8])
+                        .center_y(HEAD - if i > 0 { 1. } else { 0. }),
+                )
+            }
+            let on = i == at;
+            let over = (!on && !choice.off).then_some(Msg::Over(i));
+            list = list.push(pointed(choice_row(choice, on, c), over))
+        }
+        // Without its bounds yet, the box is somewhere near the bottom.
+        let b = self.in_page(t.composer_bounds);
+        let top = if b.height > 0. {
+            b.y
+        } else {
+            self.height - 150.
+        };
+        let rest = self.menu.is_none() && self.some_files_missing();
+        let chrome = 16.
+            + if search { 46. } else { 0. }
+            + if title.is_empty() { 0. } else { HEAD }
+            + if rest { HEAD } else { 0. };
+        // The title of the chat stays free.
+        let above = top - 2. * GAP - HEADER_H - chrome;
+        // On the page of a new chat the box stands in the middle, with more room below.
+        let foot = match self.menu {
+            Some(Menu::Place) => super::foot::FOOT_H,
+            _ => GAP,
+        };
+        let under = b.y + b.height + foot;
+        let below = self.height - under - EDGE - chrome;
+        // A list of modes is short, and one wants to see them all beside each other.
+        let least = match self.menu {
+            Some(Menu::Mode) => tall.min(self.height - 2. * EDGE - chrome),
+            _ => 3. * ROW,
+        };
+        // A short window has too little room on both sides of the box; cover it instead.
+        let (room, side) = if b.height > 0. && below > above && below >= least {
+            (below, Side::Below(under))
+        } else if above >= least {
+            (above, Side::Above(self.height - top + GAP))
+        } else {
+            (self.height - 2. * EDGE - chrome, Side::Above(EDGE))
+        };
+        let most = match self.menu {
+            Some(Menu::Mode | Menu::Place) => room,
+            _ => 10.5 * ROW,
+        };
+        let height = tall.max(ROW + 8.).min(room).min(most);
+        let mut body = Column::new();
+        if !title.is_empty() {
+            body = body.push(
+                container(small(title, c.muted))
+                    .padding([0, 8])
+                    .center_y(HEAD),
+            )
+        }
+        if search {
+            body = body.push(
+                container(searching(
+                    field("Model veya asistan ara", &t.model_query)
+                        .id("model-search")
+                        .on_input(Msg::QueryModel),
+                    c,
+                ))
+                .padding(Padding::ZERO.bottom(8)),
+            )
+        }
+        let list = if tall > height {
+            scroll_beside(list, 4.)
+        } else {
+            scroll(list)
+        };
+        let mut body = body.push(list.id("choices").height(height));
+        if rest {
+            let words = "Proje çok büyük, listede her dosya yok.";
+            body = body.push(
+                container(small(words, c.muted))
+                    .padding([0, 8])
+                    .center_y(HEAD),
+            )
+        }
+        let wide = match self.menu {
+            Some(Menu::Model | Menu::Providers) => 400.,
+            Some(Menu::Mode) if t.governed() => MODES,
+            Some(Menu::Place) => MODES,
+            Some(Menu::Detail | Menu::Add) => 360.,
+            Some(Menu::Effort | Menu::Mode) => 300.,
+            _ => 480.,
+        };
+        let width = f32::min(wide, self.width - 2. * EDGE);
+        let left = b.x.clamp(EDGE, (self.width - width - EDGE).max(EDGE));
+        let place = Padding::ZERO.left(left);
+        let from = match side {
+            Side::Above(_) => 6.,
+            Side::Below(_) => -6.,
+        };
+        let card = container(self.arrives(card(body, width, c), from));
+        Some(match side {
+            Side::Above(bottom) => card.align_bottom(Fill).padding(place.bottom(bottom)).into(),
+            Side::Below(top) => card.align_top(Fill).padding(place.top(top)).into(),
+        })
+    }
+}
+/// Where a menu stands, by its distance from the lower or the upper edge of the window.
+enum Side {
+    Above(f32),
+    Below(f32),
+}
+fn short(conn: Connection) -> &'static str {
+    crate::view::short_name(conn)
+}
+fn provider(conn: Connection) -> Choice {
+    Choice::new(conn.label(), Msg::Switch(conn))
+        .hint(pays(conn))
+        .sign(Sign::Mark(conn.provider()))
+}
+fn choice_row<'a>(choice: Choice, active: bool, c: Ink) -> El<'a> {
+    let height = choice.row();
+    let hint: El = if choice.off && !choice.hint.is_empty() {
+        badge(choice.hint, c.red)
+    } else {
+        small(choice.hint, c.muted)
+    };
+    let alone = choice.note.is_empty();
+    let title = fit(choice.title)
+        .size(13.5)
+        .color(if choice.off { c.muted } else { c.fg })
+        .font(weight(if choice.on {
+            Weight::Medium
+        } else {
+            Weight::Normal
+        }))
+        .width(if alone { Fill } else { Shrink });
+    let title: El = if alone {
+        title.into()
+    } else {
+        container(title).max_width(TITLE).into()
+    };
+    let note = (!alone).then(|| fit(choice.note).size(12.5).color(c.muted).width(Fill));
+    let about =
+        (!choice.about.is_empty()).then(|| fit(choice.about).size(12.5).color(c.muted).width(Fill));
+    let check: El = if choice.switch {
+        switch(choice.on, choice.msg.clone(), c)
+    } else if choice.on {
+        icon("check", c.fg)
+    } else {
+        space().into()
+    };
+    let sign = choice.sign.map(|sign| match sign {
+        Sign::Mark(provider) => mark(provider, 15., c),
+        Sign::Icon(name) => glyph(name, if active { c.fg } else { c.muted }, 15.),
+    });
+    // It belongs to the title, also when there is a sentence below that.
+    let sign = sign.map(|sign| match about {
+        Some(_) => container(sign)
+            .height(Fill)
+            .padding(Padding::ZERO.top(6.5))
+            .into(),
+        None => sign,
+    });
+    let line = row![title, note, hint].spacing(9).align_y(Center);
+    let body = row![sign, column![line, about].spacing(2).width(Fill), check]
+        .spacing(9)
+        .align_y(Center)
+        .height(Fill)
+        .width(Fill);
+    button(body)
+        .padding([0, 9])
+        .height(height)
+        .width(Fill)
+        .style(move |t, s| control(t, s, active))
+        .on_press_maybe((!choice.off).then_some(choice.msg))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_levels_have_turkish_names_and_products_keep_theirs() {
+        for (level, name) in [
+            ("", "Otomatik"),
+            ("auto", "Otomatik"),
+            ("low", "Düşük"),
+            ("xhigh", "Çok yüksek"),
+            ("max", "En yüksek"),
+            ("persistent", "Persistent"),
+            ("ultracode", "Ultracode"),
+            ("high+ultracode", "Yüksek + ultracode"),
+        ] {
+            assert_eq!(effort_name(level), name);
+        }
+    }
+
+    /// What the rows pick, and which of them are in use.
+    fn efforts(now: Option<&str>, both: bool) -> (String, String) {
+        let levels = "low high max ultracode".split(' ');
+        let rows = Choice::efforts(levels, now, both);
+        let ids = |rows: Vec<&Choice>| {
+            let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
+            ids.join(" ")
+        };
+        let on = ids(rows.iter().filter(|r| r.on).collect());
+        (ids(rows.iter().collect()), on)
+    }
+    #[test]
+    fn ultracode_stands_beside_the_levels_and_keeps_the_one_that_is_picked() {
+        let said = |all: &str, on: &str| (all.to_owned(), on.to_owned());
+        assert_eq!(
+            efforts(Some("high"), true),
+            said("auto low high max high+ultracode", "high")
+        );
+        let all = "ultracode low+ultracode high+ultracode max+ultracode high";
+        assert_eq!(
+            efforts(Some("high+ultracode"), true),
+            said(all, "high+ultracode high")
+        );
+        let all = "ultracode low+ultracode high+ultracode max+ultracode auto";
+        assert_eq!(
+            efforts(Some("ultracode"), true),
+            said(all, "ultracode auto")
+        );
+        // An older host has it as one of the levels.
+        assert_eq!(
+            efforts(Some("ultracode"), false),
+            said("auto low high max ultracode", "ultracode")
+        );
+    }
+
+    #[test]
+    fn a_heading_stands_over_the_first_row_only() {
+        let rows = under(
+            "Baş",
+            vec![Choice::new("a", Msg::Escape), Choice::new("b", Msg::Escape)],
+        );
+        assert_eq!((rows[0].height(), rows[1].height()), (ROW + HEAD, ROW));
+        assert!(under("Baş", vec![]).is_empty());
+    }
+}

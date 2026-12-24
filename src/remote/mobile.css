@@ -1,0 +1,200 @@
+/* What only the page of the terminal program has. The look both pages share
+   comes before this, from look.css. */
+
+#login {
+  display: grid;
+  gap: 8px;
+  font-size: 0.9375rem;
+}
+#login > label {
+  font-weight: 500;
+}
+#login > .press {
+  margin-top: 8px;
+}
+.secret {
+  position: relative;
+}
+.secret > .field {
+  padding-right: 48px;
+  font-family: var(--mono);
+  font-size: 1rem;
+}
+.secret > .tool {
+  position: absolute;
+  inset: 0 0 auto auto;
+}
+.secret > [aria-pressed="true"] {
+  color: var(--fg);
+}
+#gate .small {
+  font-size: 0.8125rem;
+}
+#exit {
+  margin-left: 4px;
+}
+.find {
+  position: relative;
+  margin-bottom: 16px;
+  padding: 0 4px;
+}
+.find > .field {
+  padding-right: 48px;
+  font-size: 1rem;
+  appearance: none;
+}
+.find > .field::-webkit-search-cancel-button {
+  display: none;
+}
+.find > .tool {
+  position: absolute;
+  inset: 0 4px auto auto;
+}
+#more {
+  padding: 12px;
+}
+#more:empty {
+  display: none;
+}
+
+/* What is pinned stands on top, what was put away below. */
+.rows > .shelf,
+.rows .shelf {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+  padding: 14px 12px 6px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.rows button.shelf {
+  min-height: 44px;
+  padding-block: 8px;
+}
+.rows > .line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.rows > .line > .tool {
+  display: grid;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  grid-template-columns: auto;
+  place-items: center;
+}
+.rows > .line > button > .sign:last-child:not(:first-child) {
+  display: none;
+}
+.marks {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+  padding: 2px 12px 10px 46px;
+}
+.marks > .press {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 10px;
+  text-align: center;
+}
+
+/* The box to write in, with the model below the text and what goes with it. */
+.compose {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+.compose > textarea {
+  grid-column: 1 / -1;
+}
+#choose {
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: -10px;
+  padding: 0 10px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+#choose > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#choose > .sign {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+#choose:active {
+  background: var(--active);
+}
+.compose > .round {
+  grid-column: 3;
+}
+#stage > time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* One of several: who works, the model, the effort. */
+.choices {
+  display: grid;
+  gap: 2px;
+  margin-inline: -10px;
+}
+.choices > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  text-align: left;
+}
+.choices > button > span {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+.choices small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.choices > [aria-pressed="true"] {
+  background: var(--active);
+}
+.choices > [aria-disabled="true"] {
+  color: var(--muted);
+}
+.choices.side-by-side {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-inline: 0;
+}
+.side-by-side > button {
+  width: auto;
+  padding: 6px 14px;
+  border: 1px solid var(--edge);
+  font-size: 0.9375rem;
+}
+.side-by-side > [aria-pressed="true"] {
+  border-color: var(--strong);
+}
+.sheet .press {
+  justify-self: start;
+}
+.sheet .press.first {
+  justify-self: stretch;
+}
+.sheet select {
+  font-size: 1rem;
+}

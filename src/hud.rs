@@ -1,0 +1,164 @@
+//! Conversation counters and estimates. Context is a snapshot, not a running total.
+use crate::{
+    catalog::Catalog,
+    chat::Chat,
+    index::Stats,
+    json::Value,
+    model::{Tokens, clean},
+    quota::Quota,
+};
+
+// Standard USD / million tokens: uncached, read, five-minute write, output.
+pub fn estimate(model: &str, t: Tokens) -> Option<f64> {
+    if t.read.saturating_add(t.write) > t.input || t.input.saturating_add(t.output) != t.total {
+        return None;
+    }
+    let long = t.input > 272_000;
+    let (i, r, w, o) = match model {
+        "gpt-6.3-astra" | "gpt-6.2-astra" if long => (16., 0.8, 20., 60.),
+        "gpt-6.3-astra" | "gpt-6.2-astra" => (8., 0.4, 10., 40.),
+        "gpt-6.2-sol" | "gpt-6.1-sol" if long => (4., 0.2, 5., 15.),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => (2., 0.1, 2.5, 10.),
+        "gpt-6.1-terra" if long => (2., 0.1, 2.5, 7.5),
+        "gpt-6.1-terra" => (1., 0.05, 1.25, 5.),
+        "gpt-6-luna" if long => (0.2, 0.02, 0.25, 0.75),
+        "gpt-6-luna" => (0.1, 0.01, 0.125, 0.5),
+        "gpt-5.4-mini" if t.write == 0 => (0.75, 0.075, 0., 4.5),
+        "claude-fable-5-2" => (8., 0.20, 10., 40.),
+        "claude-opus-5-6" | "claude-opus-5-5" => (4., 0.20, 5., 20.),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2., 0.10, 2.5, 10.),
+        "claude-haiku-5-5" if t.input > 100_000 => (0.5, 0.05, 0.625, 2.5),
+        "claude-haiku-5-5" => (0.1, 0.01, 0.125, 0.5),
+        _ => return None,
+    };
+    Some(
+        ((t.input - t.read - t.write) as f64 * i
+            + t.read as f64 * r
+            + t.write as f64 * w
+            + t.output as f64 * o)
+            / 1e6,
+    )
+}
+pub fn count(n: u64) -> String {
+    match n {
+        0..=9999 => amount(n),
+        10000..=999999 => format!("{:.1}K", n as f64 / 1000.),
+        1000000..=999999999 => format!("{:.2}M", n as f64 / 1e6),
+        _ => format!("{:.2}B", n as f64 / 1e9),
+    }
+}
+fn breakdown(t: &Value<'_>) -> Option<Tokens> {
+    Some(Tokens {
+        input: t["inputTokens"].number().unwrap_or(0),
+        read: t["cachedInputTokens"].number().unwrap_or(0),
+        write: t["cacheWriteInputTokens"].number().unwrap_or(0),
+        output: t["outputTokens"].number().unwrap_or(0),
+        total: t["totalTokens"].number()?,
+    })
+}
+pub struct Hud {
+    pub stats: Stats,
+    pub model: String,
+    pub effort: String,
+    pub context: Option<u64>,
+    pub measured: Option<i64>,
+    pub estimated: bool,
+    pub capacity: Option<u64>,
+    pub quota: Option<Quota>,
+    pub limits: Vec<crate::allowance::Card>,
+    pub visible: bool,
+    pub connection: crate::connection::Connection,
+    pub project: String,
+    pub notice: String,
+    pub progress: crate::progress::Progress,
+}
+impl Hud {
+    pub fn new(chat: &Chat, catalog: &Catalog) -> Self {
+        let m = catalog.current(chat);
+        Self {
+            stats: chat.stats,
+            model: m.id,
+            effort: m.default,
+            context: chat.context,
+            measured: None,
+            estimated: chat.connection.provider() == crate::model::Provider::Claude,
+            capacity: chat.capacity.or(m.window),
+            quota: chat.quota.clone(),
+            limits: vec![],
+            visible: true,
+            connection: chat.connection,
+            project: clean(&chat.cwd.file_name().unwrap_or_default().to_string_lossy()),
+            notice: String::new(),
+            progress: crate::progress::Progress::new(chat.thinking),
+        }
+    }
+    pub fn snapshot(&self) -> crate::indicators::Context {
+        crate::indicators::Context {
+            used: self.context,
+            capacity: self.capacity,
+            at: self.measured,
+            estimated: self.estimated,
+        }
+    }
+    pub fn invalidate(&mut self) {
+        self.context = None;
+        self.measured = None;
+        self.estimated = false;
+    }
+    pub fn model_changed(&mut self, model: String) {
+        if model != self.model {
+            self.invalidate();
+            self.capacity = None;
+            self.model = model;
+        }
+    }
+    pub fn cards(&self) -> Vec<crate::allowance::Card> {
+        if self.connection.api() {
+            return vec![];
+        }
+        crate::allowance::combined(
+            self.connection.provider(),
+            self.quota.as_ref(),
+            &[&self.limits],
+        )
+    }
+    pub fn record(&mut self, t: Tokens) {
+        self.measured = Some(crate::time::now());
+        self.context = Some(t.total);
+        self.stats.record(&self.model, t)
+    }
+    pub fn codex_usage(&mut self, v: &Value<'_>) {
+        if breakdown(&v["total"]).is_some_and(|t| t.total < self.stats.tokens.total) {
+            return;
+        }
+        if let Some(window) = v["modelContextWindow"].number::<u64>().filter(|n| *n > 0) {
+            self.capacity = Some(window)
+        }
+        let Some(last) = breakdown(&v["last"]) else {
+            return;
+        };
+        self.measured = Some(crate::time::now());
+        self.context = Some(last.total);
+        if let Some(total) = breakdown(&v["total"]) {
+            if total.total <= self.stats.tokens.total {
+                return;
+            }
+            let d = total.delta(self.stats.tokens);
+            self.stats.record(&self.model, d);
+            self.stats.tokens = total;
+        } else {
+            self.stats.record(&self.model, last)
+        }
+    }
+}
+pub fn amount(v: u64) -> String {
+    let raw = v.to_string();
+    let mut out = String::new();
+    for (i, digit) in raw.chars().enumerate() {
+        if i != 0 && (raw.len() - i).is_multiple_of(3) {
+            out.push('.')
+        }
+        out.push(digit);
+    }
+    out
+}

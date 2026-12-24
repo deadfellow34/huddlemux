@@ -1,0 +1,334 @@
+//! How freely the assistant may work in a chat: the chips and the menu that choose
+//! it, the question before full access, and plan mode.
+use super::{
+    chips::{Words, arrow, chip, label, sign as drawing},
+    menu::{Choice, Sign},
+};
+use crate::lang::text;
+use crate::{
+    app::{App, Menu, Msg, Page, Tab, focus},
+    dialog::Dialog,
+    kit::{Look, notice, press},
+    shortcuts::spelled,
+    theme::Ink,
+    view::{El, glyph, short_name, small, to_name},
+    worker::Request,
+};
+use huddlemux_core::{
+    connection::Connection,
+    mode::{Mode, offered},
+    stream::Answer,
+};
+use iced::{
+    Task,
+    widget::{column, row, text_editor},
+};
+
+/// Keys of plan mode, in the message box.
+pub(crate) const PLAN_KEYS: &str = "Shift Tab";
+/// What the choice is called: here, and where an ACP agent brings modes of its own.
+const NAME: &str = "İzinler";
+/// Letters of the name of a mode on its chip. An agent may call one as it likes.
+pub(super) const NAMED: usize = 22;
+pub(super) const OWN: &str = "Çalışma modu";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Pick(Mode),
+    /// The answer to the question about full access.
+    Full(bool),
+    /// Plan mode on or off.
+    Plan,
+}
+impl From<Act> for Msg {
+    fn from(act: Act) -> Self {
+        Self::Mode(act)
+    }
+}
+
+/// What the user picked for a chat in this window. Nothing of it is stored, and a
+/// turn brings its chat back as it was sent, so it is kept apart from that.
+#[derive(Clone, Debug, Default)]
+pub struct Rights {
+    pub mode: Mode,
+    /// The next message asks for a plan.
+    pub plan: bool,
+    /// Full access was picked and waits for a yes.
+    pub asks: bool,
+    /// What the provider told last: the mode it was asked for and the one in force.
+    /// None inside: one that only the provider has a name for.
+    told: Option<(Mode, Option<Mode>)>,
+}
+impl Rights {
+    /// The mode in force, where it is not the one the user picked.
+    pub fn other(&self) -> Option<Option<Mode>> {
+        let told = self.told.filter(|(asked, _)| *asked == self.mode);
+        let real = told.map(|(_, real)| real)?;
+        (real != Some(self.mode)).then_some(real)
+    }
+}
+impl Tab {
+    /// This window decides how freely the assistant works here. An older host of an SSH
+    /// chat decides that itself, and an ACP agent brings modes of its own.
+    pub(crate) fn governed(&self) -> bool {
+        let conn = self.chat.connection;
+        let there = |s: &crate::ssh::Target| {
+            if conn.subscription() {
+                s.modes
+            } else {
+                s.frees
+            }
+        };
+        self.ssh.as_ref().is_none_or(there) && !offered(conn).is_empty()
+    }
+    /// Plan mode is one of Codex and Claude Code. Agents bring it as a mode of their own.
+    pub(crate) fn plans(&self) -> bool {
+        self.governed() && self.chat.connection.subscription()
+    }
+    /// What the choice is called in this chat.
+    pub(crate) fn mode_name(&self) -> &'static str {
+        match self.chat.connection.profile() {
+            Some(_) if !self.governed() => OWN,
+            _ => NAME,
+        }
+    }
+    /// The next message goes with what the user picked.
+    pub(crate) fn arm(&mut self) {
+        let known = offered(self.chat.connection).contains(&self.rights.mode);
+        let mode = if known {
+            self.rights.mode
+        } else {
+            Mode::Provider
+        };
+        let picked = (mode, self.rights.plan && self.plans());
+        let picked = self.governed().then_some(picked);
+        (self.chat.mode, self.chat.plan) = picked.unwrap_or_default()
+    }
+    pub(crate) fn mode_told(&mut self, real: Option<Mode>) {
+        self.rights.told = Some((self.chat.mode, real))
+    }
+    /// Answers the request that goes with a plan. False when it has to wait for the
+    /// user, as on another computer.
+    pub(crate) fn lets_pass(&self, plan: &Request) -> bool {
+        let worker = self.worker.as_ref().filter(|_| self.ssh.is_none());
+        let mine = plan.id == self.id && plan.turn == self.turn;
+        mine && worker.is_some_and(|w| w.answer(plan, Answer::Allow))
+    }
+    /// Claude Code changes its mode in the middle of a turn, and for an agent it is Ortak
+    /// that says yes to its steps.
+    fn changes_now(&self) -> bool {
+        self.busy && self.chat.connection != Connection::Codex
+    }
+}
+
+fn sign(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Provider => "shield",
+        Mode::Ask => "ask",
+        Mode::Edits => "approved",
+        Mode::Auto => "bolt",
+        Mode::Full => "unlock",
+    }
+}
+impl App {
+    /// The mode in force and its name. None where this window does not choose it.
+    pub(super) fn mode_shown(&self) -> Option<(Mode, &str)> {
+        let t = self.current();
+        let shown = match t.rights.other() {
+            Some(Some(real)) => (real, real.label()),
+            Some(None) => (Mode::Provider, "Asistanın modu"),
+            // The mode that an agent brought says more than that it is its own.
+            None if t.rights.mode == Mode::Provider && t.own_mode().is_some() => {
+                (Mode::Provider, t.own_mode().unwrap_or_default())
+            }
+            None => (t.rights.mode, t.rights.mode.label()),
+        };
+        t.governed().then_some(shown)
+    }
+    /// What the line below the box says when the assistant works with another mode than
+    /// the one that was picked.
+    pub(super) fn mode_refused(&self) -> Option<String> {
+        let t = self.current();
+        let real = t.rights.other().filter(|_| t.governed())?;
+        let picked = t.rights.mode.label();
+        Some(match real {
+            Some(real) => format!(
+                "“{}” geçerli, {} “{picked}” seçimini kabul etmedi",
+                real.label(),
+                short_name(t.chat.connection)
+            ),
+            None => format!("Asistanın kendi modu geçerli, “{picked}” kabul edilmedi"),
+        })
+    }
+    /// The mode and the plan.
+    pub(super) fn mode_chips(&self, words: Words, c: Ink) -> Vec<El<'_>> {
+        let Some((mode, name)) = self.mode_shown() else {
+            return vec![];
+        };
+        let r = &self.current().rights;
+        let ink = if mode == Mode::Full || r.other().is_some() {
+            c.gold
+        } else {
+            c.muted
+        };
+        let mode = row![
+            drawing(sign(mode), ink),
+            words
+                .mode
+                .then(|| label(crate::view::cut(name, NAMED), ink)),
+            arrow(words, c)
+        ];
+        let open = self.menu == Some(Menu::Mode);
+        let mode = chip(mode, Msg::Menu(Menu::Mode), open, self.mode_hint());
+        if !self.current().plans() {
+            return vec![mode];
+        }
+        let ink = if r.plan { c.fg } else { c.muted };
+        let plan = row![drawing("list", ink), words.plan.then(|| label("Plan", ink))];
+        let state = if r.plan { "açık" } else { "kapalı" };
+        let hint = format!(
+            "Plan modu {state} ({})\nAçıkken yalnızca plan hazırlanır, uygulamak için onayın beklenir.",
+            spelled(PLAN_KEYS)
+        );
+        vec![mode, chip(plan, Act::Plan.into(), r.plan, hint)]
+    }
+    fn mode_hint(&self) -> String {
+        let t = self.current();
+        let r = &t.rights;
+        let mut hint = format!("{NAME}: {}", r.mode.label());
+        match r.other() {
+            Some(Some(real)) => hint.push_str(&format!("\nŞu an geçerli olan: {}", real.label())),
+            Some(None) => hint.push_str("\nŞu an asistanın kendi belirlediği bir mod geçerli."),
+            None => {}
+        }
+        if t.busy && !t.changes_now() && t.chat.mode != r.mode {
+            hint.push_str("\nÇalışan yanıt değişmez, sonraki mesajda geçerli olur.")
+        }
+        hint
+    }
+    pub(super) fn mode_rows(&self) -> Vec<Choice> {
+        let t = self.current();
+        let conn = t.chat.connection;
+        let modes = offered(conn).iter();
+        let row = |&mode: &Mode| {
+            Choice::new(mode.label(), Act::Pick(mode).into())
+                .about(mode.hint(conn))
+                .sign(Sign::Icon(sign(mode)))
+                .on(t.rights.mode == mode)
+        };
+        modes.map(row).collect()
+    }
+    /// One of Ortak's modes by its name.
+    pub(super) fn mode_of(&self, name: &str) -> Option<Mode> {
+        let word = crate::seek::plain(name);
+        let named = |mode: &&Mode| {
+            let label = crate::seek::plain(mode.label());
+            let also = **mode == Mode::Full && word.starts_with("bypass");
+            mode.name() == word || label == word || also
+        };
+        let modes = offered(self.current().chat.connection).iter();
+        modes.copied().find(|mode| named(&mode))
+    }
+    /// A mode by its name, typed behind "/mode".
+    pub(super) fn mode_named(&mut self, name: &str) -> Task<Msg> {
+        match self.mode_of(name) {
+            Some(mode) => self.mode_act(Act::Pick(mode)),
+            None => {
+                self.tab().error = format!("“{name}” adında bir izin seçeneği yok.");
+                Task::none()
+            }
+        }
+    }
+    pub(crate) fn mode_act(&mut self, act: Act) -> Task<Msg> {
+        if !self.current().governed() {
+            return Task::none();
+        }
+        self.menu = None;
+        self.cursor = None;
+        let t = self.tab();
+        match act {
+            // Asked every time, because nothing holds the assistant back after it.
+            Act::Pick(Mode::Full) if t.rights.mode != Mode::Full => {
+                t.rights.asks = true;
+                return Task::none();
+            }
+            Act::Pick(mode) if !offered(t.chat.connection).contains(&mode) => {}
+            Act::Pick(mode) => t.set_mode(mode),
+            Act::Full(yes) => {
+                if std::mem::take(&mut t.rights.asks) && yes {
+                    t.set_mode(Mode::Full)
+                }
+            }
+            Act::Plan if !t.plans() => {}
+            Act::Plan => {
+                t.rights.plan ^= true;
+                return focus();
+            }
+        }
+        let t = self.current();
+        if t.ssh.is_some() && t.changes_now() && t.chat.mode == t.rights.mode {
+            let ask = serde_json::json!({"op":"modes","mode":t.rights.mode.name()});
+            let told = self.ssh_request(t.id, crate::ssh::Op::Mode, ask);
+            return Task::batch([told, focus()]);
+        }
+        focus()
+    }
+    /// "/plan" turns plan mode on or off. Words behind it are what to plan.
+    pub(crate) fn plan_line(&mut self, words: &str) -> Task<Msg> {
+        if words.is_empty() {
+            return self.mode_act(Act::Plan);
+        }
+        let t = self.tab();
+        t.rights.plan = true;
+        t.draft = text_editor::Content::with_text(words);
+        self.update(Msg::Send)
+    }
+    pub(crate) fn asks_full(&self) -> bool {
+        self.page == Page::Chat && self.current().rights.asks
+    }
+    /// The question before full access.
+    pub(crate) fn full_card(&self, c: Ink) -> Option<El<'_>> {
+        if !self.asks_full() {
+            return None;
+        }
+        let conn = self.current().chat.connection;
+        let what = "Bu sohbette neredeyse hiçbir adımı sana sormaz. Projenin dışındakiler dahil her dosyayı değiştirebilir, her komutu çalıştırabilir ve internete bağlanabilir. Terminaldeki “bypass permissions” ile aynıdır.";
+        let what = text(what).size(13.5).line_height(1.5).color(c.fg);
+        let there = self.far_place().map(|(_, _, name)| {
+            let words = format!("Bu yetki uzak bilgisayarda geçerli olur: {name}");
+            notice("warn", c.gold, words, c)
+        });
+        let unread = (conn == Connection::Codex).then(|| {
+            let words = "Codex ayarlarında okunmasını yasakladığın dosyalar da bu modda açılır.";
+            notice("warn", c.gold, words, c)
+        });
+        let scope = "Yalnızca bu sohbet içindir ve Huddlemux kapanınca unutulur.";
+        let leave = Msg::from(Act::Full(false));
+        let dialog = Dialog {
+            sign: glyph("unlock", c.gold, 18.),
+            title: format!("{} tam yetki verilsin mi?", to_name(conn)),
+            body: column![what, there, unread, small(scope, c.muted)],
+            bar: row![
+                press("Vazgeç", Look::Outline, Some(leave.clone())),
+                press("Tam yetki ver", Look::Danger, Some(Act::Full(true).into()))
+            ],
+            width: 480.,
+            leave,
+        };
+        Some(self.dialog(dialog, c))
+    }
+}
+impl Tab {
+    fn set_mode(&mut self, mode: Mode) {
+        self.rights.mode = mode;
+        if self.changes_now() && (self.ssh.is_some() || self.worker.is_some()) {
+            if let Some(worker) = self.worker.as_ref().filter(|_| self.ssh.is_none()) {
+                worker.pick(self.turn, mode)
+            }
+            self.chat.mode = mode
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

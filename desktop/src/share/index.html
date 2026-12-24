@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1c1e20" media="(prefers-color-scheme: dark)" />
+    <title>Huddlemux</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body data-view="gate">
+    <p id="told" class="sr" role="status"></p>
+
+    <main id="gate" class="gate">
+      <header class="bar">
+        <div class="brand"><i data-sign="mark" class="copper"></i>Huddlemux</div>
+      </header>
+      <div class="middle">
+        <h1 id="lead" tabindex="-1">Bilgisayarına bağlanılıyor…</h1>
+        <noscript><p>Bu sayfa JavaScript ile çalışır. Tarayıcında aç, sonra sayfayı yenile.</p></noscript>
+        <p id="hint" hidden></p>
+        <div class="place">
+          <div id="error" role="alert" hidden></div>
+          <div id="unsent" class="notice" hidden></div>
+        </div>
+        <ol id="steps" class="steps" hidden>
+          <li>Buradan eşleştirme iste. Bu ekranda bir sayı çıkar.</li>
+          <li>Bilgisayarında Huddlemux’u aç, Ayarlar’dan Uzak erişim sayfasına gir.</li>
+          <li>İki ekrandaki sayı aynıysa orada Eşleştir’e bas.</li>
+        </ol>
+        <div id="match" hidden>
+          <p id="code" aria-hidden="true"></p>
+          <p id="left"></p>
+        </div>
+        <button id="begin" class="press first" type="button" hidden>Eşleştirme iste</button>
+        <button id="again" class="press first" type="button" hidden>Yeniden dene</button>
+      </div>
+    </main>
+
+    <nav id="list" class="side" aria-label="Sohbetler">
+      <header class="bar">
+        <div class="brand"><i data-sign="mark" class="copper"></i>Huddlemux</div>
+        <button id="reload" class="tool" type="button" title="Listeyi yenile" aria-label="Listeyi yenile">
+          <i data-sign="refresh"></i>
+        </button>
+      </header>
+      <div class="scroll">
+        <div class="place"></div>
+        <h1 id="shared" tabindex="-1">Paylaşılan sohbetler</h1>
+        <ul id="items" class="rows"></ul>
+        <div class="own">
+          <label class="setting">
+            <span>
+              Düşünme ve işlem özeti
+              <small>Yanıtın üstünde tek satır durur, dokununca açılır.</small>
+            </span>
+            <input id="summaries" class="switch" type="checkbox" role="switch" checked />
+          </label>
+          <button id="disconnect" class="press danger" type="button">Erişimi kes</button>
+          <div id="sure" hidden>
+            <p>Bu cihaz sohbetlerini göremez olur. Yeniden bakmak için bilgisayarında bir daha onaylarsın.</p>
+            <button id="leave" class="press danger" type="button">Erişimi kes</button>
+            <button id="stay" class="press" type="button">Vazgeç</button>
+          </div>
+        </div>
+      </div>
+    </nav>
+
+    <main id="room" class="room">
+      <div id="none" hidden></div>
+      <header class="bar">
+        <button id="back" class="tool back" type="button" title="Sohbetler" aria-label="Sohbetler">
+          <i data-sign="back"></i>
+        </button>
+        <div class="names">
+          <h1 id="title" tabindex="-1"></h1>
+          <p id="info"></p>
+        </div>
+        <button id="details" class="tool" type="button" title="Ayrıntılar" aria-label="Ayrıntılar" hidden>
+          <i data-sign="bars"></i>
+        </button>
+        <button id="create" class="tool" type="button" title="Yeni sohbet" aria-label="Yeni sohbet" hidden>
+          <i data-sign="plus"></i>
+        </button>
+      </header>
+      <div id="feed" class="feed scroll" tabindex="0" role="region" aria-label="Mesajlar">
+        <div class="column">
+          <button id="older" class="press" type="button" hidden>Önceki mesajları yükle</button>
+          <p id="limit" class="quiet" hidden>Daha eski mesajlar yalnızca bilgisayarında görünür.</p>
+          <div id="messages"></div>
+        </div>
+        <div id="nothing" class="bare"></div>
+      </div>
+      <footer class="dock">
+        <button id="latest" class="end" type="button" hidden></button>
+        <div class="place"></div>
+        <div id="lost" class="notice bad" role="alert" hidden>
+          <i data-sign="warn" class="bad"></i>
+          <p id="lostwords"></p>
+          <button id="now" class="press" type="button">Şimdi dene</button>
+        </div>
+        <section id="permit" class="permit" aria-labelledby="wish" hidden>
+          <h2 id="wish"></h2>
+          <p id="file" class="file"></p>
+          <p id="detail">Bu izin yalnızca bilgisayarında verilebilir. İstemiyorsan buradan reddet.</p>
+          <div class="acts">
+            <button id="deny" class="press" type="button">Reddet</button>
+            <button id="allow" class="press first" type="button">Bir kez izin ver</button>
+          </div>
+        </section>
+        <div id="stage" class="stage" hidden>
+          <i></i>
+          <p id="stagewords"></p>
+          <time id="clock"></time>
+        </div>
+        <form id="compose" class="compose" hidden>
+          <textarea
+            id="draft"
+            rows="1"
+            placeholder="Mesaj yaz…"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Mesaj"
+            aria-describedby="note"
+          ></textarea>
+          <button id="send" class="round" type="submit"><i data-sign="up"></i></button>
+          <button id="cancel" class="round stop" type="button" hidden><i data-sign="stop"></i></button>
+        </form>
+        <button id="numbers" class="glance" type="button" title="Ayrıntılar" aria-label="Ayrıntılar"></button>
+        <p id="note" class="note"></p>
+      </footer>
+    </main>
+  </body>
+</html>

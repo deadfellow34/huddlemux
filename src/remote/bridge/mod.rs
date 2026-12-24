@@ -1,0 +1,747 @@
+//! SSH exec subsystem. No sockets, web grants, or terminal parsing here.
+//! The caller authenticates the OS account via OpenSSH. Paths are accepted
+//! only by the local registration command. Wire requests use opaque handles, except for
+//! `fetch`, which gives only files of the project and those that the chat has named.
+pub mod aide;
+pub mod ask;
+pub mod branch;
+pub mod chats;
+pub mod commands;
+pub mod fetch;
+pub mod files;
+pub mod follow;
+pub mod keeper;
+pub mod ledger;
+mod queue;
+pub mod roads;
+pub mod rounds;
+pub mod story;
+pub mod work;
+mod worker;
+use super::{BAD, Reply, Request, live, random_code, sessions::Board};
+use crate::{
+    archive::{author, deeds::log_of, week},
+    catalog::Catalog,
+    chat::Chat,
+    connection::Connection,
+    git::focus,
+    index::Index,
+    json::{self, Value, quote},
+    mode::Mode,
+    model::{clean, safe_id},
+    persona::{self, Persona},
+    system, time,
+};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, Read, Write},
+    path::{Path, PathBuf},
+};
+use story::{Room, Steps};
+use worker::{Action, Slot};
+
+pub const VERSION: u32 = 1;
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub const MAX_REQUEST: usize = 640 * 1024;
+const DENIED: &str =
+    "Proje erişimi yok. Uzak bilgisayarda proje dizininde huddlemux remote allow çalıştır.";
+const STALE: &str = "Oturum değişti. Yeniden bağlanıp son mesajı kontrol et.";
+const READ_ONLY: &str = "Salt okunur. Bu projede mesaj göndermeye izin ver.";
+const STORE: &str = "SSH proje kaydı okunamadı.";
+const IO: &str = "SSH protokol bağlantısı kesildi.";
+/// So many folders can be open.
+pub(super) const ROOTS: usize = 256;
+
+pub(super) struct Root {
+    pub id: String,
+    pub dir: PathBuf,
+}
+pub(super) fn roots() -> Result<Vec<Root>, String> {
+    let file = system::own()?.join("ssh-projects.json");
+    let data = match fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Ok(data) if data.len() <= 1024 * 1024 && !file.is_symlink() => data,
+        _ => return Err(STORE.into()),
+    };
+    let value = json::parse(&data).ok_or(STORE)?;
+    let Value::Array(items) = value else {
+        return Err(STORE.into());
+    };
+    items
+        .into_iter()
+        .map(|v| {
+            let id = v["id"].text().to_owned();
+            let dir = PathBuf::from(v["dir"].text());
+            if !dir.is_absolute() || id.len() != 24 || !safe_id(&id) {
+                return Err(STORE.into());
+            }
+            Ok(Root { id, dir })
+        })
+        .collect()
+}
+impl Root {
+    fn valid(&self) -> bool {
+        self.dir.is_dir() && self.dir.canonicalize().is_ok_and(|p| p == self.dir)
+    }
+    fn encode(&self) -> String {
+        format!(
+            r#"{{"id":{},"dir":{}}}"#,
+            quote(&self.id),
+            quote(&self.dir.to_string_lossy())
+        )
+    }
+}
+/// Whether a folder can be opened.
+pub(super) fn fits(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.parent().is_some()
+        && dir
+            .to_str()
+            .is_some_and(|s| !s.chars().any(char::is_control))
+}
+pub fn registered(path: &Path) -> Result<bool, String> {
+    let path = path.canonicalize().map_err(|_| DENIED)?;
+    Ok(roots()?.iter().any(|r| r.dir == path))
+}
+pub fn register(path: &Path, allow: bool) -> Result<PathBuf, String> {
+    let base = system::own()?;
+    system::private(&base).map_err(|_| STORE)?;
+    let _guard = system::lock(&base.join("ssh-projects.lock"), true)?;
+    let mut roots = roots()?;
+    let dir = if allow {
+        path.canonicalize().map_err(|_| DENIED)?
+    } else {
+        let path = std::path::absolute(path).map_err(|_| DENIED)?;
+        if roots.iter().any(|r| r.dir == path) {
+            path
+        } else {
+            path.canonicalize().map_err(|_| DENIED)?
+        }
+    };
+    if allow {
+        if !fits(&dir) {
+            return Err(DENIED.into());
+        }
+        if !roots.iter().any(|r| r.dir == dir) {
+            if roots.len() >= ROOTS {
+                return Err(format!("En fazla {ROOTS} proje kaydedilebilir."));
+            }
+            roots.insert(
+                0,
+                Root {
+                    id: random_code()?,
+                    dir: dir.clone(),
+                },
+            );
+        }
+    } else {
+        roots.retain(|r| r.dir != dir)
+    }
+    let text = format!(
+        "[{}]",
+        roots.iter().map(Root::encode).collect::<Vec<_>>().join(",")
+    );
+    if text.len() > 1024 * 1024 {
+        return Err(STORE.into());
+    }
+    system::atomic(&base.join("ssh-projects.json"), text.as_bytes()).map_err(|_| STORE)?;
+    Ok(dir)
+}
+
+pub fn frame(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    let n = reader
+        .take(limit as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| IO)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > limit || line.pop() != Some(b'\n') {
+        return Err("Eksik veya çok büyük SSH çerçevesi.".into());
+    }
+    Ok(Some(line))
+}
+
+struct Project {
+    root: Root,
+    board: Board,
+    jobs: work::Workspace,
+    roads: roads::Roads,
+    files: files::Files,
+    loans: fetch::Loans,
+    books: ledger::Books,
+    catalog: Catalog,
+    slots: HashMap<u64, Slot>,
+    write: bool,
+    /// The client shows questions and plans and sends more than yes or no.
+    asks: bool,
+    next: u64,
+}
+pub(super) fn available(c: Connection, dir: &Path) -> bool {
+    !c.api() && crate::discovery::resolve(c.provider(), dir).is_ok()
+}
+fn providers(dir: &Path, cat: &Catalog) -> String {
+    let entries = Connection::ALL
+        .iter()
+        .filter(|c| !c.api())
+        .map(|&c| {
+            let chat = Chat::at(c, dir.to_owned(), None).expect("new");
+            let models = cat
+                .models(&chat)
+                .into_iter()
+                .take(128)
+                .map(|m| {
+                    format!(
+                        // An older host takes ultracode only in place of a level.
+                        r#"{{"name":{},"levels":{},"both":{}}}"#,
+                        quote(&m.id),
+                        quote(&m.levels.join(" ")),
+                        m.levels.iter().any(|l| l == crate::catalog::ULTRACODE)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let current=cat.current(&chat);
+            format!(
+                r#"{{"default":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]}}"#,
+                quote(&current.id),current.window.unwrap_or(0),
+                quote(c.provider().bin()),
+                available(c, dir),
+                models
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{entries}]")
+}
+/// The chat with another model and effort. An empty word leaves the choice to the assistant.
+pub(super) fn chosen(
+    catalog: &Catalog,
+    chat: &Chat,
+    model: &str,
+    effort: &str,
+) -> Result<Chat, String> {
+    if !model.is_empty()
+        && model != "auto"
+        && chat.model.as_deref() != Some(model)
+        && !catalog.models(chat).iter().any(|m| m.id == model)
+    {
+        return Err("Uzak model katalogda bulunamadı.".into());
+    }
+    let mut chosen = chat.clone();
+    let requested = if model.is_empty() { "auto" } else { model };
+    chosen.select(
+        (chosen.model.as_deref().unwrap_or("auto") != requested).then(|| requested.to_string()),
+        Some(if effort.is_empty() { "auto" } else { effort }.into()),
+    )?;
+    catalog.validate(&chosen)?;
+    Ok(chosen)
+}
+fn connection(name: &str) -> Result<Connection, String> {
+    Connection::ALL
+        .iter()
+        .copied()
+        .find(|c| !c.api() && c.provider().bin() == name)
+        .ok_or(BAD.into())
+}
+impl Project {
+    fn check(&self) -> bool {
+        self.root.valid()
+            && roots().is_ok_and(|roots| {
+                roots
+                    .iter()
+                    .any(|r| r.id == self.root.id && r.dir == self.root.dir)
+            })
+    }
+    fn sessions(&mut self, query: &str) -> Result<String, String> {
+        let list = self.board.run(Request::List(query.into()))?;
+        let terminals = live::list(&self.root.dir);
+        let mut entries = Vec::new();
+        let mut listed = Vec::new();
+        for s in list.sessions {
+            let Some(chat) = self.board.snapshot(s.key) else {
+                continue;
+            };
+            if chat.connection.api()
+                || chat.cwd.canonicalize().ok().as_ref() != Some(&self.root.dir)
+            {
+                continue;
+            }
+            let k = self
+                .slots
+                .iter()
+                .find_map(|(&k, v)| v.matches(&chat).then_some(k))
+                .unwrap_or(s.key);
+            let terminal = terminals.iter().find(|v| v.matches(&chat));
+            listed.push(k);
+            entries.push(row(k, &s.title, &chat, terminal.map_or("", |v| &v.tag)));
+            let slot = self.slots.entry(k).or_insert_with(|| Slot::new(chat));
+            slot.record = Some(s.key);
+        }
+        for live in &terminals {
+            if let Some((&key, _)) = self.slots.iter().find(|(_, s)| live.matches(&s.chat)) {
+                if !listed.contains(&key) {
+                    entries.push(row(key, &live.title, &self.slots[&key].chat, &live.tag))
+                }
+                continue;
+            }
+            if let Ok(c) = connection(&live.bin) {
+                let mut chat = Chat::at(c, self.root.dir.clone(), None)?;
+                if !safe_id(&live.session) {
+                    continue;
+                }
+                chat.id = Some(live.session.clone());
+                self.next += 1;
+                entries.push(row(self.next, &live.title, &chat, &live.tag));
+                self.slots.insert(self.next, Slot::new(chat));
+            }
+        }
+        Ok(format!(
+            r#"{{"sessions":[{}],"notice":{}}}"#,
+            entries.join(","),
+            quote(&list.notice)
+        ))
+    }
+    fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
+        if v["project"].text() != self.root.id || !self.check() {
+            return Err(DENIED.into());
+        }
+        let op = v["op"].text();
+        match op {
+            "usage" => {
+                let days = v["days"]
+                    .number::<u32>()
+                    .filter(|n| matches!(n, 0 | 1 | 7 | 30))
+                    .ok_or(BAD)?;
+                let profile = v["connection"].text();
+                let connection = if profile.is_empty() {
+                    None
+                } else {
+                    Some(
+                        Connection::ALL
+                            .iter()
+                            .copied()
+                            .find(|c| c.command() == profile)
+                            .ok_or(BAD)?,
+                    )
+                };
+                let mut index = Index::new()?;
+                index.refresh();
+                let model = v["model"].text();
+                let filter = crate::index::Filter {
+                    dir: self.root.dir.clone(),
+                    connection,
+                    model: (!model.is_empty()).then(|| model.to_owned()),
+                    ..Default::default()
+                };
+                let mut report = crate::allowance::Dashboard::read(&index, &filter, days);
+                for slot in self.slots.values() {
+                    slot.merge_limits(&mut report);
+                }
+                if v["refresh"].yes() {
+                    crate::allowance::refresh(&mut report.cards, &self.root.dir)
+                }
+                return Ok(report.encode());
+            }
+            "grant" => {
+                self.write = v["write"].yes();
+                if !self.write {
+                    self.jobs.revoke();
+                    for slot in self.slots.values_mut() {
+                        slot.stop()
+                    }
+                }
+                return Ok(format!(r#"{{"write":{}}}"#, self.write));
+            }
+            "work" if self.write || work::looks(v["action"].text(), v["line"].text()) => {
+                let slot = v["key"]
+                    .number::<u64>()
+                    .filter(|&k| k != 0)
+                    .map(|k| self.slots.get(&k).ok_or(STALE))
+                    .transpose()?;
+                if slot.is_some_and(|s| {
+                    v["revision"].number() != Some(s.revision)
+                        || s.chat.connection.provider().bin() != v["provider"].text()
+                }) {
+                    return Err(STALE.into());
+                }
+                let own = slot.filter(|_| v["mine"].yes()).map(Slot::named);
+                let source = slot.map(|s| &s.chat);
+                return self.jobs.request(v, &self.root, source, own.as_ref());
+            }
+            roads::FEATURE if self.write || roads::looks(v["action"].text()) => {
+                let dir = match v["repo"].text() {
+                    "" => self.root.dir.clone(),
+                    name => crate::git::nested::place(&self.root.dir, name)
+                        .ok_or(crate::git::status::NONE)?,
+                };
+                return self.roads.answer(v, &dir);
+            }
+            week::FEATURE => return Ok(week::week(&self.root.dir, false)?.encode()),
+            author::FEATURE => {
+                let dir = &self.root.dir;
+                let repo = match v["repo"].text() {
+                    "" => None,
+                    name => Some(crate::git::nested::place(dir, name).ok_or(BAD)?),
+                };
+                let line = v["line"].number();
+                let path = v["path"].text();
+                let told = author::author(dir, repo.as_deref(), path, line.ok_or(BAD)?)?;
+                return Ok(told.write());
+            }
+            keeper::FEATURE if self.write || keeper::looks(v["action"].text()) => {
+                let home = system::own()?;
+                let told = keeper::answer(&home, &self.root.id, v)?;
+                if v["action"].text() == "put" {
+                    keeper::wake(&home, true)
+                }
+                return Ok(told);
+            }
+            rounds::FEATURE if self.write => {
+                let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
+                return self.jobs.round(v, &self.root.dir, slot.map(|s| &s.chat));
+            }
+            fetch::FEATURE => {
+                let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
+                let chat = slot.map(Slot::named);
+                let log = || chat.as_ref().and_then(log_of);
+                return self.loans.request(v, &self.root.dir, &log);
+            }
+            ledger::FEATURE => {
+                let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
+                return Ok(self.books.tell(slot.map(Slot::named)));
+            }
+            "file" if self.write => return self.files.request(v),
+            "work" | "file" | rounds::FEATURE | roads::FEATURE | keeper::FEATURE => {
+                return Err(READ_ONLY.into());
+            }
+            "list" => return self.sessions(v["query"].text()),
+            branch::FEATURE => return branch::ask(self, v, connection(v["provider"].text())?),
+            "new" => {
+                if self.slots.len() >= 512 {
+                    return Err("Oturum sınırına ulaşıldı.".into());
+                }
+                let c = connection(v["provider"].text())?;
+                let mut chat = Chat::at(c, self.root.dir.clone(), None)?;
+                chat.fork = branch::origin(self, v, c)?;
+                self.next += 1;
+                let result = row(self.next, "Yeni sohbet", &chat, "");
+                self.slots.insert(self.next, Slot::new(chat));
+                return Ok(result);
+            }
+            _ => (),
+        }
+        let key = v["key"].number::<u64>().ok_or(BAD)?;
+        let first = op == "read" && v["before"].text().is_empty() && v["follow"].yes();
+        let follows = first.then(|| self.begin_to_follow(key)).flatten();
+        let running = self.slots.values().filter(|s| s.active()).count();
+        let slot = self.slots.get_mut(&key).ok_or(STALE)?;
+        if slot.chat.cwd.canonicalize().ok().as_ref() != Some(&self.root.dir) {
+            return Err(DENIED.into());
+        }
+        let rev = v["revision"].number::<u64>().ok_or(BAD)?;
+        if rev != slot.revision {
+            return Err(STALE.into());
+        }
+        match op {
+            "watch" => return live::watch(&slot.chat, v, seen(v)),
+            "read" => {
+                let before = follows.as_deref().unwrap_or(v["before"].text());
+                let steps = Steps::asked(v);
+                // From the last one back, as far as they fit.
+                let (mut rows, mut room) = (Vec::new(), Room::of(steps));
+                let mut reply = match slot.record {
+                    Some(record) if steps.is_some() => {
+                        self.board.story(record, before, &mut |entry| {
+                            let row = story::encode(entry, steps);
+                            let fits = room.takes(row.len());
+                            if fits {
+                                rows.push(row)
+                            }
+                            fits
+                        })?
+                    }
+                    Some(record) => self.board.run(Request::Read(record, before.into()))?,
+                    None => Reply::default(),
+                };
+                reply.revision = rev;
+                reply.writable = self.write;
+                let mut encoded = reply.encode();
+                if steps.is_some() {
+                    rows.reverse();
+                    let (rows, now) = (rows.join(","), time::now());
+                    encoded.pop();
+                    encoded.push_str(&format!(r#","entries":[{rows}],"now":{now}}}"#))
+                }
+                if slot.chat.id.is_some() && v["before"].text().is_empty() {
+                    let state = queue::transact(&self.root, &slot.chat, None, None)
+                        .unwrap_or_else(|_| "null".into());
+                    encoded.pop();
+                    encoded.push_str(&format!(r#","queue":{state}}}"#));
+                }
+                if follows.is_some() {
+                    // A chat that is not in the list yet has no page.
+                    let page = slot.record.is_some();
+                    encoded.pop();
+                    encoded.push_str(&format!(r#","follow":true,"page":{page}}}"#))
+                }
+                return Ok(encoded);
+            }
+            follow::FEATURE => return self.follow(key, v),
+            aide::FEATURE => return slot.tell_aide(v),
+            "poll" => return slot.poll(v["offset"].number().ok_or(BAD)?, seen(v)),
+            "release" if !slot.active() => {
+                slot.release();
+                return Ok("{}".into());
+            }
+            "cancel" => {
+                slot.stop();
+                return Ok("{}".into());
+            }
+            _ if !self.write => return Err(READ_ONLY.into()),
+            "queue" => {
+                if live::list(&self.root.dir)
+                    .iter()
+                    .any(|l| l.matches(&slot.chat))
+                {
+                    return Err(STALE.into());
+                }
+                return queue::transact(&self.root, &slot.chat, Some(v), None);
+            }
+            worker::MODES => return slot.pick(v["mode"].text()),
+            "steer" => return slot.steer(v["text"].text(), v["serial"].number().ok_or(BAD)?),
+            "answer" => return slot.answer(v["token"].text(), ask::answer(v).ok_or(BAD)?),
+            _ => (),
+        }
+        if running >= 6 || slot.active() {
+            return Err("Oturum kullanımda.".into());
+        }
+        // A terminal with this Ortak lets go as soon as nothing runs there.
+        if !v["take"].yes()
+            && live::list(&self.root.dir)
+                .iter()
+                .any(|l| l.matches(&slot.chat))
+        {
+            return Err("Terminalde çalışıyor. Önce terminaldeki oturumu kapat.".into());
+        }
+        let c = slot.chat.connection;
+        if !available(c, &self.root.dir) {
+            return Err("Uzak bilgisayarda asistan bulunamadı.".into());
+        }
+        // A window that does not know of modes sends none.
+        let rights = match v["mode"].text() {
+            "" => Default::default(),
+            name => {
+                let mode = Mode::picked(name).filter(|m| crate::mode::offered(c).contains(m));
+                (mode.ok_or(BAD)?, v["plan"].yes() && c.subscription())
+            }
+        };
+        let action = match op {
+            "send" => {
+                let text = v["text"].text();
+                if text.trim().is_empty() || text.len() > 96 * 1024 || text.contains('\0') {
+                    return Err(BAD.into());
+                }
+                Action::Send(text.to_owned(), self.files.take(&v["files"], text)?)
+            }
+            "load" if c.profile().is_some() => Action::Load,
+            "configure" if c.profile().is_some() => {
+                Action::Configure(v["kind"].text().into(), v["value"].text().into())
+            }
+            _ => return Err(BAD.into()),
+        };
+        if c.profile().is_none() {
+            let (model, effort) = (v["model"].text(), v["effort"].text());
+            slot.chat = chosen(&self.catalog, &slot.chat, model, effort)?;
+        }
+        // How the user of the window wants to be answered. Without a word of theirs
+        // counts what this computer keeps.
+        slot.chat.persona = match &v[persona::FEATURE] {
+            sent @ Value::Object(_) => Some(Persona::parse(sent).into()),
+            _ => None,
+        };
+        let claim = if let Action::Send(text, _) = &action
+            && v["entry"].exists()
+        {
+            Some(queue::transact(
+                &self.root,
+                &slot.chat,
+                Some(v),
+                Some(text),
+            )?)
+        } else {
+            None
+        };
+        let window = self.catalog.current(&slot.chat).window;
+        let mut result = slot.launch(action, &self.root, window, self.asks, rights)?;
+        if let Some(state) = claim {
+            result.pop();
+            result.push_str(&format!(r#","queue":{state}}}"#));
+        }
+        Ok(result)
+    }
+}
+/// How far the window knows the steps of an answer that runs, if it wants to see them.
+fn seen(v: &Value<'_>) -> Option<(u64, Steps)> {
+    Some((v["seen"].number().unwrap_or(0), Steps::asked(v)?))
+}
+fn row(key: u64, title: &str, chat: &Chat, tag: &str) -> String {
+    format!(
+        r#"{{"key":{key},"title":{},"provider":{},"session":{},"model":{},"terminal":{}}}"#,
+        quote(title),
+        quote(chat.connection.provider().bin()),
+        quote(chat.id.as_deref().unwrap_or("")),
+        quote(chat.model.as_deref().unwrap_or("")),
+        quote(tag)
+    )
+}
+#[derive(Default)]
+struct Server {
+    nonce: String,
+    asks: bool,
+    chats: chats::Look,
+    project: Option<Project>,
+}
+impl Server {
+    fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
+        if self.nonce.is_empty() {
+            if v["op"].text() != "hello" {
+                return Err(BAD.into());
+            }
+            self.nonce = random_code()?;
+            let can = |f: &Value<'_>| f.text() == ask::FEATURE;
+            self.asks = v["features"].items().iter().any(can);
+            // An older window says none.
+            crate::lang::choose(v[crate::lang::FEATURE].text() == "en");
+            let projects = roots()?
+                .into_iter()
+                .filter(Root::valid)
+                .map(|p| p.encode())
+                .collect::<Vec<_>>()
+                .join(",");
+            keeper::wake(&system::own()?, false);
+            let index = Index::new().map_err(|_| STORE)?;
+            let user =
+                std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
+            return Ok(format!(
+                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                quote(&clean(&user)),
+                projects,
+                worker::MODES,
+                crate::mode::AGENTS,
+                crate::marks::FEATURE,
+                crate::jobs::shells::FEATURE,
+                persona::FEATURE,
+                crate::takeover::FEATURE,
+                roads::FEATURE,
+                roads::COMMITS,
+                author::FEATURE,
+                keeper::FEATURE,
+                week::FEATURE,
+                rounds::FEATURE,
+                rounds::ASKS,
+                ask::FEATURE,
+                focus::FEATURE,
+                chats::FEATURE,
+                files::FEATURE,
+                fetch::FEATURE,
+                follow::FEATURE,
+                ledger::FEATURE,
+                commands::FEATURE,
+                branch::FEATURE,
+                aide::FEATURE,
+                work::LOOKS,
+                work::COMMITS,
+                work::MINE,
+                work::NESTED,
+                story::FEATURE,
+                providers(&system::own()?, &Catalog::load(&index))
+            ));
+        }
+        if v["server"].text() != self.nonce {
+            return Err(STALE.into());
+        }
+        if v["op"].text() == chats::FEATURE {
+            return self.chats.list(roots()?);
+        }
+        if v["op"].text() == crate::marks::FEATURE {
+            return chats::mark(v);
+        }
+        if v["op"].text() == crate::jobs::shells::FEATURE {
+            return crate::jobs::shells::answer(v);
+        }
+        if v["op"].text() == persona::FEATURE {
+            return persona::answer(v);
+        }
+        if v["op"].text() == "select" && self.project.is_none() {
+            let root = roots()?
+                .into_iter()
+                .find(|r| r.id == v["project"].text() && r.valid())
+                .ok_or(DENIED)?;
+            let board = Board::new(root.dir.clone(), false, false, None)?.keyless();
+            let catalog = Catalog::load(&Index::new().map_err(|_| STORE)?);
+            let mut project = Project {
+                jobs: Default::default(),
+                roads: Default::default(),
+                files: files::Files::new()?,
+                loans: Default::default(),
+                books: Default::default(),
+                root,
+                board,
+                slots: Default::default(),
+                catalog,
+                write: false,
+                asks: self.asks,
+                next: 1_000_000,
+            };
+            let list = project.sessions("")?;
+            let result = format!(
+                r#"{{"dir":{},"providers":{},"list":{list}}}"#,
+                quote(&project.root.dir.to_string_lossy()),
+                providers(&project.root.dir, &project.catalog)
+            );
+            self.project = Some(project);
+            return Ok(result);
+        }
+        self.project.as_mut().ok_or(DENIED)?.route(v)
+    }
+}
+pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<(), String> {
+    let mut server = Server::default();
+    let mut previous = 0u64;
+    while let Some(line) = frame(&mut input, MAX_REQUEST)? {
+        let v = json::parse(&line).ok_or(BAD)?;
+        let id = v["id"]
+            .number::<u64>()
+            .filter(|&i| i > previous)
+            .ok_or(BAD)?;
+        if v["v"].number() != Some(VERSION) {
+            return Err("Huddlemux CLI güncellemesi gerekli.".into());
+        }
+        previous = id;
+        let key = v["key"].number::<u64>().unwrap_or_default();
+        let body = match server.route(&v) {
+            Ok(data) => format!(r#""data":{data}"#),
+            Err(e) => format!(
+                r#""error":{}"#,
+                quote(&clean(&e).chars().take(280).collect::<String>())
+            ),
+        };
+        let response = format!(
+            r#"{{"v":1,"id":{id},"seq":{id},"server":{},"key":{key},{body}}}"#,
+            quote(&server.nonce)
+        );
+        if response.len() >= MAX_FRAME {
+            writeln!(output,r#"{{"v":1,"id":{id},"seq":{id},"server":{},"key":{key},"error":"SSH yanıtı boyut sınırını aştı."}}"#,quote(&server.nonce)).and_then(|_|output.flush()).map_err(|_|IO)?;
+            continue;
+        }
+        writeln!(output, "{response}")
+            .and_then(|_| output.flush())
+            .map_err(|_| IO)?;
+    }
+    Ok(())
+}

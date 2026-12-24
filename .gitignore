@@ -1,0 +1,13 @@
+/target
+.DS_Store
+.env
+.env.*
+.claude/
+.codex/
+*.jsonl
+*.idx
+
+/desktop/target/
+/desktop/installer/target/
+/dist/
+/desktop/fonts/inter/

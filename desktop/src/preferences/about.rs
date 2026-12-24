@@ -1,0 +1,162 @@
+//! This installation: its version and whether there is a newer one, where it
+//! keeps its files and how it draws.
+use crate::lang::text;
+use crate::{
+    app::{App, Msg, blocking},
+    bleed::bleed,
+    graphics,
+    kit::{Look, fold, group, notice, press, setting, sheet},
+    platform::tilde,
+    sidebar::act::Act,
+    theme::{Ink, weight},
+    view::{El, glyph, small},
+};
+use iced::{
+    Alignment::Center,
+    Length::Fill,
+    Padding, Task,
+    font::Weight,
+    widget::{Column, column, container, row},
+};
+use std::path::Path;
+mod latest;
+use latest::{PROJECT, Version};
+
+/// Width of the names of the facts.
+const NAMES: f32 = 132.;
+
+const MAKER: &str = "Geliştirici: Aytuğ Yayman · 2026";
+
+/// What the page shows and has learned.
+#[derive(Default)]
+pub struct About {
+    /// The facts for the report of a problem are in view.
+    facts: bool,
+    asking: bool,
+    /// The newest version, or why it is not known.
+    latest: Option<Result<Version, String>>,
+}
+#[derive(Clone, Debug)]
+pub enum News {
+    Facts,
+    Ask,
+    Told(Result<Version, String>),
+}
+impl From<News> for Msg {
+    fn from(news: News) -> Self {
+        Self::News(news)
+    }
+}
+#[cfg(any(test, feature = "visual-test"))]
+impl About {
+    /// The answer when there is a newer one.
+    pub(crate) fn sample() -> Msg {
+        News::Told(Ok(Version::sample(1))).into()
+    }
+}
+
+impl App {
+    pub(crate) fn news(&mut self, news: News) -> Task<Msg> {
+        match news {
+            News::Facts => self.about.facts ^= true,
+            News::Ask if !self.about.asking => {
+                self.about.asking = true;
+                self.about.latest = None;
+                return blocking(latest::ask, |told| News::Told(told).into());
+            }
+            News::Ask => {}
+            News::Told(told) => {
+                self.about.asking = false;
+                self.about.latest = Some(told);
+            }
+        }
+        Task::none()
+    }
+    pub(super) fn about(&self, c: Ink) -> El<'_> {
+        let open = |url: String| Some(Msg::OpenLink(url));
+        let link = |title, page: &str| {
+            let url = format!("{PROJECT}/{page}");
+            press(title, Look::Outline, open(url))
+        };
+        let latest = self.about.latest.as_ref();
+        let newer = latest.and_then(|told| told.as_ref().ok().filter(|v| v.newer()));
+        let more = match latest {
+            _ if self.about.asking => ", yenisi soruluyor…".to_owned(),
+            Some(Ok(version)) if version.newer() => format!(", {version} hazır"),
+            Some(Ok(_)) => ", güncel".to_owned(),
+            _ => String::new(),
+        };
+        let version = format!("Sürüm {}{more}", env!("HUDDLEMUX_VERSION"));
+        let act = match newer {
+            Some(version) => press("İndir", Look::Primary, open(version.page())),
+            None => {
+                let ask = (!self.about.asking).then(|| News::Ask.into());
+                press("Güncellemeyi denetle", Look::Outline, ask)
+            }
+        };
+        let name = text("Huddlemux Desktop")
+            .size(17)
+            .font(weight(Weight::Semibold));
+        let words = column![name, small(version, c.muted), small(MAKER, c.muted)].spacing(2);
+        let head = row![
+            glyph("mark", c.copper, 34.),
+            words.width(Fill),
+            act,
+            link("Sürümler", "releases"),
+            link("Sorun bildir", "issues")
+        ]
+        .spacing(10)
+        .align_y(Center);
+        let trouble = latest.and_then(|told| told.as_ref().err());
+        let trouble = trouble.map(|why| notice("warn", c.red, why.as_str(), c));
+        let facts = self.graphics.facts();
+        let words = facts.iter().map(|(name, value)| format!("{name}: {value}"));
+        let words = words.collect::<Vec<_>>().join("\n");
+        let table = facts
+            .into_iter()
+            .fold(Column::new(), |table, (name, value)| {
+                let value = iced_selection::text(crate::lang::say(&value).into_owned())
+                    .size(13)
+                    .style(crate::kit::ink(c.fg))
+                    .width(Fill);
+                table
+                    .push(row![container(small(name, c.muted)).width(NAMES), value].align_y(Center))
+            });
+        let copy = press("Tanıyı kopyala", Look::Plain, Some(Msg::CopyText(words)));
+        let title = fold("Tanı bilgileri", self.about.facts, News::Facts.into(), c);
+        let title = row![container(title).width(Fill), bleed(copy, 8.)].align_y(Center);
+        let table = self
+            .about
+            .facts
+            .then(|| sheet([table.spacing(7).into()], Padding::from(16), c));
+        let folder = |title, hint: &str, path: Result<std::path::PathBuf, String>| {
+            let path = path.ok()?;
+            let dir = if path.extension().is_some() {
+                path.parent().map(Path::to_owned)?
+            } else {
+                path.clone()
+            };
+            let open = press("Klasörü aç", Look::Outline, Some(Act::Folder(dir).into()));
+            Some(setting(title, format!("{hint}\n{}", tilde(&path)), open, c))
+        };
+        let files = [
+            folder(
+                "Huddlemux’un verileri",
+                "Sohbet kayıtları ve ayarlar bu bilgisayarda durur.",
+                huddlemux_core::system::own(),
+            ),
+            folder(
+                "Günlük",
+                "Görüntüyle ilgili bir sorunda bu dosyayı ekle.",
+                graphics::log_file(),
+            ),
+        ];
+        column![
+            column![head, trouble].spacing(12),
+            group("Dosyalar", files, c),
+            column![title, table].spacing(8)
+        ]
+        .spacing(22)
+        .into()
+    }
+}

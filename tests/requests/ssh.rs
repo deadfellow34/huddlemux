@@ -1,0 +1,531 @@
+//! The host at the other end of an SSH connection, and clients of two ages.
+use super::*;
+use huddlemux_core::json::{self, Value, quote};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Stdio},
+    sync::mpsc,
+};
+
+mod follow;
+mod takeover;
+
+struct Client {
+    child: Child,
+    input: ChildStdin,
+    lines: mpsc::Receiver<String>,
+    seq: u64,
+    server: String,
+    project: String,
+    key: u64,
+    /// What the host offers for Claude Code.
+    models: Vec<String>,
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Client {
+    /// Connects and starts a turn. `hello` is what this client says about itself.
+    fn start(f: &Fixture, hello: &str) -> Self {
+        let mut client = Self::open(f, hello);
+        client.ask("codex", "");
+        client
+    }
+    /// Starts a turn in a new chat. `more` goes with everything that is said for it.
+    fn ask(&mut self, provider: &str, more: &str) {
+        let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+        self.key = self.call("new", &format!(r#","provider":"{provider}"{more}"#), new);
+        self.call("send", &format!(r#","revision":0,"text":"dene"{more}"#), ok);
+    }
+    /// Connects and gets the right to write.
+    fn open(f: &Fixture, hello: &str) -> Self {
+        let ortak = env!("CARGO_BIN_EXE_huddlemux");
+        let allowed = f.command(ortak).args(["remote", "allow"]).output();
+        assert!(allowed.unwrap().status.success());
+        let mut child = f
+            .command(ortak)
+            .args(["remote", "stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, lines) = mpsc::channel();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut client = Self {
+            input: child.stdin.take().unwrap(),
+            child,
+            lines,
+            seq: 0,
+            server: String::new(),
+            project: String::new(),
+            key: 0,
+            models: Vec::new(),
+        };
+        (client.project, client.models) = client.call("hello", hello, |v| {
+            let features = v["data"]["features"].items();
+            assert!(features.iter().any(|f| f.text() == "asks"));
+            let mut all = v["data"]["providers"].items().iter();
+            let claude = all.find(|p| p["bin"].text() == "claude").unwrap();
+            let names = claude["models"].items().iter().map(|m| m["name"].text());
+            let project = v["data"]["projects"].items()[0]["id"].text().to_owned();
+            (project, names.map(str::to_owned).collect())
+        });
+        client.call("select", "", ok);
+        client.call("grant", r#","write":true"#, ok);
+        client
+    }
+    fn call<T>(&mut self, op: &str, rest: &str, read: impl FnOnce(&Value<'_>) -> T) -> T {
+        self.seq += 1;
+        let line = format!(
+            r#"{{"v":1,"id":{},"op":"{op}","server":{},"project":{},"key":{}{rest}}}"#,
+            self.seq,
+            quote(&self.server),
+            quote(&self.project),
+            self.key
+        );
+        writeln!(self.input, "{line}").unwrap();
+        let line = self.lines.recv_timeout(LIMIT).unwrap();
+        let v = json::parse(line.as_bytes()).unwrap();
+        assert_eq!(v["id"].number(), Some(self.seq), "{line}");
+        self.server = v["server"].text().to_owned();
+        read(&v)
+    }
+    fn poll<T>(&mut self, read: impl FnOnce(&Value<'_>) -> T) -> T {
+        self.call("poll", r#","revision":1,"offset":0"#, |v| read(&v["data"]))
+    }
+    /// The next request that waits for the user, as it is on the wire.
+    fn permit(&mut self) -> (String, String) {
+        let start = Instant::now();
+        loop {
+            let first = |v: &Value<'_>| {
+                let permit = v["permits"].items().first()?;
+                Some((permit["token"].text().to_owned(), permit.encode()))
+            };
+            if let Some(permit) = self.poll(first) {
+                return permit;
+            }
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(20))
+        }
+    }
+    /// Whether the host took it.
+    fn answer(&mut self, token: &str, answer: &str) -> bool {
+        let rest = format!(r#","revision":1,"token":"{token}",{answer}"#);
+        self.call("answer", &rest, |v| !v["error"].exists())
+    }
+    /// Waits for the end of the turn and gives the last notice.
+    fn end(&mut self) -> String {
+        let start = Instant::now();
+        loop {
+            let state = |v: &Value<'_>| {
+                let reply = &v["reply"];
+                (reply["active"].yes(), reply["notice"].text().to_owned())
+            };
+            let (active, notice) = self.poll(state);
+            if !active {
+                return notice;
+            }
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(20))
+        }
+    }
+}
+fn ok(v: &Value<'_>) {
+    assert!(!v["error"].exists(), "{}", v.encode())
+}
+
+/// A command, a question, an MCP tool and a second command.
+const LINES: &str = r#"{"method":"item/started","params":{"threadId":"demo","turnId":"t","item":{"type":"commandExecution","id":"c","command":"ls","status":"inProgress"}}}
+{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"demo","turnId":"t","itemId":"c","command":"ls"}}
+?
+{"method":"item/tool/requestUserInput","id":2,"params":{"threadId":"demo","turnId":"t","itemId":"q","questions":[{"id":"a","header":"Kapsam","question":"Hangisi?","isOther":false,"options":[{"label":"Dar","description":"Yalnız bu"},{"label":"Geniş","description":""}]}]}}
+?
+{"method":"mcpServer/elicitation/request","id":3,"params":{"threadId":"demo","turnId":"t","serverName":"depo","mode":"form","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"sil","tool_params":{"id":7}},"requestedSchema":{"type":"object","properties":{}}}}
+?
+{"method":"item/commandExecution/requestApproval","id":4,"params":{"threadId":"demo","turnId":"t","itemId":"c","command":"rm a"}}
+?
+{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}"#;
+
+#[test]
+fn a_client_that_can_show_everything_answers_everything() {
+    let f = Fixture::new(LINES);
+    let mut c = Client::start(&f, r#","features":["asks"]"#);
+
+    let (first, permit) = c.permit();
+    assert!(
+        permit.contains(r#""session":"Bu sohbet kapanana kadar aynı klasörde"#),
+        "{permit}"
+    );
+    for wrong in [
+        r#""allow":"true""#,
+        r#""allow":true,"decision":"always""#,
+        r#""allow":false,"decision":"session""#,
+        r#""decision":"session""#,
+    ] {
+        assert!(!c.answer(&first, wrong), "{wrong}");
+    }
+    assert!(!c.answer(&"0".repeat(24), r#""allow":true"#));
+    assert!(c.answer(&first, r#""allow":true,"decision":"session""#));
+    // The token is used up, also for the request that follows.
+    assert!(!c.answer(&first, r#""allow":true"#));
+
+    let (second, permit) = c.permit();
+    assert_ne!(first, second);
+    assert!(permit.contains(r#""questions":[{"id":"a","title":"Kapsam","text":"Hangisi?","many":false,"free":false,"secret":false,"options":[{"label":"Dar","detail":"Yalnız bu"},"#), "{permit}");
+    assert!(!c.answer(
+        &first,
+        r#""allow":false,"decision":"choices","answers":[["Dar"]]"#
+    ));
+    assert!(c.answer(
+        &second,
+        r#""allow":false,"decision":"choices","answers":[["Dar"]]"#
+    ));
+
+    let (third, permit) = c.permit();
+    assert!(permit.contains(r#"\"Girdi\":{\"id\":7}"#), "{permit}");
+    assert!(c.answer(&third, r#""allow":true"#));
+    let (fourth, _) = c.permit();
+    assert!(c.answer(
+        &fourth,
+        r#""allow":false,"decision":"deny","note":"Önce sor.""#
+    ));
+
+    assert!(c.end().contains("notun iletilemedi"));
+    assert_eq!(
+        answers(&f.0),
+        [
+            r#"{"id":1,"result":{"decision":"acceptForSession"}}"#,
+            r#"{"id":2,"result":{"answers":{"a":{"answers":["Dar"]}}}}"#,
+            r#"{"id":3,"result":{"action":"accept","content":{}}}"#,
+            r#"{"id":4,"result":{"decision":"decline"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn an_older_client_keeps_its_yes_and_no_and_its_refusals() {
+    let f = Fixture::new(LINES);
+    let mut c = Client::start(&f, "");
+    let (first, permit) = c.permit();
+    // Exactly the fields it has always got.
+    assert_eq!(
+        permit,
+        format!(
+            r#"{{"token":"{first}","action":"Komut","detail":"{{\"threadId\":\"demo\",\"turnId\":\"t\",\"itemId\":\"c\",\"command\":\"ls\"}}"}}"#
+        )
+    );
+    assert!(c.answer(&first, r#""allow":true"#));
+    // The question and the MCP tool never show up. They were refused before.
+    let (last, permit) = c.permit();
+    assert!(permit.contains("rm a"), "{permit}");
+    assert!(c.answer(&last, r#""allow":false"#));
+    assert_eq!(c.end(), "");
+    assert_eq!(
+        answers(&f.0),
+        [
+            r#"{"id":1,"result":{"decision":"accept"}}"#,
+            r#"{"id":2,"error":{"code":-32601,"message":"Unsupported client request"}}"#,
+            r#"{"id":3,"result":{"action":"decline"}}"#,
+            r#"{"id":4,"result":{"decision":"decline"}}"#,
+        ]
+    );
+}
+
+/// The words of the providers themselves are never taken from the wire. A window that
+/// picks no mode of Ortak gets the settings of this computer.
+#[test]
+fn a_client_cannot_hand_words_to_a_provider_that_make_it_freer() {
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}
+{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let mut client = Client::open(&f, r#","asks":true"#);
+    let more = r#","permissionMode":"bypassPermissions","approvalPolicy":"never","sandbox":"danger-full-access""#;
+    for provider in ["codex", "claude"] {
+        client.ask(provider, more);
+        assert_eq!(client.end(), "");
+    }
+    let read = |file: &str| fs::read_to_string(f.0.join(file)).unwrap();
+    let told = read("wire") + &read("argv").replace("--permission-prompt", "");
+    assert_eq!(told.matches("turn/start").count(), 1);
+    assert_eq!(told.matches(r#""type":"user""#).count(), 1);
+    for word in [
+        "approvalsReviewer",
+        "sandbox",
+        "never",
+        "collaborationMode",
+        "ermission",
+        "bypass",
+    ] {
+        assert!(!told.contains(word), "{word} in {told}");
+    }
+}
+
+/// The choices of the window go along with its message. An older window sends none, then
+/// those of the host count.
+#[test]
+fn a_client_brings_along_how_its_user_wants_to_be_answered() {
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}"#;
+    let f = Fixture::new(done);
+    let mut client = Client::open(&f, "");
+    let set = r#","set":{"tone":"quirky","evil":"x"}"#;
+    client.call("persona", set, |v| {
+        assert_eq!(v["data"].encode(), r#"{"tone":"quirky"}"#)
+    });
+    for more in [r#","persona":{"tone":"candid"}"#, ""] {
+        client.ask("codex", more);
+        assert_eq!(client.end(), "");
+    }
+    let wire = fs::read_to_string(f.0.join("wire")).unwrap();
+    let starts: Vec<_> = wire
+        .lines()
+        .filter(|l| l.contains("thread/start"))
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].contains("Be direct.") && !starts[0].contains("playful"));
+    assert!(starts[1].contains("playful") && !starts[1].contains("Be direct."))
+}
+
+/// The modes of Ortak are the user's pick in the window. Any other word starts nothing.
+#[test]
+fn a_mode_that_ortak_does_not_have_starts_no_turn() {
+    let f = Fixture::new("");
+    let mut client = Client::open(&f, "");
+    let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+    client.key = client.call("new", r#","provider":"claude""#, new);
+    for mode in ["bypassPermissions", "never", "danger-full-access", "FULL"] {
+        let rest = format!(r#","revision":0,"text":"dene","mode":"{mode}""#);
+        client.call("send", &rest, |v| assert!(v["error"].exists(), "{mode}"));
+    }
+    let rest = r#","revision":0,"text":"dene","mode":"ask""#;
+    client.call("send", rest, ok);
+}
+
+impl Fixture {
+    /// A chat that Claude Code has kept, in a folder of this home.
+    fn chat(&self, folder: &str, id: &str, title: &str) {
+        let dir = self.0.join(folder);
+        let logs = self.0.join(".claude/projects").join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let line = format!(
+            r#"{{"type":"user","sessionId":"{id}","cwd":{},"timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"{title}"}}}}"#,
+            quote(&dir.to_string_lossy())
+        );
+        fs::write(logs.join(format!("{id}.jsonl")), line + "\n").unwrap()
+    }
+    /// What `ortak remote …` answers to a program, and its exit code.
+    fn remote(&self, args: &[&str]) -> (String, Option<i32>) {
+        let mut ortak = self.command(env!("CARGO_BIN_EXE_huddlemux"));
+        let ortak = ortak.arg("remote").args(args).stdin(Stdio::null());
+        let out = ortak.output().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), out.status.code())
+    }
+}
+/// The way of a window to all chats of a computer: what is open is seen, what is not is
+/// only named to a full SSH login, and is opened from there.
+#[test]
+fn all_open_folders_are_seen_and_another_one_is_opened_by_its_id() {
+    let f = Fixture::new("");
+    f.chat("proje", "a1", "Kargo takibi");
+    f.chat("gizli", "g1", "Gizli iş");
+    let mut c = Client::open(&f, "");
+    let chats = |c: &mut Client| {
+        c.call("chats", "", |v| {
+            ok(v);
+            v["data"].encode()
+        })
+    };
+    let seen = chats(&mut c);
+    assert!(
+        seen.contains("Kargo takibi") && !seen.contains("izli"),
+        "{seen}"
+    );
+    // The bridge has no word for the other folders.
+    for op in ["folders", "allow"] {
+        assert!(c.call(op, "", |v| v["error"].exists()));
+    }
+
+    let (line, code) = f.remote(&["folders"]);
+    assert_eq!((line.lines().count(), code), (1, Some(0)));
+    let v = json::parse(line.as_bytes()).unwrap();
+    let row = |v: &Value<'_>| {
+        let dir = PathBuf::from(v["dir"].text());
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        (name, v["chats"].number::<u64>(), v["open"].yes())
+    };
+    let mut rows: Vec<_> = v["folders"].items().iter().map(row).collect();
+    rows.sort();
+    let of = |name: &str, open| (name.to_owned(), Some(1), open);
+    assert_eq!(rows, [of("gizli", false), of("proje", true)]);
+    assert!(!chats(&mut c).contains("izli"), "to look opens nothing");
+
+    let folders = v["folders"].items().iter();
+    let closed = folders.into_iter().find(|v| !v["open"].yes()).unwrap();
+    let (error, code) = f.remote(&["allow", "--id", "0000000000000000"]);
+    assert!(error.contains(r#""error":"Klasör listesi"#) && code == Some(1));
+    let (line, code) = f.remote(&["allow", "--id", closed["id"].text()]);
+    assert!(
+        !line.contains(r#""open":false"#) && code == Some(0),
+        "{line}"
+    );
+    // It is there without a new connection.
+    assert!(chats(&mut c).contains("Gizli iş"));
+    // A key that is good for the bridge only gets this instead of any other command.
+    assert_eq!(f.remote(&["stdio"]), (String::new(), Some(0)));
+}
+/// Pictures go to the agent as pictures, and it finds everything else by its path.
+#[test]
+fn files_of_the_client_reach_the_agent() {
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}
+{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let mut c = Client::open(&f, "");
+    let begin = |v: &Value<'_>| v["data"]["file"].text().to_owned();
+    let refused = |v: &Value<'_>| v["error"].exists();
+    let bring = |c: &mut Client, name: &str, pieces: &[&str]| {
+        // Three bytes to a piece.
+        let size = pieces.len() * 3;
+        let id = c.call("file", &format!(r#","name":"{name}","size":{size}"#), begin);
+        for (n, data) in pieces.iter().enumerate() {
+            let rest = format!(r#","file":"{id}","at":{},"data":"{data}""#, n * 3);
+            c.call("file", &rest, ok)
+        }
+        id
+    };
+    let picture = bring(&mut c, "ekran.png", &["iVBO", "Rw0K", "GgoA"]);
+    let plan = bring(&mut c, "../../iş planı.md", &["UGxh", "bjEy"]);
+    let mut other = Client::open(&f, "");
+    for (n, provider) in ["codex", "claude"].into_iter().enumerate() {
+        let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+        c.key = c.call("new", &format!(r#","provider":"{provider}""#), new);
+        let send = format!(r#","revision":0,"text":"Bak","files":["{picture}","{plan}"]"#);
+        // An id is worth nothing in another connection.
+        other.key = other.call("new", &format!(r#","provider":"{provider}""#), new);
+        assert!(other.call("send", &send, refused));
+        c.call("send", &send, ok);
+        assert_eq!(c.end(), "", "{n}");
+    }
+    other.call("grant", r#","write":false"#, ok);
+    assert!(other.call("file", r#","name":"a","size":1"#, refused));
+    let own = f.0.join(".ortak/ssh-files");
+    let (picture, plan) = (own.join(picture), own.join(plan));
+    let plan = plan.join("iş planı.md");
+    assert_eq!(fs::read(&plan).unwrap(), b"Plan12");
+    let wire = fs::read_to_string(f.0.join("wire")).unwrap();
+    let turn = |with: &str| {
+        let line = wire.lines().find(|l| l.contains(with)).unwrap();
+        json::parse(line.as_bytes()).unwrap().encode()
+    };
+    let words = format!(r#"Bak\n\nEkteki dosya: @\"{}\""#, plan.display());
+    let codex = turn("turn/start");
+    let image = format!(r#""path":"{}/ekran.png""#, picture.display());
+    assert!(codex.contains(&words) && codex.contains(&image), "{codex}");
+    let claude = turn(r#""type":"user""#);
+    let image = r#""media_type":"image/png","data":"iVBORw0KGgoA""#;
+    assert!(
+        claude.contains(&words) && claude.contains(image),
+        "{claude}"
+    );
+}
+
+/// The newest one of a family, or one model for good.
+#[test]
+fn a_client_picks_a_single_model_of_the_list() {
+    let done = r#"{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let mut c = Client::open(&f, "");
+    for id in ["opus", "claude-opus-5-6", "claude-opus-5-5"] {
+        assert!(c.models.iter().any(|m| m == id), "{id} in {:?}", c.models);
+    }
+    let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+    c.key = c.call("new", r#","provider":"claude""#, new);
+    let send = |model: &str| format!(r#","revision":0,"text":"dene","model":"{model}""#);
+    let unknown = c.call("send", &send("claude-opus-1"), |v| v["error"].exists());
+    assert!(unknown);
+    c.call("send", &send("claude-opus-5-6"), ok);
+    assert_eq!(c.end(), "");
+    let argv = fs::read_to_string(f.0.join("argv")).unwrap();
+    assert!(argv.contains("claude-opus-5-6"), "{argv}");
+}
+
+/// Once with the end of the answer, and only what the program itself has said.
+#[test]
+fn a_client_hears_what_the_assistant_offers() {
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}
+{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let mut c = Client::open(&f, "");
+    let offered = |c: &mut Client| c.poll(|v| v["commands"].encode());
+    c.ask("claude", "");
+    c.end();
+    assert_eq!(
+        offered(&mut c),
+        r#"[{"name":"review","description":"Bir isteği incele","argumentHint":"[no]"}]"#
+    );
+    c.ask("codex", "");
+    c.end();
+    assert_eq!(offered(&mut c), "null");
+}
+
+/// Only from a chat of this project, and only when the assistant can do it.
+#[test]
+fn a_new_chat_begins_with_a_part_of_another_one() {
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}
+{"type":"system","subtype":"init","session_id":"demo"}
+{"type":"assistant","session_id":"demo","uuid":"m-1","message":{"content":[{"type":"text","text":"Bitti"}]}}
+{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let mut c = Client::open(&f, r#","features":["asks"]"#);
+    let mark = |v: &Value<'_>| (v["mark"].encode(), v["cut"].yes());
+    let from = r#","provider":"claude","from":"demo","at":"m-1""#;
+    let refused = |v: &Value<'_>| v["error"].exists();
+    assert!(c.call("fork", from, refused), "nobody has seen that chat");
+    c.ask("codex", "");
+    c.end();
+    assert_eq!(c.poll(mark), (r#""t""#.into(), false));
+    // The name counts for the assistant that gave it.
+    assert!(c.call("new", from, refused));
+    let codex = from.replace("claude", "codex");
+    let can = |v: &Value<'_>| v["data"]["can"].encode();
+    assert_eq!(
+        c.call("fork", &codex, can),
+        "false",
+        "it has no such request"
+    );
+    c.ask("claude", "");
+    c.end();
+    assert_eq!(c.poll(mark), (r#""m-1""#.into(), false));
+    assert_eq!(c.call("fork", from, can), "true");
+    for wrong in ["--resume", "", "a b"] {
+        let wrong = from.replace("m-1", wrong);
+        assert!(c.call("fork", &wrong, refused) && c.call("new", &wrong, refused));
+    }
+    let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+    c.key = c.call("new", from, new);
+    c.call("send", r#","revision":0,"text":"dene""#, ok);
+    c.end();
+    let argv = fs::read_to_string(f.0.join("argv")).unwrap();
+    let last = argv.lines().last().unwrap();
+    let flags = r#""--resume", "demo", "--fork-session", "--resume-session-at", "m-1""#;
+    assert!(last.contains(flags), "{last}");
+    // The old session is gone by now, and the client hears that this was the reason.
+    let gone = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"new"}"#;
+    fs::write(f.0.join("lines"), gone).unwrap();
+    c.key = c.call("new", from, new);
+    c.call("send", r#","revision":0,"text":"dene""#, ok);
+    assert!(huddlemux_core::fork::stuck(&c.end()));
+    let told = c.poll(|v| (v["refused"].yes(), v["failure"].text().to_owned()));
+    assert_eq!(told, (true, "request_failed".into()));
+    c.call("grant", r#","write":false"#, ok);
+    assert!(c.call("fork", from, refused));
+}

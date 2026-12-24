@@ -1,0 +1,342 @@
+use super::*;
+use crate::{
+    testing::Window,
+    worker::{Handle, Output},
+};
+use huddlemux_core::{
+    agents::Roster,
+    archive::story::Part,
+    connection::Connection,
+    json,
+    stream::{Event, Tool},
+};
+use iced::Size;
+
+/// Two sub-agents of Claude Code: the first one has ended, the other one works.
+fn crew(status: &str) -> Vec<Agent> {
+    both(("a1", "completed"), ("a2", status))
+}
+/// Two of them, each by its name and how it stands.
+fn both(first: (&str, &str), second: (&str, &str)) -> Vec<Agent> {
+    let mut r = Roster::default();
+    let mut tell = |line: String| r.claude(&json::parse(line.as_bytes()).unwrap());
+    for (id, title) in [
+        (first.0, "Ödeme paketini incele"),
+        (second.0, "Kargo paketini incele"),
+    ] {
+        tell(format!(
+            r#"{{"type":"system","subtype":"task_started","task_id":"{id}","task_type":"local_agent","subagent_type":"Explore","description":"{title}"}}"#
+        ))
+    }
+    for (id, status) in [first, second] {
+        tell(format!(
+            r#"{{"type":"system","subtype":"task_updated","task_id":"{id}","patch":{{"status":"{status}"}}}}"#
+        ))
+    }
+    r.rows
+}
+fn app() -> App {
+    let mut a = App::new().0;
+    a.left = false;
+    let _ = a.update(Msg::Size(Size::new(900., 600.)));
+    let t = a.tab();
+    t.chat = Chat::at(Connection::Claude, std::env::temp_dir(), None).unwrap();
+    t.turn = 1;
+    t.busy = true;
+    t.begin_attempt("Paketleri incele.".into(), None);
+    t.docs.last_mut().unwrap().agents(crew("running"));
+    t.attempt().unwrap().roster_open = true;
+    a
+}
+fn entry(user: bool, part: Part) -> Entry {
+    Entry {
+        user,
+        part,
+        at: None,
+        pictures: 0,
+        sent: Vec::new(),
+        mark: None,
+    }
+}
+fn step(id: &str, status: &str) -> Part {
+    Part::Step(Box::new(Tool {
+        id: id.into(),
+        kind: "Bash".into(),
+        status: status.into(),
+        input: "ls kargo".into(),
+        output: "kargo.py".into(),
+        ..Default::default()
+    }))
+}
+fn tell(a: &mut App, entries: Vec<Entry>) {
+    let t = a.current();
+    let serial = t.aides.open.as_ref().unwrap().serial;
+    let seen = Seen::News {
+        anew: false,
+        entries,
+        cut: false,
+        sealed: false,
+    };
+    let told = Act::Told(t.id, serial, Arc::new(seen));
+    let _ = a.update(told.into());
+}
+
+#[test]
+fn a_press_on_a_row_opens_what_the_sub_agent_did() {
+    let mut a = app();
+    let mut w = Window::new();
+    w.settle_on(&mut a, "Kargo paketini incele");
+    let sheet = a.current().aides.open.as_ref().expect("a sheet");
+    assert_eq!((sheet.row.id(), sheet.source), ("a2", Source::Waits));
+    tell(
+        &mut a,
+        vec![
+            entry(
+                true,
+                Part::Text("Kargo paketine bak ve sorunları yaz.".into()),
+            ),
+            entry(false, Part::Text("Önce dosyalara bakıyorum.".into())),
+            entry(false, step("t1", "Çalışıyor")),
+        ],
+    );
+    let texts = w.texts(&a).join("\n");
+    for words in ["Görev", "Kargo paketine bak", "2 / 2", "Çalışıyor"] {
+        assert!(texts.contains(words), "{words} in {texts}")
+    }
+    // It goes on: the same step gets its result, and the answer comes.
+    tell(
+        &mut a,
+        vec![
+            entry(false, step("t1", "Tamamlandı")),
+            entry(false, Part::Text("Kargo temiz.".into())),
+        ],
+    );
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert_eq!(sheet.docs.len(), 2);
+    assert_eq!(
+        sheet.docs[1].raw,
+        "Önce dosyalara bakıyorum.\n\nKargo temiz."
+    );
+    let turn = sheet.docs[1].attempt.as_ref().unwrap();
+    assert_eq!((turn.steps.len(), turn.end.is_some()), (1, false));
+    // A step of it opens like one of the chat, which keeps following its own end.
+    let _ = a.update(Msg::Step(turn.id, "t1".into()));
+    assert!(w.texts(&a).join("\n").contains("kargo.py"));
+    assert!(a.current().follow && !a.current().aides.open.as_ref().unwrap().follow);
+    let _ = a.update(Act::Go(false).into());
+    assert_eq!(a.current().aides.open.as_ref().unwrap().row.id(), "a1");
+    let _ = a.update(Act::Go(false).into());
+    assert_eq!(a.current().aides.open.as_ref().unwrap().row.id(), "a1");
+    let _ = a.update(Msg::Escape);
+    assert!(a.current().aides.open.is_none() && a.current().busy);
+}
+#[test]
+fn news_of_a_sheet_that_was_closed_count_for_nothing() {
+    let mut a = app();
+    let turn = a.current().turn;
+    let _ = a.update(Act::Open(turn, 2).into());
+    let old = a.current().aides.open.as_ref().unwrap().serial;
+    let _ = a.update(Act::Open(turn, 1).into());
+    let id = a.current().id;
+    let _ = a.update(Act::Told(id, old, Arc::new(Seen::Nothing)).into());
+    assert_eq!(
+        a.current().aides.open.as_ref().unwrap().source,
+        Source::Waits
+    );
+}
+#[test]
+fn a_sub_agent_without_a_log_shows_what_the_row_knows() {
+    let mut a = app();
+    let turn = a.current().turn;
+    let _ = a.update(Act::Open(turn, 1).into());
+    let (id, serial) = (
+        a.current().id,
+        a.current().aides.open.as_ref().unwrap().serial,
+    );
+    let nothing = || Act::Told(id, serial, Arc::new(Seen::Nothing)).into();
+    let _ = a.update(nothing());
+    let texts = Window::new().texts(&a).join("\n");
+    assert!(texts.contains(LOST) && texts.contains("Explore"), "{texts}");
+    // Of one that has just begun the log may still come.
+    let _ = a.update(Act::Open(turn, 2).into());
+    let serial = a.current().aides.open.as_ref().unwrap().serial;
+    let _ = a.update(Act::Told(id, serial, Arc::new(Seen::Nothing)).into());
+    assert_eq!(a.current().aides.open.as_ref().unwrap().source, Source::Yet);
+}
+#[test]
+fn only_one_that_works_for_this_window_can_be_stopped() {
+    let mut a = app();
+    let turn = a.current().turn;
+    let _ = a.update(Act::Open(turn, 2).into());
+    let stop = |a: &App| Window::new().texts(a).iter().any(|t| t == "Durdur");
+    assert!(!stop(&a), "a terminal runs it");
+    a.tab().worker = Some(Handle::idle().0);
+    assert!(stop(&a));
+    let _ = a.update(Act::Stop.into());
+    let _ = a.update(Act::Stop.into());
+    assert_eq!(a.current().worker.as_ref().unwrap().ended(), ["a2"]);
+    assert!(!stop(&a) && a.toast.is_none(), "nothing is asked");
+    let _ = a.update(Act::Leave.into());
+    a.tab().docs.last_mut().unwrap().agents(crew("stopped"));
+    let _ = a.update(Msg::Minute);
+    let said = format!("{:?}", a.toast);
+    assert!(said.contains("Durduruldu: Kargo paketini incele"), "{said}");
+    let _ = a.update(Act::Open(turn, 1).into());
+    assert!(!stop(&a), "it has ended");
+}
+#[test]
+fn an_assistant_that_does_not_stop_one_is_told_so() {
+    let mut a = app();
+    let turn = a.current().turn;
+    a.tab().worker = Some(Handle::idle().0);
+    let _ = a.update(Act::Open(turn, 2).into());
+    let _ = a.update(Act::Stop.into());
+    let id = a.current().id;
+    let late = || Act::Late(id, "a2".into()).into();
+    let _ = a.update(late());
+    assert!(a.toast.is_none(), "it still has time");
+    let ending = &mut a.tab().aides.endings[0];
+    ending.at = ending.at.checked_sub(ENDS).unwrap();
+    let _ = a.update(late());
+    assert!(format!("{:?}", a.toast).contains("Durdurulamadı"));
+    assert!(a.current().aides.endings.is_empty());
+}
+#[test]
+fn of_every_one_that_was_stopped_it_is_said_how_it_went() {
+    let mut a = app();
+    let turn = a.current().turn;
+    a.tab().worker = Some(Handle::idle().0);
+    let show = |a: &mut App, first: &str, second: &str| {
+        let rows = both(("a1", first), ("a2", second));
+        a.tab().docs.last_mut().unwrap().agents(rows);
+        let _ = a.update(Msg::Minute);
+        format!("{:?}", a.toast.take())
+    };
+    show(&mut a, "running", "running");
+    let _ = a.update(Act::Open(turn, 1).into());
+    let _ = a.update(Act::Stop.into());
+    let _ = a.update(Act::Go(true).into());
+    let _ = a.update(Act::Stop.into());
+    assert_eq!(a.current().worker.as_ref().unwrap().ended(), ["a1", "a2"]);
+    let said = show(&mut a, "stopped", "running");
+    assert!(
+        said.contains("Durduruldu: Ödeme") && !said.contains("Kargo"),
+        "{said}"
+    );
+    // What is said does not lie over the way to the next one.
+    let _ = a.update(Msg::Size(Size::new(1366., 768.)));
+    let _ = a.toast(Toast::new("Durduruldu: Ödeme"));
+    let spot = |words: &str| Window::new().spot(&a, words).expect(words);
+    let (toast, count) = (spot("Durduruldu: Ödeme"), spot("2 / 2"));
+    assert!(toast.y + toast.height < count.y, "{toast:?} {count:?}");
+    let row = a.current().aide(turn, 2).unwrap().clone();
+    assert!(a.current().stopping(&row), "the other one is still awaited");
+    // Two at once are told together.
+    let _ = a.update(Act::Go(false).into());
+    show(&mut a, "running", "running");
+    let _ = a.update(Act::Stop.into());
+    let said = show(&mut a, "completed", "killed");
+    for words in ["kendisi bitmişti: Ödeme", "Durduruldu: Kargo"] {
+        assert!(said.contains(words), "{words} in {said}")
+    }
+}
+#[test]
+fn a_chat_in_its_first_turn_is_looked_for_by_the_name_it_has_just_got() {
+    let mut a = app();
+    let turn = a.current().turn;
+    let _ = a.update(Act::Open(turn, 2).into());
+    let asked = |a: &App| {
+        let asked = a.current().reads_aide(&a.store).expect("a log to read");
+        let mut h = std::hash::DefaultHasher::new();
+        asked.hash(&mut h);
+        (asked.chat.id, h.finish())
+    };
+    let (id, before) = asked(&a);
+    assert_eq!(id, None);
+    let t = a.tab();
+    t.apply_output(Output::Notice(Event::Session("s1".into())));
+    assert_eq!(t.chat.id, None, "the chat has it at the end");
+    let (id, now) = asked(&a);
+    assert!(
+        id.as_deref() == Some("s1") && now != before,
+        "it is looked for anew"
+    );
+    let t = a.tab();
+    let mut chat = t.chat.clone();
+    chat.id = Some("s1".into());
+    t.apply_output(Output::Done(Box::new(chat), Ok(())));
+    assert_eq!(
+        asked(&a),
+        (Some("s1".into()), now),
+        "and read on after the turn"
+    );
+}
+#[test]
+fn a_sheet_goes_along_with_a_new_message() {
+    let mut a = app();
+    let turn = a.current().turn;
+    a.tab().worker = Some(Handle::idle().0);
+    let _ = a.update(Act::Open(turn, 2).into());
+    let t = a.tab();
+    t.turn += 1;
+    t.begin_attempt("Devam".into(), None);
+    let next = t.turn;
+    let _ = a.update(Msg::Minute);
+    let texts = Window::new().texts(&a).join("\n");
+    assert!(
+        texts.contains("Durdur") && !texts.contains("bilinmiyor"),
+        "{texts}"
+    );
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert_eq!((sheet.turn, sheet.row.status), (next, Status::Running));
+    // A new one stands beside it now.
+    let rows = both(("a3", "running"), ("a2", "running"));
+    a.tab().docs.last_mut().unwrap().agents(rows);
+    let _ = a.update(Act::Go(false).into());
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert_eq!((sheet.turn, sheet.row.id()), (next, "a3"));
+}
+#[test]
+fn the_palette_opens_the_one_that_works() {
+    let mut a = App::new().0;
+    assert!(!a.current().has_aides());
+    a = app();
+    let _ = a.update(Act::Last.into());
+    assert_eq!(a.current().aides.open.as_ref().unwrap().row.id(), "a2");
+}
+#[test]
+fn the_log_is_read_beside_the_window_while_it_grows() {
+    let log = std::env::temp_dir().join(format!("ortak-sheet-{}", std::process::id()));
+    let task = r#"{"type":"user","message":{"content":"Bak"}}"#;
+    std::fs::write(&log, format!("{task}\n")).unwrap();
+    let chat = Chat::at(Connection::Claude, std::env::temp_dir(), None).unwrap();
+    let mut reading = Reading {
+        log: aide::Aide::open(&log, &chat).ok(),
+        told: false,
+        anew: false,
+        asked: Arc::new(Asked {
+            store: Default::default(),
+            chat,
+            id: "a2".into(),
+            tab: 1,
+            serial: 7,
+        }),
+    };
+    let look = |reading: &mut Reading| match reading.look() {
+        Some(Seen::News { entries, anew, .. }) => Some((entries.len(), anew)),
+        Some(Seen::Nothing) => Some((0, false)),
+        None => None,
+    };
+    assert_eq!(look(&mut reading), Some((1, false)));
+    assert_eq!(look(&mut reading), None);
+    let more = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Oldu"}]}}"#;
+    std::fs::write(&log, format!("{task}\n{more}\n")).unwrap();
+    assert_eq!(look(&mut reading), Some((1, false)));
+    std::fs::write(&log, "").unwrap();
+    assert_eq!(look(&mut reading), None);
+    assert!(
+        reading.log.is_none() && reading.anew,
+        "it is read from the beginning"
+    );
+    let _ = std::fs::remove_file(log);
+}

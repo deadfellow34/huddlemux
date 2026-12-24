@@ -1,0 +1,75 @@
+# Huddlemux
+
+One desktop window and terminal client for **Claude Code**, **Codex**, **Antigravity**, and other local coding agents — locally, over **SSH**, or from your **phone**.
+
+Written in Rust with zero cloud relay: your assistants, keys, sessions, and git repositories stay on your machines.
+
+![Huddlemux chat view](assets/chat.png)
+
+## Highlights
+
+- **Multiple assistants in one place** — Claude Code, Codex, Antigravity (ACP), OpenCode, Copilot, and direct OpenAI / Anthropic APIs.
+- **Native Windows desktop + cross-platform CLI** — Fast Rust UI (`iced`) for Windows, plus CLI (`huddlemux` / `hmux`) for Windows, macOS, and Linux.
+- **First-class SSH workflow** — Connect to remote macOS, Linux, or Windows hosts over OpenSSH with full project browsing, git diffs, interactive terminal launching, and remote CLI installation.
+- **Phone access over Tailscale** — Read and continue live sessions securely from your mobile browser via `huddlemux remote serve`.
+- **Shared personalisation & themes** — One set of custom instructions across Claude, Codex, and Antigravity; system/light/dark mode, built-in palettes, and custom colors; English & Turkish UI.
+- **Built-in git & safety controls** — Review diffs, revert turns, manage worktrees, pin/archive chats, inspect token usage and subscription quotas, and control per-chat permissions.
+
+<details>
+<summary>More screenshots</summary>
+
+![Appearance & themes](assets/appearance.png)
+
+![Shared personalisation](assets/personalisation.png)
+
+</details>
+
+## Quick start
+
+### Download
+
+Prebuilt Windows installers and portable packages are on the [Releases](https://github.com/deadfellow34/huddlemux/releases/latest) page.
+
+### CLI
+
+```sh
+# Start a chat with your last used assistant
+huddlemux          # or: hmux
+
+# Pick a specific assistant
+huddlemux claude
+huddlemux codex
+huddlemux new agy
+
+# Browse sessions, usage, and git diff
+huddlemux panel
+huddlemux usage --quota
+huddlemux ssh
+huddlemux remote serve --write --all
+```
+
+### Build from source
+
+Requires Rust 1.96+ (stable).
+
+```sh
+# CLI
+cargo build --release --locked
+
+# Desktop app
+cargo build --manifest-path desktop/Cargo.toml --release --locked
+```
+
+On Windows, package the installer and portable archive with:
+
+```powershell
+./desktop/packaging/windows.ps1 -NoFar
+```
+
+## Storage
+
+Huddlemux stores local preferences, locks, and metadata in `~/.ortak` (override with `HUDDLEMUX_HOME`). Assistant transcripts remain in each assistant's own folder.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,87 @@
+diff --git a/src/takip.rs b/src/takip.rs
+--- a/src/takip.rs
++++ b/src/takip.rs
+@@ -1,5 +1,5 @@
+ /* Kargo takibi. Sunucu her kapıda
+-   en çok 20 bağlantıya izin veriyor,
++   en çok 40 bağlantıya izin veriyor,
+    fazlası "sıraya" girer. */
+ use std::time::Duration;
+
+@@ -16,10 +16,11 @@ impl Depo {
+         Self { adres: adres.to_owned(), havuz: Vec::new() }
+     }
+
+-    /// Numaraya göre arar.
++    /// Numaraya göre arar, boşluklara bakmaz.
+     pub fn getir(&self, no: &str) -> Result<Kayıt, Hata> {
+-        let bağ = self.bağlan(SURE)?;
+-        let kayıt = bağ.bul(no)?;
++        let no = no.trim();
++        let bağlantı = self.havuzdan_al(SURE)?;
++        let kayıt = bağlantı.bul(no)?;
+         if kayıt.durum == Durum::Bilinmiyor {
+             return Err(Hata::Yok(no.to_owned()));
+         }
+@@ -31,14 +32,14 @@ impl Depo {
+     }
+
+     pub fn listele(&self) -> Result<Vec<Kayıt>, Hata> {
+-        let bağ = self.bağlan(SURE)?;
++        let bağlantı = self.havuzdan_al(SURE)?;
+         let sorgu = "
+-            select no, durum from kargo
++            select no, durum, tarih from kargo
+             where silindi = 0
+-            order by tarih
++            order by tarih desc
+         ";
+-        bağ.hepsi(sorgu)
++        bağlantı.hepsi(sorgu)
+     }
+ }
+
+-const YARDIM: &str = "Kullanım: takip NUMARA";
++const YARDIM: &str = "Kullanım: takip NUMARA. Birden çok numarayı virgülle ayır, boşluk bırakma. Bütün gönderileri görmek için numara yerine yıldız yaz.";
+diff --git a/tests/test_takip.py b/tests/test_takip.py
+--- a/tests/test_takip.py
++++ b/tests/test_takip.py
+@@ -1,9 +1,9 @@
+ def test_getir():
+     depo = Depo("test")
+-    assert depo.getir("TR1").durum == "yolda"
++    assert depo.getir(" TR1 ").durum == "yolda"
+
+
+ def test_liste():
+-    """Silinen gönderiler
++    """Silinen ve iade edilen gönderiler
+     listede yer almaz."""
+-    assert len(Depo("test").listele()) == 3
++    assert len(Depo("test").listele()) == 2
+diff --git a/betik/temizle.sql b/betik/temizle.sql
+--- a/betik/temizle.sql
++++ b/betik/temizle.sql
+@@ -1,4 +1,4 @@
+ -- Boşluklu numaraları temizler.
+-update kargo set no = trim(no);
++update kargo set no = trim(no) where no <> trim(no);
+
+-create index kargo_no on kargo (no);
++create unique index kargo_no on kargo (no);
+diff --git a/arayuz/Satir.tsx b/arayuz/Satir.tsx
+--- a/arayuz/Satir.tsx
++++ b/arayuz/Satir.tsx
+@@ -1,10 +1,10 @@
+-import { Kayit } from "../takip";
++import { Kayit, renk } from "../takip";
+
+ export function Satir({ kayit }: { kayit: Kayit }) {
+ 	return (
+ 		<li className="satir">
+ 			<b>{kayit.no}</b>
+-			<span>{kayit.durum}</span>
++			<span style={{ color: renk(kayit.durum) }}>{kayit.durum}</span>
+ 		</li>
+ 	);
+ }

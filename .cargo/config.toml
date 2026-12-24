@@ -1,0 +1,4 @@
+# The programs for Windows bring the C runtime with them. Otherwise they need
+# VCRUNTIME140.dll, which a fresh Windows does not have, and do not start at all.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

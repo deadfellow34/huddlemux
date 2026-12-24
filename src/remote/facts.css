@@ -1,0 +1,273 @@
+/* How a chat stands and what was done in it, in both pages: the steps in an
+   answer, the numbers below the box to write in, and the panels over the page. */
+
+.flow > * + * {
+  margin-top: 12px;
+}
+.flow > .think > summary {
+  margin: -8px 0;
+}
+.flow > .think[open] > summary {
+  margin-bottom: 0;
+}
+.deeds > summary {
+  max-width: 100%;
+}
+.deeds > summary > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deeds > ul {
+  margin-left: 7px;
+  padding-left: 16px;
+  border-left: 2px solid var(--edge);
+}
+.deeds li,
+.plan > li,
+.crew > li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+:is(.deeds, .plan, .crew) li > .sign {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.12rem;
+}
+:is(.deeds, .plan, .crew) li > span {
+  flex: 1;
+  min-width: 0;
+}
+.deeds li {
+  color: var(--muted);
+}
+.deeds li > small {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.deeds li.bad > small {
+  color: var(--red);
+}
+.deeds code {
+  color: var(--fg);
+  font-size: 0.8125rem;
+}
+.plan {
+  padding: 8px 14px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.plan .now {
+  font-weight: 500;
+}
+.crew small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.used:not(:empty) {
+  margin-left: auto;
+  text-align: right;
+}
+.answer > .foot > .used {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A share of something, as a line. */
+.meter {
+  display: block;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--edge);
+}
+.meter > i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--fg);
+}
+.meter.wait > i {
+  background: var(--gold);
+}
+.meter.bad > i {
+  background: var(--red);
+}
+.glance {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 14px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 5px 12px;
+  text-align: left;
+}
+.glance:empty {
+  display: none;
+}
+.cell {
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  font-variant-numeric: tabular-nums;
+}
+.cell > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cell > small {
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.cell > b {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.cell > .meter {
+  height: 3px;
+  margin-top: 3px;
+}
+
+/* A panel over the page: from below on a phone, in the middle of a window. */
+.sheet {
+  flex-direction: column;
+  width: 100%;
+  max-width: 34rem;
+  max-height: calc(var(--view, var(--tall)) - 48px);
+  margin: auto auto 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-bottom: 0;
+  border-radius: 18px 18px 0 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+.sheet[open] {
+  display: flex;
+}
+.sheet::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.sheet > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 6px 6px 20px;
+  border-bottom: 1px solid var(--edge);
+}
+.sheet h2 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+.sheet > .scroll {
+  display: grid;
+  align-content: start;
+  gap: 26px;
+  padding: 18px 20px calc(12px + var(--below));
+}
+.part {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.part > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 1.5rem;
+}
+.part > header > .tool {
+  margin: -10px -14px -10px 0;
+}
+.part h3 {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.part .quiet {
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.pair {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+.pair > b {
+  font-weight: 500;
+}
+.pair > span {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  text-align: right;
+}
+.pair > .wait {
+  color: var(--gold);
+}
+.pair > .bad {
+  color: var(--red);
+}
+.row {
+  display: grid;
+  gap: 5px;
+}
+.row + .row {
+  margin-top: 6px;
+}
+.fact {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr);
+  gap: 10px;
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+.fact > span {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.fact > b {
+  font-weight: 400;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chips > li {
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: var(--sunken);
+  font-size: 0.8125rem;
+}
+.chips > li > span {
+  margin-left: 5px;
+  color: var(--muted);
+}
+@media (min-width: 60rem) {
+  .sheet {
+    margin: auto;
+    border-bottom: 1px solid var(--edge);
+    border-radius: 14px;
+  }
+}
+/* The numbers make room for the keyboard. */
+@media (max-height: 30rem) {
+  .glance {
+    display: none;
+  }
+}
+.typing .glance {
+  display: none;
+}

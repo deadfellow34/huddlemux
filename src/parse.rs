@@ -1,0 +1,486 @@
+use crate::{
+    json::{self, Value},
+    model::{Call, Log, Provider, Tokens, safe_id, title},
+    quota::Quota,
+    time,
+};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+const MAX_LINE: u64 = 16 * 1024 * 1024;
+
+/// Skip oversized records without ever collecting their entire contents.
+pub fn lines(path: &Path, visit: impl FnMut(u64, &[u8])) -> io::Result<usize> {
+    lines_from(File::open(path)?, visit)
+}
+pub fn lines_from(reader: impl Read, mut visit: impl FnMut(u64, &[u8])) -> io::Result<usize> {
+    let mut file = BufReader::with_capacity(128 * 1024, reader);
+    let mut line = Vec::new();
+    let mut skipped = 0;
+    let mut offset = 0;
+    loop {
+        line.clear();
+        let n = file
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_LINE {
+            if !line.ends_with(b"\n") {
+                offset += file.skip_until(b'\n')? as u64;
+            }
+            skipped += 1;
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            visit(offset + 1, &line);
+        }
+        offset += n as u64;
+    }
+    Ok(skipped)
+}
+
+// Large tool outputs, attachments and request bodies dwarf the accounting records.
+// Only use this fast path for known, compact JSONL prefixes.
+fn skip(line: &[u8], provider: Provider, has_title: bool) -> bool {
+    if line.len() < 384 {
+        return false;
+    }
+    let prefix = String::from_utf8_lossy(&line[..384]);
+    match provider {
+        Provider::Acp(_) => false,
+        Provider::Codex => {
+            if !prefix.starts_with(r#"{"timestamp":"#) {
+                return false;
+            }
+            let Some((_, kind)) = prefix.split_once(r#""type":""#) else {
+                return false;
+            };
+            if kind.starts_with("response_item\"") {
+                return has_title || !kind.contains(r#""role":"user""#);
+            }
+            if let Some((_, event)) = kind
+                .strip_prefix("event_msg\"")
+                .and_then(|x| x.split_once(r#""type":""#))
+            {
+                return !(event.starts_with("token_count\"")
+                    || !has_title
+                        && (event.starts_with("user_message\"")
+                            || event.starts_with("item_completed\"")
+                                && event.contains("\"UserMessage\"")));
+            }
+            kind.starts_with("world_state\"")
+                || kind.starts_with("compacted\"")
+                || kind.starts_with("inter_agent_communication_metadata\"")
+        }
+        Provider::Claude => {
+            if prefix.starts_with(r#"{"type":"#) {
+                return [
+                    "api-request",
+                    "api-request-blob",
+                    "api-request-route",
+                    "api-request-shape",
+                    "attachment",
+                    "file-history-snapshot",
+                    "file-history-delta",
+                    "data-flow-records",
+                    "progress",
+                ]
+                .iter()
+                .any(|t| {
+                    prefix.as_bytes().get(9..).is_some_and(|s| {
+                        s.starts_with(t.as_bytes()) && s.get(t.len()) == Some(&b'"')
+                    })
+                });
+            }
+            if !prefix.starts_with(r#"{"parentUuid":"#) {
+                return false;
+            }
+            prefix.contains(r#""type":"attachment""#)
+                || prefix.contains(r#""type":"progress""#)
+                || (prefix.contains(r#""role":"user""#)
+                    && (has_title || prefix.contains(r#""type":"tool_result""#)))
+        }
+    }
+}
+
+fn content<'a>(v: &'a Value<'_>) -> &'a str {
+    if !v.text().is_empty() {
+        return v.text();
+    }
+    v.items()
+        .iter()
+        .filter(|i| matches!(i["type"].text(), "text" | "input_text"))
+        .map(|i| i["text"].text().trim())
+        .find(|s| !s.is_empty() && !s.starts_with('<') && !s.starts_with("# AGENTS.md"))
+        .unwrap_or("")
+}
+fn update_model(log: &mut Log, model: &str) {
+    if !model.is_empty() && model != "<synthetic>" && model != log.model {
+        log.model = title(model);
+    }
+}
+
+fn key(id: &str) -> Option<u64> {
+    (!id.is_empty() && id.len() <= 512).then(|| crate::cache::hash(id))
+}
+
+#[derive(Default)]
+struct Codex {
+    previous: Tokens,
+    legacy: Vec<Call>,
+    fallback_title: String,
+    meta: bool,
+}
+
+impl Codex {
+    fn event(&mut self, log: &mut Log, row: &Value<'_>, at: i64, pos: u64) {
+        let p = &row["payload"];
+        let kind = p["type"].text();
+        match row["type"].text() {
+            "session_meta" if !self.meta => {
+                // Forks can contain additional session_meta records from their ancestors.
+                self.meta = true;
+                log.id = p["id"].text().to_owned();
+                if log.id.is_empty() {
+                    log.id = p["session_id"].text().to_owned();
+                }
+                log.cwd = p["cwd"].text().into();
+                let source = &p["source"];
+                if p["thread_source"].text() == "subagent"
+                    || source["subagent"].exists()
+                    || source.text() == "subagent"
+                {
+                    let root = p["session_id"].text();
+                    let parent = source["subagent"]["thread_spawn"]["parent_thread_id"].text();
+                    log.parent = Some(
+                        if !root.is_empty() && root != log.id {
+                            root
+                        } else {
+                            parent
+                        }
+                        .to_owned(),
+                    );
+                }
+                update_model(log, p["model"].text());
+            }
+            "turn_context" => {
+                if log.cwd.as_os_str().is_empty() {
+                    log.cwd = p["cwd"].text().into();
+                }
+                update_model(log, p["model"].text());
+            }
+            "token_usage_record" => {
+                let owner = p["thread_id"].text();
+                if !owner.is_empty() && owner != log.id {
+                    return;
+                }
+                if let Some(tokens) = Tokens::read(&p["usage"], Provider::Codex) {
+                    update_model(log, p["model"].text());
+                    log.calls.push(Call {
+                        at,
+                        model: log.model.clone(),
+                        key: key(p["response_id"].text()),
+                        tokens,
+                    });
+                }
+            }
+            "event_msg" if kind == "token_count" => {
+                if let Some(q) = Quota::codex(&p["rate_limits"], at)
+                    && log.quota.as_ref().is_none_or(|old| old.rank() <= q.rank())
+                {
+                    log.quota = Some(q);
+                    log.positions[3] = pos;
+                }
+                if !log.calls.is_empty() {
+                    return;
+                }
+                let info = &p["info"];
+                let tokens = if let Some(total) =
+                    Tokens::read(&info["total_token_usage"], Provider::Codex)
+                {
+                    if total.total <= self.previous.total {
+                        return;
+                    }
+                    let delta = total.delta(self.previous);
+                    self.previous = total;
+                    delta
+                } else if let Some(t) = Tokens::read(&info["last_token_usage"], Provider::Codex) {
+                    t
+                } else {
+                    return;
+                };
+                self.legacy.push(Call {
+                    at,
+                    model: log.model.clone(),
+                    key: None,
+                    tokens,
+                });
+            }
+            "event_msg" if log.title.is_empty() && kind == "user_message" => {
+                log.title = title(p["message"].text())
+            }
+            "event_msg"
+                if log.title.is_empty()
+                    && kind == "item_completed"
+                    && p["item"]["type"].text() == "UserMessage" =>
+            {
+                log.title = title(content(&p["item"]["content"]));
+            }
+            "response_item" if self.fallback_title.is_empty() && p["role"].text() == "user" => {
+                self.fallback_title = title(content(&p["content"]));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Claude {
+    rank: u8,
+}
+impl Claude {
+    fn event(&mut self, log: &mut Log, row: &Value<'_>, at: i64) {
+        let kind = row["type"].text();
+        let id = row["sessionId"].text();
+        if log.parent.is_none() && !id.is_empty() && id != log.id {
+            return;
+        }
+        if log.cwd.as_os_str().is_empty() && !row["cwd"].text().is_empty() {
+            log.cwd = row["cwd"].text().into();
+        }
+        let message = &row["message"];
+        let (rank, label) = match kind {
+            "custom-title" => (3, row["customTitle"].text()),
+            "ai-title" => (2, row["aiTitle"].text()),
+            "user" if self.rank == 0 && !row["isMeta"].yes() && !row["isSidechain"].yes() => {
+                (1, content(&message["content"]))
+            }
+            "assistant" => {
+                update_model(log, message["model"].text());
+                if let Some(tokens) = Tokens::read(&message["usage"], Provider::Claude) {
+                    let id = key(message["id"].text())
+                        .or_else(|| key(row["requestId"].text()))
+                        .or_else(|| key(row["uuid"].text()));
+                    log.calls.push(Call {
+                        at,
+                        model: log.model.clone(),
+                        key: id,
+                        tokens,
+                    });
+                }
+                return;
+            }
+            _ => return,
+        };
+        if rank >= self.rank && !label.is_empty() {
+            log.title = title(label);
+            self.rank = rank;
+        }
+    }
+}
+
+/// Finds the calls to the model in the rows of a log that is read as it grows.
+pub(crate) struct Calls {
+    log: Log,
+    codex: Codex,
+    claude: Claude,
+}
+impl Calls {
+    /// `id` is the chat that the log is of, or the sub-agent of a chat.
+    pub(crate) fn new(provider: Provider, id: &str, sub: bool) -> Self {
+        let mut log = Log::empty(provider);
+        log.id = id.to_owned();
+        log.parent = sub.then(String::new);
+        Self {
+            log,
+            codex: Codex::default(),
+            claude: Claude::default(),
+        }
+    }
+    pub(crate) fn row(&mut self, row: &Value<'_>, at: i64) {
+        match self.log.connection.provider() {
+            Provider::Codex => self.codex.event(&mut self.log, row, at, 0),
+            Provider::Claude => self.claude.event(&mut self.log, row, at),
+            Provider::Acp(_) => {}
+        }
+    }
+    /// A call can stand there more than once with the same key. The last one is right.
+    pub(crate) fn all(&self) -> &[Call] {
+        match self.log.calls.is_empty() {
+            true => &self.codex.legacy,
+            false => &self.log.calls,
+        }
+    }
+}
+
+// Read only enough of a newly created transcript to prove its identity.
+// Bound the total bytes even if a provider hasn't written a header yet.
+pub fn belongs_to(path: &Path, provider: Provider, id: &str, cwd: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file.take(MAX_LINE));
+    let mut buf = Vec::new();
+    let mut log = Log::empty(provider);
+    let mut cx = Codex::default();
+    loop {
+        buf.clear();
+        if !matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            return false;
+        }
+        let Some(row) = json::parse(&buf) else {
+            continue;
+        };
+        let dir = match provider {
+            Provider::Acp(_) => return false,
+            Provider::Codex => {
+                if !matches!(row["type"].text(), "session_meta" | "turn_context") {
+                    continue;
+                }
+                cx.event(&mut log, &row, 0, 0);
+                if !cx.meta {
+                    continue;
+                }
+                if log.parent.is_some() || log.id != id {
+                    return false;
+                }
+                log.cwd.as_path()
+            }
+            Provider::Claude => {
+                let session = row["sessionId"].text();
+                if session.is_empty() || row["isSidechain"].yes() {
+                    continue;
+                }
+                if session != id {
+                    return false;
+                }
+                Path::new(row["cwd"].text())
+            }
+        };
+        if !dir.as_os_str().is_empty() {
+            return dir == cwd
+                || dir.is_absolute()
+                    && dir
+                        .canonicalize()
+                        .is_ok_and(|d| cwd.canonicalize().is_ok_and(|c| c == d));
+        }
+    }
+}
+
+pub fn read(
+    path: &Path,
+    provider: Provider,
+    modified: i64,
+    root: Option<&str>,
+    cache: Option<crate::cache::Cached>,
+    preview: bool,
+) -> io::Result<Log> {
+    let mut log = Log::empty(provider);
+    log.source = crate::connection::Source::File(path.into());
+    if provider == Provider::Claude {
+        log.id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        log.parent = root.map(str::to_owned);
+    }
+    let mut cx = Codex::default();
+    let mut cl = Claude::default();
+    let mut visit = |pos: u64, line: &[u8]| {
+        if skip(
+            line,
+            provider,
+            !log.title.is_empty() || log.parent.is_some(),
+        ) {
+            return;
+        }
+        let Some(row) = json::parse(line) else {
+            log.skipped += 1;
+            return;
+        };
+        let stamp = time::parse(row["timestamp"].text());
+        if let Some(t) = stamp {
+            log.last = log.last.max(t);
+        }
+        let at = stamp.unwrap_or(modified);
+        let before = (
+            !cx.meta,
+            log.cwd.as_os_str().is_empty(),
+            log.title.is_empty(),
+            cx.fallback_title.is_empty(),
+        );
+        match provider {
+            Provider::Acp(_) => return,
+            Provider::Codex => cx.event(&mut log, &row, at, pos),
+            Provider::Claude => cl.event(&mut log, &row, at),
+        }
+        if preview {
+            // Presence of a call matters for otherwise untitled sessions.
+            log.calls.truncate(1);
+            cx.legacy.truncate(1);
+        }
+        if before.0 && cx.meta {
+            log.positions[0] = pos;
+        }
+        if before.1 && !log.cwd.as_os_str().is_empty() {
+            log.positions[1] = pos;
+        }
+        let new_title = before.2 && !log.title.is_empty();
+        let fallback = before.3 && !cx.fallback_title.is_empty() && log.title.is_empty();
+        let edited = match row["type"].text() {
+            "custom-title" => !row["customTitle"].text().is_empty(),
+            "ai-title" => cl.rank <= 2 && !row["aiTitle"].text().is_empty(),
+            _ => false,
+        };
+        if new_title || fallback || edited {
+            log.positions[2] = pos;
+        }
+    };
+    if let Some(saved) = cache {
+        let mut points = saved.positions;
+        points.sort_unstable();
+        let mut f = BufReader::new(File::open(path)?);
+        let mut prev = 0;
+        let mut line = Vec::new();
+        for pos in points {
+            if pos == prev {
+                continue;
+            }
+            prev = pos;
+            f.seek(SeekFrom::Start(pos - 1))?;
+            line.clear();
+            f.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut line)?;
+            visit(pos, &line);
+        }
+        log.calls = saved.calls;
+        log.last = saved.last;
+        log.model = saved.model;
+        log.positions = saved.positions;
+    } else {
+        let oversized = lines(path, visit)?;
+        log.skipped += oversized;
+    }
+    if log.last == 0 {
+        log.last = modified
+    }
+    if provider == Provider::Codex {
+        if log.calls.is_empty() {
+            log.calls = cx.legacy
+        }
+        if log.title.is_empty() {
+            log.title = cx.fallback_title
+        }
+    }
+    if !safe_id(&log.id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Oturum kimliği eksik veya geçersiz",
+        ));
+    }
+    Ok(log)
+}

@@ -1,0 +1,773 @@
+//! The pages about other computers, used the way a person uses them. What a
+//! task would write or run is thrown away with the task.
+use super::*;
+use crate::{app::Menu, testing::Window};
+
+fn app() -> App {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a
+}
+fn has(texts: &[String], words: &str) -> bool {
+    texts.iter().any(|t| t.contains(words))
+}
+fn send(a: &mut App, ui: Ui) {
+    let _ = a.update(message(ui));
+}
+/// The first step to a new computer, with an address and a user typed in.
+fn typed(a: &mut App, host: &str, user: &str) {
+    let _ = a.update(page(Access::Ssh));
+    send(a, Ui::Field(HOST, host.into()));
+    send(a, Ui::Field(USER, user.into()));
+}
+
+#[test]
+fn a_wrong_field_is_named_and_the_step_stays() {
+    let mut a = app();
+    let mut w = Window::new();
+    for (host, user, port, field) in [
+        ("ofis bilgisayarı", "deniz", "22", HOST),
+        ("", "deniz", "22", HOST),
+        ("-oProxyCommand", "deniz", "22", HOST),
+        ("ofis", "", "22", USER),
+        ("ofis", "de niz", "22", USER),
+        ("ofis", "deniz", "0", PORT),
+        ("ofis", "deniz", "+22", PORT),
+        ("ofis", "deniz", "70000", PORT),
+    ] {
+        typed(&mut a, host, user);
+        send(&mut a, Ui::Field(PORT, port.into()));
+        for go in ["Devam", "Doğrudan bağlan"] {
+            w.settle_on(&mut a, go);
+            assert_eq!(a.ssh.flaw, Some(field), "{host} {user} {port}: {go}");
+            assert_eq!(a.ssh.place(), 0);
+            assert!(!a.ssh.testing);
+            let why = a.ssh.form.flaw().unwrap().1;
+            assert_eq!(a.ssh.error, why);
+            // It stands under the field once, not over the page as well.
+            let texts = w.texts(&a);
+            assert_eq!(texts.iter().filter(|t| *t == why).count(), 1, "{texts:?}");
+            // Typing takes it away.
+            send(&mut a, Ui::Field(PORT, port.into()));
+            assert!(a.ssh.flaw.is_none() && !has(&w.texts(&a), why));
+        }
+    }
+}
+#[test]
+fn a_name_is_only_made_of_an_address_that_can_be_one() {
+    let mut a = app();
+    typed(&mut a, "ofis bilgisayarı", "deniz");
+    send(&mut a, Ui::Next);
+    assert_eq!(a.ssh.form.name, "");
+    send(&mut a, Ui::Field(HOST, "ofis.ornek.ts.net".into()));
+    send(&mut a, Ui::Next);
+    assert_eq!(a.ssh.form.name, "ofis");
+    // An address has no first word, and a name that was typed stays.
+    typed(&mut a, "192.168.1.20", "deniz");
+    send(&mut a, Ui::Next);
+    assert_eq!(a.ssh.form.name, "192.168.1.20");
+    typed(&mut a, "ofis", "deniz");
+    send(&mut a, Ui::Field(NAME, "Çalışma odası".into()));
+    send(&mut a, Ui::Next);
+    assert_eq!(a.ssh.form.name, "Çalışma odası");
+}
+#[test]
+fn an_address_with_a_user_fills_both() {
+    let mut a = app();
+    let _ = a.update(page(Access::Ssh));
+    send(&mut a, Ui::Field(HOST, "deniz@ofis.ornek.ts.net".into()));
+    let f = &a.ssh.form;
+    assert_eq!(
+        (f.user.as_str(), f.host.as_str(), f.name.as_str()),
+        ("deniz", "ofis.ornek.ts.net", "ofis")
+    );
+    assert_eq!(f.address(), "deniz@ofis.ornek.ts.net");
+    send(&mut a, Ui::Field(PORT, "2222".into()));
+    assert_eq!(a.ssh.form.address(), "deniz@ofis.ornek.ts.net:2222");
+}
+#[test]
+fn the_steps_follow_each_other_and_open_again() {
+    let mut a = app();
+    let mut w = Window::new();
+    typed(&mut a, "ofis", "deniz");
+    for (place, title) in [
+        "Hangi bilgisayara bağlanacaksın?",
+        "Bu bilgisayarın anahtarı",
+        "Uzak bilgisayarın kimliği",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(a.ssh.place(), place as u64);
+        assert!(has(&w.texts(&a), title));
+        if place < 2 {
+            w.settle_on(&mut a, "Devam")
+        }
+    }
+    let texts = w.texts(&a);
+    assert!(has(&texts, "StrictHostKeyChecking=ask") && has(&texts, "-l deniz ofis"));
+    assert!(texts.iter().any(|t| t == "Bağlan"), "{texts:?}");
+    // The steps that are behind are buttons, the one in view is not.
+    assert!(w.clicked(&a, "Kimlik").is_empty());
+    w.click(&mut a, "Bilgisayar");
+    assert_eq!(a.ssh.place(), 0);
+    assert_eq!(a.ssh.form.host, "ofis");
+}
+#[test]
+fn a_changed_key_is_met_with_no_command_at_all() {
+    let mut a = app();
+    let mut w = Window::new();
+    typed(&mut a, "ofis", "deniz");
+    send(&mut a, Ui::Next);
+    a.ssh_failed(Trouble::Unknown);
+    assert_eq!(a.ssh.place(), 2);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "henüz tanınmıyor") && has(&texts, "StrictHostKeyChecking=ask"));
+    assert!(!has(&texts, "Daha önce bağlandıysan"));
+    a.ssh_failed(Trouble::Changed);
+    assert_eq!(a.ssh.place(), 2);
+    let texts = w.texts(&a);
+    for words in ["güven kaydını silme", "Yeniden dene", "Bağlantı durduruldu"] {
+        assert!(has(&texts, words), "{words}: {texts:?}")
+    }
+    for words in ["StrictHostKeyChecking", "ssh-keygen", "known_hosts", "yes"] {
+        assert!(!has(&texts, words), "{words}: {texts:?}")
+    }
+    assert!(!texts.iter().any(|t| t == "Bağlan"));
+    // Another step does not make it forgotten, a new try starts from the warning.
+    send(&mut a, Ui::Step(Step::Key));
+    assert!(has(&w.texts(&a), "Bağlantı durduruldu"));
+    send(&mut a, Ui::Step(Step::Verify));
+    assert!(!has(&w.texts(&a), "ssh-keygen"));
+}
+/// Whoever set the computer up again finds the way on, and compares the new key.
+#[test]
+fn a_key_that_the_user_changed_himself_is_compared_again() {
+    let mut a = app();
+    let mut w = Window::new();
+    typed(&mut a, "Ofis", "deniz");
+    send(&mut a, Ui::Field(PORT, "2222".into()));
+    send(&mut a, Ui::Next);
+    a.ssh_failed(Trouble::Changed);
+    w.settle_on(&mut a, "Sistemi ben yeniden kurdum");
+    let texts = w.texts(&a);
+    assert!(has(&texts, "ssh-keygen -R \"[ofis]:2222\""), "{texts:?}");
+    assert!(has(&texts, "güven kaydını silme"), "the warning stays");
+    assert!(!has(&texts, "StrictHostKeyChecking"));
+    // Only the comparison leads to the button that connects.
+    send(&mut a, Ui::Anew);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "StrictHostKeyChecking=ask") && has(&texts, "parmak izini"));
+    assert!(has(&texts, "henüz tanınmıyor") && !has(&texts, "ssh-keygen -R"));
+    assert!(texts.iter().any(|t| t == "Bağlan"));
+    // The next changed key is met like the first one.
+    a.ssh_failed(Trouble::Changed);
+    assert!(!has(&w.texts(&a), "ssh-keygen"));
+}
+#[test]
+fn a_refused_key_is_tried_again_at_once() {
+    let mut a = app();
+    let mut w = Window::new();
+    typed(&mut a, "ofis", "deniz");
+    send(&mut a, Ui::Next);
+    assert!(w.texts(&a).iter().any(|t| t == "Devam"));
+    a.ssh_failed(Trouble::Refused);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "deniz@ofis girişi kabul etmedi"));
+    assert!(!texts.iter().any(|t| t == "Devam"));
+    let again = w.clicked(&a, "Yeniden bağlan");
+    assert!(matches!(
+        again.as_slice(),
+        [Msg::Ssh(ui)] if matches!(**ui, Ui::Test(None))
+    ));
+    // What went wrong is over with the next step.
+    send(&mut a, Ui::Step(Step::Device));
+    assert!(a.ssh.error.is_empty());
+}
+#[test]
+fn a_saved_computer_tells_in_its_own_row_how_it_goes() {
+    let mut a = app();
+    let mut w = Window::new();
+    let _ = a.update(page(Access::Connect));
+    a.ssh_trying();
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Bağlanıyor…"));
+    let rows = texts.iter().filter(|t| *t == "Bağlan").count();
+    assert_eq!(rows, 2, "{texts:?}");
+    w.click(&mut a, "İptal");
+    assert!(!a.ssh.testing && a.ssh.access == Access::Connect);
+    assert!(!has(&w.texts(&a), "Bağlanıyor…"));
+    // The answer of a try that was given up changes nothing.
+    let old = a.ssh.generation - 1;
+    send(&mut a, Ui::Tested(old, Err("geç".into())));
+    assert!(a.ssh.error.is_empty() && a.ssh.access == Access::Connect);
+}
+#[test]
+fn a_failure_opens_the_step_that_helps() {
+    let mut a = app();
+    let mut w = Window::new();
+    for (trouble, place) in [
+        (Trouble::Refused, 1),
+        (Trouble::Unknown, 2),
+        (Trouble::Changed, 2),
+    ] {
+        let _ = a.update(page(Access::Connect));
+        a.ssh_trying();
+        a.ssh_failed(trouble);
+        assert_eq!((a.ssh.access, a.ssh.place()), (Access::Ssh, place));
+        // It names the computer that it is about.
+        let told = transport::told(trouble.words(), &a.ssh.form.address());
+        assert!(has(&w.texts(&a), &told), "{told}");
+        // The way leads to the saved one, not to a second one.
+        assert_eq!(a.ssh.edit, Some(a.ssh.profiles[2].id()));
+    }
+}
+#[test]
+fn a_changed_computer_is_kept_in_its_place_without_a_connection() {
+    let mut a = app();
+    let mut w = Window::new();
+    a.far("Ofis", "/srv/proje".into());
+    let ofis = a.ssh.profiles[0].clone();
+    // Its new name is seen where it is connected as well.
+    send(&mut a, Ui::Edit(ofis.clone()));
+    assert!(w.texts(&a).iter().any(|t| t == "Bilgisayarı düzenle"));
+    assert!(w.clicked(&a, "Kaydet").is_empty(), "nothing to save yet");
+    send(&mut a, Ui::Field(NAME, "Büro".into()));
+    w.click(&mut a, "Kaydet");
+    assert_eq!(a.ssh.access, Access::Connect);
+    let names =
+        |a: &App| -> Vec<String> { a.ssh.profiles.iter().map(|p| p.name.clone()).collect() };
+    assert_eq!(names(&a), ["Büro", "Ev sunucusu", "Yedekleme makinesi"]);
+    assert_eq!(a.ssh_link().unwrap().profile.name, "Büro");
+    assert!(!a.ssh.testing);
+    // Another address, in the same place.
+    let home = a.ssh.profiles[1].clone();
+    send(&mut a, Ui::Edit(home));
+    send(&mut a, Ui::Field(PORT, "22".into()));
+    send(&mut a, Ui::Save);
+    assert_eq!(a.ssh.profiles[1].address(), "deniz@192.168.1.20");
+    assert_eq!(a.ssh.profiles.len(), 3);
+    // The address of another one: they become one.
+    let last = a.ssh.profiles[2].clone();
+    send(&mut a, Ui::Edit(last));
+    send(&mut a, Ui::Field(HOST, "deniz@ofis".into()));
+    send(&mut a, Ui::Save);
+    assert_eq!(names(&a), ["Ev sunucusu", "Yedekleme makinesi"]);
+    assert_eq!(a.ssh.profiles[1].id(), ofis.id());
+}
+#[test]
+fn a_computer_is_only_forgotten_after_a_yes() {
+    let mut a = app();
+    let mut w = Window::new();
+    let _ = a.update(page(Access::Connect));
+    let id = a.ssh.profiles[1].id();
+    let ask = |a: &mut App| send(a, Ui::Doubt(Some(id.clone())));
+    let asked = "“Ev sunucusu” unutulsun mu?";
+    ask(&mut a);
+    assert!(has(&w.texts(&a), asked));
+    w.settle_on(&mut a, "Vazgeç");
+    assert!(!has(&w.texts(&a), asked));
+    // Escape says no as well, and only the next one closes the settings.
+    ask(&mut a);
+    let _ = a.update(Msg::Escape);
+    assert!(a.settings_open() && !has(&w.texts(&a), asked));
+    // Whoever goes away does not find the question again.
+    ask(&mut a);
+    let _ = a.update(Msg::Page(Page::Usage));
+    let _ = a.update(Msg::Page(Page::Remote));
+    assert!(!has(&w.texts(&a), asked));
+    ask(&mut a);
+    let _ = a.update(Msg::SettingsDone);
+    assert!(!a.settings_open() && a.ssh.doubt.is_none());
+    assert_eq!(a.ssh.profiles.len(), 3);
+    let _ = a.update(page(Access::Connect));
+    ask(&mut a);
+    w.settle_on(&mut a, "Unut");
+    let names: Vec<_> = a.ssh.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Ofis", "Yedekleme makinesi"]);
+}
+#[test]
+fn what_else_a_computer_can_do_is_said_in_words() {
+    let mut a = app();
+    let mut w = Window::new();
+    a.far("Ofis", "/srv/proje".into());
+    let _ = a.update(page(Access::Connect));
+    let words = ["Başka bir proje aç", "Düzenle", "Bağlantıyı kes", "Unut"];
+    let shown = |w: &mut Window, a: &App| {
+        let texts = w.texts(a);
+        words.map(|words| texts.iter().any(|t| t == words))
+    };
+    assert_eq!(shown(&mut w, &a), [false; 4]);
+    let [near, far] = [0, 1].map(|i| a.ssh.profiles[i].id());
+    // The one that is connected lets go, the other one can be forgotten.
+    send(&mut a, Ui::Unfold(near.clone()));
+    assert_eq!(shown(&mut w, &a), [true, true, true, false]);
+    send(&mut a, Ui::Unfold(far.clone()));
+    assert_eq!(shown(&mut w, &a), [true, true, false, true]);
+    w.settle_on(&mut a, "Unut");
+    assert!(has(&w.texts(&a), "unutulsun mu?"));
+    send(&mut a, Ui::Doubt(None));
+    send(&mut a, Ui::Unfold(far));
+    assert_eq!(shown(&mut w, &a), [false; 4]);
+}
+#[test]
+fn the_projects_of_a_computer_open_with_a_press() {
+    let mut a = app();
+    let mut w = Window::new();
+    typed(&mut a, "ofis", "deniz");
+    a.ssh_hello();
+    assert_eq!(a.ssh.place(), 3);
+    let texts = w.texts(&a);
+    for words in [
+        "magaza",
+        "kargo-takip",
+        "Linux üzerinde Huddlemux 0.9.3",
+        "Codex",
+    ] {
+        assert!(has(&texts, words), "{words}: {texts:?}")
+    }
+    let sent = w.clicked(&a, "kargo-takip");
+    let [Msg::Ssh(event)] = sent.as_slice() else {
+        panic!("one message, not {}", sent.len())
+    };
+    assert!(matches!(&**event, Ui::Select(id) if id == "b"));
+}
+#[test]
+fn a_folder_has_its_last_name_on_every_system() {
+    for (dir, name) in [
+        ("/home/deniz/magaza", "magaza"),
+        ("/home/deniz/magaza/", "magaza"),
+        (r"C:\Users\deniz\magaza", "magaza"),
+        ("/", "/"),
+        ("", ""),
+    ] {
+        assert_eq!(computers::folder(dir), name)
+    }
+}
+/// How a chat of another computer stands is told over its message box.
+#[test]
+fn a_far_project_does_not_hide_what_happens_elsewhere() {
+    let mut a = App::new().0;
+    a.left = true;
+    a.tab().title = "Kargo takibi".into();
+    a.tab().chat.cwd = "/projeler/kargo".into();
+    a.tab().add_doc(crate::app::Doc::new(true, "Bak".into()));
+    let near = a.current().id;
+    a.far("Ofis", "/srv/proje".into());
+    let far = a.current().id;
+    // Nothing goes on there, so the list is only that of the project.
+    let quiet = Window::new().texts(&a);
+    assert!(!has(&quiet, "Kargo takibi") && !has(&quiet, "Başka yerlerde"));
+    let i = a.tabs.iter().position(|t| t.id == near).unwrap();
+    a.tabs[i].busy = true;
+    let runs = Window::new().texts(&a);
+    assert!(has(&runs, "Başka yerlerde") && has(&runs, "Kargo takibi"));
+    assert!(has(&runs, "kargo") && has(&runs, "Çalışıyor"));
+    // An answer that came in the meantime stays until it was seen.
+    (a.tabs[i].busy, a.tabs[i].fresh) = (false, true);
+    assert!(has(&Window::new().texts(&a), "Yanıt hazır"));
+    // What waits for the user stands on top, also a chat of another computer.
+    a.far("Ev", "/srv/baska".into());
+    let ask = crate::worker::Request::new(far, 0, 1, "Bash".into(), "{}".into());
+    a.tabs.iter_mut().find(|t| t.id == far).unwrap().pending = vec![ask];
+    let lines = a.elsewhere(a.ink());
+    let words: Vec<_> = lines.iter().map(|l| l.state.words.as_str()).collect();
+    assert_eq!(words, ["İzin bekliyor", "Yanıt hazır"]);
+    // The list leads there, and the button beside the name back to this computer.
+    let mut w = Window::new();
+    let press = w.clicked(&a, "Kargo takibi");
+    assert!(
+        press
+            .iter()
+            .any(|m| matches!(m, Msg::Focus(id) if *id == near))
+    );
+    send(&mut a, Ui::Local);
+    assert_eq!(a.current().id, near);
+}
+#[test]
+fn an_older_host_takes_ultracode_only_in_place_of_a_level() {
+    let levels = "low high ultracode";
+    for (model, all, typed) in [
+        (
+            json!({"name":"opus","levels":levels,"both":true}),
+            "auto low high high+ultracode",
+            "high+ultracode",
+        ),
+        (
+            json!({"name":"opus","levels":levels}),
+            "auto low high ultracode",
+            "ultracode",
+        ),
+    ] {
+        let mut a = App::new().0;
+        a.far("Ofis", "/srv/proje".into());
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        a.ssh.links.get_mut(&space).unwrap().providers =
+            json!([{"bin":"claude","installed":true,"models":[model]}]);
+        let _ = a.update(Msg::Pick("effort".into(), "high".into()));
+        let _ = a.update(Msg::Menu(crate::app::Menu::Effort));
+        let rows = a.picker().unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
+        assert_eq!(ids.join(" "), all);
+        let _ = a.slash("/effort ultracode");
+        assert_eq!(a.current().chat.effort.as_deref(), Some(typed));
+    }
+}
+#[test]
+fn the_models_of_another_computer_have_the_names_people_use() {
+    let rows = |provider: Connection, own: Value, menu| {
+        let mut a = App::new().0;
+        a.far("Ofis", "/srv/proje".into());
+        let t = a.tab();
+        t.chat.connection = provider;
+        let space = t.ssh.as_ref().unwrap().space.clone();
+        a.ssh.links.get_mut(&space).unwrap().providers = json!([own]);
+        let _ = a.update(Msg::Menu(menu));
+        let rows = a.picker().unwrap();
+        let row = |r: &crate::composer::Choice| format!("{} ({}{})", r.title, r.hint, r.about);
+        rows.iter().map(row).collect::<Vec<_>>().join(", ")
+    };
+    let claude = json!({"bin":"claude","installed":true,"default":"opus","models":[
+        {"name":"opus","levels":"low"},{"name":"claude-opus-5-5","levels":"low high"}
+    ]});
+    let shown =
+        "Otomatik (Asistanın varsayılanı), Opus (Her zaman en yenisi), Opus 5.5 (claude-opus-5-5)";
+    assert_eq!(rows(Connection::Claude, claude, Menu::Model), shown);
+    let codex = json!({"bin":"codex","installed":true,"default":"gpt-6.3-astra","models":[
+        {"name":"gpt-6.2-sol","levels":"low"},{"name":"gpt-6.3-astra","levels":"high"}
+    ]});
+    let shown = "Otomatik (Asistanın varsayılanı), GPT-6.2 Sol (gpt-6.2-sol), GPT-6.3 Astra (gpt-6.3-astra)";
+    assert_eq!(rows(Connection::Codex, codex.clone(), Menu::Model), shown);
+    // An older host has the families only, and the menu says why.
+    let old = json!({"bin":"claude","installed":true,"models":[{"name":"opus","levels":"low"}]});
+    let shown = "Otomatik (Asistanın varsayılanı), Opus (Her zaman en yenisi), Tek tek modeller (Uzak bilgisayardaki Huddlemux güncellenince burada çıkar.)";
+    assert_eq!(rows(Connection::Claude, old, Menu::Model), shown);
+    // The levels are those of the model that is used without a choice.
+    let levels = rows(Connection::Codex, codex, Menu::Effort);
+    assert!(
+        levels.contains("Yüksek") && !levels.contains("Düşük"),
+        "{levels}"
+    );
+}
+#[test]
+fn a_far_chat_tells_how_it_stands_and_what_helps() {
+    fn all(a: &mut App, change: impl FnOnce(&mut Target, &mut Link)) -> Vec<String> {
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        let mut link = a.ssh.links.remove(&space).unwrap();
+        change(a.tab().ssh.as_mut().unwrap(), &mut link);
+        a.ssh.links.insert(space, link);
+        Window::new().texts(a)
+    }
+    let mut a = App::new().0;
+    a.far("Ofis", "/srv/proje".into());
+    let writes = all(&mut a, |_, _| ());
+    assert!(has(&writes, "Ofis üzerinde çalışıyor") && has(&writes, "Yazmayı kapat"));
+    let reads = all(&mut a, |_, l| l.write = false);
+    assert!(has(&reads, "asistan magaza klasöründe") && has(&reads, "Yazmayı aç"));
+    let missing = all(&mut a, |_, l| {
+        l.write = true;
+        l.providers = json!([])
+    });
+    let words = "Ofis üzerinde Claude Code kurulu değil";
+    assert!(has(&missing, words) && has(&missing, "Asistan seç"));
+    let unsure = all(&mut a, |s, _| s.uncertain = true);
+    assert!(has(&unsure, "Son isteğin sonucu bilinmiyor") && has(&unsure, "Geçmişi yenile"));
+    let watched = all(&mut a, |s, _| {
+        s.uncertain = false;
+        s.terminal = "tty1".into()
+    });
+    // It rests there, and this Ortak lets go of it.
+    assert!(has(&watched, "Burada devam et") && !has(&watched, "Terminalde çalışıyor"));
+    let old = all(&mut a, |_, l| l.features.clear());
+    assert!(has(&old, "Terminalde çalışıyor") && !has(&old, "Burada devam et"));
+    let released = all(&mut a, |s, _| s.released = true);
+    assert!(has(&released, "Burada devam et"));
+    let lost = all(&mut a, |s, _| s.lost = true);
+    assert!(has(&lost, "Ofis bağlantısı kesildi") && has(&lost, "Yeniden bağlan"));
+}
+#[test]
+fn a_host_tells_that_a_review_can_have_a_subject() {
+    let told = |version: &str, features: &[&str]| {
+        super::work::focuses(&json!({"version":version,"features":features}))
+    };
+    assert!(told("0.11.0", &["work", "review-focus"]));
+    // This one knew it and did not say so.
+    assert!(told("0.10.0", &["work"]));
+    assert!(!told("0.9.3", &["work"]) && !super::work::focuses(&json!({})));
+}
+#[test]
+fn the_other_computer_is_named_and_the_way_back_stands_there_in_words() {
+    let mut a = app();
+    let mut w = Window::new();
+    let _ = a.update(Msg::Size(iced::Size::new(1300., 800.)));
+    let title = "Bu bilgisayara dön";
+    assert!(!has(&w.texts(&a), title) && !has(&w.texts(&a), "SSH"));
+    let here = a.current().id;
+    a.far("Ofis", "/srv/proje".into());
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.profile.host = "192.168.1.20".into();
+    let texts = w.texts(&a);
+    let is = |what: &str| texts.iter().any(|t| t == what);
+    assert!(is("192.168.1.20") && is("SSH") && is("Uzak sunucu · Ofis"));
+    assert!(is("192.168.1.20 · SSH"), "over the chat: {texts:?}");
+    assert_eq!(a.window_title(), "192.168.1.20 · SSH - Huddlemux Desktop");
+    // The menu of the projects says which of them are here.
+    let _ = a.update(Msg::Projects);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Bu bilgisayardaki projeler") && !has(&texts, "Klasör aç…"));
+    let _ = a.update(Msg::Projects);
+    // Another port belongs to the address, and a lost connection is seen.
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.profile.port = "2222".into();
+    link.pipe.close();
+    let texts = w.texts(&a);
+    assert!(has(&texts, "192.168.1.20:2222") && has(&texts, "Bağlantı kesildi"));
+    w.settle_on(&mut a, title);
+    assert_eq!(a.current().id, here);
+    assert_eq!(a.window_title(), "Huddlemux Desktop");
+    assert!(!has(&w.texts(&a), title));
+}
+/// A window that is there for the first saved computer.
+fn window() -> App {
+    let mut a = app();
+    let own = window::Own::sample(a.ssh.profiles[0].clone());
+    let _ = a.ssh_enter(own);
+    a.ssh_saved();
+    a
+}
+#[test]
+fn a_saved_computer_opens_in_a_window_of_its_own() {
+    let mut a = app();
+    let mut w = Window::new();
+    let _ = a.update(page(Access::Connect));
+    let (tabs, here) = (a.tabs.len(), a.current().id);
+    let home = a.ssh.profiles[1].clone();
+    for (ui, projects) in [
+        (Ui::Test(Some(home.clone())), false),
+        (Ui::Projects(home.clone()), true),
+    ] {
+        send(&mut a, ui);
+        assert!(has(
+            &w.texts(&a),
+            "192.168.1.20:2222 yeni pencerede açılıyor."
+        ));
+        assert_eq!((a.tabs.len(), a.current().id), (tabs, here));
+        assert!(!a.ssh.testing && a.page == Page::Remote, "{projects}");
+        send(&mut a, Ui::Opened(home.clone(), projects, Ok(true)));
+    }
+    send(&mut a, Ui::Opened(home.clone(), false, Ok(false)));
+    assert!(has(&w.texts(&a), "zaten açıktı, öne getirildi."));
+    assert!(!a.ssh.testing);
+    // Pressed twice, it is opened once.
+    a.toast = None;
+    send(&mut a, Ui::Test(Some(home.clone())));
+    assert!(a.toast.take().is_some());
+    send(&mut a, Ui::Projects(home.clone()));
+    assert!(a.toast.is_none());
+    // Without a new window it goes on in this one, and says so.
+    send(&mut a, Ui::Opened(home.clone(), false, Err("Yok.".into())));
+    assert!(a.ssh.testing && a.ssh.direct);
+    assert!(has(
+        &w.texts(&a),
+        "Yeni pencere açılamadı, 192.168.1.20:2222"
+    ));
+    a.ssh.abort();
+    send(&mut a, Ui::Test(Some(home)));
+    assert!(a.ssh.testing, "it stays here from now on");
+}
+#[test]
+fn a_computer_that_is_open_here_stays_here() {
+    let mut a = app();
+    a.far("Ofis", "/srv/proje".into());
+    let there = a.current().id;
+    let _ = a.update(Msg::New(Connection::Claude));
+    let ofis = a.ssh.profiles[0].clone();
+    a.active = 0;
+    send(&mut a, Ui::Test(Some(ofis.clone())));
+    assert!(a.current().ssh.is_some() && a.toast.is_none());
+    send(&mut a, Ui::Projects(ofis));
+    assert!(a.ssh.testing && !a.ssh.direct);
+    assert!(a.tabs.iter().any(|t| t.id == there));
+}
+#[test]
+fn a_new_computer_gets_its_window_when_a_project_was_chosen() {
+    let mut a = app();
+    let _ = a.update(page(Access::Ssh));
+    typed(&mut a, "yeni", "deniz");
+    send(&mut a, Ui::Test(None));
+    assert!(a.ssh.testing);
+    a.ssh_hello();
+    a.ssh.testing = false;
+    a.ssh.candidate = Some(Pipe::to(|_| Err("Yok.".into())));
+    let answer = json!({"dir":"/home/deniz/notlar","list":{"sessions":[]},"providers":[]});
+    let turn = a.ssh.generation;
+    send(&mut a, Ui::Selected(turn, "c".into(), Ok(answer)));
+    // It is saved, first in the list, and nothing of it is in this window.
+    assert_eq!(
+        (a.ssh.profiles.len(), a.ssh.profiles[0].last.as_str()),
+        (4, "c")
+    );
+    assert!(a.ssh.links.is_empty() && a.tabs.iter().all(|t| t.ssh.is_none()));
+    assert!(a.ssh.candidate.is_none() && a.ssh.access == Access::Connect);
+    assert!(has(&Window::new().texts(&a), "yeni pencerede açılıyor."));
+}
+#[test]
+fn the_window_of_a_computer_shows_how_it_goes_and_nothing_of_this_one() {
+    let mut a = window();
+    let mut w = Window::new();
+    let title = a.window_title();
+    assert_eq!(title, "ofis · SSH - Huddlemux Desktop");
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Bağlanıyor…") && has(&texts, "SSH") && has(&texts, "ofis"));
+    for foreign in [
+        "Yeni sohbet",
+        "Tüm projeler",
+        "Bu bilgisayara dön",
+        "Ayarlar",
+    ] {
+        assert!(!has(&texts, foreign), "{foreign}");
+    }
+    // Nothing can be written before there is a chat.
+    assert!(!a.heeds(&Msg::Do(crate::shortcuts::Do::NewChat)));
+    let _ = a.update(Msg::TypeOn("x".into()));
+    assert!(a.current().draft.text().trim().is_empty());
+    w.click(&mut a, "İptal");
+    assert!(!a.ssh.testing && has(&w.texts(&a), "Bağlı değil"));
+    w.click(&mut a, "Bağlan");
+    assert!(a.ssh.testing);
+    // What went wrong stands there with the step that helps.
+    a.ssh_failed(Trouble::Unknown);
+    assert_eq!(a.ssh.place(), 2);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Uzak bilgisayarın kimliği") && has(&texts, "ofis"));
+}
+#[test]
+fn the_window_of_a_computer_has_only_chats_of_that_one() {
+    let mut a = window();
+    let mut w = Window::new();
+    let _ = a.update(Msg::Size(iced::Size::new(1300., 800.)));
+    a.ssh.abort();
+    a.far("Ofis", "/srv/proje".into());
+    a.page = Page::Chat;
+    assert_eq!(a.tabs.len(), 1, "the empty chat of the start is gone");
+    let texts = w.texts(&a);
+    assert!(has(&texts, "ofis") && !has(&texts, "Bu bilgisayara dön"));
+    let _ = a.update(Msg::Projects);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Uzak proje seç") && !has(&texts, "Bu bilgisayar"));
+    assert!(!has(&texts, "Ev sunucusu") && !has(&texts, "Tüm projeler"));
+    let _ = a.update(Msg::Projects);
+    // No way leads to a chat of this computer.
+    for msg in [
+        Msg::New(Connection::Claude),
+        Msg::Close(0),
+        message(Ui::Local),
+        Msg::Choose,
+        Msg::Project(Some(std::env::temp_dir())),
+    ] {
+        let _ = a.update(msg);
+        assert!(a.tabs.iter().all(|t| t.ssh.is_some()));
+    }
+    // Another computer gets its own window from here, too.
+    let home = a.ssh.profiles[1].clone();
+    send(&mut a, Ui::Test(Some(home)));
+    assert!(!a.ssh.testing);
+    // When that fails, this one stays the window of its own computer.
+    let home = a.ssh.profiles[1].clone();
+    send(&mut a, Ui::Opened(home, false, Err("Yok.".into())));
+    assert!(!a.ssh.testing && a.toast.is_some());
+    // Another window gives the computer another name. Connecting again keeps it.
+    let mut list = a.ssh.profiles.clone();
+    list[0].name = "Ofis Mac".into();
+    let turn = a.ssh.turn();
+    send(&mut a, Ui::Profiles(turn, list));
+    assert_eq!(a.there().unwrap().name, "Ofis Mac");
+    send(&mut a, Ui::Reconnect);
+    assert_eq!(a.ssh.form.name, "Ofis Mac");
+    a.ssh.abort();
+    // The address was changed here: it is still the window of this computer.
+    let mut moved = a.ssh.profiles[0].clone();
+    send(&mut a, Ui::Edit(moved.clone()));
+    moved.port = "2200".into();
+    send(&mut a, Ui::Field(PORT, "2200".into()));
+    send(&mut a, Ui::Save);
+    assert!(a.ssh_stays(&moved.id()));
+}
+/// The steps opened by themselves, so nobody has typed the name that stands there.
+#[test]
+fn a_name_from_another_window_stands_in_the_form_as_well() {
+    let mut a = window();
+    a.ssh_failed(Trouble::Refused);
+    assert!(a.ssh.guide && a.ssh.edit.is_some());
+    let renamed = |a: &mut App, name: &str| {
+        let mut list = a.ssh.profiles.clone();
+        list[0].name = name.into();
+        let turn = a.ssh.turn();
+        send(a, Ui::Profiles(turn, list));
+        a.ssh.form.name.clone()
+    };
+    assert_eq!(renamed(&mut a, "Ofis Mac"), "Ofis Mac");
+    // Another address is being typed: the name is still the one of the list.
+    send(&mut a, Ui::Field(HOST, "ofis.local".into()));
+    assert_eq!(renamed(&mut a, "Ofis 2"), "Ofis 2");
+    // What the user typed stays.
+    send(&mut a, Ui::Field(NAME, "Büro".into()));
+    assert_eq!(renamed(&mut a, "Ofis 3"), "Büro");
+}
+#[test]
+fn the_next_message_waits_there_while_one_is_on_its_way() {
+    use crate::follow::Action;
+    let mut a = app();
+    a.far("Ofis", "/srv/proje".into());
+    let t = a.tab();
+    t.chat.id = Some("uzak".into());
+    t.ssh.as_mut().unwrap().key = 1;
+    (t.turn, t.busy) = (1, true);
+    t.begin_attempt("Testleri çalıştır".into(), None);
+    t.on_way("Kısa tut".into(), None);
+    t.draft = iced::widget::text_editor::Content::with_text("Sonra özetle");
+    let _ = a.update(Msg::Queue(Action::Add));
+    let t = a.current();
+    assert!(t.error.is_empty(), "{}", t.error);
+    assert!(matches!(t.followups.pending, Some(Action::Add)));
+    // A second direction still has to wait for the first.
+    a.tab().followups.pending = None;
+    a.tab().followups.can_steer = true;
+    let _ = a.update(Msg::Queue(Action::Steer));
+    assert_eq!(a.current().followups.direction.as_deref(), Some("Kısa tut"));
+}
+
+#[test]
+fn a_chat_is_taken_from_a_terminal_that_stays_open() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let id = a.current().id;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.write = true;
+    let rows = json!([{"key":7,"terminal":"tty1"}]);
+    let g = link.generation;
+    let s = a.tab().ssh.as_mut().unwrap();
+    s.key = 7;
+    s.terminal = "tty1".into();
+    assert!(!a.ssh_writable() && a.takes_over());
+    let _ = a.update(super::message(Ui::Handoff));
+    assert!(a.ssh_writable() && !a.takes_over());
+    // The terminal lets go only when a message comes, so it is still in the list.
+    let turn = a.current().turn;
+    let mut listed = |rows: &Value| {
+        let told = json!({"sessions":rows});
+        let ui = Ui::Result(g, space.clone(), id, turn, Op::List, Ok((9, told)));
+        let _ = a.update(super::message(ui));
+        let s = a.current().ssh.as_ref().unwrap();
+        (s.terminal.clone(), s.taken.clone())
+    };
+    assert_eq!(listed(&rows), (String::new(), "tty1".into()));
+    assert_eq!(
+        listed(&json!([{"key":7,"terminal":""}])),
+        Default::default()
+    );
+    // The terminal has taken it back.
+    assert_eq!(listed(&rows).0, "tty1")
+}

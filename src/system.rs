@@ -1,0 +1,318 @@
+//! Local executables, per-user private files, and OS-owned session locks.
+use crate::{
+    connection::Connection,
+    model::{Provider, home},
+};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+pub fn own() -> Result<PathBuf, String> {
+    env::var_os("HUDDLEMUX_HOME")
+        .filter(|p| !p.is_empty())
+        .or_else(|| env::var_os("ORTAK_HOME").filter(|p| !p.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| home().map(|s| PathBuf::from(s).join(".ortak")))
+        .ok_or_else(|| "HUDDLEMUX_HOME veya kullanıcı profili gerekli.".into())
+}
+pub fn private(path: &Path) -> io::Result<()> {
+    let mut d = fs::DirBuilder::new();
+    d.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        d.mode(0o700);
+    }
+    d.create(path)
+}
+fn options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+pub const HELD: &str = "Oturum kilitli. Diğer Huddlemux penceresindeki konuşmayı kapat.";
+/// A file that nobody else may use while this lives.
+///
+/// A program that another thread is starting has a copy of every open file for
+/// a moment. As long as one is open the lock stays, so it is given back by name.
+#[derive(Debug)]
+pub struct Lock(File, u64);
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+impl Lock {
+    /// The chat it is for, as `takeover` names it.
+    pub fn key(&self) -> u64 {
+        self.1
+    }
+}
+/// Who holds it may read and write the file.
+impl std::ops::Deref for Lock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+pub fn lock(path: &Path, wait: bool) -> Result<Lock, String> {
+    let f = options()
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("Kilit açılamadı. {e}"))?;
+    if wait {
+        f.lock().map_err(|e| e.to_string())?
+    } else {
+        f.try_lock().map_err(|_| HELD)?
+    }
+    Ok(Lock(f, 0))
+}
+pub fn session_lock(c: Connection, id: &str) -> Result<Lock, String> {
+    let dir = own()?.join("locks");
+    private(&dir).map_err(|e| e.to_string())?;
+    let key = crate::takeover::key(c, id);
+    let mut lock = lock(&dir.join(format!("{key:016x}.lock")), false)?;
+    lock.1 = key;
+    Ok(lock)
+}
+pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{:x}",
+        std::process::id(),
+        crate::cache::hash(std::time::SystemTime::now())
+    ));
+    let mut f = options().create_new(true).open(&tmp)?;
+    let result = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+pub fn valid(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !path
+            .metadata()
+            .is_ok_and(|s| s.permissions().mode() & 0o111 != 0)
+        {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    true
+}
+pub fn version(p: Provider, cwd: &Path) -> Result<String, String> {
+    let path = crate::discovery::resolve(p, cwd)?;
+    crate::acp::probe(&path, cwd, &["--version"]).map(|s| s.chars().take(100).collect())
+}
+pub fn choose(p: Provider, path: &Path) -> Result<(), String> {
+    if !valid(path) {
+        return Err(
+            "Mutlak çalıştırılabilir program yolu seç. Windows’ta gerçek .exe gerekli.".into(),
+        );
+    }
+    let dir = own()?.join("programs");
+    private(&dir).map_err(|e| e.to_string())?;
+    atomic(
+        &dir.join(p.bin()),
+        path.to_str().ok_or("Geçersiz program yolu.")?.as_bytes(),
+    )
+    .map_err(|e| e.to_string())
+}
+pub fn resolve(p: Provider, cwd: &Path) -> Result<PathBuf, String> {
+    crate::discovery::resolve(p, cwd).map(|s| s.exe)
+}
+pub fn reset(p: Provider) -> Result<(), String> {
+    let f = own()?.join("programs").join(p.bin());
+    if f.exists() {
+        fs::remove_file(f).map_err(|e| e.to_string())?
+    }
+    Ok(())
+}
+/// Replace an invalid manual override only on explicit repair.
+pub fn repair(p: Provider, cwd: &Path) -> Result<PathBuf, String> {
+    let r = crate::discovery::discover(p, cwd);
+    let spec = r.selected.as_ref().ok_or_else(|| r.message(p))?;
+    if r.stale && spec.entry == crate::discovery::Entry::Native {
+        choose(p, &spec.exe)?
+    }
+    Ok(spec.exe.clone())
+}
+#[cfg(any(windows, test))]
+pub(crate) fn npm_codex(prefix: &Path, arm: bool) -> Vec<PathBuf> {
+    let (arch, triple) = if arm {
+        ("arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("x64", "x86_64-pc-windows-msvc")
+    };
+    let modules = prefix.join("node_modules");
+    let package = modules.join("@openai/codex");
+    let native = format!("@openai/codex-win32-{arch}");
+    [
+        package.join("node_modules").join(&native),
+        modules.join(native),
+        package,
+    ]
+    .into_iter()
+    .flat_map(|p| {
+        let vendor = p.join("vendor").join(triple);
+        [vendor.join("bin/codex.exe"), vendor.join("codex/codex.exe")]
+    })
+    .collect()
+}
+
+pub fn background(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+pub fn local(cmd: &mut Command, cwd: &Path) {
+    background(cmd).current_dir(cwd).env("PWD", cwd);
+    for (name, _) in env::vars_os() {
+        let n = name.to_string_lossy().to_ascii_uppercase();
+        if n.ends_with("_API_KEY")
+            || matches!(
+                n.as_str(),
+                "ANTHROPIC_AUTH_TOKEN"
+                    | "GOOGLE_APPLICATION_CREDENTIALS"
+                    | "GOOGLE_GENAI_USE_VERTEXAI"
+                    | "AWS_SECRET_ACCESS_KEY"
+                    | "AZURE_OPENAI_KEY"
+                    | "OPENAI_BASE_URL"
+                    | "ANTHROPIC_BASE_URL"
+                    | "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+            )
+        {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_is_given_back_although_a_starting_program_has_a_copy() {
+        let path = env::temp_dir().join(format!("ortak-lock-{}", std::process::id()));
+        let held = lock(&path, false).unwrap();
+        assert!(lock(&path, false).is_err());
+        let copy = held.0.try_clone().unwrap();
+        drop(held);
+        let next = lock(&path, false);
+        drop(copy);
+        assert!(next.is_ok());
+        // Closing the copy does not take the new lock away.
+        assert!(lock(&path, false).is_err());
+        drop(next);
+        fs::remove_file(path).unwrap()
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_repairs_missing_choice_and_preserves_manual_override() {
+        use std::process::Command;
+        const KEY: &str = "ORTAK_WINDOWS_DISCOVERY_FIXTURE";
+        if let Some(dir) = env::var_os(KEY) {
+            let root = PathBuf::from(dir);
+            let cwd = root.join("project");
+            let npm = root.join("Türkçe Npm");
+            let file = npm_codex(&npm, cfg!(target_arch = "aarch64")).remove(0);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::create_dir_all(&cwd).unwrap();
+            fs::copy(env::current_exe().unwrap(), &file).unwrap();
+            let name = if cfg!(target_arch = "aarch64") {
+                "@openai/codex-win32-arm64"
+            } else {
+                "@openai/codex-win32-x64"
+            };
+            fs::write(
+                file.ancestors().nth(4).unwrap().join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0"}}"#),
+            )
+            .unwrap();
+            fs::write(npm.join("codex.cmd"), "exit 42").unwrap();
+            fs::copy(&file, cwd.join("codex.exe")).unwrap();
+            let agy = root.join("local/agy/bin/agy.exe");
+            fs::create_dir_all(agy.parent().unwrap()).unwrap();
+            fs::copy(&file, &agy).unwrap();
+            let profile = crate::connection::Profile::Antigravity;
+            assert_eq!(resolve(Provider::Acp(profile), &cwd).unwrap(), agy);
+            let claude = root.join(".local/bin/claude.exe");
+            fs::create_dir_all(claude.parent().unwrap()).unwrap();
+            fs::copy(&file, &claude).unwrap();
+            assert_eq!(resolve(Provider::Claude, &cwd).unwrap(), claude);
+            let alt = root.join("bad.exe");
+            fs::write(&alt, b"MZbad header").unwrap();
+            assert!(!crate::discovery::native_exe(&alt));
+            let custom = root.join("elle seçilen.exe");
+            fs::copy(&file, &custom).unwrap();
+            choose(Provider::Codex, &custom).unwrap();
+            assert_eq!(repair(Provider::Codex, &cwd).unwrap(), custom);
+            fs::remove_file(&custom).unwrap();
+            assert_eq!(repair(Provider::Codex, &cwd).unwrap(), file);
+            assert_eq!(resolve(Provider::Codex, &cwd).unwrap(), file);
+            return;
+        }
+        let root = env::temp_dir().join(format!("ortak-discover-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "system::tests::windows_repairs_missing_choice_and_preserves_manual_override",
+            ])
+            .env_remove("HOME")
+            .env_remove("CODEX_HOME")
+            .env(KEY, &root)
+            .env("USERPROFILE", &root)
+            .env("ORTAK_HOME", root.join(".ortak"))
+            .env("PATH", root.join("project"))
+            .env("APPDATA", root.join("data"))
+            .env("LOCALAPPDATA", root.join("local"))
+            .env("NPM_CONFIG_PREFIX", root.join("Türkçe Npm"))
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success())
+    }
+    #[test]
+    fn codex_npm_native_layouts() {
+        let roots = npm_codex(Path::new("npm"), false);
+        assert!(roots.contains(&PathBuf::from("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe")));
+        assert!(roots.contains(&PathBuf::from(
+            "npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
+        )));
+        assert!(
+            npm_codex(Path::new("npm"), true)
+                .iter()
+                .all(|p| p.ends_with("codex.exe") && p.to_string_lossy().contains("aarch64"))
+        );
+    }
+}

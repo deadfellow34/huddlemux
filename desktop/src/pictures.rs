@@ -1,0 +1,466 @@
+//! Pictures that go with a message: from a dialog, dropped on the window or
+//! out of the clipboard. They stand in the message box and later over the
+//! message they went with.
+use crate::{
+    app::{App, Msg, Page, Tab, blocking, focus},
+    worker::{Command, Message},
+};
+use huddlemux_core::picture::{self, Picture};
+use iced::{
+    Task,
+    widget::text_editor::{Action, Edit},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+pub(crate) mod old;
+mod paste;
+mod read;
+#[cfg(feature = "visual-test")]
+mod scenes;
+#[cfg(test)]
+mod tests;
+mod view;
+
+pub(crate) use paste::sweep;
+pub(crate) use read::sized;
+#[cfg(feature = "visual-test")]
+pub(crate) use scenes::{SCENES, live};
+pub(crate) use view::{band, height, line};
+
+/// What stands in the box when only pictures are sent.
+const ONE: &str = "Ekteki görsele bak.";
+const MANY: &str = "Ekteki görsellere bak.";
+/// The same when one of them is another file.
+const FILE: &str = "Ekteki dosyaya bak.";
+const FILES: &str = "Ekteki dosyalara bak.";
+
+/// A picture of a message, and how it looks once that was read.
+#[derive(Clone, Debug)]
+pub struct Shot {
+    /// Rises in the order in which they were chosen.
+    key: u64,
+    pub file: Picture,
+    look: Arc<OnceLock<Option<read::Small>>>,
+}
+impl PartialEq for Shot {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+fn next() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+impl Shot {
+    fn new(key: u64, file: Picture) -> Self {
+        Self {
+            key,
+            file,
+            look: Default::default(),
+        }
+    }
+    /// Reads it small, beside the window.
+    fn look(&self) -> Task<Msg> {
+        let (path, look) = (self.file.path.clone(), self.look.clone());
+        let read = move || {
+            look.get_or_init(|| read::small(&path));
+        };
+        blocking(read, |()| Act::Seen.into())
+    }
+    /// None while it is read. A picture that cannot be drawn has no look.
+    fn seen(&self) -> Option<Option<&read::Small>> {
+        self.look.get().map(Option::as_ref)
+    }
+    /// A file of another kind, as a chat on another computer takes it.
+    pub(crate) fn plain(&self) -> bool {
+        !named(&self.file.path) && self.seen().flatten().is_none()
+    }
+    #[cfg(any(test, feature = "visual-test"))]
+    pub(crate) fn drawn(&self) -> bool {
+        self.seen().flatten().is_some()
+    }
+    fn name(&self) -> String {
+        if paste::own(&self.file.path) {
+            "Yapıştırılan görsel".into()
+        } else if old::own(&self.file.path) {
+            "Gönderilen görsel".into()
+        } else {
+            self.file.name()
+        }
+    }
+}
+/// The pictures of a message in the whole window, one at a time.
+#[derive(Debug)]
+pub struct Viewer {
+    shots: Vec<Shot>,
+    at: usize,
+    /// The one in view, larger than it stands in the chat.
+    large: Arc<OnceLock<Option<iced::widget::image::Handle>>>,
+}
+/// The clipboard is being read for this chat.
+pub struct Pasting {
+    tab: u64,
+    /// Enter was pressed before the end.
+    send: bool,
+    since: Instant,
+}
+impl Pasting {
+    /// The program that owns the clipboard may never answer. Nothing waits for it
+    /// longer than this.
+    fn lasts(&self) -> bool {
+        self.since.elapsed() < Duration::from_secs(4)
+    }
+}
+/// Where the pictures of a viewer come from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    /// The message box.
+    Box,
+    /// A message of the chat.
+    Doc(usize),
+}
+#[derive(Clone, Debug)]
+pub enum Act {
+    /// Looks at the clipboard, which can hold text, files or a picture.
+    Paste,
+    Pasted(u64, Result<paste::Found, String>),
+    Text(u64, Option<String>),
+    /// The text of the clipboard goes into the box, however long it is.
+    Plain,
+    Typed(u64, Option<String>),
+    /// Chosen files, each with its place among them.
+    Opened(u64, Vec<(u64, Result<Picture, String>)>),
+    /// Something can be drawn now.
+    Seen,
+    Remove(u64),
+    Show(Source, usize),
+    /// The next picture, or the one before.
+    Step(bool),
+    Close,
+    /// The picture in the program that the system has for it.
+    Open,
+    /// Files are held over the window.
+    Over(bool),
+}
+impl From<Act> for Msg {
+    fn from(act: Act) -> Self {
+        Msg::Picture(act)
+    }
+}
+
+/// Whether a name is that of a picture. Reading tells for sure.
+pub(crate) fn named(path: &Path) -> bool {
+    let kind = path.extension().and_then(|e| e.to_str());
+    kind.is_some_and(|e| KINDS.iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+const KINDS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// The pictures of a message that was written in an earlier run. Sending tells
+/// when one of the files is gone.
+pub(crate) fn kept(paths: Vec<PathBuf>) -> Vec<Shot> {
+    let shot = |path| Shot::new(next(), Picture::kept(path));
+    paths.into_iter().map(shot).collect()
+}
+pub(crate) fn paths(shots: &[Shot]) -> Vec<PathBuf> {
+    shots.iter().map(|s| s.file.path.clone()).collect()
+}
+
+impl Tab {
+    /// Reads how the pictures look that nobody has seen yet.
+    pub(crate) fn read_pictures(&self) -> Task<Msg> {
+        let sent = self.docs.iter().flat_map(|d| &d.pictures);
+        let shots = self.pictures.iter().chain(self.followups.shots());
+        let shots = shots.chain(sent);
+        Task::batch(shots.filter(|s| s.seen().is_none()).map(Shot::look))
+    }
+    /// What stands in the box, as it goes out.
+    pub(crate) fn written(&self) -> Message {
+        let text = self.draft.text();
+        let text = match self.pictures.len() {
+            n if n > 0 && text.trim().is_empty() && self.along.is_empty() => {
+                let plain = self.pictures.iter().any(Shot::plain);
+                let words = match (n, plain) {
+                    (1, false) => ONE,
+                    (1, true) => FILE,
+                    (_, false) => MANY,
+                    (_, true) => FILES,
+                };
+                crate::lang::say(words).into()
+            }
+            _ => text,
+        };
+        Message {
+            text: self.along.spoken(crate::composer::spoken(text)),
+            pictures: self.pictures.clone(),
+        }
+    }
+}
+impl App {
+    /// Why no picture can go with a message of this chat. On another computer this is
+    /// about every file.
+    pub(crate) fn no_pictures(&self) -> Option<String> {
+        let t = self.current();
+        let conn = t.chat.connection;
+        if t.ssh.is_some() {
+            self.ssh_link().and_then(|link| link.lacks.clone())
+        } else if conn.api() {
+            Some("Doğrudan API sohbetleri yalnızca yazı taşır, dosya veya görsel eklenemez.".into())
+        } else {
+            (t.sees == Some(false)).then(|| format!("{} görsel kabul etmiyor.", conn.label()))
+        }
+    }
+    /// Sends what stands in the box. It stays there when nothing was begun.
+    pub(crate) fn send_written(&mut self) -> Task<Msg> {
+        let t = self.tab();
+        let (message, turn) = (t.written(), t.turn);
+        let task = self.dispatch(Command::Send(message), None);
+        let t = self.tab();
+        if t.turn != turn {
+            t.unload();
+        }
+        task
+    }
+    pub(crate) fn picture_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::Paste => return self.paste(),
+            Act::Pasted(tab, found) => return self.pasted(tab, found),
+            Act::Plain => return self.paste_plain(),
+            Act::Text(tab, Some(text)) => match self.set_beside(tab, &text) {
+                Ok(false) => return self.picture_act(Act::Typed(tab, Some(text))),
+                Ok(true) => return self.paste_done(),
+                Err(why) => {
+                    self.pasting = None;
+                    return self.not_pasted(why);
+                }
+            },
+            Act::Text(tab, None) => return self.picture_act(Act::Typed(tab, None)),
+            Act::Typed(tab, text) => {
+                let edit = text.map(|text| Action::Edit(Edit::Paste(Arc::new(text))));
+                let front = self.current().id == tab;
+                let typed = match edit {
+                    Some(edit) if front => self.apply(Msg::Edit(edit)),
+                    Some(edit) => {
+                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                            t.draft.perform(edit)
+                        }
+                        Task::none()
+                    }
+                    None => Task::none(),
+                };
+                return Task::batch([typed, self.paste_done()]);
+            }
+            Act::Opened(tab, found) => return self.opened(tab, found),
+            Act::Seen => {}
+            Act::Remove(key) => {
+                self.tab().pictures.retain(|s| s.key != key);
+                return focus();
+            }
+            Act::Show(source, at) => {
+                let t = self.tab();
+                let shots = match source {
+                    Source::Box => &t.pictures,
+                    Source::Doc(i) => match t.docs.get(i) {
+                        Some(d) => &d.pictures,
+                        None => return Task::none(),
+                    },
+                };
+                // Only pictures are shown here.
+                let before = shots.iter().take(at).filter(|s| !s.plain()).count();
+                if shots.get(at).is_some_and(|s| !s.plain()) {
+                    t.viewer = Some(Viewer {
+                        shots: shots.iter().filter(|s| !s.plain()).cloned().collect(),
+                        at: before,
+                        large: Default::default(),
+                    });
+                    return self.enlarge();
+                }
+            }
+            Act::Step(forward) => {
+                if let Some(v) = &mut self.tab().viewer {
+                    let to = v.at.checked_add_signed(if forward { 1 } else { -1 });
+                    if let Some(to) = to.filter(|to| *to < v.shots.len()) {
+                        (v.at, v.large) = (to, Default::default());
+                        return self.enlarge();
+                    }
+                }
+            }
+            Act::Close => {
+                self.tab().viewer = None;
+                return focus();
+            }
+            Act::Open => {
+                if let Some(v) = &self.current().viewer {
+                    let path = v.shots[v.at].file.path.clone().into_os_string();
+                    return blocking(move || crate::platform::open_target(path), Msg::Saved);
+                }
+            }
+            Act::Over(over) => {
+                self.load.moves(over);
+                self.held = over && self.takes_files()
+            }
+        }
+        Task::none()
+    }
+    /// Files can be dropped on what is in view.
+    pub(crate) fn takes_files(&self) -> bool {
+        let asked = self.asks_stop() || self.arriving() || self.current().makes();
+        self.page == Page::Chat && !self.settings_open() && !self.sheet() && !asked
+    }
+    /// Reads the picture in view as large as the window can use it.
+    fn enlarge(&mut self) -> Task<Msg> {
+        let Some(v) = &self.current().viewer else {
+            return Task::none();
+        };
+        let (path, large) = (v.shots[v.at].file.path.clone(), v.large.clone());
+        let read = move || {
+            large.get_or_init(|| read::large(&path));
+        };
+        blocking(read, |()| Act::Seen.into())
+    }
+    /// Takes these files into the message when they are pictures. A chat on another
+    /// computer takes all files.
+    pub(crate) fn add_pictures(&mut self, paths: Vec<PathBuf>) -> Task<Msg> {
+        if paths.is_empty() {
+            return Task::none();
+        }
+        if let Some(why) = self.no_pictures() {
+            self.tab().error = why;
+            return Task::none();
+        }
+        let tab = self.current().id;
+        let look = match self.current().ssh {
+            Some(_) => crate::ssh::files::open,
+            None => Picture::open,
+        };
+        let paths: Vec<_> = paths.into_iter().map(|p| (next(), p)).collect();
+        let open = move || {
+            let open = |(key, path): (u64, PathBuf)| (key, look(&path));
+            paths.into_iter().map(open).collect()
+        };
+        blocking(open, move |found| Act::Opened(tab, found).into())
+    }
+    fn opened(&mut self, tab: u64, found: Vec<(u64, Result<Picture, String>)>) -> Task<Msg> {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+            return Task::none();
+        };
+        let mut looks = Vec::new();
+        for (key, file) in found {
+            let added = file.and_then(|file| {
+                let mut all: Vec<_> = t.pictures.iter().map(|s| s.file.clone()).collect();
+                if all.iter().any(|f| f.path == file.path) {
+                    return Ok(());
+                }
+                if t.ssh.is_some() && all.len() >= picture::MOST {
+                    let most = picture::MOST;
+                    return Err(format!("Bir mesaja en çok {most} dosya eklenebilir."));
+                }
+                all.push(file.clone());
+                picture::fit(&all)?;
+                let shot = Shot::new(key, file);
+                if shot.file.known() {
+                    looks.push(shot.look())
+                } else {
+                    let _ = shot.look.set(None);
+                }
+                let at = t.pictures.partition_point(|s| s.key < key);
+                t.pictures.insert(at, shot);
+                Ok(())
+            });
+            if let Err(why) = added {
+                t.error = why
+            }
+        }
+        let after = self.paste_done();
+        Task::batch(looks.into_iter().chain([focus(), after]))
+    }
+    /// The chat that waits for the clipboard from now on. None: it waits already.
+    fn begin_paste(&mut self) -> Option<u64> {
+        if self.pasting.as_ref().is_some_and(Pasting::lasts) {
+            return None;
+        }
+        let tab = self.current().id;
+        self.pasting = Some(Pasting {
+            tab,
+            send: false,
+            since: Instant::now(),
+        });
+        Some(tab)
+    }
+    fn paste_plain(&mut self) -> Task<Msg> {
+        let Some(tab) = self.begin_paste() else {
+            return Task::none();
+        };
+        iced::clipboard::read().map(move |text| Act::Typed(tab, text).into())
+    }
+    fn paste(&mut self) -> Task<Msg> {
+        let Some(tab) = self.begin_paste() else {
+            return Task::none();
+        };
+        blocking(paste::find, move |found| Act::Pasted(tab, found).into())
+    }
+    fn pasted(&mut self, tab: u64, found: Result<paste::Found, String>) -> Task<Msg> {
+        let front = self.current().id == tab;
+        match found {
+            // The window reads text itself, as in every other field.
+            Ok(paste::Found::Text) => {
+                iced::clipboard::read().map(move |text| Act::Text(tab, text).into())
+            }
+            Ok(paste::Found::Files(paths)) if front => {
+                let added = self.drop_files(&paths);
+                let opens = self.current().ssh.is_some() || paths.iter().any(|p| named(p));
+                // They are opened first; only names are there already.
+                if opens && self.no_pictures().is_none() {
+                    return added;
+                }
+                Task::batch([added, self.paste_done()])
+            }
+            Ok(paste::Found::Picture(path)) if front => {
+                let added = self.add_pictures(vec![path]);
+                if self.no_pictures().is_some() {
+                    return Task::batch([added, self.paste_done()]);
+                }
+                added
+            }
+            Ok(_) => self.paste_done(),
+            Err(why) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.error = why
+                }
+                self.pasting = None;
+                Task::none()
+            }
+        }
+    }
+    /// Enter waits for the end of a paste, so that what was pasted goes along.
+    pub(crate) fn waits_for_paste(&mut self) -> bool {
+        let tab = self.current().id;
+        match &mut self.pasting {
+            Some(p) if p.tab == tab && p.lasts() => {
+                p.send = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn pastes(&self) -> bool {
+        let here = |p: &&Pasting| p.tab == self.current().id && p.lasts();
+        self.pasting.as_ref().filter(here).is_some()
+    }
+    fn paste_done(&mut self) -> Task<Msg> {
+        match self.pasting.take() {
+            Some(p) if p.send && p.tab == self.current().id => self.apply(Msg::Send),
+            _ => Task::none(),
+        }
+    }
+    /// The arrows go through the pictures in view.
+    pub(crate) fn walks_pictures(&self) -> bool {
+        let t = self.current();
+        t.viewer.as_ref().is_some_and(|v| v.shots.len() > 1)
+    }
+}

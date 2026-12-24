@@ -1,0 +1,14 @@
+[package]
+name = "huddlemux"
+version = "0.18.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Abonelik ve API bağlantılı Rust sohbet istemcisi"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lib]
+name = "huddlemux_core"
+path = "src/lib.rs"

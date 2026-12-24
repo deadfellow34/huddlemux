@@ -1,0 +1,473 @@
+use super::*;
+use crate::{
+    testing::{WINDOW, Window},
+    worker::{Command, Handle, Input, Output, Wire},
+};
+use huddlemux_core::{chat::Chat, connection::Profile, stream::Event};
+use iced::{
+    Rectangle, Size,
+    advanced::{
+        Layout,
+        layout::Limits,
+        widget::{
+            Id, Operation, Tree,
+            operation::{Scrollable, black_box},
+        },
+    },
+    keyboard::{Modifiers, key::Named},
+};
+use std::sync::mpsc::Receiver;
+
+fn app(conn: Connection) -> (App, Receiver<Input>) {
+    let (mut a, _) = App::new();
+    let _ = a.update(Msg::Size(WINDOW));
+    let (worker, asked) = Handle::idle();
+    let t = a.tab();
+    t.chat.connection = conn;
+    t.chat.cwd = "/proje".into();
+    t.worker = Some(worker);
+    (a, asked)
+}
+fn send(a: &mut App, asked: &Receiver<Input>, text: &str) -> Chat {
+    a.tab().draft = text_editor::Content::with_text(text);
+    let _ = a.update(Msg::Send);
+    sent(asked).0
+}
+fn sent(asked: &Receiver<Input>) -> (Chat, String) {
+    let input = asked.try_recv().expect("a message that was sent");
+    let Command::Send(message) = input.cmd else {
+        panic!("not a message")
+    };
+    (input.chat, message.text)
+}
+fn emit(a: &mut App, value: Output) {
+    let _ = a.update(Msg::Wire(Wire {
+        id: a.current().id,
+        turn: a.current().turn,
+        value,
+        #[cfg(feature = "visual-test")]
+        arrived: std::time::Instant::now(),
+    }));
+}
+fn end(a: &mut App) {
+    let chat = a.current().chat.clone();
+    emit(a, Output::Done(Box::new(chat), Ok(())))
+}
+fn told(a: &mut App, real: Option<Mode>) {
+    emit(a, Output::Notice(Event::Mode(real)))
+}
+
+#[test]
+fn a_message_goes_with_the_mode_of_this_window_and_a_turn_brings_back_none() {
+    for conn in [Connection::Codex, Connection::Claude] {
+        let (mut a, asked) = app(conn);
+        let first = send(&mut a, &asked, "bir");
+        assert_eq!((first.mode, first.plan), (Mode::Provider, false));
+        end(&mut a);
+        let _ = a.update(Act::Pick(Mode::Ask).into());
+        let _ = a.update(Act::Plan.into());
+        let second = send(&mut a, &asked, "iki");
+        assert_eq!((second.mode, second.plan), (Mode::Ask, true));
+        // The engine gives back a chat that knows neither.
+        let back = Chat::at(conn, "/proje".into(), None).unwrap();
+        emit(&mut a, Output::Done(Box::new(back), Ok(())));
+        assert_eq!(a.current().chat.mode, Mode::Provider);
+        let third = send(&mut a, &asked, "üç");
+        assert_eq!((third.mode, third.plan), (Mode::Ask, true));
+    }
+}
+#[test]
+fn a_new_chat_and_one_with_another_assistant_begin_without_a_mode() {
+    let (mut a, asked) = app(Connection::Codex);
+    let _ = a.update(Act::Pick(Mode::Edits).into());
+    let _ = a.update(Act::Plan.into());
+    let _ = send(&mut a, &asked, "bir");
+    end(&mut a);
+    let _ = a.update(Msg::New(Connection::Codex));
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.current().rights.mode == Mode::Provider && !a.current().rights.plan);
+    let _ = a.update(Msg::Focus(a.tabs[0].id));
+    let _ = a.update(Msg::Switch(Connection::Claude));
+    let _ = a.update(Msg::Transfer(
+        a.current().id,
+        crate::transfer::Act::Go(true),
+    ));
+    assert_eq!(a.current().chat.connection, Connection::Claude);
+    assert!(a.current().rights.mode == Mode::Provider && !a.current().rights.plan);
+}
+#[test]
+fn full_access_is_asked_about_every_time_it_is_picked() {
+    let (mut a, asked) = app(Connection::Codex);
+    let mut w = Window::new();
+    let _ = a.update(Msg::Menu(Menu::Mode));
+    let title = "Codex’e tam yetki verilsin mi?";
+    for round in 0..2 {
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        assert!(w.texts(&a).contains(&title.into()), "round {round}");
+        assert_eq!(a.current().rights.mode, Mode::Provider);
+        let _ = a.update(Msg::Escape);
+        assert!(!w.texts(&a).contains(&title.into()));
+        assert_eq!(a.current().rights.mode, Mode::Provider);
+        // Nothing was asked: this yes belongs to no question.
+        let _ = a.update(Act::Full(true).into());
+        assert_eq!(a.current().rights.mode, Mode::Provider);
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        w.settle_on(&mut a, "Tam yetki ver");
+        assert_eq!(a.current().rights.mode, Mode::Full);
+        assert_eq!(send(&mut a, &asked, "bir").mode, Mode::Full);
+        end(&mut a);
+        let _ = a.update(Act::Pick(Mode::Provider).into());
+        assert_eq!(a.current().rights.mode, Mode::Provider);
+    }
+}
+#[test]
+fn nothing_can_be_typed_or_sent_behind_the_question() {
+    let (mut a, asked) = app(Connection::Claude);
+    let mut w = Window::new();
+    w.focus(&a);
+    a.tab().draft = text_editor::Content::with_text("Sil");
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    w.texts(&a);
+    let typed = w.press(&a, "x", Modifiers::empty());
+    assert!(
+        typed.iter().all(|m| !matches!(m, Msg::Edit(_))),
+        "{typed:?}"
+    );
+    assert!(!a.heeds(&Msg::Do(crate::shortcuts::Do::NewChat)));
+    let _ = a.update(Msg::Send);
+    assert!(asked.try_recv().is_err() && !a.current().busy);
+}
+#[test]
+fn shift_tab_turns_plan_mode_on_and_off_where_there_is_one() {
+    let (mut a, _asked) = app(Connection::Claude);
+    let mut w = Window::new();
+    w.focus(&a);
+    for on in [true, false] {
+        for msg in w.key(&a, Named::Tab, Modifiers::SHIFT) {
+            let _ = a.update(msg);
+        }
+        assert_eq!(a.current().rights.plan, on);
+        assert!(w.focused(&a));
+    }
+    for conn in [
+        Connection::OpenAI,
+        Connection::LocalAcp(Profile::Antigravity),
+    ] {
+        let (a, _asked) = app(conn);
+        let mut w = Window::new();
+        w.focus(&a);
+        let msgs = w.key(&a, Named::Tab, Modifiers::SHIFT);
+        assert!(!msgs.iter().any(|m| matches!(m, Msg::Mode(_))), "{conn:?}");
+    }
+}
+#[test]
+fn a_typed_command_picks_a_mode_or_asks_for_a_plan() {
+    let (mut a, asked) = app(Connection::Codex);
+    let _ = a.slash("/mode otomatik");
+    assert_eq!(a.current().rights.mode, Mode::Auto);
+    let _ = a.slash("/mode ask");
+    assert_eq!(a.current().rights.mode, Mode::Ask);
+    // A command is no shortcut around the question.
+    let _ = a.slash("/mode full");
+    assert!(a.current().rights.asks && a.current().rights.mode == Mode::Ask);
+    let _ = a.update(Msg::Escape);
+    let _ = a.slash("/mode yok");
+    assert!(a.current().error.contains("“yok”"));
+    assert_eq!(a.current().rights.mode, Mode::Ask);
+
+    let _ = a.slash("/plan");
+    assert!(a.current().rights.plan && asked.try_recv().is_err());
+    let _ = a.slash("/plan");
+    assert!(!a.current().rights.plan);
+    let _ = a.slash("/plan Önbelleği yeniden yaz");
+    let (chat, text) = sent(&asked);
+    assert_eq!((text.as_str(), chat.plan), ("Önbelleği yeniden yaz", true));
+}
+#[test]
+fn an_assistant_without_this_plan_mode_keeps_its_own_command() {
+    let (mut a, _asked) = app(Connection::LocalAcp(Profile::Copilot));
+    let listed = |a: &App| a.commands("/plan").len();
+    assert_eq!(listed(&a), 0);
+    let plan = huddlemux_core::stream::CommandInfo {
+        name: "plan".into(),
+        description: "Create an implementation plan".into(),
+        hint: String::new(),
+    };
+    a.tab().commands = vec![plan];
+    assert_eq!(listed(&a), 1);
+    assert_eq!(a.judge("/plan şu"), super::super::Line::Message);
+    a.tab().chat.connection = Connection::Claude;
+    assert_eq!(listed(&a), 2);
+    assert_eq!(a.judge("/plan şu"), super::super::Line::Ours);
+}
+#[test]
+fn only_claude_takes_another_mode_while_it_answers() {
+    for (conn, now) in [(Connection::Claude, true), (Connection::Codex, false)] {
+        let (mut a, asked) = app(conn);
+        let _ = send(&mut a, &asked, "bir");
+        assert!(a.current().busy);
+        let _ = a.update(Act::Pick(Mode::Edits).into());
+        assert_eq!(a.current().rights.mode, Mode::Edits);
+        assert_eq!(a.current().chat.mode == Mode::Edits, now, "{conn:?}");
+        assert_eq!(a.mode_hint().contains("sonraki mesajda"), !now, "{conn:?}");
+        end(&mut a);
+        assert_eq!(send(&mut a, &asked, "iki").mode, Mode::Edits);
+    }
+}
+#[test]
+fn the_chip_names_the_mode_that_is_in_force() {
+    let (mut a, asked) = app(Connection::Codex);
+    let mut w = Window::new();
+    let mut shows = |a: &App, words: &str| w.texts(a).iter().any(|t| t == words);
+    assert!(shows(&a, "Kendi ayarların"));
+    let _ = a.update(Act::Pick(Mode::Auto).into());
+    assert!(shows(&a, "Otomatik"));
+    let _ = send(&mut a, &asked, "bir");
+    // An administrator allows less.
+    told(&mut a, Some(Mode::Ask));
+    assert!(shows(&a, "Önce sor") && !shows(&a, "Otomatik"));
+    assert!(a.mode_hint().contains("Otomatik") && a.mode_hint().contains("Önce sor"));
+    // The next message is about another mode, of which nothing is known yet.
+    let _ = a.update(Act::Pick(Mode::Edits).into());
+    assert!(shows(&a, "Düzenlemeler serbest"));
+    // What comes now is still about the turn that runs.
+    told(&mut a, None);
+    assert!(shows(&a, "Düzenlemeler serbest"));
+    let _ = a.update(Act::Pick(Mode::Auto).into());
+    assert!(shows(&a, "Asistanın modu"));
+    told(&mut a, Some(Mode::Auto));
+    assert!(shows(&a, "Otomatik"));
+}
+#[test]
+fn every_mode_explains_itself_on_one_line() {
+    let mut w = Window::new();
+    for conn in [Connection::Codex, Connection::Claude] {
+        let (mut a, _asked) = app(conn);
+        let _ = a.update(Msg::Menu(Menu::Mode));
+        let rows = a.mode_rows();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let spot = w.spot(&a, &row.about).expect(&row.about);
+            let needs = crate::fit::measure(&row.about, 12.5, crate::theme::face());
+            assert!(spot.width >= needs, "{}: {spot:?}", row.about);
+        }
+        // The settings of the assistant in use, not of another one.
+        let texts = w.texts(&a);
+        let own = |name: &str| texts.contains(&format!("{name} içindeki ayarların geçerli olur."));
+        assert_eq!(own("Codex"), conn == Connection::Codex);
+        assert_eq!(own("Claude Code"), conn == Connection::Claude);
+    }
+}
+/// What of a menu is out of view, and how far down its texts reach.
+#[derive(Default)]
+struct Reach {
+    hidden: f32,
+    low: f32,
+    high: f32,
+}
+impl Operation for Reach {
+    fn traverse(&mut self, each: &mut dyn FnMut(&mut dyn Operation)) {
+        each(self)
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        _: iced::Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        self.hidden = content.height - bounds.height
+    }
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, _: &str) {
+        self.low = self.low.max(bounds.y + bounds.height);
+        self.high = self.high.min(bounds.y)
+    }
+}
+#[test]
+fn every_mode_is_in_view_wherever_the_box_stands() {
+    let r = crate::testing::renderer();
+    let (mut a, _asked) = app(Connection::Claude);
+    for (width, height) in [(760., 520.), (608., 416.), (1366., 768.)] {
+        let _ = a.update(Msg::Size(Size::new(width, height)));
+        // On the page of a new chat, and at the end of one that has begun.
+        for y in [height * 0.4, height - 130.] {
+            a.tab().composer_bounds = Rectangle::new((60., y).into(), (width - 120., 90.).into());
+            a.menu = Some(Menu::Mode);
+            let mut menu = a.choices(a.ink()).expect("a menu");
+            let mut tree = Tree::new(&menu);
+            let limits = Limits::new(Size::ZERO, Size::new(width, height));
+            let node = menu.as_widget_mut().layout(&mut tree, &r, &limits);
+            let mut reach = Reach::default();
+            let mut op = black_box::<(), ()>(&mut reach);
+            menu.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &r, &mut op);
+            drop(op);
+            let place = format!("{width}x{height}, box at {y}");
+            assert!(reach.hidden <= 0.5, "{} hidden at {place}", reach.hidden);
+            assert!(reach.low < height && reach.high >= 0., "{place}");
+        }
+    }
+}
+#[test]
+fn one_choice_has_one_name() {
+    let (mut a, _asked) = app(Connection::Claude);
+    let mut w = Window::new();
+    let _ = a.update(Msg::Menu(Menu::Mode));
+    assert!(w.texts(&a).contains(&NAME.into()));
+    assert!(a.mode_hint().starts_with(NAME));
+    let note = |a: &App| {
+        let rows = a.commands("/mode");
+        let row = rows.into_iter().find(|row| row.title == "/mode");
+        row.unwrap().note
+    };
+    assert_eq!(note(&a), NAME);
+    // On an older host an ACP agent has only modes of its own, and they are called so.
+    let _ = a.update(Msg::Escape);
+    a.far_from("Ofis", "/srv/proje".into(), true);
+    a.tab().chat.connection = Connection::LocalAcp(Profile::Copilot);
+    let _ = a.update(Msg::Menu(Menu::Mode));
+    assert!(w.texts(&a).contains(&OWN.into()));
+    assert_eq!(note(&a), OWN);
+}
+#[test]
+fn a_mode_that_was_refused_is_told_below_the_box() {
+    let (mut a, asked) = app(Connection::Claude);
+    let mut w = Window::new();
+    let _ = a.update(Act::Pick(Mode::Auto).into());
+    let _ = send(&mut a, &asked, "bir");
+    let words = "“Önce sor” geçerli, Claude “Otomatik” seçimini kabul etmedi";
+    assert!(!w.texts(&a).iter().any(|t| t == words));
+    told(&mut a, Some(Mode::Ask));
+    end(&mut a);
+    assert!(w.texts(&a).iter().any(|t| t == words));
+    // What Ortak has to say about the last key comes first.
+    a.tab().notice = "Kopyalandı".into();
+    assert!(!w.texts(&a).iter().any(|t| t == words));
+    a.tab().notice.clear();
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    assert!(!w.texts(&a).iter().any(|t| t == words));
+}
+#[test]
+fn chats_without_these_modes_say_so() {
+    let (mut a, _asked) = app(Connection::OpenAI);
+    let _ = a.update(Msg::Menu(Menu::Mode));
+    let texts = Window::new().texts(&a);
+    let why = "Bu sohbette araç çalışmaz, izin de gerekmez.";
+    assert!(texts.iter().any(|t| t == why));
+    let _ = a.update(Act::Pick(Mode::Auto).into());
+    assert_eq!(a.current().rights.mode, Mode::Provider);
+}
+#[test]
+fn an_older_host_decides_how_freely_the_assistant_works() {
+    let (mut a, _asked) = app(Connection::Claude);
+    a.far_from("Ofis", "/srv/proje".into(), true);
+    a.tab().chat.connection = Connection::Claude;
+    for act in [Act::Pick(Mode::Auto), Act::Pick(Mode::Full), Act::Plan] {
+        let _ = a.update(act.into());
+    }
+    let r = &a.current().rights;
+    assert_eq!((r.mode, r.plan, r.asks), (Mode::Provider, false, false));
+    assert!(!Window::new().texts(&a).contains(&"Kendi ayarların".into()));
+    // Whatever stood there before is not sent along.
+    a.tab().rights.mode = Mode::Edits;
+    a.tab().rights.plan = true;
+    a.tab().arm();
+    let chat = &a.current().chat;
+    assert_eq!((chat.mode, chat.plan), (Mode::Provider, false));
+}
+
+#[test]
+fn a_chat_over_ssh_sends_what_was_picked_with_the_message() {
+    let (mut a, _) = App::new();
+    a.ssh_saved();
+    a.far("Ofis", "/srv/proje".into());
+    let asked = a.far_hears();
+    assert!(a.current().governed());
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    assert!(a.asks_full(), "also asked there, every time");
+    let _ = a.update(Act::Full(false).into());
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    let _ = a.update(Act::Plan.into());
+    a.tab().draft = text_editor::Content::with_text("Planla");
+    let task = a.update(Msg::Send);
+    let _ = crate::testing::answers(task);
+    let sent = asked.lock().unwrap();
+    let sent = sent.iter().find(|v| v["op"] == "send").expect("sent");
+    assert_eq!(
+        (&sent["mode"], &sent["plan"]),
+        (&"ask".into(), &true.into())
+    );
+}
+
+/// An agent that told of two modes of its own.
+fn agent() -> (App, Receiver<Input>) {
+    let (mut a, asked) = app(Connection::LocalAcp(Profile::Antigravity));
+    a.tab().options.mode = huddlemux_core::stream::OptionList {
+        id: "mode".into(),
+        current: "auto".into(),
+        items: vec![
+            ("auto".into(), "Auto".into()),
+            ("plan".into(), "Planning".into()),
+        ],
+        ..Default::default()
+    };
+    (a, asked)
+}
+#[test]
+fn an_agent_gets_full_access_from_the_same_menu() {
+    let (mut a, asked) = agent();
+    let mut w = Window::new();
+    // Its own mode stands on the chip, and there is no plan mode of Ortak.
+    let shown = w.texts(&a);
+    assert!(shown.contains(&"Auto".into()) && !shown.contains(&"Plan".into()));
+    let _ = a.update(Msg::Menu(Menu::Mode));
+    let texts = w.texts(&a);
+    for words in [
+        NAME,
+        "Kendi ayarların",
+        "Antigravity içindeki ayarların geçerli olur.",
+        "Tam yetki",
+        "Antigravity çalışma modu",
+        "Planning",
+    ] {
+        assert!(texts.iter().any(|t| t == words), "{words}: {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == "Önce sor"));
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    assert_eq!(a.current().rights.mode, Mode::Provider);
+    let _ = a.slash("/mode bypass");
+    assert!(a.asks_full());
+    w.settle_on(&mut a, "Tam yetki ver");
+    assert!(w.texts(&a).contains(&"Tam yetki".into()));
+    assert_eq!(send(&mut a, &asked, "bir").mode, Mode::Full);
+    // It counts for the answer that runs, too.
+    let _ = a.update(Act::Pick(Mode::Provider).into());
+    assert_eq!(a.current().chat.mode, Mode::Provider);
+    end(&mut a);
+    // Its own modes still go to the agent.
+    let _ = a.update(Msg::Pick("mode".into(), "plan".into()));
+    assert_eq!(a.current().rights.mode, Mode::Provider);
+    assert!(a.current().error.is_empty());
+}
+#[test]
+fn full_access_of_an_agent_over_ssh_needs_a_host_that_knows_it() {
+    for old in [false, true] {
+        let (mut a, _) = App::new();
+        a.ssh_saved();
+        a.far_from("Ofis", "/srv/proje".into(), old);
+        a.tab().chat.connection = Connection::LocalAcp(Profile::Antigravity);
+        a.ssh_offers(&["claude", "agy"]);
+        let asked = a.far_hears();
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        assert_eq!(a.asks_full(), !old);
+        let _ = a.update(Act::Full(true).into());
+        a.tab().draft = text_editor::Content::with_text("Derle");
+        let task = a.update(Msg::Send);
+        let _ = crate::testing::answers(task);
+        let sent = asked.lock().unwrap();
+        let sent = sent.iter().find(|v| v["op"] == "send");
+        let mode = sent.map(|v| v["mode"].clone()).unwrap_or_default();
+        assert_eq!(mode == "full", !old, "{sent:?}");
+    }
+}

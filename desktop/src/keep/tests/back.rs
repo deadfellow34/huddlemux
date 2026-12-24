@@ -1,0 +1,687 @@
+//! What comes back, and what is told when something is missing.
+use super::*;
+use crate::{keep::back::Look, testing::Window};
+use huddlemux_core::picture::Picture;
+
+const HERE: Look = Look {
+    folder: true,
+    held: false,
+};
+/// Two chats that were sent and one that was not; the second is in front.
+fn three(home: &Home) -> App {
+    let mut a = start(home);
+    open(&mut a, Connection::Codex, "kargo");
+    write_in(&mut a, "kargo taslağı");
+    open(&mut a, Connection::Codex, "rapor");
+    open(&mut a, Connection::Claude, "");
+    write_in(&mut a, "yeni taslak");
+    a.active = 2;
+    again(a, home)
+}
+fn asleep(a: &App) -> Vec<&str> {
+    let t = a.tabs.iter().filter(|t| a.keep.asleep.contains(&t.id));
+    t.map(|t| t.chat.id.as_deref().unwrap()).collect()
+}
+fn toast(a: &App) -> String {
+    a.toast.as_ref().map_or(String::new(), |t| format!("{t:?}"))
+}
+/// Runs the message behind the button of the message over the page.
+fn undo(a: &mut App) {
+    let _ = a.update(Event::Back.into());
+}
+
+#[test]
+fn a_chat_reads_its_history_when_it_is_shown() {
+    let home = Home::new("asleep");
+    let mut a = three(&home);
+    assert_eq!(a.active, 1);
+    assert_eq!(asleep(&a), ["kargo", "rapor"]);
+    // Nothing can be read before the archive is there.
+    look(&mut a);
+    assert!(a.current().loading && !a.tabs[0].loading);
+    archive(
+        &mut a,
+        &[("kargo", "Kargo takibi"), ("rapor", "Haftalık rapor")],
+    );
+    assert_eq!(asleep(&a), ["kargo"]);
+    let rapor = a.current().id;
+    assert!(a.current().loading && a.current().chat.source.is_some());
+    assert_eq!(a.current().title, "Haftalık rapor");
+    let history = a.current().history_gen;
+    let _ = a.update(Event::Looked(rapor, HERE).into());
+    assert!(a.current().loading && a.current().history_gen == history + 1);
+    assert!(a.current().error.is_empty());
+    // The other one has its record, and nothing of it was read.
+    let t = &a.tabs[0];
+    assert_eq!(t.title, "Kargo takibi");
+    assert!(t.chat.source.is_some() && !t.loading && t.history_gen == 0);
+    assert_eq!(t.draft.text(), "kargo taslağı");
+    let kargo = t.id;
+    let _ = a.update(Msg::Focus(kargo));
+    assert!(asleep(&a).is_empty() && a.current().loading);
+    // Going there again reads nothing again.
+    let _ = a.update(Event::Looked(kargo, HERE).into());
+    let history = a.current().history_gen;
+    let _ = a.update(Msg::Focus(rapor));
+    let _ = a.update(Msg::Focus(kargo));
+    assert_eq!(a.current().history_gen, history);
+}
+/// History of the chat in view has come. Its log knows this effort.
+fn page(a: &mut App, order: u64, effort: &str) {
+    let t = a.current();
+    let mut chat = t.chat.clone();
+    chat.effort = Some(effort.into());
+    let page = crate::app::History {
+        chat,
+        docs: Default::default(),
+        end: None,
+        log: None,
+    };
+    let _ = a.update(Msg::Loaded(t.id, order, Ok(Box::new(page))));
+}
+fn loaded(a: &mut App, effort: &str) {
+    page(a, a.current().history_gen, effort);
+    assert!(!a.current().loading);
+}
+#[test]
+fn the_model_and_the_effort_stay_as_they_were_picked() {
+    let effort = |a: &App| a.current().chat.effort.clone().unwrap();
+    let home = Home::new("picks");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    a.tab().chat.model = Some("gpt-6.3-astra".into());
+    a.tab().chat.effort = Some("low".into());
+    let mut a = again(a, &home);
+    archive(&mut a, &[("kargo", "Kargo")]);
+    assert_eq!(a.current().chat.model.as_deref(), Some("gpt-6.3-astra"));
+    let id = a.current().id;
+    let _ = a.update(Event::Looked(id, HERE).into());
+    // One that nobody waits for any more changes nothing.
+    page(&mut a, 0, "high");
+    loaded(&mut a, "high");
+    assert_eq!(effort(&a), "low");
+    // Later the log is right: it may be read again because it went on there.
+    loaded(&mut a, "high");
+    assert_eq!(effort(&a), "high");
+    // Another program has gone on with the chat since then.
+    a.tab().chat.effort = Some("low".into());
+    let mut a = again(a, &home);
+    let id = a.current().id;
+    a.keep.marks.get_mut(&id).unwrap().at = 100 - 2 * 60;
+    archive(&mut a, &[("kargo", "Kargo")]);
+    let id = a.current().id;
+    let _ = a.update(Event::Looked(id, HERE).into());
+    loaded(&mut a, "high");
+    assert!(effort(&a) == "high" && a.current().chat.model.is_none());
+}
+#[test]
+fn an_archive_that_cannot_be_read_does_not_keep_a_chat_waiting() {
+    let home = Home::new("scan");
+    let mut a = three(&home);
+    let _ = a.update(Msg::Indexed(0, Err("Arşiv açılamadı.".into())));
+    assert!(!a.current().loading && asleep(&a).len() == 2);
+    // The next try finds it.
+    a.scanning = true;
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    assert!(a.current().loading && asleep(&a) == ["kargo"]);
+}
+#[test]
+fn a_chat_that_was_used_without_its_history_is_left_as_it_is() {
+    let home = Home::new("used");
+    let mut a = three(&home);
+    let _ = a.update(Msg::Indexed(0, Err("Arşiv açılamadı.".into())));
+    a.tab().chat.effort = Some("high".into());
+    send(&mut a, "Devam et");
+    a.scanning = true;
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let t = a.current();
+    assert!(t.busy && !t.loading && t.docs.len() == 2);
+    assert_eq!(t.chat.effort.as_deref(), Some("high"));
+    assert_eq!(asleep(&a), ["kargo"]);
+}
+#[test]
+fn a_chat_without_a_date_waits_for_its_place_in_the_list() {
+    let home = Home::new("place");
+    let mut a = three(&home);
+    let listed = |a: &App| {
+        let open = |r: &crate::app::ArchiveRow| match r {
+            crate::app::ArchiveRow::Open(id, _) => Some(*id),
+            _ => None,
+        };
+        a.rows.iter().filter_map(open).collect::<Vec<u64>>()
+    };
+    // The chat in view and the one that was never sent have no older place.
+    let ids: Vec<u64> = a.tabs.iter().map(|t| t.id).collect();
+    a.arrange();
+    assert!(listed(&a).len() == 2 && !listed(&a).contains(&ids[0]));
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    assert!(listed(&a).len() == 3 && listed(&a).contains(&ids[0]));
+    // Without an archive nobody could find it otherwise.
+    let mut a = again(a, &home);
+    let _ = a.update(Msg::Indexed(0, Err("Arşiv açılamadı.".into())));
+    a.arrange();
+    assert_eq!(listed(&a).len(), 3);
+}
+#[test]
+fn a_chat_whose_record_is_gone_loses_no_word() {
+    let home = Home::new("record");
+    let mut a = three(&home);
+    archive(&mut a, &[]);
+    // The empty one is in view, so it says what happened.
+    let names: Vec<_> = a.tabs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(names, [TITLE; 3]);
+    assert_eq!(texts(&a), ["kargo taslağı", "", "yeni taslak"]);
+    assert!(a.tabs[0].error.contains("Yazdıkların burada"));
+    assert!(a.current().error.contains("yerine yeni bir sohbet"));
+    assert!(a.tabs.iter().all(|t| t.chat.id.is_none() && !t.loading));
+    // Behind another one it leaves without a word.
+    let mut a = again(a, &home);
+    open(&mut a, Connection::Codex, "eski");
+    open(&mut a, Connection::Codex, "");
+    let mut a = again(a, &home);
+    let count = a.tabs.len();
+    archive(&mut a, &[]);
+    assert_eq!(a.tabs.len(), count - 1);
+    assert!(a.current().chat.id.is_none() && a.current().error.is_empty());
+    assert!(texts(&a).contains(&"kargo taslağı".into()));
+}
+#[test]
+fn a_record_that_could_not_be_read_is_not_gone() {
+    let home = Home::new("unread");
+    let mut a = three(&home);
+    let library = Library {
+        warning: "1 kayıt okunamadı.".into(),
+        ..Library::default()
+    };
+    let _ = a.update(Msg::Indexed(0, Ok(Arc::new(library))));
+    assert_eq!(a.current().chat.id.as_deref(), Some("rapor"));
+    assert!(a.current().error.contains("okunamıyor"));
+    let a = again(a, &home);
+    assert_eq!(a.current().chat.id.as_deref(), Some("rapor"));
+}
+#[test]
+fn a_chat_that_cannot_go_on_says_why() {
+    let home = Home::new("why");
+    let mut a = three(&home);
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let id = a.current().id;
+    let held = Look {
+        folder: true,
+        held: true,
+    };
+    let _ = a.update(Event::Looked(id, held).into());
+    assert!(
+        a.current()
+            .error
+            .contains("başka bir Huddlemux penceresinde")
+    );
+    let links = |a: &App| Window::new().texts(a).contains(&"Bağlantılar".to_owned());
+    assert!(!links(&a), "it is no failure of a connection");
+    // It can still be read.
+    assert!(a.current().loading);
+    let kargo = a.tabs[0].id;
+    let _ = a.update(Msg::Focus(kargo));
+    let gone = Look {
+        folder: false,
+        held: false,
+    };
+    let _ = a.update(Event::Looked(kargo, gone).into());
+    let t = a.current();
+    assert!(t.error.contains("klasörü bulunamadı") && !t.loading);
+    assert_eq!(t.draft.text(), "kargo taslağı");
+    // A real failure after that looks like one again.
+    assert!(a.keep.told(a.current()));
+    a.tab().error = "Bağlantı koptu.".into();
+    assert!(!a.keep.told(a.current()));
+}
+#[test]
+fn a_chat_finds_its_folder_when_it_is_back() {
+    let home = Home::new("found");
+    let mut a = three(&home);
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let rapor = a.current().id;
+    // What coming to the window or to the chat starts here, and leaving it.
+    let visits = |a: &mut App| {
+        let visits = [Msg::Window(true), Msg::Focus(rapor), Msg::Window(false)];
+        visits.map(|msg| {
+            let before = a.keep_watch(&msg);
+            a.keep_up(before).units()
+        })
+    };
+    let _ = a.update(Event::Looked(rapor, HERE).into());
+    a.tab().loading = false;
+    assert_eq!(visits(&mut a), [0, 0, 0]);
+    let folder = home.0.join("proje");
+    a.tab().chat.cwd.clone_from(&folder);
+    a.tab().error = "Bir not.".into();
+    let gone = Look {
+        folder: false,
+        held: false,
+    };
+    let _ = a.update(Event::Looked(rapor, gone).into());
+    let note = a.current().error.clone();
+    assert!(note.starts_with("Bir not. Bu sohbetin klasörü bulunamadı"));
+    assert_eq!(visits(&mut a), [1, 1, 0]);
+    let again = |a: &mut App| {
+        let task = a.seek_folder();
+        run(a, task, |msg| matches!(msg, Msg::Keep(_)))
+    };
+    // It is not there: nothing moves, and a note that was closed stays away.
+    again(&mut a);
+    assert_eq!(a.current().error, note);
+    a.tab().error.clear();
+    again(&mut a);
+    assert!(a.current().error.is_empty() && !a.current().loading);
+    // Now it is. What else was said is still true.
+    a.tab().error = note;
+    std::fs::create_dir(&folder).unwrap();
+    again(&mut a);
+    assert_eq!(a.current().error, "Bir not.");
+    assert!(a.current().loading && a.keep.told(a.current()));
+    loaded(&mut a, "high");
+    assert_eq!(visits(&mut a), [0, 0, 0]);
+}
+#[test]
+fn a_late_look_takes_no_message_away() {
+    let home = Home::new("late");
+    let mut a = three(&home);
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let rapor = a.current().id;
+    let gone = Look {
+        folder: false,
+        held: false,
+    };
+    let _ = a.update(Event::Looked(rapor, gone).into());
+    // The disk is slow. Meanwhile someone writes, and that fails too.
+    let source = a.current().chat.source.clone();
+    assert!(source.is_some());
+    send(&mut a, "Uzun uzun yazdığım soru");
+    done(&mut a, "rapor", false);
+    a.tab().chat.source = source;
+    let _ = a.update(Event::Looked(rapor, HERE).into());
+    assert!(!a.current().loading);
+    assert_eq!(a.current().docs[0].raw, "Uzun uzun yazdığım soru");
+    let a = again(a, &home);
+    assert_eq!(a.current().draft.text(), "Uzun uzun yazdığım soru");
+}
+#[test]
+fn a_new_chat_without_its_folder_moves_on_with_everything() {
+    let home = Home::new("homeless");
+    let mut a = start(&home);
+    open(&mut a, Connection::Claude, "");
+    write_in(&mut a, "taslak");
+    queue(&mut a, &["bir"]);
+    a.tab().chat.cwd = "/yok/böyle/bir/yer".into();
+    let mut a = again(a, &home);
+    let id = a.current().id;
+    let _ = a.update(Event::Homeless(vec![id]).into());
+    assert!(a.current().error.contains("/yok/böyle/bir/yer"));
+    assert!(a.current().chat.cwd.as_os_str().is_empty());
+    // The disk may only be away for a while: the next start looks again.
+    let mut a = again(a, &home);
+    assert_eq!(a.current().chat.cwd, PathBuf::from("/yok/böyle/bir/yer"));
+    let id = a.current().id;
+    let _ = a.update(Event::Homeless(vec![id]).into());
+    let count = a.tabs.len();
+    let dir = std::env::temp_dir();
+    let _ = a.update(Msg::Project(Some(dir.clone())));
+    let t = a.current();
+    assert_eq!(
+        (t.draft.text().as_str(), waiting(t)),
+        ("taslak", vec!["bir"])
+    );
+    assert_eq!((&t.chat.cwd, t.chat.connection), (&dir, Connection::Claude));
+    assert_eq!(a.tabs.len(), count, "an empty one stays behind");
+}
+#[test]
+fn a_chat_that_lost_its_folder_does_not_slip_into_the_last_project() {
+    let home = Home::new("lost");
+    let mut a = start(&home);
+    write_in(&mut a, "taslak");
+    a.tab().chat.cwd = "/yok/böyle/bir/yer".into();
+    let mut a = again(a, &home);
+    let id = a.current().id;
+    let mut prefs = a.prefs.clone();
+    prefs.dir = std::env::temp_dir();
+    let read = || Box::new((prefs.clone(), Default::default()));
+    // The folder is looked for while the settings are read: either is first.
+    let _ = a.update(Msg::Init(read()));
+    let _ = a.update(Event::Homeless(vec![id]).into());
+    assert!(a.current().chat.cwd.as_os_str().is_empty());
+    let _ = a.update(Msg::Init(read()));
+    assert!(a.current().chat.cwd.as_os_str().is_empty());
+}
+#[test]
+fn a_chat_without_its_folder_does_not_hide_the_last_project() {
+    let home = Home::new("last");
+    let mut a = start(&home);
+    let last = std::env::temp_dir();
+    let kargo = open(&mut a, Connection::Codex, "kargo");
+    let lost = open(&mut a, Connection::Claude, "");
+    write_in(&mut a, "taslak");
+    let _ = a.update(Msg::Focus(kargo));
+    assert_eq!(a.prefs.dir, last);
+    let _ = a.update(Event::Homeless(vec![lost]).into());
+    let _ = a.update(Msg::Focus(lost));
+    assert!(a.current().chat.cwd.as_os_str().is_empty());
+    // The next start would not know a project any more.
+    assert_eq!(a.prefs.dir, last);
+    // A new chat beside it is a chat like any other.
+    let _ = a.update(Msg::New(Connection::Codex));
+    assert_eq!(a.current().chat.cwd, last);
+}
+#[test]
+fn what_waits_is_never_sent_by_itself() {
+    let home = Home::new("paused");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    // They wait for the end of a turn, and Ortak is closed before it comes.
+    a.tab().busy = true;
+    queue(&mut a, &["bir", "iki"]);
+    let mut a = again(a, &home);
+    archive(&mut a, &[("kargo", "Kargo")]);
+    let id = a.current().id;
+    let _ = a.update(Event::Looked(id, HERE).into());
+    a.tab().loading = false;
+    for _ in 0..3 {
+        look(&mut a)
+    }
+    let t = a.current();
+    assert!(!t.busy && t.worker.is_none() && t.docs.is_empty());
+    assert_eq!(waiting(t), ["bir", "iki"]);
+    assert!(t.followups.queue.paused && !t.followups.ready && t.followups.show);
+    assert!(t.notice.contains("duraklatıldı"));
+    // Another chat on the way leaves them where they are.
+    let _ = a.update(Msg::New(Connection::Claude));
+    assert!(a.tabs.iter().any(|t| waiting(t) == ["bir", "iki"]));
+}
+#[test]
+fn a_new_chat_with_only_waiting_messages_is_not_replaced() {
+    let home = Home::new("replace");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "");
+    queue(&mut a, &["bir"]);
+    let mut a = again(a, &home);
+    archive(&mut a, &[("kargo", "Kargo")]);
+    let _ = a.update(Msg::Open(0));
+    assert_eq!(a.current().chat.id.as_deref(), Some("kargo"));
+    let kept = a.tabs.iter().find(|t| waiting(t) == ["bir"]).unwrap().id;
+    // It can be found in the list.
+    let row = |r: &crate::app::ArchiveRow| matches!(r, crate::app::ArchiveRow::Open(id, _) if *id == kept);
+    assert!(a.rows.iter().any(row));
+}
+#[test]
+fn a_long_text_says_that_its_end_is_missing() {
+    let home = Home::new("long");
+    let mut a = start(&home);
+    write_in(&mut a, &"ş".repeat(file::TEXT));
+    let a = again(a, &home);
+    let text = a.current().draft.text();
+    assert!(text.len() <= file::TEXT && text.len() > file::TEXT - 4);
+    assert!(a.current().error.contains("sonu saklanamadı"));
+}
+
+#[test]
+fn a_closed_chat_gives_its_words_back_when_it_is_opened() {
+    let home = Home::new("closed");
+    let mut a = start(&home);
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let _ = a.update(Msg::Open(0));
+    write_in(&mut a, "yarım kalan");
+    queue(&mut a, &["bir"]);
+    let _ = a.update(Msg::Close(0));
+    assert!(a.tabs.iter().all(|t| t.draft.is_empty()));
+    assert!(a.toast.is_none(), "it is found in the list");
+    // Another chat gets nothing of it.
+    let _ = a.update(Msg::Open(1));
+    assert!(a.current().draft.is_empty() && waiting(a.current()).is_empty());
+    // Not even the next run loses it, although the chat is not open then.
+    let mut a = again(a, &home);
+    assert!(a.tabs.iter().all(|t| t.chat.id.as_deref() != Some("kargo")));
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let _ = a.update(Msg::Open(0));
+    assert_eq!(a.current().draft.text(), "yarım kalan");
+    assert_eq!(waiting(a.current()), ["bir"]);
+    assert!(a.keep.shelf.is_empty(), "it would come back twice");
+    // Whoever empties the box means it.
+    write_in(&mut a, "");
+    a.tab().followups = Default::default();
+    look(&mut a);
+    let _ = a.update(Msg::Close(0));
+    let _ = a.update(Msg::Open(0));
+    assert!(a.current().draft.is_empty());
+}
+#[test]
+fn old_words_do_not_push_newer_ones_out_of_the_box() {
+    let (mut a, _) = App::new();
+    open(&mut a, Connection::Codex, "kargo");
+    write_in(&mut a, "eski");
+    let _ = a.update(Msg::Close(0));
+    a.serial += 1;
+    let mut tab = Tab::new(a.serial, chat(Connection::Codex, "kargo"), "kargo".into());
+    tab.draft = Content::with_text("yeni");
+    a.tabs.push(tab);
+    a.active = a.tabs.len() - 1;
+    look(&mut a);
+    assert_eq!(a.current().draft.text(), "yeni");
+    // They wait together then.
+    let _ = a.update(Msg::Close(0));
+    assert_eq!(a.keep.shelf.len(), 1);
+    assert_eq!(a.keep.shelf[0].words.text, "yeni\n\neski");
+}
+#[test]
+fn a_new_chat_that_is_closed_can_be_brought_back() {
+    let home = Home::new("undo");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    open(&mut a, Connection::Claude, "");
+    a.tab().chat.model = Some("claude-opus-5-6".into());
+    write_in(&mut a, "hiç gönderilmedi");
+    let id = a.current().id;
+    let _ = a.update(Msg::Close(id));
+    assert!(a.tabs.iter().all(|t| t.id != id) && toast(&a).contains("Geri al"));
+    undo(&mut a);
+    let t = a.current();
+    assert_eq!((t.id, t.draft.text().as_str()), (id, "hiç gönderilmedi"));
+    assert_eq!(t.chat.model.as_deref(), Some("claude-opus-5-6"));
+    assert!(a.toast.is_none());
+    // The message is gone: so is the chat.
+    let _ = a.update(Msg::Close(id));
+    a.toast = None;
+    look(&mut a);
+    assert!(a.keep.stash.is_none());
+    let count = a.tabs.len();
+    undo(&mut a);
+    assert_eq!(a.tabs.len(), count);
+    // An empty one is no loss.
+    open(&mut a, Connection::Claude, "");
+    let _ = a.update(Msg::Close(0));
+    assert!(a.toast.is_none());
+}
+#[test]
+fn the_last_chat_comes_back_into_the_place_of_the_empty_one() {
+    let (mut a, _) = App::new();
+    write_in(&mut a, "tek sohbet");
+    let _ = a.update(Msg::Close(0));
+    assert!(a.tabs.len() == 1 && a.current().draft.is_empty());
+    undo(&mut a);
+    assert_eq!(texts(&a), ["tek sohbet"]);
+}
+#[test]
+fn an_answer_is_not_given_back_as_a_draft() {
+    let (mut a, _) = App::new();
+    archive(&mut a, &[("kargo", "Kargo")]);
+    let _ = a.update(Msg::Open(0));
+    send(&mut a, "Başla");
+    reached(&mut a);
+    asked(&mut a, false);
+    write_in(&mut a, "gizli yanıt");
+    done(&mut a, "kargo", false);
+    let _ = a.update(Msg::Close(0));
+    assert!(a.keep.shelf.is_empty());
+}
+#[test]
+fn chats_of_other_computers_wait_until_they_are_opened_again() {
+    let home = Home::new("far");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("uzak".into());
+    a.tab().title = "Uzak sohbet".into();
+    write_in(&mut a, "uzak taslak");
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let mut a = again(a, &home);
+    // Nobody is connected to, and nothing of it is in the list.
+    assert!(a.ssh.links.is_empty() && a.tabs.iter().all(|t| t.ssh.is_none()));
+    assert!(texts(&a).iter().all(String::is_empty));
+    let there = |a: &mut App, space: &str, id: &str| {
+        a.far("Ofis", "/srv/proje".into());
+        a.tab().ssh.as_mut().unwrap().space = space.into();
+        a.tab().chat.id = Some(id.into());
+        look(a);
+        a.current().draft.text()
+    };
+    assert_eq!(there(&mut a, "deniz@ev#proje", "uzak"), "");
+    assert_eq!(there(&mut a, &space, "başka"), "");
+    // It has waited through all of that.
+    let mut a = again(a, &home);
+    assert_eq!(there(&mut a, &space, "uzak"), "uzak taslak");
+}
+#[test]
+fn a_message_that_another_computer_did_not_confirm_is_kept() {
+    let (mut a, _) = App::new();
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("uzak".into());
+    send(&mut a, "Uzun uzun yazdığım soru");
+    // It got the message, and its own log holds that.
+    assert_eq!(said(&a), None);
+    // The connection broke before it could say so.
+    let t = a.tab();
+    t.ssh.as_mut().unwrap().starting = true;
+    let told = Box::new(t.chat.clone());
+    t.apply_output(Output::Done(told, Err(String::new())));
+    let _ = a.update(Msg::Close(0));
+    assert_eq!(a.keep.shelf.len(), 1);
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("uzak".into());
+    look(&mut a);
+    assert_eq!(a.current().draft.text(), "Uzun uzun yazdığım soru");
+    assert!(a.current().error.contains("yanıtsız kaldı"));
+}
+#[test]
+fn a_new_chat_there_gets_what_was_written_in_one() {
+    let home = Home::new("far-new");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    write_in(&mut a, "yeni uzak taslak");
+    // Written for that computer, so no chat of this one may get it.
+    let mut a = again(a, &home);
+    let _ = a.update(Msg::New(Connection::Claude));
+    assert!(a.current().draft.is_empty());
+    a.far("Ofis", "/srv/proje".into());
+    look(&mut a);
+    assert_eq!(a.current().draft.text(), "yeni uzak taslak");
+}
+#[test]
+fn the_words_of_closed_chats_do_not_grow_for_ever() {
+    let (mut a, _) = App::new();
+    for i in 0..file::CHATS + 20 {
+        open(&mut a, Connection::Codex, &format!("sohbet-{i}"));
+        write_in(&mut a, "taslak");
+        let _ = a.update(Msg::Close(0));
+    }
+    assert_eq!(a.keep.shelf.len(), file::CHATS);
+}
+/// Puts a picture into the message box of the chat in view.
+fn picture(a: &mut App, home: &Home) -> PathBuf {
+    let path = home.0.join("ekran.png");
+    image::RgbImage::new(6, 4).save(&path).unwrap();
+    let task = a.update(Msg::Dropped(vec![path.clone()]));
+    run(a, task, |msg| matches!(msg, Msg::Picture(_)));
+    assert_eq!(a.current().pictures.len(), 1);
+    path
+}
+#[test]
+fn pictures_come_back_with_their_message() {
+    let home = Home::new("pictures");
+    let mut a = start(&home);
+    open(&mut a, Connection::Claude, "");
+    picture(&mut a, &home);
+    let id = a.current().id;
+    let _ = a.update(Msg::Close(id));
+    assert!(a.tabs.iter().all(|t| t.id != id) && toast(&a).contains("Geri al"));
+    // The chat in front has one by now, and is not written over.
+    picture(&mut a, &home);
+    undo(&mut a);
+    assert_eq!(a.current().id, id);
+    assert!(a.tabs.iter().all(|t| t.pictures.len() == 1) && a.tabs.len() == 2);
+    // One waits with a message, one stands alone in the box.
+    let message = a.current().written();
+    a.tab().followups.admit(message, 1).unwrap();
+    let mut a = again(a, &home);
+    let t = a.tabs.iter().find(|t| !t.followups.queue.rows().is_empty());
+    let t = t.expect("the message came back");
+    let waits = t.followups.queue.rows()[0].id;
+    assert_eq!(pictures::paths(&t.pictures), [home.0.join("ekran.png")]);
+    assert_eq!(
+        t.followups.pictures(waits),
+        t.followups.shots().cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        t.followups.pictures(waits)[0].file.path,
+        home.0.join("ekran.png")
+    );
+    assert!(a.tabs.iter().all(|t| t.pictures.len() == 1) && a.tabs.len() == 2);
+    // They are read once more, so they can be seen.
+    let task = Task::batch(a.tabs.iter().map(Tab::read_pictures));
+    run(&mut a, task, |msg| matches!(msg, Msg::Picture(_)));
+    let seen = |t: &Tab| {
+        t.pictures
+            .iter()
+            .chain(t.followups.shots())
+            .all(|s| s.drawn())
+    };
+    assert!(a.tabs.iter().all(seen));
+}
+#[test]
+fn a_picture_that_is_gone_is_told_when_the_message_is_sent() {
+    let home = Home::new("gone");
+    let mut a = start(&home);
+    open(&mut a, Connection::Claude, "bir");
+    let path = picture(&mut a, &home);
+    // The chat has a name: what was not sent waits until it is opened again.
+    let id = a.current().id;
+    let _ = a.update(Msg::Close(id));
+    assert!(a.tabs.iter().all(|t| t.id != id) && a.keep.shelf.len() == 1);
+    std::fs::remove_file(&path).unwrap();
+    open(&mut a, Connection::Claude, "bir");
+    let shots: Vec<_> = a
+        .current()
+        .pictures
+        .iter()
+        .map(|s| s.file.clone())
+        .collect();
+    assert_eq!(shots.len(), 1);
+    let why = Picture::open(&shots[0].path).unwrap_err();
+    assert!(why.contains("ekran.png okunamadı"), "{why}");
+}
+/// 0.10.0 left such a chat out, and its tab was gone.
+#[test]
+fn a_tab_with_more_words_than_the_file_takes_comes_back() {
+    let home = Home::new("huge");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    write_in(&mut a, "kargo taslağı");
+    open(&mut a, Connection::Codex, "rapor");
+    let long: Vec<String> = (0..file::WAITING)
+        .map(|n| format!("{n}{}", "\n".repeat(file::TEXT - 3)))
+        .collect();
+    queue(&mut a, &long.iter().map(String::as_str).collect::<Vec<_>>());
+    write_in(&mut a, "yarım kalan");
+    let a = again(a, &home);
+    assert!(file(&home).len() <= file::BYTES);
+    assert_eq!(a.current().chat.id.as_deref(), Some("rapor"));
+    assert_eq!(a.current().draft.text(), "yarım kalan");
+    assert!(waiting(a.current()).last() == long.last().map(String::as_str).as_ref());
+    assert!(a.current().error.contains("bir kısmı saklanamadı"));
+    assert!(texts(&a).contains(&"kargo taslağı".to_owned()));
+}

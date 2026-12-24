@@ -1,0 +1,852 @@
+//! Streaming Markdown, with complete lines committed to normal terminal scrollback.
+mod blocks;
+mod code;
+mod depth;
+mod diagram;
+mod marks;
+mod page;
+mod past;
+mod table;
+use crate::{
+    editor::{self, Draft},
+    hud::Hud,
+    paint::*,
+    progress::{Detail, Progress},
+    terminal,
+};
+use crate::{hud_view::HudView, progress_view::ProgressView};
+use blocks::Renderer;
+use code::Fence;
+use depth::{Aside, Depth};
+use marks::inline;
+use page::Part;
+pub use page::{below, fit, keep_rows, keep_text, open, stale};
+pub use past::retold;
+use std::{
+    io::{self, Write},
+    time::{Duration, Instant},
+};
+
+/// Words of one line with their styles.
+type Runs = Vec<(String, String)>;
+fn run(runs: &mut Runs, color: &str, text: &str) {
+    match runs.last_mut() {
+        _ if text.is_empty() => (),
+        Some((last, words)) if last == color => words.push_str(text),
+        _ => runs.push((color.into(), text.into())),
+    }
+}
+/// Breaks text into lines. A word may have several styles and stays in one piece.
+struct Lines {
+    lines: Vec<Runs>,
+    runs: Runs,
+    used: usize,
+    word: Runs,
+    wide: usize,
+    limit: usize,
+}
+impl Lines {
+    fn new(limit: usize) -> Self {
+        Self {
+            lines: vec![],
+            runs: vec![],
+            used: 0,
+            word: vec![],
+            wide: 0,
+            limit: limit.max(2),
+        }
+    }
+    fn wrap(&mut self) {
+        self.lines.push(std::mem::take(&mut self.runs));
+        self.used = 0
+    }
+    fn place(&mut self) {
+        let wide = std::mem::take(&mut self.wide);
+        if self.used > 0 && self.used + wide > self.limit && wide <= self.limit {
+            self.wrap()
+        }
+        let whole = self.used + wide <= self.limit;
+        for (color, text) in std::mem::take(&mut self.word) {
+            if whole {
+                run(&mut self.runs, &color, &text);
+                continue;
+            }
+            for (unit, n) in units(&text) {
+                if self.used > 0 && self.used + n > self.limit {
+                    self.wrap()
+                }
+                run(&mut self.runs, &color, unit);
+                self.used += n
+            }
+        }
+        if whole {
+            self.used += wide
+        }
+    }
+    fn end(&mut self) {
+        self.place();
+        self.wrap()
+    }
+    fn add(&mut self, color: &str, text: &str) {
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.end()
+            }
+            for part in line.split_inclusive(' ') {
+                let word = part.strip_suffix(' ').unwrap_or(part);
+                run(&mut self.word, color, word);
+                self.wide += width(word);
+                if word.len() < part.len() {
+                    self.place();
+                    // The space at the edge is the break itself.
+                    if self.used < self.limit {
+                        run(&mut self.runs, color, " ");
+                        self.used += 1
+                    }
+                }
+            }
+        }
+    }
+    fn finish(mut self) -> Vec<String> {
+        self.end();
+        let paint = |runs: &Runs| runs.iter().map(|(color, s)| style(color, s)).collect();
+        self.lines.iter().map(paint).collect()
+    }
+}
+#[derive(Default, Clone)]
+struct Markdown {
+    fence: Option<Fence>,
+    /// Where the words of the last item stand in the source and on the screen.
+    list: Option<(usize, usize)>,
+}
+impl Markdown {
+    fn line(&mut self, s: &str, w: usize) -> Vec<String> {
+        let expanded;
+        let s = if s.contains('\t') {
+            expanded = s.replace('\t', "    ");
+            &expanded
+        } else {
+            s
+        };
+        if let Some(fence) = &self.fence {
+            if fence.closed_by(s) {
+                self.fence = None;
+                return vec![format!("  {}", style(EDGE, "╰────────────────"))];
+            }
+            let mut out = Lines::new(w.saturating_sub(6));
+            fence.paint(s, &mut out);
+            let edge = format!("  {}  ", style(EDGE, "│"));
+            return out.finish().iter().map(|l| format!("{edge}{l}")).collect();
+        }
+        if let Some((fence, name)) = Fence::open(s) {
+            self.fence = Some(fence);
+            let name = style(SKY, if name.is_empty() { "kod" } else { name });
+            return vec![format!("  {} {name}", style(EDGE, "╭─"))];
+        }
+        self.prose(s, w)
+    }
+    /// A paragraph, an item, a heading or a quote. It has several lines when a
+    /// mark goes on over their ends.
+    fn prose(&mut self, s: &str, w: usize) -> Vec<String> {
+        let (deep, s) = marks::quoted(s);
+        let (bars, base) = match deep {
+            0 => ("  ".into(), BODY),
+            _ => (format!("  {}  ", style(LILAC, "▏".repeat(deep))), DIM),
+        };
+        // Nested items keep a readable width in a narrow window.
+        let most = 12.min(w / 4);
+        let blank = s.len() - s.trim_start().len();
+        let (indent, sign, color, words) = if marks::ruled(s) {
+            return vec![format!(
+                "{bars}{}",
+                rule(w.saturating_sub(1 + width(&bars)))
+            )];
+        } else if let Some(words) = marks::heading(s) {
+            (0, "◆ ", SKY, words)
+        } else if let Some((deep, sign, words)) = marks::item(s) {
+            let deep = deep.min(most);
+            let source = blank + width(sign.trim_end()) + 1;
+            self.list = Some((source, deep + width(sign) + 1));
+            (deep, sign, MINT, words)
+        } else {
+            if blank == 0 && !s.is_empty() {
+                self.list = None
+            }
+            let deep = match self.list {
+                Some((from, to)) if blank >= from => blank - from + to,
+                _ => blank,
+            };
+            (deep.min(most), "", BODY, s.trim_start())
+        };
+        let mut first = format!("{bars}{}", " ".repeat(indent));
+        let mut rest = first.clone();
+        if !sign.is_empty() {
+            let shown = sign.trim_end();
+            let wide = width(sign) + 1;
+            first.push_str(&style(color, shown));
+            first.push_str(&" ".repeat(wide - width(shown)));
+            rest.push_str(&" ".repeat(wide))
+        }
+        let mut out = Lines::new(w.saturating_sub(1 + width(&rest)));
+        inline(words, if color == SKY { SKY } else { base }, &mut out);
+        let lines = out.finish().into_iter().enumerate();
+        lines
+            .map(|(i, l)| format!("{}{l}", if i == 0 { &first } else { &rest }))
+            .collect()
+    }
+    /// Whether a mark of this line can be closed in the next one.
+    fn goes_on(&self, s: &str) -> bool {
+        self.fence.is_none()
+            && Fence::open(s).is_none()
+            && marks::heading(s).is_none()
+            && !marks::ruled(s)
+            && marks::unclosed(s).is_some()
+    }
+}
+/// The words of a line that belongs to the paragraph before it.
+fn continued<'a>(before: &str, s: &'a str) -> Option<&'a str> {
+    let ((quote, _), (bars, words)) = (marks::quoted(before), marks::quoted(s));
+    let own = words.trim().is_empty()
+        || Fence::open(words).is_some()
+        || marks::heading(words).is_some()
+        || marks::item(words).is_some()
+        || marks::ruled(words);
+    (quote == bars && !own).then(|| words.trim_start())
+}
+
+fn speaker(tag: &str, color: &str, name: &str, w: usize) -> String {
+    let title = if name.is_empty() {
+        format!(" {} ", style(color, tag))
+    } else {
+        format!(" {} {} ", style(color, tag), style(BOLD, name))
+    };
+    let remaining = w.saturating_sub(width(&title));
+    format!("{title}{}", rule(remaining))
+}
+pub fn user(text: &str) {
+    page::write(Part::User(text.into()))
+}
+fn label(name: &str) {
+    page::write(Part::Label(name.into()))
+}
+fn answer_line(line: &str) -> String {
+    format!("{}{line}", style(LILAC, "│"))
+}
+pub(crate) fn reader_rows(user: bool, text: &str, w: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut md = Renderer::default();
+    for line in text.lines() {
+        if user {
+            let mut out = Lines::new(w.saturating_sub(3));
+            out.add(BODY, &line.replace('\t', "    "));
+            rows.extend(
+                out.finish()
+                    .into_iter()
+                    .map(|s| format!("{} {}", style(MINT, "┃"), style(TYPED, s))),
+            );
+        } else {
+            rows.extend(md.line(line, w).iter().map(|s| answer_line(s)));
+        }
+    }
+    rows.extend(md.end(w).iter().map(|s| answer_line(s)));
+    rows
+}
+pub fn history(messages: &[(bool, String)], name: &str) {
+    for (you, text) in messages {
+        if *you {
+            user(text);
+            continue;
+        }
+        label(name);
+        page::write(Part::Answer(text.lines().map(String::from).collect()))
+    }
+    page::complete()
+}
+/// A line that the user types below the chat, where the terminal itself shows it behind
+/// the prompt. Nothing comes at the end of the input.
+pub fn typed(prompt: &str) -> Result<Option<String>, String> {
+    let told = |e: io::Error| e.to_string();
+    print!("{prompt}");
+    io::stdout().flush().map_err(told)?;
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).map_err(told)? == 0 {
+        if !prompt.is_empty() {
+            println!();
+            keep_text(prompt)
+        }
+        return Ok(None);
+    }
+    keep_text(&format!("{prompt}{}", line.trim_end_matches(['\r', '\n'])));
+    Ok(Some(line))
+}
+/// The row of a plan that is being worked on.
+fn current(plan: &[String]) -> &str {
+    let now = plan.iter().find(|s| s.starts_with("Sürüyor"));
+    now.or(plan.last()).map_or("", String::as_str)
+}
+pub fn warning(message: &str) {
+    print(&[format!(
+        "  {}  {}",
+        style(ROSE, "!"),
+        style(GOLD, crate::model::clean(message))
+    )])
+}
+
+struct Input {
+    _guard: terminal::Guard,
+}
+impl Input {
+    fn open() -> Option<Self> {
+        let guard = terminal::Guard::streaming().ok()?;
+        let _ = io::stdout().write_all(b"\x1b[?2004h");
+        Some(Self { _guard: guard })
+    }
+}
+impl Drop for Input {
+    fn drop(&mut self) {
+        let _ = io::stdout()
+            .write_all(b"\x1b[?2004l")
+            .and_then(|_| io::stdout().flush());
+    }
+}
+pub struct Reply<'a> {
+    pub excerpt: String,
+    pub monitor: Option<&'a huddlemux_core::remote::live::Monitor>,
+    pub hud: &'a mut Hud,
+    screen: Block,
+    rich: bool,
+    partial: String,
+    md: Renderer,
+    since: Instant,
+    painted: Option<Instant>,
+    blank: bool,
+    input: Option<Input>,
+    pub draft: Draft,
+    pub cancelled: bool,
+    batch: String,
+    provider: String,
+    started: bool,
+    w: usize,
+    depth: Depth,
+}
+impl<'a> Reply<'a> {
+    pub fn start(hud: &'a mut Hud, rich: bool, provider: String) -> Self {
+        hud.progress = Progress::new(hud.progress.level);
+        let mut reply = Self {
+            hud,
+            monitor: None,
+            excerpt: String::new(),
+            screen: Block::default(),
+            rich,
+            partial: String::new(),
+            md: Renderer::default(),
+            since: Instant::now(),
+            painted: None,
+            blank: false,
+            input: None,
+            draft: Draft::default(),
+            cancelled: false,
+            batch: String::new(),
+            provider,
+            started: false,
+            w: if rich { cols() } else { 80 },
+            depth: Depth::default(),
+        };
+        reply.refresh();
+        reply
+    }
+    pub fn pause_for_approval(&mut self) -> bool {
+        self.pause();
+        !self.cancelled && !self.draft.in_paste()
+    }
+    fn pause(&mut self) {
+        // What led to the question stands above it.
+        self.rest();
+        self.poll();
+        self.close()
+    }
+    /// Leaves the keys to another reader.
+    fn close(&mut self) {
+        self.flush();
+        self.screen.clear();
+        self.input = None;
+        self.painted = None;
+    }
+    fn poll(&mut self) {
+        self.draft.agent_count = self.hud.progress.agents.rows.len();
+        if self.input.is_some() && !self.draft.poll() {
+            self.cancelled = true
+        }
+    }
+    /// Whether the thoughts and the steps are written between the words of the answer.
+    fn deep(&self) -> bool {
+        self.rich && self.hud.progress.level == Detail::Full
+    }
+    /// Every piece of a thought has to be seen, because only the end of it is kept.
+    fn think(&mut self) {
+        if self.deep() {
+            let p = &self.hud.progress;
+            self.depth.think(&p.summary, p.summary_cut);
+            self.tell()
+        }
+    }
+    /// The answer goes on, so what was said before it is complete.
+    fn rest(&mut self) {
+        if self.deep() {
+            self.think();
+            self.depth.end();
+            self.tell()
+        }
+    }
+    fn tell(&mut self) {
+        for aside in self.depth.take() {
+            self.aside(aside)
+        }
+    }
+    /// Ends the answer so far, with one empty line below it, and writes this after it.
+    fn aside(&mut self, aside: Aside) {
+        if !self.started {
+            self.begin();
+            self.blank = true
+        }
+        if !self.partial.is_empty() {
+            self.commit()
+        }
+        self.commit();
+        let tail = self.md.end(self.w);
+        self.enqueue(tail);
+        self.md = Renderer::default();
+        self.enqueue(aside.rows(self.w));
+        page::aside(aside);
+        self.blank = true
+    }
+    pub fn refresh(&mut self) {
+        self.think();
+        if let Some(m) = self.monitor {
+            m.metrics(self.hud)
+        }
+        if !self.rich && crate::jobs::cancelled() {
+            self.cancelled = true;
+            return;
+        }
+        if !self.rich
+            || self
+                .painted
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(40))
+        {
+            return;
+        }
+        if self.input.is_none() {
+            self.input = Input::open()
+        }
+        self.poll();
+        self.flush();
+        if page::stale()
+            && let Some(md) = page::again(&mut self.screen)
+            && self.started
+        {
+            self.md = md
+        }
+        let (cols, rows) = terminal::size();
+        let (w, h) = (cols.saturating_sub(1).max(1), rows.saturating_sub(1).max(1));
+        self.w = w;
+        let mut live = Vec::new();
+        for line in self.md.preview(&self.partial, w, h) {
+            live.push(answer_line(&line))
+        }
+        let p = &self.hud.progress;
+        let elapsed = self.since.elapsed();
+        let counts = if p.level != Detail::Low && p.tools > 0 {
+            format!(" · {}", p.counts())
+        } else {
+            String::new()
+        };
+        let mark = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            [(elapsed.as_millis() / 120 % 10) as usize];
+        let detail = if w > 78 {
+            format!("  ·  {}  ·  Ctrl+C durdur", p.level.name())
+        } else {
+            String::new()
+        };
+        let status = format!(
+            " {}  {}{}",
+            style(LILAC, mark),
+            style(BOLD, &p.phase),
+            style(
+                DIM,
+                format!("  ·  {} sn{counts}{detail}", elapsed.as_secs())
+            )
+        );
+        let (compose, y, x) = self.draft.lines(w, h);
+        let (mut compose, y) = editor::airy(compose, y, h);
+        // The status and the box below it each stand apart.
+        let gap = usize::from(h >= editor::AIR);
+        let mut info = self.hud.chat_rows(w, h);
+        if h < info.len() + compose.len() + 8 {
+            info.clear()
+        }
+        let free = h.saturating_sub(compose.len() + info.len() + 3 + 2 * gap);
+        let budget = free.saturating_sub(2);
+        let mut progress = if self.draft.folded {
+            vec![]
+        } else if self.deep() {
+            // The rest of it has been written above.
+            let mut rows = crate::progress_view::running(p, w, 2, |id| !self.depth.runs(id));
+            rows.extend(self.depth.live(w));
+            rows
+        } else {
+            p.rows(w, false)
+        };
+        let agents = &p.agents.rows;
+        if self.draft.panel {
+            progress = crate::progress_view::agents(
+                agents,
+                w,
+                budget,
+                self.draft.selection,
+                self.draft.details,
+            )
+        } else {
+            let n = budget
+                .saturating_sub(usize::from(!agents.is_empty()))
+                .min(if h < 23 { 3 } else { 7 });
+            if progress.len() > n {
+                progress.drain(..progress.len() - n);
+            }
+            if !agents.is_empty() && budget > 0 {
+                progress.push(style(
+                    SKY,
+                    clip(
+                        &format!("  {} · Ctrl+B", huddlemux_core::agents::count(agents)),
+                        w,
+                    ),
+                ))
+            }
+        }
+        let skip = live
+            .len()
+            .saturating_sub(free.saturating_sub(progress.len()));
+        live.drain(..skip);
+        live.resize(live.len() + gap, String::new());
+        live.push(clip(&status, w));
+        live.extend(progress);
+        live.resize(live.len() + gap, String::new());
+        live.push(editor::border(w, true));
+        let cursor = live.len() + y;
+        live.append(&mut compose);
+        live.push(rule(w));
+
+        live.extend(info);
+        let _ = self.screen.draw(live, cursor, x, true);
+        self.painted = Some(Instant::now());
+    }
+    fn begin(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.screen.clear();
+        self.painted = None;
+        label(&format!(
+            "{}  ·  {}  ·  {}",
+            self.provider, self.hud.model, self.hud.effort
+        ));
+    }
+    pub fn push(&mut self, s: &str) {
+        let s = safe(s);
+        if self.rich && self.excerpt.len() < 8192 {
+            let mut end = (8192 - self.excerpt.len()).min(s.len());
+            while !s.is_char_boundary(end) {
+                end -= 1
+            }
+            self.excerpt.push_str(&s[..end]);
+        }
+        if !self.rich {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(s.as_bytes()).and_then(|_| stdout.flush());
+            return;
+        }
+        if !s.trim().is_empty() {
+            self.rest();
+            self.begin()
+        }
+        if !self.started {
+            return;
+        }
+        if self.hud.progress.phase != "Yanıt yazılıyor" {
+            self.hud.progress.phase = "Yanıt yazılıyor".into()
+        }
+        for part in s.split_inclusive('\n') {
+            self.partial.push_str(part.trim_end_matches('\n'));
+            if part.ends_with('\n') || self.partial.len() > 8192 {
+                self.commit()
+            }
+        }
+        self.refresh();
+    }
+    fn commit(&mut self) {
+        if self.partial.is_empty() && self.blank && !self.md.in_code() {
+            return;
+        }
+        self.blank = self.partial.is_empty();
+        page::answer(&self.partial);
+        let lines = self.md.line(&self.partial, self.w);
+        self.partial.clear();
+        self.enqueue(lines)
+    }
+    fn enqueue(&mut self, lines: Vec<String>) {
+        if !lines.is_empty() {
+            page::laid(self.w)
+        }
+        for line in lines {
+            let line = answer_line(&line);
+            self.batch.push_str(&clip(&line, self.w));
+            self.batch.push('\n');
+        }
+        if self.batch.len() >= 32 * 1024 {
+            self.flush()
+        }
+    }
+    fn flush(&mut self) {
+        if self.batch.is_empty() {
+            return;
+        }
+        self.screen.clear();
+        let mut out = io::stdout().lock();
+        let _ = out
+            .write_all(self.batch.as_bytes())
+            .and_then(|_| out.flush());
+        self.batch.clear()
+    }
+    pub fn finish(mut self) -> Draft {
+        if self.deep() {
+            self.think();
+            self.depth.finish();
+            self.tell()
+        }
+        if self.rich && !self.partial.is_empty() {
+            self.commit()
+        }
+        let tail = self.md.end(self.w);
+        self.enqueue(tail);
+        page::complete();
+        // The last look at the keys can find the beginning of a paste as well.
+        self.poll();
+        while self.input.is_some() && self.draft.arriving() {
+            std::thread::sleep(Duration::from_millis(2));
+            self.poll()
+        }
+        self.close();
+        let p = &mut self.hud.progress;
+        p.elapsed = Some(self.since.elapsed().as_secs());
+        if !self.rich {
+            let _ = crate::output("");
+        } else if !self.cancelled
+            && p.level != Detail::Low
+            && (p.tools > 0 || !p.summary.is_empty())
+        {
+            // At the highest level all of it stands above already.
+            let told = p.level == Detail::Full;
+            let expanded = !told && p.level >= Detail::High && terminal::size().1 >= 26;
+            let mut rows = if expanded {
+                p.rows(self.w, false)
+            } else {
+                Vec::new()
+            };
+            let count = if p.tools > 0 {
+                format!("{}  ·  ", p.counts())
+            } else {
+                String::new()
+            };
+            let summary = if !told && !expanded && !p.summary.is_empty() {
+                // One line, whatever the summary is made of.
+                format!("  ·  {}", crate::model::clean(&p.summary))
+            } else {
+                String::new()
+            };
+            rows.insert(0, String::new());
+            rows.push(style(
+                DIM,
+                format!(
+                    "  ╰  {count}{} sn  ·  /activity{summary}",
+                    self.since.elapsed().as_secs()
+                ),
+            ));
+            print(&rows);
+        }
+        self.draft
+    }
+}
+
+impl huddlemux_core::stream::Sink for Reply<'_> {
+    fn steering(&mut self, state: huddlemux_core::stream::Steering) {
+        // Claude Code takes directions as well, but not from the terminal.
+        if !self.draft.codex {
+            return;
+        }
+        self.draft.steering(state);
+        if state == huddlemux_core::stream::Steering::Unconfirmed {
+            self.hud.notice = "Yönlendirme doğrulanamadı. Taslağı kontrol et.".into();
+        }
+    }
+    fn take_direction(&mut self) -> Option<String> {
+        self.draft.take_direction()
+    }
+    fn session(&mut self, c: &huddlemux_core::chat::Chat) {
+        if let Some(m) = self.monitor {
+            m.identify(c)
+        }
+    }
+    fn state(&mut self) -> &mut Hud {
+        self.hud
+    }
+    fn push(&mut self, s: &str) {
+        if let Some(m) = self.monitor {
+            m.push(s)
+        }
+        self.push(s)
+    }
+    fn refresh(&mut self) {
+        self.refresh()
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+    fn approve(&mut self, action: &str, detail: &str) -> bool {
+        self.pause_for_approval() && crate::approval::ask(action, detail)
+    }
+    fn event(&mut self, e: huddlemux_core::stream::Event) {
+        use huddlemux_core::stream::Event;
+        if let Some(m) = self.monitor {
+            m.event(&e)
+        }
+        match e {
+            Event::Limits(cards) => self.hud.limits = cards,
+            Event::Agents(agents) => {
+                if let Some(m) = self.monitor {
+                    m.agents(&agents)
+                }
+            }
+            Event::Plan(items) => {
+                let current = current(&items);
+                self.hud.progress.note(current);
+                if self.deep() {
+                    self.think();
+                    self.depth.plan(current);
+                    self.tell()
+                }
+                self.refresh()
+            }
+            Event::Tool(step) if self.deep() => {
+                self.think();
+                self.depth.step(&step);
+                self.tell();
+                self.refresh()
+            }
+            Event::Remark(text) if self.deep() => {
+                self.think();
+                self.depth.remark(&text);
+                self.tell()
+            }
+            Event::History(user, s) => {
+                self.push(&format!("{} · {s}\n", if user { "Sen" } else { "Ajan" }))
+            }
+            Event::Notice(n) | Event::Stop(n) if n != "Tamamlandı" => {
+                self.push(&format!("\n{n}\n"))
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fenced_blocks_and_markdown_keep_text() {
+        let mut md = Markdown::default();
+        assert_eq!(md.line("## **Örnek**", 40)[0].trim(), "◆  Örnek");
+        assert!(md.line("```rust", 60)[0].contains("rust"));
+        assert!(md.line("fn main() { let x = 3; }", 60)[0].contains("fn main()"));
+        md.line("```", 60);
+        assert_eq!(
+            md.line("- `Türkçe` **metin**", 60)[0].trim(),
+            "•  Türkçe metin"
+        );
+        assert!(
+            md.line("界".repeat(30).as_str(), 22)
+                .iter()
+                .all(|l| width(l) <= 22)
+        )
+    }
+    #[test]
+    fn wrapped_words_keep_every_letter_and_their_style() {
+        let text =
+            "Bir **kalın `kod()`**, *eğik\nsöz*. 界界 [ad](https://ornek.dev/uzun_yol) ~~son~~!";
+        let flat = |limit: usize| {
+            let mut out = Lines::new(limit);
+            inline(text, BODY, &mut out);
+            out.end();
+            for line in &out.lines {
+                let wide: usize = line.iter().map(|(_, s)| width(s)).sum();
+                assert!(wide <= limit, "{limit} {line:?}")
+            }
+            let runs = out.lines.into_iter().flatten();
+            runs.flat_map(|(color, s)| {
+                let letters: Vec<_> = s.chars().filter(|c| *c != ' ').collect();
+                letters.into_iter().map(move |c| (c, color.clone()))
+            })
+            .collect::<Vec<_>>()
+        };
+        let wide = flat(500);
+        assert!((2..90).all(|limit| flat(limit) == wide));
+        // The comma does not leave the word it stands behind.
+        let mut out = Lines::new(8);
+        inline("bir **kalın**, son", BODY, &mut out);
+        assert_eq!(out.finish(), ["bir ", "kalın, ", "son"]);
+    }
+    #[test]
+    fn lists_stand_under_each_other() {
+        let mut md = Markdown::default();
+        let rows: Vec<_> = [
+            "- a",
+            "  - b",
+            "    devam",
+            "12. c",
+            "    devam",
+            "son",
+            "---",
+        ]
+        .iter()
+        .flat_map(|s| md.line(s, 30))
+        .collect();
+        assert_eq!(
+            rows[..6],
+            [
+                "  •  a",
+                "    •  b",
+                "       devam",
+                "  12. c",
+                "      devam",
+                "  son"
+            ]
+        );
+        assert_eq!(rows[6].trim(), "─".repeat(27));
+        let deep = md.line(&format!("      - {}", "uzun söz ".repeat(9)), 30);
+        assert!(deep.len() > 1 && deep.iter().all(|l| width(l) < 30));
+        assert!(deep[1].starts_with("           uzun"), "{deep:?}");
+    }
+    #[test]
+    fn only_codex_is_steered_from_the_terminal() {
+        use huddlemux_core::{chat::Chat, connection::Connection, stream::*};
+        for connection in [Connection::Codex, Connection::Claude] {
+            let chat = Chat::at(connection, "/".into(), None).unwrap();
+            let mut hud = Hud::new(&chat, &Default::default());
+            let mut reply = Reply::start(&mut hud, false, chat.provider_name());
+            reply.draft.codex = connection == Connection::Codex;
+            reply.steering(Steering::Unconfirmed);
+            assert_eq!(reply.draft.uncertain(), reply.draft.codex);
+            assert_ne!(reply.hud.notice.is_empty(), reply.draft.codex);
+        }
+    }
+}

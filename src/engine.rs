@@ -1,0 +1,478 @@
+//! Owned by the worker which constructed it. No global cwd, environment or HTTP state.
+use crate::{
+    acp,
+    agents::Roster,
+    api::Api,
+    chat::Chat,
+    chores::Chore,
+    connection::Connection,
+    fork,
+    http::Transport,
+    model::safe_id,
+    picture::{self, Picture},
+    stream::{Event, Sink},
+    subscription::{
+        Backend, Ready, Winding,
+        trace::{self, Past},
+    },
+    system, takeover,
+};
+use std::{env, path::Path, sync::Arc, thread, time::Duration};
+
+/// The user reads why nothing was sent.
+fn told(why: String, out: &mut dyn Sink) -> String {
+    out.event(Event::Notice(why.clone()));
+    why
+}
+
+/// The lock of the session, also when another Ortak still has it and lets go.
+fn claim(c: Connection, id: &str, out: &mut dyn Sink) -> Result<system::Lock, String> {
+    takeover::take(takeover::key(c, id), out, || system::session_lock(c, id))
+}
+
+#[derive(Default)]
+pub struct Engine {
+    subscription: Option<Backend>,
+    /// The connection while a stopped turn comes to its end. Above the lock, because
+    /// the process has to be gone before another one may open the session.
+    winding: Option<Winding>,
+    /// The session of the last connection, and what the next one has to know of it.
+    past: Option<(String, Past)>,
+    /// The chat went on without this connection.
+    outgrown: bool,
+    /// Whoever owns the engine shows what an assistant says by itself between two turns,
+    /// with `listen`.
+    pub heeds: bool,
+    api: Option<Api>,
+    pub local: Option<acp::Client>,
+    /// The connection shares it during a turn. It is given back with the last holder.
+    lock: Option<Arc<system::Lock>>,
+    pub transport: Option<fn() -> Box<dyn Transport>>,
+    /// Another Ortak wants the chat, but something still runs here.
+    busy: Option<system::Lock>,
+    /// It has got the chat.
+    given: bool,
+}
+impl Engine {
+    pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
+        let r = &mut h.progress.agents;
+        if !r.running() && !self.attends() {
+            return false;
+        }
+        if let Some(b) = &mut self.subscription {
+            b.idle(r)
+        } else if self.winding.is_some() {
+            r.stopped();
+            true
+        } else {
+            r.disconnected();
+            true
+        }
+    }
+    /// The chat that nobody else can go on with because of this engine.
+    pub fn holds(&self) -> Option<u64> {
+        if let Some(local) = &self.local {
+            return local.holds();
+        }
+        if let Some(api) = &self.api {
+            return Some(api.key());
+        }
+        self.lock.as_ref().map(|lock| lock.key())
+    }
+    /// To be called now and then between two messages: another Ortak that has a message for
+    /// the chat gets it. `working` when something of the last answer still runs. The next
+    /// message here takes the chat back in the same way.
+    pub fn hand_over(&mut self, working: bool) -> bool {
+        let Some(key) = self.holds().filter(|&key| takeover::wanted(key)) else {
+            self.busy = None;
+            return false;
+        };
+        let winds = self.winding.as_ref().is_some_and(|w| !w.over());
+        if working || winds || self.speaks() || !self.chores().is_empty() {
+            if self.busy.is_none() {
+                self.busy = takeover::busy(key)
+            }
+            return false;
+        }
+        // The process has to be gone before another one may open the session.
+        self.winding = None;
+        drop(self.disconnect());
+        self.local = None;
+        self.api = None;
+        self.lock = None;
+        self.busy = None;
+        self.given = true;
+        true
+    }
+    /// Something can still come before the next message.
+    pub fn attends(&self) -> bool {
+        self.heeds && self.subscription.as_ref().is_some_and(Backend::attends)
+    }
+    /// The assistant has begun to answer without a message. `listen` reads it.
+    pub fn speaks(&self) -> bool {
+        self.subscription.as_ref().is_some_and(Backend::speaks)
+    }
+    /// The commands that run on without the assistant waiting for them.
+    pub fn chores(&self) -> &[Chore] {
+        let conn = self.subscription.as_ref();
+        conn.map_or(&[], |conn| conn.chores.rows())
+    }
+    /// Ends one of them, or a sub-agent of `crew`, by its name.
+    pub fn end(&mut self, id: &str, crew: &Roster) -> Result<(), String> {
+        let conn = self.subscription.as_mut();
+        conn.map_or(Ok(()), |conn| conn.end(id, crew))
+    }
+    /// A turn that the assistant began by itself, as after a command it left running.
+    pub fn listen(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        let Some(conn) = self.subscription.as_mut().filter(|conn| conn.speaks()) else {
+            return Ok(());
+        };
+        out.session(chat);
+        let _busy = self.lock.as_ref().and_then(|l| takeover::busy(l.key()));
+        conn.lock = self.lock.clone();
+        let result = conn.listen(out);
+        conn.reported_diff.clear();
+        conn.lock = None;
+        if let Some(mode) = conn.picked() {
+            chat.mode = mode
+        }
+        if let Some(lock) = &self.lock {
+            let _ = trace::write(lock, conn.trace());
+        }
+        if result.is_ok() {
+            out.event(Event::Stop("Tamamlandı".into()))
+        } else if let Some(conn) = self.disconnect()
+            && out.cancelled()
+        {
+            self.winding = Winding::start(conn, &out.state().progress.agents)
+        }
+        result
+    }
+    pub fn reconfigure(&mut self, chat: &Chat) {
+        if let Some(conn) = &mut self.subscription
+            && !conn.reconfigure(chat)
+        {
+            self.disconnect();
+        }
+    }
+    /// Somebody has gone on with the chat outside of this engine, as in a terminal. An
+    /// assistant reads its log only when it starts, so the next message needs a new one.
+    pub fn outgrow(&mut self) {
+        self.outgrown = true
+    }
+    fn disconnect(&mut self) -> Option<Backend> {
+        let conn = self.subscription.take()?;
+        self.past = conn.id.clone().map(|id| (id, conn.past()));
+        Some(conn)
+    }
+    /// Waits until the turn that the user stopped is over. The message would join it.
+    fn settle(&mut self, chat: &Chat, out: &mut dyn Sink) -> Result<(), String> {
+        let Some(winding) = &self.winding else {
+            return Ok(());
+        };
+        out.state().progress.phase = "Önceki yanıt durduruluyor".into();
+        while !winding.over() {
+            out.refresh();
+            if out.cancelled() {
+                return Err("İstek durduruldu.".into());
+            }
+            thread::sleep(Duration::from_millis(24))
+        }
+        let conn = self.winding.take().and_then(Winding::finish);
+        self.subscription = conn.filter(|conn| conn.id == chat.id);
+        Ok(())
+    }
+    fn connect(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        // What an earlier message has begun ended with the connection before.
+        if out.state().progress.agents.running() {
+            out.state().progress.agents.disconnected();
+            out.agents()
+        }
+        let mut past = match &self.past {
+            Some((id, past)) if chat.id.as_ref() == Some(id) => past.clone(),
+            _ => Past::default(),
+        };
+        // The file counts, but nothing that happens to it makes this window forget.
+        let word = self.lock.as_ref().and_then(|lock| trace::read(lock));
+        past.word = word.or(past.word);
+        if chat.id.is_none() && chat.fork.is_some() && !chat.background {
+            // A copy could bring the mode of the other chat along.
+            past.word = Some(trace::CONFIG.into())
+        }
+        let blind = past.word.is_none();
+        let mut conn = Backend::connect(chat, past, out)?;
+        conn.heeded = self.heeds;
+        // A provider can resolve a stored alias to its canonical thread ID.
+        // Acquire that lock before releasing the alias or sending the first prompt.
+        if let Some(id) = conn.id.as_ref().filter(|s| safe_id(s))
+            && chat.id.as_ref() != Some(id)
+        {
+            let lock = claim(chat.connection, id, out)?;
+            let left = blind && trace::read(&lock).is_some();
+            self.lock = Some(Arc::new(lock));
+            chat.id = Some(id.clone());
+            (chat.source, chat.fork) = (None, None);
+            if left {
+                // Only now is it known that a mode has to be taken back.
+                drop(conn);
+                return self.connect(chat, out);
+            }
+        }
+        self.subscription = Some(conn);
+        Ok(())
+    }
+    /// Opens a connection if there is none, and has it do what the chat asks for.
+    fn ready(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        for _ in 0..2 {
+            if self.subscription.is_none() {
+                self.connect(chat, out)?
+            }
+            let conn = self
+                .subscription
+                .as_mut()
+                .ok_or("Abonelik bağlantısı bulunamadı.")?;
+            match conn.prepare(chat, out) {
+                Ok(Ready::Yes) => return Ok(()),
+                Ok(Ready::Restart) => drop(self.disconnect()),
+                Ok(Ready::No(why)) => {
+                    out.event(Event::Notice(why.clone()));
+                    return Err(why);
+                }
+                Err(why) => {
+                    self.disconnect();
+                    return Err(why);
+                }
+            }
+        }
+        let why =
+            "Asistan bu ayarlarla başlatılamadı. Başka bir mod veya model seçip yeniden gönder.";
+        out.event(Event::Notice(why.into()));
+        Err(why.into())
+    }
+    pub fn open(
+        &mut self,
+        chat: &mut Chat,
+        history: bool,
+        out: &mut dyn Sink,
+    ) -> Result<(), String> {
+        if self.local.is_none() {
+            let (model, effort) = if chat.id.is_none() {
+                (chat.model.clone(), chat.effort.clone())
+            } else {
+                chat.acp_choice.clone()
+            };
+            let client = acp::Client::open(chat, history, out)?;
+            self.local = Some(client);
+            chat.acp_choice = Default::default();
+            if let Some(m) = model {
+                self.configure(chat, "model", &m, out)?
+            }
+            if let Some(e) = effort {
+                self.configure(chat, "effort", &e, out)?
+            }
+        }
+        self.sync(chat);
+        Ok(())
+    }
+    fn sync(&self, chat: &mut Chat) {
+        if let Some(c) = &self.local {
+            let current = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            chat.model = current(&c.settings.model.current);
+            chat.effort = current(&c.settings.effort.current)
+        }
+    }
+    pub fn configure(
+        &mut self,
+        chat: &mut Chat,
+        kind: &str,
+        value: &str,
+        out: &mut dyn Sink,
+    ) -> Result<(), String> {
+        if self.local.is_none() && chat.remote.is_some() && self.given {
+            // Another window had the chat meanwhile.
+            self.open(chat, false, out)?
+        }
+        self.local
+            .as_mut()
+            .ok_or("Önce modelleri yükle.")?
+            .configure(kind, value, out)?;
+        self.sync(chat);
+        Ok(())
+    }
+    pub fn send(
+        &mut self,
+        chat: &mut Chat,
+        base: &Path,
+        text: &str,
+        out: &mut dyn Sink,
+    ) -> Result<(), String> {
+        self.send_with(chat, base, text, &[], out)
+    }
+    /// A message with pictures. What counts are the files as they are now.
+    pub fn send_with(
+        &mut self,
+        chat: &mut Chat,
+        base: &Path,
+        text: &str,
+        pictures: &[Picture],
+        out: &mut dyn Sink,
+    ) -> Result<(), String> {
+        if text.is_empty() || text.len() > 96 * 1024 {
+            return Err("Mesaj sınırı 96 KiB.".into());
+        }
+        let api = chat.connection.api() && !pictures.is_empty();
+        let pictures = &match picture::again(pictures) {
+            Ok(_) if api => {
+                let why = "Doğrudan API sohbetleri yalnızca metin taşır, görsel eklenemez.";
+                return Err(told(why.into(), out));
+            }
+            found => found.map_err(|why| told(why, out))?,
+        };
+        if !chat.cwd.is_absolute() || !chat.cwd.is_dir() {
+            return Err("Proje dizini bulunamadı.".into());
+        }
+        chat.last_diff = None;
+        let p = chat.connection.provider();
+        if chat.connection.profile().is_some() {
+            self.open(chat, false, out)?;
+            out.session(chat);
+            let _busy = self.holds().and_then(takeover::busy);
+            let client = self.local.as_mut().ok_or("ACP bağlantısı yok.")?;
+            if !pictures.is_empty() && !client.caps.pictures {
+                let why = format!("{} görsel kabul etmiyor.", chat.connection.label());
+                return Err(told(why, out));
+            }
+            client.rule(chat.rights().0);
+            let result = client.send(text, pictures, out);
+            if let Some(mode) = client.picked() {
+                chat.mode = mode
+            }
+            self.sync(chat);
+            if result.is_err() {
+                self.local = None
+            }
+            return result;
+        }
+        if chat.connection.api() {
+            if env::var(p.key()).map_or(true, |s| s.is_empty()) {
+                out.event(Event::Failure(crate::failure::Failure::of(
+                    crate::failure::Kind::Login,
+                )));
+                return Err(format!(
+                    "{} tanımlı değil. Abonelik için /sub kullan.",
+                    p.key()
+                ));
+            }
+            if self.api.is_none() {
+                let id = chat.id.as_deref();
+                let open = || match self.transport {
+                    Some(transport) => Api::with_transport(base, id, p, transport()),
+                    None => Api::open(base, id, p),
+                };
+                self.api = Some(match id {
+                    Some(id) => takeover::take(crate::api::key(p, id), out, open)?,
+                    None => open()?,
+                })
+            }
+            let _busy = self.holds().and_then(takeover::busy);
+            let api = self.api.as_mut().ok_or("API bağlantısı bulunamadı.")?;
+            api.journal.effort = chat.effort.clone();
+            if let Some(t) = api.send(chat.model_name(), &chat.cwd, text, out)? {
+                out.state().record(t)
+            }
+            chat.interrupted = false;
+            chat.id = Some(api.journal.id().into());
+            chat.source = Some(
+                base.join("sessions")
+                    .join(format!("{}.jsonl", api.journal.id())),
+            );
+            return Ok(());
+        }
+        self.settle(chat, out)?;
+        if std::mem::take(&mut self.outgrown) {
+            drop(self.disconnect())
+        }
+        if self.lock.is_none()
+            && let Some(id) = &chat.id
+        {
+            self.lock = Some(Arc::new(claim(chat.connection, id, out)?))
+        }
+        let _busy = self.holds().and_then(takeover::busy);
+        self.reconfigure(chat);
+        self.ready(chat, out)?;
+        let conn = self
+            .subscription
+            .as_mut()
+            .ok_or("Abonelik bağlantısı bulunamadı.")?;
+        out.session(chat);
+        let before = (matches!(
+            p,
+            crate::model::Provider::Codex | crate::model::Provider::Claude
+        ) && !chat.background)
+            .then(|| crate::git::opinion::Snapshot::capture(&chat.cwd, "--all").ok())
+            .flatten();
+        if let (Some(lock), Some(word)) = (&self.lock, conn.trace()) {
+            trace::write(lock, Some(word)).map_err(|e| {
+                let why = trace::unsaved("mesajın gönderilmedi", &e);
+                out.event(Event::Notice(why.clone()));
+                why
+            })?
+        }
+        conn.lock = self.lock.clone();
+        conn.reported_diff.clear();
+        let result = conn.send(text, pictures, out);
+        let result = match result {
+            Err(why) if conn.id.is_none() => Err(fork::failed(chat, why, out)),
+            result => result,
+        };
+        if let Some(mode) = conn.picked() {
+            chat.mode = mode
+        }
+        let loose = conn.loose();
+        if result.is_ok() && !conn.reported_diff.is_empty() {
+            chat.last_diff = before.and_then(|b| b.finish(&conn.reported_diff));
+        }
+        conn.reported_diff.clear();
+        let held = conn.lock.take();
+        if let Some(id) = conn.id.as_ref().filter(|id| safe_id(id))
+            && chat.id.as_ref() != Some(id)
+        {
+            (chat.source, chat.fork) = (None, None);
+            chat.id = Some(id.clone());
+            // A new session can have its lock since it was named.
+            self.lock = match held {
+                Some(lock) if self.lock.is_none() => Some(lock),
+                _ => Some(Arc::new(system::session_lock(chat.connection, id)?)),
+            }
+        }
+        if let Some(lock) = self.lock.as_ref().filter(|_| !chat.background) {
+            // A word that stays by mistake only makes the next process careful.
+            let _ = trace::write(lock, conn.trace());
+        }
+        if result.is_ok() {
+            out.event(Event::Stop("Tamamlandı".into()));
+            if loose {
+                // Nobody would see what it still does.
+                self.disconnect();
+            }
+        } else if let Some(conn) = self.disconnect()
+            && out.cancelled()
+            && !chat.background
+        {
+            self.winding = Winding::start(conn, &out.state().progress.agents)
+        }
+        result
+    }
+}
+pub struct Probe(pub crate::hud::Hud);
+impl Probe {
+    pub fn new(chat: &Chat) -> Self {
+        Self(crate::hud::Hud::new(chat, &Default::default()))
+    }
+}
+impl Sink for Probe {
+    fn state(&mut self) -> &mut crate::hud::Hud {
+        &mut self.0
+    }
+    fn push(&mut self, _: &str) {}
+}

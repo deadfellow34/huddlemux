@@ -1,0 +1,344 @@
+//! The bar over a chat: where the chat belongs and what it is called, what
+//! waits elsewhere, and the panels that open around it.
+use crate::lang::text;
+use crate::{
+    app::{App, Msg, Page, Popup},
+    fit,
+    kit::{bare_field, tip},
+    layer::focusable,
+    navigation::{toggle, tool},
+    shortcuts::Do,
+    sidebar::act::{Act, FIELD},
+    theme::{Ink, RADIUS, control, surface, weight},
+    view::{El, cut, glyph, line, small},
+};
+use iced::{
+    Alignment::Center,
+    Color,
+    Length::Fill,
+    Padding,
+    font::Weight,
+    widget::{button, column, container, row, space, tooltip},
+};
+
+pub const HEADER_H: f32 = 52.;
+/// From this width on there is room for words in the field of a name.
+const ROOMY: f32 = 900.;
+const NAME_W: f32 = 560.;
+/// Below this width the bar keeps the title and what needs attention.
+pub const NARROW: f32 = 640.;
+const FLAG_H: f32 = 28.;
+/// Characters of the project name before the title.
+const PROJECT: usize = 22;
+const SHARED: &str = "Seçtiğin sohbetler telefondan izlenebilir\nPaylaşım ayarları";
+const ASKED: &str = "Bir cihaz sohbetlerini görmek istiyor\nİki ekrandaki sayıyı karşılaştır";
+
+/// Something that goes on elsewhere and can be opened with a click.
+pub(crate) fn flag<'a>(sign: &str, words: String, tone: Color, hint: String, msg: Msg) -> El<'a> {
+    let body = row![
+        glyph(sign, tone, 14.),
+        text(words)
+            .size(13)
+            .color(tone)
+            .font(weight(Weight::Medium))
+            .wrapping(text::Wrapping::None)
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .height(Fill);
+    let face = button(body)
+        .padding([0, 10])
+        .height(FLAG_H)
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let fill = tone.scale_alpha(if hot { 0.22 } else { 0.13 });
+            button::Style {
+                background: Some(fill.into()),
+                border: iced::Border::default().rounded(FLAG_H / 2.),
+                ..Default::default()
+            }
+        })
+        .on_press(msg.clone());
+    tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom)
+}
+
+/// Width of a digit in the number beside the branch.
+const DIGIT: f32 = 7.6;
+fn digits(count: usize) -> f32 {
+    count.min(999).to_string().len() as f32
+}
+fn changes<'a>(count: usize, c: Ink) -> El<'a> {
+    text(count.min(999))
+        .size(12.5)
+        .font(weight(Weight::Medium))
+        .color(c.fg)
+        .width(digits(count) * DIGIT)
+        .wrapping(text::Wrapping::None)
+        .into()
+}
+
+impl App {
+    pub fn chat_header(&self, c: Ink) -> El<'_> {
+        let t = self.current();
+        let narrow = self.pane_width() < NARROW;
+        let mut bar = row![].spacing(2).align_y(Center).height(HEADER_H);
+        if self.left_width() == 0. && !self.extra.bar.on {
+            let hint = Do::Sidebar.hint("Sohbetleri göster");
+            bar = bar.push(tool("panel", hint, Msg::ToggleLeft, c))
+        }
+        bar = bar.push(container(self.place(narrow, c)).width(Fill).clip(true));
+        let naming = self.naming.as_ref().is_some_and(|n| n.here);
+        if !naming || !narrow && self.pane_width() >= ROOMY {
+            for flag in self.flags(narrow, c) {
+                bar = bar.push(container(flag).padding(Padding::ZERO.right(6)))
+            }
+        }
+        if !narrow && let Some(open) = self.open_button(self.pane_width() >= ROOMY, c) {
+            bar = bar.push(container(open).padding(Padding::ZERO.right(6)))
+        }
+        if self.has_git() {
+            bar = bar.push(self.changes_button(c))
+        }
+        if !narrow {
+            let hint = Do::Tasks.hint("Görevler");
+            bar = bar.push(toggle("tasks", hint, Msg::Tasks, self.tasks, c))
+        }
+        if !t.welcome() {
+            if !narrow {
+                let tab = self.panel_tab();
+                let hint = tab.hint(tab.title());
+                let open = self.panel_open();
+                bar = bar.push(toggle("aside", hint, Msg::ToggleRight, open, c))
+            }
+            let open = self.popup == Some(Popup::Chat);
+            let msg = Msg::Popup(Some(Popup::Chat));
+            bar = bar.push(toggle("more", "Sohbet menüsü", msg, open, c))
+        }
+        let edge = (!t.welcome()).then(|| line(c));
+        column![bar.padding([0, 12]), edge].into()
+    }
+    /// Leads to the Git page. The number is that of the changed files, once
+    /// somebody has worked here.
+    fn changes_button(&self, c: Ink) -> El<'_> {
+        let hint = Do::Git.hint("Git değişiklikleri");
+        let msg = Msg::Page(Page::Git);
+        let Some(count) = self.changed() else {
+            return tool("branch", hint, msg, c);
+        };
+        let face = row![glyph("branch", c.muted, 16.), changes(count, c)];
+        let face = button(face.spacing(6).align_y(Center).height(Fill))
+            .height(34)
+            .padding([0, 9])
+            .style(|t, s| control(t, s, false))
+            .on_press(msg.clone());
+        tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom)
+    }
+    /// The chat works in a folder that can have a Git page.
+    fn has_git(&self) -> bool {
+        let t = self.current();
+        t.ssh.is_some() || !t.homeless() && !t.free()
+    }
+    /// Files that differ from the last commit, when there are any.
+    pub(crate) fn changed(&self) -> Option<usize> {
+        let count = self.repo()?.changes().len();
+        (count > 0).then_some(count)
+    }
+    /// Room the icons at the end of the bar take, with what is behind them.
+    pub(crate) fn tools_width(&self) -> f32 {
+        let icons = if self.current().welcome() { 2. } else { 4. };
+        let icons = if self.current().free() {
+            icons - 1.
+        } else {
+            icons
+        };
+        let count = self.changed().map_or(0., |n| 6. + digits(n) * DIGIT);
+        12. + icons * 34. + count + (icons - 1.) * 2. + 8.
+    }
+    /// The project and the title. The title turns into a field in its place.
+    fn place(&self, narrow: bool, c: Ink) -> El<'_> {
+        let t = self.current();
+        if t.welcome() {
+            return space().into();
+        }
+        if let Some(naming) = self.naming.as_ref().filter(|n| n.here) {
+            let field = bare_field("Sohbetin adı", &naming.text)
+                .id(FIELD)
+                .padding([5, 8])
+                .on_input(|s| Act::Typed(s).into())
+                .on_submit(Act::Named.into());
+            let hint = (self.pane_width() >= ROOMY).then(|| {
+                container(small("Enter kaydeder, Esc vazgeçer", c.muted))
+                    .padding(Padding::ZERO.right(10))
+            });
+            let field = container(row![field, hint].align_y(Center))
+                .max_width(NAME_W)
+                .style(move |_| surface(c.sunken, c.strong, RADIUS));
+            // A row stretches what fills it past its limit; a container does not.
+            return container(field).width(Fill).into();
+        }
+        let project = self.project_name(t);
+        let project = (!narrow && !project.is_empty()).then(|| {
+            let msg = Msg::from(Act::Folder(t.chat.cwd.clone()));
+            let apart = t.ssh.is_none() && self.is_copy(&t.chat.cwd);
+            let sign = apart.then(|| glyph(crate::apart::SIGN, c.muted, 14.));
+            let name = row![sign, small(cut(&project, PROJECT), c.muted)];
+            let face = button(name.spacing(5).align_y(Center))
+                .padding([6, 7])
+                .style(|t, s| control(t, s, false))
+                .on_press_maybe(t.ssh.is_none().then(|| msg.clone()));
+            let hint = if t.ssh.is_some() {
+                self.ssh_link().map_or(String::new(), |l| l.place())
+            } else {
+                let own = if apart {
+                    "Projenin kendi dalı olan bir kopyasında çalışıyor\n"
+                } else {
+                    ""
+                };
+                format!("{own}{}\nKlasörü göster", t.chat.cwd.display())
+            };
+            let face = if t.ssh.is_none() {
+                focusable(face.into(), msg)
+            } else {
+                face.into()
+            };
+            row![
+                tip(face, hint, tooltip::Position::Bottom),
+                small("/", c.strong)
+            ]
+            .spacing(1)
+            .align_y(Center)
+        });
+        let title = fit::own(&t.title)
+            .size(14.5)
+            .font(weight(Weight::Semibold))
+            .color(c.fg);
+        let title: El = {
+            let msg = Msg::from(Act::NameThis);
+            let face = button(title)
+                .padding([6, 7])
+                .style(|t, s| control(t, s, false))
+                .on_press(msg.clone());
+            let hint = Do::Rename.hint(&format!("{}\nYeniden adlandır", t.title));
+            tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom)
+        };
+        row![project, title].spacing(1).align_y(Center).into()
+    }
+    fn flags(&self, narrow: bool, c: Ink) -> Vec<El<'_>> {
+        let t = self.current();
+        let mut flags = Vec::new();
+        // The sidebar says so itself while it is open.
+        let others = self.tabs.iter().filter(|u| u.id != t.id);
+        let mut waiting = others.filter_map(|u| u.wants().map(|want| (u, want)));
+        if self.left_width() == 0.
+            && let Some((first, want)) = waiting.next()
+        {
+            let more = waiting.count();
+            // The title of the open chat comes before that of another one.
+            // Without its name it must not read as the state of the open chat.
+            let words = match (more, self.pane_width() < ROOMY) {
+                (0, false) => format!("{} {}", cut(&first.title, 24), want.of_chat()),
+                (n, true) => format!("{} sohbet bekliyor", n + 1),
+                (n, false) => format!("{} sohbet seni bekliyor", n + 1),
+            };
+            let sign = if more == 0 { want.sign() } else { "chat" };
+            let (hint, msg) = match more {
+                0 => {
+                    let hint = format!("{} sohbetini aç", first.title);
+                    (hint, Msg::Focus(first.id))
+                }
+                _ => (Do::Waiting.hint("Sıradakine geç"), Msg::Do(Do::Waiting)),
+            };
+            flags.push(flag(sign, words, c.gold, hint, msg))
+        }
+        if let Some(there) = self.there() {
+            let (name, place) = (&there.name, there.place());
+            let hint = format!("{name}, {place}\nBilgisayarı veya projeyi değiştir");
+            let words = match narrow {
+                true => "SSH".to_owned(),
+                false => format!("{} · SSH", cut(&place, 28)),
+            };
+            flags.push(flag("server", words, c.fg, hint, Msg::Projects))
+        }
+        if self.remote.hosted() {
+            let (words, tone, hint) = match (self.remote.live.asked(), narrow) {
+                (true, true) => ("Eşleşme", c.gold, ASKED),
+                (true, _) => ("Eşleşme isteği", c.gold, ASKED),
+                (_, true) => ("Paylaşım", c.success, SHARED),
+                _ => ("Paylaşım açık", c.success, SHARED),
+            };
+            let msg = crate::ssh::page(crate::ssh::Access::Share);
+            flags.push(flag("phone", words.into(), tone, hint.into(), msg))
+        }
+        flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::Doc, testing::Window, worker::Request};
+    use huddlemux_core::connection::Connection;
+    use iced::Size;
+
+    /// Two chats in a window of this width; the second one is open.
+    fn app(width: f32) -> App {
+        let (mut a, _) = App::new();
+        let _ = a.update(Msg::Size(Size::new(width, 700.)));
+        for title in ["Kargo takibi", "Rapor taslağı"] {
+            let t = a.tab();
+            t.chat.cwd = "/projeler/notlar".into();
+            t.title = title.into();
+            t.add_doc(Doc::new(true, "Soru".into()));
+            if title == "Kargo takibi" {
+                let _ = a.update(Msg::New(Connection::Claude));
+            }
+        }
+        a
+    }
+    fn sees(a: &App, what: &str) -> bool {
+        Window::new().texts(a).iter().any(|t| t == what)
+    }
+
+    #[test]
+    fn a_chat_is_named_over_itself_without_opening_the_list() {
+        let mut a = app(900.);
+        a.left = false;
+        let _ = a.update(Act::NameThis.into());
+        assert!(!a.left, "the list opened");
+        assert!(sees(&a, "Enter kaydeder, Esc vazgeçer"));
+        let _ = a.update(Act::Typed("Haftalık rapor".into()).into());
+        let _ = a.update(Act::Named.into());
+        assert!(sees(&a, "Haftalık rapor") && a.naming.is_none());
+        // From the list the field stands in the list.
+        let this = a.this_chat();
+        let _ = a.update(Act::Name(this).into());
+        assert!(a.left);
+    }
+
+    #[test]
+    fn a_waiting_chat_is_announced_only_while_the_list_is_closed() {
+        let mut a = app(1200.);
+        let first = a.tabs[0].id;
+        let ask = Request::new(first, 0, 1, "Bash".into(), r#"{"command":"ls"}"#.into());
+        a.tabs[0].pending.push(ask);
+        let words = "Kargo takibi izin bekliyor";
+        a.left = true;
+        assert!(!sees(&a, words));
+        a.left = false;
+        assert!(sees(&a, words));
+        let _ = a.update(Msg::Focus(first));
+        assert!(!sees(&a, words), "the open chat shows the request itself");
+    }
+
+    #[test]
+    fn a_narrow_bar_moves_its_panels_into_the_menu() {
+        for (width, moved) in [(1000., false), (600., true)] {
+            let mut a = app(width);
+            a.left = false;
+            let _ = a.update(Msg::Popup(Some(Popup::Chat)));
+            assert!(sees(&a, "Yeniden adlandır"));
+            assert_eq!(sees(&a, "Görevler"), moved, "{width}");
+            assert_eq!(sees(&a, "Ayrıntılar"), moved, "{width}");
+        }
+    }
+}

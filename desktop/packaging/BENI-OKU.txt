@@ -1,0 +1,8 @@
+Önce Tümünü ayıkla. Kurmadan açmak için huddlemux-desktop.exe. Kurulum için Kur.cmd.
+
+PowerShell gerektirmeyen kullanıcı kurulumu, onarım veya kaldırma için Huddlemux-Setup-0.18.0-x64.exe kullan.
+Kur.cmd -CliOnly yalnız CLI, Kur.cmd -DesktopOnly yalnız masaüstü kurar.
+Açık Huddlemux pencerelerini ve çalışan görevleri kendin kapat. Ardından yeniden dene.
+Güvenlik ilkesini değiştirme. Tani.cmd tanı için kişisel yollar gösterebilir.
+Günlükler %LOCALAPPDATA%\Huddlemux\Logs dizinine yazılır.
+Yeni terminal açıp huddlemux --version (veya hmux --version) çalıştır. Kaldırma sohbetleri korur.

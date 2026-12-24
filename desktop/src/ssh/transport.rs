@@ -1,0 +1,832 @@
+//! One OpenSSH exec channel. A watchdog owns Child, so Stop also works
+//! while the pipe writer is blocked or SSH is waiting for the server.
+use super::Profile;
+use crate::remote::Channel;
+use huddlemux_core::{
+    remote::bridge::{MAX_FRAME, MAX_REQUEST, VERSION, frame},
+    system,
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufReader, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// So long a command may take to end when there is nothing more to say to it.
+const GRACE: Duration = Duration::from_secs(1);
+const LOST: &str = "SSH bağlantısı kesildi. Son isteğin sonucunu geçmişten doğrula.";
+const VERSION_ERR: &str =
+    "Uzak bilgisayardaki Huddlemux CLI bu sürümle konuşmuyor. Orada güncelleyip yeniden dene.";
+pub type Cancel = Arc<AtomicBool>;
+pub struct Pipe {
+    stop: Cancel,
+    queue: mpsc::SyncSender<Job>,
+}
+type Job = (Value, mpsc::SyncSender<Result<Value, String>>);
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.close()
+    }
+}
+pub(super) fn executable() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let path = {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+        }
+        let mut buf = [0u16; 512];
+        // SAFETY: the output buffer holds the supplied number of UTF-16 units.
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err("Windows sistem dizini bulunamadı.".into());
+        }
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+            .join("OpenSSH")
+            .join("ssh.exe")
+    };
+    #[cfg(not(windows))]
+    let path = PathBuf::from("/usr/bin/ssh");
+    if !system::valid(&path) {
+        return Err("Sistem OpenSSH istemcisi bulunamadı. Windows İsteğe Bağlı Özellikler’den OpenSSH İstemcisi’ni kur.".into());
+    }
+    Ok(path)
+}
+/// What the connection itself writes into every request. Under one of these names a request
+/// would lose what it asks for.
+const OURS: [&str; 3] = ["id", "v", "server"];
+const MISSING: &str = "SSH çalışıyor, ama uzak bilgisayarda Huddlemux CLI bulunamadı. Orada kur ve proje klasöründe huddlemux ssh çalıştır.";
+const SHUT: &str = "SSH çalışıyor, ama oradaki hesap Huddlemux’u başlatmadı. Anahtarın ya da hesabın orada tek bir komutla kısıtlı olabilir.";
+// Never interpolate a host, user, project, environment value or message into a command.
+/// The program as the shell over there finds it, and where the installers put it, in the
+/// words of each kind of shell. Older Ortak installations are also tried for compatibility.
+const NAMED: &str = "huddlemux";
+const LEGACY_NAMED: &str = "ortak";
+const UNIX_USER: &str = r#""$HOME/.local/bin/huddlemux""#;
+const LEGACY_UNIX_USER: &str = r#""$HOME/.local/bin/ortak""#;
+const WINDOWS_CMD: &str = r#""%LOCALAPPDATA%\Programs\Huddlemux CLI\bin\huddlemux.exe""#;
+const WINDOWS_PS: &str = r#"& "$env:LOCALAPPDATA\Programs\Huddlemux CLI\bin\huddlemux.exe""#;
+/// The shell that comes with Git for Windows.
+const WINDOWS_SH: &str = r#""$LOCALAPPDATA/Programs/Huddlemux CLI/bin/huddlemux.exe""#;
+const LEGACY_WINDOWS_CMD: &str = r#""%LOCALAPPDATA%\Programs\Ortak CLI\bin\ortak.exe""#;
+const LEGACY_WINDOWS_PS: &str = r#"& "$env:LOCALAPPDATA\Programs\Ortak CLI\bin\ortak.exe""#;
+const LEGACY_WINDOWS_SH: &str = r#""$LOCALAPPDATA/Programs/Ortak CLI/bin/ortak.exe""#;
+
+/// Why a command over there had no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Fault {
+    /// Words that stay as they are: of the program itself, or of this computer.
+    Told(String),
+    /// OpenSSH did not get there.
+    Way(&'static str),
+    /// No Ortak answered. `tries`: where else it may be.
+    Nobody {
+        reason: &'static str,
+        tries: &'static [&'static str],
+    },
+}
+impl From<String> for Fault {
+    fn from(reason: String) -> Self {
+        Self::Told(reason)
+    }
+}
+impl From<&str> for Fault {
+    fn from(reason: &str) -> Self {
+        Self::Told(reason.into())
+    }
+}
+impl Fault {
+    /// By how the command ended. A shell says what it does not find in the language of its
+    /// computer, so its words decide nothing.
+    pub(super) fn of(code: Option<i32>, err: &[u8]) -> Self {
+        // The name between the words of any language, also in the wide signs of Windows.
+        let text: Vec<u8> = err.iter().filter(|b| **b != 0).copied().collect();
+        let text = text.to_ascii_lowercase();
+        let named = [NAMED, LEGACY_NAMED]
+            .iter()
+            .any(|name| text.windows(name.len()).any(|w| w == name.as_bytes()));
+        let silent = text.trim_ascii().is_empty();
+        let (reason, tries): (_, &[_]) = match code {
+            // OpenSSH itself, or nobody waited for the end.
+            None | Some(255) => return Self::Way(diagnose(err)),
+            _ if refuses(err) => return Self::Told(VERSION_ERR.into()),
+            // No shell ends like this when it finds nothing.
+            Some(0) => (SHUT, &[]),
+            // Every shell of Unix but csh ends with this, and none of Windows.
+            Some(127) => (
+                MISSING,
+                &[
+                    UNIX_USER,
+                    WINDOWS_SH,
+                    LEGACY_NAMED,
+                    LEGACY_UNIX_USER,
+                    LEGACY_WINDOWS_SH,
+                ],
+            ),
+            _ if named || silent => (
+                MISSING,
+                &[
+                    WINDOWS_CMD,
+                    WINDOWS_PS,
+                    UNIX_USER,
+                    LEGACY_NAMED,
+                    LEGACY_WINDOWS_CMD,
+                    LEGACY_WINDOWS_PS,
+                    LEGACY_UNIX_USER,
+                ],
+            ),
+            // Perhaps a key or an account that may only run something else.
+            _ => (
+                SHUT,
+                &[
+                    WINDOWS_CMD,
+                    WINDOWS_PS,
+                    UNIX_USER,
+                    LEGACY_NAMED,
+                    LEGACY_WINDOWS_CMD,
+                    LEGACY_WINDOWS_PS,
+                    LEGACY_UNIX_USER,
+                ],
+            ),
+        };
+        Self::Nobody { reason, tries }
+    }
+    fn words(self) -> String {
+        match self {
+            Self::Told(reason) => reason,
+            Self::Way(reason) | Self::Nobody { reason, .. } => reason.into(),
+        }
+    }
+}
+/// Whether a Huddlemux (or older Ortak) says no in its own words: `huddlemux · …` or
+/// `ortak · …`. The dot is no ASCII in any code page, and what a shell says of the program
+/// has none there.
+fn refuses(err: &[u8]) -> bool {
+    let mut lines = err.split(|b| *b == b'\n').map(<[u8]>::trim_ascii_start);
+    lines.any(|l| {
+        let rest = l
+            .strip_prefix(b"huddlemux ".as_slice())
+            .or_else(|| l.strip_prefix(b"ortak ".as_slice()));
+        rest.is_some_and(|rest| rest.first().is_some_and(|b| !b.is_ascii()))
+    })
+}
+/// Runs a command with the program as the shell finds it and, as long as none has answered,
+/// from the fixed places. `run` gets nothing but our own constants. Says as well whether it
+/// was one of those places.
+pub(super) fn seek<T>(
+    stop: &Cancel,
+    mut run: impl FnMut(&'static str) -> Result<T, Fault>,
+) -> Result<(T, bool), String> {
+    let first = match run(NAMED) {
+        Ok(answer) => return Ok((answer, false)),
+        Err(fault) => fault,
+    };
+    if let Fault::Nobody { tries, .. } = first {
+        for place in tries {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match run(place) {
+                Ok(answer) => return Ok((answer, true)),
+                Err(Fault::Told(reason)) => return Err(reason),
+                // A line for another kind of shell may end in any way.
+                Err(_) => {}
+            }
+        }
+    }
+    Err(first.words())
+}
+/// OpenSSH on its way to this computer, with a fixed line for the shell over there.
+pub(super) fn command(p: &Profile, line: &str) -> Result<Command, String> {
+    let args = arguments(p, line)?;
+    #[cfg(all(test, unix))]
+    let args = super::install::tests::real::own_files(args);
+    let mut cmd = Command::new(executable()?);
+    cmd.args(args)
+        .env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("LC_ALL", "C")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+fn arguments(p: &Profile, line: &str) -> Result<Vec<String>, String> {
+    p.validate()?;
+    let mut args = [
+        "-T",
+        "-F",
+        "none",
+        "-a",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ProxyCommand=none",
+        "-o",
+        "ProxyJump=none",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ServerAliveInterval=8",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-p",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    args.extend([
+        p.port.clone(),
+        "-l".into(),
+        p.user.clone(),
+        p.host.clone(),
+        line.into(),
+    ]);
+    Ok(args)
+}
+impl Profile {
+    /// The same way for a person at a terminal: the program and what it is given. Nothing is
+    /// looser than for Ortak itself, only that the other side has a terminal as well.
+    pub(crate) fn seat(&self, line: &str) -> Result<(PathBuf, Vec<String>), String> {
+        let mut args = arguments(self, line)?;
+        args[0] = "-t".into();
+        Ok((executable()?, args))
+    }
+}
+const CHANGED: &str = "Uzak bilgisayarın kimliği değişti. Bağlantı durduruldu.";
+pub(super) const UNKNOWN: &str =
+    "Uzak bilgisayar henüz tanınmıyor. Kimliğini aşağıdaki adımlarla doğrula, sonra bağlan.";
+const AUTH: &str = "Uzak bilgisayar girişi kabul etmedi. Kullanıcı adı doğruysa anahtarını aşağıdaki adımlarla oraya ekle. Anahtarın parolalıysa ssh-agent çalışıyor olmalı.";
+/// What went wrong, for tests and pictures.
+#[cfg(any(test, feature = "visual-test"))]
+#[derive(Clone, Copy)]
+pub(crate) enum Trouble {
+    Changed,
+    Unknown,
+    Refused,
+    Missing,
+    Outdated,
+}
+#[cfg(any(test, feature = "visual-test"))]
+impl Trouble {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Changed => CHANGED,
+            Self::Unknown => UNKNOWN,
+            Self::Refused => AUTH,
+            Self::Missing => MISSING,
+            Self::Outdated => VERSION_ERR,
+        }
+    }
+}
+pub(super) fn help_step(reason: &str) -> super::Step {
+    match reason {
+        UNKNOWN | CHANGED => super::Step::Verify,
+        AUTH => super::Step::Key,
+        _ => super::Step::Device,
+    }
+}
+pub(super) fn changed(reason: &str) -> bool {
+    reason == CHANGED
+}
+/// It did not accept the key, so whose it is has been checked before.
+pub(super) fn refused(reason: &str) -> bool {
+    reason == AUTH
+}
+/// What went wrong, with the address of the computer it is about.
+pub(super) fn told(reason: &str, address: &str) -> String {
+    match reason.strip_prefix("Uzak bilgisayar ") {
+        Some(rest) => format!("{address} {rest}"),
+        None => reason.to_owned(),
+    }
+}
+/// Nothing went wrong: it is only the first time.
+pub(super) fn unknown(reason: &str) -> bool {
+    reason == UNKNOWN
+}
+/// The program over there does not know what was asked.
+pub(super) fn outdated(reason: &str) -> bool {
+    reason == VERSION_ERR
+}
+/// The key, or the account, runs something else than what is asked for.
+pub(super) fn shut(reason: &str) -> bool {
+    reason == SHUT
+}
+/// There is no Ortak over there.
+pub(super) fn missing(reason: &str) -> bool {
+    reason == MISSING
+}
+/// What OpenSSH itself says. It speaks English, see `command`.
+pub(super) fn diagnose(bytes: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if text.contains("identification has changed") || text.contains("offending ") {
+        CHANGED
+    } else if text.contains("host key verification") || text.contains("known for") {
+        UNKNOWN
+    } else if text.contains("permission denied") || text.contains("publickey") {
+        AUTH
+    } else if text.contains("timed out") {
+        "Uzak bilgisayar yanıt vermedi. Açık ve aynı ağda olduğundan emin ol."
+    } else {
+        "SSH bağlantısı kurulamadı. Adresi, portu ve uzak bilgisayardaki SSH sunucusunu kontrol et."
+    }
+}
+impl Pipe {
+    pub fn connect(p: &Profile, stop: Cancel) -> Result<(Arc<Self>, Value), String> {
+        // Another channel is eligible only before hello, when no Ortak has answered.
+        let open = |program: &str| Self::open(p, stop.clone(), program);
+        let ((pipe, mut hello), placed) = seek(&stop, open)?;
+        if placed {
+            hello["user_install"] = json!(true)
+        }
+        Ok((pipe, hello))
+    }
+    fn open(p: &Profile, cancel: Cancel, program: &str) -> Result<(Arc<Self>, Value), Fault> {
+        Self::over(command(p, &format!("{program} remote stdio"))?, cancel)
+    }
+    fn over(mut cmd: Command, cancel: Cancel) -> Result<(Arc<Self>, Value), Fault> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(LOST.into());
+        }
+        let stop = Cancel::default();
+        let mut child = system::background(cmd.stdin(Stdio::piped()))
+            .spawn()
+            .map_err(|_| "Sistem OpenSSH istemcisi başlatılamadı.")?;
+        let mut stdin = child.stdin.take().ok_or(LOST)?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or(LOST)?);
+        let said = super::once::read(child.stderr.take().ok_or(LOST)?, 8192);
+        let quit = stop.clone();
+        let (tell, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let code = loop {
+                let gone = quit.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.code(),
+                    Ok(None) if !gone => thread::sleep(Duration::from_millis(80)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            };
+            quit.store(true, Ordering::Release);
+            let _ = tell.send(Fault::of(code, &said.join().unwrap_or_default()));
+        });
+        let (queue, rx) = mpsc::sync_channel::<Job>(12);
+        let quit = stop.clone();
+        thread::spawn(move || {
+            let mut nonce = String::new();
+            for (n, (mut request, answer)) in rx.into_iter().enumerate() {
+                if quit.load(Ordering::Acquire) {
+                    break;
+                }
+                let id = n + 1;
+                let response = (|| {
+                    request["id"] = json!(id);
+                    request["v"] = json!(VERSION);
+                    request["server"] = json!(nonce);
+                    let wire = serde_json::to_vec(&request).map_err(|_| LOST)?;
+                    if wire.len() >= MAX_REQUEST {
+                        return Err("SSH isteği boyut sınırını aştı.");
+                    }
+                    stdin
+                        .write_all(&wire)
+                        .and_then(|_| stdin.write_all(b"\n"))
+                        .and_then(|_| stdin.flush())
+                        .map_err(|_| LOST)?;
+                    let line = frame(&mut stdout, MAX_FRAME)
+                        .map_err(|_| VERSION_ERR)?
+                        .ok_or(LOST)?;
+                    let mut v: Value = serde_json::from_slice(&line).map_err(|_| VERSION_ERR)?;
+                    let server = v["server"].as_str().ok_or(VERSION_ERR)?;
+                    if v["v"] != VERSION
+                        || v["seq"] != id
+                        || v["id"] != id
+                        || server.len() != 24
+                        || (!nonce.is_empty() && server != nonce)
+                        || v["key"].as_u64() != Some(request["key"].as_u64().unwrap_or(0))
+                    {
+                        return Err(VERSION_ERR);
+                    }
+                    if nonce.is_empty() {
+                        nonce = server.to_owned()
+                    }
+                    Ok(v.take())
+                })();
+                let failed = response.is_err();
+                let _ = answer.send(response.map_err(String::from));
+                if failed {
+                    break;
+                }
+            }
+            // How the command ends tells what went wrong, so it may end by itself.
+            drop(stdin);
+            let since = Instant::now();
+            while !quit.load(Ordering::Acquire) && since.elapsed() < GRACE {
+                thread::sleep(Duration::from_millis(20))
+            }
+            quit.store(true, Ordering::Release);
+        });
+        let peer = Arc::new(Self { stop, queue });
+        let hello = match peer.exchange(super::ask::hello()) {
+            Ok((_, hello)) => hello,
+            Err(reason) if reason != LOST && !outdated(&reason) => return Err(reason.into()),
+            Err(reason) => {
+                return Err(match ended.recv_timeout(GRACE * 2) {
+                    // It answered with something, but that may have been the shell.
+                    Ok(Fault::Nobody { tries: [], .. }) if reason != LOST => VERSION_ERR.into(),
+                    Ok(fault) => fault,
+                    Err(_) => VERSION_ERR.into(),
+                });
+            }
+        };
+        if !hello["features"].as_array().is_some_and(|a| {
+            ["list", "read", "send", "poll", "cancel"]
+                .iter()
+                .all(|cap| a.iter().any(|v| v == cap))
+        }) || hello["scope"] != "read"
+            || !hello["version"].is_string()
+        {
+            return Err(VERSION_ERR.into());
+        }
+        Ok((peer, hello))
+    }
+    pub fn close(&self) {
+        self.stop.store(true, Ordering::Release)
+    }
+    pub fn closed(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+#[cfg(any(test, feature = "visual-test"))]
+impl Pipe {
+    /// A pipe that ends in this process.
+    pub(super) fn to(
+        mut answer: impl FnMut(Value) -> Result<Value, String> + Send + 'static,
+    ) -> Arc<Self> {
+        let (queue, jobs) = mpsc::sync_channel::<Job>(12);
+        thread::spawn(move || {
+            for (n, (request, reply)) in jobs.into_iter().enumerate() {
+                let reply_with = match answer(request) {
+                    Ok(data) => json!({"seq":n + 1,"data":data}),
+                    Err(e) => json!({"seq":n + 1,"error":e}),
+                };
+                let _ = reply.send(Ok(reply_with));
+            }
+        });
+        let stop = Cancel::default();
+        Arc::new(Self { stop, queue })
+    }
+}
+impl Channel for Pipe {
+    type Input = Value;
+    type Output = (u64, Value);
+    fn exchange(&self, req: Value) -> Result<(u64, Value), String> {
+        debug_assert!(OURS.iter().all(|key| req[key].is_null()), "{req}");
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queue
+            .try_send((req, tx))
+            .map_err(|_| "SSH istek sırası dolu veya bağlantı kapandı.")?;
+        let start = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(res) => {
+                    let mut reply = res?;
+                    if let Some(e) = reply["error"].as_str() {
+                        return Err(huddlemux_core::model::clean(e));
+                    }
+                    return Ok((reply["seq"].as_u64().ok_or(LOST)?, reply["data"].take()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LOST.into()),
+                Err(_) if self.closed() => return Err(LOST.into()),
+                Err(_) if start.elapsed().as_secs() >= 25 => {
+                    self.close();
+                    return Err(
+                        "SSH yanıtı gecikti. Yeniden bağlanıp son durumu kontrol et.".into(),
+                    );
+                }
+                _ => (),
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn controlled_ssh_args() {
+        let mut p = Profile {
+            host: "work.tail.ts.net".into(),
+            user: "tester".into(),
+            name: "Çalışma".into(),
+            ..Default::default()
+        };
+        let args = arguments(&p, "huddlemux remote stdio").unwrap();
+        assert_eq!(args.last().unwrap(), "huddlemux remote stdio");
+        for fixed in [
+            "-T",
+            "StrictHostKeyChecking=yes",
+            "ClearAllForwardings=yes",
+            "BatchMode=yes",
+            "ForwardAgent=no",
+            "ProxyCommand=none",
+            "PermitLocalCommand=no",
+        ] {
+            assert!(args.iter().any(|a| a == fixed))
+        }
+        for invalid in ["-V", "user@office", "a;b", "a\nb", "host -v", "../name", ""] {
+            p.host = invalid.into();
+            assert!(arguments(&p, "huddlemux").is_err())
+        }
+        assert!(diagnose(b"REMOTE HOST IDENTIFICATION HAS CHANGED").contains("değişti"));
+        for (said, words) in [
+            ("Permission denied (publickey)", AUTH),
+            ("Host key verification failed", UNKNOWN),
+            ("REMOTE HOST IDENTIFICATION HAS CHANGED", CHANGED),
+        ] {
+            assert_eq!(Fault::of(Some(255), said.as_bytes()), Fault::Way(words));
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_goes_the_same_strict_way() {
+        let mut p = Profile {
+            host: "work.tail.ts.net".into(),
+            user: "tester".into(),
+            name: "Çalışma".into(),
+            ..Default::default()
+        };
+        let (program, args) = p.seat("sh").unwrap();
+        assert!(program.ends_with("ssh"));
+        let usual = arguments(&p, "sh").unwrap();
+        assert_eq!((args[0].as_str(), usual[0].as_str()), ("-t", "-T"));
+        assert_eq!(args[1..], usual[1..]);
+        p.host = "-oProxyCommand=x".into();
+        assert!(p.seat("sh").is_err());
+    }
+    /// What a shell or a program over there ends with, and what is made of it.
+    fn reason(code: i32, err: &[u8]) -> (String, usize) {
+        let fault = Fault::of(Some(code), err);
+        let tries = match &fault {
+            Fault::Nobody { tries, .. } => tries.len(),
+            _ => 0,
+        };
+        (fault.words(), tries)
+    }
+    #[test]
+    fn a_missing_program_is_known_in_every_language() {
+        for shell in [
+            "bash: line 1: ortak: command not found",
+            "bash: Zeile 1: ortak: Kommando nicht gefunden.",
+            "bash: ligne 1: ortak : commande introuvable",
+            "zsh:1: komut bulunamadı: ortak",
+            "",
+        ] {
+            assert_eq!(
+                reason(127, shell.as_bytes()),
+                (MISSING.into(), 5),
+                "{shell}"
+            );
+        }
+        for shell in [
+            &b"'huddlemux' is not recognized as an internal or external command"[..],
+            b"'ortak' is not recognized as an internal or external command",
+            b"Der Befehl \"huddlemux\" ist entweder falsch geschrieben oder konnte nicht gefunden werden.",
+            // In the code page of a Turkish and of a French Windows.
+            b"'huddlemux' i\x87 ya da d\x98\x9f komut olarak tan\x8dnm\x8dyor.",
+            b"'huddlemux' n'est pas reconnu en tant que commande interne\r\nou externe",
+            b"huddlemux : Die Benennung \"huddlemux\" wurde nicht als Name eines Cmdlet erkannt",
+            b"h\0u\0d\0d\0l\0e\0m\0u\0x\0",
+            b"o\0r\0t\0a\0k\0",
+            b"huddlemux: Command not found.",
+            b"huddlemux: /lib64/libc.so.6: version `GLIBC_2.39' not found (required by huddlemux)",
+            b"  \r\n",
+        ] {
+            assert_eq!(reason(1, shell), (MISSING.into(), 7), "{shell:?}");
+        }
+        // The words of the program itself, whatever the console makes of the dot.
+        for old in [
+            "huddlemux · Paylaşım için etkileşimli terminal gerekli.".as_bytes(),
+            "ortak · Paylaşım için etkileşimli terminal gerekli.".as_bytes(),
+            b"motd\r\nhuddlemux \xfa Bilinmeyen komut",
+            b"motd\r\nortak \xfa Bilinmeyen komut",
+        ] {
+            assert_eq!(reason(1, old), (VERSION_ERR.into(), 0));
+        }
+        // Something else ran. A quiet end is not asked again.
+        assert_eq!(
+            reason(1, b"This service allows sftp only."),
+            (SHUT.into(), 7)
+        );
+        assert_eq!(reason(0, b""), (SHUT.into(), 0));
+    }
+    /// This computer in place of the other one: the line goes to a shell of its own.
+    #[cfg(unix)]
+    fn shell(shell: &str, home: &std::path::Path, line: &str) -> Command {
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", line])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // A login over SSH can be interrupted. Tests that run behind a script cannot, and
+        // tcsh goes round in a circle then when it does not understand a line.
+        unsafe extern "C" {
+            fn signal(number: i32, action: usize) -> usize;
+        }
+        // SAFETY: signal may be called between fork and exec, and 0 is SIG_DFL.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                signal(2, 0);
+                Ok(())
+            })
+        };
+        cmd
+    }
+    #[cfg(unix)]
+    #[test]
+    fn how_a_command_ends_tells_what_went_wrong() {
+        let end = |line: &str| {
+            let cmd = shell("/bin/sh", "/".as_ref(), line);
+            let end = Pipe::over(cmd, Cancel::default());
+            end.map(|_| ()).unwrap_err().words()
+        };
+        let lost = "echo 'Zeile 1: ortak: Kommando nicht gefunden.' >&2; exit 127";
+        assert_eq!(end(lost), MISSING);
+        // The shell greets first, or closes its output before it ends.
+        assert_eq!(end(&format!("echo Willkommen; {lost}")), MISSING);
+        assert_eq!(end(&format!("exec >&-; sleep 0.3; {lost}")), MISSING);
+        assert_eq!(
+            end("echo 'ortak · Bilinmeyen komut' >&2; exit 1"),
+            VERSION_ERR
+        );
+        assert_eq!(
+            end("echo 'Permission denied (publickey)' >&2; exit 255"),
+            AUTH
+        );
+        assert_eq!(end("exit 0"), SHUT);
+        // Something that answers, but not as this window needs it.
+        assert_eq!(end("echo Willkommen; cat > /dev/null"), VERSION_ERR);
+        assert_eq!(
+            end(r#"read a; echo '{"v":0}'; cat > /dev/null"#),
+            VERSION_ERR
+        );
+        // Nobody waits any more.
+        let since = Instant::now();
+        let stop: Cancel = Arc::new(true.into());
+        let cmd = shell("/bin/sh", "/".as_ref(), "exec sleep 30");
+        assert!(Pipe::over(cmd, stop).is_err() && since.elapsed().as_secs() < 5);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_program_outside_the_path_is_found_by_every_shell() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let home = format!("ortak yol-{}", std::process::id());
+        let home = std::env::temp_dir().join(home);
+        let place = home.join(".local/bin/huddlemux");
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let hello = json!({"features":["list","read","send","poll","cancel"],
+            "scope":"read","version":"0.12.0"});
+        let answer = json!({"v":VERSION,"seq":1,"id":1,"key":0,"server":"s".repeat(24),
+            "data":hello});
+        let program = format!("#!/bin/sh\nread a; echo '{answer}'; cat > /dev/null\n");
+        fs::write(&place, program).unwrap();
+        fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).unwrap();
+        // csh ends with 1 when it finds nothing, as the shells of Windows do.
+        for name in ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/tcsh"] {
+            if !std::path::Path::new(name).exists() {
+                continue;
+            }
+            let stop = Cancel::default();
+            let open = |program: &str| {
+                let line = format!("{program} remote stdio");
+                Pipe::over(shell(name, &home, &line), stop.clone())
+            };
+            let ((_, hello), placed) = seek(&stop, open).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(placed && hello["version"] == "0.12.0", "{name}");
+        }
+        fs::remove_file(&place).unwrap();
+        let stop = Cancel::default();
+        let gone = seek(&stop, |program| {
+            let line = format!("{program} remote stdio");
+            Pipe::over(shell("/bin/sh", &home, &line), stop.clone())
+        });
+        assert_eq!(gone.map(|_| ()), Err(MISSING.into()));
+        let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn it_is_looked_for_in_the_fixed_places_until_one_answers() {
+        let nobody = |code| Fault::of(Some(code), b"huddlemux?");
+        let all = [
+            WINDOWS_CMD,
+            WINDOWS_PS,
+            UNIX_USER,
+            LEGACY_NAMED,
+            LEGACY_WINDOWS_CMD,
+            LEGACY_WINDOWS_PS,
+            LEGACY_UNIX_USER,
+        ];
+        let look = |answer: &dyn Fn(&str) -> Result<u8, Fault>, stopped: bool| {
+            let mut asked = Vec::new();
+            let stop: Cancel = Arc::new(stopped.into());
+            let end = seek(&stop, |program| {
+                asked.push(program);
+                answer(program)
+            });
+            (end, asked)
+        };
+        // Where the shell finds it, nothing else is run.
+        assert_eq!(look(&|_| Ok(7), false), (Ok((7, false)), vec![NAMED]));
+        let (end, asked) = look(
+            &|p| {
+                if p == WINDOWS_PS {
+                    Ok(7)
+                } else {
+                    Err(nobody(1))
+                }
+            },
+            false,
+        );
+        assert_eq!(
+            (end, asked),
+            (Ok((7, true)), vec![NAMED, WINDOWS_CMD, WINDOWS_PS])
+        );
+        // Legacy Ortak is still found if Huddlemux is not installed yet.
+        let (end, asked) = look(
+            &|p| {
+                if p == LEGACY_UNIX_USER {
+                    Ok(9)
+                } else {
+                    Err(nobody(127))
+                }
+            },
+            false,
+        );
+        assert_eq!(
+            (end, asked),
+            (
+                Ok((9, true)),
+                vec![NAMED, UNIX_USER, WINDOWS_SH, LEGACY_NAMED, LEGACY_UNIX_USER]
+            )
+        );
+        // Nowhere, even when a line for another shell ends as if the way had broken.
+        let (end, asked) = look(&|p| Err(nobody(if p == NAMED { 1 } else { 255 })), false);
+        assert_eq!((end, &asked[1..]), (Err(MISSING.into()), &all[..]));
+        let (end, asked) = look(&|_| Err(nobody(127)), false);
+        assert_eq!(
+            (end, asked),
+            (
+                Err(MISSING.into()),
+                vec![
+                    NAMED,
+                    UNIX_USER,
+                    WINDOWS_SH,
+                    LEGACY_NAMED,
+                    LEGACY_UNIX_USER,
+                    LEGACY_WINDOWS_SH
+                ]
+            )
+        );
+        // One that is too old lies there.
+        let old = |p: &str| match p {
+            UNIX_USER => Err(Fault::of(
+                Some(1),
+                "huddlemux · Bilinmeyen komut".as_bytes(),
+            )),
+            _ => Err(nobody(127)),
+        };
+        assert_eq!(
+            look(&old, false),
+            (Err(VERSION_ERR.into()), vec![NAMED, UNIX_USER])
+        );
+        // Not after a key was refused, and not when nobody waits any more.
+        let refused = |_: &str| Err(Fault::of(Some(255), b"Permission denied (publickey)"));
+        assert_eq!(look(&refused, false), (Err(AUTH.into()), vec![NAMED]));
+        assert_eq!(
+            look(&|_| Err(nobody(1)), true),
+            (Err(MISSING.into()), vec![NAMED])
+        );
+    }
+}
