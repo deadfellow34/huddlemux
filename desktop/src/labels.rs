@@ -84,11 +84,17 @@ impl App {
             }
             Act::Key(key) => {
                 self.close_popup();
-                self.labels = Some(Labels {
-                    folder: self.notes.folder(&key).unwrap_or_default().into(),
-                    tint: self.notes.tint(&key),
-                    key,
-                });
+                let folder = self
+                    .notes
+                    .folder(&key)
+                    .or_else(|| self.remote_folder(&key))
+                    .unwrap_or_default()
+                    .into();
+                let tint = match self.notes.tint(&key) {
+                    0 => self.remote_tint(&key),
+                    t => t,
+                };
+                self.labels = Some(Labels { folder, tint, key });
                 return operation::focus(FIELD);
             }
             Act::Folder(name) => {
@@ -106,8 +112,9 @@ impl App {
                     return Task::none();
                 };
                 self.notes.file(&l.key, &l.folder, l.tint);
+                let there = self.label_there(&l.key, l.tint, &l.folder);
                 self.arrange();
-                return Task::batch([focus(), self.save_notes()]);
+                return Task::batch([focus(), self.save_notes(), there]);
             }
             Act::Leave => {
                 self.labels = None;

@@ -170,7 +170,7 @@ pub(super) fn row_look(w: &Window, at: i64, now: i64) -> Look {
 pub(super) fn even(w: &Window, now: i64) -> Option<f64> {
     let whole = w.minutes as i64 * 60;
     let left = w.reset? - now;
-    (whole > 0 && (0..=whole).contains(&left)).then(|| left as f64 / whole as f64 * 100.)
+    (whole > 0 && (0..=whole).contains(&left)).then_some(left as f64 / whole as f64 * 100.)
 }
 /// The place of the line on a gauge that has one: [`even`] for a reading that
 /// is as good as new.

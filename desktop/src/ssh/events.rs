@@ -324,6 +324,23 @@ fn metrics(t: &mut Tab, v: &Value, said: &mut Said<'_>) {
         hud.measured = x["at"].as_i64().filter(|&n| n > 0);
         hud.estimated = x["estimated"] == true;
     }
+    if let Some(st) = v.get("stats").filter(|s| s.is_object()) {
+        let total = st["total"].as_u64().unwrap_or(0);
+        if total > 0 {
+            hud.stats = huddlemux_core::index::Stats {
+                tokens: huddlemux_core::model::Tokens {
+                    input: st["in"].as_u64().unwrap_or(0),
+                    output: st["out"].as_u64().unwrap_or(0),
+                    read: st["read"].as_u64().unwrap_or(0),
+                    write: st["write"].as_u64().unwrap_or(0),
+                    total,
+                },
+                usd: st["usd"].as_f64().unwrap_or(0.),
+                unpriced: st["unpriced"] == true,
+                ..Default::default()
+            };
+        }
+    }
     let cards = items(&v["limits"])
         .iter()
         .take(32)
@@ -753,18 +770,46 @@ impl App {
         // A chat that is followed is asked for with each pulse. It waits for the next one.
         let look = self.ssh_look_again();
         let mut queue = Vec::new();
+        let mut reconnect_profile: Option<Profile> = None;
         for t in &mut self.tabs {
             let watched = t.shows_crew(t.turn);
             // The end of the turn is known, so the next one can be told.
             let over = t.open_attempt().is_none();
             let Some(s) = t.ssh.as_mut() else { continue };
-            if s.lost {
+            let closed = self.ssh.links.get(&s.space).is_none_or(|l| l.pipe.closed());
+            if closed {
+                let space = s.space.clone();
+                if !s.lost {
+                    s.lost = true;
+                    t.approval = None;
+                    fail(t, "", true);
+                }
+                if !cfg!(test)
+                    && !self.ssh.testing
+                    && self.ssh.error.is_empty()
+                    && reconnect_profile.is_none()
+                    && let Some(profile) = self.ssh.links.get(&space).map(|l| l.profile.clone())
+                {
+                    let key = profile.id();
+                    let entry = self
+                        .ssh
+                        .auto_retries
+                        .entry(key)
+                        .or_insert((0, Instant::now() - Duration::from_secs(60)));
+                    let backoff = Duration::from_secs(match entry.0 {
+                        0 => 2,
+                        1 => 6,
+                        _ => 15,
+                    });
+                    if entry.0 < 3 && entry.1.elapsed() >= backoff {
+                        entry.0 += 1;
+                        entry.1 = Instant::now();
+                        reconnect_profile = Some(profile);
+                    }
+                }
                 continue;
             }
-            if self.ssh.links.get(&s.space).is_none_or(|l| l.pipe.closed()) {
-                s.lost = true;
-                t.approval = None;
-                fail(t, "", true);
+            if s.lost {
                 continue;
             }
             if s.polling || s.key == 0 || t.loading {
@@ -790,6 +835,13 @@ impl App {
                     wire(Request::Poll(s.key, s.revision, s.offset)),
                 ))
             }
+        }
+        if let Some(profile) = reconnect_profile {
+            let reconnect = self.ssh_test(Some(profile), true);
+            let note = self.toast(Toast::new(
+                "SSH bağlantısı koptu, otomatik yeniden bağlanılıyor…",
+            ));
+            return Task::batch([look, reconnect, note]);
         }
         if self.tasks
             && let Some(s) = &self.current().ssh
@@ -1073,8 +1125,73 @@ impl App {
                 Err(e) => fail(t, &e, false),
             },
             Op::Poll => {
+                let steered_entry = t.followups.steered_id();
                 if let Err(e) = update(t, &v) {
                     fail(t, &e, true)
+                } else {
+                    let accepted_entry = steered_entry.filter(|_| {
+                        t.followups.direction.is_none() && t.followups.steered_id().is_none()
+                    });
+                    if let Some(eid) = accepted_entry {
+                        let session = t.chat.id.clone();
+                        let turn = t.turn;
+                        let version = t
+                            .ssh
+                            .as_ref()
+                            .map(|s| s.queue_version.clone())
+                            .unwrap_or_default();
+                        let drop_far = match session {
+                            Some(session)
+                                if link.queue && link.write && t.followups.pending.is_none() =>
+                            {
+                                t.followups.pending = Some(crate::follow::Action::Remove(eid));
+                                self.ssh_request(
+                                    id,
+                                    Op::Queue,
+                                    json!({
+                                        "op": "queue",
+                                        "change": "remove",
+                                        "entry": eid,
+                                        "version": version,
+                                        "turn": turn,
+                                        "session": session,
+                                        "text": ""
+                                    }),
+                                )
+                            }
+                            _ => Task::none(),
+                        };
+                        let scroll = if active && self.current().follow {
+                            bottom()
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([drop_far, scroll]);
+                    }
+                    if active {
+                        let auto_entry = (self.prefs.direct
+                            && t.steers()
+                            && !t.followups.queue.paused
+                            && t.followups.pending.is_none())
+                        .then(|| {
+                            t.followups
+                                .queue
+                                .rows()
+                                .first()
+                                .filter(|e| t.followups.goes_in(e))
+                                .map(|e| e.id)
+                        })
+                        .flatten();
+                        if let Some(eid) = auto_entry {
+                            let steer_far = self.ssh_follow(crate::follow::Action::Into(eid));
+                            let scroll = if self.current().follow {
+                                bottom()
+                            } else {
+                                Task::none()
+                            };
+                            return Task::batch([steer_far, scroll]);
+                        }
+                    }
                 }
             }
             Op::Watch => watch(t, &v),
@@ -1284,6 +1401,39 @@ impl App {
             return Task::none();
         }
         let id = t.id;
+        if let Action::Into(entry_id) = action {
+            if !link.steer
+                || !t.busy
+                || t.cancelled
+                || !t.followups.can_steer
+                || t.response.is_none()
+            {
+                return self.ssh_unsupported();
+            }
+            let Some(text) = t
+                .followups
+                .queue
+                .rows()
+                .iter()
+                .find(|e| e.id == entry_id && t.followups.goes_in(e))
+                .map(|e| e.text.clone())
+            else {
+                return Task::none();
+            };
+            if let Err(e) = huddlemux_core::queue::validate(&text) {
+                self.tab().error = e;
+                return Task::none();
+            }
+            let serial = s.steer_serial;
+            let t = self.tab();
+            t.on_way(text.clone(), Some(entry_id));
+            t.ssh.as_mut().unwrap().steer_serial += 1;
+            return self.ssh_request(
+                id,
+                Op::Steer,
+                json!({"op":"steer","serial":serial,"text":text}),
+            );
+        }
         if matches!(action, Action::Steer) {
             if !link.steer
                 || !t.busy
@@ -1328,6 +1478,7 @@ impl App {
             ),
             Action::Remove(n) => ("remove", *n, String::new()),
             Action::Earlier(n) => ("up", *n, String::new()),
+            Action::Later(n) => ("down", *n, String::new()),
             Action::Save if f.editing.is_some() => {
                 let (n, c) = f.editing.as_ref().unwrap();
                 ("edit", *n, c.text())

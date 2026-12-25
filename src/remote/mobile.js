@@ -499,3 +499,50 @@ document.addEventListener("visibilitychange", () => document.hidden || hurry())
 addEventListener("popstate", () => room && list())
 // The code must not outlive the page, not even in the memory for "back".
 addEventListener("pagehide", () => logout())
+
+/* Language toggle (TR / EN), initialized from browser locale without writing to storage. */
+const UI_TR = {
+  lead: "Bilgisayarına bağlan",
+  codeLabel: "Paylaşım kodu",
+  enter: "Bağlan",
+  shared: "Sohbetler",
+  exit: "Çıkış",
+  query: "Başlık, proje ya da asistan",
+  older: "Önceki mesajları yükle",
+  draft: "Mesaj yaz…",
+  now: "Şimdi dene",
+}
+const UI_EN = {
+  lead: "Connect to your computer",
+  codeLabel: "Pairing code",
+  enter: "Connect",
+  shared: "Chats",
+  exit: "Sign out",
+  query: "Title, project or assistant",
+  older: "Load older messages",
+  draft: "Write a message…",
+  now: "Try now",
+}
+let uiLang = (navigator.language || "").toLowerCase().startsWith("en") ? "en" : "tr"
+function applyLang(lang) {
+  uiLang = lang === "en" ? "en" : "tr"
+  const t = uiLang === "en" ? UI_EN : UI_TR
+  document.documentElement.lang = uiLang
+  if ($("lead")) $("lead").textContent = t.lead
+  const lbl = document.querySelector('label[for="code"]')
+  if (lbl) lbl.textContent = t.codeLabel
+  if ($("enter")) $("enter").textContent = t.enter
+  if ($("shared")) $("shared").textContent = t.shared
+  if ($("exit")) $("exit").textContent = t.exit
+  if ($("query")) $("query").placeholder = t.query
+  if ($("older")) $("older").textContent = t.older
+  if ($("draft")) $("draft").placeholder = t.draft
+  if ($("now")) $("now").textContent = t.now
+  const nextLabel = uiLang === "en" ? "TR" : "EN"
+  if ($("lang")) $("lang").textContent = nextLabel
+  if ($("lang-gate")) $("lang-gate").textContent = nextLabel
+}
+applyLang(uiLang)
+for (const id of ["lang", "lang-gate"]) {
+  if ($(id)) $(id).onclick = () => applyLang(uiLang === "en" ? "tr" : "en")
+}

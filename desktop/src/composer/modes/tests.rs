@@ -471,3 +471,34 @@ fn full_access_of_an_agent_over_ssh_needs_a_host_that_knows_it() {
         assert_eq!(mode == "full", !old, "{sent:?}");
     }
 }
+
+#[test]
+fn slash_commands_accept_english_and_turkish_arguments() {
+    let (mut a, _) = App::new();
+    a.tab().chat.connection = Connection::Claude;
+    let _ = a.slash("/mode ask first");
+    assert_eq!(a.current().rights.mode, Mode::Ask);
+    let _ = a.slash("/mode edits allowed");
+    assert_eq!(a.current().rights.mode, Mode::Edits);
+    let _ = a.slash("/mode automatic");
+    assert_eq!(a.current().rights.mode, Mode::Auto);
+    let _ = a.slash("/mode default");
+    assert_eq!(a.current().rights.mode, Mode::Provider);
+    let _ = a.slash("/mode full access");
+    assert!(a.asks_full());
+    let _ = a.update(Act::Full(false).into());
+    let _ = a.slash("/effort very high");
+    assert_eq!(a.current().chat.effort.as_deref(), Some("xhigh"));
+    let _ = a.slash("/effort yüksek");
+    assert_eq!(a.current().chat.effort.as_deref(), Some("high"));
+    let _ = a.slash("/effort automatic");
+    assert_eq!(a.current().chat.effort, None);
+    let _ = a.slash("/thinking detailed");
+    assert_eq!(a.prefs.detail, huddlemux_core::progress::Detail::High);
+    let _ = a.slash("/thinking özet");
+    assert_eq!(a.prefs.detail, huddlemux_core::progress::Detail::Medium);
+    let _ = a.slash("/thinking all");
+    assert_eq!(a.prefs.detail, huddlemux_core::progress::Detail::Full);
+    let _ = a.slash("/model automatic");
+    assert_eq!(a.current().chat.model, None);
+}

@@ -49,16 +49,21 @@ pub struct Aide {
 
 /// The log of a sub-agent of this chat, by the name that the assistant gave it.
 pub fn find(index: &Index, chat: &Chat, id: &str) -> Option<PathBuf> {
-    if !safe_id(id) || !chat.connection.subscription() {
+    if !safe_id(id) {
         return None;
     }
     match chat.connection.provider() {
-        Provider::Claude => {
+        Provider::Claude if chat.connection.subscription() => {
             let log = index.transcript(Provider::Claude, chat.id.as_deref()?, &chat.cwd)?;
             beside(&log, id)
         }
-        Provider::Codex => thread(&index.home(Provider::Codex).join("sessions"), id, 0),
-        Provider::Acp(_) => None,
+        Provider::Codex if chat.connection.subscription() => {
+            thread(&index.home(Provider::Codex).join("sessions"), id, 0)
+        }
+        Provider::Acp(crate::connection::Profile::Antigravity) => {
+            crate::chat::antigravity_transcript(id)
+        }
+        _ => None,
     }
 }
 /// Beside the log of a chat of Claude Code. A link is no log here.

@@ -75,11 +75,16 @@ impl Deeds {
         const GONE: &str = "Bu sohbetin kaydı bulunamadı, bu yüzden neyi değiştirdiği bilinmiyor.";
         const LONG: &str =
             "Bu sohbetin kaydı çok uzun, henüz bir kısmı okundu. Yenileyince kaldığı yerden sürer.";
-        let Some(id) = chat
-            .id
-            .as_deref()
-            .filter(|_| chat.connection.subscription())
-        else {
+        let agy = chat.connection
+            == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity);
+        let key = if agy {
+            chat.remote.as_deref().or(chat.id.as_deref())
+        } else {
+            chat.id
+                .as_deref()
+                .filter(|_| chat.connection.subscription())
+        };
+        let Some(id) = key else {
             return Ok(None);
         };
         let mut known = self.0.iter().map(|known| &known.log);
@@ -128,6 +133,15 @@ impl Deeds {
 }
 /// The log that the assistant keeps of a chat.
 pub fn log_of(chat: &Chat) -> Option<PathBuf> {
+    if chat.connection
+        == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity)
+    {
+        return chat.source.clone().filter(|p| p.is_file()).or_else(|| {
+            chat.remote
+                .as_deref()
+                .and_then(crate::chat::antigravity_transcript)
+        });
+    }
     let id = chat.id.as_deref()?;
     let index = Index::new().ok()?;
     index.transcript(chat.connection.provider(), id, &chat.cwd)
@@ -176,6 +190,29 @@ impl Log {
         Ok(())
     }
     fn line(&mut self, line: &str, provider: Provider) {
+        if provider == Provider::Acp(crate::connection::Profile::Antigravity) {
+            if line.len() <= RECORD
+                && line.contains("\"PLANNER_RESPONSE\"")
+                && line.contains("\"tool_calls\"")
+            {
+                let Some(row) = json::parse(line.as_bytes()) else {
+                    return;
+                };
+                let Some(at) = logged(&row) else { return };
+                for call in row["tool_calls"].items() {
+                    let act = agy_call(call);
+                    if self.acts.len() < ACTS && (!act.words.is_empty() || !act.files.is_empty()) {
+                        self.acts.push(Act {
+                            from: at,
+                            to: Some(at),
+                            ran: true,
+                            ..act
+                        });
+                    }
+                }
+            }
+            return;
+        }
         let codex = provider == Provider::Codex;
         let (call, result) = match codex {
             true => ("_call\"", "_call_output\""),
@@ -328,6 +365,40 @@ fn kept(words: &str) -> String {
         end -= 1
     }
     words[..end].to_owned()
+}
+fn agy_unquote(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Some(v) = json::parse(s.as_bytes()) {
+            let inner = v.text();
+            if !inner.is_empty() {
+                return inner.to_owned();
+            }
+        }
+        return s[1..s.len() - 1].to_owned();
+    }
+    s.to_owned()
+}
+fn agy_call(call: &Value<'_>) -> Act {
+    let args = &call["args"];
+    match call["name"].text() {
+        "edit_file" | "write_file" => {
+            let path = agy_unquote(args["Path"].text());
+            let files = (!path.is_empty()).then_some(path).into_iter().collect();
+            Act {
+                files,
+                ..Act::default()
+            }
+        }
+        "run_command" => {
+            let cmd = agy_unquote(args["CommandLine"].text());
+            Act {
+                words: kept(&cmd),
+                ..Act::default()
+            }
+        }
+        _ => Act::default(),
+    }
 }
 fn claude_call(part: &Value<'_>) -> Act {
     let input = &part["input"];

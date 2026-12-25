@@ -31,6 +31,12 @@ pub enum Set {
     Zoom(u16),
     /// Size of the text of messages.
     Font(u16),
+    LineSpacing(u8),
+    Compact(bool),
+    ChatWidth(u8),
+    BypassPolicy(u8),
+    QuotaWarnAt(u8),
+    AutoUpdate(bool),
     Clock(bool),
     /// One of the accent colours; 0 for the one of the theme.
     Accent(u8),
@@ -92,6 +98,8 @@ const GENERAL: &[Read] = &[
     |p| Set::Resume(p.resume),
     |p| Set::Alerts(p.alerts),
     |p| Set::LowQuota(p.warn_low),
+    |p| Set::QuotaWarnAt(p.quota_warn_at),
+    |p| Set::AutoUpdate(p.auto_update),
     |p| Set::Cap(p.cap),
     |p| Set::Awake(p.awake),
     |p| Set::Cheaper(p.cheaper),
@@ -113,6 +121,9 @@ const LOOK: &[Read] = &[
     |p| Set::CodeFace(p.code_face.clone()),
     |p| Set::Zoom(p.zoom),
     |p| Set::Font(p.font),
+    |p| Set::LineSpacing(p.line_spacing),
+    |p| Set::Compact(p.compact),
+    |p| Set::ChatWidth(p.chat_width),
     |p| Set::Clock(p.clock),
     |p| Set::Motion(p.motion),
     |p| Set::Gauges(p.gauges),
@@ -120,6 +131,7 @@ const LOOK: &[Read] = &[
 const CHAT: &[Read] = &[
     |p| Set::Enter(p.enter),
     |p| Set::Direct(p.direct),
+    |p| Set::BypassPolicy(p.bypass_policy),
     |p| Set::Summary(p.summary),
     |p| Set::Detail(p.detail),
     |p| Set::Expand(p.expand),
@@ -193,6 +205,15 @@ impl Prefs {
             Set::CodeFace(name) => self.code_face = name,
             Set::Zoom(percent) => self.zoom = percent,
             Set::Font(size) => self.font = size.clamp(13, 22),
+            Set::LineSpacing(n) => self.line_spacing = n.min(2),
+            Set::Compact(on) => self.compact = on,
+            Set::ChatWidth(n) => self.chat_width = n.min(3),
+            Set::BypassPolicy(n) => self.bypass_policy = n.min(2),
+            Set::QuotaWarnAt(n) => {
+                self.quota_warn_at = if matches!(n, 0 | 75 | 85 | 90) { n } else { 85 };
+                self.warn_low = self.quota_warn_at > 0;
+            }
+            Set::AutoUpdate(on) => self.auto_update = on,
             Set::Clock(on) => self.clock = on,
             Set::Gauges(n) => self.gauges = n.min(2),
             Set::Summary(on) => self.summary = on,
@@ -202,7 +223,14 @@ impl Prefs {
             Set::Steps(on) => self.steps = on,
             Set::Agents(on) => self.subagents = on,
             Set::Thoughts(provider, on) => self.set_provider(provider, on),
-            Set::LowQuota(on) => self.warn_low = on,
+            Set::LowQuota(on) => {
+                self.warn_low = on;
+                if !on {
+                    self.quota_warn_at = 0;
+                } else if self.quota_warn_at == 0 {
+                    self.quota_warn_at = 85;
+                }
+            }
             Set::Cap(cap) => self.cap = cap,
             Set::Motion(on) => self.motion = on,
             Set::Awake(on) => self.awake = on,

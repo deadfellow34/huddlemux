@@ -113,8 +113,17 @@ pub(crate) fn share(docs: &mut [Doc], turns: &[Turn], live: bool) {
 impl Tab {
     /// An assistant whose program keeps a log of the chat.
     fn keeps_book(&self) -> bool {
-        self.chat.connection.subscription()
-            && self.chat.id.as_deref().is_some_and(|id| !id.is_empty())
+        let agy = self.chat.connection
+            == huddlemux_core::connection::Connection::LocalAcp(
+                huddlemux_core::connection::Profile::Antigravity,
+            );
+        (self.chat.connection.subscription() || agy)
+            && self
+                .chat
+                .id
+                .as_deref()
+                .or(self.chat.remote.as_deref())
+                .is_some_and(|id| !id.is_empty())
     }
     fn shares(&mut self) {
         let live = self.live().is_some();

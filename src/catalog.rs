@@ -49,16 +49,63 @@ pub fn join(level: Option<&str>, ultra: bool) -> Option<String> {
         (level, false) => level.map(String::from),
     }
 }
+/// Normalizes an English or Turkish effort level name (case-insensitive) to its canonical key.
+fn canonical_level(word: &str) -> String {
+    let folded: String = word
+        .trim()
+        .replace(['İ', 'I'], "i")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match folded.as_str() {
+        "auto" | "otomatik" | "automatic" | "default" | "varsayilan" | "varsayılan" => {
+            "auto".into()
+        }
+        "none" | "off" | "kapali" | "kapalı" => "none".into(),
+        "minimal" | "lowest" | "en dusuk" | "en düşük" => "minimal".into(),
+        "low" | "dusuk" | "düşük" => "low".into(),
+        "medium" | "orta" => "medium".into(),
+        "high" | "yuksek" | "yüksek" => "high".into(),
+        "xhigh" | "very high" | "cok yuksek" | "çok yüksek" => "xhigh".into(),
+        "max" | "highest" | "en yuksek" | "en yüksek" => "max".into(),
+        "ultra" => "ultra".into(),
+        "persistent" => "persistent".into(),
+        "ultracode" => ULTRACODE.into(),
+        _ => word.trim().to_owned(),
+    }
+}
 /// What typed words make of the choice so far. As in Claude Code, a level leaves
 /// ultracode as it was, and `ultracode` or `ultracode off` leaves the level.
+/// Accepts canonical English keys as well as English and Turkish display names.
 pub fn typed(words: &str, now: Option<&str>) -> Option<String> {
     let (level, ultra) = now.map_or((None, false), parts);
-    match words.split_whitespace().collect::<Vec<_>>()[..] {
-        [ULTRACODE] | [ULTRACODE, "on"] => join(level, true),
-        [ULTRACODE, "off"] => join(level, false),
+    let tokens: Vec<String> = words
+        .split_whitespace()
+        .map(|w| w.replace(['İ', 'I'], "i").to_lowercase())
+        .collect();
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    match refs[..] {
+        [ULTRACODE] | [ULTRACODE, "on" | "acik" | "açık"] => join(level, true),
+        [ULTRACODE, "off" | "kapali" | "kapalı"] => join(level, false),
         _ => {
-            let (level, with) = parts(words);
-            join(level, with || ultra)
+            let trimmed = words.trim();
+            let (raw_level, with) = if let Some(prefix) = trimmed
+                .rsplit_once('+')
+                .filter(|(_, tail)| tail.trim().eq_ignore_ascii_case(ULTRACODE))
+                .map(|(head, _)| head.trim())
+            {
+                (canonical_level(prefix), true)
+            } else {
+                let norm = canonical_level(trimmed);
+                if norm == ULTRACODE {
+                    (String::new(), true)
+                } else {
+                    (norm, false)
+                }
+            };
+            let lvl = (!matches!(raw_level.as_str(), "" | "auto")).then_some(raw_level.as_str());
+            join(lvl, with || ultra)
         }
     }
 }
@@ -495,6 +542,19 @@ mod tests {
             ("auto", both, Some("ultracode")),
             ("auto", Some("high"), None),
             ("ultracode off", Some("ultracode"), None),
+            ("yüksek", None, Some("high")),
+            ("Yüksek", None, Some("high")),
+            ("very high", None, Some("xhigh")),
+            ("çok yüksek", None, Some("xhigh")),
+            ("highest", None, Some("max")),
+            ("en yüksek", None, Some("max")),
+            ("düşük", None, Some("low")),
+            ("orta", None, Some("medium")),
+            ("otomatik", Some("high"), None),
+            ("automatic", Some("high"), None),
+            ("yüksek+ultracode", None, both),
+            ("ultracode kapalı", both, Some("high")),
+            ("ultracode açık", Some("high"), both),
         ] {
             assert_eq!(typed(words, now).as_deref(), then, "{words} {now:?}");
         }

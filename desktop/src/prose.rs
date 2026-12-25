@@ -74,6 +74,7 @@ pub struct Page<'a> {
     c: Ink,
     /// Size of the text, and the width there is for it.
     size: f32,
+    leading: f32,
     width: f32,
     place: Place,
     pub wrap: bool,
@@ -96,6 +97,7 @@ impl<'a> Page<'a> {
         Self {
             c,
             size,
+            leading: LEADING,
             width,
             place,
             wrap: true,
@@ -107,6 +109,11 @@ impl<'a> Page<'a> {
             sought: None,
             drag: None,
         }
+    }
+    /// Sets the prose line height multiplier.
+    pub fn leading(mut self, leading: f32) -> Self {
+        self.leading = leading;
+        self
     }
     /// The number of the first code block.
     pub fn begin(self, block: usize) -> Self {
@@ -180,7 +187,7 @@ impl<'a> Page<'a> {
         container(sign)
             .width(lane)
             .align_x(End)
-            .center_y(self.size * LEADING)
+            .center_y(self.size * self.leading)
             .into()
     }
     fn list(&self, settings: Settings, start: Option<u64>, bullets: &'a [Bullet]) -> El<'a> {
@@ -197,7 +204,7 @@ impl<'a> Page<'a> {
                 (Bullet::Task { .. }, _) => glyph("square", c.muted, self.size - 1.),
                 (_, Some(n)) => text(format!("{}.", n + i as u64))
                     .size(self.size)
-                    .line_height(LEADING)
+                    .line_height(self.leading)
                     .color(c.muted)
                     .into(),
                 _ => glyph("dot", c.muted, self.size - 2.),
@@ -593,7 +600,7 @@ impl<'a> Viewer<'a, Msg, Theme, Renderer> for Page<'a> {
     fn image(&self, settings: Settings, url: &'a Uri, _: &'a str, alt: &Text) -> El<'a> {
         let c = self.c;
         let msg = Msg::CopyLink(url.clone());
-        let (words, here) = self.line(alt, settings.style, self.size - 2., LEADING);
+        let (words, here) = self.line(alt, settings.style, self.size - 2., self.leading);
         let words = led(words.into(), here);
         container(
             row![
@@ -630,7 +637,11 @@ impl<'a> Viewer<'a, Msg, Theme, Renderer> for Page<'a> {
         led(self.part(line.into()), here)
     }
     fn paragraph(&self, settings: Settings, text: &Text) -> El<'a> {
-        let leading = if self.cell.is_some() { 1.45 } else { LEADING };
+        let leading = if self.cell.is_some() {
+            1.45
+        } else {
+            self.leading
+        };
         let (line, here) = self.line(text, settings.style, self.size, leading);
         let line = self.part(line.into());
         let line = match self.cell {

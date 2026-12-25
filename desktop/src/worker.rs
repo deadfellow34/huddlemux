@@ -758,6 +758,13 @@ impl Sink for Gui<'_> {
         if !ask.fits() || self.cancelled() {
             return Some(Answer::Deny);
         }
+        if ask.permission() && !ask.detail.is_empty() {
+            match huddlemux_core::rules::Rules::read().check(&ask.detail) {
+                huddlemux_core::rules::Verdict::Deny => return Some(Answer::Deny),
+                huddlemux_core::rules::Verdict::Allow => return Some(Answer::Allow),
+                huddlemux_core::rules::Verdict::Ask => {}
+            }
+        }
         self.settle();
         self.flush();
         let limit = self.patience();
@@ -779,8 +786,8 @@ impl Sink for Gui<'_> {
     fn ask(&mut self, ask: &Ask, alive: &mut dyn FnMut() -> bool) -> Answer {
         self.serial += 1;
         let key = self.serial;
-        if self.request(key, ask).is_some() {
-            return Answer::Deny;
+        if let Some(answer) = self.request(key, ask) {
+            return answer;
         }
         let mut given = Answer::Deny;
         while !self.cancelled() && alive() {

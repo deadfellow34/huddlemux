@@ -310,6 +310,17 @@ impl Project {
         }
         let op = v["op"].text();
         match op {
+            "rules" => {
+                if v["set"].yes() {
+                    if !self.write {
+                        return Err(READ_ONLY.into());
+                    }
+                    let rules = crate::rules::Rules::from_value(&v["rules"]);
+                    rules.save()?;
+                    return Ok(rules.encode());
+                }
+                return Ok(crate::rules::Rules::read().encode());
+            }
             "usage" => {
                 let days = v["days"]
                     .number::<u32>()
@@ -626,7 +637,7 @@ impl Server {
             let user =
                 std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
             return Ok(format!(
-                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
+                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 quote(&clean(&user)),
@@ -634,6 +645,7 @@ impl Server {
                 worker::MODES,
                 crate::mode::AGENTS,
                 crate::marks::FEATURE,
+                crate::rules::FEATURE,
                 crate::jobs::shells::FEATURE,
                 persona::FEATURE,
                 crate::takeover::FEATURE,

@@ -403,7 +403,15 @@ impl Board {
             return Err(GONE.into());
         }
         // One that began here is not in the list yet.
-        let begun = || log_of(&chat).filter(|_| chat.remote.is_none());
+        let begun = || {
+            if chat.connection
+                == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity)
+                && let Some(id) = chat.remote.as_deref()
+            {
+                return crate::chat::antigravity_transcript(id);
+            }
+            log_of(&chat).filter(|_| chat.remote.is_none())
+        };
         let Some(file) = chat.source.clone().or_else(begun) else {
             if chat.connection.profile().is_none() || chat.id.is_none() {
                 return Ok(None);

@@ -17,7 +17,7 @@ use crate::{
 use iced::{
     Alignment::Center,
     Border, Color, Task,
-    widget::{Row, button, column, container, row, space, tooltip},
+    widget::{Row, button, column, container, row, slider, space, tooltip},
 };
 
 /// A colour to choose.
@@ -41,6 +41,12 @@ pub enum Part {
 #[derive(Clone, Debug)]
 pub enum Act {
     Typed(bool, Part, String),
+    /// Toggle the visual swatch + RGB picker for this colour slot.
+    TogglePicker(bool, Part),
+    /// Pick a colour directly from the visual palette.
+    Pick(bool, Part, u32),
+    /// Adjust one RGB channel (0=R, 1=G, 2=B) via slider.
+    Channel(bool, Part, u8, u8),
     /// What was typed is done.
     Done,
     Copy(bool),
@@ -54,6 +60,13 @@ impl From<Act> for Msg {
 }
 /// What stands in a field while it is written in.
 pub type Typed = Option<(bool, Part, String)>;
+/// Which colour slot currently has its visual picker expanded.
+pub type Picker = Option<(bool, Part)>;
+
+const PALETTE: [u32; 18] = [
+    0x121316, 0x18181b, 0x1e222a, 0x262936, 0xf8f9fa, 0xf4f1ea, 0xef4444, 0xf97316, 0xeab308,
+    0x22c55e, 0x14b8a6, 0x0ea5e9, 0x3b82f6, 0x6366f1, 0x8b5cf6, 0xec4899, 0xe5e7eb, 0x9ca3af,
+];
 
 fn names(dark: bool) -> impl Iterator<Item = (String, Set)> {
     let own = (1..THEMES.len() as u8).filter(move |id| crate::theme::is_dark(*id) == dark);
@@ -109,8 +122,11 @@ impl App {
         };
         let tones = [
             Some(self.accents(dark, c)),
+            self.picker_row(dark, Part::Accent, c),
             Some(self.tone_row(dark, Part::Ground, c)),
+            self.picker_row(dark, Part::Ground, c),
             Some(self.tone_row(dark, Part::Text, c)),
+            self.picker_row(dark, Part::Text, c),
         ];
         column![group("Görsel stil", rows, c), group(own, tones, c)]
             .spacing(22)
@@ -211,13 +227,153 @@ impl App {
             .font(crate::theme::mono())
             .on_input(move |s| Act::Typed(dark, part, s).into())
             .on_submit(Act::Done.into());
-        row![swatch(tone, c.strong), line]
+        let toggle = Msg::from(Act::TogglePicker(dark, part));
+        let open = self.extra.picker == Some((dark, part));
+        let pick_btn = button(swatch(tone, if open { c.mint } else { c.strong }))
+            .padding(AROUND)
+            .on_press(toggle.clone())
+            .style(move |_, status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                let edge = if open {
+                    c.mint
+                } else if hot {
+                    c.strong
+                } else {
+                    Color::TRANSPARENT
+                };
+                button::Style {
+                    background: None,
+                    border: Border::default().rounded(DOT).width(2).color(edge),
+                    ..Default::default()
+                }
+            });
+        let pick_btn = tip(
+            focusable(pick_btn.into(), toggle),
+            "Renk seçici",
+            tooltip::Position::Top,
+        );
+        row![pick_btn, line].spacing(8).align_y(Center).into()
+    }
+    fn picker_row(&self, dark: bool, part: Part, c: Ink) -> Option<El<'_>> {
+        if self.extra.picker != Some((dark, part)) {
+            return None;
+        }
+        let ink = self.prefs.ink(dark);
+        let tone = match part {
+            Part::Accent => ink.mint,
+            Part::Ground => ink.bg,
+            Part::Text => ink.fg,
+        };
+        let num = paint::number(tone);
+        let (r, g, b) = (
+            ((num >> 16) & 0xff) as u8,
+            ((num >> 8) & 0xff) as u8,
+            (num & 0xff) as u8,
+        );
+        let swatches = PALETTE.iter().map(|&hex| {
+            let color = Color::from_rgb8(
+                ((hex >> 16) & 0xff) as u8,
+                ((hex >> 8) & 0xff) as u8,
+                (hex & 0xff) as u8,
+            );
+            let chosen = hex == num;
+            let msg = Msg::from(Act::Pick(dark, part, hex));
+            let dot = button(swatch(color, c.edge))
+                .padding(2)
+                .on_press(msg.clone())
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    let edge = if chosen {
+                        c.fg
+                    } else if hot {
+                        c.strong
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    button::Style {
+                        background: None,
+                        border: Border::default().rounded(DOT).width(2).color(edge),
+                        ..Default::default()
+                    }
+                });
+            focusable(dot.into(), msg)
+        });
+        let grid = Row::with_children(swatches)
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6);
+        let channel = |label: &'static str, idx: u8, val: u8| {
+            row![
+                container(small(label, c.muted)).width(16),
+                slider(0..=255, val, move |v| Act::Channel(dark, part, idx, v)
+                    .into())
+                .width(220),
+                container(small(format!("{val:3}"), c.muted)).width(32),
+            ]
             .spacing(8)
             .align_y(Center)
-            .into()
+        };
+        let ratio = contrast_ratio(ink.bg, ink.fg);
+        let grade = if ratio >= 7.0 {
+            "AAA"
+        } else if ratio >= 4.5 {
+            "AA"
+        } else {
+            "Düşük"
+        };
+        let badge = small(
+            format!("Kontrast {ratio:.1}:1 · {grade}"),
+            if ratio >= 4.5 { c.mint } else { c.gold },
+        );
+        let body = column![
+            grid,
+            channel("R", 0, r),
+            channel("G", 1, g),
+            channel("B", 2, b),
+            badge,
+        ]
+        .spacing(8);
+        Some(
+            container(body)
+                .padding([10, 12])
+                .style(move |_| surface(c.sunken, c.edge, 10.))
+                .into(),
+        )
     }
     pub(crate) fn colors_act(&mut self, act: Act) -> Task<Msg> {
         match act {
+            Act::TogglePicker(dark, part) => {
+                self.extra.picker = if self.extra.picker == Some((dark, part)) {
+                    None
+                } else {
+                    Some((dark, part))
+                };
+                Task::none()
+            }
+            Act::Pick(dark, part, tone) => {
+                self.extra.typed = None;
+                self.tone(dark, part, tone)
+            }
+            Act::Channel(dark, part, idx, val) => {
+                let ink = self.prefs.ink(dark);
+                let tone = match part {
+                    Part::Accent => ink.mint,
+                    Part::Ground => ink.bg,
+                    Part::Text => ink.fg,
+                };
+                let num = paint::number(tone);
+                let mut r = ((num >> 16) & 0xff) as u8;
+                let mut g = ((num >> 8) & 0xff) as u8;
+                let mut b = (num & 0xff) as u8;
+                match idx {
+                    0 => r = val,
+                    1 => g = val,
+                    _ => b = val,
+                }
+                let next = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                self.extra.typed = None;
+                self.tone(dark, part, next)
+            }
             Act::Typed(dark, part, text) => {
                 let text: String = text.chars().take(9).collect();
                 let tone = paint::read(&text).filter(|_| text.trim_start_matches('#').len() == 6);
@@ -265,6 +421,21 @@ fn swatch<'a>(tone: Color, edge: Color) -> El<'a> {
     container(space().width(DOT).height(DOT))
         .style(move |_| surface(tone, edge, DOT / 2.))
         .into()
+}
+fn rel_lum(c: Color) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (rel_lum(a), rel_lum(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 fn mode_card<'a>(name: &'a str, drawn: El<'a>, chosen: bool, set: Set, c: Ink) -> El<'a> {
     let msg: Msg = set.into();

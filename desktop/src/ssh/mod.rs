@@ -330,6 +330,8 @@ pub struct State {
     /// The projects in which the user has allowed writing. A new connection to one of them
     /// begins with that again, as long as this window is open.
     granted: HashSet<String>,
+    /// Automatic reconnect attempts and last try timestamp per SSH space.
+    pub(crate) auto_retries: HashMap<String, (u8, Instant)>,
     pub(crate) folders: folders::Folders,
     install: install::Install,
     fetching: Option<fetch::Fetching>,
@@ -750,10 +752,11 @@ impl App {
             Ui::Called(projects) => return self.ssh_called(projects),
             Ui::Comes(projects, turn, list) => return self.ssh_comes(projects, turn, list),
             Ui::Reconnect => {
-                let Some(link) = self.ssh_link() else {
+                let Some(profile) = self.ssh_link().map(|l| l.profile.clone()) else {
                     return Task::none();
                 };
-                return self.ssh_test(Some(link.profile.clone()), true);
+                self.ssh.auto_retries.remove(&profile.id());
+                return self.ssh_test(Some(profile), true);
             }
             Ui::Tested(g, result) if g == state.generation => {
                 state.testing = false;
@@ -853,6 +856,7 @@ impl App {
                 }
                 let save = Task::batch([save, self.ssh_leave(&space)]);
                 let state = &mut self.ssh;
+                state.auto_retries.remove(&profile.id());
                 let rows = items(&data["list"]["sessions"]).to_vec();
                 state.links.insert(
                     space.clone(),
@@ -1027,6 +1031,7 @@ impl App {
             frees: knows(huddlemux_core::mode::AGENTS),
             ..Default::default()
         });
+        self.apply_bypass_policy(&mut tab);
         self.tabs.push(tab);
         if self.is_far() {
             // The empty chat that every start brings is not needed any more.
@@ -1084,5 +1089,10 @@ impl App {
         }
         let id = self.ssh_tab(&space, c, None);
         self.update(Msg::Focus(id))
+    }
+    /// Last measured SSH round-trip time in milliseconds for the active tab, if any.
+    pub(crate) fn ssh_latency_ms(&self) -> Option<u32> {
+        let space = &self.current().ssh.as_ref()?.space;
+        self.ssh.links.get(space)?.pipe.latency_ms()
     }
 }

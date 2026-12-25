@@ -262,9 +262,22 @@ impl App {
     /// What a typed `/effort` picks.
     pub(crate) fn effort_typed(&self, words: &str) -> String {
         let t = self.current();
+        if t.chat.connection.profile().is_some() {
+            let q = crate::seek::plain(words);
+            let canonical = huddlemux_core::catalog::typed(words, None).unwrap_or_default();
+            let found = t.options.effort.items.iter().find(|(id, title)| {
+                crate::seek::plain(id) == q
+                    || crate::seek::plain(title) == q
+                    || crate::seek::plain(&crate::lang::say(title)) == q
+                    || (!canonical.is_empty()
+                        && (id.eq_ignore_ascii_case(&canonical)
+                            || title.eq_ignore_ascii_case(&canonical)))
+            });
+            return found.map_or_else(|| words.into(), |(id, _)| id.clone());
+        }
         // An older SSH host takes a level or ultracode, and an agent has words of its own.
-        if t.chat.connection.profile().is_some() || t.ssh.is_some() && !self.ssh_takes_both() {
-            return words.into();
+        if t.ssh.is_some() && !self.ssh_takes_both() {
+            return huddlemux_core::catalog::typed(words, None).unwrap_or_else(|| "auto".into());
         }
         let now = t.next_chat().effort;
         huddlemux_core::catalog::typed(words, now.as_deref()).unwrap_or_else(|| "auto".into())

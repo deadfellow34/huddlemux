@@ -326,6 +326,7 @@ impl App {
             _ => None,
         };
         page.begin(first_block(n))
+            .leading(self.prefs.leading())
             .seek(self.sought(i, n))
             .marked(&self.marking, (d.key, n))
             .view(d.pieces[n].content.items())
@@ -378,6 +379,7 @@ impl App {
         let size = (self.prefs.font as f32 - 1.).max(12.);
         let room = self.chat_width() - 18.;
         let words = Page::new(c.quiet(), size, room, Place::Chat(i), d)
+            .leading(self.prefs.leading())
             .begin(first_block(n))
             .seek(self.sought(i, n))
             .marked(&self.marking, (d.key, n))

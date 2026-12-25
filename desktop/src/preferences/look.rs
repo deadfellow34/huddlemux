@@ -34,6 +34,14 @@ impl App {
             .then(|| press("Sıfırla", Look::Outline, Some(Set::Font(first).into())));
         let gauges = [(0, "Geniş"), (1, "Dar"), (2, "Gizli")]
             .map(|(n, title)| (title, p.gauges == n, Set::Gauges(n).into()));
+        let spacing = [(0, "Sıkı"), (1, "Normal"), (2, "Rahat")]
+            .map(|(n, title)| (title, p.line_spacing == n, Set::LineSpacing(n).into()));
+        let density = [
+            ("Rahat", !p.compact, Set::Compact(false).into()),
+            ("Kompakt", p.compact, Set::Compact(true).into()),
+        ];
+        let widths = [(0, "Dar"), (1, "Normal"), (2, "Geniş"), (3, "Tam")]
+            .map(|(n, title)| (title, p.chat_width == n, Set::ChatWidth(n).into()));
         let sizes = [
             Some(setting(
                 "Arayüz boyutu",
@@ -45,6 +53,24 @@ impl App {
                 "Mesaj yazısı",
                 "Yalnızca sohbetteki yazıyı ve mesaj kutusunu değiştirir.",
                 row![normal, font].spacing(10).align_y(Center),
+                c,
+            )),
+            Some(setting(
+                "Satır aralığı",
+                "Mesaj ve kod bloklarındaki satır yüksekliği.",
+                segmented(spacing, c),
+                c,
+            )),
+            Some(setting(
+                "Mesaj yoğunluğu",
+                "Sohbet içindeki mesajlar arasındaki dikey boşluk.",
+                segmented(density, c),
+                c,
+            )),
+            Some(setting(
+                "Sohbet genişliği",
+                "Geniş ekranlarda okuma sütununun en fazla genişliği.",
+                segmented(widths, c),
                 c,
             )),
         ];

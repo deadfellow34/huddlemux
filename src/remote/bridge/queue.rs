@@ -114,6 +114,7 @@ pub(super) fn transact(
             }
             "remove" => q.remove(key),
             "up" => q.earlier(key),
+            "down" => q.later(key),
             _ => return Err(BAD.into()),
         }
     }

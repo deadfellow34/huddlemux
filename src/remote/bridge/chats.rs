@@ -84,6 +84,11 @@ pub(super) fn mark(v: &Value<'_>) -> Result<String, String> {
         let at = if v["away"].yes() { time::now() } else { 0 };
         marks::set(connection, session, Change::Away(at))?
     }
+    if v["tint"].exists() || v["folder"].exists() {
+        let tint = v["tint"].number::<u8>().unwrap_or(0).min(6);
+        let folder = v["folder"].text().to_owned();
+        marks::set(connection, session, Change::Label { tint, folder })?
+    }
     Ok("{}".into())
 }
 /// `lively` tells how the logs end that were written to lately: a chat is known to run,
@@ -119,8 +124,18 @@ fn encode(
             .find(|l| Some(&l.path) == chat.source.as_ref());
         let end = end.map(|l| l.end).unwrap_or_default();
         let answered = end.answered.map_or("null".into(), |at| at.to_string());
+        let tint_part = if mark.tint > 0 {
+            format!(r#","tint":{}"#, mark.tint)
+        } else {
+            String::new()
+        };
+        let folder_part = if !mark.folder.is_empty() {
+            format!(r#","folder":{}"#, quote(&mark.folder))
+        } else {
+            String::new()
+        };
         rows.push(format!(
-            r#"{{"project":{},"title":{},"provider":{},"session":{},"model":{},"last":{},"terminal":{terminal},"runs":{},"answered":{answered}{}{}}}"#,
+            r#"{{"project":{},"title":{},"provider":{},"session":{},"model":{},"last":{},"terminal":{terminal},"runs":{},"answered":{answered}{}{}{}{}}}"#,
             quote(&roots[i].id),
             quote(&label(&report, s, &chat)),
             quote(chat.connection.provider().bin()),
@@ -129,7 +144,9 @@ fn encode(
             s.last,
             end.runs,
             if mark.pin { r#","pin":true"# } else { "" },
-            if mark.away > 0 { r#","away":true"# } else { "" }
+            if mark.away > 0 { r#","away":true"# } else { "" },
+            tint_part,
+            folder_part
         ))
     }
     let roots: Vec<_> = roots.iter().map(Root::encode).collect();

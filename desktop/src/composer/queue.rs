@@ -51,13 +51,14 @@ fn line<'a>(text: &str, c: Ink) -> El<'a> {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
     fit(words).size(13.).color(c.fg).width(Fill).into()
 }
-/// What can be done with a waiting message. `later`: others come before it. `steers`: the
-/// answer that runs takes it.
-fn tools<'a>(id: u64, later: bool, steers: bool, c: Ink) -> El<'a> {
+/// What can be done with a waiting message. `up`: others come before it. `down`: others come
+/// after it. `steers`: the answer that runs takes it.
+fn tools<'a>(id: u64, up: bool, down: bool, steers: bool, c: Ink) -> El<'a> {
     let tool = |sign, hint, action| small_tool(sign, hint, Msg::Queue(action), false, c);
     row![
         steers.then(|| tool("push", "Çalışan yanıta ilet", Action::Into(id))),
-        later.then(|| tool("rise", "Öne al", Action::Earlier(id))),
+        up.then(|| tool("rise", "Öne al", Action::Earlier(id))),
+        down.then(|| tool("down", "Sona al", Action::Later(id))),
         tool("rename", "Düzenle", Action::Edit(id)),
         tool("close", "Sıradan çıkar", Action::Remove(id)),
     ]
@@ -98,7 +99,7 @@ impl App {
             return sent.map(|line| drawer(line, c));
         }
         let remote = t.ssh.is_some();
-        let steers = !remote && t.steers();
+        let steers = t.steers();
         let count = if rows.len() == 1 {
             "Sırada 1 mesaj".to_owned()
         } else {
@@ -164,7 +165,13 @@ impl App {
             for (i, entry) in rows.iter().enumerate() {
                 let end = match f.goes(entry.id) {
                     true => on_way(c),
-                    false => tools(entry.id, i > 0, steers && f.goes_in(entry), c),
+                    false => tools(
+                        entry.id,
+                        i > 0,
+                        i + 1 < rows.len(),
+                        steers && f.goes_in(entry),
+                        c,
+                    ),
                 };
                 let line = row![
                     container(small((i + 1).to_string(), c.muted)).width(14),

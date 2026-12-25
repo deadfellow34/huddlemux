@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -29,6 +29,14 @@ pub type Cancel = Arc<AtomicBool>;
 pub struct Pipe {
     stop: Cancel,
     queue: mpsc::SyncSender<Job>,
+    /// Last measured round-trip time in milliseconds (`u32::MAX` = not measured yet).
+    latency_ms: AtomicU32,
+}
+impl Pipe {
+    pub fn latency_ms(&self) -> Option<u32> {
+        let v = self.latency_ms.load(Ordering::Relaxed);
+        (v != u32::MAX).then_some(v)
+    }
 }
 type Job = (Value, mpsc::SyncSender<Result<Value, String>>);
 impl Drop for Pipe {
@@ -447,7 +455,11 @@ impl Pipe {
             }
             quit.store(true, Ordering::Release);
         });
-        let peer = Arc::new(Self { stop, queue });
+        let peer = Arc::new(Self {
+            stop,
+            queue,
+            latency_ms: AtomicU32::new(u32::MAX),
+        });
         let hello = match peer.exchange(super::ask::hello()) {
             Ok((_, hello)) => hello,
             Err(reason) if reason != LOST && !outdated(&reason) => return Err(reason.into()),
@@ -495,7 +507,11 @@ impl Pipe {
             }
         });
         let stop = Cancel::default();
-        Arc::new(Self { stop, queue })
+        Arc::new(Self {
+            stop,
+            queue,
+            latency_ms: AtomicU32::new(u32::MAX),
+        })
     }
 }
 impl Channel for Pipe {
@@ -511,6 +527,8 @@ impl Channel for Pipe {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(res) => {
+                    let ms = start.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32;
+                    self.latency_ms.store(ms, Ordering::Relaxed);
                     let mut reply = res?;
                     if let Some(e) = reply["error"].as_str() {
                         return Err(huddlemux_core::model::clean(e));

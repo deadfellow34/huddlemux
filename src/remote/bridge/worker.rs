@@ -337,10 +337,6 @@ struct Output {
 }
 impl Sink for Output {
     fn steering(&mut self, status: crate::stream::Steering) {
-        // Clients of all versions know this from Codex chats only.
-        if self.hud.connection.provider() != Provider::Codex {
-            return;
-        }
         if let Ok(mut s) = self.progress.lock() {
             s.steering = Some(status)
         }
@@ -432,6 +428,13 @@ impl Sink for Output {
         Some(PATIENCE)
     }
     fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
+        if ask.permission() && !ask.detail.is_empty() {
+            match crate::rules::Rules::read().check(&ask.detail) {
+                crate::rules::Verdict::Deny => return Some(Answer::Deny),
+                crate::rules::Verdict::Allow => return Some(Answer::Allow),
+                crate::rules::Verdict::Ask => {}
+            }
+        }
         let shown = if self.asks {
             Some(ask.clone())
         } else {
@@ -472,8 +475,8 @@ impl Sink for Output {
         Some((p.key, answer))
     }
     fn ask(&mut self, ask: &Ask, alive: &mut dyn FnMut() -> bool) -> Answer {
-        if self.request(0, ask).is_some() {
-            return Answer::Deny;
+        if let Some(answer) = self.request(0, ask) {
+            return answer;
         }
         while !self.cancelled() && alive() {
             if let Some((0, answer)) = self.decision() {
@@ -695,12 +698,12 @@ mod tests {
     }
 
     #[test]
-    fn a_client_steers_codex_only_and_picks_a_mode_for_claude_only() {
+    fn a_client_steers_both_and_picks_a_mode_for_claude_only() {
         for provider in [Provider::Codex, Provider::Claude] {
             let mut out = output(provider);
             out.steering(crate::stream::Steering::Ready);
             let told = out.progress.lock().unwrap().steering.is_some();
-            assert_eq!(told, provider == Provider::Codex);
+            assert!(told);
             assert_eq!(out.take_mode(), None);
             let mut slot = Slot::new(Chat::new(provider, None).unwrap());
             slot.progress = out.progress.clone();

@@ -12,11 +12,13 @@ use iced::widget::column;
 
 impl App {
     pub(super) fn general_settings(&self, c: Ink) -> El<'_> {
-        let low = self.prefs.warn_low;
+        let warn = self.prefs.quota_warn_at;
+        let levels = [(0, "Kapalı"), (75, "%75"), (85, "%85"), (90, "%90")]
+            .map(|(n, label)| (label, warn == n, Set::QuotaWarnAt(n).into()));
         let quota = setting(
-            "Kota azalınca uyar",
-            "Sohbetin kotasında %10 kaldığında bir kez söylenir.",
-            switch(low, Set::LowQuota(!low).into(), c),
+            "Kota uyarı eşiği",
+            "Kullanım bu yüzdeye ulaştığında yerel ve SSH sohbetlerinde uyarır.",
+            crate::kit::segmented(levels, c),
             c,
         );
         let on = self.prefs.apart;

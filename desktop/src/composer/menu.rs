@@ -108,7 +108,11 @@ impl Choice {
         let name = effort_name(level);
         let hint = match level {
             "auto" => "Modelin varsayılanı",
-            _ if name.eq_ignore_ascii_case(level) => "",
+            _ if name.eq_ignore_ascii_case(level)
+                || crate::lang::say(&name).eq_ignore_ascii_case(level) =>
+            {
+                ""
+            }
             _ => level,
         }
         .to_owned();

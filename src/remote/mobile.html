@@ -8,6 +8,9 @@
     />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#1c1e20" media="(prefers-color-scheme: dark)" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Huddlemux" />
+    <link rel="manifest" href="/manifest.json" />
     <title>Huddlemux</title>
     <link rel="stylesheet" href="/style.css" />
     <script src="/app.js" defer></script>
@@ -18,6 +21,7 @@
     <main id="gate" class="gate">
       <header class="bar">
         <div class="brand"><i data-sign="mark" class="copper"></i>Huddlemux</div>
+        <button id="lang-gate" class="tool" type="button" title="Language / Dil" aria-label="Language / Dil">EN</button>
       </header>
       <div class="middle">
         <h1 id="lead" tabindex="-1">Bilgisayarına bağlan</h1>
@@ -59,6 +63,7 @@
         <button id="refresh" class="tool" type="button" title="Listeyi yenile" aria-label="Listeyi yenile">
           <i data-sign="refresh"></i>
         </button>
+        <button id="lang" class="tool" type="button" title="Language / Dil" aria-label="Language / Dil">EN</button>
         <button id="exit" class="press" type="button">Çıkış</button>
       </header>
       <div class="scroll">

@@ -38,12 +38,14 @@ pub mod picture;
 #[cfg(windows)]
 mod process_tree;
 pub mod progress;
+pub mod pty;
 pub mod queue;
 pub mod quiet;
 pub mod quota;
 pub(crate) mod refusal;
 pub mod registry;
 pub mod remote;
+pub mod rules;
 pub mod stream;
 pub mod subscription;
 pub mod system;

@@ -381,6 +381,14 @@ Düşük	Low
 Yüksek	High
 Çok yüksek	Very high
 En yüksek	Highest
+en düşük	lowest
+düşük	low
+orta	medium
+yüksek	high
+çok yüksek	very high
+en yüksek	highest
+otomatik	automatic
+{level} + ultracode	{level} + ultracode
 göster	show
 {} özetini {word}	{word} the summary of {}
 Tüm görünüm ayarları	All display settings
@@ -413,6 +421,7 @@ Yalnızca bu sohbet içindir ve Huddlemux kapanınca unutulur.	It is only for th
 Yanıta iletiliyor	Being passed to the answer
 Çalışan yanıta ilet	Pass to the running answer
 Öne al	Move up
+Sona al	Move down
 Sıradan çıkar	Remove from queue
 Sırada 1 mesaj	1 message in the queue
 Sırada {} mesaj	{} messages in the queue
@@ -1422,6 +1431,20 @@ Geliştirici: Aytuğ Yayman · 2026	Developer: Aytuğ Yayman · 2026
 Sürüm {}{more}	Version {}{more}
 İndir	Download
 Güncellemeyi denetle	Check for updates
+Açılışta güncellemeyi denetle	Check for updates on startup
+Yeni Huddlemux sürümü çıktığında Hakkında sayfasında bildirir.	Notifies on the About page when a new Huddlemux release is available.
+Güncellemeler	Updates
+Huddlemux {v} hazır. Ayarlar → Hakkında’dan indirebilirsin.	Huddlemux {v} is ready. Download it from Settings → About.
+Örn: git status veya rm -rf	e.g. git status or rm -rf
+Engelle	Block
+Engel kuralları her zaman önceliklidir. Yerel ve SSH izinlerinde geçerlidir.	Deny rules always take precedence. Applies to local and SSH approvals.
+İzinli komutlar	Allowed commands
+Engelli komutlar	Blocked commands
+Komut kuralları	Command rules
+SSH bağlantısı koptu, otomatik yeniden bağlanılıyor…	SSH connection lost, reconnecting automatically…
+SSH bağlantısı kapalı. Önce yeniden bağlan.	SSH connection is closed. Reconnect first.
+Uzak bilgisayardaki Huddlemux komut kurallarını desteklemiyor. Önce orayı güncelle.	The Huddlemux on the remote computer does not support command rules yet. Update it first.
+Komut kurallarını uzak bilgisayarda değiştirmek için önce yazmayı aç.	Enable writing first to change command rules on the remote computer.
 Sürümler	Releases
 Tanıyı kopyala	Copy diagnostics
 Tanı bilgileri	Diagnostics
@@ -1523,6 +1546,23 @@ Kullanılamaz	Cannot be used
 Sıfırla	Reset
 Geniş	Wide
 Arayüz boyutu	Interface size
+Satır aralığı	Line spacing
+Mesaj ve kod bloklarındaki satır yüksekliği.	Line height in messages and code blocks.
+Sıkı	Tight
+Mesaj yoğunluğu	Message density
+Sohbet içindeki mesajlar arasındaki dikey boşluk.	Vertical space between messages in a chat.
+Rahat	Comfortable
+Kompakt	Compact
+Sohbet genişliği	Chat width
+Geniş ekranlarda okuma sütununun en fazla genişliği.	Maximum reading column width on wide screens.
+Renk seçici	Color picker
+Kota uyarı eşiği	Quota warning threshold
+Kullanım bu yüzdeye ulaştığında yerel ve SSH sohbetlerinde uyarır.	Warns in local and SSH chats when usage reaches this percentage.
+Tam yetki hatırlama	Remember full access
+Onaylanan tam yetki (bypass) yeni sohbetlerde sıfırlansın mı, oturum veya proje boyunca hatırlansın mı.	Whether approved full access (bypass) resets per chat, lasts this session, or is remembered per project.
+İzin politikası	Permission policy
+Bu oturumda açılan yeni sohbetlerde hatırlanır, Huddlemux kapanınca sıfırlanır.	Remembered for new chats in this session; resets when Huddlemux closes.
+Bu projede açılan yeni sohbetlerde (yerel ve SSH) hatırlanır.	Remembered for new chats in this project (local and SSH).
 Yazılar, düğmeler ve boşluklar birlikte büyür.	Text, buttons and spacing grow together.
 Mesaj yazısı	Message text
 Yalnızca sohbetteki yazıyı ve mesaj kutusunu değiştirir.	Changes only the text in the chat and the message box.
@@ -2428,7 +2468,8 @@ Bağlantıyı aç	Open connection
 Bu program kotasını bildirmez.	This program does not report its limits.
 Henüz ölçülmedi. Kota kendiliğinden sorulur, mesaj gönderilmez.	Not measured yet. Limits are asked for by themselves, no message is sent.
 Kullanım yok	No usage
-Antigravity’nin terminaldeki sohbetlerinden token sayısı okunamıyor. Huddlemux’ta yaptığın sohbetler, Antigravity sayı bildirdiğinde burada görünür.	Token counts cannot be read from Antigravity chats in the terminal. Chats you have in Huddlemux appear here when Antigravity reports a count.
+Uzak bilgisayarda yalnızca açık sohbetler eklenebilir	On a remote computer only open chats can be attached
+Antigravity’nin Huddlemux’ta açılmış veya listelenmiş sohbetleri diskteki kaydından sayılır; yalnızca terminalde kalmış oturumlar burada görünmez.	Antigravity chats opened or listed in Huddlemux are counted from their on-disk log; sessions that stayed only in the terminal do not appear here.
 Tüm hesaplar	All accounts
 Yeniden sayılıyor…	Counting again…
 Kullanılan token	Tokens used

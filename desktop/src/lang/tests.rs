@@ -31,6 +31,13 @@ fn whole_texts_and_patterns_are_found() {
     let _english = English::new();
     told("Yeni sohbet", "New chat");
     told("Bildirim sesi", "Notification sound");
+    told("Şu an yüksek", "Now high");
+    told("Şu an çok yüksek", "Now very high");
+    told("Yüksek + ultracode", "High + ultracode");
+    told(
+        "Çaba düzeyi: Yüksek + ultracode",
+        "Effort: High + ultracode",
+    );
     told("3 sohbet seni bekliyor", "3 chats wait for you");
     told("1 sohbet seni bekliyor", "1 chat waits for you");
     told("“Ekle” silinsin mi?", "Delete “Ekle”?");

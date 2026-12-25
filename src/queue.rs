@@ -103,6 +103,13 @@ impl Queue {
             self.entries.swap(i - 1, i)
         }
     }
+    pub fn later(&mut self, id: u64) {
+        if let Some(i) = self.entries.iter().position(|x| x.id == id)
+            && i + 1 < self.entries.len()
+        {
+            self.entries.swap(i, i + 1)
+        }
+    }
     pub fn pause(&mut self) {
         if !self.entries.is_empty() {
             self.paused = true

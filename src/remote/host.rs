@@ -51,8 +51,9 @@ pub trait Web: Send + Sync {
     fn request(&self, path: &str, headers: &HashMap<String, &str>, body: &[u8]) -> Page;
     fn revoke(&self);
 }
-/// A share ends after this time, whatever goes on.
+/// Default share lifetime (8 hours); can be overridden with `--hours`.
 const LIFE: Duration = Duration::from_secs(8 * 3600);
+const MANIFEST: &str = r##"{"name":"Huddlemux","short_name":"Huddlemux","start_url":"/","display":"standalone","background_color":"#1c1e20","theme_color":"#1c1e20"}"##;
 pub struct Host {
     cleaned: Arc<AtomicBool>,
     end: Instant,
@@ -67,6 +68,15 @@ impl Host {
         all: bool,
         write: bool,
         transport: Transport,
+    ) -> Result<Self, String> {
+        Self::start_for(dir, all, write, transport, LIFE)
+    }
+    pub fn start_for(
+        dir: PathBuf,
+        all: bool,
+        write: bool,
+        transport: Transport,
+        life: Duration,
     ) -> Result<Self, String> {
         let board = Board::new(dir.clone(), all, write, transport)?;
         let stop = board.stop.clone();
@@ -93,6 +103,7 @@ impl Host {
                 patience: PATIENCE,
             },
             None,
+            life,
         )
     }
     pub fn shared(plan: proxy::Plan, web: Arc<dyn Web>) -> Result<Self, String> {
@@ -117,6 +128,7 @@ impl Host {
                 patience: PATIENCE,
             },
             Some(plan),
+            LIFE,
         )?;
         // Test the loopback HTTP stack with the public landing page. This does
         // not authenticate a device or constitute an external TLS check.
@@ -143,6 +155,7 @@ impl Host {
         mut proxy: proxy::Proxy,
         service: Service,
         plan: Option<proxy::Plan>,
+        life: Duration,
     ) -> Result<Self, String> {
         let Service {
             login,
@@ -167,7 +180,7 @@ impl Host {
             seen: Mutex::default(),
             patience: PATIENCE,
         });
-        let end = Instant::now() + LIFE;
+        let end = Instant::now() + life;
         let thread = thread::Builder::new()
             .name("ortak-serve".into())
             .spawn(move || {
@@ -529,6 +542,9 @@ impl Service {
                 }
                 "GET /app.js HTTP/1.1" => {
                     return send(&mut s, "200 OK", "text/javascript", SCRIPT);
+                }
+                "GET /manifest.json HTTP/1.1" => {
+                    return send(&mut s, "200 OK", "application/manifest+json", MANIFEST);
                 }
                 "POST /rpc HTTP/1.1"
                     if header("content-type") == "application/json"

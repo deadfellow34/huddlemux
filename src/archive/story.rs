@@ -20,6 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod antigravity;
 mod claude;
 mod codex;
 pub(super) use claude::injected;
@@ -157,6 +158,7 @@ pub(super) struct Reader {
     connection: Connection,
     cwd: PathBuf,
     draft: Draft,
+    antigravity: antigravity::Reader,
     claude: claude::Reader,
     codex: codex::Reader,
     /// The pictures of the next message, from a record before it.
@@ -173,6 +175,7 @@ impl Reader {
             connection: chat.connection,
             cwd: chat.cwd.clone(),
             draft: Draft::default(),
+            antigravity: Default::default(),
             claude: Default::default(),
             codex: Default::default(),
             copies: Vec::new(),
@@ -265,6 +268,8 @@ impl Reader {
             chat::message(&row, true, connection.provider(), |user, text, at| {
                 draft.say(user, text, at);
             })
+        } else if connection == Connection::LocalAcp(crate::connection::Profile::Antigravity) {
+            self.antigravity.row(draft, &row)
         } else if connection.provider() == Provider::Codex {
             self.codex.row(draft, cwd, row)
         } else {

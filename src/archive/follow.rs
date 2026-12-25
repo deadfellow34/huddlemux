@@ -407,7 +407,23 @@ fn sign(row: &Value<'_>, provider: Provider) -> Option<Sign> {
     match provider {
         Provider::Codex => codex(row),
         Provider::Claude => claude(row),
+        Provider::Acp(crate::connection::Profile::Antigravity) => antigravity(row),
         Provider::Acp(_) => None,
+    }
+}
+fn antigravity(row: &Value<'_>) -> Option<Sign> {
+    match row["type"].text() {
+        "USER_INPUT" => Some(Sign::Begins),
+        "PLANNER_RESPONSE" => {
+            if !row["tool_calls"].items().is_empty() {
+                Some(Sign::Goes)
+            } else if !row["content"].text().trim().is_empty() {
+                Some(Sign::Ends(State::Done))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 fn codex(row: &Value<'_>) -> Option<Sign> {

@@ -16,6 +16,8 @@ use std::{
 
 /// An answer younger than this is not asked for again while the page is open.
 const FRESH: Duration = Duration::from_secs(5 * 60);
+/// While a turn is actively running, refresh quotas at most this often so the live gauge moves.
+const LIVE_QUOTA: Duration = Duration::from_secs(25);
 /// For the numbers below the message box.
 const AWAY: Duration = Duration::from_secs(30 * 60);
 
@@ -77,9 +79,12 @@ impl App {
         }
         self.ask_after(AWAY)
     }
-    /// While the page is open, or at once when the user wants it.
+    /// While the page is open, or while a turn is actively running, refresh quotas.
     pub(crate) fn ask_for_page(&mut self, now: bool) -> Task<Msg> {
         if self.page != Page::Usage {
+            if !now && self.current().busy {
+                return self.ask_live_quotas();
+            }
             return Task::none();
         }
         if self.current().ssh.is_some() {
@@ -87,6 +92,16 @@ impl App {
             return self.ask_far_quotas(age, true);
         }
         self.ask_after(if now { Duration::ZERO } else { FRESH })
+    }
+    /// Lightweight throttled quota refresh during an active turn (local + SSH).
+    pub(crate) fn ask_live_quotas(&mut self) -> Task<Msg> {
+        if self.current().ssh.is_some() {
+            return self.ask_far_quotas(LIVE_QUOTA, false);
+        }
+        if self.is_far() {
+            return Task::none();
+        }
+        self.ask_after(LIVE_QUOTA)
     }
     /// Asks the remote host for fresh quotas when needed.
     pub(crate) fn ask_far_quotas(&mut self, age: Duration, load: bool) -> Task<Msg> {

@@ -128,8 +128,10 @@ impl App {
     /// out of the name closes it.
     pub(crate) fn follow_mention(&mut self, edited: bool) -> Task<Msg> {
         let t = self.current();
-        let here = t.ssh.is_none() && !t.chat.cwd.as_os_str().is_empty();
-        let now = t.mention().filter(|_| here);
+        let far = t.ssh.is_some();
+        let here = !far && !t.chat.cwd.as_os_str().is_empty();
+        let can_talk_far = far && self.no_talk().is_none();
+        let now = t.mention().filter(|_| here || can_talk_far);
         let was = self.mention.take();
         let Some((line, at, query)) = now else {
             return Task::none();
@@ -138,13 +140,20 @@ impl App {
         if !edited && !same {
             return Task::none();
         }
+        let talks = self.talks_called(&query);
+        if far && talks.is_empty() {
+            return Task::none();
+        }
         self.mention = Some(Mention {
             line,
             at,
-            talks: self.talks_called(&query),
+            talks,
             query,
             hits: Vec::new(),
         });
+        if far {
+            return Task::none();
+        }
         let read = self.read_files(false);
         self.find_files();
         read

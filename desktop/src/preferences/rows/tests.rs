@@ -136,6 +136,7 @@ fn nothing_but_headings_stands_outside_the_rows() {
         "Mesaj yazma",
         "Yanıtın arkasındaki iş",
         "Bu seçenekler yalnızca görünümü değiştirir, modelin çabası aynı kalır.",
+        "İzin politikası",
     ];
     assert_eq!(rest(&mut a, SettingsTab::Chat), chat);
 }

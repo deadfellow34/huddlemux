@@ -11,7 +11,25 @@ impl App {
     /// Every chat but the one in view, last used first.
     pub(super) fn talk_entries(&self) -> Vec<Entry> {
         if self.current().ssh.is_some() {
-            return Vec::new();
+            return self
+                .quotable_ssh_tabs()
+                .map(|t| {
+                    let id = format!("tab:{}", t.id);
+                    let last = t.last_used().unwrap_or_else(huddlemux_core::time::now);
+                    let item = Item {
+                        id: id.clone(),
+                        note: crate::view::short_name(t.chat.connection).into(),
+                        end: End::Chat(Some(t.id), last),
+                        ..Item::say(
+                            super::Sign::Mark(t.chat.connection.provider()),
+                            t.title.clone(),
+                            Do::Add(id).into(),
+                        )
+                    };
+                    let names = vec![(crate::seek::plain(&t.title), 1.0)];
+                    Entry { item, names }
+                })
+                .collect();
         }
         let mut all = self.near_chats();
         all.retain(|e| e.item.end != End::Here);

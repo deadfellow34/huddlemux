@@ -23,17 +23,26 @@ const MOST: usize = 4096;
 const NAME: usize = 200;
 const TRIES: u32 = 200;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
     pub pin: bool,
     /// When it was put away, 0 for never. A message after that brings it back.
     pub away: i64,
+    /// Colour label (0 = none, 1..=6).
+    pub tint: u8,
+    /// Optional folder name for grouping.
+    pub folder: String,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Pin(bool),
     /// Put away at this time, or 0 to bring it back.
     Away(i64),
+    /// Label colour (0..=6) and folder name.
+    Label {
+        tint: u8,
+        folder: String,
+    },
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Marks(BTreeMap<String, Mark>);
@@ -66,6 +75,8 @@ impl Marks {
             let mark = Mark {
                 pin: v["pin"].yes(),
                 away: v["away"].number().unwrap_or(0),
+                tint: v["tint"].number::<u8>().unwrap_or(0).min(6),
+                folder: v["folder"].text().trim().chars().take(80).collect(),
             };
             let key = v["key"].text();
             (!key.is_empty() && mark != Mark::default()).then(|| (key.to_owned(), mark))
@@ -74,14 +85,27 @@ impl Marks {
     }
     fn encode(&self) -> String {
         let all = self.0.iter().map(|(key, mark)| {
-            let (pin, away) = (mark.pin, mark.away);
-            format!(r#"{{"key":{},"pin":{pin},"away":{away}}}"#, quote(key))
+            let (pin, away, tint) = (mark.pin, mark.away, mark.tint);
+            let tint_part = if tint > 0 {
+                format!(r#","tint":{tint}"#)
+            } else {
+                String::new()
+            };
+            let folder_part = if !mark.folder.is_empty() {
+                format!(r#","folder":{}"#, quote(&mark.folder))
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{"key":{},"pin":{pin},"away":{away}{tint_part}{folder_part}}}"#,
+                quote(key)
+            )
         });
         format!(r#"{{"chats":[{}]}}"#, all.collect::<Vec<_>>().join(","))
     }
     pub fn of(&self, connection: Connection, session: &str) -> Mark {
         let mark = self.0.get(&key(connection, session));
-        mark.copied().unwrap_or_default()
+        mark.cloned().unwrap_or_default()
     }
     /// The same for a chat that was used last at this time. A new message brings one that
     /// was put away back.
@@ -95,6 +119,10 @@ impl Marks {
         match change {
             Change::Pin(on) => mark.pin = on,
             Change::Away(at) => mark.away = at,
+            Change::Label { tint, folder } => {
+                mark.tint = tint.min(6);
+                mark.folder = folder.trim().chars().take(80).collect();
+            }
         }
         if *mark == Mark::default() {
             self.0.remove(&key);
@@ -188,14 +216,19 @@ pub(crate) mod tests {
             marks.of(CLAUDE, "a1"),
             Mark {
                 pin: true,
-                away: 50
+                away: 50,
+                ..Default::default()
             }
         );
         assert_eq!(marks.of(Connection::Codex, "a1"), Mark::default());
         // A newer message brings it back, and the pin stays.
         assert_eq!(
             marks.at(CLAUDE, Some("a1"), 51),
-            Mark { pin: true, away: 0 }
+            Mark {
+                pin: true,
+                away: 0,
+                ..Default::default()
+            }
         );
         assert_eq!(marks.at(CLAUDE, Some("b1"), 70).away, 70);
         assert_eq!(marks.at(CLAUDE, None, 1), Mark::default());

@@ -218,13 +218,26 @@ impl App {
         };
         modes.map(row).collect()
     }
-    /// One of Ortak's modes by its name.
+    /// One of Ortak's modes by its name (canonical key, Turkish label, or English label).
     pub(super) fn mode_of(&self, name: &str) -> Option<Mode> {
         let word = crate::seek::plain(name);
         let named = |mode: &&Mode| {
-            let label = crate::seek::plain(mode.label());
-            let also = **mode == Mode::Full && word.starts_with("bypass");
-            mode.name() == word || label == word || also
+            let tr_label = crate::seek::plain(mode.label());
+            let ui_label = crate::seek::plain(&crate::lang::say(mode.label()));
+            let alias = match **mode {
+                Mode::Provider => matches!(
+                    word.as_str(),
+                    "default" | "own" | "your own settings" | "own settings"
+                ),
+                Mode::Ask => matches!(word.as_str(), "ask first"),
+                Mode::Edits => matches!(word.as_str(), "edits allowed" | "edit" | "accept edits"),
+                Mode::Auto => matches!(word.as_str(), "automatic"),
+                Mode::Full => {
+                    word.starts_with("bypass")
+                        || matches!(word.as_str(), "full access" | "full-access" | "danger")
+                }
+            };
+            mode.name() == word || tr_label == word || ui_label == word || alias
         };
         let modes = offered(self.current().chat.connection).iter();
         modes.copied().find(|mode| named(&mode))
@@ -237,6 +250,20 @@ impl App {
                 self.tab().error = format!("“{name}” adında bir izin seçeneği yok.");
                 Task::none()
             }
+        }
+    }
+    pub(crate) fn apply_bypass_policy(&self, tab: &mut Tab) {
+        let remember = match self.prefs.bypass_policy {
+            1 => self.extra.bypass_session,
+            2 => self
+                .extra
+                .bypass_projects
+                .contains(&project_bypass_key(tab)),
+            _ => false,
+        };
+        if remember && offered(tab.chat.connection).contains(&Mode::Full) {
+            tab.rights.mode = Mode::Full;
+            tab.chat.mode = Mode::Full;
         }
     }
     pub(crate) fn mode_act(&mut self, act: Act) -> Task<Msg> {
@@ -256,7 +283,15 @@ impl App {
             Act::Pick(mode) => t.set_mode(mode),
             Act::Full(yes) => {
                 if std::mem::take(&mut t.rights.asks) && yes {
-                    t.set_mode(Mode::Full)
+                    t.set_mode(Mode::Full);
+                    let key = project_bypass_key(t);
+                    match self.prefs.bypass_policy {
+                        1 => self.extra.bypass_session = true,
+                        2 => {
+                            self.extra.bypass_projects.insert(key);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Act::Plan if !t.plans() => {}
@@ -302,7 +337,11 @@ impl App {
             let words = "Codex ayarlarında okunmasını yasakladığın dosyalar da bu modda açılır.";
             notice("warn", c.gold, words, c)
         });
-        let scope = "Yalnızca bu sohbet içindir ve Huddlemux kapanınca unutulur.";
+        let scope = match self.prefs.bypass_policy {
+            1 => "Bu oturumda açılan yeni sohbetlerde hatırlanır, Huddlemux kapanınca sıfırlanır.",
+            2 => "Bu projede açılan yeni sohbetlerde (yerel ve SSH) hatırlanır.",
+            _ => "Yalnızca bu sohbet içindir ve Huddlemux kapanınca unutulur.",
+        };
         let leave = Msg::from(Act::Full(false));
         let dialog = Dialog {
             sign: glyph("unlock", c.gold, 18.),
@@ -327,6 +366,12 @@ impl Tab {
             }
             self.chat.mode = mode
         }
+    }
+}
+fn project_bypass_key(t: &Tab) -> String {
+    match &t.ssh {
+        Some(far) => format!("ssh:{}", far.space),
+        None => format!("local:{}", t.chat.cwd.display()),
     }
 }
 

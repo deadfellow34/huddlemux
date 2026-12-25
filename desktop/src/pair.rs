@@ -320,7 +320,11 @@ impl App {
             Some(space) => {
                 let id = self.far_chat(&space, to);
                 self.far_names();
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.governed()) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| {
+                    t.id == id
+                        && t.governed()
+                        && huddlemux_core::mode::offered(to).contains(&Mode::Ask)
+                }) {
                     // As here, this one asks before it changes a file.
                     t.rights.mode = Mode::Ask
                 }

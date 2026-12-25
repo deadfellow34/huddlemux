@@ -386,7 +386,32 @@ impl Index {
             });
         self.errors = 0;
         self.local = match crate::registry::read(&self.own) {
-            Ok(v) => v.into_iter().map(|e| e.log()).collect(),
+            Ok(v) => v
+                .into_iter()
+                .map(|e| {
+                    let mut log = e.log();
+                    if !preview
+                        && log.connection
+                            == crate::connection::Connection::LocalAcp(
+                                crate::connection::Profile::Antigravity,
+                            )
+                        && let crate::connection::Source::Remote(remote) = &log.source
+                        && let Some(path) = crate::chat::antigravity_transcript(remote)
+                    {
+                        let (calls, model, last) = parse::antigravity_calls(&path);
+                        if !calls.is_empty() {
+                            log.calls = calls;
+                            if !model.is_empty() {
+                                log.model = model;
+                            }
+                            if last > log.last {
+                                log.last = last;
+                            }
+                        }
+                    }
+                    log
+                })
+                .collect(),
             Err(_) => {
                 self.errors += 1;
                 Vec::new()

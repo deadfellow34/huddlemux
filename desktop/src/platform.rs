@@ -44,6 +44,18 @@ pub struct Prefs {
     /// Size of the interface, in percent.
     pub zoom: u16,
     pub font: u16,
+    /// Line spacing in chat prose: 0 tight, 1 normal, 2 relaxed.
+    pub line_spacing: u8,
+    /// Compact message spacing in the conversation list.
+    pub compact: bool,
+    /// Maximum chat column width: 0 narrow, 1 normal, 2 wide, 3 full.
+    pub chat_width: u8,
+    /// Bypass permissions memory: 0 reset each chat, 1 session, 2 per project.
+    pub bypass_policy: u8,
+    /// Quota usage warning threshold in percent: 0 off, or 75/85/90.
+    pub quota_warn_at: u8,
+    /// Check for new Huddlemux releases automatically on startup.
+    pub auto_update: bool,
     pub left: f32,
     pub right: f32,
     /// Width of the panel when it shows lines; 0 until somebody draws it.
@@ -140,6 +152,12 @@ impl Default for Prefs {
             paint: Default::default(),
             zoom: 100,
             font: 16,
+            line_spacing: 1,
+            compact: false,
+            chat_width: 1,
+            bypass_policy: 0,
+            quota_warn_at: 85,
+            auto_update: true,
             left: 256.,
             right: 340.,
             beside: 0.,
@@ -174,6 +192,13 @@ pub fn keeps() -> bool {
         || std::env::var_os("ORTAK_HOME").is_some()
 }
 impl Prefs {
+    pub fn leading(&self) -> f32 {
+        match self.line_spacing {
+            0 => 1.4,
+            2 => 1.85,
+            _ => 1.6,
+        }
+    }
     pub fn provider_enabled(&self, provider: Provider) -> bool {
         !self.hidden_summaries.contains(&provider)
     }
@@ -195,6 +220,22 @@ impl Prefs {
             p.aside = !v["aside"].exists() || v["aside"].yes();
             p.gauges = v["gauges"].number::<u8>().unwrap_or(0).min(2);
             p.warn_low = !v["low"].exists() || v["low"].yes();
+            p.line_spacing = v["line_spacing"].number::<u8>().unwrap_or(1).min(2);
+            p.compact = v["compact"].yes();
+            p.chat_width = v["chat_width"].number::<u8>().unwrap_or(1).min(3);
+            p.bypass_policy = v["bypass_policy"].number::<u8>().unwrap_or(0).min(2);
+            p.quota_warn_at = if v["quota_warn_at"].exists() {
+                v["quota_warn_at"]
+                    .number::<u8>()
+                    .filter(|n| matches!(n, 0 | 75 | 85 | 90))
+                    .unwrap_or(85)
+            } else if !p.warn_low {
+                0
+            } else {
+                85
+            };
+            p.warn_low = p.quota_warn_at > 0;
+            p.auto_update = !v["auto_update"].exists() || v["auto_update"].yes();
             p.cap = crate::cap::Cap::read(&v["cap"]);
             p.subagents = !v["subagents"].exists() || v["subagents"].yes();
             p.summary = !v["summary"].exists() || v["summary"].yes();
@@ -359,7 +400,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -368,6 +409,12 @@ impl Prefs {
             self.paint[1].encode(),
             self.zoom,
             self.font,
+            self.line_spacing,
+            self.compact,
+            self.chat_width,
+            self.bypass_policy,
+            self.quota_warn_at,
+            self.auto_update,
             self.left,
             self.right,
             self.beside,

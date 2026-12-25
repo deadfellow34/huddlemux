@@ -70,11 +70,16 @@ impl Chat {
             acp_choice: Default::default(),
             thinking: Default::default(),
             stats: s.usage,
-            context: if s.log.connection.profile().is_some() {
+            context: if s.log.connection.profile().is_some()
+                && s.log.connection != Connection::LocalAcp(crate::connection::Profile::Antigravity)
+            {
                 None
             } else {
                 s.log.calls.last().map(|c| {
-                    if s.log.connection.provider() == Provider::Claude {
+                    if s.log.connection.provider() == Provider::Claude
+                        || s.log.connection
+                            == Connection::LocalAcp(crate::connection::Profile::Antigravity)
+                    {
                         c.tokens.input
                     } else {
                         c.tokens.total
@@ -92,7 +97,15 @@ impl Chat {
             background: false,
             mode: Mode::Provider,
             plan: false,
-            source: s.log.source.path().map(Path::to_path_buf),
+            source: s.log.source.path().map(Path::to_path_buf).or_else(|| {
+                if s.log.connection == Connection::LocalAcp(crate::connection::Profile::Antigravity)
+                    && let Source::Remote(id) = &s.log.source
+                {
+                    antigravity_transcript(id)
+                } else {
+                    None
+                }
+            }),
             fork: None,
             interrupted: s.log.connection.api() && s.log.skipped > 0,
             persona: None,
@@ -339,7 +352,55 @@ fn plausible(at: &i64) -> bool {
 }
 /// When a provider wrote a record, if it says so in a way that can be true.
 pub(crate) fn logged(v: &json::Value<'_>) -> Option<i64> {
-    crate::time::parse(v["timestamp"].text()).filter(plausible)
+    let raw = v["timestamp"].text();
+    let raw = if raw.is_empty() {
+        v["created_at"].text()
+    } else {
+        raw
+    };
+    crate::time::parse(raw).filter(plausible)
+}
+/// On-disk transcript file written by Antigravity CLI for a conversation ID, if present.
+pub fn antigravity_transcript(remote: &str) -> Option<PathBuf> {
+    if remote.is_empty()
+        || !remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let root = std::env::var_os("HUDDLEMUX_AGY_BRAIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            Some(
+                PathBuf::from(crate::model::home()?)
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain"),
+            )
+        })?;
+    let path = root
+        .join(remote)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    path.is_file().then_some(path)
+}
+/// Extracts the user's message body from an Antigravity `USER_INPUT` record.
+pub(crate) fn antigravity_user_text(raw: &str) -> &str {
+    if let Some((_, rest)) = raw.split_once("<USER_REQUEST>")
+        && let Some((body, _)) = rest.split_once("</USER_REQUEST>")
+    {
+        return body.trim();
+    }
+    let body = raw
+        .split_once("<ADDITIONAL_METADATA>")
+        .map_or(raw, |(head, _)| head);
+    let body = body
+        .split_once("<SYSTEM_MESSAGE>")
+        .map_or(body, |(head, _)| head);
+    body.trim()
 }
 /// Whose message a record of Claude Code is: the user's or not. None for what
 /// belongs to no message of the main conversation.
@@ -445,6 +506,24 @@ pub fn message(
     }
     let at = logged(v);
     let mut push = |user: bool, text: &str| push(user, text, at);
+    if provider == Provider::Acp(crate::connection::Profile::Antigravity) {
+        match v["type"].text() {
+            "USER_INPUT" => {
+                let text = antigravity_user_text(v["content"].text());
+                if !text.is_empty() {
+                    push(true, text)
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let text = v["content"].text().trim();
+                if !text.is_empty() {
+                    push(false, text)
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     if provider == Provider::Codex {
         let p = &v["payload"];
         if v["type"].text() != "event_msg" {

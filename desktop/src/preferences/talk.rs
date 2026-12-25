@@ -60,14 +60,26 @@ impl App {
                 c,
             )),
         ];
+        let policy = [(0, "Sıfırla"), (1, "Oturum"), (2, "Proje")]
+            .map(|(n, label)| (label, p.bypass_policy == n, Set::BypassPolicy(n).into()));
+        let bypass = setting(
+            "Tam yetki hatırlama",
+            "Onaylanan tam yetki (bypass) yeni sohbetlerde sıfırlansın mı, oturum veya proje boyunca hatırlansın mı.",
+            segmented(policy, c),
+            c,
+        );
         let note = "Bu seçenekler yalnızca görünümü değiştirir, modelin çabası aynı kalır.";
         let work = column![
             group("Yanıtın arkasındaki iş", work, c),
             small(note, c.muted)
         ];
-        column![self.typing_settings(c), work.spacing(12)]
-            .spacing(22)
-            .into()
+        column![
+            self.typing_settings(c),
+            work.spacing(12),
+            group("İzin politikası", [Some(bypass)], c)
+        ]
+        .spacing(22)
+        .into()
     }
     /// Whose summaries show.
     fn thoughts(&self, shown: bool, c: Ink) -> El<'_> {

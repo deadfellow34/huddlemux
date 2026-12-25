@@ -37,7 +37,7 @@ mod set;
 mod talk;
 mod tools;
 pub(crate) use about::{About, News};
-pub(crate) use colors::{Act as ColorAct, Typed};
+pub(crate) use colors::{Act as ColorAct, Picker, Typed};
 pub(crate) use depth::{Depth, NAME as DEPTH};
 #[cfg(any(test, feature = "visual-test"))]
 pub(crate) use geometry::Geometry;

@@ -44,6 +44,10 @@ impl State {
         self.queue.pause();
         self.held = false
     }
+    /// The queued entry id currently being steered into the running turn, if any.
+    pub(crate) fn steered_id(&self) -> Option<u64> {
+        self.from
+    }
     /// The assistant has read the direction, so it waits no longer.
     pub(crate) fn taken(&mut self) {
         if let Some(id) = self.from.take() {
@@ -136,6 +140,7 @@ pub enum Action {
     Into(u64),
     Toggle,
     Earlier(u64),
+    Later(u64),
     Remove(u64),
     Edit(u64),
     Text(text_editor::Action),
@@ -230,7 +235,8 @@ impl App {
             Action::Show | Action::Edit(_) | Action::Text(_) | Action::Leave
         );
         let closes = matches!(action, Action::Save | Action::Leave);
-        if let Action::Remove(id) | Action::Edit(id) | Action::Earlier(id) = action
+        if let Action::Remove(id) | Action::Edit(id) | Action::Earlier(id) | Action::Later(id) =
+            action
             && t.followups.goes(id)
         {
             return Task::none();
@@ -284,6 +290,7 @@ impl App {
                 f.ready = !f.queue.paused && !t.busy
             }
             Action::Earlier(id) => f.queue.earlier(id),
+            Action::Later(id) => f.queue.later(id),
             Action::Remove(id) => {
                 f.queue.remove(id);
                 f.pictures.remove(&id);

@@ -38,6 +38,11 @@ pub struct Extra {
     pub consoles: crate::console::Consoles,
     pub shells: crate::shells::Known,
     pub typed: crate::preferences::Typed,
+    pub picker: crate::preferences::Picker,
+    /// Full-access (bypass) remembered for the current window session (policy = 1).
+    pub bypass_session: bool,
+    /// Project keys where full-access (bypass) is remembered (policy = 2).
+    pub bypass_projects: std::collections::HashSet<String>,
     pub persona: crate::preferences::Own,
     pub bar: crate::titlebar::Bar,
 }

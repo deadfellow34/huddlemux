@@ -164,6 +164,15 @@ pub struct Client {
     seen: HashSet<String>,
     pieces: Pieces,
     usage: Option<Tokens>,
+    /// Stats snapshot at the start of the current turn so live updates never double-count.
+    base_stats: Option<crate::index::Stats>,
+    /// Byte offset of Antigravity's `transcript.jsonl` at the start of the current turn so
+    /// live peeking only counts records written during this turn (never previous turns).
+    turn_log_offset: u64,
+    /// Throttle for peeking Antigravity's on-disk transcript for live token/context usage.
+    last_peek: Option<Instant>,
+    /// User direction intercepted mid-turn to inject before the next tool call.
+    steered: Option<String>,
     closed: bool,
     /// The user gave it full access: Ortak agrees to every step without a card.
     free: bool,
@@ -229,6 +238,10 @@ impl Client {
             seen: HashSet::new(),
             pieces: Default::default(),
             usage: None,
+            base_stats: None,
+            turn_log_offset: 0,
+            last_peek: None,
+            steered: None,
             closed: false,
             free: false,
             picked: None,
@@ -328,6 +341,19 @@ impl Client {
             } else if Instant::now() > deadline {
                 self.closed = true;
                 return Err(TIMEOUT.into());
+            }
+            if prompt && !cancelling && self.steered.is_none() {
+                let busy_tool = self.tools.values().any(|t| t.status == "Çalışıyor");
+                if !busy_tool && let Some(dir) = out.take_direction() {
+                    self.steered = Some(dir);
+                    self.pipe.send(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":{}}}}}"#,
+                        quote(&self.remote)
+                    ))?;
+                    self.cancel_permissions(out)?;
+                    cancelling = true;
+                    deadline = Instant::now() + Duration::from_secs(5);
+                }
             }
             if prompt && let Some(mode) = out.take_mode() {
                 self.picked = Some(mode);
@@ -449,12 +475,140 @@ impl Client {
     }
     fn save(&mut self, out: &mut dyn Sink) -> Result<()> {
         let mut e = self.entry();
-        if let Some(t) = self.usage.take() {
+        let usage = self.usage.take().or_else(|| self.turn_transcript_usage());
+        if let Some(t) = usage {
             self.caps.usage = true;
+            if let Some(base) = self.base_stats.take() {
+                out.state().stats = base;
+            }
             out.state().stats.record(&e.model, t);
             e.usage.push((time::now(), t, e.model.clone()));
+        } else {
+            self.base_stats = None;
         }
         registry::merge(&self.base, vec![e])
+    }
+    /// Summarizes Antigravity `transcript.jsonl` token delta since `self.turn_log_offset`
+    /// as a fallback when ACP `session/prompt` completes without a usage payload.
+    fn turn_transcript_usage(&self) -> Option<Tokens> {
+        if self.profile != Profile::Antigravity || self.remote.is_empty() {
+            return None;
+        }
+        let path = crate::chat::antigravity_transcript(&self.remote)?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len <= self.turn_log_offset {
+            return None;
+        }
+        let start = self
+            .turn_log_offset
+            .max(len.saturating_sub(2 * 1024 * 1024));
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
+        let mut sum = Tokens::default();
+        for line in buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let Some(v) = json::parse(line) else {
+                continue;
+            };
+            if v["type"].text() != "PLANNER_RESPONSE" {
+                continue;
+            }
+            let input = v["input_tokens"].number::<u64>().unwrap_or(0);
+            let read = v["cache_read_tokens"].number::<u64>().unwrap_or(0);
+            let output = v["output_tokens"].number::<u64>().unwrap_or(0);
+            let ctx = input.saturating_add(read);
+            sum.input = sum.input.saturating_add(ctx);
+            sum.read = sum.read.saturating_add(read);
+            sum.output = sum.output.saturating_add(output);
+            sum.total = sum.input.saturating_add(sum.output);
+        }
+        (sum.total > 0).then_some(sum)
+    }
+    /// Applies live turn token usage onto `out.state().stats` without double-counting.
+    fn apply_live_usage(&mut self, t: Tokens, out: &mut dyn Sink) {
+        self.usage = Some(t);
+        self.caps.usage = true;
+        if let Some(base) = self.base_stats {
+            let model = self.settings.model.current.clone();
+            let h = out.state();
+            h.stats = base;
+            h.stats.record(&model, t);
+        }
+    }
+    /// Reads records appended to Antigravity's `transcript.jsonl` since the start of the
+    /// current turn so live context and cumulative turn tokens update after every tool step
+    /// without double-counting previous turns or mutating `self.usage` before the turn ends.
+    fn peek_transcript_usage(&mut self, out: &mut dyn Sink) {
+        if self.profile != Profile::Antigravity || self.remote.is_empty() {
+            return;
+        }
+        if self
+            .last_peek
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_peek = Some(Instant::now());
+        let Some(path) = crate::chat::antigravity_transcript(&self.remote) else {
+            return;
+        };
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return;
+        };
+        if len <= self.turn_log_offset {
+            return;
+        }
+        // Cap read to last 512 KiB of the current turn so large turns stay fast.
+        let start = self.turn_log_offset.max(len.saturating_sub(512 * 1024));
+        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
+            return;
+        }
+        let mut last_ctx: Option<u64> = None;
+        let mut sum = Tokens::default();
+        for line in buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let Some(v) = json::parse(line) else {
+                continue;
+            };
+            if v["type"].text() != "PLANNER_RESPONSE" {
+                continue;
+            }
+            let input = v["input_tokens"].number::<u64>().unwrap_or(0);
+            let read = v["cache_read_tokens"].number::<u64>().unwrap_or(0);
+            let output = v["output_tokens"].number::<u64>().unwrap_or(0);
+            let ctx = input.saturating_add(read);
+            if ctx > 0 {
+                last_ctx = Some(ctx);
+            }
+            sum.input = sum.input.saturating_add(ctx);
+            sum.read = sum.read.saturating_add(read);
+            sum.output = sum.output.saturating_add(output);
+            sum.total = sum.input.saturating_add(sum.output);
+        }
+        if let Some(ctx) = last_ctx {
+            let h = out.state();
+            self.caps.context = true;
+            h.measured = Some(time::now());
+            h.context = Some(ctx);
+        }
+        // Preview cumulative turn tokens on HUD without clobbering official `self.usage`.
+        if sum.total > 0
+            && self.usage.is_none_or(|old| sum.total >= old.total)
+            && let Some(base) = self.base_stats
+        {
+            let model = self.settings.model.current.clone();
+            let h = out.state();
+            h.stats = base;
+            h.stats.record(&model, sum);
+        }
+        out.refresh();
     }
     /// Agents often name a chat after their answer, when nobody reads any more.
     /// Takes the name from what has come in since then.
@@ -555,32 +709,68 @@ impl Client {
         if self.closed {
             return Err(EOF.into());
         }
-        // A command of the agent stands alone. The first real message brings the words.
-        let command = text.trim_start().starts_with('/');
-        let words = self.words.take_if(|_| !command);
-        let prompt = picture::acp(text, pictures, words.as_deref())?;
-        self.tools.clear();
-        self.pieces = Default::default();
-        out.state().progress.phase = "Yanıt bekleniyor".into();
-        let result = self.rpc(
-            "session/prompt",
-            &format!(
-                r#"{{"sessionId":{},"prompt":{prompt}}}"#,
-                quote(&self.remote)
-            ),
-            out,
-        );
-        self.flush(true, out);
-        // Usage updates are snapshots. Prefer the final report, including on cancellation.
-        if let Ok(line) = &result
-            && let Some(v) = json::parse(line)
-            && let Some(t) = usage(&v["result"]["usage"])
-        {
-            self.usage = Some(t);
-        }
-        let saved = self.save(out);
-        let line = result?;
-        saved?;
+        let mut next_text = text.to_owned();
+        let mut next_pictures = pictures.to_vec();
+        let mut first = true;
+        let line = loop {
+            // A command of the agent stands alone. The first real message brings the words.
+            let command = next_text.trim_start().starts_with('/');
+            let words = if first {
+                self.words.take_if(|_| !command)
+            } else {
+                None
+            };
+            first = false;
+            let prompt = picture::acp(&next_text, &next_pictures, words.as_deref())?;
+            self.tools.clear();
+            self.pieces = Default::default();
+            self.steered = None;
+            self.base_stats = Some(out.state().stats);
+            self.usage = None;
+            self.turn_log_offset = if self.profile == Profile::Antigravity {
+                crate::chat::antigravity_transcript(&self.remote)
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            out.state().progress.phase = "Yanıt bekleniyor".into();
+            out.steering(crate::stream::Steering::Ready);
+            let result = self.rpc(
+                "session/prompt",
+                &format!(
+                    r#"{{"sessionId":{},"prompt":{prompt}}}"#,
+                    quote(&self.remote)
+                ),
+                out,
+            );
+            self.flush(true, out);
+            // Usage updates are snapshots. Prefer the final report, including on cancellation.
+            if let Ok(line) = &result
+                && let Some(v) = json::parse(line)
+                && let Some(t) = usage(&v["result"]["usage"])
+            {
+                self.apply_live_usage(t, out);
+            }
+            if let Some(dir) = self.steered.take() {
+                if self.closed || out.cancelled() {
+                    out.steering(crate::stream::Steering::Unconfirmed);
+                    let saved = self.save(out);
+                    let line = result?;
+                    saved?;
+                    break line;
+                }
+                let _ = self.save(out);
+                out.steering(crate::stream::Steering::Accepted);
+                next_text = dir;
+                next_pictures.clear();
+                continue;
+            }
+            let saved = self.save(out);
+            let line = result?;
+            saved?;
+            break line;
+        };
         let r = &json::parse(&line).ok_or(BAD)?["result"];
         let status = match r["stopReason"].text() {
             "end_turn" => "Tamamlandı",
@@ -719,7 +909,8 @@ impl Client {
                 if !self.tools.contains_key(u["toolCallId"].text()) {
                     self.pieces.split()
                 }
-                self.tool(u, out)
+                self.tool(u, out);
+                self.peek_transcript_usage(out)
             }
             "plan" if prompt && !replay => {
                 let steps = crate::progress::plan(u["entries"].items(), "content");
@@ -746,7 +937,7 @@ impl Client {
                     h.capacity = Some(n).filter(|&n| n > 0)
                 }
                 if let Some(t) = usage(u) {
-                    self.usage = Some(t)
+                    self.apply_live_usage(t, out);
                 }
                 out.refresh()
             }

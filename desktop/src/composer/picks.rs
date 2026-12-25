@@ -77,12 +77,61 @@ impl Tab {
 }
 impl App {
     /// A choice from the model, effort or mode menu.
-    pub(crate) fn pick(&mut self, key: String, value: String) -> Task<Msg> {
+    pub(crate) fn pick(&mut self, key: String, mut value: String) -> Task<Msg> {
         let t = self.current();
         // What an agent offers has a name of its own.
         let own = t.chat.connection.profile().is_some() && self.mode_of(&value).is_none();
         if key == "mode" && t.governed() && !own {
             return self.mode_named(&value);
+        }
+        if key == "model" {
+            let q = crate::seek::plain(&value);
+            if matches!(
+                q.as_str(),
+                "auto" | "otomatik" | "automatic" | "default" | "varsayilan"
+            ) {
+                value = "auto".into();
+            } else if t.chat.connection.profile().is_some() {
+                if let Some((id, _)) = t.options.model.items.iter().find(|(id, title)| {
+                    crate::seek::plain(id) == q || crate::seek::plain(title) == q
+                }) {
+                    value = id.clone();
+                }
+            } else if t.ssh.is_some() {
+                if let Some(link) = self.ssh_link()
+                    && let Some(models) = link
+                        .providers
+                        .as_array()
+                        .and_then(|ps| {
+                            ps.iter()
+                                .find(|p| p["bin"] == t.chat.connection.provider().bin())
+                        })
+                        .and_then(|p| p["models"].as_array())
+                    && let Some(id) = models.iter().filter_map(|m| m["name"].as_str()).find(|id| {
+                        crate::seek::plain(id) == q
+                            || crate::seek::plain(&crate::titles::model(id)) == q
+                    })
+                {
+                    value = id.to_owned();
+                }
+            } else {
+                let models = self.library.catalog.models(&t.next_chat());
+                if let Some(m) = models.into_iter().find(|m| {
+                    crate::seek::plain(&m.id) == q
+                        || crate::seek::plain(&crate::titles::model(&m.id)) == q
+                }) {
+                    value = m.id;
+                }
+            }
+        } else if key == "mode" && t.chat.connection.profile().is_some() {
+            let q = crate::seek::plain(&value);
+            if let Some((id, _)) = t.options.mode.items.iter().find(|(id, title)| {
+                crate::seek::plain(id) == q
+                    || crate::seek::plain(title) == q
+                    || crate::seek::plain(&crate::lang::say(title)) == q
+            }) {
+                value = id.clone();
+            }
         }
         let t = self.current();
         // An agent is asked for the change, and a message is on its way or waits for a copy.

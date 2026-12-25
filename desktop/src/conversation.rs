@@ -336,7 +336,11 @@ impl App {
                         .anticipate(f32::INFINITY),
                 )
                 .id(steady::name(t.place(i)))
-                .padding(Padding::ZERO.top(t.gap(i)))
+                .padding(Padding::ZERO.top(if self.prefs.compact {
+                    (t.gap(i) * 0.55).round()
+                } else {
+                    t.gap(i)
+                }))
                 .into(),
             ))
         }

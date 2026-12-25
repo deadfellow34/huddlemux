@@ -39,6 +39,9 @@ pub(super) struct Row {
     /// It stands on top of the lists there, or was put away there.
     pub pin: bool,
     pub away: bool,
+    /// Colour label (0..=6) and folder synced from the remote host.
+    pub tint: u8,
+    pub folder: String,
     /// When its last answer was complete, if that was not long ago.
     answered: Option<i64>,
 }
@@ -149,6 +152,8 @@ fn read(v: &Value) -> Vec<Row> {
             runs: r["runs"] == true,
             pin: r["pin"] == true,
             away: r["away"] == true,
+            tint: (r["tint"].as_u64().unwrap_or(0) as u8).min(6),
+            folder: get(r, "folder").chars().take(80).collect(),
             answered: r["answered"].as_i64(),
         })
     };
@@ -260,6 +265,42 @@ impl App {
                 Err(e) => Msg::Say(Toast::error(e)),
             },
         )
+    }
+    /// Syncs a chat's colour tag and folder name to the remote host if supported.
+    pub(crate) fn label_there(&mut self, key: &str, tint: u8, folder: &str) -> Task<Msg> {
+        let Some((pipe, id, conn, session)) = self.marker(key) else {
+            return Task::none();
+        };
+        let rows = self.ssh.chats.of.get_mut(&id).map(|o| &mut o.rows);
+        let same = |r: &&mut Row| r.chat.conn == conn && r.chat.session == session;
+        if let Some(row) = rows.and_then(|rows| rows.iter_mut().find(same)) {
+            row.tint = tint.min(6);
+            row.folder = folder.trim().chars().take(80).collect();
+        }
+        let ask = json!({
+            "op": huddlemux_core::marks::FEATURE,
+            "provider": conn.provider().bin(),
+            "session": session,
+            "tint": tint,
+            "folder": folder,
+        });
+        blocking(
+            move || pipe.exchange(ask).map(|_| ()),
+            |done| match done {
+                Ok(()) => Msg::Seen,
+                Err(e) => Msg::Say(Toast::error(e)),
+            },
+        )
+    }
+    /// Remote colour tag synced from the chat's host, if any.
+    pub(crate) fn remote_tint(&self, key: &str) -> u8 {
+        self.told(key).map_or(0, |r| r.tint)
+    }
+    /// Remote folder synced from the chat's host, if any.
+    pub(crate) fn remote_folder(&self, key: &str) -> Option<&str> {
+        self.told(key)
+            .map(|r| r.folder.as_str())
+            .filter(|f| !f.is_empty())
     }
     /// The same for a connection that is new.
     pub(super) fn ssh_meet(&mut self, space: &str) -> Task<Msg> {

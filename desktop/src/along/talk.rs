@@ -347,8 +347,24 @@ impl Tab {
     }
 }
 impl App {
+    /// Other open tabs on the same SSH host that have messages ready to quote.
+    pub(crate) fn quotable_ssh_tabs(&self) -> impl Iterator<Item = &Tab> {
+        let open = self.current();
+        self.tabs.iter().filter(move |t| {
+            t.id != open.id
+                && t.ssh.is_some()
+                && self.neighbours(open, t)
+                && !t.loading
+                && t.docs.iter().any(|d| !d.raw.is_empty())
+        })
+    }
     /// The chat with this name: its tab, or its row in the library.
     fn talk_of(&self, id: &str) -> Option<(&str, &Chat, Option<&Tab>)> {
+        if self.current().ssh.is_some() {
+            let tab_id = id.strip_prefix("tab:")?.parse::<u64>().ok()?;
+            let t = self.quotable_ssh_tabs().find(|t| t.id == tab_id)?;
+            return Some((&t.title, &t.chat, Some(t)));
+        }
         let row = self.library.rows.iter().find(|r| r.key == id);
         let mine = |t: &&Tab| {
             let key = crate::notes::key(&t.chat).unwrap_or_else(|| format!("tab:{}", t.id));
@@ -360,22 +376,29 @@ impl App {
             (None, None) => None,
         }
     }
-    /// Whether its messages are on this computer.
+    /// Whether its messages are on this computer (or already loaded in an open SSH tab).
     pub(crate) fn can_quote(&self, id: &str) -> bool {
         let talk = self.talk_of(id);
-        talk.is_some_and(|(_, chat, tab)| chat.source.is_some() || tab.is_some_and(Tab::whole))
+        talk.is_some_and(|(_, chat, tab)| {
+            chat.source.is_some()
+                || tab.is_some_and(|t| t.whole() || (t.ssh.is_some() && !t.docs.is_empty()))
+        })
     }
     /// Whether it works in the project that is open.
     pub(crate) fn is_near(&self, id: &str) -> bool {
+        if self.current().ssh.is_some() {
+            return self.talk_of(id).is_some();
+        }
         let here = self.home_of(&self.current().chat.cwd);
         let talk = self.talk_of(id);
         talk.is_some_and(|(_, chat, _)| self.home_of(&chat.cwd) == here)
     }
     /// Why no earlier chat can go with the message.
     pub(crate) fn no_talk(&self) -> Option<&'static str> {
-        let far = self.current().ssh.is_some();
-        let far = far.then_some("Uzak bilgisayarda yapılamaz");
-        far.or_else(|| self.no_adding())
+        if self.current().ssh.is_some() && self.quotable_ssh_tabs().next().is_none() {
+            return Some("Uzak bilgisayarda yalnızca açık sohbetler eklenebilir");
+        }
+        self.no_adding()
     }
     /// The row of a chat under a typed "@".
     pub(crate) fn talk_row(&self, item: &Item) -> crate::composer::Choice {
@@ -432,7 +455,7 @@ impl App {
         let Some((title, chat, tab)) = self.talk_of(id) else {
             return focus();
         };
-        let source = match tab.filter(|t| t.whole()) {
+        let source = match tab.filter(|t| t.whole() || (t.ssh.is_some() && !t.docs.is_empty())) {
             Some(t) => t.source(),
             None => Source::Log(Box::new(chat.clone())),
         };

@@ -144,7 +144,8 @@ impl Tray {
     }
     /// Holds this thread up until something was chosen. Orders wait that long.
     fn menu(&self, x: i32, y: i32) -> Result<Option<Event>> {
-        const ROWS: [(&str, fn() -> Event); 3] = [
+        type Row = (&'static str, fn() -> Event);
+        const ROWS: [Row; 3] = [
             ("Aç", || Event::Open),
             ("Yeni sohbet", || Event::New),
             ("Çık", || Event::Quit),

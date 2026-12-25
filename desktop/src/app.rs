@@ -1494,6 +1494,7 @@ impl App {
         self.serial += 1;
         let mut tab = Tab::new(self.serial, chat, title);
         tab.chat.thinking = self.prefs.detail;
+        self.apply_bypass_policy(&mut tab);
         if self.current().docs.is_empty()
             && self.current().draft.text().is_empty()
             && !self.current().laden()
@@ -1985,7 +1986,7 @@ impl App {
         if self.remote.host.is_some() {
             subs.push(iced::time::every(Duration::from_millis(225)).map(|_| Msg::Tick))
         }
-        if self.page == Page::Usage {
+        if self.page == Page::Usage || self.tabs.iter().any(|t| t.busy) {
             subs.push(iced::time::every(Duration::from_secs(30)).map(|_| Msg::QuotaTime))
         }
         if self.list.active > 0
@@ -2384,11 +2385,17 @@ impl App {
                 self.prefs.tab = crate::panel::Tab::Details;
                 self.stand();
                 self.homes_kept();
+                let auto_check = if self.prefs.auto_update && !cfg!(test) {
+                    self.news(crate::preferences::News::AskSilent)
+                } else {
+                    Task::none()
+                };
                 if self.is_far() {
                     return Task::batch([
                         self.zoomed(),
                         self.listen_to_notes(),
                         self.look_at_shelf(),
+                        auto_check,
                     ]);
                 }
                 if self.keep.unplaced(self.current()) {
@@ -2401,6 +2408,7 @@ impl App {
                     self.listen_to_notes(),
                     self.look_at_shelf(),
                     self.arrived(),
+                    auto_check,
                     Task::done(Msg::Rescan(true)),
                 ]);
             }
@@ -3254,13 +3262,31 @@ impl App {
                 if k == "thinking" {
                     // "on" and "off" are for this assistant, a level is for all of them.
                     let provider = self.current().chat.connection.provider();
-                    let what = match (v.as_str(), Detail::parse(&v)) {
-                        ("off", _) => Set::Thoughts(provider, false),
-                        ("on", _) => {
+                    let word = crate::seek::plain(&v);
+                    let what = match word.as_str() {
+                        "off" | "kapali" | "gizle" | "hide" => Set::Thoughts(provider, false),
+                        "on" | "acik" | "goster" | "show" => {
                             Set::Several(vec![Set::Summary(true), Set::Thoughts(provider, true)])
                         }
-                        (_, Ok(level)) => Depth::named(level).set(&self.prefs),
-                        _ => return focus(),
+                        "low" | "quiet" | "sade" | "dusuk" => {
+                            Depth::named(Detail::Low).set(&self.prefs)
+                        }
+                        "medium" | "summary" | "ozet" | "orta" => {
+                            Depth::named(Detail::Medium).set(&self.prefs)
+                        }
+                        "high" | "detailed" | "ayrintili" | "yuksek" => {
+                            Depth::named(Detail::High).set(&self.prefs)
+                        }
+                        "full" | "all" | "tam" | "hepsi" => {
+                            Depth::named(Detail::Full).set(&self.prefs)
+                        }
+                        _ => match Detail::parse(&v) {
+                            Ok(level) => Depth::named(level).set(&self.prefs),
+                            Err(e) => {
+                                self.tab().error = e;
+                                return focus();
+                            }
+                        },
                     };
                     return Task::batch([focus(), self.set(what)]);
                 }

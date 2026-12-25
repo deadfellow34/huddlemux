@@ -252,10 +252,13 @@ impl App {
         }
         if let Some(there) = self.there() {
             let (name, place) = (&there.name, there.place());
+            let rtt = self
+                .ssh_latency_ms()
+                .map_or(String::new(), |ms| format!(" · {ms} ms"));
             let hint = format!("{name}, {place}\nBilgisayarı veya projeyi değiştir");
             let words = match narrow {
                 true => "SSH".to_owned(),
-                false => format!("{} · SSH", cut(&place, 28)),
+                false => format!("{} · SSH{rtt}", cut(&place, 28)),
             };
             flags.push(flag("server", words, c.fg, hint, Msg::Projects))
         }

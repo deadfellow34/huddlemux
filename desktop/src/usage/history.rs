@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 const MODELS: usize = 8;
 /// Projects, models or chats that are listed.
 const PARTS: usize = 12;
-const ANTIGRAVITY: &str = "Antigravity’nin terminaldeki sohbetlerinden token sayısı okunamıyor. Huddlemux’ta yaptığın sohbetler, Antigravity sayı bildirdiğinde burada görünür.";
+const ANTIGRAVITY: &str = "Antigravity’nin Huddlemux’ta açılmış veya listelenmiş sohbetleri diskteki kaydından sayılır; yalnızca terminalde kalmış oturumlar burada görünmez.";
 /// Width of a column of numbers.
 const NUMBER: f32 = 76.;
 

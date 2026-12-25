@@ -5,7 +5,7 @@ use crate::{
     app::{App, Msg, blocking},
     bleed::bleed,
     fit::fit,
-    kit::{Look, badge, empty, heading, mark, notice, press, sheet},
+    kit::{Look, badge, empty, field, heading, mark, notice, press, sheet},
     navigation::tool,
     open::Open,
     platform::tilde,
@@ -54,6 +54,10 @@ pub enum Finds {
     Told(u64, Result<Arc<Seen>, String>),
     /// All rows of this kind, or only the first ones again.
     More(Provider, Kind),
+    RuleTyped(String),
+    RuleAdd(bool),
+    RuleRemove(bool, usize),
+    RulesLoaded(huddlemux_core::rules::Rules),
 }
 impl From<Finds> for Msg {
     fn from(what: Finds) -> Self {
@@ -66,6 +70,9 @@ pub struct Tools {
     reading: bool,
     seen: Option<Result<Arc<Seen>, String>>,
     whole: HashSet<(Provider, Kind)>,
+    rules: huddlemux_core::rules::Rules,
+    rule_input: String,
+    rules_loaded: bool,
 }
 #[cfg(any(test, feature = "visual-test"))]
 impl Tools {
@@ -162,7 +169,8 @@ impl App {
                     move || look(project),
                     move |seen| Finds::Told(n, seen).into(),
                 );
-                return Task::batch([looked, self.find_editors()]);
+                let rules_task = self.load_rules();
+                return Task::batch([looked, rules_task, self.find_editors()]);
             }
             Finds::Told(n, seen) if n == page.tries => {
                 page.reading = false;
@@ -174,8 +182,130 @@ impl App {
                     page.whole.insert((of, kind));
                 }
             }
+            Finds::RuleTyped(text) => page.rule_input = text,
+            Finds::RulesLoaded(rules) => {
+                page.rules = rules;
+                page.rules_loaded = true;
+            }
+            Finds::RuleAdd(allow) => {
+                let pat = page.rule_input.trim().to_owned();
+                if pat.is_empty() {
+                    return Task::none();
+                }
+                if let Some(why) = self.rules_write_blocked() {
+                    return self.toast(crate::toast::Toast::error(why));
+                }
+                let page = &mut self.tools;
+                page.rule_input.clear();
+                let list = if allow {
+                    &mut page.rules.allow
+                } else {
+                    &mut page.rules.deny
+                };
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
+                    list.push(pat);
+                }
+                return self.save_rules();
+            }
+            Finds::RuleRemove(allow, idx) => {
+                if let Some(why) = self.rules_write_blocked() {
+                    return self.toast(crate::toast::Toast::error(why));
+                }
+                let page = &mut self.tools;
+                let list = if allow {
+                    &mut page.rules.allow
+                } else {
+                    &mut page.rules.deny
+                };
+                if idx < list.len() {
+                    list.remove(idx);
+                    return self.save_rules();
+                }
+            }
         }
         Task::none()
+    }
+    fn rules_write_blocked(&self) -> Option<&'static str> {
+        self.current().ssh.as_ref()?;
+        let Some(link) = self.ssh_link().filter(|l| !l.pipe.closed()) else {
+            return Some("SSH bağlantısı kapalı. Önce yeniden bağlan.");
+        };
+        if !link.knows(huddlemux_core::rules::FEATURE) {
+            return Some(
+                "Uzak bilgisayardaki Huddlemux komut kurallarını desteklemiyor. Önce orayı güncelle.",
+            );
+        }
+        if !link.write {
+            return Some("Komut kurallarını uzak bilgisayarda değiştirmek için önce yazmayı aç.");
+        }
+        None
+    }
+    fn load_rules(&self) -> Task<Msg> {
+        if self.current().ssh.is_some() {
+            let Some(link) = self
+                .ssh_link()
+                .filter(|l| !l.pipe.closed() && l.knows(huddlemux_core::rules::FEATURE))
+            else {
+                return Task::done(Finds::RulesLoaded(Default::default()).into());
+            };
+            let pipe = link.pipe.clone();
+            let project = link.root.clone();
+            return blocking(
+                move || {
+                    use crate::remote::Channel;
+                    let req = serde_json::json!({"op": huddlemux_core::rules::FEATURE, "project": project});
+                    let (_, val) = pipe.exchange(req).ok()?;
+                    let raw = val.to_string();
+                    Some(huddlemux_core::rules::Rules::parse(raw.as_bytes()))
+                },
+                |res| match res {
+                    Some(r) => Finds::RulesLoaded(r).into(),
+                    None => Msg::Seen,
+                },
+            );
+        }
+        blocking(huddlemux_core::rules::Rules::read, |r| {
+            Finds::RulesLoaded(r).into()
+        })
+    }
+    fn save_rules(&self) -> Task<Msg> {
+        let rules = self.tools.rules.clone();
+        if self.current().ssh.is_some() {
+            let Some(link) = self
+                .ssh_link()
+                .filter(|l| !l.pipe.closed() && l.write && l.knows(huddlemux_core::rules::FEATURE))
+            else {
+                return Task::none();
+            };
+            let pipe = link.pipe.clone();
+            let project = link.root.clone();
+            return blocking(
+                move || {
+                    use crate::remote::Channel;
+                    let req = serde_json::json!({
+                        "op": huddlemux_core::rules::FEATURE,
+                        "project": project,
+                        "set": true,
+                        "rules": {"allow": rules.allow, "deny": rules.deny}
+                    });
+                    pipe.exchange(req).map(|_| ())
+                },
+                |res| match res {
+                    Ok(()) => Msg::Seen,
+                    Err(e) => Msg::Say(crate::toast::Toast::error(e)),
+                },
+            );
+        }
+        if !crate::platform::keeps() {
+            return Task::none();
+        }
+        blocking(
+            move || rules.save(),
+            |res| match res {
+                Ok(()) => Msg::Seen,
+                Err(e) => Msg::Say(crate::toast::Toast::error(e)),
+            },
+        )
     }
     /// The project of the chat in view, when it is on this computer.
     fn tools_project(&self) -> Option<PathBuf> {
@@ -224,13 +354,77 @@ impl App {
         let shown: Vec<_> = seen.all.iter().filter(|tools| here(tools.of)).collect();
         if shown.iter().all(|tools| tools.rows.is_empty()) {
             let none = container(empty("tools", NONE, BELONGS, None, c)).height(260);
-            return column![head, none, self.tools_others(c)].spacing(12).into();
+            return column![head, self.rules_card(c), none, self.tools_others(c)]
+                .spacing(16)
+                .into();
         }
-        let mut body = Column::new().spacing(22).push(head);
+        let mut body = Column::new()
+            .spacing(22)
+            .push(head)
+            .push(self.rules_card(c));
         for tools in shown {
             body = body.push(self.tools_card(tools, seen.project.as_deref(), c))
         }
         body.push(self.tools_others(c)).into()
+    }
+    /// Interactive allowlist/denylist command rules card (works locally and over SSH).
+    fn rules_card(&self, c: Ink) -> El<'_> {
+        let input = field("Örn: git status veya rm -rf", &self.tools.rule_input)
+            .on_input(|s| Finds::RuleTyped(s).into())
+            .on_submit(Finds::RuleAdd(true).into());
+        let has_input = !self.tools.rule_input.trim().is_empty();
+        let allow_btn = press(
+            "İzin ver",
+            Look::Outline,
+            has_input.then(|| Finds::RuleAdd(true).into()),
+        );
+        let deny_btn = press(
+            "Engelle",
+            Look::Danger,
+            has_input.then(|| Finds::RuleAdd(false).into()),
+        );
+        let controls = row![input, allow_btn, deny_btn].spacing(8).align_y(Center);
+        let list_row = |label: &'static str, tone, allow: bool, items: &[String]| {
+            let chips = items.iter().enumerate().map(|(i, pat)| {
+                let rm = tool("close", "Kaldır", Finds::RuleRemove(allow, i).into(), c);
+                let chip = row![
+                    iced_selection::text(pat.clone())
+                        .size(12)
+                        .font(crate::theme::mono())
+                        .style(crate::kit::ink(tone)),
+                    rm
+                ]
+                .spacing(4)
+                .align_y(Center);
+                El::from(
+                    container(chip)
+                        .padding([2, 6])
+                        .style(move |_| crate::theme::surface(c.sunken, c.edge, 6.)),
+                )
+            });
+            let row_chips = iced::widget::Row::with_children(chips)
+                .spacing(6)
+                .wrap()
+                .vertical_spacing(6);
+            column![small(label, c.muted), row_chips].spacing(4)
+        };
+        let mut parts: Vec<El> = vec![
+            small(
+                "Engel kuralları her zaman önceliklidir. Yerel ve SSH izinlerinde geçerlidir.",
+                c.muted,
+            ),
+            controls.into(),
+        ];
+        if !self.tools.rules.allow.is_empty() {
+            parts.push(list_row("İzinli komutlar", c.mint, true, &self.tools.rules.allow).into());
+        }
+        if !self.tools.rules.deny.is_empty() {
+            parts.push(list_row("Engelli komutlar", c.red, false, &self.tools.rules.deny).into());
+        }
+        let card = sheet(parts, Padding::from([12, 14]), c);
+        column![heading("Komut kuralları", c), card]
+            .spacing(8)
+            .into()
     }
     /// The assistants whose files are not read here.
     fn tools_others(&self, c: Ink) -> Option<El<'_>> {

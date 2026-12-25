@@ -89,7 +89,12 @@ impl App {
         let place = self.current().ssh.as_ref().map(|far| far.space.clone());
         // The line below the box shows these two.
         let shown = self.rights().into_iter().filter(|r| r.used.is_some());
-        let low = |r: &Indicator| r.used.is_some_and(|used| 100. - used <= LOW);
+        let threshold = if self.prefs.quota_warn_at > 0 {
+            f64::from(self.prefs.quota_warn_at)
+        } else {
+            100. - LOW
+        };
+        let low = |r: &Indicator| r.used.is_some_and(|used| used >= threshold);
         let new = shown.take(2).filter(low).find(|r| {
             self.low.add(Period {
                 conn,

@@ -429,7 +429,33 @@ fn the_palette_and_the_plus_lead_there_too() {
     let _ = a.update(Move::Enter.into());
     assert!(!a.palette_open());
     assert_eq!(a.current().along.told(), "1 eski sohbet");
-    // From another computer nothing is offered.
+    // From another computer nothing is offered when no sibling SSH tab is open.
     a.tab().ssh = Some(Default::default());
     assert!(a.no_talk().is_some() && a.talks_called("kota").is_empty());
+
+    // When a sibling SSH tab on the same host has messages, cross-agent quoting works.
+    let mut sibling = Tab::new(
+        99,
+        Chat::at(Connection::Codex, "/srv/app".into(), None).unwrap(),
+        "Codex mimari".into(),
+    );
+    sibling.ssh = Some(crate::ssh::Target {
+        space: "mac#p1".into(),
+        ..Default::default()
+    });
+    sibling.add_doc(Doc::new(true, "Analiz et".into()));
+    sibling.add_doc(Doc::new(false, "Hazır".into()));
+    a.tab().ssh = Some(crate::ssh::Target {
+        space: "mac#p1".into(),
+        ..Default::default()
+    });
+    a.tabs.push(sibling);
+    assert!(a.no_talk().is_none());
+    let hits = a.talks_called("mimari");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Codex mimari");
+    let task = a.update(Do::Add(hits[0].id.clone()).into());
+    run(&mut a, task, |msg| matches!(msg, Msg::Along(_)));
+    assert_eq!(a.current().along.told(), "2 eski sohbet");
+    assert!(sent(&a).contains("Analiz et") && sent(&a).contains("Hazır"));
 }

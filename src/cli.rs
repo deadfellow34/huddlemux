@@ -259,9 +259,21 @@ fn change(line: &str, chat: &mut Chat, cat: &Catalog, hud: &mut Hud) -> Result<b
         return Err("Bağlantı için /connect, model için tek değer kullan.".into());
     }
     validate(value)?;
-    let next = (value != "auto").then(|| value.to_owned());
+    let lower = value.replace(['İ', 'I'], "i").to_lowercase();
+    let next = (!matches!(
+        lower.as_str(),
+        "auto" | "otomatik" | "automatic" | "default" | "varsayilan" | "varsayılan"
+    ))
+    .then(|| value.to_owned());
     if matches!(verb, "/thinking" | "/options") {
-        chat.thinking = crate::progress::Detail::parse(value)?;
+        let norm = match lower.as_str() {
+            "kapali" | "kapalı" | "quiet" | "sade" | "dusuk" | "düşük" => "low",
+            "summary" | "ozet" | "özet" | "orta" => "medium",
+            "detailed" | "ayrintili" | "ayrıntılı" | "yuksek" | "yüksek" => "high",
+            "all" | "tam" | "hepsi" => "full",
+            _ => value,
+        };
+        chat.thinking = crate::progress::Detail::parse(norm)?;
         hud.progress.level = chat.thinking;
         hud.notice = format!("İşlem ayrıntısı · {}", chat.thinking.name());
         if paint::enabled() {
@@ -477,6 +489,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                     "pause" => queue.pause(),
                     "resume" => queue.paused = false,
                     "up" => queue.earlier(id),
+                    "down" => queue.later(id),
                     "remove" => {
                         queue.remove(id);
                         // Nothing is held back any more, so the next one goes out by itself.

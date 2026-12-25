@@ -5,7 +5,7 @@ use crate::{
     app::{App, Msg, blocking},
     bleed::bleed,
     graphics,
-    kit::{Look, fold, group, notice, press, setting, sheet},
+    kit::{Look, fold, group, notice, press, setting, sheet, switch},
     platform::tilde,
     sidebar::act::Act,
     theme::{Ink, weight},
@@ -33,6 +33,7 @@ pub struct About {
     /// The facts for the report of a problem are in view.
     facts: bool,
     asking: bool,
+    silent_asking: bool,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
 }
@@ -40,7 +41,10 @@ pub struct About {
 pub enum News {
     Facts,
     Ask,
+    /// Silent startup check: does not show an error banner if offline.
+    AskSilent,
     Told(Result<Version, String>),
+    ToldSilent(Result<Version, String>),
 }
 impl From<News> for Msg {
     fn from(news: News) -> Self {
@@ -64,10 +68,25 @@ impl App {
                 self.about.latest = None;
                 return blocking(latest::ask, |told| News::Told(told).into());
             }
-            News::Ask => {}
+            News::AskSilent if !self.about.asking && !self.about.silent_asking => {
+                self.about.silent_asking = true;
+                return blocking(latest::ask, |told| News::ToldSilent(told).into());
+            }
+            News::Ask | News::AskSilent => {}
             News::Told(told) => {
                 self.about.asking = false;
                 self.about.latest = Some(told);
+            }
+            News::ToldSilent(told) => {
+                self.about.silent_asking = false;
+                if let Ok(v) = told
+                    && v.newer()
+                {
+                    let msg =
+                        format!("Huddlemux {v} hazır. Ayarlar → Hakkında’dan indirebilirsin.");
+                    self.about.latest = Some(Ok(v));
+                    return self.toast(crate::toast::Toast::new(msg));
+                }
             }
         }
         Task::none()
@@ -151,8 +170,19 @@ impl App {
                 graphics::log_file(),
             ),
         ];
+        let auto_update = setting(
+            "Açılışta güncellemeyi denetle",
+            "Yeni Huddlemux sürümü çıktığında Hakkında sayfasında bildirir.",
+            switch(
+                self.prefs.auto_update,
+                super::Set::AutoUpdate(!self.prefs.auto_update).into(),
+                c,
+            ),
+            c,
+        );
         column![
             column![head, trouble].spacing(12),
+            group("Güncellemeler", [Some(auto_update)], c),
             group("Dosyalar", files, c),
             column![title, table].spacing(8)
         ]

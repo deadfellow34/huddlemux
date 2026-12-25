@@ -13,6 +13,7 @@ use crate::{
 pub(super) struct Metrics {
     pub limits: Option<Vec<Card>>,
     context: Option<Context>,
+    stats: Option<crate::index::Stats>,
     model: String,
     summary: String,
     thinking: bool,
@@ -61,6 +62,9 @@ fn local(kind: &str) -> bool {
 impl Metrics {
     pub fn refresh(&mut self, h: &Hud) {
         self.context = Some(h.snapshot());
+        if h.stats.tokens.total > 0 {
+            self.stats = Some(h.stats);
+        }
         self.model = public(&h.model);
         self.summary = summary(&h.progress.summary);
         self.phase = public(&h.progress.phase);
@@ -142,6 +146,21 @@ impl Metrics {
             m.note = public(v["note"].text());
             m.events = v["events"].number();
         }
+        let st = &v["stats"];
+        if st.exists() && st["total"].number::<u64>().is_some() {
+            m.stats = Some(crate::index::Stats {
+                tokens: crate::model::Tokens {
+                    input: st["in"].number().unwrap_or(0),
+                    output: st["out"].number().unwrap_or(0),
+                    read: st["read"].number().unwrap_or(0),
+                    write: st["write"].number().unwrap_or(0),
+                    total: st["total"].number().unwrap_or(0),
+                },
+                usd: st["usd"].number::<f64>().unwrap_or(0.),
+                unpriced: st["unpriced"].yes(),
+                ..Default::default()
+            });
+        }
         if let Value::Array(cards) = &v["limits"] {
             m.limits = Some(
                 cards
@@ -207,8 +226,23 @@ impl Metrics {
         let events = self
             .events
             .map_or_else(String::new, |n| format!(r#""events":{n},"#));
+        let stats = self.stats.filter(|s| s.tokens.total > 0).map_or_else(
+            String::new,
+            |s| {
+                format!(
+                    r#""stats":{{"in":{},"out":{},"read":{},"write":{},"total":{},"usd":{:.6},"unpriced":{}}},"#,
+                    s.tokens.input,
+                    s.tokens.output,
+                    s.tokens.read,
+                    s.tokens.write,
+                    s.tokens.total,
+                    s.usd,
+                    s.unpriced
+                )
+            },
+        );
         fields.push_str(&format!(
-            r#""context":{context},"model":{},"summary":{},"thinking":{},"phase":{},"note":{},"tools":[{tools}],"plan":[{plan}],{events}"#,
+            r#""context":{context},{stats}"model":{},"summary":{},"thinking":{},"phase":{},"note":{},"tools":[{tools}],"plan":[{plan}],{events}"#,
             quote(&self.model),quote(&self.summary),self.thinking,quote(&self.phase),quote(&self.note)
         ));
         fields

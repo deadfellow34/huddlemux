@@ -126,7 +126,7 @@ impl HudView for Hud {
                 meter(&row.name, row.used, MINT, bar)
             ));
         }
-        let cache = (t.input > 0).then(|| 100. * t.read as f64 / t.input as f64);
+        let cache = (t.input > 0).then_some(100. * t.read as f64 / t.input as f64);
         let mut summary = format!(" {} {}", meter("Cache", cache, LILAC, bar), count(t.read));
         let n = |x| if w >= 85 { amount(x) } else { count(x) };
         let io = format!(

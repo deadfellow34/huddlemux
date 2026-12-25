@@ -143,9 +143,10 @@ impl App {
             Act::Open => {
                 self.close_popup();
                 let own = self.current().chat.connection;
+                let agy = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
                 self.extra.card = Some(Card::Board(Form {
                     typed: String::new(),
-                    connection: if own.subscription() {
+                    connection: if own.subscription() || own == agy {
                         own
                     } else {
                         Connection::Codex
@@ -374,10 +375,11 @@ impl App {
         .id(FIELD)
         .on_input(|s| Act::Typed(s).into())
         .on_submit(Act::Add.into());
-        let whom = Connection::ALL.iter().filter(|conn| conn.subscription());
-        let whom = whom.map(|conn| {
-            let chosen = *conn == form.connection;
-            (short_name(*conn), chosen, Act::To(*conn).into())
+        let agy = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
+        let whom = [Connection::Codex, Connection::Claude, agy];
+        let whom = whom.into_iter().map(|conn| {
+            let chosen = conn == form.connection;
+            (short_name(conn), chosen, Act::To(conn).into())
         });
         let scope = [
             ("Bu proje", !form.every, Act::Every(false).into()),

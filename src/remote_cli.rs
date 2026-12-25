@@ -295,9 +295,30 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
         return Err("Paylaşım için etkileşimli terminal gerekli.".into());
     }
     match command.as_str() {
-        "serve" if args[1..].iter().all(|s| s == "--all" || s == "--write") => {
-            let all = args.iter().any(|s| s == "--all");
-            let write = args.iter().any(|s| s == "--write");
+        "serve" => {
+            let mut all = false;
+            let mut write = false;
+            let mut hours: u64 = 8;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--all" => all = true,
+                    "--write" => write = true,
+                    "--hours" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or("Geçerli bir saat değeri ver (--hours 0..168).")?;
+                        hours = raw
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n <= 168)
+                            .ok_or("Geçerli bir saat değeri ver (--hours 0..168).")?;
+                    }
+                    _ => return Err(HELP.into()),
+                }
+                i += 1;
+            }
             let dir = std::env::current_dir().map_err(|e| e.to_string())?;
             println!(
                 "Paylaşım  ·  {}",
@@ -313,9 +334,19 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
                 println!("Salt okunur · Mesaj göndermek için --write kullan.")
             }
             let mode = Guard::streaming().map_err(|e| e.to_string())?;
-            let host = Host::start(dir, all, write, crate::transport())?;
+            let life = if hours == 0 {
+                Duration::from_secs(365 * 24 * 3600)
+            } else {
+                Duration::from_secs(hours * 3600)
+            };
+            let host = Host::start_for(dir, all, write, crate::transport(), life)?;
+            let limit = if hours == 0 {
+                "Süre sınırı kapalı.".to_owned()
+            } else {
+                format!("En fazla {hours} saat.")
+            };
             println!(
-                "{}\nPaylaşım kodu  {}\nEnter veya Ctrl+C ile kapat. En fazla 8 saat.",
+                "{}\nPaylaşım kodu  {}\nEnter veya Ctrl+C ile kapat. {limit}",
                 host.url,
                 host.code()
             );

@@ -283,6 +283,69 @@ impl Claude {
     }
 }
 
+/// Parses one Antigravity `PLANNER_RESPONSE` record into a billable/countable `Call`.
+pub(crate) fn antigravity_call(row: &Value<'_>, at: i64, default_model: &str) -> Option<Call> {
+    if row["type"].text() != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let input_raw = row["input_tokens"].number::<u64>().unwrap_or(0);
+    let read = row["cache_read_tokens"].number::<u64>().unwrap_or(0);
+    let output = row["output_tokens"].number::<u64>().unwrap_or(0);
+    let input = input_raw.saturating_add(read);
+    let total = input.saturating_add(output);
+    if total == 0 {
+        return None;
+    }
+    let raw_model = row["model"].text();
+    let model = if !raw_model.is_empty() {
+        title(raw_model)
+    } else {
+        default_model.to_owned()
+    };
+    let step_key = row["step_index"]
+        .number::<u64>()
+        .map(|n| crate::cache::hash(format!("agy-step-{n}")));
+    Some(Call {
+        at,
+        model,
+        key: step_key,
+        tokens: Tokens {
+            input,
+            output,
+            read,
+            write: 0,
+            total,
+        },
+    })
+}
+
+/// Reads all model calls, latest model name, and latest timestamp from an Antigravity
+/// on-disk `transcript.jsonl`.
+pub(crate) fn antigravity_calls(path: &Path) -> (Vec<Call>, String, i64) {
+    let mut calls = Vec::new();
+    let mut model = String::new();
+    let mut last = 0i64;
+    let _ = lines(path, |_, line| {
+        if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
+            return;
+        }
+        let Some(row) = json::parse(line) else {
+            return;
+        };
+        let at = crate::chat::logged(&row).unwrap_or(0);
+        if at > last {
+            last = at;
+        }
+        if let Some(call) = antigravity_call(&row, at, &model) {
+            if !call.model.is_empty() {
+                model.clone_from(&call.model);
+            }
+            calls.push(call);
+        }
+    });
+    (calls, model, last)
+}
+
 /// Finds the calls to the model in the rows of a log that is read as it grows.
 pub(crate) struct Calls {
     log: Log,
@@ -305,6 +368,14 @@ impl Calls {
         match self.log.connection.provider() {
             Provider::Codex => self.codex.event(&mut self.log, row, at, 0),
             Provider::Claude => self.claude.event(&mut self.log, row, at),
+            Provider::Acp(crate::connection::Profile::Antigravity) => {
+                if let Some(call) = antigravity_call(row, at, &self.log.model) {
+                    if !call.model.is_empty() {
+                        self.log.model.clone_from(&call.model);
+                    }
+                    self.log.calls.push(call);
+                }
+            }
             Provider::Acp(_) => {}
         }
     }

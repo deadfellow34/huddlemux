@@ -77,8 +77,15 @@ impl Ledgers {
     /// None for a chat that has not begun, or that no assistant keeps a log of. It stops after
     /// about so much time, and the next look goes on from there.
     pub fn look(&mut self, chat: &Chat, time: Duration) -> Option<Ledger> {
-        let id = chat.id.as_deref();
-        let id = id.filter(|_| chat.connection.subscription())?;
+        let agy = chat.connection
+            == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity);
+        let id = if agy {
+            chat.remote.as_deref().or(chat.id.as_deref())?
+        } else {
+            chat.id
+                .as_deref()
+                .filter(|_| chat.connection.subscription())?
+        };
         let mut known = self.0.iter().map(|known| &known.log);
         let known = known.find(|log| log.to_string_lossy().contains(id) && log.is_file());
         let log = known.cloned().or_else(|| log_of(chat))?;
@@ -234,6 +241,11 @@ impl Log {
                 let asked = has("\"user_message\"") || has("\"UserMessage\"");
                 (head || usage || asked || has("_call\""), true)
             }
+            Provider::Acp(crate::connection::Profile::Antigravity) => {
+                let user = has("\"USER_INPUT\"");
+                let reply = has("\"PLANNER_RESPONSE\"");
+                (user || reply, reply)
+            }
             _ => {
                 let answer = has("\"type\":\"assistant\"");
                 let result = has("\"tool_use_id\":\"");
@@ -257,6 +269,7 @@ impl Log {
     fn row(&mut self, row: &Value<'_>, at: i64) {
         self.calls.row(row, at);
         let codex = self.provider == Provider::Codex;
+        let agy = self.provider == Provider::Acp(crate::connection::Profile::Antigravity);
         let kind = row["type"].text();
         let mut asked = false;
         if !self.sub && !injected(row) {
@@ -266,14 +279,28 @@ impl Log {
         }
         let again = self.starts.last().is_some_and(|last| at - last <= TWICE);
         let asked = asked && !(codex && again);
-        let rests = match codex {
-            true => asked || kind == "turn_context",
+        let rests = match (codex, agy) {
+            (true, _) => asked || kind == "turn_context",
+            (_, true) => kind == "USER_INPUT",
             // What was written while it worked did not begin anything.
-            false => kind == "user",
+            (false, false) => kind == "user",
         };
         self.passes(at, !rests);
         if asked {
             self.starts.push(at)
+        }
+        if agy {
+            if kind == "PLANNER_RESPONSE" {
+                for call in row["tool_calls"].items() {
+                    let name = call["name"].text();
+                    if name == "update_steps" {
+                        continue;
+                    }
+                    self.waits |= name == "ask_question";
+                    self.uses(name, at);
+                }
+            }
+            return;
         }
         if codex {
             let p = &row["payload"];
@@ -323,7 +350,9 @@ impl Log {
 }
 /// The time of a record that is not read. Letters of a text have a stroke before each quote.
 fn stamp(line: &str) -> Option<i64> {
-    let (_, rest) = line.split_once("\"timestamp\":\"")?;
+    let (_, rest) = line
+        .split_once("\"timestamp\":\"")
+        .or_else(|| line.split_once("\"created_at\":\""))?;
     crate::time::parse(rest.split_once('"')?.0)
 }
 

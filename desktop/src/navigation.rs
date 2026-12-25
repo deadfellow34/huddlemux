@@ -146,7 +146,12 @@ impl App {
     pub fn chat_width(&self) -> f32 {
         let w = self.pane_width();
         let gutter = ((w - 600.) * 0.35).clamp(18., 56.);
-        (w - 2. * gutter).clamp(1., 736.)
+        match self.prefs.chat_width {
+            0 => (w - 2. * gutter).clamp(1., 640.),
+            2 => (w - 2. * gutter).clamp(1., 1020.),
+            3 => (w - 36.).max(1.),
+            _ => (w - 2. * gutter).clamp(1., 736.),
+        }
     }
     pub fn scrim(&self, action: Msg, dim: bool) -> El<'_> {
         let veil = if dim {
