@@ -36,6 +36,8 @@ pub struct About {
     silent_asking: bool,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
+    /// Cached byte count of `~/.ortak/cache/` after a manual clear.
+    cache_bytes: Option<u64>,
 }
 #[derive(Clone, Debug)]
 pub enum News {
@@ -45,6 +47,8 @@ pub enum News {
     AskSilent,
     Told(Result<Version, String>),
     ToldSilent(Result<Version, String>),
+    ClearCache,
+    CacheCleared(u64),
 }
 impl From<News> for Msg {
     fn from(news: News) -> Self {
@@ -87,6 +91,15 @@ impl App {
                     self.about.latest = Some(Ok(v));
                     return self.toast(crate::toast::Toast::new(msg));
                 }
+            }
+            News::ClearCache => {
+                return blocking(crate::fast_cache::clear_all, |left| {
+                    News::CacheCleared(left).into()
+                });
+            }
+            News::CacheCleared(left) => {
+                self.about.cache_bytes = Some(left);
+                return self.toast(crate::toast::Toast::new("Hızlı önbellek temizlendi."));
             }
         }
         Task::none()
@@ -158,7 +171,26 @@ impl App {
             let open = press("Klasörü aç", Look::Outline, Some(Act::Folder(dir).into()));
             Some(setting(title, format!("{hint}\n{}", tilde(&path)), open, c))
         };
+        let bytes = self
+            .about
+            .cache_bytes
+            .unwrap_or_else(crate::fast_cache::total_bytes);
+        let size = crate::fast_cache::format_bytes(bytes);
+        let clear = press(
+            "Önbelleği temizle",
+            Look::Outline,
+            (bytes > 0).then(|| News::ClearCache.into()),
+        );
+        let cache_row = setting(
+            "Hızlı sohbet önbelleği",
+            format!(
+                "SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}"
+            ),
+            clear,
+            c,
+        );
         let files = [
+            Some(cache_row),
             folder(
                 "Huddlemux’un verileri",
                 "Sohbet kayıtları ve ayarlar bu bilgisayarda durur.",

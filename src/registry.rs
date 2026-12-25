@@ -156,6 +156,118 @@ pub fn merge(base: &Path, entries: Vec<Entry>) -> Result<(), String> {
     system::atomic(&dir.join("registry.jsonl"), data.as_bytes()).map_err(|e| e.to_string())
 }
 
+const OPTIONS_LIMIT: u64 = 512 * 1024;
+
+fn encode_option_list(list: &crate::stream::OptionList) -> String {
+    let items = list
+        .items
+        .iter()
+        .take(128)
+        .map(|(id, name)| format!("[{},{}]", quote(id), quote(name)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"id":{},"label":{},"current":{},"method":{},"items":[{items}]}}"#,
+        quote(&list.id),
+        quote(&list.label),
+        quote(&list.current),
+        quote(&list.method)
+    )
+}
+fn decode_option_list(v: &json::Value<'_>) -> crate::stream::OptionList {
+    crate::stream::OptionList {
+        id: v["id"].text().to_owned(),
+        label: v["label"].text().to_owned(),
+        current: v["current"].text().to_owned(),
+        method: v["method"].text().to_owned(),
+        items: v["items"]
+            .items()
+            .iter()
+            .take(128)
+            .filter_map(|pair| {
+                let [id, name] = pair.items() else {
+                    return None;
+                };
+                let id = id.text();
+                (!id.is_empty()).then(|| (id.to_owned(), crate::model::clean(name.text())))
+            })
+            .collect(),
+    }
+}
+/// Encodes ACP `Settings` (model, mode, effort) as JSON for caching and SSH `providers`.
+pub fn encode_settings(s: &crate::stream::Settings) -> String {
+    format!(
+        r#"{{"model":{},"mode":{},"effort":{}}}"#,
+        encode_option_list(&s.model),
+        encode_option_list(&s.mode),
+        encode_option_list(&s.effort)
+    )
+}
+fn decode_settings(v: &json::Value<'_>) -> Option<crate::stream::Settings> {
+    if !matches!(v, json::Value::Object(_)) {
+        return None;
+    }
+    let s = crate::stream::Settings {
+        model: decode_option_list(&v["model"]),
+        mode: decode_option_list(&v["mode"]),
+        effort: decode_option_list(&v["effort"]),
+    };
+    let any = !s.model.items.is_empty() || !s.mode.items.is_empty() || !s.effort.items.is_empty();
+    any.then_some(s)
+}
+/// Reads last-known ACP options for `profile` from `<base>/acp-v1/options.json`.
+pub fn load_options(base: &Path, profile: Profile) -> Option<crate::stream::Settings> {
+    let path = base.join("acp-v1/options.json");
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > OPTIONS_LIMIT {
+        return None;
+    }
+    let data = fs::read(&path).ok()?;
+    let v = json::parse(&data)?;
+    decode_settings(&v[profile.bin()])
+}
+/// Persists last-known ACP options for `profile` in `<base>/acp-v1/options.json`.
+pub fn save_options(
+    base: &Path,
+    profile: Profile,
+    settings: &crate::stream::Settings,
+) -> Result<(), String> {
+    if settings.model.items.is_empty()
+        && settings.mode.items.is_empty()
+        && settings.effort.items.is_empty()
+    {
+        return Ok(());
+    }
+    let dir = base.join("acp-v1");
+    system::private(&dir).map_err(|e| e.to_string())?;
+    let _guard = system::lock(&dir.join(".lock"), true)?;
+    let path = dir.join("options.json");
+    let mut map: std::collections::BTreeMap<String, crate::stream::Settings> =
+        std::collections::BTreeMap::new();
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() <= OPTIONS_LIMIT
+        && let Ok(data) = fs::read(&path)
+        && let Some(json::Value::Object(entries)) = json::parse(&data)
+    {
+        for (k, val) in entries {
+            if let Some(s) = decode_settings(&val) {
+                map.insert(k.into_owned(), s);
+            }
+        }
+    }
+    map.insert(profile.bin().to_owned(), settings.clone());
+    let body = map
+        .iter()
+        .map(|(k, s)| format!("{}:{}", quote(k), encode_settings(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let encoded = format!("{{{body}}}");
+    if encoded.len() as u64 > OPTIONS_LIMIT {
+        return Err("ACP seçenek önbelleği sınırı aşıldı.".into());
+    }
+    system::atomic(&path, encoded.as_bytes()).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +296,26 @@ mod tests {
         let names = |base: &Path| read(base).unwrap().into_iter().map(|e| e.log().title);
         assert_eq!(names(&base).collect::<Vec<_>>(), ["Şema düzeni", "Ad"]);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn acp_options_cache_round_trips_per_profile() {
+        let base = std::env::temp_dir().join(format!("ortak-acp-opts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut s = crate::stream::Settings::default();
+        s.model.id = "model".into();
+        s.model.current = "gemini-4-neon".into();
+        s.model.method = "session/set_config_option".into();
+        s.model.items = vec![("gemini-4-neon".into(), "Gemini Neon".into())];
+        s.effort.id = "thought_level".into();
+        s.effort.current = "high".into();
+        s.effort.method = "session/set_config_option".into();
+        s.effort.items = vec![("low".into(), "Low".into()), ("high".into(), "High".into())];
+        save_options(&base, Profile::Antigravity, &s).unwrap();
+        let loaded = load_options(&base, Profile::Antigravity).expect("loaded");
+        assert_eq!(loaded.model.current, "gemini-4-neon");
+        assert_eq!(loaded.effort.items.len(), 2);
+        assert!(load_options(&base, Profile::OpenCode).is_none());
+        let _ = fs::remove_dir_all(&base);
     }
 }

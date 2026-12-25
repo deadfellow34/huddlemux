@@ -302,15 +302,35 @@ impl App {
             .map(|r| r.folder.as_str())
             .filter(|f| !f.is_empty())
     }
+    /// Preloads cached SSH chat lists for saved profiles so the sidebar renders immediately on launch.
+    pub(super) fn preload_cached_chats(&mut self) {
+        let ids: Vec<String> = self.ssh.profiles.iter().map(Profile::id).collect();
+        for id in ids {
+            let entry = self.ssh.chats.of.entry(id.clone()).or_default();
+            if entry.rows.is_empty()
+                && let Some(cached) = crate::fast_cache::load_ssh_chats(&id)
+            {
+                entry.hear(&cached, |_| false);
+                // Keep `at = 0` so the first live sync does not trigger false "new answer" badges.
+                entry.at = 0;
+            }
+        }
+    }
     /// The same for a connection that is new.
     pub(super) fn ssh_meet(&mut self, space: &str) -> Task<Msg> {
         let Some(link) = self.ssh.links.get(space) else {
             return Task::none();
         };
         let old = (!link.tells).then(|| version(&self.ssh.hello));
-        let others = self.ssh.chats.of.entry(link.profile.id()).or_default();
+        let host_id = link.profile.id();
+        let others = self.ssh.chats.of.entry(host_id.clone()).or_default();
         if old.is_some() {
             *others = Others::default()
+        } else if others.rows.is_empty()
+            && let Some(cached) = crate::fast_cache::load_ssh_chats(&host_id)
+        {
+            others.hear(&cached, |_| false);
+            others.at = 0;
         }
         others.old = old;
         self.ssh_look(space)
@@ -347,6 +367,7 @@ impl App {
                 others.heard = n;
                 others.failed = answer.is_err();
                 if let Ok(v) = answer {
+                    crate::fast_cache::save_ssh_chats(id.clone(), v.clone());
                     let tabs = &self.tabs;
                     others.hear(&v, |chat| {
                         let space = format!("{id}#{}", chat.project);

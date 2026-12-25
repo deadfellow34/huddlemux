@@ -1495,6 +1495,11 @@ impl App {
         let mut tab = Tab::new(self.serial, chat, title);
         tab.chat.thinking = self.prefs.detail;
         self.apply_bypass_policy(&mut tab);
+        if let Some(opts) =
+            self.cached_acp_options(tab.chat.connection, None, tab.chat.model.as_deref())
+        {
+            tab.options = opts;
+        }
         if self.current().docs.is_empty()
             && self.current().draft.text().is_empty()
             && !self.current().laden()

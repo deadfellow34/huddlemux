@@ -35,6 +35,7 @@ mod errand;
 mod export;
 mod extra;
 mod fade;
+mod fast_cache;
 mod find;
 mod fit;
 mod follow;

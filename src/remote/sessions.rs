@@ -334,6 +334,27 @@ impl Board {
         let chat = self.state.lock().ok()?.slots.get(&key)?.chat.clone();
         self.allowed(&chat).then_some(chat)
     }
+    /// Lightweight `len:mtime` stamp of the transcript file on disk, without reading its body.
+    pub(super) fn stamp(&self, key: u64) -> Option<String> {
+        let chat = self.snapshot(key)?;
+        let begun = || {
+            if chat.connection
+                == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity)
+                && let Some(id) = chat.remote.as_deref()
+            {
+                return crate::chat::antigravity_transcript(id);
+            }
+            log_of(&chat).filter(|_| chat.remote.is_none())
+        };
+        let file = chat.source.clone().or_else(begun)?;
+        let meta = std::fs::metadata(&file).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        Some(format!("{}:{mtime}", meta.len()))
+    }
     fn allowed(&self, chat: &Chat) -> bool {
         !(self.keyless && chat.connection.api())
             && chat

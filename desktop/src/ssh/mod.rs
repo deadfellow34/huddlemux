@@ -421,6 +421,8 @@ pub struct Target {
     pub(crate) modes: bool,
     /// It gives an ACP agent full access when it is asked to.
     pub(crate) frees: bool,
+    /// Remote file stamp (`len:mtime`) of the page currently displayed from cache.
+    pub(super) cached_stamp: String,
 }
 impl State {
     /// Closes the form of a computer that was opened to be changed.
@@ -905,6 +907,21 @@ impl App {
                         focus_id = Some(tab.id)
                     }
                 }
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].ssh.as_ref().is_some_and(|s| s.space == space) {
+                        let opts = self.cached_acp_options(
+                            self.tabs[i].chat.connection,
+                            Some(&space),
+                            self.tabs[i].chat.model.as_deref(),
+                        );
+                        if let Some(opts) = opts
+                            && self.tabs[i].options.model.items.is_empty()
+                            && self.tabs[i].options.effort.items.is_empty()
+                        {
+                            self.tabs[i].options = opts;
+                        }
+                    }
+                }
                 if let Some(id) = focus_id {
                     let mut tasks = vec![save, self.update(Msg::Focus(id))];
                     for tab in reload {
@@ -1032,6 +1049,9 @@ impl App {
             ..Default::default()
         });
         self.apply_bypass_policy(&mut tab);
+        if let Some(opts) = self.cached_acp_options(conn, Some(space), tab.chat.model.as_deref()) {
+            tab.options = opts;
+        }
         self.tabs.push(tab);
         if self.is_far() {
             // The empty chat that every start brings is not needed any more.

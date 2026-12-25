@@ -101,6 +101,7 @@ impl App {
             }
         }
         self.ssh.take(list);
+        self.preload_cached_chats();
         // The new address may have been taken until now.
         tasks.push(self.ssh_moved());
         Task::batch(tasks)

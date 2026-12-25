@@ -77,6 +77,9 @@ impl Client {
         self.caps.models = !s.model.items.is_empty();
         self.caps.effort = !s.effort.items.is_empty();
         self.settings = s;
+        if self.caps.models || self.caps.effort || self.caps.mode {
+            let _ = registry::save_options(&self.base, self.profile, &self.settings);
+        }
     }
     pub(super) fn publish(&self, out: &mut dyn Sink) {
         let hud = out.state();

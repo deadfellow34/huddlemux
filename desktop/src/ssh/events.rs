@@ -33,15 +33,29 @@ pub(super) fn refresh(t: &Tab) -> Value {
     let bin = t.chat.connection.provider().bin();
     json!({"op":"work","action":"refresh","provider":bin,"tab":t.id,"turn":t.turn})
 }
-fn option(v: &Value) -> OptionList {
+pub(super) fn option(v: &Value) -> OptionList {
     OptionList {
+        id: get(v, "id"),
+        label: get(v, "label"),
         current: get(v, "current"),
+        method: get(v, "method"),
         items: items(&v["items"])
             .iter()
             .filter_map(|x| Some((clean(x[0].as_str()?), clean(x[1].as_str()?))))
             .collect(),
-        ..Default::default()
     }
+}
+pub(super) fn settings_from_value(v: &Value) -> Option<Settings> {
+    if !v.is_object() {
+        return None;
+    }
+    let s = Settings {
+        model: option(&v["model"]),
+        mode: option(&v["mode"]),
+        effort: option(&v["effort"]),
+    };
+    let any = !s.model.items.is_empty() || !s.mode.items.is_empty() || !s.effort.items.is_empty();
+    any.then_some(s)
 }
 pub(super) fn reply(v: &Value) -> Result<Reply, String> {
     Reply::decode(v.to_string().as_bytes())
@@ -611,7 +625,38 @@ impl App {
         }
         need.then(|| iced::time::every(Duration::from_millis(interval)).map(|_| message(Ui::Pulse)))
     }
+    pub(crate) fn cached_acp_options(
+        &self,
+        conn: Connection,
+        space: Option<&str>,
+        current_model: Option<&str>,
+    ) -> Option<Settings> {
+        let profile = conn.profile()?;
+        let mut s = match space {
+            Some(space) => {
+                let link = self.ssh.links.get(space)?;
+                let p = items(&link.providers)
+                    .iter()
+                    .find(|p| p["bin"] == conn.provider().bin())?;
+                settings_from_value(&p["options"])?
+            }
+            None => {
+                if cfg!(test) {
+                    return None;
+                }
+                let own = huddlemux_core::system::own().ok()?;
+                huddlemux_core::registry::load_options(&own, profile)?
+            }
+        };
+        if let Some(m) = current_model.filter(|m| !m.is_empty())
+            && s.model.items.iter().any(|(id, _)| id == m)
+        {
+            s.model.current = m.to_owned();
+        }
+        Some(s)
+    }
     pub fn ssh_read(&mut self, id: u64, older: bool) -> Task<Msg> {
+        let steps_word = steps::Look::of(&self.prefs).word().to_owned();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return Task::none();
         };
@@ -619,8 +664,35 @@ impl App {
         if t.busy || t.loading || s.key == 0 || s.lost || (older && s.before.is_empty()) {
             return Task::none();
         }
-        t.loading = true;
-        t.reads_steps(older);
+        let mut cached_stamp = String::new();
+        if !older
+            && t.docs.is_empty()
+            && let Some(session) = t.chat.id.as_deref()
+            && let Some((stamp, cached_v)) = crate::fast_cache::load_story(
+                &s.space,
+                t.chat.connection.provider().bin(),
+                session,
+                &steps_word,
+            )
+            && let Ok(r) = reply(&cached_v)
+        {
+            t.reads_steps(false);
+            if let Ok(first) = t.takes_page(cached_v, &r.older) {
+                t.begin_far(&first);
+                history(t, r, false);
+                if let Some(s) = &mut t.ssh {
+                    s.cached_stamp.clone_from(&stamp);
+                }
+                cached_stamp = stamp;
+            }
+        }
+        let had_cache = !cached_stamp.is_empty();
+        if !had_cache {
+            t.loading = true;
+            t.reads_steps(older);
+        } else if !older {
+            t.reads_steps(false);
+        }
         let Some(s) = &t.ssh else { return Task::none() };
         let req = Request::Read(
             s.key,
@@ -632,6 +704,16 @@ impl App {
         );
         let mut req = wire(req);
         req["follow"] = json!(!older);
+        if !older {
+            let stamp = if !cached_stamp.is_empty() {
+                cached_stamp
+            } else {
+                s.cached_stamp.clone()
+            };
+            if !stamp.is_empty() {
+                req["stamp"] = json!(stamp);
+            }
+        }
         self.ssh_request(id, Op::Read(older), req)
     }
     pub fn ssh_dispatch(&mut self, cmd: Command, retry: Option<u64>) -> Task<Msg> {
@@ -1102,28 +1184,51 @@ impl App {
                 }
                 return self.ssh_pulse();
             }
-            Op::Read(older) => match reply(&v) {
-                Ok(r) => {
-                    let v = match t.takes_page(v, &r.older) {
-                        Ok(first) => first,
-                        Err(before) => return self.ssh_request(id, op, before),
-                    };
-                    let waited = t.waits_with();
-                    let unsure = t.unconfirmed().filter(|_| !older);
-                    t.begin_far(&v);
-                    history(t, r, older);
-                    t.wait_ends(waited);
-                    t.sure_of(unsure);
-                    if !older {
-                        t.follow_far(&v, &mut link.follow)
-                    }
-                    let shown = t.stays_there();
-                    if active && !t.follow {
-                        return shown;
-                    }
+            Op::Read(older) => {
+                if !older && v["unchanged"] == true {
+                    t.loading = false;
+                    t.follow_far(&v, &mut link.follow);
+                    return Task::none();
                 }
-                Err(e) => fail(t, &e, false),
-            },
+                match reply(&v) {
+                    Ok(r) => {
+                        let stamp = v["stamp"].as_str().unwrap_or_default().to_owned();
+                        let raw_for_cache = (!older && !stamp.is_empty()).then(|| v.clone());
+                        let v = match t.takes_page(v, &r.older) {
+                            Ok(first) => first,
+                            Err(before) => return self.ssh_request(id, op, before),
+                        };
+                        let waited = t.waits_with();
+                        let unsure = t.unconfirmed().filter(|_| !older);
+                        t.begin_far(&v);
+                        history(t, r, older);
+                        t.wait_ends(waited);
+                        t.sure_of(unsure);
+                        if !older {
+                            t.follow_far(&v, &mut link.follow);
+                            if let (Some(raw), Some(session), Some(s)) =
+                                (raw_for_cache, t.chat.id.clone(), t.ssh.as_mut())
+                            {
+                                s.cached_stamp.clone_from(&stamp);
+                                let steps_word = steps::Look::of(&self.prefs).word().to_owned();
+                                crate::fast_cache::save_story(
+                                    s.space.clone(),
+                                    t.chat.connection.provider().bin().to_owned(),
+                                    session,
+                                    steps_word,
+                                    stamp,
+                                    raw,
+                                );
+                            }
+                        }
+                        let shown = t.stays_there();
+                        if active && !t.follow {
+                            return shown;
+                        }
+                    }
+                    Err(e) => fail(t, &e, false),
+                }
+            }
             Op::Poll => {
                 let steered_entry = t.followups.steered_id();
                 if let Err(e) = update(t, &v) {

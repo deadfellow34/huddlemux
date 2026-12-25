@@ -183,6 +183,7 @@ pub(super) fn available(c: Connection, dir: &Path) -> bool {
     !c.api() && crate::discovery::resolve(c.provider(), dir).is_ok()
 }
 fn providers(dir: &Path, cat: &Catalog) -> String {
+    let own = system::own().ok();
     let entries = Connection::ALL
         .iter()
         .filter(|c| !c.api())
@@ -203,10 +204,16 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let current=cat.current(&chat);
+            let current = cat.current(&chat);
+            let options = c
+                .profile()
+                .and_then(|p| own.as_deref().and_then(|o| crate::registry::load_options(o, p)))
+                .map(|s| format!(r#","options":{}"#, crate::registry::encode_settings(&s)))
+                .unwrap_or_default();
             format!(
-                r#"{{"default":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]}}"#,
-                quote(&current.id),current.window.unwrap_or(0),
+                r#"{{"default":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]{options}}}"#,
+                quote(&current.id),
+                current.window.unwrap_or(0),
                 quote(c.provider().bin()),
                 available(c, dir),
                 models
@@ -461,6 +468,33 @@ impl Project {
             "read" => {
                 let before = follows.as_deref().unwrap_or(v["before"].text());
                 let steps = Steps::asked(v);
+                let stamp = slot
+                    .record
+                    .filter(|_| v["before"].text().is_empty())
+                    .and_then(|rec| self.board.stamp(rec));
+                let asked_stamp = v["stamp"].text();
+                if !asked_stamp.is_empty()
+                    && v["before"].text().is_empty()
+                    && stamp.as_deref() == Some(asked_stamp)
+                {
+                    let now = time::now();
+                    let mut out = format!(
+                        r#"{{"unchanged":true,"stamp":{},"revision":{rev},"writable":{},"now":{now}"#,
+                        quote(asked_stamp),
+                        self.write
+                    );
+                    if slot.chat.id.is_some() {
+                        let state = queue::transact(&self.root, &slot.chat, None, None)
+                            .unwrap_or_else(|_| "null".into());
+                        out.push_str(&format!(r#","queue":{state}"#));
+                    }
+                    if follows.is_some() {
+                        let page = slot.record.is_some();
+                        out.push_str(&format!(r#","follow":true,"page":{page}"#));
+                    }
+                    out.push('}');
+                    return Ok(out);
+                }
                 // From the last one back, as far as they fit.
                 let (mut rows, mut room) = (Vec::new(), Room::of(steps));
                 let mut reply = match slot.record {
@@ -485,6 +519,10 @@ impl Project {
                     let (rows, now) = (rows.join(","), time::now());
                     encoded.pop();
                     encoded.push_str(&format!(r#","entries":[{rows}],"now":{now}}}"#))
+                }
+                if let Some(stamp) = &stamp {
+                    encoded.pop();
+                    encoded.push_str(&format!(r#","stamp":{}}}"#, quote(stamp)));
                 }
                 if slot.chat.id.is_some() && v["before"].text().is_empty() {
                     let state = queue::transact(&self.root, &slot.chat, None, None)

@@ -3390,3 +3390,7 @@ ve {} dosya daha	and {} more files
 Git bundan sonra durduruldu.	Git was stopped after this.
 · {} hata	· {} errors
 karakter	characters
+Hızlı sohbet önbelleği	Fast chat cache
+Önbelleği temizle	Clear cache
+Hızlı önbellek temizlendi.	Fast cache cleared.
+SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}	Stores the SSH chat list and recently opened chats compressed (up to 25 MB). Now: {size}

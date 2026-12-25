@@ -136,7 +136,9 @@ impl App {
         let t = self.current();
         // An agent is asked for the change, and a message is on its way or waits for a copy.
         let sends = t.makes() && t.chat.connection.profile().is_some();
-        if t.busy || sends || t.ssh.as_ref().is_some_and(Target::asks) {
+        let read_only_acp =
+            t.chat.connection.profile().is_some() && t.ssh.is_some() && !self.ssh_writable();
+        if t.busy || sends || read_only_acp || t.ssh.as_ref().is_some_and(Target::asks) {
             self.tab().pick_later(key, value);
             return focus();
         }
@@ -164,10 +166,21 @@ impl App {
         let mut tasks = Vec::new();
         for i in 0..self.tabs.len() {
             let t = &self.tabs[i];
-            // The other computer takes nothing while it is asked about Git.
+            // The other computer takes nothing while it is asked about Git or still read-only.
             let asks = |s: &Target| s.asks() || t.loading;
             let asked = t.ssh.as_ref().is_some_and(asks);
-            if t.busy || asked || t.makes() || (t.picks.is_empty() && !t.followups.ready) {
+            let read_only = t.ssh.as_ref().is_some_and(|s| {
+                self.ssh
+                    .links
+                    .get(&s.space)
+                    .is_none_or(|l| !l.write || l.pipe.closed())
+            });
+            if t.busy
+                || asked
+                || read_only
+                || t.makes()
+                || (t.picks.is_empty() && !t.followups.ready)
+            {
                 continue;
             }
             self.active = i;

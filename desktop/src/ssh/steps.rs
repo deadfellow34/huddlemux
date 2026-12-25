@@ -29,7 +29,7 @@ const PAGES: usize = 12;
 
 /// How much of the steps the host is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-enum Look {
+pub(super) enum Look {
     /// None of them is shown.
     Names,
     /// Also what is behind a step, for whoever opens it.
@@ -37,14 +37,14 @@ enum Look {
     Full,
 }
 impl Look {
-    fn of(p: &Prefs) -> Self {
+    pub(super) fn of(p: &Prefs) -> Self {
         match p.detail {
             _ if !p.summary || !p.steps => Self::Names,
             Detail::Full => Self::Full,
             _ => Self::Short,
         }
     }
-    fn word(self) -> &'static str {
+    pub(super) fn word(self) -> &'static str {
         match self {
             Self::Names => "names",
             Self::Short => "short",
