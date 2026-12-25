@@ -517,6 +517,9 @@ impl App {
     pub fn ssh_link(&self) -> Option<&Link> {
         self.ssh.links.get(&self.current().ssh.as_ref()?.space)
     }
+    pub(crate) fn ssh_profiles(&self) -> Vec<Profile> {
+        self.ssh.profiles.clone()
+    }
     /// Connects to a computer that is known, or with what the form says.
     /// `direct` goes on to the project of the last time.
     fn ssh_test(&mut self, known: Option<Profile>, direct: bool) -> Task<Msg> {

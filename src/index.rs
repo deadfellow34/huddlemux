@@ -238,6 +238,34 @@ impl Index {
             return None;
         }
         let base = match provider {
+            Provider::Acp(crate::connection::Profile::Antigravity) => {
+                if let Some(path) = crate::chat::antigravity_transcript(id) {
+                    return Some(path);
+                }
+                let from_local = self.local.iter().find_map(|log| {
+                    if log.id == id
+                        && let crate::connection::Source::Remote(remote) = &log.source
+                    {
+                        crate::chat::antigravity_transcript(remote)
+                    } else {
+                        None
+                    }
+                });
+                if from_local.is_some() {
+                    return from_local;
+                }
+                let entries = crate::registry::read(&self.own).ok()?;
+                return entries.into_iter().find_map(|entry| {
+                    let log = entry.log();
+                    if log.id == id
+                        && let crate::connection::Source::Remote(remote) = &log.source
+                    {
+                        crate::chat::antigravity_transcript(remote)
+                    } else {
+                        None
+                    }
+                });
+            }
             Provider::Acp(_) => return None,
             Provider::Codex => self.codex.join("sessions"),
             Provider::Claude => self.claude.join("projects"),
@@ -289,7 +317,19 @@ impl Index {
     pub fn pulse(&mut self) -> Pulse {
         let mut files = self.logs().0;
         files.retain(|f| f.parent.is_none());
-        let (lively, new) = self.lively(&files);
+        let mut lively_files = self.antigravity_files();
+        let (lively, new) = if lively_files.is_empty() {
+            self.lively(&files)
+        } else {
+            lively_files.extend(files.iter().map(|f| FileInfo {
+                path: f.path.clone(),
+                provider: f.provider,
+                stamp: f.stamp,
+                parent: f.parent.clone(),
+                cached: None,
+            }));
+            self.lively(&lively_files)
+        };
         Pulse {
             lively: new.then_some(lively),
             grown: self.grew(files),
@@ -297,8 +337,46 @@ impl Index {
     }
     /// The listed chats that were written to in the last half hour.
     pub fn written_to(&mut self) -> Vec<Lively> {
-        let files = self.logs().0;
+        let mut files = self.logs().0;
+        files.extend(self.antigravity_files());
         self.lively(&files).0
+    }
+    /// On-disk transcripts of Antigravity chats in the local registry.
+    fn antigravity_files(&self) -> Vec<FileInfo> {
+        let mut out = Vec::new();
+        for log in &self.local {
+            if log.connection
+                != crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity)
+            {
+                continue;
+            }
+            let crate::connection::Source::Remote(remote) = &log.source else {
+                continue;
+            };
+            let Some(path) = crate::chat::antigravity_transcript(remote) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            out.push(FileInfo {
+                path,
+                provider: Provider::Acp(crate::connection::Profile::Antigravity),
+                stamp: Stamp {
+                    modified,
+                    len: meta.len(),
+                },
+                parent: None,
+                cached: None,
+            });
+        }
+        out
     }
     /// The same with a word on whether something is new about them. It costs the
     /// end of each log that has grown.
@@ -307,7 +385,11 @@ impl Index {
         let mut ends = HashMap::new();
         let mut new = false;
         let mut all = Vec::new();
-        let listed = |f: &&FileInfo| f.parent.is_none() && self.data.contains_key(&f.path);
+        let listed = |f: &&FileInfo| {
+            f.parent.is_none()
+                && (self.data.contains_key(&f.path)
+                    || f.provider == Provider::Acp(crate::connection::Profile::Antigravity))
+        };
         for f in files.iter().filter(listed) {
             let last = time::seconds(f.stamp.modified);
             if last < since {
@@ -390,22 +472,30 @@ impl Index {
                 .into_iter()
                 .map(|e| {
                     let mut log = e.log();
-                    if !preview
-                        && log.connection
-                            == crate::connection::Connection::LocalAcp(
-                                crate::connection::Profile::Antigravity,
-                            )
+                    if log.connection
+                        == crate::connection::Connection::LocalAcp(
+                            crate::connection::Profile::Antigravity,
+                        )
                         && let crate::connection::Source::Remote(remote) = &log.source
                         && let Some(path) = crate::chat::antigravity_transcript(remote)
                     {
-                        let (calls, model, last) = parse::antigravity_calls(&path);
-                        if !calls.is_empty() {
-                            log.calls = calls;
-                            if !model.is_empty() {
-                                log.model = model;
+                        if preview {
+                            if let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) {
+                                let at = time::seconds(modified);
+                                if at > log.last {
+                                    log.last = at;
+                                }
                             }
-                            if last > log.last {
-                                log.last = last;
+                        } else {
+                            let (calls, model, last) = parse::antigravity_calls(&path);
+                            if !calls.is_empty() {
+                                log.calls = calls;
+                                if !model.is_empty() {
+                                    log.model = model;
+                                }
+                                if last > log.last {
+                                    log.last = last;
+                                }
                             }
                         }
                     }

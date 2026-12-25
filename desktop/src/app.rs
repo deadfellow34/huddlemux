@@ -2095,6 +2095,83 @@ impl App {
                 self.tab().show_hud = !self.current().show_hud;
                 Task::none()
             }
+            "/tools" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hub)),
+            "/pipeline" => {
+                if !arg.is_empty() {
+                    self.extra.suite.pipeline.prompt = arg.into();
+                }
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Pipeline))
+            }
+            "/verify" => {
+                if !arg.is_empty() {
+                    self.extra.suite.verify.command = arg.into();
+                    self.extra.suite.verify.enabled = true;
+                }
+                self.open_verify_dialog()
+            }
+            "/sprint" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Sprint)),
+            "/issues" | "/prs" => {
+                self.extra.suite.github.tab = 0;
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Github))
+            }
+            "/ci" => {
+                self.extra.suite.github.tab = 1;
+                let open =
+                    self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Github));
+                let ci = self.suite_act(crate::suite::Act::CiRefresh);
+                Task::batch([open, ci])
+            }
+            "/logs" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Logs)),
+            "/hunks" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hunks)),
+            "/secrets" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Secrets))
+            }
+            "/context" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Context))
+            }
+            "/files" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Files)),
+            "/fleet" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Fleet)),
+            "/services" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Services))
+            }
+            "/db" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Db)),
+            "/prune" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Prune)),
+            "/tags" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Tags)),
+            "/backup" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Backup)),
+            "/failover" => self.suite_act(crate::suite::Act::FailoverNow),
+            "/speak" => {
+                if self.extra.suite.pro.speaking {
+                    self.suite_act(crate::suite::Act::SpeakStop)
+                } else if let Some(idx) = self.current().docs.iter().rposition(|d| !d.user) {
+                    self.suite_act(crate::suite::Act::SpeakMessage(idx))
+                } else {
+                    self.toast(Toast::new("Sesli okunacak yanıt yok."))
+                }
+            }
+            "/split" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Split)),
+            "/term" => {
+                if !arg.is_empty() {
+                    self.extra.suite.term.input = arg.into();
+                    let open =
+                        self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Terminal));
+                    let run = self.suite_act(crate::suite::Act::TermRun);
+                    return Task::batch([open, run]);
+                }
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Terminal))
+            }
+            "/ports" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Tunnels)),
+            "/checkpoints" => self.suite_act(crate::suite::Act::Open(
+                crate::suite::DialogKind::Checkpoints,
+            )),
+            "/profile" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Profile))
+            }
+            "/mcp" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Mcp)),
+            "/voice" => self.suite_act(crate::suite::Act::VoiceStart),
+            "/notify" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Webhook)),
+            "/decisions" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Decisions))
+            }
             "/ask" | "/git" | "/review" | "/undo" | "/redo" | "/diff" | "/agent" | "/agents"
             | "/output" | "/stop" | "/wait" | "/run" | "/worktree" => self.work(line.into()),
             _ => {
@@ -2152,6 +2229,7 @@ impl App {
             self.pair_follows(),
             self.remind_follows(),
             self.jobs_follow(),
+            self.suite_follows(),
             self.mini_follows(),
             read,
             self.settle_names(),
@@ -2265,6 +2343,7 @@ impl App {
             let quotas = self.ask_quotas();
             let left = self.ask_for_left();
             let others = Task::batch([self.look_at_others(), self.take_place(), left]);
+            let ssh_sync = self.ssh_sync_now();
             return Task::batch([
                 archive,
                 programs,
@@ -2274,6 +2353,7 @@ impl App {
                 shelf,
                 quotas,
                 others,
+                ssh_sync,
             ]);
         }
         if self.current().ssh.is_some()
@@ -2558,7 +2638,9 @@ impl App {
                 self.ssh.stay();
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;
-                    return self.activate();
+                    let activated = self.activate();
+                    let woke = self.ssh_wake_tab(id);
+                    return Task::batch([activated, woke]);
                 }
             }
             Msg::Close(id) => {
@@ -3034,7 +3116,11 @@ impl App {
                 if let Some(task) = self.copy_first() {
                     return task;
                 }
-                return self.send_written();
+                if self.suite_check_secrets(&text) {
+                    return Task::none();
+                }
+                let cp = self.suite_before_send(&text);
+                return Task::batch([cp, self.send_written()]);
             }
             Msg::Start(cmd) => return self.start(cmd),
             Msg::Touched(act) => return self.touched_act(act),

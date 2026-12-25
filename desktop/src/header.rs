@@ -255,7 +255,10 @@ impl App {
             let rtt = self
                 .ssh_latency_ms()
                 .map_or(String::new(), |ms| format!(" · {ms} ms"));
-            let hint = format!("{name}, {place}\nBilgisayarı veya projeyi değiştir");
+            let health_hint = self
+                .current_health_summary()
+                .map_or(String::new(), |h| format!("\n{h}"));
+            let hint = format!("{name}, {place}{health_hint}\nBilgisayarı veya projeyi değiştir");
             let words = match narrow {
                 true => "SSH".to_owned(),
                 false => format!("{} · SSH{rtt}", cut(&place, 28)),

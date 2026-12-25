@@ -96,6 +96,7 @@ mod start;
 mod steady;
 mod stored;
 mod story;
+mod suite;
 mod tasks;
 mod terminal;
 #[cfg(test)]

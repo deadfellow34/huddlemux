@@ -59,12 +59,25 @@ impl App {
     /// `room` is the width of the panel.
     pub(crate) fn files_tab(&self, room: f32, c: Ink) -> El<'_> {
         if self.folder().is_none() {
-            return hollow(
-                "folder",
-                "Dosyalar sekmesi bu bilgisayardaki projeler içindir.",
-                "",
-                c,
-            );
+            let ssh_btn = self.current().ssh.is_some().then(|| {
+                press(
+                    "SSH dosya gezginini aç",
+                    Look::Outline,
+                    Some(crate::suite::Act::Open(crate::suite::DialogKind::Files).into()),
+                )
+            });
+            return column![
+                hollow(
+                    "folder",
+                    "Dosyalar sekmesi bu bilgisayardaki projeler içindir.",
+                    "",
+                    c,
+                ),
+                ssh_btn.map(|b| container(b)
+                    .center_x(Fill)
+                    .padding(Padding::ZERO.bottom(20)))
+            ]
+            .into();
         }
         let open = self.reads();
         if room < WIDE {

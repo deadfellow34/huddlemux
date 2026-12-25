@@ -1,0 +1,948 @@
+//! #8 Host Health, #9 Checkpoints, #10 Project Profile (`huddlemux.toml`),
+//! #11 Interactive MCP & Skills Manager, #13 Voice Dictation,
+//! #14 Telegram/Discord/Webhook Notifications, and #15 Project Decision Log.
+use super::Act;
+use crate::{
+    app::{App, Msg, blocking},
+    dialog::Dialog,
+    extra,
+    kit::{Look, field, press, press_small, segmented, switch},
+    theme::{Ink, surface, weight},
+    toast::Toast,
+    view::{El, cut, glyph, small},
+};
+use huddlemux_core::{
+    checkpoint::Checkpoint,
+    mcp_manage,
+    profile::{DecisionLog, ProjectProfile},
+    sysinfo::HostHealth,
+    time,
+};
+use iced::{
+    Alignment::Center,
+    Length::Fill,
+    Task,
+    font::Weight,
+    widget::{Column, column, container, row, space},
+};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+const HEALTH_INTERVAL: Duration = Duration::from_secs(20);
+
+impl App {
+    // --- #8 Host Health (CPU load / RAM % / Disk GB) ---
+    pub(crate) fn current_health_summary(&self) -> Option<String> {
+        let key = self
+            .current()
+            .ssh
+            .as_ref()
+            .map_or_else(String::new, |s| s.space.clone());
+        let (h, _) = self.extra.suite.health.get(&key)?;
+        let s = h.summary();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub(super) fn health_maybe_poll(&mut self) -> Task<Msg> {
+        if cfg!(test) || self.extra.suite.health_asking {
+            return Task::none();
+        }
+        if self.current().ssh.is_some()
+            && self
+                .ssh_link()
+                .is_none_or(|l| l.pipe.closed() || !l.knows("v20"))
+        {
+            return Task::none();
+        }
+        let key = self
+            .current()
+            .ssh
+            .as_ref()
+            .map_or_else(String::new, |s| s.space.clone());
+        let stale = self
+            .extra
+            .suite
+            .health
+            .get(&key)
+            .is_none_or(|(_, at)| at.elapsed() >= HEALTH_INTERVAL);
+        if !stale {
+            return Task::none();
+        }
+        self.health_act(Act::HealthPoll)
+    }
+
+    pub(super) fn health_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::HealthPoll => {
+                if self.extra.suite.health_asking {
+                    return Task::none();
+                }
+                let key = self
+                    .current()
+                    .ssh
+                    .as_ref()
+                    .map_or_else(String::new, |s| s.space.clone());
+                self.extra.suite.health_asking = true;
+                self.suite_bridge(
+                    json!({"op":"health"}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(HostHealth::decode(&p))
+                    },
+                    |dir| Ok(HostHealth::sample(&dir)),
+                    move |res| Act::HealthLoaded(key.clone(), res.unwrap_or_default()).into(),
+                )
+            }
+            Act::HealthLoaded(key, health) => {
+                self.extra.suite.health_asking = false;
+                self.extra
+                    .suite
+                    .health
+                    .insert(key, (health, Instant::now()));
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    // --- #9 Checkpoints ---
+    pub(super) fn checkpoint_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::CpLabel(s) => self.extra.suite.checkpoint_label = s,
+            Act::CpAuto(on) => self.extra.suite.auto_checkpoint = on,
+            Act::CpRefresh => {
+                self.extra.suite.checkpoint_busy = true;
+                return self.suite_bridge(
+                    json!({"op":"checkpoint","action":"list"}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(huddlemux_core::checkpoint::decode_list(&p))
+                    },
+                    |dir| Ok(Checkpoint::list(&dir)),
+                    |res| Act::CpLoaded(res).into(),
+                );
+            }
+            Act::CpCapture => {
+                self.extra.suite.checkpoint_busy = true;
+                let label = if self.extra.suite.checkpoint_label.trim().is_empty() {
+                    format!("Elle kayıt · {}", cut(&self.current().title, 40))
+                } else {
+                    self.extra.suite.checkpoint_label.trim().to_owned()
+                };
+                self.extra.suite.checkpoint_label.clear();
+                let l2 = label.clone();
+                return self.suite_bridge(
+                    json!({"op":"checkpoint","action":"capture","label":label}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(huddlemux_core::checkpoint::decode_list(&p))
+                    },
+                    move |dir| {
+                        Checkpoint::capture(&dir, &l2)?;
+                        Ok(Checkpoint::list(&dir))
+                    },
+                    |res| Act::CpCaptured(res).into(),
+                );
+            }
+            Act::CpRestore(id) => {
+                self.extra.suite.checkpoint_busy = true;
+                let id2 = id.clone();
+                return self.suite_bridge(
+                    json!({"op":"checkpoint","action":"restore","id":id}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(huddlemux_core::checkpoint::decode_list(&p))
+                    },
+                    move |dir| {
+                        Checkpoint::restore(&dir, &id2)?;
+                        Ok(Checkpoint::list(&dir))
+                    },
+                    |res| Act::CpRestored(res).into(),
+                );
+            }
+            Act::CpLoaded(Ok(list)) => {
+                self.extra.suite.checkpoint_busy = false;
+                self.extra.suite.checkpoints = list;
+            }
+            Act::CpCaptured(Ok(list)) => {
+                self.extra.suite.checkpoint_busy = false;
+                self.extra.suite.checkpoints = list;
+                return self.toast(Toast::new("Anlık görüntü kaydedildi."));
+            }
+            Act::CpRestored(Ok(list)) => {
+                self.extra.suite.checkpoint_busy = false;
+                self.extra.suite.checkpoints = list;
+                return self.toast(Toast::new("Anlık görüntü geri yüklendi."));
+            }
+            Act::CpSilentLoaded(Ok(list)) => {
+                self.extra.suite.checkpoints = list;
+            }
+            Act::CpSilentLoaded(Err(_)) => {}
+            Act::CpLoaded(Err(e)) | Act::CpCaptured(Err(e)) | Act::CpRestored(Err(e)) => {
+                self.extra.suite.checkpoint_busy = false;
+                return self.toast(Toast::error(e));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(super) fn checkpoint_card(&self, c: Ink) -> El<'_> {
+        let now = time::now();
+        let rows = self.extra.suite.checkpoints.iter().map(|cp| {
+            let when = time::ago(now.saturating_sub(cp.at));
+            container(
+                row![
+                    column![
+                        crate::lang::own(cut(&cp.label, 52))
+                            .size(12.5)
+                            .color(c.fg)
+                            .font(weight(Weight::Medium)),
+                        small(
+                            format!("{when} · {}", &cp.tree[..cp.tree.len().min(8)]),
+                            c.muted
+                        )
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    press_small(
+                        "Geri al",
+                        Look::Danger,
+                        Some(Act::CpRestore(cp.id.clone()).into())
+                    )
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([8, 10])
+            .width(Fill)
+            .style(move |_| surface(c.sunken, c.line(), 8.))
+            .into()
+        });
+        let add_bar = row![
+            field(
+                "Anlık görüntü etiketi (isteğe bağlı)…",
+                &self.extra.suite.checkpoint_label
+            )
+            .on_input(|s| Act::CpLabel(s).into())
+            .on_submit(Act::CpCapture.into()),
+            press(
+                "Anlık görüntü al",
+                Look::Primary,
+                Some(Act::CpCapture.into())
+            )
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let empty = self
+            .extra
+            .suite
+            .checkpoints
+            .is_empty()
+            .then(|| small("Henüz anlık görüntü yok.", c.muted));
+        self.dialog(
+            Dialog {
+                sign: glyph("undo", c.fg, 18.),
+                title: "Dosya anlık görüntüleri (Checkpoint)".into(),
+                body: column![
+                    small(
+                        "Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).",
+                        c.muted
+                    ),
+                    row![
+                        small("Her mesajdan önce otomatik anlık görüntü al", c.fg),
+                        space().width(Fill),
+                        switch(
+                            self.extra.suite.auto_checkpoint,
+                            Act::CpAuto(!self.extra.suite.auto_checkpoint).into(),
+                            c
+                        )
+                    ]
+                    .align_y(Center),
+                    add_bar,
+                    empty,
+                    Column::with_children(rows).spacing(6)
+                ],
+                bar: row![
+                    super::back_to_hub(),
+                    press("Yenile", Look::Outline, Some(Act::CpRefresh.into())),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
+                width: 640.,
+                leave: extra::Act::Leave.into(),
+            },
+            c,
+        )
+    }
+
+    // --- #10 Project Profile (`huddlemux.toml`) ---
+    pub(super) fn profile_key(&self) -> String {
+        match &self.current().ssh {
+            Some(s) => format!("ssh:{}", s.space),
+            None => self.current().chat.cwd.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub(super) fn profile_act(&mut self, act: Act) -> Task<Msg> {
+        let key = self.profile_key();
+        match act {
+            Act::ProfileLoad => self.suite_bridge(
+                json!({"op":"profile","action":"read"}),
+                |v| {
+                    let raw = v.to_string();
+                    let p = huddlemux_core::json::parse(raw.as_bytes())
+                        .unwrap_or(huddlemux_core::json::Value::Null);
+                    Ok(ProjectProfile::decode(&p))
+                },
+                |dir| Ok(ProjectProfile::load(&dir)),
+                move |res| Act::ProfileLoaded(key.clone(), res).into(),
+            ),
+            Act::ProfileInit => {
+                let assistant = self.current().chat.connection.provider().bin().to_owned();
+                let verify = self.extra.suite.verify.command.clone();
+                let (a2, v2) = (assistant.clone(), verify.clone());
+                self.suite_bridge(
+                    json!({"op":"profile","action":"init","assistant":assistant,"verify":verify}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(ProjectProfile::decode(&p))
+                    },
+                    move |dir| {
+                        ProjectProfile::write_starter(&dir, &a2, &v2)?;
+                        Ok(ProjectProfile::load(&dir))
+                    },
+                    move |res| Act::ProfileLoaded(key.clone(), res).into(),
+                )
+            }
+            Act::ProfileApply => {
+                let Some(p) = self.extra.suite.profiles.get(&key).cloned() else {
+                    return Task::none();
+                };
+                if !p.present {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if !p.model.is_empty() {
+                    tasks.push(self.update(Msg::Pick("model".into(), p.model)));
+                }
+                if !p.effort.is_empty() {
+                    let level = self.effort_typed(&p.effort);
+                    tasks.push(self.update(Msg::Pick("effort".into(), level)));
+                }
+                if let Some(mode) = huddlemux_core::mode::Mode::parse(&p.mode) {
+                    tasks.push(self.update(crate::composer::modes::Act::Pick(mode).into()));
+                }
+                if !p.verify.is_empty() {
+                    self.extra.suite.verify.command = p.verify;
+                    if p.verify_retries > 0 {
+                        self.extra.suite.verify.max_retries = p.verify_retries;
+                    }
+                }
+                tasks.push(self.toast(Toast::new("Proje profili bu sohbete uygulandı.")));
+                Task::batch(tasks)
+            }
+            Act::ProfileTrustHooks(trusted) => {
+                match huddlemux_core::workspace_meta::set_hook_trusted(&key, trusted) {
+                    Ok(()) => {
+                        let msg = if trusted {
+                            "Bu projenin olay kancaları onaylandı."
+                        } else {
+                            "Bu projenin olay kancaları kapatıldı."
+                        };
+                        self.toast(Toast::new(msg))
+                    }
+                    Err(e) => self.toast(Toast::error(e)),
+                }
+            }
+            Act::ProfileLoaded(k, Ok(prof)) => {
+                if prof.present
+                    && !prof.verify.is_empty()
+                    && self.extra.suite.verify.command.is_empty()
+                {
+                    self.extra.suite.verify.command = prof.verify.clone();
+                    if prof.verify_retries > 0 {
+                        self.extra.suite.verify.max_retries = prof.verify_retries;
+                    }
+                }
+                self.extra.suite.profiles.insert(k, prof);
+                Task::none()
+            }
+            Act::ProfileLoaded(_, Err(e)) => self.toast(Toast::error(e)),
+            _ => Task::none(),
+        }
+    }
+
+    pub(super) fn profile_card(&self, c: Ink) -> El<'_> {
+        let prof = self.extra.suite.profiles.get(&self.profile_key());
+        let body: El<'_> = match prof.filter(|p| p.present) {
+            Some(p) => column![
+                small("Bu projede `huddlemux.toml` etkin:", c.success),
+                small(format!("Asistan: {}", if p.assistant.is_empty() { "—" } else { &p.assistant }), c.fg),
+                small(format!("Model: {}", if p.model.is_empty() { "—" } else { &p.model }), c.fg),
+                small(format!("Çaba: {}", if p.effort.is_empty() { "—" } else { &p.effort }), c.fg),
+                small(format!("İzin modu: {}", if p.mode.is_empty() { "—" } else { &p.mode }), c.fg),
+                small(format!("Doğrulama komutu: {}", if p.verify.is_empty() { "—" } else { &p.verify }), c.fg),
+                small(
+                    format!(
+                        "Olay kancaları: done={} · hata={}",
+                        if p.on_turn_done.is_empty() {
+                            "—"
+                        } else {
+                            &p.on_turn_done
+                        },
+                        if p.on_error.is_empty() {
+                            "—"
+                        } else {
+                            &p.on_error
+                        }
+                    ),
+                    c.muted,
+                ),
+                row![
+                    small("Bu projenin [hooks] komutlarına güven", c.fg),
+                    space().width(Fill),
+                    switch(
+                        huddlemux_core::workspace_meta::is_hook_trusted(&self.profile_key()),
+                        Act::ProfileTrustHooks(!huddlemux_core::workspace_meta::is_hook_trusted(
+                            &self.profile_key()
+                        ))
+                        .into(),
+                        c
+                    )
+                ]
+                .align_y(Center),
+                press(
+                    "Ayarları bu sohbete uygula",
+                    Look::Primary,
+                    Some(Act::ProfileApply.into()),
+                ),
+            ]
+            .spacing(8)
+            .into(),
+            None => column![
+                small(
+                    "Bu projede henüz `huddlemux.toml` yok. Oluşturarak varsayılan asistan, çaba ve doğrulama komutunu sabitleyebilirsin.",
+                    c.muted
+                ),
+                press("huddlemux.toml oluştur", Look::Primary, Some(Act::ProfileInit.into()))
+            ]
+            .spacing(10)
+            .into(),
+        };
+        self.dialog(
+            Dialog {
+                sign: glyph("settings", c.fg, 18.),
+                title: "Proje profili (huddlemux.toml)".into(),
+                body: column![body],
+                bar: row![
+                    super::back_to_hub(),
+                    press("Yenile", Look::Outline, Some(Act::ProfileLoad.into())),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
+                width: 560.,
+                leave: extra::Act::Leave.into(),
+            },
+            c,
+        )
+    }
+
+    // --- #11 Interactive MCP & Skills Manager ---
+    pub(super) fn mcp_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::McpName(s) => self.extra.suite.mcp_name = s,
+            Act::McpTarget(s) => self.extra.suite.mcp_target = s,
+            Act::McpRefresh => {
+                self.extra.suite.mcp_busy = true;
+                return self.suite_bridge(
+                    json!({"op":"mcp","action":"list"}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(mcp_manage::decode(&p))
+                    },
+                    |dir| Ok(mcp_manage::inspect(&dir)),
+                    |res| Act::McpLoaded(res).into(),
+                );
+            }
+            Act::McpAdd => {
+                let name = self.extra.suite.mcp_name.trim().to_owned();
+                let target = self.extra.suite.mcp_target.trim().to_owned();
+                if name.is_empty() || target.is_empty() {
+                    return self.toast(Toast::error("MCP adı ve komut/URL gerekli."));
+                }
+                self.extra.suite.mcp_name.clear();
+                self.extra.suite.mcp_target.clear();
+                let (n2, t2) = (name.clone(), target.clone());
+                return self.suite_bridge(
+                    json!({"op":"mcp","action":"add","name":name,"target":target}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(mcp_manage::decode(&p))
+                    },
+                    move |dir| mcp_manage::add_server(&dir, &n2, &t2),
+                    |res| Act::McpLoaded(res).into(),
+                );
+            }
+            Act::McpToggleServer(name, on) => {
+                let n2 = name.clone();
+                return self.suite_bridge(
+                    json!({"op":"mcp","action":"toggle_server","name":name,"enabled":on}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(mcp_manage::decode(&p))
+                    },
+                    move |dir| mcp_manage::toggle_server(&dir, &n2, on),
+                    |res| Act::McpLoaded(res).into(),
+                );
+            }
+            Act::McpToggleSkill(owner, name, on) => {
+                let (o2, n2) = (owner.clone(), name.clone());
+                return self.suite_bridge(
+                    json!({"op":"mcp","action":"toggle_skill","owner":owner,"name":name,"enabled":on}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes()).unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(mcp_manage::decode(&p))
+                    },
+                    move |dir| mcp_manage::toggle_skill(&dir, &o2, &n2, on),
+                    |res| Act::McpLoaded(res).into(),
+                );
+            }
+            Act::McpLoaded(Ok(inv)) => {
+                self.extra.suite.mcp_busy = false;
+                self.extra.suite.mcp = inv;
+            }
+            Act::McpLoaded(Err(e)) => {
+                self.extra.suite.mcp_busy = false;
+                return self.toast(Toast::error(e));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(super) fn mcp_card(&self, c: Ink) -> El<'_> {
+        let inv = &self.extra.suite.mcp;
+        let srv_rows = inv.servers.iter().map(|s| {
+            container(
+                row![
+                    column![
+                        crate::lang::own(s.name.clone())
+                            .size(12.5)
+                            .color(c.fg)
+                            .font(weight(Weight::Medium)),
+                        small(cut(&s.target, 56), c.muted)
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    switch(
+                        s.enabled,
+                        Act::McpToggleServer(s.name.clone(), !s.enabled).into(),
+                        c
+                    )
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(move |_| surface(c.sunken, c.line(), 8.))
+            .into()
+        });
+        let skill_rows = inv.skills.iter().take(40).map(|s| {
+            container(
+                row![
+                    container(small(format!("{} · {}", s.name, s.owner), c.fg)).width(Fill),
+                    switch(
+                        s.enabled,
+                        Act::McpToggleSkill(s.owner.clone(), s.name.clone(), !s.enabled).into(),
+                        c
+                    )
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([6, 10])
+            .width(Fill)
+            .style(move |_| surface(c.sunken, c.line(), 8.))
+            .into()
+        });
+        let add = row![
+            field("Sunucu adı", &self.extra.suite.mcp_name)
+                .width(150)
+                .on_input(|s| Act::McpName(s).into()),
+            field("Komut veya https:// URL", &self.extra.suite.mcp_target)
+                .on_input(|s| Act::McpTarget(s).into())
+                .on_submit(Act::McpAdd.into()),
+            press("Ekle", Look::Primary, Some(Act::McpAdd.into()))
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let no_srvs = inv
+            .servers
+            .is_empty()
+            .then(|| small("Bu projede .mcp.json sunucusu yok.", c.muted));
+        let no_skills = inv
+            .skills
+            .is_empty()
+            .then(|| small("Kurulu beceri bulunamadı.", c.muted));
+        self.dialog(
+            Dialog {
+                sign: glyph("tools", c.fg, 18.),
+                title: "MCP & Beceri yöneticisi".into(),
+                body: column![
+                    small(
+                        "Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).",
+                        c.muted
+                    ),
+                    add,
+                    small(format!("MCP Sunucuları ({})", inv.servers.len()), c.muted),
+                    no_srvs,
+                    Column::with_children(srv_rows).spacing(5),
+                    small(format!("Beceriler ({})", inv.skills.len()), c.muted),
+                    no_skills,
+                    Column::with_children(skill_rows).spacing(5),
+                ],
+                bar: row![
+                    super::back_to_hub(),
+                    press("Yenile", Look::Outline, Some(Act::McpRefresh.into())),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
+                width: 680.,
+                leave: extra::Act::Leave.into(),
+            },
+            c,
+        )
+    }
+
+    // --- #13 Push-to-Talk Voice Dictation ---
+    pub(super) fn voice_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::VoiceStart => {
+                if self.extra.suite.voice_listening {
+                    return Task::none();
+                }
+                self.extra.suite.voice_listening = true;
+                let english = self.prefs.language == crate::lang::Language::English;
+                Task::batch([
+                    self.toast(Toast::new("Dinleniyor… (konuş, bitince otomatik yazılır)")),
+                    blocking(
+                        move || huddlemux_core::voice::dictate_once(english, 10),
+                        |res| Act::VoiceDone(res).into(),
+                    ),
+                ])
+            }
+            Act::VoiceDone(Ok(spoken)) => {
+                self.extra.suite.voice_listening = false;
+                let t = self.tab();
+                let current = t.draft.text();
+                let next = if current.trim().is_empty() {
+                    spoken
+                } else {
+                    format!("{} {spoken}", current.trim_end())
+                };
+                t.draft = iced::widget::text_editor::Content::with_text(&next);
+                crate::app::focus()
+            }
+            Act::VoiceDone(Err(e)) => {
+                self.extra.suite.voice_listening = false;
+                self.toast(Toast::error(e))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    // --- #14 Telegram / Discord / Webhook Notifications ---
+    pub(super) fn hook_act(&mut self, act: Act) -> Task<Msg> {
+        let h = &mut self.extra.suite.hook;
+        match act {
+            Act::HookEnabled(v) => h.enabled = v,
+            Act::HookKind(k) => h.kind = k,
+            Act::HookUrl(s) => h.url = s,
+            Act::HookToken(s) => h.bot_token = s,
+            Act::HookChatId(s) => h.chat_id = s,
+            Act::HookTrigger(which, v) => match which {
+                0 => h.on_done = v,
+                1 => h.on_error = v,
+                _ => h.on_approval = v,
+            },
+            Act::HookSave => match self.extra.suite.hook.save() {
+                Ok(()) => return self.toast(Toast::new("Dış bildirim ayarları kaydedildi.")),
+                Err(e) => return self.toast(Toast::error(e)),
+            },
+            Act::HookTest => {
+                if self.extra.suite.hook_testing {
+                    return Task::none();
+                }
+                self.extra.suite.hook_testing = true;
+                let hook = self.extra.suite.hook.clone();
+                return blocking(
+                    move || hook.send("Test", "Huddlemux dış bildirimi çalışıyor."),
+                    |res| Act::HookSent(res).into(),
+                );
+            }
+            Act::HookSent(Ok(())) => {
+                self.extra.suite.hook_testing = false;
+                return self.toast(Toast::new("Test bildirimi gönderildi."));
+            }
+            Act::HookSent(Err(e)) => {
+                self.extra.suite.hook_testing = false;
+                return self.toast(Toast::error(e));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(super) fn webhook_card(&self, c: Ink) -> El<'_> {
+        let h = &self.extra.suite.hook;
+        let kinds = [
+            (
+                "Telegram",
+                h.kind == "telegram",
+                Act::HookKind("telegram".into()).into(),
+            ),
+            (
+                "Discord",
+                h.kind == "discord",
+                Act::HookKind("discord".into()).into(),
+            ),
+            (
+                "Webhook",
+                h.kind == "webhook",
+                Act::HookKind("webhook".into()).into(),
+            ),
+        ];
+        let fields: El<'_> = if h.kind == "telegram" {
+            column![
+                field("Telegram Bot Token (123456:ABC…)", &h.bot_token)
+                    .on_input(|s| Act::HookToken(s).into()),
+                field("Telegram Chat ID", &h.chat_id).on_input(|s| Act::HookChatId(s).into()),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            field("https:// webhook adresi", &h.url)
+                .on_input(|s| Act::HookUrl(s).into())
+                .into()
+        };
+        let toggle_row = |label: &'static str, on: bool, idx: u8| {
+            El::from(
+                row![
+                    small(label, c.fg),
+                    space().width(Fill),
+                    switch(on, Act::HookTrigger(idx, !on).into(), c)
+                ]
+                .align_y(Center),
+            )
+        };
+        let triggers = container(
+            column![
+                toggle_row("Yanıt bitince", h.on_done, 0),
+                toggle_row("Hata olunca", h.on_error, 1),
+                toggle_row("İzin beklerken", h.on_approval, 2),
+            ]
+            .spacing(10),
+        )
+        .padding([10, 12])
+        .width(Fill)
+        .style(move |_| surface(c.sunken, c.line(), 10.));
+        self.dialog(
+            Dialog {
+                sign: glyph("bell", c.fg, 18.),
+                title: "Telegram / Discord / Webhook bildirimleri".into(),
+                body: column![
+                    row![
+                        small("Dış bildirimleri aç", c.fg),
+                        space().width(Fill),
+                        switch(h.enabled, Act::HookEnabled(!h.enabled).into(), c)
+                    ]
+                    .align_y(Center),
+                    segmented(kinds, c),
+                    fields,
+                    triggers,
+                ],
+                bar: row![
+                    super::back_to_hub(),
+                    press(
+                        "Test gönder",
+                        Look::Outline,
+                        (h.configured() && !self.extra.suite.hook_testing)
+                            .then(|| Act::HookTest.into())
+                    ),
+                    press("Kaydet", Look::Primary, Some(Act::HookSave.into())),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
+                width: 600.,
+                leave: extra::Act::Leave.into(),
+            },
+            c,
+        )
+    }
+
+    // --- #15 Project Decision Log ---
+    pub(super) fn decisions_act(&mut self, act: Act) -> Task<Msg> {
+        match act {
+            Act::DecInput(s) => self.extra.suite.decision_input = s,
+            Act::DecAuto(v) => self.extra.suite.auto_decisions = v,
+            Act::DecRefresh => {
+                return self.suite_bridge(
+                    json!({"op":"decisions","action":"list"}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(DecisionLog::decode(&p))
+                    },
+                    |dir| Ok(DecisionLog::load(&dir)),
+                    |res| Act::DecLoaded(res).into(),
+                );
+            }
+            Act::DecAdd => {
+                let text = self.extra.suite.decision_input.trim().to_owned();
+                if text.len() < 6 {
+                    return self.toast(Toast::error("En az 6 karakterlik bir karar yaz."));
+                }
+                self.extra.suite.decision_input.clear();
+                let t2 = text.clone();
+                return self.suite_bridge(
+                    json!({"op":"decisions","action":"add","text":text,"auto":false}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(DecisionLog::decode(&p))
+                    },
+                    move |dir| {
+                        let mut log = DecisionLog::load(&dir);
+                        log.add(&t2, false);
+                        log.save(&dir)?;
+                        Ok(log)
+                    },
+                    |res| Act::DecLoaded(res).into(),
+                );
+            }
+            Act::DecRemove(id) => {
+                return self.suite_bridge(
+                    json!({"op":"decisions","action":"remove","id":id}),
+                    |v| {
+                        let raw = v.to_string();
+                        let p = huddlemux_core::json::parse(raw.as_bytes())
+                            .unwrap_or(huddlemux_core::json::Value::Null);
+                        Ok(DecisionLog::decode(&p))
+                    },
+                    move |dir| {
+                        let mut log = DecisionLog::load(&dir);
+                        log.remove(id);
+                        log.save(&dir)?;
+                        Ok(log)
+                    },
+                    |res| Act::DecLoaded(res).into(),
+                );
+            }
+            Act::DecInject(id) => {
+                if let Some(d) = self.extra.suite.decisions.items.iter().find(|d| d.id == id) {
+                    let note = format!("Proje kararı: {}", d.text);
+                    let current = self.current().draft.text();
+                    let next = if current.trim().is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n\n{current}")
+                    };
+                    self.tab().draft = iced::widget::text_editor::Content::with_text(&next);
+                    self.extra.card = None;
+                    return crate::app::focus();
+                }
+            }
+            Act::DecLoaded(Ok(log)) => self.extra.suite.decisions = log,
+            Act::DecLoaded(Err(e)) => return self.toast(Toast::error(e)),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(super) fn decisions_card(&self, c: Ink) -> El<'_> {
+        let rows = self.extra.suite.decisions.items.iter().rev().map(|d| {
+            container(
+                row![
+                    container(small(d.text.clone(), c.fg)).width(Fill),
+                    press_small(
+                        "Mesaja ekle",
+                        Look::Outline,
+                        Some(Act::DecInject(d.id).into())
+                    ),
+                    press_small("Sil", Look::Danger, Some(Act::DecRemove(d.id).into()))
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .padding([8, 10])
+            .width(Fill)
+            .style(move |_| surface(c.sunken, c.line(), 8.))
+            .into()
+        });
+        let add_bar = row![
+            field("Yeni proje kararı ekle…", &self.extra.suite.decision_input)
+                .on_input(|s| Act::DecInput(s).into())
+                .on_submit(Act::DecAdd.into()),
+            press("Ekle", Look::Primary, Some(Act::DecAdd.into()))
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let empty = self
+            .extra
+            .suite
+            .decisions
+            .items
+            .is_empty()
+            .then(|| small("Henüz proje kararı yok.", c.muted));
+        self.dialog(
+            Dialog {
+                sign: glyph("list", c.fg, 18.),
+                title: "Proje karar defteri".into(),
+                body: column![
+                    small(
+                        "Projedeki mimari kararları saklar; yanıtlardaki “Karar:” satırlarını otomatik çıkarabilir (yerel ve SSH).",
+                        c.muted
+                    ),
+                    row![
+                        small("Yanıtlardan “Karar:” satırlarını otomatik topla", c.fg),
+                        space().width(Fill),
+                        switch(
+                            self.extra.suite.auto_decisions,
+                            Act::DecAuto(!self.extra.suite.auto_decisions).into(),
+                            c
+                        )
+                    ]
+                    .align_y(Center),
+                    add_bar,
+                    empty,
+                    Column::with_children(rows).spacing(6)
+                ],
+                bar: row![
+                    super::back_to_hub(),
+                    press("Yenile", Look::Outline, Some(Act::DecRefresh.into())),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
+                width: 660.,
+                leave: extra::Act::Leave.into(),
+            },
+            c,
+        )
+    }
+}

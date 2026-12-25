@@ -120,10 +120,26 @@ impl Project {
     /// The log of a chat. One that began here may not be in the list yet.
     fn log(&self, key: u64) -> Option<PathBuf> {
         let slot = self.slots.get(&key)?;
-        if let Some(chat) = slot.record.and_then(|record| self.board.snapshot(record)) {
-            return chat.source;
+        if let Some(source) = slot
+            .record
+            .and_then(|record| self.board.snapshot(record))
+            .and_then(|chat| chat.source)
+            .filter(|p| p.is_file())
+        {
+            return Some(source);
         }
-        let (chat, id) = (&slot.chat, slot.chat.id.as_deref()?);
+        if let Some(source) = slot.chat.source.as_ref().filter(|p| p.is_file()) {
+            return Some(source.clone());
+        }
+        let chat = &slot.chat;
+        if chat.connection
+            == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity)
+            && let Some(remote) = chat.remote.as_deref()
+            && let Some(path) = crate::chat::antigravity_transcript(remote)
+        {
+            return Some(path);
+        }
+        let id = chat.id.as_deref()?;
         let index = Index::new().ok()?;
         index.transcript(chat.connection.provider(), id, &chat.cwd)
     }
@@ -136,17 +152,31 @@ impl Project {
     }
     /// What is new. With "behind" only what comes after a turn of Ortak itself.
     pub(super) fn follow(&mut self, key: u64, v: &Value<'_>) -> Result<String, String> {
-        let behind = v["behind"].yes().then(|| self.log(key));
+        let behind = v["behind"].yes();
+        let needs_log = behind || self.slots.get(&key).is_some_and(|s| s.follow.is_none());
+        let resolved = needs_log.then(|| self.log(key)).flatten();
         let slot = self.slots.get_mut(&key).ok_or(STALE)?;
         if slot.active() {
             return Ok("{}".into());
         }
-        if let Some(log) = behind {
-            let log = log.and_then(|log| Follow::behind(&log, &slot.chat).ok());
-            slot.follow = log.map(Watched::new)
+        if behind {
+            if let Some(log) = resolved {
+                slot.follow = Follow::behind(&log, &slot.chat).ok().map(Watched::new);
+            } else {
+                slot.follow = None;
+                return Ok(r#"{"pending":true}"#.into());
+            }
+        } else if slot.follow.is_none() {
+            if let Some(log) = resolved {
+                slot.follow = Follow::open(&log, &slot.chat).ok().map(Watched::new);
+            } else {
+                return Ok(r#"{"pending":true}"#.into());
+            }
         }
         let (revision, steps) = (slot.revision, Steps::asked(v));
-        let watched = slot.follow.as_mut().ok_or(STALE)?;
+        let Some(watched) = slot.follow.as_mut() else {
+            return Ok(r#"{"pending":true}"#.into());
+        };
         let mut told = Vec::new();
         // The log may be moved just now. The next look will tell.
         match watched.log.read().unwrap_or(Look::Same) {
@@ -199,5 +229,77 @@ mod tests {
             assert!(told.contains(&format!(r#""state":"{state}""#)), "{told}");
             assert!(told.contains(r#""more":true"#));
         }
+    }
+
+    #[test]
+    fn antigravity_follow_streams_new_turns_written_from_another_pc() {
+        let folder = std::env::temp_dir();
+        let path = folder.join(format!("huddlemux-agy-follow-{}.jsonl", std::process::id()));
+        let mut chat = Chat::at(
+            Connection::LocalAcp(crate::connection::Profile::Antigravity),
+            folder.clone(),
+            None,
+        )
+        .unwrap();
+        chat.source = Some(path.clone());
+        let first = concat!(
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nSelam\\n</USER_REQUEST>\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"Merhaba!\"}\n"
+        );
+        std::fs::write(&path, first).unwrap();
+        let mut watched = Watched::new(Follow::open(&path, &chat).unwrap());
+        assert_eq!(watched.log.read().unwrap(), Look::Same);
+
+        // Another PC sends a new turn while tool call runs (omit old timestamp so mtime = now).
+        let running = format!(
+            "{first}{}",
+            concat!(
+                "{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nKontrol et\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/tmp/a.rs\\\"\"}}]}\n"
+            )
+        );
+        std::fs::write(&path, &running).unwrap();
+        let end_run = crate::archive::follow::End::of(
+            &path,
+            crate::model::Provider::Acp(crate::connection::Profile::Antigravity),
+            None,
+        )
+        .unwrap();
+        assert!(end_run.runs);
+        let Look::News(news) = watched.log.read().unwrap() else {
+            panic!("expected running news");
+        };
+        assert_eq!(news.state, State::Runs);
+        watched.hear(news);
+        let told = watched.tell(0, None);
+        assert!(
+            told.contains("Kontrol et") && told.contains(r#""state":"runs""#),
+            "{told}"
+        );
+
+        // The other PC's turn finishes.
+        let done = format!(
+            "{running}{}",
+            "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-25T10:01:10Z\",\"content\":\"Tamamdır!\"}\n"
+        );
+        std::fs::write(&path, &done).unwrap();
+        let end_done = crate::archive::follow::End::of(
+            &path,
+            crate::model::Provider::Acp(crate::connection::Profile::Antigravity),
+            None,
+        )
+        .unwrap();
+        assert!(!end_done.runs && end_done.answered.is_some());
+        let Look::News(news) = watched.log.read().unwrap() else {
+            panic!("expected done news");
+        };
+        assert_eq!(news.state, State::Done);
+        watched.hear(news);
+        let told = watched.tell(0, None);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            told.contains("Tamamdır!") && told.contains(r#""state":"done""#),
+            "{told}"
+        );
     }
 }

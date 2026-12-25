@@ -19,6 +19,9 @@ const FEATURE: &str = "follow";
 const PULSE: Duration = Duration::from_millis(900);
 const CALM: u32 = 60;
 const SLOW: Duration = Duration::from_secs(5);
+/// How many consecutive transient errors are tolerated before pausing live follow
+/// until the user focuses the tab or window again.
+const MAX_MISSES: u8 = 12;
 /// Until then the last rows of a turn of Ortak are on the disk.
 const SETTLED: Duration = Duration::from_secs(2);
 /// A chat that was quiet for so long does not go on now.
@@ -51,6 +54,8 @@ pub struct Watch {
     waits: bool,
     asked: Option<Instant>,
     calm: u32,
+    /// Consecutive transient errors while polling the remote log.
+    misses: u8,
     /// Something was heard of it since it was read.
     heard: bool,
     /// An answer that came while something else was on its way for the chat.
@@ -217,17 +222,30 @@ impl App {
         let Some(s) = &mut t.ssh else {
             return Task::none();
         };
+        let space = s.space.clone();
         s.follow.waits = false;
         match answer {
+            Ok(v) if v["pending"] == true => {
+                // Log file is not on disk yet; keep `behind` intact and retry slowly.
+                s.follow.calm = CALM;
+                s.follow.misses = 0;
+            }
             Ok(v) => {
                 // A turn of Ortak, or a request that failed, has let go of it.
                 t.log.get_or_insert_with(Log::default);
                 s.follow.behind = false;
+                s.follow.misses = 0;
                 s.follow.news = Some(v)
             }
-            // The chat stays as it is. The next time it is read it is followed again.
+            // Do not permanently disable live follow on a single transient error
+            // (e.g. log creation race or brief hiccup): back off to `SLOW` and retry.
             Err(_) => {
-                s.follow.on = false;
+                let closed = self.ssh.links.get(&space).is_none_or(|l| l.pipe.closed());
+                s.follow.misses = s.follow.misses.saturating_add(1);
+                s.follow.calm = CALM;
+                if closed || s.follow.misses >= MAX_MISSES {
+                    s.follow.on = false;
+                }
                 t.held_asks();
                 t.leave_terminal();
             }
@@ -236,6 +254,45 @@ impl App {
         let next = self.ssh_due().into_iter();
         let next = next.map(|(id, op, req)| self.ssh_request(id, op, req));
         Task::batch(std::iter::once(shown).chain(next))
+    }
+    /// Immediately wakes live follow on an already-loaded SSH tab (e.g. when returning
+    /// to the window or switching tabs) so messages written from another PC appear right away.
+    pub(crate) fn ssh_wake_tab(&mut self, id: u64) -> Task<Msg> {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return Task::none();
+        };
+        let can_wake = {
+            let t = &self.tabs[i];
+            let Some(s) = &t.ssh else {
+                return Task::none();
+            };
+            let loaded = !t.docs.is_empty() || t.log.is_some() || s.follow.on;
+            let link_ok = self
+                .ssh
+                .links
+                .get(&s.space)
+                .is_some_and(|l| !l.pipe.closed() && l.follow == There::Follows);
+            loaded && link_ok && !s.lost && s.key != 0 && t.chat.id.is_some()
+        };
+        if !can_wake {
+            return Task::none();
+        }
+        let t = &mut self.tabs[i];
+        if t.log.is_none() {
+            t.log = Some(Log::default());
+        }
+        if let Some(s) = &mut t.ssh {
+            s.follow.on = true;
+            s.follow.misses = 0;
+            s.follow.calm = 0;
+            if !s.follow.waits {
+                s.follow.asked = None;
+            }
+        }
+        match self.ssh_ask(i) {
+            Some((tab_id, op, req)) => self.ssh_request(tab_id, op, req),
+            None => Task::none(),
+        }
     }
     /// Shows what had to wait.
     pub(super) fn ssh_late(&mut self) -> Task<Msg> {
@@ -273,6 +330,11 @@ impl App {
             watch.asked = None
         }
         if let Some(news) = &news {
+            if !news.fresh.is_empty()
+                && let Some(s) = &mut t.ssh
+            {
+                s.cached_stamp.clear();
+            }
             t.hear(news)
         }
         t.crew(rows);

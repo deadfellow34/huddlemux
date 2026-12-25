@@ -367,6 +367,158 @@ const ORDERS: &[Order] = &[
         "pano kanban yapılacak görev iş listesi todo board",
     ),
     says(
+        "tools",
+        crate::suite::HUB_TITLE,
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Hub).into(),
+        "araçlar pipeline zincir sprint gece split bölünmüş pty terminal port tünel github issue pr checkpoint anlık görüntü karar profil mcp webhook telegram discord",
+    ),
+    says(
+        "swap",
+        "Orkestratör zinciri",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Pipeline).into(),
+        "pipeline çoklu ajan claude codex antigravity",
+    ),
+    says(
+        "check",
+        "Otomatik doğrulama döngüsü",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Verify).into(),
+        "verify test derleme check otomatik düzelt",
+    ),
+    says(
+        "columns",
+        "Çoklu bölünmüş ekran (Split-Pane)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Split).into(),
+        "split 2x1 2x2 grid yan yana çoklu ssh",
+    ),
+    says(
+        "shell",
+        "Gömülü terminal (PTY)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Terminal).into(),
+        "term pty ansi kabuk shell",
+    ),
+    says(
+        "globe",
+        "SSH port tünelleri & canlı önizleme",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Tunnels).into(),
+        "port forward localhost preview tünel",
+    ),
+    says(
+        "branch",
+        "GitHub Issue & PR",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Github).into(),
+        "gh issue pull request pr çöz",
+    ),
+    says(
+        "undo",
+        "Dosya anlık görüntüleri (Checkpoint)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Checkpoints).into(),
+        "checkpoint snapshot geri al",
+    ),
+    says(
+        "list",
+        "Proje karar defteri",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Decisions).into(),
+        "decisions mimari karar kayıt",
+    ),
+    says(
+        "mic",
+        "Sesli giriş ve dikte",
+        |_| crate::suite::Act::VoiceStart.into(),
+        "voice mikrofon konuşma dikte",
+    ),
+    says(
+        "branch",
+        "GitHub Actions CI",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Github).into(),
+        "ci actions build kırmızı log pipeline",
+    ),
+    says(
+        "bug",
+        "Canlı log & hata avcısı",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Logs).into(),
+        "log hata crash panic docker tail",
+    ),
+    says(
+        "diff",
+        "Blok bazlı geri alma (Hunk)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Hunks).into(),
+        "hunk diff parça geri al revert",
+    ),
+    says(
+        "shield",
+        "Gizli bilgi & sızıntı koruması",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Secrets).into(),
+        "secret pii key anahtar sızıntı tarama",
+    ),
+    says(
+        "search",
+        "Akıllı bağlam araçları (@fn & @url)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Context).into(),
+        "symbol sembol url docs doküman token tasarrufu",
+    ),
+    says(
+        "folder",
+        "Dosya gezgini & aktarım (Yerel & SSH)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Files).into(),
+        "ssh dosya sftp aktar oku yaz",
+    ),
+    says(
+        "server",
+        "Docker, servisler & açık portlar",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Services).into(),
+        "docker container servis port lsof",
+    ),
+    says(
+        "server",
+        "Çoklu sunucu filosu (Fleet)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Fleet).into(),
+        "fleet filo çoklu ssh sunucu bakım",
+    ),
+    says(
+        "table",
+        "Veritabanı şema & salt-okunur sorgu",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Db).into(),
+        "db sql sqlite postgres şema select",
+    ),
+    says(
+        "bars",
+        "Cerrahi bağlam budama (Token tasarrufu)",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Prune).into(),
+        "prune buda bağlam token azalt",
+    ),
+    says(
+        "list",
+        "Sohbet etiketleri & çalışma alanları",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Tags).into(),
+        "tag etiket workspace çalışma alanı",
+    ),
+    says(
+        "shield",
+        "Şifreli ayar yedekleme & geri yükleme",
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Backup).into(),
+        "backup yedek şifreli aktar senkron",
+    ),
+    says(
+        "swap",
+        "Yedek asistanla sürdür (Kota devri)",
+        |_| crate::suite::Act::FailoverNow.into(),
+        "failover handoff kota yedek asistan geçir",
+    ),
+    says(
+        "bell",
+        "Son yanıtı sesli oku (TTS)",
+        |a| {
+            if a.extra.suite.pro.speaking {
+                crate::suite::Act::SpeakStop.into()
+            } else if let Some(idx) = a.current().docs.iter().rposition(|d| !d.user) {
+                crate::suite::Act::SpeakMessage(idx).into()
+            } else {
+                crate::suite::Act::SpeakStop.into()
+            }
+        },
+        "tts sesli oku konuş dinle speak",
+    ),
+    says(
         "file",
         crate::author::TITLE,
         |_| crate::author::Act::Open.into(),

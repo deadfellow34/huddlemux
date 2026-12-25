@@ -181,12 +181,17 @@ impl App {
             Look::Outline,
             (bytes > 0).then(|| News::ClearCache.into()),
         );
+        let backup = press(
+            "Yedekle / Geri yükle",
+            Look::Outline,
+            Some(crate::suite::Act::Open(crate::suite::DialogKind::Backup).into()),
+        );
         let cache_row = setting(
             "Hızlı sohbet önbelleği",
             format!(
                 "SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}"
             ),
-            clear,
+            row![backup, clear].spacing(8),
             c,
         );
         let files = [

@@ -103,11 +103,64 @@ impl App {
             body.push(self.days(now, c))
         }
         body.push(self.model_table(c));
+        if let Some(eff) = self.efficiency_part(c) {
+            body.push(eff)
+        }
         body.extend(self.where_to(c));
         let foot = self.remarks(c);
         column![head, sheet(body, Padding::from(16), c), foot]
             .spacing(12)
             .into()
+    }
+    /// #22 Analytics 2.0: cache hit rate and output efficiency per model (zero extra tokens).
+    fn efficiency_part(&self, c: Ink) -> Option<El<'_>> {
+        let mut all: Vec<_> = self
+            .usage
+            .report
+            .models
+            .iter()
+            .filter(|(_, [input, _, _, _, total])| *input > 0 && *total > 0)
+            .collect();
+        if all.is_empty() {
+            return None;
+        }
+        all.sort_by_key(|(_, counts)| std::cmp::Reverse(counts[4]));
+        let rows = all
+            .into_iter()
+            .take(6)
+            .map(|(name, [input, output, read, _, total])| {
+                let (provider, model) = model_name(name);
+                let cache_pct = ((*read as f64) * 100. / (*input as f64)).clamp(0., 100.);
+                let out_pct = ((*output as f64) * 100. / (*total as f64)).clamp(0., 100.);
+                let sign: El = match provider {
+                    Some(p) => mark(p, 14., c),
+                    None => space().width(14).into(),
+                };
+                El::from(
+                    row![
+                        sign,
+                        crate::fit::fit(crate::titles::model(model))
+                            .size(12.5)
+                            .color(c.fg)
+                            .width(Fill),
+                        small(format!("Önbellek %{cache_pct:.0}"), c.success),
+                        small(format!("Çıktı %{out_pct:.1}"), c.muted),
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                )
+            });
+        Some(
+            column![
+                small(
+                    "Model verimliliği (önbellek isabeti & çıktı oranı)",
+                    c.muted
+                ),
+                Column::with_children(rows).spacing(6)
+            ]
+            .spacing(8)
+            .into(),
+        )
     }
     /// Why an assistant that is here has no number.
     fn silent<'a>(&self, shares: &[(Provider, u64)], c: Ink) -> Option<El<'a>> {

@@ -74,7 +74,16 @@ impl App {
             }
         }
         if d.answered() {
-            rows = rows.push(entry("copy", "Kopyala", Msg::Copy(i), false, c))
+            rows = rows.push(entry("copy", "Kopyala", Msg::Copy(i), false, c));
+            if self.extra.suite.pro.speaking {
+                rows = rows.push(entry(
+                    "stop",
+                    "Sesli okumayı durdur",
+                    crate::suite::Act::SpeakStop.into(),
+                    false,
+                    c,
+                ));
+            }
         }
         if !d.raw.is_empty() {
             let words = if d.raw_view {
@@ -115,6 +124,12 @@ impl App {
         let row = |sign, words, msg, on| entry(sign, words, msg, on, c);
         let mut rows = Vec::new();
         if f.kind == Kind::Quota {
+            rows.push(row(
+                "swap",
+                "Yedek asistanla sürdür",
+                crate::suite::Act::FailoverNow.into(),
+                false,
+            ));
             rows.push(row("link", "Asistan seç", Msg::Menu(Menu::Model), false));
             rows.push(row("bars", "Kullanımı aç", Msg::Page(Page::Usage), false))
         }

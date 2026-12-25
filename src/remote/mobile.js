@@ -546,3 +546,41 @@ applyLang(uiLang)
 for (const id of ["lang", "lang-gate"]) {
   if ($(id)) $(id).onclick = () => applyLang(uiLang === "en" ? "tr" : "en")
 }
+
+/* Browser Web Speech API dictation on phone (no storage, no markup). */
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+if (SpeechRec && $("mic")) {
+  const mic = $("mic")
+  mic.hidden = false
+  let rec = null
+  mic.onclick = () => {
+    if (rec) {
+      rec.stop()
+      rec = null
+      mic.setAttribute("aria-pressed", "false")
+      return
+    }
+    rec = new SpeechRec()
+    rec.lang = uiLang === "en" ? "en-US" : "tr-TR"
+    rec.interimResults = false
+    rec.maxAlternatives = 1
+    mic.setAttribute("aria-pressed", "true")
+    rec.onresult = (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript || ""
+      if (spoken) {
+        draft.value = draft.value ? draft.value + " " + spoken : spoken
+        fitDraft()
+        if (room) allow($("submit"), "Gönder", unable())
+      }
+    }
+    rec.onend = () => {
+      rec = null
+      mic.setAttribute("aria-pressed", "false")
+    }
+    rec.onerror = () => {
+      rec = null
+      mic.setAttribute("aria-pressed", "false")
+    }
+    rec.start()
+  }
+}

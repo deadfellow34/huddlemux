@@ -16,6 +16,8 @@ const ROWS: usize = 1000;
 const FOLDERS: usize = 256;
 /// So long after an answer the list is asked for again.
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// If a chat-list request gets stuck (e.g. sleep/wake drop), recover after this long.
+const STALE_ASK: std::time::Duration = std::time::Duration::from_secs(120);
 const GONE: &str =
     "Bu klasör orada artık açık değil. Orada, klasörde huddlemux remote allow çalıştır.";
 const UNLISTED: &str = "Bu sohbet artık listede yok. Sohbetleri yenileyip yeniden dene.";
@@ -64,7 +66,7 @@ pub(super) struct Others {
     more: bool,
     /// How often it was asked, and which of the questions was answered last.
     pub asked: u64,
-    heard: u64,
+    pub(super) heard: u64,
     pub since: Option<Instant>,
     failed: bool,
     /// The version of an Ortak that cannot tell.
@@ -203,16 +205,70 @@ impl App {
         let Some((link, own)) = self.ssh_link().zip(self.current().ssh.as_ref()) else {
             return Task::none();
         };
-        let wait = if self.focused { AGAIN } else { 4 * AGAIN };
-        let others = self.ssh.chats.of.get(&link.profile.id());
-        let due = others.is_some_and(|o| {
-            o.asked == o.heard && o.since.is_some_and(|since| since.elapsed() >= wait)
-        });
-        if !due || Arc::strong_count(&link.pipe) > 1 {
+        if !link.tells || link.pipe.closed() || Arc::strong_count(&link.pipe) > 1 {
             return Task::none();
         }
+        let host_id = link.profile.id();
         let space = own.space.clone();
+        let wait = if self.focused { AGAIN } else { 4 * AGAIN };
+        let due = if let Some(o) = self.ssh.chats.of.get_mut(&host_id) {
+            if o.asked != o.heard && o.since.is_some_and(|since| since.elapsed() >= STALE_ASK) {
+                o.heard = o.asked;
+            }
+            o.asked == o.heard && o.since.is_none_or(|since| since.elapsed() >= wait)
+        } else {
+            false
+        };
+        if !due {
+            return Task::none();
+        }
         self.ssh_look(&space)
+    }
+    /// Immediately syncs SSH chat lists, wakes live follow on the active SSH chat, and
+    /// resets sleep-exhausted auto-reconnect backoff when the window regains focus.
+    pub(crate) fn ssh_sync_now(&mut self) -> Task<Msg> {
+        let has_ssh = !self.ssh.links.is_empty() || self.tabs.iter().any(|t| t.ssh.is_some());
+        if !has_ssh {
+            return Task::none();
+        }
+        let any_lost = self.ssh.links.values().any(|l| l.pipe.closed())
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.ssh.as_ref().is_some_and(|s| s.lost));
+        if any_lost && !self.ssh.testing {
+            self.ssh.auto_retries.clear();
+            self.ssh.error.clear();
+        }
+        let mut tasks = Vec::new();
+        let mut seen_hosts = std::collections::HashSet::new();
+        let spaces: Vec<(String, String)> = self
+            .ssh
+            .links
+            .iter()
+            .filter(|(_, l)| l.tells && !l.pipe.closed() && Arc::strong_count(&l.pipe) == 1)
+            .map(|(space, l)| (space.clone(), l.profile.id()))
+            .collect();
+        for (space, host_id) in spaces {
+            if !seen_hosts.insert(host_id.clone()) {
+                continue;
+            }
+            let entry = self.ssh.chats.of.entry(host_id).or_default();
+            if entry.asked != entry.heard
+                && entry
+                    .since
+                    .is_some_and(|s| s.elapsed() >= std::time::Duration::from_secs(15))
+            {
+                entry.heard = entry.asked;
+            }
+            if entry.asked == entry.heard {
+                tasks.push(self.ssh_look(&space));
+            }
+        }
+        let current_id = self.current().id;
+        tasks.push(self.ssh_wake_tab(current_id));
+        tasks.push(self.ssh_pulse());
+        Task::batch(tasks)
     }
     /// The connection to the computer of this chat, and the chat as that computer calls it.
     /// None where its Ortak keeps no pins: then this window does.

@@ -422,9 +422,17 @@ impl App {
             parts.push(list_row("Engelli komutlar", c.red, false, &self.tools.rules.deny).into());
         }
         let card = sheet(parts, Padding::from([12, 14]), c);
-        column![heading("Komut kuralları", c), card]
-            .spacing(8)
-            .into()
+        let title_bar = row![
+            heading("Komut kuralları", c),
+            iced::widget::space().width(Fill),
+            crate::kit::press_small(
+                "MCP & Beceri yöneticisi",
+                Look::Outline,
+                Some(crate::suite::Act::Open(crate::suite::DialogKind::Mcp).into()),
+            )
+        ]
+        .align_y(Center);
+        column![title_bar, card].spacing(8).into()
     }
     /// The assistants whose files are not read here.
     fn tools_others(&self, c: Ink) -> Option<El<'_>> {

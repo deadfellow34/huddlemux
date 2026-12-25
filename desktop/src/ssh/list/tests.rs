@@ -202,6 +202,45 @@ fn the_list_is_asked_for_again_while_nothing_else_is() {
     old(&mut a);
     let _ = a.ssh_look_again();
     assert_eq!(asked(&a), before + 1, "this one is not answered yet");
+    // Preloaded cache (`since: None`) triggers live refresh immediately.
+    let id = a.ssh_link().unwrap().profile.id();
+    {
+        let o = a.ssh.chats.of.get_mut(&id).unwrap();
+        o.heard = o.asked;
+        o.since = None;
+    }
+    let _ = a.ssh_look_again();
+    assert_eq!(
+        asked(&a),
+        before + 2,
+        "preloaded cache must fetch live list"
+    );
+    // A stuck request older than STALE_ASK recovers instead of deadlocking forever.
+    {
+        let o = a.ssh.chats.of.get_mut(&id).unwrap();
+        o.since = Instant::now().checked_sub(std::time::Duration::from_secs(180));
+    }
+    let _ = a.ssh_look_again();
+    assert_eq!(
+        asked(&a),
+        before + 3,
+        "stale unanswered request must recover"
+    );
+}
+
+#[test]
+fn window_focus_syncs_ssh_and_resets_sleep_exhausted_reconnect() {
+    let mut a = full();
+    let id = a.ssh_link().unwrap().profile.id();
+    a.tab().ssh.as_mut().unwrap().lost = true;
+    a.ssh.error = "Bağlantı zaman aşımına uğradı.".into();
+    a.ssh.auto_retries.insert(id.clone(), (3, Instant::now()));
+    // Exhausted retries keep subscription off until user returns to the window.
+    assert!(a.ssh_subscription().is_none());
+    let _ = a.update(Msg::Window(true));
+    assert!(a.ssh.auto_retries.is_empty());
+    assert!(a.ssh.error.is_empty());
+    assert!(a.ssh_subscription().is_some());
 }
 #[test]
 fn a_chat_there_gets_a_folder_and_a_label_and_stands_beside_another() {

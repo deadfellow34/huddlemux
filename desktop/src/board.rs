@@ -138,6 +138,21 @@ impl App {
     pub(crate) fn board_chat(&self, id: u64, key: String) -> Task<Msg> {
         self.board_change(id, move |v| v["key"] = json!(key))
     }
+    /// Pending "Yapılacak" items for the current project (local or SSH), used by Autonomous Sprint (#3).
+    pub(crate) fn board_todo_items(&self) -> Vec<(u64, String)> {
+        let (dir, space_, _) = self.board_place();
+        self.extra
+            .board
+            .all
+            .iter()
+            .filter(|v| {
+                state(v) == 0
+                    && word(v, "space") == space_
+                    && (!space_.is_empty() || word(v, "dir") == dir)
+            })
+            .map(|v| (number(v), word(v, "text").to_owned()))
+            .collect()
+    }
     pub(crate) fn board_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::Open => {
@@ -404,11 +419,14 @@ impl App {
                     wrong.map(|why| notice("warn", c.gold, why.as_str(), c)),
                     columns
                 ],
-                bar: row![press(
-                    "Kapat",
-                    Look::Outline,
-                    Some(extra::Act::Leave.into())
-                )],
+                bar: row![
+                    press(
+                        "Gece modu (Sprint)",
+                        Look::Outline,
+                        Some(crate::suite::Act::Open(crate::suite::DialogKind::Sprint).into())
+                    ),
+                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
+                ],
                 width: 980.,
                 leave: extra::Act::Leave.into(),
             },

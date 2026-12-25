@@ -56,6 +56,11 @@ const LOCAL: &[Local] = &[
     ("/acp opencode", "OpenCode ile yeni sohbet", "frame"),
     ("/acp copilot", "Copilot ile yeni sohbet", "goggles"),
     ("/load", "Asistandaki geçmişi yükle", "pull"),
+    ("/tools", "Araçlar merkezi (otomasyon, SSH, proje)", "tools"),
+    ("/split", "Çoklu bölünmüş ekran (2×1 / 2×2)", "columns"),
+    ("/term", "Gömülü gerçek terminal (PTY)", "shell"),
+    ("/verify", "Otomatik doğrulama döngüsü", "check"),
+    ("/checkpoints", "Dosya anlık görüntüleri", "undo"),
 ];
 /// Names that work without standing in the list.
 const ALSO: &[&str] = &[
@@ -68,6 +73,30 @@ const ALSO: &[&str] = &[
     "/output",
     "/stop",
     "/wait",
+    "/pipeline",
+    "/sprint",
+    "/issues",
+    "/prs",
+    "/ports",
+    "/profile",
+    "/mcp",
+    "/voice",
+    "/notify",
+    "/decisions",
+    "/ci",
+    "/logs",
+    "/hunks",
+    "/secrets",
+    "/context",
+    "/files",
+    "/fleet",
+    "/services",
+    "/db",
+    "/prune",
+    "/tags",
+    "/backup",
+    "/failover",
+    "/speak",
 ];
 
 fn first(line: &str) -> &str {

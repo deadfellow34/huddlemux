@@ -18,6 +18,7 @@ pub enum Card {
     Author(crate::author::Form),
     Board(crate::board::Form),
     Week(crate::usage::week::Form),
+    Suite(crate::suite::DialogKind),
 }
 #[derive(Default)]
 pub struct Extra {
@@ -45,6 +46,7 @@ pub struct Extra {
     pub bypass_projects: std::collections::HashSet<String>,
     pub persona: crate::preferences::Own,
     pub bar: crate::titlebar::Bar,
+    pub suite: crate::suite::Suite,
 }
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -66,6 +68,7 @@ pub enum Act {
     Mini(crate::mini::Act),
     Sheet(crate::sheets::Act),
     Bar(crate::titlebar::Act),
+    Suite(crate::suite::Act),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -96,6 +99,7 @@ impl App {
             Act::Shells(act) => self.shells_act(act),
             Act::Colors(act) => self.colors_act(act),
             Act::Persona(act) => self.persona_act(act),
+            Act::Suite(act) => self.suite_act(act),
         }
     }
     pub(crate) fn extra_window(&self, c: Ink) -> Option<El<'_>> {
@@ -109,6 +113,7 @@ impl App {
             Card::Pdf(shown) => self.pdf_card(shown, c),
             Card::Before(form) => self.before_card(form, c),
             Card::Remind(form) => self.remind_card(form, c),
+            Card::Suite(kind) => self.suite_card(*kind, c),
         })
     }
 }

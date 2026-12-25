@@ -12,7 +12,7 @@ $ready = $PSBoundParameters.ContainsKey('Binary')
 if ($FarDir -and $ready) { throw '-Binary hazir bir penceredir, sonradan program eklenemez. -FarDir (HUDDLEMUX_FAR_DIR) ile birlikte verme.' }
 if ($FarDir -and $NoFar) { throw '-NoFar ile -FarDir (HUDDLEMUX_FAR_DIR) birlikte verilemez.' }
 if (-not $FarDir -and -not $NoFar) { throw 'Uzak bilgisayarlar icin programlar verilmedi. -FarDir ile klasorunu goster ya da onlarsiz paket icin -NoFar yaz.' }
-$version = '0.18.0'
+$version = '0.20.0'
 $dest = [IO.Directory]::CreateDirectory("$PSScriptRoot\..\..\dist").FullName
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("huddlemux-$version-" + [guid]::NewGuid())
 $out = [IO.Directory]::CreateDirectory("$temp\windows-x64").FullName

@@ -90,6 +90,13 @@ impl From<Event> for Msg {
     }
 }
 
+fn followable(c: huddlemux_core::connection::Connection) -> bool {
+    c.subscription()
+        || c == huddlemux_core::connection::Connection::LocalAcp(
+            huddlemux_core::connection::Profile::Antigravity,
+        )
+}
+
 /// A log and what was read of it. Whoever begins to listen later goes on where
 /// it stands, so nothing comes twice.
 #[derive(Clone)]
@@ -100,10 +107,7 @@ impl Source {
     }
     /// None for a chat that no other program writes to.
     pub fn open(path: &Path, chat: &Chat) -> Option<Self> {
-        let follow = chat
-            .connection
-            .subscription()
-            .then(|| Follow::open(path, chat));
+        let follow = followable(chat.connection).then(|| Follow::open(path, chat));
         follow?.ok().map(Self::new)
     }
     /// Where the page of the finished turns ends.
@@ -428,7 +432,7 @@ impl App {
     /// After a turn of Ortak the user may go on with the chat in a terminal.
     pub(crate) fn follow_again(&self, id: u64) -> Task<Msg> {
         let tab = self.tabs.iter().find(|t| t.id == id && t.ssh.is_none());
-        let Some(t) = tab.filter(|t| t.chat.connection.subscription()) else {
+        let Some(t) = tab.filter(|t| followable(t.chat.connection)) else {
             return Task::none();
         };
         let (store, chat, turn) = (self.store.clone(), t.chat.clone(), t.turn);

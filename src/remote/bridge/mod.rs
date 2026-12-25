@@ -431,6 +431,260 @@ impl Project {
                 let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
                 return Ok(self.books.tell(slot.map(Slot::named)));
             }
+            "health" => return Ok(crate::sysinfo::HostHealth::sample(&self.root.dir).encode()),
+            "profile" => match v["action"].text() {
+                "init" if self.write => {
+                    crate::profile::ProjectProfile::write_starter(
+                        &self.root.dir,
+                        v["assistant"].text(),
+                        v["verify"].text(),
+                    )?;
+                    return Ok(crate::profile::ProjectProfile::load(&self.root.dir).encode());
+                }
+                "init" => return Err(READ_ONLY.into()),
+                _ => return Ok(crate::profile::ProjectProfile::load(&self.root.dir).encode()),
+            },
+            "decisions" => {
+                let mut log = crate::profile::DecisionLog::load(&self.root.dir);
+                match v["action"].text() {
+                    "add" if self.write => {
+                        log.add(v["text"].text(), v["auto"].yes());
+                        log.save(&self.root.dir)?;
+                    }
+                    "extract" if self.write => {
+                        if log.extract_from_reply(v["text"].text()) > 0 {
+                            log.save(&self.root.dir)?;
+                        }
+                    }
+                    "remove" if self.write => {
+                        if let Some(id) = v["id"].number::<u64>() {
+                            log.remove(id);
+                            log.save(&self.root.dir)?;
+                        }
+                    }
+                    "add" | "extract" | "remove" => return Err(READ_ONLY.into()),
+                    _ => {}
+                }
+                return Ok(log.encode());
+            }
+            "checkpoint" => match v["action"].text() {
+                "capture" if self.write => {
+                    crate::checkpoint::Checkpoint::capture(&self.root.dir, v["label"].text())?;
+                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
+                    return Ok(crate::checkpoint::encode_list(&all));
+                }
+                "restore" if self.write => {
+                    crate::checkpoint::Checkpoint::restore(&self.root.dir, v["id"].text())?;
+                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
+                    return Ok(crate::checkpoint::encode_list(&all));
+                }
+                "capture" | "restore" => return Err(READ_ONLY.into()),
+                _ => {
+                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
+                    return Ok(crate::checkpoint::encode_list(&all));
+                }
+            },
+            "github" => match v["action"].text() {
+                "create_pr" if self.write => {
+                    let url = crate::github::create_pr(
+                        &self.root.dir,
+                        v["title"].text(),
+                        v["body"].text(),
+                        v["draft"].yes(),
+                    )?;
+                    return Ok(format!(r#"{{"url":{}}}"#, quote(&url)));
+                }
+                "create_pr" => return Err(READ_ONLY.into()),
+                _ => return Ok(crate::github::encode(&crate::github::list(&self.root.dir)?)),
+            },
+            "mcp" => match v["action"].text() {
+                "add" if self.write => {
+                    let inv = crate::mcp_manage::add_server(
+                        &self.root.dir,
+                        v["name"].text(),
+                        v["target"].text(),
+                    )?;
+                    return Ok(crate::mcp_manage::encode(&inv));
+                }
+                "toggle_server" if self.write => {
+                    let inv = crate::mcp_manage::toggle_server(
+                        &self.root.dir,
+                        v["name"].text(),
+                        v["enabled"].yes(),
+                    )?;
+                    return Ok(crate::mcp_manage::encode(&inv));
+                }
+                "toggle_skill" if self.write => {
+                    let inv = crate::mcp_manage::toggle_skill(
+                        &self.root.dir,
+                        v["owner"].text(),
+                        v["name"].text(),
+                        v["enabled"].yes(),
+                    )?;
+                    return Ok(crate::mcp_manage::encode(&inv));
+                }
+                "add" | "toggle_server" | "toggle_skill" => return Err(READ_ONLY.into()),
+                _ => {
+                    return Ok(crate::mcp_manage::encode(&crate::mcp_manage::inspect(
+                        &self.root.dir,
+                    )));
+                }
+            },
+            "verify" if self.write => {
+                let cmd_line = v["command"].text().trim();
+                if cmd_line.is_empty() || cmd_line.len() > 1024 {
+                    return Err("Geçersiz doğrulama komutu.".into());
+                }
+                let plan = crate::jobs::Plan::new(&self.root.dir, &format!("!{cmd_line}"))?;
+                let mut child = std::process::Command::new(plan.program());
+                child
+                    .args(&plan.args()[1..])
+                    .current_dir(&self.root.dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                system::background(&mut child);
+                let out = child
+                    .output()
+                    .map_err(|e| format!("Doğrulama komutu çalıştırılamadı: {e}"))?;
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let err = String::from_utf8_lossy(&out.stderr);
+                if !err.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&err);
+                }
+                let ok = out.status.success();
+                let code = out.status.code().unwrap_or(-1);
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(8000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                return Ok(format!(
+                    r#"{{"ok":{ok},"code":{code},"output":{}}}"#,
+                    quote(&crate::stream::visible(&tail))
+                ));
+            }
+            "verify" => return Err(READ_ONLY.into()),
+            "fs" => match v["action"].text() {
+                "read" => {
+                    let text = crate::ops::fs_read(&self.root.dir, v["path"].text())?;
+                    return Ok(format!(r#"{{"content":{}}}"#, quote(&text)));
+                }
+                "write" if self.write => {
+                    crate::ops::fs_write(&self.root.dir, v["path"].text(), v["content"].text())?;
+                    return Ok(r#"{"ok":true}"#.into());
+                }
+                "write" => return Err(READ_ONLY.into()),
+                _ => {
+                    let entries = crate::ops::fs_list(&self.root.dir, v["subdir"].text())?;
+                    return Ok(crate::ops::encode_fs(&entries));
+                }
+            },
+            "symbols" => match v["action"].text() {
+                "extract" => {
+                    let line = v["line"].number::<usize>().unwrap_or(1);
+                    let body =
+                        crate::symbols::extract_symbol(&self.root.dir, v["path"].text(), line)?;
+                    return Ok(format!(r#"{{"body":{}}}"#, quote(&body)));
+                }
+                _ => {
+                    let hits =
+                        crate::symbols::search_symbols(&self.root.dir, v["query"].text(), 40);
+                    return Ok(crate::symbols::encode_symbols(&hits));
+                }
+            },
+            "ci" => match v["action"].text() {
+                "log" => {
+                    let id = v["id"].number::<u64>().ok_or(BAD)?;
+                    let log = crate::ops::ci_failed_log(&self.root.dir, id)?;
+                    return Ok(format!(r#"{{"log":{}}}"#, quote(&log)));
+                }
+                "pr_comments" => {
+                    let pr = v["pr"].number::<u64>().ok_or(BAD)?;
+                    let list = crate::ops::pr_comments(&self.root.dir, pr)?;
+                    return Ok(crate::ops::encode_pr_comments(&list));
+                }
+                _ => {
+                    let runs = crate::ops::ci_runs(&self.root.dir)?;
+                    return Ok(crate::ops::encode_ci(&runs));
+                }
+            },
+            "services" => match v["action"].text() {
+                "logs" => {
+                    let log = crate::ops::docker_logs(&self.root.dir, v["name"].text())?;
+                    return Ok(format!(r#"{{"log":{}}}"#, quote(&log)));
+                }
+                "start" | "stop" | "restart" if self.write => {
+                    crate::ops::docker_action(
+                        &self.root.dir,
+                        v["name"].text(),
+                        v["action"].text(),
+                    )?;
+                    let items = crate::ops::list_services(&self.root.dir);
+                    return Ok(crate::ops::encode_services(&items));
+                }
+                "start" | "stop" | "restart" => return Err(READ_ONLY.into()),
+                _ => {
+                    let items = crate::ops::list_services(&self.root.dir);
+                    return Ok(crate::ops::encode_services(&items));
+                }
+            },
+            "db" => match v["action"].text() {
+                "query" => {
+                    let out =
+                        crate::ops::db_query(&self.root.dir, v["target"].text(), v["sql"].text())?;
+                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
+                }
+                _ => {
+                    let out = crate::ops::db_schema(&self.root.dir, v["target"].text())?;
+                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
+                }
+            },
+            "logwatch" => {
+                let hit = crate::ops::scan_log_errors(&self.root.dir, v["source"].text())?;
+                return Ok(format!(r#"{{"output":{}}}"#, quote(&hit)));
+            }
+            "hunk" => match v["action"].text() {
+                "revert" if self.write => {
+                    crate::ops::revert_hunk(&self.root.dir, v["patch"].text())?;
+                    let items = crate::ops::list_hunks(&self.root.dir)?;
+                    return Ok(crate::ops::encode_hunks(&items));
+                }
+                "revert" => return Err(READ_ONLY.into()),
+                _ => {
+                    let items = crate::ops::list_hunks(&self.root.dir)?;
+                    return Ok(crate::ops::encode_hunks(&items));
+                }
+            },
+            "tmux" => match v["action"].text() {
+                "run" if self.write => {
+                    let out = crate::vt::tmux_run(
+                        v["session"].text(),
+                        &self.root.dir,
+                        v["command"].text(),
+                    )?;
+                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
+                }
+                "key" if self.write => {
+                    let out = crate::vt::tmux_send_key(v["session"].text(), v["key"].text())?;
+                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
+                }
+                "capture" => {
+                    let out = crate::vt::tmux_capture(v["session"].text())?;
+                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
+                }
+                _ => return Err(READ_ONLY.into()),
+            },
+            "web" => {
+                let doc = crate::symbols::fetch_web_doc(v["url"].text())?;
+                return Ok(format!(r#"{{"doc":{}}}"#, quote(&doc)));
+            }
             "file" if self.write => return self.files.request(v),
             "work" | "file" | rounds::FEATURE | roads::FEATURE | keeper::FEATURE => {
                 return Err(READ_ONLY.into());
@@ -675,7 +929,7 @@ impl Server {
             let user =
                 std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
             return Ok(format!(
-                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
+                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","v20","v21","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 quote(&clean(&user)),

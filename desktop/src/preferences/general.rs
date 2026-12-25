@@ -28,7 +28,27 @@ impl App {
             switch(on, Set::Apart(!on).into(), c),
             c,
         );
-        let rows = [Some(apart), Some(self.editor_setting(c))];
+        let webhook = setting(
+            "Dış bildirimler (Telegram / Discord / Webhook)",
+            "Yanıt bittiğinde, hata oluştuğunda veya izin beklendiğinde dış kanala haber verir.",
+            kit::press(
+                "Ayarla",
+                kit::Look::Outline,
+                Some(crate::suite::Act::Open(crate::suite::DialogKind::Webhook).into()),
+            ),
+            c,
+        );
+        let profile = setting(
+            "Proje profili (huddlemux.toml)",
+            "Bu proje için varsayılan asistan, çaba düzeyi ve doğrulama komutunu tek dosyada tutar.",
+            kit::press(
+                "Aç",
+                kit::Look::Outline,
+                Some(crate::suite::Act::Open(crate::suite::DialogKind::Profile).into()),
+            ),
+            c,
+        );
+        let rows = [Some(apart), Some(profile), Some(self.editor_setting(c))];
         let rows = rows.into_iter().chain(self.shell_settings(c));
         column![
             group(
@@ -43,7 +63,8 @@ impl App {
                     Some(self.alert_settings(c)),
                     self.sound_setting(c),
                     self.content_setting(c),
-                    Some(quota)
+                    Some(quota),
+                    Some(webhook)
                 ],
                 c
             ),

@@ -95,7 +95,11 @@ const MENUS: [(&str, Groups); 4] = [
                 "Görevleri aç veya kapat",
                 crate::console::ORDER,
             ],
-            &["Git değişiklikleri", crate::board::TITLE],
+            &[
+                "Git değişiklikleri",
+                crate::board::TITLE,
+                crate::suite::HUB_TITLE,
+            ],
             &[
                 "Mesaj yazısını büyüt",
                 "Mesaj yazısını küçült",

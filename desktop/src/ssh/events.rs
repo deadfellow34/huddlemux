@@ -613,13 +613,23 @@ impl App {
         let mut interval = 1000;
         let mut need = false;
         for t in &self.tabs {
-            if let Some(s) = &t.ssh
-                && !s.lost
-            {
-                need = true;
-                if t.busy || (!s.terminal.is_empty() && !s.released) {
-                    interval = 120;
-                    break;
+            if let Some(s) = &t.ssh {
+                if !s.lost {
+                    need = true;
+                    if t.busy || (!s.terminal.is_empty() && !s.released) {
+                        interval = 120;
+                        break;
+                    }
+                } else if !self.ssh.testing
+                    && self.ssh.error.is_empty()
+                    && let Some(link) = self.ssh.links.get(&s.space)
+                    && self
+                        .ssh
+                        .auto_retries
+                        .get(&link.profile.id())
+                        .is_none_or(|(tries, _)| *tries < 3)
+                {
+                    need = true;
                 }
             }
         }

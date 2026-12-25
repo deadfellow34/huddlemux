@@ -446,3 +446,45 @@ fn a_new_connection_keeps_the_right_to_write_that_was_given_in_this_window() {
     let _ = a.ssh_event(Ui::Forget(profile));
     assert_eq!(a.ssh.granted.iter().collect::<Vec<_>>(), ["baska#proje"]);
 }
+
+#[test]
+fn transient_follow_errors_pending_and_tab_wake_keep_multi_pc_sync_alive() {
+    let (mut a, host) = app(true);
+    let id = a.current().id;
+    a.tab().ssh.as_mut().unwrap().cached_stamp = "100:500".into();
+
+    // Pending response keeps `behind` intact and keeps live follow enabled.
+    a.tab().ssh.as_mut().unwrap().follow.step_back();
+    host.says(json!({"pending": true}));
+    pulse(&mut a);
+    {
+        let f = &a.current().ssh.as_ref().unwrap().follow;
+        assert!(f.on && f.behind);
+    }
+
+    // A transient error does NOT permanently disable live follow.
+    host.says(json!({"fails": "geçici hata"}));
+    pulse(&mut a);
+    assert!(a.current().ssh.as_ref().unwrap().follow.on);
+
+    // Subsequent message written on another PC arrives and invalidates cached_stamp.
+    host.says(told(
+        "done",
+        &[(true, "Diğer PC sorusu"), (false, "Diğer PC yanıtı")],
+    ));
+    pulse(&mut a);
+    assert_eq!(
+        texts(&a)[2..],
+        [(true, "Diğer PC sorusu"), (false, "Diğer PC yanıtı")]
+    );
+    assert!(a.current().ssh.as_ref().unwrap().cached_stamp.is_empty());
+
+    // Even if follow was paused after repeated misses, focusing the tab wakes it right away.
+    a.tab().ssh.as_mut().unwrap().follow.on = false;
+    a.tab().ssh.as_mut().unwrap().follow.misses = MAX_MISSES;
+    host.says(told("done", &[(true, "Tekrar"), (false, "Geldi")]));
+    let woke = a.update(Msg::Focus(id));
+    settle(&mut a, woke);
+    assert!(a.current().ssh.as_ref().unwrap().follow.on);
+    assert_eq!(texts(&a).last(), Some(&(false, "Geldi")));
+}

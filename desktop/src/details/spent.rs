@@ -152,6 +152,54 @@ impl App {
             c,
         )
     }
+    /// #12 Token & tool hotspot breakdown inside the details panel.
+    pub(super) fn hotspots_part(&self, c: Ink) -> Option<El<'_>> {
+        let told = self.current().book.told.as_deref()?;
+        if told.turns.len() < 2 {
+            return None;
+        }
+        let mut ranked: Vec<(usize, u64, u64)> = told
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.stats.tokens.total > 0)
+            .map(|(i, turn)| (i + 1, turn.stats.tokens.total, turn.tools))
+            .collect();
+        if ranked.len() < 2 {
+            return None;
+        }
+        ranked.sort_by_key(|&(_, tokens, _)| std::cmp::Reverse(tokens));
+        let max_tok = ranked[0].1.max(1) as f64;
+        let total_tok = told.stats.tokens.total.max(1) as f64;
+        let rows = ranked.into_iter().take(5).map(|(idx, tok, tools)| {
+            let pct = (tok as f64 * 100. / total_tok).round();
+            let bar_pct = (tok as f64 * 100. / max_tok).clamp(2., 100.);
+            let meta = if tools > 0 {
+                format!("{} · %{pct:.0} · {tools} araç", many(tok))
+            } else {
+                format!("{} · %{pct:.0}", many(tok))
+            };
+            let head = row![
+                small(format!("Tur #{idx}"), c.fg),
+                iced::widget::space().width(iced::Length::Fill),
+                small(meta, c.muted)
+            ]
+            .align_y(Center);
+            let bar = super::gauge(bar_pct, c.copper, c.edge);
+            El::from(column![head, bar].spacing(4))
+        });
+        let prune = crate::kit::press_small(
+            "Ağır turları buda",
+            crate::kit::Look::Outline,
+            Some(crate::suite::Act::Open(crate::suite::DialogKind::Prune).into()),
+        );
+        part(
+            "Sıcak noktalar",
+            Some(small(format!("{} tur", told.turns.len()), c.muted)),
+            column![iced::widget::Column::with_children(rows).spacing(8), prune].spacing(10),
+            c,
+        )
+    }
 }
 
 #[cfg(test)]

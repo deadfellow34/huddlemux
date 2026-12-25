@@ -147,6 +147,7 @@ impl App {
             self.context_part(c),
             self.quota_part(c),
             self.spent_part(c),
+            self.hotspots_part(c),
             self.tools_part(c),
             self.agents_part(c),
             self.plan_part(c),
@@ -354,6 +355,13 @@ impl App {
         }
         if let Some(link) = self.ssh_link() {
             facts = facts.push(fact("Bilgisayar", words(link.profile.name.clone(), c), c))
+        }
+        if let Some(health) = self.current_health_summary() {
+            facts = facts.push(fact("Kaynak", words(health, c), c))
+        }
+        let tags = self.current_chat_tags();
+        if !tags.is_empty() {
+            facts = facts.push(fact("Etiketler", words(tags.join(", "), c), c))
         }
         facts = facts.push(fact("Klasör", self.folder_fact(c), c));
         if let Some(status) = self.repo().and_then(|r| r.status.as_ref()) {

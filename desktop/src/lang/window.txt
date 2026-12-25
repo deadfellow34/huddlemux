@@ -3394,3 +3394,317 @@ Hızlı sohbet önbelleği	Fast chat cache
 Önbelleği temizle	Clear cache
 Hızlı önbellek temizlendi.	Fast cache cleared.
 SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}	Stores the SSH chat list and recently opened chats compressed (up to 25 MB). Now: {size}
+{name}, {place}{health_hint}\nBilgisayarı veya projeyi değiştir	{name}, {place}{health_hint}\nChange the computer or project
+Bu bilgisayarın anlık kaynak durumu	Live resource status of this computer
+Aşağıdaki görevi uygula ve değiştirdiğin dosyaları özetle:	Implement the following task and summarise the files you changed:
+İncele ve doğrula	Review and verify
+Önceki adımın kod değişikliklerini hata, güvenlik ve test açısından incele, eksikleri düzelt:	Review the previous step's code changes for bugs, security, and tests, and fix any gaps:
+Kod tabanını inceleyip net bir uygulama planı çıkar:	Inspect the codebase and produce a clear implementation plan:
+Aşağıdaki planı eksiksiz uygula ve test et:	Implement the following plan completely and test it:
+Aşağıdaki görev için adım adım teknik plan hazırla, dosya adlarını belirt:	Prepare a step-by-step technical plan for the following task, naming the files:
+Önceki planı uygula ve gerekli testleri yaz:	Implement the previous plan and write the required tests:
+İncele ve test et	Review and test
+Yapılan değişiklikleri denetle, testleri çalıştır ve varsa hataları düzelt:	Audit the changes made, run the tests, and fix any errors:
+Orkestratör zinciri durduruldu.	Orchestrator pipeline stopped.
+Önce zincir için bir görev yaz.	Write a task for the pipeline first.
+Orkestratör zinciri tamamlandı.	Orchestrator pipeline finished.
+Zincir {}/{}: {} ({}) başladı.	Pipeline {}/{}: {} ({}) started.
+Zincir adımı başlatılamadı: {why}	Pipeline step could not start: {why}
+Ana hedef:\n{}\n\nÖnceki adımın çıktısı:\n{}	Main goal:\n{}\n\nPrevious step output:\n{}
+Plan → Kodla → İncele	Plan → Code → Review
+Kodla → İncele	Code → Review
+Zincire verilecek hedef görev…	Target task for the pipeline…
+Zinciri başlat	Start pipeline
+Orkestratör zinciri	Orchestrator pipeline
+Her adımın çıktısı bir sonraki asistana otomatik aktarılır (yerel ve SSH).	Each step's output is automatically passed to the next assistant (local and SSH).
+Otomatik doğrulama geçti.	Auto-verify passed.
+Otomatik doğrulama (`{cmd}`) çıkış kodu {code} ile başarısız oldu (deneme {attempt}/{max}). Lütfen hataları düzelt:\n```\n{out}\n```	Auto-verify (`{cmd}`) failed with exit code {code} (attempt {attempt}/{max}). Please fix the errors:\n```\n{out}\n```
+Doğrulama başarısız ({attempt}/{max}), asistana geri gönderildi.	Verification failed ({attempt}/{max}), sent back to the assistant.
+Doğrulama başarısız (çıkış {code}).	Verification failed (exit {code}).
+Doğrulama komutu çalıştırılamadı: {e}	Verify command could not run: {e}
+Doğrulama çalışıyor…	Verification running…
+Son doğrulama geçti.	Last verification passed.
+Otomatik doğrulama döngüsü	Auto-verify loop
+Asistan yanıtını bitirince bu komut otomatik çalışır; hata çıkarsa çıktıyı asistana geri gönderip düzelttirir.	Runs this command automatically when the assistant finishes; on error, sends the output back to be fixed.
+Otomatik çalıştır	Run automatically
+Doğrulama komutu (ör. cargo check veya npm test)	Verify command (e.g. cargo check or npm test)
+Şimdi dene	Test now
+İş panosunda “Yapılacak” görev yok. Önce İş panosuna görev ekle.	No “To do” items on the board. Add tasks to the board first.
+Gece modu bitti: {ok}/{total} görev tamamlandı.	Night mode finished: {ok}/{total} tasks completed.
+Şu an çalışıyor: {}	Currently running: {}
+Sıradaki görev hazırlanıyor…	Preparing the next task…
+İş panosunda bekleyen görev: {todo_count}	Pending tasks on the board: {todo_count}
+Gece modunu başlat	Start night mode
+İş panosundaki “Yapılacak” görevleri sırayla yeni sohbetlerde çalıştırıp sabah özet raporu çıkarır (yerel ve SSH).	Runs “To do” items from the board sequentially in new chats and creates a morning summary report (local and SSH).
+İzin bekliyor · {tab_title}	Waiting for approval · {tab_title}
+Yanıt hazır · {title}	Answer ready · {title}
+GitHub Issue #{num}: {title}\n\nBu issue'yu incele, kök nedeni bul, çöz ve testleri çalıştır.	GitHub Issue #{num}: {title}\n\nInvestigate this issue, find the root cause, fix it, and run tests.
+PR başlığı yaz.	Enter a PR title.
+PR oluşturuldu.	PR created.
+PR açıldı: {url}	PR opened: {url}
+Çöz	Solve
+Yeni PR başlığı…	New PR title…
+PR aç	Open PR
+GitHub yükleniyor…	Loading GitHub…
+Açık Issue'lar ({})	Open Issues ({})
+Açık PR'lar ({})	Open PRs ({})
+Boş bölme	Empty pane
+Değiştir	Switch
+2×2 Dörtlü Grid	2×2 Quad Grid
+Çoklu bölünmüş ekran (Split-Pane)	Multi-Pane Split View
+Yerel ve farklı SSH sunucularındaki sohbetleri aynı anda yan yana yönet.	Manage local and multi-SSH chats side by side at the same time.
+Gömülü PTY terminal hazır. Komut yazıp Enter'a bas (yerel ve SSH).	Embedded PTY terminal ready. Type a command and press Enter (local and SSH).
+Komut yaz (ör. ls -la, git status, cargo check)…	Type a command (e.g. ls -la, git status, cargo check)…
+Gömülü terminal (PTY)	Embedded terminal (PTY)
+Port tüneli için bir SSH sohbeti açık olmalı.	An SSH chat must be open to create a port tunnel.
+Tünel açıldı: {url}	Tunnel opened: {url}
+SSH port tüneli kapatıldı.	SSH port tunnel closed.
+Tünel aç ve önizle	Open tunnel & preview
+Uzak port (ör. 3000)	Remote port (e.g. 3000)
+Tünel aç	Open tunnel
+SSH port tünelleri & canlı önizleme	SSH port tunnels & live preview
+Uzak bilgisayardaki dev sunucularını SSH -L tüneliyle yerel tarayıcıda aç.	Open dev servers on the remote computer in your local browser via an SSH -L tunnel.
+Sohbette algılanan portlar	Ports detected in this chat
+Açık tüneller	Open tunnels
+Elle kayıt · {}	Manual snapshot · {}
+Anlık görüntü etiketi (isteğe bağlı)…	Snapshot label (optional)…
+Anlık görüntü al	Take snapshot
+Dosya anlık görüntüleri (Checkpoint)	File snapshots (Checkpoint)
+Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).	Captures working-tree snapshots without touching Git history and restores in one click (local and SSH).
+Her mesajdan önce otomatik anlık görüntü al	Auto-checkpoint before every message
+Çaba: {}	Effort: {}
+İzin modu: {}	Permission mode: {}
+Doğrulama komutu: {}	Verify command: {}
+Bu projede henüz `huddlemux.toml` yok. Oluşturarak varsayılan asistan, çaba ve doğrulama komutunu sabitleyebilirsin.	This project has no `huddlemux.toml` yet. Create one to pin default assistant, effort, and verify command.
+huddlemux.toml oluştur	Create huddlemux.toml
+MCP adı ve komut/URL gerekli.	MCP name and command/URL are required.
+Sunucu adı	Server name
+MCP & Beceri yöneticisi	MCP & Skills manager
+Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).	Toggle project `.mcp.json` servers and installed skills on or off (local and SSH).
+MCP Sunucuları ({})	MCP Servers ({})
+Dinleniyor… (konuş, bitince otomatik yazılır)	Listening… (speak, text inserts automatically)
+Dış bildirim ayarları kaydedildi.	Outbound notification settings saved.
+Huddlemux dış bildirimi çalışıyor.	Huddlemux outbound notification is working.
+Test bildirimi gönderildi.	Test notification sent.
+Dış bildirimleri aç	Enable outbound notifications
+Yanıt bitince	On answer done
+İzin beklerken	When waiting for approval
+Test gönder	Send test
+Proje kararı: {}	Project decision: {}
+Yeni proje kararı ekle…	Add a new project decision…
+Projedeki mimari kararları saklar; yanıtlardaki “Karar:” satırlarını otomatik çıkarabilir (yerel ve SSH).	Stores project architectural decisions and can auto-extract “Decision:” lines from replies (local and SSH).
+Yanıtlardan “Karar:” satırlarını otomatik topla	Auto-extract “Decision:” lines from replies
+{} · %{pct:.0} · {tools} araç	{} · {pct:.0}% · {tools} tools
+Sıcak noktalar	Hotspots
+Orkestratör zinciri (çoklu ajan)	Orchestrator pipeline (multi-agent)
+Otonom gece koşusu (Sprint)	Autonomous night sprint
+GitHub Issue ve PR akışı	GitHub Issues & PRs flow
+Çoklu bölünmüş ekran (2×1 / 2×2)	Multi-pane split view (2×1 / 2×2)
+Gömülü gerçek terminal (PTY)	Embedded real terminal (PTY)
+SSH port tünelleri ve önizleme	SSH port tunnels & preview
+Dosya anlık görüntüleri	File checkpoints
+Proje ayar dosyası	Project config file
+MCP ve beceri yöneticisi	MCP & skills manager
+Sesli giriş ve dikte	Voice input & dictation
+Dış bildirimler (Telegram / Discord / Webhook)	Outbound notifications (Telegram / Discord / Webhook)
+Yanıt bittiğinde, hata oluştuğunda veya izin beklendiğinde dış kanala haber verir.	Notifies an external channel when an answer finishes, errors, or waits for approval.
+Bu proje için varsayılan asistan, çaba düzeyi ve doğrulama komutunu tek dosyada tutar.	Keeps the default assistant, effort level, and verify command for this project in one file.
+araçlar pipeline zincir sprint gece split bölünmüş pty terminal port tünel github issue pr checkpoint anlık görüntü karar profil mcp webhook telegram discord	tools pipeline chain sprint night split pane pty terminal port tunnel github issue pr checkpoint snapshot decision profile mcp webhook telegram discord
+pipeline çoklu ajan claude codex antigravity	pipeline multi agent claude codex antigravity
+verify test derleme check otomatik düzelt	verify test build check auto fix
+split 2x1 2x2 grid yan yana çoklu ssh	split 2x1 2x2 grid side by side multi ssh
+port forward localhost preview tünel	port forward localhost preview tunnel
+gh issue pull request pr çöz	gh issue pull request pr solve
+decisions mimari karar kayıt	decisions architecture decision log
+voice mikrofon konuşma dikte	voice microphone speech dictation
+Plan → Kod → İncele	Plan → Code → Review
+Araçlar merkezi	Tools hub
+Uzak bilgisayardaki Huddlemux bu özelliği desteklemiyor. Önce orayı güncelle.	The Huddlemux on the remote computer does not support this feature yet. Update it first.
+Claude → Codex → Antigravity sıralı çoklu ajan akışı (/pipeline)	Sequential Claude → Codex → Antigravity multi-agent flow (/pipeline)
+Yanıt bitince test/derleme çalıştırıp hatayı asistana geri yollar (/verify)	Runs test/build on turn end and sends errors back to the assistant (/verify)
+İş panosundaki yapılacakları sırayla çalıştırıp raporlar (/sprint)	Runs board to-do items sequentially and builds a report (/sprint)
+Çalışma alanı	Workspace
+Yerel ve farklı SSH sohbetlerini 2×1 veya 2×2 aynı anda yönet (/split)	Manage local and multi-SSH chats side by side in 2×1 or 2×2 (/split)
+Renkli ANSI çıktılı çok sekmeli terminal, yerel ve SSH (/term)	Multi-tab terminal with ANSI colours, local and SSH (/term)
+Uzak sunucudaki localhost portlarını tek tıkla tarayıcıda aç (/ports)	Open remote localhost ports in your browser in one click (/ports)
+Açık issue'ları tek tıkla çöz veya taslak PR oluştur (/issues)	Solve open issues in one click or open a draft PR (/issues)
+Git geçmişini bozmadan çalışma dosyalarını kaydet ve geri al (/checkpoints)	Snapshot and restore working files without touching Git history (/checkpoints)
+Mimari kararları otomatik topla ve sohbetlere ekle (/decisions)	Auto-collect architectural decisions and inject into chats (/decisions)
+Proje başına asistan, çaba ve doğrulama varsayılanları (/profile)	Per-project defaults for assistant, effort, and verify command (/profile)
+Proje .mcp.json sunucularını ve becerileri aç/kapat (/mcp)	Toggle project .mcp.json servers and installed skills (/mcp)
+Yanıt, hata ve izin beklerken dış kanala haber gönder (/notify)	Notify an external channel on done, error, or waiting approval (/notify)
+Açık issue yok.	No open issues.
+Açık PR yok.	No open PRs.
+Açık port tüneli yok.	No open port tunnels.
+Anlık görüntü kaydedildi.	Snapshot saved.
+Anlık görüntü geri yüklendi.	Snapshot restored.
+Henüz anlık görüntü yok.	No snapshots yet.
+Proje profili bu sohbete uygulandı.	Project profile applied to this chat.
+Ayarları bu sohbete uygula	Apply settings to this chat
+Kurulu beceri bulunamadı.	No installed skills found.
+Henüz proje kararı yok.	No project decisions yet.
+Araçlar merkezi (otomasyon, SSH, proje)	Tools hub (automation, SSH, project)
+Sesli okunacak yanıt yok.	No answer to read aloud.
+ci actions build kırmızı log pipeline	ci actions build failed log pipeline
+Canlı log & hata avcısı	Live log & crash watcher
+Blok bazlı geri alma (Hunk)	Single-hunk revert
+hunk diff parça geri al revert	hunk diff block revert undo
+Gizli bilgi & sızıntı koruması	Secret & PII guard
+secret pii key anahtar sızıntı tarama	secret pii key leak scan
+Akıllı bağlam araçları (@fn & @url)	Smart context tools (@fn & @url)
+symbol sembol url docs doküman token tasarrufu	symbol function url docs token saving
+Dosya gezgini & aktarım (Yerel & SSH)	File browser & transfer (Local & SSH)
+Docker, servisler & açık portlar	Docker, services & open ports
+Çoklu sunucu filosu (Fleet)	Multi-server fleet
+fleet filo çoklu ssh sunucu bakım	fleet multi ssh server maintenance
+Veritabanı şema & salt-okunur sorgu	Database schema & read-only query
+db sql sqlite postgres şema select	db sql sqlite postgres schema select
+Cerrahi bağlam budama (Token tasarrufu)	Surgical context pruning (Token saving)
+prune buda bağlam token azalt	prune trim context reduce tokens
+Sohbet etiketleri & çalışma alanları	Chat tags & workspaces
+tag etiket workspace çalışma alanı	tag label workspace group
+Şifreli ayar yedekleme & geri yükleme	Encrypted settings backup & restore
+backup yedek şifreli aktar senkron	backup export import encrypted sync
+Yedek asistanla sürdür (Kota devri)	Continue with backup assistant (Quota failover)
+failover handoff kota yedek asistan geçir	failover handoff quota backup assistant switch
+Sesli okumayı durdur	Stop reading aloud
+Yedek asistanla sürdür	Continue with backup assistant
+Şablonlar	Presets
+Özel zincir	Custom pipeline
+{} ({} adım)	{} ({} steps)
+Çalıştırma hedefi…	Target task to run…
+Kayıtlı özel zincirler	Saved custom pipelines
+Henüz özel zincir kaydedilmedi.	No custom pipelines saved yet.
+Yeni zincir oluştur	Create custom pipeline
+Zincir adı (ör. Güvenlik denetimi)	Pipeline name (e.g. Security audit)
+Adım rolü	Step role
+Adım talimatı…	Step instruction…
+Adım ekle	Add step
+Ajan Konseyi (3’lü hakem)	Agent Council (3-way referee)
+Zor bir soruyu aynı anda Claude, Codex ve Antigravity’ye sorar; yanıtlar gelince tek hakem raporuyla birleştirir.	Asks Claude, Codex, and Antigravity in parallel, then synthesises a single referee recommendation.
+Hakem sentezi oluştur	Synthesise referee report
+Konseyi başlat	Start council
+Adım rolü ve talimatı yaz.	Enter a step role and instruction.
+Zincir adı ve en az 1 adım ekle.	Enter a pipeline name and at least 1 step.
+Özel zincir kaydedildi.	Custom pipeline saved.
+Önce hedef görev yaz.	Enter a target task first.
+Konsey için bir soru veya görev yaz.	Write a question or task for the council.
+Konsey başlatılamadı.	Council could not start.
+Ajan Konseyi başladı.	Agent Council started.
+Aşağıdaki görev için 3 farklı asistanın bağımsız yanıtlarını incele, çelişkileri ayıkla ve en güvenli nihai çözümü tek raporda birleştir:\n\nGörev: {}\n	Review the independent answers from 3 assistants for the task below, resolve conflicts, and merge the safest final solution into one report:\n\nTask: {}\n
+Henüz tamamlanmış konsey yanıtı yok.	No completed council replies yet.
+Sohbet {} ile devralındı.	Chat handed over to {}.
+Log dosyası yolu veya `docker:<konteyner>` yaz.	Enter a log file path or `docker:<container>`.
+Log dosyasındaki şu hatayı analiz edip kök nedenini bul ve düzelt:\n```\n{out}\n```	Analyse the following error from the logs, find the root cause, and fix it:\n```\n{out}\n```
+Seçili değişiklik bloğu geri alındı.	Selected diff hunk reverted.
+Mesaj sızıntı taraması SSH’ta da otomatik çalışır.	Message leak scanning also runs automatically over SSH.
+Staged Git diff temiz: sır bulunamadı.	Staged Git diff is clean: no secrets found.
+Sembol gövdesi mesaja eklendi.	Symbol body added to message.
+Önce bir https:// adresi yaz.	Enter an https:// URL first.
+Çalıştırılacak bakım komutunu yaz.	Enter a maintenance command to run.
+Şu servis logunu inceleyip hatayı bul:\n```\n{log}\n```	Inspect this service log and find the error:\n```\n{log}\n```
+Veritabanı şeması / sonucu:\n```sql\n{out}\n```	Database schema / result:\n```sql\n{out}\n```
+En az 1 mesaj bırakmalısın.	You must keep at least 1 message.
+Budanmış sohbet bağlamı ({} mesaj seçildi). Kaldığımız yerden devam edelim:\n\n{}	Pruned chat context ({} messages kept). Let us continue from here:\n\n{}
+Budanmış bağlamla yeni sohbet açıldı.	Opened a new chat with pruned context.
+Sesli okuma başladı.	Reading aloud started.
+{n} ayar dosyası şifreli yedeklendi.	{n} settings files backed up with encryption.
+{n} ayar dosyası geri yüklendi. Uygulamayı yeniden aç.	{n} settings files restored. Restart the app.
+Önceki asistan kotası dolduğu için bu sohbeti devralıyorsun. Son mesaj özeti:	The previous assistant ran out of quota so you are taking over this chat. Recent message summary:
+Önceki asistan	Previous assistant
+\nLütfen bu bağlamdan kaldığımız yerden devam et.	\nPlease continue from this context.
+Henüz hata yakalanmadı. Log dosya yolu (ör. logs/app.log) veya docker:<ad> girip tara.	No errors captured yet. Enter a log file path (e.g. logs/app.log) or docker:<name> and scan.
+Yerel veya SSH proje loglarındaki / Docker loglarındaki son ERROR/PANIC bloklarını sıfır tokenla yakalar.	Captures the latest ERROR/PANIC windows from local/SSH project or Docker logs using zero tokens.
+Hatayı sohbete aktar	Send error to chat
+Geri alınacak değişiklik bloğu yok.	No diff hunks to revert.
+Blok bazlı değişiklik geri alma (Hunk)	Single-hunk diff revert
+Tüm dosyayı bozmadan yalnızca istediğin tek bir diff bloğunu geri sar (yerel ve SSH).	Reverts only the selected diff hunk without touching the rest of the file (local and SSH).
+Satır {} · {} ({})	Line {} · {} ({})
+Gizli anahtar veya sızıntı tespit edilmedi.	No secret keys or leaks detected.
+Gönderim veya commit öncesi API anahtarı, özel anahtar ve kişisel adres sızıntısını yerel olarak tarar (0 token).	Locally scans for API keys, private keys, and personal endpoints before send or commit (0 tokens).
+Maskele ve gönder	Redact and send
+Web / Doküman (@url)	Web / Docs (@url)
+Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (%70’e kadar token tasarrufu, yerel ve SSH).	Inserts only the target function/class body instead of the whole file (up to 70% token savings, local and SSH).
+Sembol adı ara (ör. suite_bridge, App)…	Search symbol name (e.g. suite_bridge, App)…
+Eşleşen sembol bulunamadı.	No matching symbols found.
+HTTPS doküman sayfasını HTML/JS’ten arındırıp önbellekli temiz metin olarak mesaja ekler.	Strips HTML/JS from an HTTPS doc page and adds cached clean text to your message.
+https:// doküman adresi…	https:// documentation URL…
+← Üst klasör	← Parent folder
+Yazılacak yol (ör. notes/not.txt)	Target path (e.g. notes/note.txt)
+Dosya içeriği…	File content…
+Klasör: /	Folder: /
+Klasör: /{}	Folder: /{}
+Kayıtlı SSH sunucularının durumunu izle ve aktif makinede bakım komutu çalıştır.	Monitor saved SSH servers and run maintenance commands on the active host.
+Henüz kayıtlı SSH sunucusu yok.	No saved SSH servers yet.
+Bakım komutu (ör. git status, uname -a)…	Maintenance command (e.g. git status, uname -a)…
+Yerel veya SSH sunucudaki konteynerleri ve dinleyen portları yönet, logları incele.	Manage containers and listening ports locally or over SSH and inspect logs.
+Çalışan konteyner veya dinleyen port bulunamadı.	No running containers or listening ports found.
+Son servis logları	Recent service logs
+SQLite dosyası veya postgres:// bağlantısı (yalnızca güvenli salt-okunur SELECT/PRAGMA/SHOW).	SQLite file or postgres:// URL (strictly read-only SELECT/PRAGMA/SHOW).
+Veritabanı (boş bırak: proje .sqlite bulur)	Database (leave empty to auto-find .sqlite)
+Şemayı mesaja ekle	Add schema to message
+Gereksiz veya ağır mesajları kapatıp yalnızca seçili mesajlarla yeni hafif bir sohbet aç.	Uncheck noisy or heavy messages and open a lean new chat with only the selected ones.
+Bu sohbette henüz mesaj yok.	This chat has no messages yet.
+Seçili {kept_count} mesajla yeni sohbet aç	Open new chat with {kept_count} selected messages
+Açık sohbete etiket ekle veya etiketli sohbetlere hızlıca geç.	Tag the current chat or jump to tagged chats quickly.
+Yeni etiket adı…	New tag name…
+Etiketli açık sohbetler	Tagged open chats
+Tema, kısayollar, kayıtlı istemler, komut kuralları, zincirler, etiketler ve kişiselleştirmeyi parolayla şifreleyip yedekler. API anahtarları ve webhook tokenları asla yedeklenmez.	Encrypts and backs up themes, shortcuts, saved prompts, rules, pipelines, tags, and personalisation. API keys and webhook tokens are never exported.
+Geri yükle	Restore
+Şifreli yedekle	Encrypted backup
+Otomasyon & Çoklu Ajan	Automation & Multi-Agent
+Orkestratör zinciri & Ajan Konseyi	Orchestrator pipeline & Agent Council
+Sabit şablonlar, özel zincir tasarımcısı ve 3’lü hakem konseyi (/pipeline)	Presets, custom pipeline builder, and 3-way referee council (/pipeline)
+Proje/Docker loglarındaki ERROR/PANIC bloklarını sıfır tokenla yakala (/logs)	Capture ERROR/PANIC windows from project/Docker logs with zero tokens (/logs)
+Kod, Git & Güvenlik	Code, Git & Security
+Issue çöz, PR yorumlarını çek ve kırılan CI loglarını tek tıkla düzelt (/issues)	Solve issues, pull PR review comments, and fix failing CI logs in one click (/issues)
+Dosyanın tamamını bozmadan tek bir diff bloğunu geri sar (/hunks)	Revert a single diff hunk without touching the rest of the file (/hunks)
+API anahtarı, özel anahtar ve .env sızıntılarını gönderim/commit öncesi yakala (/secrets)	Catch API keys, private keys, and .env leaks before send or commit (/secrets)
+Çalışma Alanı, SSH & Altyapı	Workspace, SSH & Infrastructure
+Gömülü terminal (VT100 & tmux)	Embedded terminal (VT100 & tmux)
+Renkli VT100 ızgaralı ve kalıcı tmux oturumlu terminal (/term)	Terminal with colour VT100 grid and persistent tmux sessions (/term)
+Uzak SSH ve yerel proje dosyalarını oku, mesaja ekle veya yaz (/files)	Browse, read, inject, or write remote SSH and local project files (/files)
+Uzak sunucudaki portları aç ve HTTP önizleme hatalarını denetle (/ports)	Open remote ports and inspect HTTP preview errors (/ports)
+Konteynerleri başlat/durdur, logları incele ve dinleyen portları gör (/services)	Start/stop containers, view logs, and list listening ports (/services)
+Kayıtlı SSH sunucularının sağlığını gör ve bakım komutu çalıştır (/fleet)	View health of saved SSH servers and run maintenance commands (/fleet)
+SQLite/Postgres şemasını incele ve güvenli SELECT sorgusu çalıştır (/db)	Inspect SQLite/Postgres schemas and run read-only SELECT queries (/db)
+Bağlam, Proje & Ayarlar	Context, Project & Settings
+Sadece tek fonksiyon gövdesi veya temiz web dokümanı ekle — token tasarrufu (/context)	Insert a single function body or clean web doc — saves tokens (/context)
+Cerrahi bağlam budama	Surgical context pruning
+Gereksiz ağır mesajları ayıklayıp hafif yeni sohbetle devam et (/prune)	Trim noisy heavy messages and continue in a lean new chat (/prune)
+Mimari kararları sakla ve sohbetlere ekle (/decisions)	Store architectural decisions and inject them into chats (/decisions)
+Proje profili & olay kancaları (huddlemux.toml)	Project profile & event hooks (huddlemux.toml)
+Proje varsayılanları ve onaylı [hooks] otomasyonu (/profile)	Project defaults and trusted [hooks] automation (/profile)
+Tema, kısayollar, kurallar ve istemleri parolayla şifreleyip taşı (/backup)	Encrypt and transfer themes, shortcuts, rules, and prompts (/backup)
+GitHub Actions CI hatasını analiz edip düzelt:\n```\n{log}\n```	Analyse and fix this GitHub Actions CI failure:\n```\n{log}\n```
+PR #{} inceleme yorumunu (`{loc}`, @{}) inceleyip gerekli düzeltmeyi yap:\n> {}	Review this PR #{} comment (`{loc}`, @{}) and apply the needed fix:\n> {}
+PR Yorumları	PR Comments
+CI çalıştırması bulunamadı.	No CI runs found.
+Kırılan CI hata logu	Failing CI error log
+CI hatasını sohbete aktar	Send CI error to chat
+GitHub PR inceleme yorumları	GitHub PR review comments
+PR #{} yorumları	PR #{} comments
+Issue & PR sekmesinden bir PR’ın “Yorumlar” düğmesine bas.	Click “Comments” on a PR in the Issue & PR tab.
+Bu PR’da satır yorumu yok.	No inline comments on this PR.
+Kalıcı tmux	Persistent tmux
+Canlı TUI tuşları (btop / vim / lazygit):	Live TUI keys (btop / vim / lazygit):
+Ekranı yenile	Refresh screen
+Önizleme denetlenemedi: {e}	Preview could not be probed: {e}
+Yanıt yok	No response
+Yerel/tünelli web önizlemesindeki şu yanıtı veya hatayı incele:\n```\n{rep}\n```	Inspect this response or error from the local/tunneled web preview:\n```\n{rep}\n```
+Önizlemeyi denetle	Probe preview
+Önizleme denetim çıktısı	Preview probe output
+Bu projenin olay kancaları onaylandı.	Event hooks approved for this project.
+Bu projenin olay kancaları kapatıldı.	Event hooks disabled for this project.
+Olay kancaları: done={} · hata={}	Event hooks: done={} · error={}
+Bu projenin [hooks] komutlarına güven	Trust [hooks] commands in this project
+Önbellek %{cache_pct:.0}	Cache {cache_pct:.0}%
+Çıktı %{out_pct:.1}	Output {out_pct:.1}%
+Model verimliliği (önbellek isabeti & çıktı oranı)	Model efficiency (cache hit & output ratio)
+Ağır turları buda	Prune heavy turns
+Şifreli ayar yedekleme	Encrypted settings backup
+Tema, kısayollar, kayıtlı istemler ve komut kurallarını parolayla şifreleyip başka bilgisayara taşı (gizli anahtarlar hariç).	Encrypt and move themes, shortcuts, saved prompts, and command rules to another computer (excludes secret keys).
+Yedekle / Geri yükle	Backup / Restore
+SSH dosya gezginini aç	Open SSH file browser
+Son yanıtı sesli oku (TTS)	Read last answer aloud (TTS)
+tts sesli oku konuş dinle speak	tts read aloud speak listen voice

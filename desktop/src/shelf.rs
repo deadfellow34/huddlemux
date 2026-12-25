@@ -292,17 +292,22 @@ impl App {
         let next = self.after(&form);
         Task::batch([next, self.toast(Toast::new(words))])
     }
-    /// The words of a prompt, with what was typed behind its name.
+    /// The words of a prompt, with what was typed behind its name (expands `{{branch}}`, `{{diff}}`, etc.).
     pub(crate) fn write_prompt(&mut self, prompt: &Prompt, more: &str) -> Task<Msg> {
         // The "/" that led here is not a part of the message.
         if self.menu.take().is_none() && self.names_one() {
             self.tab().draft = Content::new()
         }
+        let body = if prompt.text.contains("{{") && self.current().ssh.is_none() {
+            huddlemux_core::symbols::expand_template(&prompt.text, &self.current().chat.cwd, None)
+        } else {
+            prompt.text.clone()
+        };
         if more.is_empty() {
-            return self.add_to_message(&prompt.text);
+            return self.add_to_message(&body);
         }
         // The line has left the box, so what was typed stands only here.
-        self.put_below(&format!("{}\n\n{more}", prompt.text))
+        self.put_below(&format!("{body}\n\n{more}"))
     }
     /// The box holds the beginning of a name and nothing else. A path is a
     /// message, also when a menu was open above it.

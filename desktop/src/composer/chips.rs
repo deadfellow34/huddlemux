@@ -33,9 +33,9 @@ const APART: f32 = 6.;
 const BETWEEN: f32 = 2.;
 /// The badge of a direct API with the room before it.
 const BADGE: f32 = 42.;
-/// The buttons for files and for commands, and Stop beside Send. Stop keeps its room
+/// The buttons for files, commands, and voice dictation, and Stop beside Send. Stop keeps its room
 /// also while nothing runs.
-const PLUS: f32 = 2. * 34. + BETWEEN;
+const PLUS: f32 = 3. * 34. + 2. * BETWEEN;
 const ANSWERS: f32 = 70.;
 const RING: f32 = 17.;
 /// Behind the number of the ring: it counts what is used, the quota what is left.
@@ -141,7 +141,14 @@ impl App {
         };
         let mut bar = row![
             opens("plus", "Fotoğraf veya dosya ekle", Menu::Add),
-            opens("slash", "Komutlar", Menu::Commands)
+            opens("slash", "Komutlar", Menu::Commands),
+            toggle(
+                "mic",
+                "Sesli dikte (/voice)",
+                crate::suite::Act::VoiceStart.into(),
+                self.extra.suite.voice_listening,
+                c
+            )
         ]
         .spacing(BETWEEN)
         .align_y(Center);
