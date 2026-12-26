@@ -226,7 +226,7 @@ pub fn zoom(factor: f32) {
     with_zoom(|z| z.store(factor.to_bits(), Ordering::Relaxed))
 }
 /// The scale the app multiplies the OS scale with: the size of the interface,
-/// and ORTAK_SCALE in visual tests.
+/// and HUDDLEMUX_SCALE in visual tests.
 pub fn app_scale() -> f32 {
     let zoom = f32::from_bits(with_zoom(|z| z.load(Ordering::Relaxed)));
     #[cfg(feature = "visual-test")]
@@ -451,7 +451,7 @@ fn section(title: &str, items: &[String], bullet: &str) -> Vec<String> {
         .collect()
 }
 
-/// %LOCALAPPDATA%\Ortak\Logs on Windows, next to setup.log; the Ortak home elsewhere.
+/// %LOCALAPPDATA%\Huddlemux\Logs on Windows, next to setup.log; the Huddlemux home elsewhere.
 pub fn log_path(
     windows: bool,
     local_app_data: Option<PathBuf>,
@@ -686,7 +686,8 @@ mod tests {
 
     #[test]
     fn a_late_older_report_never_replaces_a_newer_one() {
-        let dir = std::env::temp_dir().join(format!("ortak-graphics-seq-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("huddlemux-graphics-seq-{}", std::process::id()));
         let path = dir.join(LOG_FILE);
         let last = Mutex::new(0);
         write_newest(&last, 2, &path, "ölçek 1,25").unwrap();
@@ -699,7 +700,7 @@ mod tests {
 
     #[test]
     fn log_path_prefers_localappdata_on_windows() {
-        let home = || Ok(PathBuf::from("/ev/.ortak"));
+        let home = || Ok(PathBuf::from("/ev/.huddlemux"));
         let local = Some(PathBuf::from("C:/Users/a/AppData/Local"));
         assert_eq!(
             log_path(true, local.clone(), home()).unwrap(),
@@ -707,18 +708,18 @@ mod tests {
         );
         assert_eq!(
             log_path(false, local, home()).unwrap(),
-            PathBuf::from("/ev/.ortak/desktop.log")
+            PathBuf::from("/ev/.huddlemux/desktop.log")
         );
         assert_eq!(
             log_path(true, Some(PathBuf::new()), home()).unwrap(),
-            PathBuf::from("/ev/.ortak/desktop.log")
+            PathBuf::from("/ev/.huddlemux/desktop.log")
         );
         assert!(log_path(true, None, Err("profil yok".into())).is_err());
     }
 
     #[test]
     fn writes_a_private_log_and_replaces_it() {
-        let dir = std::env::temp_dir().join(format!("ortak-graphics-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("huddlemux-graphics-{}", std::process::id()));
         let path = dir.join("Logs").join(LOG_FILE);
         write_to(&path, "ilk").unwrap();
         write_to(&path, "ikinci").unwrap();

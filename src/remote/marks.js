@@ -1,6 +1,6 @@
 
 "use strict"
-// Only on the page of `ortak remote serve`: chats that stand on top of the list and those
+// Only on the page of `huddlemux remote serve`: chats that stand on top of the list and those
 // that were put away. The computer keeps both, so another phone or a window sees the same.
 
 /** What was put away is shown. */

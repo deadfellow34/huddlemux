@@ -1,4 +1,4 @@
-//! ORTAK_CASE=settings-size: opens every settings page in the live window,
+//! HUDDLEMUX_CASE=settings-size: opens every settings page in the live window,
 //! measures the dialog after each step and takes one screenshot per page.
 //! The rows go to settings-size.json for scripts/ui_smoke.py. Never compiled
 //! into the shipped app.

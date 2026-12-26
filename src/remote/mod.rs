@@ -16,6 +16,7 @@ pub use host::{Host, Page, Web, random_code};
 pub use proxy::{Plan, prepare, ssh_devices};
 use std::{
     ffi::CString,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -34,7 +35,7 @@ const EXPIRED: &str = "Paylaşım sona erdi. Bilgisayarında yeniden başlat.";
 /// tell ports apart, so two shares of a computer would overwrite one name.
 pub fn cookie(host: &str) -> String {
     let port = host.rsplit_once(':').map_or("", |(_, port)| port);
-    format!("__Host-ortak-{port}")
+    format!("__Host-huddlemux-{port}")
 }
 pub fn endpoint(url: &str) -> Result<&str, String> {
     let name = url
@@ -247,6 +248,7 @@ pub struct Client {
     url: CString,
     code: String,
     transport: Transport,
+    code_header: Arc<OnceLock<&'static str>>,
 }
 impl Client {
     pub fn new(addr: &str, code: &str, transport: Transport) -> Result<Self, String> {
@@ -260,6 +262,7 @@ impl Client {
             url: CString::new(format!("{url}/rpc")).map_err(|_| URL_ERROR)?,
             code,
             transport,
+            code_header: Arc::default(),
         })
     }
     pub fn call(&self, req: &Request) -> Result<Reply, String> {
@@ -267,28 +270,44 @@ impl Client {
             Some(make) => make(),
             None => Box::new(http::Client::new()?),
         };
-        let mut bytes = Vec::new();
+        const CURRENT: &str = "X-Huddlemux-Code";
+        const LEGACY: &str = "X-Ortak-Code";
         let start = Instant::now();
-        let headers = [
-            "Content-Type: application/json".into(),
-            format!("X-Ortak-Code: {}", self.code),
-        ];
-        let mut receive = |chunk: &[u8]| {
-            if start.elapsed() > Duration::from_secs(25) || bytes.len() + chunk.len() > MAX_RESPONSE
-            {
-                return false;
+        let mut header = self.code_header.get().copied().unwrap_or(CURRENT);
+        let body = req.encode();
+        loop {
+            let mut bytes = Vec::new();
+            let headers = [
+                "Content-Type: application/json".into(),
+                format!("{header}: {}", self.code),
+            ];
+            let mut receive = |chunk: &[u8]| {
+                if start.elapsed() > Duration::from_secs(25)
+                    || bytes.len() + chunk.len() > MAX_RESPONSE
+                {
+                    return false;
+                }
+                bytes.extend_from_slice(chunk);
+                true
+            };
+            match transport.post(&self.url, &headers, &body, &mut receive) {
+                Ok(()) => {
+                    let reply = Reply::decode(&bytes)?;
+                    let _ = self.code_header.set(header);
+                    return Ok(reply);
+                }
+                Err(e) if e == http::status_message(403) || e == http::status_message(401) => {
+                    // A pre-rename server rejects the new header. Negotiate once
+                    // on the initial list only. Never replay a send or cancel.
+                    if header == CURRENT && self.code_header.get().is_none() && matches!(req, Request::List(_)) {
+                        header = LEGACY;
+                        continue;
+                    }
+                    return Err(DENIED.to_owned());
+                }
+                Err(_) => return Err("Uzak bağlantı kesildi. Ağı, adresi ve paylaşımı denetle. Yeniden göndermeden önce geçmişi kontrol et.".to_owned()),
             }
-            bytes.extend_from_slice(chunk);
-            true
-        };
-        transport.post(&self.url, &headers, &req.encode(), &mut receive).map_err(|e| {
-            if e.contains("403") || e.contains("401") {
-                DENIED.to_owned()
-            } else {
-                "Uzak bağlantı kesildi. Ağı, adresi ve paylaşımı denetle. Yeniden göndermeden önce geçmişi kontrol et.".to_owned()
-            }
-        })?;
-        Reply::decode(&bytes)
+        }
     }
 }
 
@@ -312,6 +331,38 @@ pub(crate) fn chats_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_legacy_host_is_negotiated_only_on_the_first_read_only_list() {
+        struct OldServer;
+        impl http::Transport for OldServer {
+            fn post(
+                &mut self,
+                _: &std::ffi::CStr,
+                headers: &[String],
+                _: &str,
+                receive: &mut dyn FnMut(&[u8]) -> bool,
+            ) -> Result<(), String> {
+                assert_eq!(headers.len(), 2);
+                if headers[1].starts_with("X-Huddlemux-Code: ") {
+                    return Err(http::status_message(403));
+                }
+                assert!(headers[1].starts_with("X-Ortak-Code: "));
+                assert!(receive(Reply::default().encode().as_bytes()));
+                Ok(())
+            }
+        }
+        let client = Client::new(
+            "https://pc.lab.ts.net:8743",
+            &"a".repeat(24),
+            Some(|| Box::new(OldServer)),
+        )
+        .unwrap();
+        let send = Request::Send(1, 0, "hello".into());
+        assert_eq!(client.call(&send).unwrap_err(), DENIED);
+        let copy = client.clone();
+        client.call(&Request::List(String::new())).unwrap();
+        assert!(copy.call(&send).is_ok());
+    }
     #[test]
     fn validates_endpoint_and_requests() {
         for url in [

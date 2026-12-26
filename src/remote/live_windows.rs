@@ -127,6 +127,8 @@ fn sid(process: RawHandle) -> Option<String> {
         result
     }
 }
+// This is the live IPC address shared with already running terminals. Older
+// clients derive it directly from the opaque tag, with no version negotiation.
 fn name(tag: &str) -> String {
     format!(r"\\.\pipe\ortak-live-{tag}")
 }

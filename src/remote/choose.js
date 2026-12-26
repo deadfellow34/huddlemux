@@ -1,5 +1,5 @@
 "use strict"
-// Only on the page of `ortak remote serve`: how the open chat stands, and with
+// Only on the page of `huddlemux remote serve`: how the open chat stands, and with
 // which assistant, model and effort it goes on.
 
 /** What the computer told of the open chat last, and what a running answer says of itself. */

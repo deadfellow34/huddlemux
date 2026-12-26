@@ -75,7 +75,7 @@ fn a_chat_goes_to_the_window_that_has_a_message_for_it() {
         place("\"masadan") < place("telefondan") && place("telefondan") < place("yine masadan")
     );
     assert!(!wire.contains("vazgeçilen"));
-    let asks = fs::read_dir(f.0.join(".ortak/asks")).unwrap().flatten();
+    let asks = fs::read_dir(f.0.join(".huddlemux/asks")).unwrap().flatten();
     let left = asks.filter(|e| e.path().extension().is_some_and(|x| x == "ask"));
     assert_eq!(left.count(), 0, "nobody asks any more")
 }
@@ -91,7 +91,7 @@ fn a_window_that_does_not_let_go_is_named_after_a_while() {
     c.finds();
     let connection = Connection::Claude;
     let key = huddlemux_core::takeover::key(connection, "terminal");
-    let locks = f.0.join(".ortak/locks");
+    let locks = f.0.join(".huddlemux/locks");
     fs::create_dir_all(&locks).unwrap();
     let _old =
         huddlemux_core::system::lock(&locks.join(format!("{key:016x}.lock")), false).unwrap();

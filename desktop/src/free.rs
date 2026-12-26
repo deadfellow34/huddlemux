@@ -1,5 +1,5 @@
 //! A chat without a project. Every assistant works in some folder, so these chats share
-//! an empty one of Ortak's own. It goes by its name in the list, like a project.
+//! an empty one of Huddlemux's own. It goes by its name in the list, like a project.
 use crate::{
     app::{App, Msg, Tab, blocking, focus},
     palette::{Entry, Item, MOST, Sign},
@@ -24,7 +24,27 @@ pub(crate) fn dir() -> Option<PathBuf> {
     system::own().ok().map(|own| own.join(NAME))
 }
 pub(crate) fn is(place: &Path) -> bool {
-    place.ends_with(NAME) && dir().is_some_and(|dir| dir == place)
+    static LEGACY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if !place.ends_with(NAME) {
+        return false;
+    }
+    let Some(current) = dir() else {
+        return false;
+    };
+    current == place
+        || (place.parent().is_some_and(|p| p.ends_with(".ortak"))
+            && LEGACY.get_or_init(|| migrated_dir(&current)).as_deref() == Some(place))
+}
+
+/// Old transcripts store an absolute path. Only accept the legacy spelling when both
+/// homes actually name the same directory. Resolve the link once, outside the hot path.
+fn migrated_dir(current: &Path) -> Option<PathBuf> {
+    let home = current.parent()?;
+    if !home.ends_with(".huddlemux") {
+        return None;
+    }
+    let old = home.with_file_name(".ortak");
+    (old.canonicalize().ok()? == home.canonicalize().ok()?).then(|| old.join(NAME))
 }
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -98,5 +118,31 @@ impl App {
             Ok(dir) => Msg::Project(Some(dir)),
             Err(e) => Msg::Say(Toast::error(e)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projectless_chats_only_follow_an_existing_home_alias() {
+        let base = std::env::temp_dir().join(format!("huddlemux-free-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let home = base.join(".huddlemux");
+        let current = home.join(NAME);
+        let old = base.join(".ortak");
+        assert_eq!(migrated_dir(&current), None);
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        assert_eq!(migrated_dir(&current), None);
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&old).unwrap();
+            std::os::unix::fs::symlink(&home, &old).unwrap();
+            assert_eq!(migrated_dir(&current), Some(old.join(NAME)));
+            assert_eq!(migrated_dir(&base.join("custom").join(NAME)), None);
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

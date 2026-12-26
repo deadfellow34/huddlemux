@@ -127,7 +127,7 @@ pub(super) fn prepare() {
 fn open() -> Option<Vec<u16>> {
     const READ_AND_CREATE_DESKTOP: u32 = 0x8000_0000 | 0x0008;
     const READ_AND_CREATE_WINDOW: u32 = 0x0002_0000 | 0x0001 | 0x0002;
-    let name = wide(format!("ortak-{}", std::process::id()).as_ref()).ok()?;
+    let name = wide(format!("huddlemux-{}", std::process::id()).as_ref()).ok()?;
     // SAFETY: Without a name Windows makes one from the sign-in of the user, which needs no
     // special rights. `name` ends with a zero. The handles stay open on purpose, unless
     // there is no desktop. A desktop is made in the station of the process, so that one is

@@ -77,6 +77,7 @@ pub struct EnvInfo {
     pub has_gui: bool,
     pub has_cli: bool,
     pub has_legacy: bool,
+    has_legacy_alias: bool,
     pub installed_version: Option<String>,
     running_procs: Vec<PathBuf>,
 }
@@ -91,6 +92,7 @@ impl Default for EnvInfo {
             has_gui: false,
             has_cli: false,
             has_legacy: false,
+            has_legacy_alias: false,
             installed_version: None,
             running_procs: Vec::new(),
         }
@@ -99,7 +101,10 @@ impl Default for EnvInfo {
 
 impl EnvInfo {
     fn selected(&self, mode: Mode) -> Selection {
-        Selection::new(mode, self.has_cli, self.has_gui)
+        Selection::new(mode, self.has_cli, self.has_gui).with_legacy_alias(self.has_legacy_alias)
+    }
+    pub fn cli_install_bytes(&self) -> usize {
+        self.selected(Mode::Cli).cli_names().len() * CLI.len()
     }
     pub fn includes_gui(&self, mode: Mode) -> bool {
         self.selected(mode).gui && mode != Mode::Remove
@@ -342,6 +347,7 @@ pub fn probe_env() -> EnvInfo {
         info.has_gui = desktop.exists();
         info.has_cli = cli.exists();
         info.has_legacy = old_gui.exists() || old_cli.exists();
+        info.has_legacy_alias = old_cli.is_file() || cli.with_file_name("ortak.exe").is_file();
         let mut free = 0u64;
         // SAFETY: live UTF-16 path and valid output pointer.
         let got = unsafe {
@@ -550,7 +556,7 @@ fn forget_startup() {
     }
 }
 
-/// Replaces an older Ortak installation cleanly without touching `~/.ortak`.
+/// Retire legacy program files only. The app owns data migration.
 fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep: &Reporter) {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let mut cleaned = 0usize;
@@ -558,10 +564,7 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
         let old_cli = root.join(r"Ortak CLI\bin\ortak.exe");
         if fs::remove_file(&old_cli).is_ok() {
             cleaned += 1;
-            rep.log(
-                LogLevel::Info,
-                format!("Eski Ortak CLI kaldırıldı: {}", old_cli.display()),
-            );
+            rep.log(LogLevel::Info, "Önceki CLI kurulumu kaldırıldı.");
         }
         if let Some(dir) = old_cli.parent() {
             let _ = fs::remove_dir(dir);
@@ -574,10 +577,7 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
         let old_gui = root.join(r"Ortak Desktop\ortak-desktop.exe");
         if fs::remove_file(&old_gui).is_ok() {
             cleaned += 1;
-            rep.log(
-                LogLevel::Info,
-                format!("Eski Ortak Desktop kaldırıldı: {}", old_gui.display()),
-            );
+            rep.log(LogLevel::Info, "Önceki masaüstü kurulumu kaldırıldı.");
         }
         if let Some(dir) = old_gui.parent() {
             let _ = fs::remove_dir(dir);
@@ -603,14 +603,14 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
             }
             rep.log(
                 LogLevel::Info,
-                "Windows başlangıç kaydı Ortak → Huddlemux olarak taşındı.",
+                "Windows başlangıç kaydı Huddlemux’a taşındı.",
             );
         }
     }
     if cleaned > 0 {
         rep.log(
             LogLevel::Ok,
-            format!("Eski Ortak dosyaları temizlendi ({cleaned} öğe); ~/.ortak korundu."),
+            format!("Önceki sürümden {cleaned} öğe kaldırıldı. Kullanıcı verileri korundu."),
         );
     }
 }
@@ -744,15 +744,19 @@ fn transaction(
     let bin = root.join(r"Huddlemux CLI\bin");
     let legacy_bin = root.join(r"Ortak CLI\bin");
     let cli = bin.join("huddlemux.exe");
-    let hmux = bin.join("hmux.exe");
-    let ortak = bin.join("ortak.exe");
     let desktop = gui(&root);
     let link = folder(&FOLDERID_Programs)?.join("Huddlemux Desktop.lnk");
     let selected = Selection::new(mode, cli.try_exists()?, desktop.try_exists()?);
+    let selected = selected.with_legacy_alias(
+        selected.cli
+            && (bin.join("ortak.exe").try_exists()?
+                || legacy_bin.join("ortak.exe").try_exists()?),
+    );
     let Selection {
         cli: use_cli,
         gui: use_gui,
         remove,
+        ..
     } = selected;
 
     rep.log(
@@ -831,11 +835,8 @@ fn transaction(
     );
     *phase = "CLI dosyası";
     if use_cli {
-        for (label, dest) in [
-            ("huddlemux.exe", cli.clone()),
-            ("hmux.exe", hmux),
-            ("ortak.exe", ortak),
-        ] {
+        for label in selected.cli_names() {
+            let dest = bin.join(label);
             rep.log(
                 LogLevel::Info,
                 if remove {
@@ -1099,8 +1100,7 @@ pub fn run_live(
             let (headline, detail): (String, String) = if mode == Mode::Remove {
                 (
                     "Huddlemux kaldırıldı".into(),
-                    "Program dosyaları temizlendi; sohbetlerin ve projelerin (~/.ortak) korundu."
-                        .into(),
+                    "Program dosyaları kaldırıldı. Sohbetlerin ve proje ayarların korundu.".into(),
                 )
             } else {
                 (

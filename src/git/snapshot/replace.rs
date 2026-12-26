@@ -149,7 +149,7 @@ pub(super) fn all(
     let id = crate::cache::hash((SystemTime::now(), std::process::id()));
     let mut work = Work {
         dir,
-        desk: dir.join(format!(".ortak-geri-{id:016x}")),
+        desk: dir.join(format!(".huddlemux-geri-{id:016x}")),
         since,
         renamed,
         done: Vec::new(),
@@ -400,7 +400,7 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let id = crate::cache::hash((SystemTime::now(), std::process::id(), n));
-        let dir = std::env::temp_dir().join(format!("ortak-geri-testi-{id:016x}"));
+        let dir = std::env::temp_dir().join(format!("huddlemux-geri-testi-{id:016x}"));
         fs::create_dir_all(dir.join("klasör")).unwrap();
         fs::create_dir(dir.join("geçici")).unwrap();
         for name in NAMES {

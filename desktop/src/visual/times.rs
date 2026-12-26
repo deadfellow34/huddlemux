@@ -1,4 +1,4 @@
-//! ORTAK_CASE=times: message clocks, day headings and turn footers. A fixed
+//! HUDDLEMUX_CASE=times: message clocks, day headings and turn footers. A fixed
 //! two-day Codex log is written into HOME and read back through the real
 //! Archive::page path, then three live turns are added: one finished with a
 //! tool step, one stopped and one that ran a tool without answer text. Every

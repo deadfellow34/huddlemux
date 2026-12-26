@@ -50,7 +50,7 @@ pub(super) fn write(m: &Material) -> (String, String) {
 /// first one that is free from `n` on.
 fn mark(data: &str, mut n: u64) -> String {
     loop {
-        let mark = format!("ORTAK-{n:016x}");
+        let mark = format!("HUDDLEMUX-{n:016x}");
         if !data.contains(&mark) {
             return mark;
         }
@@ -92,9 +92,9 @@ mod tests {
     fn a_mark_that_is_taken_gives_way() {
         let last = u64::MAX;
         let free = mark("bir", last);
-        assert_eq!(free, "ORTAK-ffffffffffffffff");
-        let taken = format!("bir\n+END {free}\n+ORTAK-0000000000000000\n");
-        assert_eq!(mark(&taken, last), "ORTAK-0000000000000001");
+        assert_eq!(free, "HUDDLEMUX-ffffffffffffffff");
+        let taken = format!("bir\n+END {free}\n+HUDDLEMUX-0000000000000000\n");
+        assert_eq!(mark(&taken, last), "HUDDLEMUX-0000000000000001");
     }
 
     #[test]

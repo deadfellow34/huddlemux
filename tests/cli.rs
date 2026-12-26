@@ -216,7 +216,7 @@ fn cache_replays_metadata_and_detects_changed_files() {
     h.seed();
     let a = h.ok(&["list"]);
     assert_eq!(a, h.ok(&["list"]));
-    let path = fs::read_dir(h.0.join(".cache/ortak"))
+    let path = fs::read_dir(h.0.join(".cache/huddlemux"))
         .unwrap()
         .next()
         .unwrap()
@@ -250,7 +250,7 @@ fn claude_status_only_saves_limits_and_can_forward_to_another_hud() {
     let o = child.wait_with_output().unwrap();
     assert!(o.status.success());
     assert_eq!(o.stdout, data);
-    let saved = fs::read_to_string(h.0.join(".cache/ortak/claude-limits.json")).unwrap();
+    let saved = fs::read_to_string(h.0.join(".cache/huddlemux/claude-limits.json")).unwrap();
     assert!(!saved.contains("private"));
     let result = h.ok(&["usage", "--provider", "claude"]);
     assert!(
@@ -420,7 +420,7 @@ fn claude_stays_in_ortak_and_does_not_duplicate_deltas() {
 test -z "${ANTHROPIC_API_KEY:-}"
 while IFS= read -r line;do
  case "$line" in
- *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
  *'"user"'*) echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-sonnet-4-6"}}}'
  echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}'
  echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Açık özet"}}}'
@@ -476,7 +476,7 @@ fn missing_api_key_never_starts_an_external_cli() {
 fn api_journal_is_distinct_and_cannot_be_rebilled_in_the_wrong_mode() {
     let h = Home::new();
     h.seed();
-    h.put(".ortak/sessions/o0123456789.jsonl",r#"{"at":1700000000,"provider":"codex","model":"mini","cwd":"$ROOT","user":"Özel API konuşması","assistant":"test cevabı","tokens":{"input_tokens":500,"output_tokens":11,"cached_input_tokens":7,"total_tokens":511}}"#);
+    h.put(".huddlemux/sessions/o0123456789.jsonl",r#"{"at":1700000000,"provider":"codex","model":"mini","cwd":"$ROOT","user":"Özel API konuşması","assistant":"test cevabı","tokens":{"input_tokens":500,"output_tokens":11,"cached_input_tokens":7,"total_tokens":511}}"#);
     let api = h.ok(&["list", "--api"]);
     assert!(
         api.contains("Özel API konuşması") && api.contains("OAI API") && !api.contains("Giriş"),
@@ -533,7 +533,7 @@ fn local_switches_and_reports_do_not_boot_a_provider_or_move_conversations() {
     h.seed();
     h.mock("codex", "exit 3");
     h.mock("claude", "exit 3");
-    h.put(".ortak/sessions/o123456789.jsonl",r#"{"at":1700000000,"provider":"claude","model":"model","cwd":"$ROOT","user":"Soru","assistant":"Yanıt"}"#);
+    h.put(".huddlemux/sessions/o123456789.jsonl",r#"{"at":1700000000,"provider":"claude","model":"model","cwd":"$ROOT","user":"Soru","assistant":"Yanıt"}"#);
     // The name of an assistant is enough, and a script always starts with Codex.
     for (args, name) in [
         (&["claude", "--dry-run"][..], "Claude"),
@@ -578,7 +578,7 @@ fn claude_key_accounts_are_rejected_before_the_first_user_turn() {
 while IFS= read -r line;do
  printf '%s\n' "$line" >> "$HOME/wire"
  case "$line" in
- *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"account":{"apiProvider":"firstParty","apiKeySource":"user","subscriptionType":"pro"}}}}';;
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","apiKeySource":"user","subscriptionType":"pro"}}}}';;
  esac
 done
 "#);
@@ -612,7 +612,7 @@ case "$line" in
  *'"initialize"'*) echo '{"id":1,"result":{}}';;
  *'"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}';;
  *'"thread/start"'*) echo '{"id":3,"result":{"model":"gpt-6.3-astra","thread":{"id":"same"}}}';;
- *'"account/rateLimits/read"'*) echo '{"id":"ortak-limits","result":{"rateLimits":{"limitId":"codex","primary":{"windowDurationMins":10080,"usedPercent":36}}}}';;
+ *'"account/rateLimits/read"'*) echo '{"id":"huddlemux-limits","result":{"rateLimits":{"limitId":"codex","primary":{"windowDurationMins":10080,"usedPercent":36}}}}';;
  *'"turn/start"'*) number=$((number+1))
  printf '{"id":%s,"result":{"turn":{"id":"current"}}}\n' "$number"
  echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"same","turnId":"current","itemId":"think","delta":"Proje inceleniyor"}}'
@@ -681,7 +681,7 @@ fn claude_effort_switch_preserves_session_and_uses_reported_model_usage() {
     h.mock("claude",r#"
 while IFS= read -r line; do
  case "$line" in
- *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
  *'"user"'*) echo '{"type":"system","subtype":"init","session_id":"stay","model":"claude-sonnet-5-5"}'
  echo '{"type":"assistant","message":{"usage":{"input_tokens":1200,"output_tokens":300}}}'
  echo '{"type":"result","subtype":"success","session_id":"stay","is_error":false,"result":"ok","usage":{"input_tokens":1200,"output_tokens":300},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":10000}}}';;
@@ -727,7 +727,7 @@ fn api_effort_is_model_specific_and_restored_from_the_journal() {
     ]);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("xhigh"));
-    h.put(".ortak/sessions/o1234567777.jsonl",r#"{"provider":"claude","cwd":"$ROOT","at":1700000000,"model":"claude-opus-5-5","effort":"xhigh","user":"Test","assistant":"OK"}"#);
+    h.put(".huddlemux/sessions/o1234567777.jsonl",r#"{"provider":"claude","cwd":"$ROOT","at":1700000000,"model":"claude-opus-5-5","effort":"xhigh","user":"Test","assistant":"OK"}"#);
     assert!(
         h.ok(&["resume", "o1234567", "--dry-run"])
             .contains("effort xhigh")
@@ -787,7 +787,7 @@ fn resumed_codex_table_keeps_the_last_row_and_avoids_duplicate_events() {
 #[test]
 fn interrupted_api_tail_is_readable_without_modifying_the_file() {
     let h = Home::new();
-    let rel = ".ortak/sessions/o223456789.jsonl";
+    let rel = ".huddlemux/sessions/o223456789.jsonl";
     let ok = r#"{"provider":"codex","model":"demo","cwd":"$ROOT","at":1700000000,"user":"ilk soru","assistant":"sağlam yanıt","tokens":{"input_tokens":15,"output_tokens":12}}"#;
     h.put(
         rel,
@@ -861,7 +861,7 @@ done
         let result = String::from_utf8(o.stdout).unwrap();
         assert_eq!(result.contains("ARŞİV"), visible, "{meta} {result}");
         assert!(
-            !fs::read_dir(h.0.join(".cache/ortak"))
+            !fs::read_dir(h.0.join(".cache/huddlemux"))
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -880,7 +880,7 @@ fn claude_reader_checks_the_session_after_snapshot_records() {
         h.mock("claude",r#"
 while IFS= read -r line;do
  case "$line" in
- *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
  *'"user"'*) echo '{"type":"result","subtype":"success","is_error":false,"result":"selam","session_id":"abc"}';;
  esac
 done
@@ -924,7 +924,7 @@ fn claude_context_is_not_the_billed_total() {
     h.mock("claude",r#"
 while IFS= read -r line; do
  case "$line" in
- *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
  *'"user"'*) echo '{"type":"system","subtype":"init","session_id":"stay","model":"opus"}'
  echo '{"type":"assistant","session_id":"stay","parent_tool_use_id":null,"message":{"model":"anthropic/claude-opus[1m]","usage":{"input_tokens":8000,"cache_creation_input_tokens":10000,"cache_read_input_tokens":450000,"output_tokens":50}}}'
  echo '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day","utilization":0.91}}'
@@ -969,7 +969,7 @@ fn claude_partial_statusline_stays_in_the_same_session_and_account() {
             .write_all(data.as_bytes())
             .unwrap();
         assert!(child.wait().unwrap().success());
-        fs::read_to_string(h.0.join(".cache/ortak/claude-limits.json")).unwrap()
+        fs::read_to_string(h.0.join(".cache/huddlemux/claude-limits.json")).unwrap()
     };
     sample("session-x", "account-x", "seven_day");
     let pair = sample("session-x", "account-x", "five_hour");
@@ -997,7 +997,7 @@ printf '%s\n' "$*" >> "$HOME/flags"
 while IFS= read -r line; do
  printf '%s\n' "$line" >> "$HOME/wire"
  case "$line" in
- *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"ortak","response":{"capabilities":["get_usage_detached_v1"],"account":{"apiProvider":"firstParty","subscriptionType":"max"}}}}';;
+ *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"capabilities":["get_usage_detached_v1"],"account":{"apiProvider":"firstParty","subscriptionType":"max"}}}}';;
  *'"get_usage"'*) echo 'ANSWER';;
  *'"user"'*) echo '{"type":"system","subtype":"init","session_id":"stay","model":"claude-opus-5-6"}'
  echo '{"type":"result","subtype":"success","session_id":"stay","result":"ok","usage":{"input_tokens":10,"output_tokens":3}}';;
@@ -1007,7 +1007,7 @@ done
     h.mock("claude", &script.replace("ANSWER", answer))
 }
 #[cfg(unix)]
-const TOLD: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"ortak-limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":18,"resets_at":"2099-01-01T15:00:00+00:00"},"seven_day":{"utilization":42,"resets_at":"2099-01-04T08:00:00+00:00"}}}}}"#;
+const TOLD: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux-limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":18,"resets_at":"2099-01-01T15:00:00+00:00"},"seven_day":{"utilization":42,"resets_at":"2099-01-04T08:00:00+00:00"}}}}}"#;
 
 #[cfg(unix)]
 #[test]
@@ -1027,7 +1027,7 @@ fn claude_tells_its_quota_without_a_message_or_a_session() {
     // The numbers are still known when nobody is asked, and hold no account.
     let later = h.ok(&["usage"]);
     assert!(later.contains("7g %42.0 kullanıldı"), "{later}");
-    let kept = fs::read_to_string(h.0.join(".ortak/quota/claude.json")).unwrap();
+    let kept = fs::read_to_string(h.0.join(".huddlemux/quota/claude.json")).unwrap();
     assert!(!kept.contains("account"), "{kept}");
     assert_eq!(fs::read_to_string(h.0.join("wire")).unwrap(), wire);
 }
@@ -1035,7 +1035,7 @@ fn claude_tells_its_quota_without_a_message_or_a_session() {
 #[test]
 fn a_claude_that_does_not_tell_its_quota_is_named_with_the_way_out() {
     let h = Home::new();
-    let error = r#"{"type":"control_response","response":{"subtype":"error","request_id":"ortak-limits","error":"Unsupported control request subtype: get_usage"}}"#;
+    let error = r#"{"type":"control_response","response":{"subtype":"error","request_id":"huddlemux-limits","error":"Unsupported control request subtype: get_usage"}}"#;
     telling_claude(&h, error);
     let out = quotas(&h);
     assert!(out.contains("claude update"), "{out}");
@@ -1054,4 +1054,119 @@ fn a_chat_with_claude_shows_the_quota_after_its_first_turn() {
     for part in ["%58 kaldı", "%82 kaldı"] {
         assert!(out.contains(part), "{part} in {out}")
     }
+}
+
+#[test]
+fn huddlemux_home_fresh_install_uses_only_the_new_names() {
+    let h = Home::new();
+    h.seed();
+    h.ok(&["list"]);
+    assert!(h.0.join(".cache/huddlemux").is_dir());
+    assert!(!h.0.join(".cache/ortak").exists());
+    assert!(!h.0.join(".ortak").exists());
+}
+
+#[test]
+fn huddlemux_home_upgrade_keeps_open_locks_attachments_and_old_clients_together() {
+    let h = Home::new();
+    h.seed();
+    h.put(".ortak/ssh-files/saved.png", "a picture");
+    h.put(".ortak/desktop.json", "{}");
+    h.put(".ortak/locks/test.lock", "");
+    h.put(".cache/ortak/previous", "cache");
+    let lock = fs::File::open(h.0.join(".ortak/locks/test.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut children: Vec<_> = (0..5)
+        .map(|_| {
+            h.command()
+                .arg("list")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in &mut children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_eq!(
+        fs::read(h.0.join(".huddlemux/desktop.json")).unwrap(),
+        b"{}"
+    );
+    assert_eq!(
+        fs::read(h.0.join(".cache/huddlemux/previous")).unwrap(),
+        b"cache"
+    );
+    assert_eq!(
+        fs::read(h.0.join(".ortak/ssh-files/saved.png")).unwrap(),
+        b"a picture"
+    );
+    let same = fs::File::open(h.0.join(".huddlemux/locks/test.lock")).unwrap();
+    assert!(matches!(same.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop(lock);
+    same.try_lock().unwrap();
+    h.put(".ortak/legacy-write", "saved");
+    h.ok(&["list"]);
+    assert_eq!(
+        fs::read(h.0.join(".huddlemux/legacy-write")).unwrap(),
+        b"saved"
+    );
+}
+
+#[test]
+fn huddlemux_home_never_replaces_an_existing_directory_or_moves_overrides() {
+    let h = Home::new();
+    h.put(".ortak/marker", "old");
+    for key in ["HUDDLEMUX_HOME", "ORTAK_HOME"] {
+        let result = h
+            .command()
+            .env(key, h.0.join("custom"))
+            .arg("list")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(!h.0.join(".huddlemux").exists());
+    }
+    h.put(".huddlemux/marker", "new");
+    h.ok(&["list"]);
+    assert_eq!(fs::read(h.0.join(".huddlemux/marker")).unwrap(), b"new");
+    assert_eq!(fs::read(h.0.join(".ortak/marker")).unwrap(), b"old");
+}
+
+#[test]
+fn huddlemux_home_recovers_legacy_paths_after_interrupted_rename() {
+    let h = Home::new();
+    h.put(".huddlemux/.huddlemux-upgrade-v1", "");
+    h.put(".huddlemux/ssh-files/picture", "preserved");
+    h.ok(&["list"]);
+    assert_eq!(
+        fs::read(h.0.join(".ortak/ssh-files/picture")).unwrap(),
+        b"preserved"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn huddlemux_home_respects_user_managed_links() {
+    let h = Home::new();
+    h.put("managed/marker", "saved");
+    std::os::unix::fs::symlink("managed", h.0.join(".ortak")).unwrap();
+    h.ok(&["list"]);
+    assert_eq!(
+        fs::read_link(h.0.join(".ortak")).unwrap(),
+        PathBuf::from("managed")
+    );
+    assert!(!h.0.join(".huddlemux").exists());
+}
+
+#[test]
+fn huddlemux_home_help_and_version_leave_the_previous_profile_untouched() {
+    let h = Home::new();
+    h.put(".ortak/marker", "old");
+    for command in ["--version", "--help"] {
+        h.ok(&[command]);
+    }
+    assert!(!h.0.join(".huddlemux").exists());
+    assert!(!h.0.join(".huddlemux-migration.lock").exists());
+    assert_eq!(fs::read(h.0.join(".ortak/marker")).unwrap(), b"old");
 }

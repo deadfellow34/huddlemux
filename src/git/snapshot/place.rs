@@ -85,7 +85,7 @@ fn skeleton(path: &Path, sha256: bool) -> io::Result<()> {
     for name in ["refs", "objects/info", "objects/pack", "info"] {
         private(&path.join(name))?;
     }
-    fs::write(path.join("HEAD"), "ref: refs/heads/ortak\n")?;
+    fs::write(path.join("HEAD"), "ref: refs/heads/huddlemux\n")?;
     let format = if sha256 {
         "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectformat = sha256\n"
     } else {

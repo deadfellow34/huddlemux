@@ -17,11 +17,11 @@ pub(super) fn room(connection: Connection) -> (Hub, String, Tab) {
     (hub, id, tab)
 }
 fn call(h: &Hub, path: &str, token: &str, csrf: &str, body: Value) -> Page {
-    let cookie = format!("__Host-ortak-8743={token}");
+    let cookie = format!("__Host-huddlemux-8743={token}");
     let headers = HashMap::from([
         ("host".to_owned(), "pc.lab.ts.net:8743"),
         ("cookie".into(), cookie.as_str()),
-        ("x-ortak-csrf".into(), csrf),
+        ("x-huddlemux-csrf".into(), csrf),
     ]);
     let method = if body.is_null() { "GET" } else { "POST" };
     h.request(
@@ -71,11 +71,28 @@ fn two_windows_that_share_do_not_take_each_others_cookies() {
         ]);
         h.request("GET /api/v1/state HTTP/1.1", &headers, &[])
     };
-    let both = format!("__Host-ortak-8743=other; __Host-ortak-8744={token}");
+    let both = format!("__Host-huddlemux-8743=other; __Host-huddlemux-8744={token}");
     assert!(matches!(state("8744", &both), Page::Json(..)));
     assert!(matches!(state("8743", &both), Page::Denied));
-    let bare = format!("__Host-ortak={token}");
+    let bare = format!("__Host-huddlemux={token}");
     assert!(matches!(state("8744", &bare), Page::Denied));
+}
+#[test]
+fn older_pages_can_still_post_but_conflicting_csrf_headers_are_refused() {
+    let (h, ..) = room(Connection::Codex);
+    let (token, csrf) = pair(&h, Rights::default());
+    let cookie = format!("__Host-huddlemux-8743={token}");
+    let mut headers = HashMap::from([
+        ("host".to_owned(), "pc.lab.ts.net:8743"),
+        ("cookie".into(), cookie.as_str()),
+        ("x-ortak-csrf".into(), csrf.as_str()),
+    ]);
+    let post = |headers: &HashMap<String, &str>| {
+        h.request("POST /api/v1/activity HTTP/1.1", headers, b"{}")
+    };
+    assert!(matches!(post(&headers), Page::Json(..)));
+    headers.insert("x-huddlemux-csrf".into(), "bogus");
+    assert!(matches!(post(&headers), Page::Denied));
 }
 #[test]
 fn ttl_scope_idle_and_revocation_apply_to_open_events() {

@@ -124,7 +124,7 @@ mod there {
         fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("ortak kur-{}-{n}", std::process::id());
+            let name = format!("huddlemux kur-{}-{n}", std::process::id());
             let home = std::env::temp_dir().canonicalize().unwrap().join(name);
             fs::create_dir_all(&home).unwrap();
             Self(home)
@@ -212,12 +212,25 @@ mod there {
             assert_eq!(answer, done(""), "{shell}");
             assert_eq!(fs::read(home.at(PLACE)).unwrap(), program);
             assert_eq!(fs::read(home.at(".local/bin/hmux")).unwrap(), program);
-            assert_eq!(fs::read(home.at(".local/bin/ortak")).unwrap(), program);
+            assert!(!home.at(".local/bin/ortak").exists());
             let about = fs::metadata(home.at(PLACE)).unwrap();
             assert_eq!(about.mode() & 0o777, 0o755);
             assert!(home.left().is_empty());
             assert_eq!(gauge.sent.load(Ordering::Acquire), program.len());
         }
+    }
+    #[test]
+    fn only_existing_legacy_aliases_of_this_program_are_updated() {
+        let home = Home::new();
+        let alias = home.program(".local/bin/ortak", "0.21.0");
+        assert_eq!(home.put(says(OURS)), done(""));
+        assert_eq!(fs::read(&alias).unwrap(), says(OURS));
+
+        let home = Home::new();
+        let alias = home.program(".local/bin/ortak", "other");
+        let before = fs::read(&alias).unwrap();
+        assert_eq!(home.put(says(OURS)), done(""));
+        assert_eq!(fs::read(&alias).unwrap(), before);
     }
     #[test]
     fn an_older_one_is_replaced_where_it_lies() {
@@ -337,7 +350,7 @@ mod there {
         }
     }
     #[test]
-    fn what_is_no_ortak_is_never_overwritten() {
+    fn unrelated_programs_are_never_overwritten() {
         let theirs = [
             "#!/bin/sh\necho 'huddlemux hesap 3'\n",
             "#!/bin/sh\necho 'gider 1.2.3'\n",
@@ -451,14 +464,14 @@ mod there {
 }
 
 /// The whole way through OpenSSH to another system. scripts/install_ssh.sh starts that one
-/// in a container and says with ORTAK_INSTALL_SSH where its port, key and record are.
+/// in a container and says with HUDDLEMUX_INSTALL_SSH where its port, key and record are.
 #[cfg(unix)]
 pub(in crate::ssh) mod real {
     use super::{super::super::folders, *};
     use std::path::PathBuf;
 
     fn folder() -> Option<PathBuf> {
-        std::env::var_os("ORTAK_INSTALL_SSH").map(PathBuf::from)
+        std::env::var_os("HUDDLEMUX_INSTALL_SSH").map(PathBuf::from)
     }
     /// Keeps OpenSSH away from the keys and the records of whoever runs the tests.
     pub(in crate::ssh) fn own_files(mut args: Vec<String>) -> Vec<String> {
@@ -501,8 +514,8 @@ pub(in crate::ssh) mod real {
 
     #[test]
     #[ignore = "needs the container of scripts/install_ssh.sh"]
-    fn ortak_is_installed_and_updated_over_a_real_connection() {
-        assert!(!STOCK.is_empty(), "build with ORTAK_FAR_DIR");
+    fn huddlemux_is_installed_and_updated_over_a_real_connection() {
+        assert!(!STOCK.is_empty(), "build with HUDDLEMUX_FAR_DIR");
         // Nothing is there. The users have the names of their shells.
         for user in ["zsh", "bash", "fish"] {
             let p = there(user);

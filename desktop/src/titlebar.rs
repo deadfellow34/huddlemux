@@ -42,7 +42,7 @@ const ROW: f32 = 32.;
 /// Chats that the way back knows.
 const KEPT: usize = 50;
 
-/// Whether the window of this system leaves its bar to Ortak.
+/// Whether the window of this system leaves its bar to Huddlemux.
 pub(crate) fn wanted() -> bool {
     #[cfg(feature = "visual-test")]
     return std::env::var_os("HUDDLEMUX_BAR").is_some() || std::env::var_os("ORTAK_BAR").is_some();

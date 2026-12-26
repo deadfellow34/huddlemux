@@ -636,9 +636,14 @@ impl App {
             .into()
         });
         let skill_rows = inv.skills.iter().take(40).map(|s| {
+            // Keep the protocol key for toggles, including on older SSH hosts.
+            let owner = match s.owner.as_str() {
+                "Ortak" => crate::lang::say("Paylaşılan"),
+                other => other.into(),
+            };
             container(
                 row![
-                    container(small(format!("{} · {}", s.name, s.owner), c.fg)).width(Fill),
+                    container(small(format!("{} · {}", s.name, owner), c.fg)).width(Fill),
                     switch(
                         s.enabled,
                         Act::McpToggleSkill(s.owner.clone(), s.name.clone(), !s.enabled).into(),

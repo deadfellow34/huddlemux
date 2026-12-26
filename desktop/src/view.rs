@@ -14,7 +14,7 @@ use iced::{
     widget::{Column, Row, column, container, mouse_area, opaque, row, space, stack},
 };
 pub(crate) type El<'a> = Element<'a, Msg>;
-/// 12 px text, or the ORTAK_SMALL candidate (13 px or medium weight).
+/// 12 px text, or the HUDDLEMUX_SMALL candidate (13 px or medium weight).
 pub(crate) fn small_style<'a>(t: iced::widget::Text<'a>) -> iced::widget::Text<'a> {
     let small = crate::fonts::small();
     let t = t.size(small.size());

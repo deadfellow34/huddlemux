@@ -532,7 +532,7 @@ impl Board {
             let stop = self.stop.clone();
             let base = system::own()?;
             let handle = thread::Builder::new()
-                .name("ortak-remote".into())
+                .name("huddlemux-remote".into())
                 .spawn(move || worker(chat, base, job, rx, stop, transport))
                 .map_err(|e| e.to_string())?;
             slot.worker = Some((tx, handle));

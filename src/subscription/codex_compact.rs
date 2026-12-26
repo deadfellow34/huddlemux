@@ -20,7 +20,7 @@ const LATE: &str =
     "Codex özeti beş dakikada bitiremedi. Sohbet olduğu gibi duruyor, biraz sonra yeniden dene.";
 pub const UNSUMMED: &str =
     "Codex konuşmayı özetleyemedi. Sohbet olduğu gibi duruyor, biraz sonra yeniden dene.";
-const ID: &str = "ortak-compact";
+const ID: &str = "huddlemux-compact";
 
 /// Whether these words say why there is no summary.
 pub fn unsummed(words: &str) -> bool {

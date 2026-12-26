@@ -121,7 +121,7 @@ pub struct Prefs {
     pub cheaper: bool,
     /// What is sent during an answer goes into it. Otherwise it waits.
     pub direct: bool,
-    /// What Ortak does outside its window (shell/wishes.rs).
+    /// What Huddlemux does outside its window (shell/wishes.rs).
     pub outside: crate::shell::Outside,
     /// Keys that the user gave to commands.
     pub keys: crate::shortcuts::Own,
@@ -225,7 +225,7 @@ pub(crate) fn memory_profile() -> impl Drop {
     Scope(IN_MEMORY.replace(true))
 }
 
-/// Whether this run may write into the home folder of Ortak. A test would write
+/// Whether this run may write into the home folder of Huddlemux. A test would write
 /// over the settings of whoever runs it, unless it was given a home of its own.
 pub fn keeps() -> bool {
     #[cfg(test)]
@@ -256,7 +256,7 @@ impl Prefs {
             self.hidden_summaries.push(provider)
         }
     }
-    /// desktop.json contents. Keys an older Ortak did not write keep their
+    /// desktop.json contents. Keys an older Huddlemux did not write keep their
     /// defaults; a file that does not parse gives the defaults.
     pub fn parse(data: &[u8]) -> Self {
         let mut p = Self::default();
@@ -322,7 +322,7 @@ impl Prefs {
             p.direct = v["direct"].yes();
             p.detail = Detail::parse(v["detail"].text()).unwrap_or_default();
             if p.detail == Detail::Low {
-                // What an older Ortak called "low" is the same as no summary now.
+                // What an older Huddlemux called "low" is the same as no summary now.
                 (p.summary, p.detail) = (false, Detail::default())
             }
             p.recent = v["recent"]

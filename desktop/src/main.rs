@@ -181,6 +181,7 @@ fn main() -> iced::Result {
             }
         }
     }
+    huddlemux_core::system::enable_storage_migration();
     // Before anything is set up: this may be a run that only calls another window.
     let rest: Vec<_> = args.collect();
     let far = match ssh::window::arrive(first.as_deref(), &rest) {

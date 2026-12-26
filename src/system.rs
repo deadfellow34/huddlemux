@@ -1,8 +1,5 @@
 //! Local executables, per-user private files, and OS-owned session locks.
-use crate::{
-    connection::Connection,
-    model::{Provider, home},
-};
+use crate::{connection::Connection, model::Provider};
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -10,13 +7,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+mod storage;
+pub(crate) use storage::cache as cache_dir;
+pub use storage::enable_storage_migration;
+
 pub fn own() -> Result<PathBuf, String> {
-    env::var_os("HUDDLEMUX_HOME")
-        .filter(|p| !p.is_empty())
-        .or_else(|| env::var_os("ORTAK_HOME").filter(|p| !p.is_empty()))
-        .map(PathBuf::from)
-        .or_else(|| home().map(|s| PathBuf::from(s).join(".ortak")))
-        .ok_or_else(|| "HUDDLEMUX_HOME veya kullanıcı profili gerekli.".into())
+    storage::data()
 }
 pub fn private(path: &Path) -> io::Result<()> {
     let mut d = fs::DirBuilder::new();

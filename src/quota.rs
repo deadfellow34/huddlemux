@@ -5,7 +5,7 @@ use crate::{
     time,
 };
 use std::{
-    env, fs,
+    fs,
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -162,11 +162,7 @@ impl Quota {
 }
 
 fn cache_file() -> Option<PathBuf> {
-    let base = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::model::home().map(|p| PathBuf::from(p).join(".cache")))?;
-    Some(base.join("ortak/claude-limits.json"))
+    Some(crate::system::cache_dir()?.join("claude-limits.json"))
 }
 
 pub fn load_claude() -> Option<Quota> {

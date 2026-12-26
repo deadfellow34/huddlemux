@@ -172,7 +172,7 @@ def scene():
             send(dict(type="system", subtype="status", status=None, session_id=names["$session"], permissionMode=mode))
         elif "peek" in row:
             # What another process would find in the lock files now.
-            locks = sorted((home / ".ortak/locks").glob("*.lock"))
+            locks = sorted((home / ".huddlemux/locks").glob("*.lock"))
             (home / row["peek"]).write_text(" ".join(lock.read_text() for lock in locks))
         else:
             send(row)

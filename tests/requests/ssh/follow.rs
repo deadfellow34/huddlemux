@@ -396,7 +396,7 @@ impl Live {
         let mut child = f
             .command(env!("CARGO_BIN_EXE_huddlemux"))
             .args(["new", "claude"])
-            .env("ORTAK_LIVE", "1")
+            .env("HUDDLEMUX_LIVE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -455,7 +455,7 @@ fn a_terminal_of_ortak_there_tells_its_steps_as_well() {
         assert!(whole.contains(word), "{whole}");
     }
     // Nothing of it lies on the disk, and the channels go with the terminal.
-    let own = f.0.join(".ortak");
+    let own = f.0.join(".huddlemux");
     let found = Command::new("grep")
         .args(["-rl", "42 geçti"])
         .arg(&own)

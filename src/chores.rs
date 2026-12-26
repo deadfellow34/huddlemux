@@ -133,7 +133,7 @@ impl Chores {
             return Some(End::task(id));
         };
         Some(End::Line(format!(
-            r#"{{"method":"thread/backgroundTerminals/terminate","id":"ortak-end","params":{{"threadId":{},"processId":{}}}}}"#,
+            r#"{{"method":"thread/backgroundTerminals/terminate","id":"huddlemux-end","params":{{"threadId":{},"processId":{}}}}}"#,
             quote(&c.thread),
             quote(&c.process)
         )))

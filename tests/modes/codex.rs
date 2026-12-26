@@ -211,7 +211,7 @@ fn a_window_remembers_a_mode_that_its_file_has_lost() {
     };
     stage.chat.model = Some("gpt-x".into());
     stage.run(Mode::Full, false);
-    for file in fs::read_dir(stage.home.join(".ortak/locks")).unwrap() {
+    for file in fs::read_dir(stage.home.join(".huddlemux/locks")).unwrap() {
         fs::write(file.unwrap().path(), "").unwrap()
     }
     // Only a new connection forgets a model.

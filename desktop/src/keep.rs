@@ -165,7 +165,7 @@ pub(crate) struct Keep {
     sure: Option<u64>,
     /// Chats of other computers that are closed when their work has stopped.
     ending: Vec<u64>,
-    /// Ortak ends, and after that everything was said.
+    /// Huddlemux ends, and after that everything was said.
     over: bool,
     said: bool,
 }
@@ -188,9 +188,11 @@ pub(crate) struct Before {
     loaded: Option<(u64, back::Picks)>,
 }
 
-/// Tests and pictures keep nothing. `ORTAK_KEEP` tries it in a test build.
+/// Tests and pictures keep nothing. `HUDDLEMUX_KEEP` tries it in a test build.
 pub(crate) fn real() -> bool {
-    !cfg!(any(test, feature = "visual-test")) || std::env::var_os("ORTAK_KEEP").is_some()
+    !cfg!(any(test, feature = "visual-test"))
+        || std::env::var_os("HUDDLEMUX_KEEP").is_some()
+        || std::env::var_os("ORTAK_KEEP").is_some()
 }
 pub(crate) fn find(resume: bool) -> Start {
     over::tidy();
@@ -455,7 +457,7 @@ fn write(store: &Mutex<Store>, kept: &Kept, ticket: u64) -> Result<(), String> {
     let mut store = store.lock().map_err(|_| "Taslaklar kaydedilemedi.")?;
     store.write(kept, ticket)
 }
-/// Writes while Ortak ends, but does not keep it from ending.
+/// Writes while Huddlemux ends, but does not keep it from ending.
 fn write_last(store: Arc<Mutex<Store>>, kept: Arc<Kept>, ticket: u64) {
     let (done, over) = mpsc::channel();
     let work = move || {
@@ -759,7 +761,7 @@ impl App {
             .spacing(10)
             .into()
     }
-    /// Ortak ends: the last saving, which waits a bounded time.
+    /// Huddlemux ends: the last saving, which waits a bounded time.
     pub(crate) fn keep_last(&mut self) -> impl FnOnce() + Send + 'static {
         self.keep.over = true;
         let last = self.next_write();
@@ -777,7 +779,7 @@ impl App {
         let asked = self.ask_route(msg).or_else(|| self.ask_first(msg));
         asked.or_else(|| self.move_queue(msg))
     }
-    /// What the workers still say while Ortak ends: a chat may only now learn
+    /// What the workers still say while Huddlemux ends: a chat may only now learn
     /// its name, and what it had been sent stands in a log then.
     fn last_words(&mut self, msg: &Msg) -> Option<Task<Msg>> {
         match msg {

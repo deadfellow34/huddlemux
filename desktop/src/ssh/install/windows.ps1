@@ -27,12 +27,12 @@ foreach($x in "$b\Programs","$b\Programs\Huddlemux CLI",$d){Mine $x};
 # It may be the only one that works, so it goes back before anything else.
 if(-not(Test-Path -LiteralPath $to)){Aside|Select -Last 1|%{[IO.File]::Move($_,$to)}};
 Mine $to;
-if(Test-Path -LiteralPath $to -PathType Container){throw 'owner'};
+if([IO.Directory]::Exists($to)){throw 'owner'};
 foreach($x in [IO.Directory]::GetFiles($d,'huddlemux-*.part.exe')){Drop $x};
-$old='';$also='';
-if(Test-Path -LiteralPath $to){$old=Ver $to;if($old -cnotmatch '^(huddlemux|ortak) [0-9]+\.[0-9]+\.[0-9]+'){throw 'other'}};
+$old='';$also='';$re='^(huddlemux|ortak) [0-9]+\.[0-9]+\.[0-9]+';
+if(Test-Path -LiteralPath $to){$old=Ver $to;if($old -cnotmatch $re){throw 'other'}};
 $f=Look;if($f){$also=Ver $f.Source};
-$t="$d\huddlemux-$([guid]::NewGuid().ToString('N')).part.exe";
+$t="$d\huddlemux-$([guid]::NewGuid()).part.exe";
 $s=[IO.File]::Open($t,'CreateNew','Write','None');
 try{
 Say @{ready=Plain $old;found=Plain $also};
@@ -49,7 +49,10 @@ try{[IO.File]::Move($t,$to);$t=$null}catch{
 if($k -gt 20){if($o){try{[IO.File]::Move($o,$to)}catch{throw 'lost'}};throw 'write'};
 sleep -m 100}
 };
-foreach($x in 'hmux.exe','ortak.exe'){try{[IO.File]::Copy($to,"$d\$x",$true)}catch{}};
+# Refresh managed aliases only. A new installation needs just hmux.
+foreach($x in 'hmux','ortak'){try{
+$p="$d\$x.exe";Mine $p;$e=[IO.File]::Exists($p);
+if(($e -and (Ver $p) -cmatch $re) -or (!$e -and $x -eq 'hmux')){[IO.File]::Copy($to,$p,$e)}}catch{}};
 # Only now is none of them needed. One that still runs stays until another time.
 Aside|%{Drop $_};
 $f=Look;$first='';

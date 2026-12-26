@@ -18,7 +18,7 @@ fn worker_rejects_unknown_mode_and_acp_without_window() {
 #[test]
 fn desktop_worker_is_a_single_readonly_protocol_peer() {
     use std::os::unix::fs::PermissionsExt;
-    let home = std::env::temp_dir().join(format!("ortak-masaüstü-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("huddlemux-masaüstü-{}", std::process::id()));
     fs::create_dir(&home).unwrap();
     let dir = home.join("Türkçe proje");
     fs::create_dir(&dir).unwrap();
@@ -63,9 +63,9 @@ fn desktop_worker_is_a_single_readonly_protocol_peer() {
 #[test]
 fn userprofile_and_manual_executable_with_spaces() {
     use huddlemux_core::{model::Provider, system};
-    if std::env::var_os("ORTAK_TEST_HOME_CHILD").is_some() {
+    if std::env::var_os("HUDDLEMUX_TEST_HOME_CHILD").is_some() {
         let base = std::env::current_dir().unwrap();
-        assert_eq!(system::own().unwrap(), base.join(".ortak"));
+        assert_eq!(system::own().unwrap(), base.join(".huddlemux"));
         let executable = base.join("iş aracı.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         assert!(system::choose(Provider::Codex, &executable).is_ok());
@@ -77,7 +77,7 @@ fn userprofile_and_manual_executable_with_spaces() {
         }
         return;
     }
-    let base = std::env::temp_dir().join(format!("Ortak Türkçe {}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("Huddlemux Türkçe {}", std::process::id()));
     std::fs::create_dir(&base).unwrap();
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "userprofile_and_manual_executable_with_spaces"])
@@ -86,7 +86,7 @@ fn userprofile_and_manual_executable_with_spaces() {
         .env_remove("HUDDLEMUX_HOME")
         .env_remove("ORTAK_HOME")
         .env("USERPROFILE", &base)
-        .env("ORTAK_TEST_HOME_CHILD", "1")
+        .env("HUDDLEMUX_TEST_HOME_CHILD", "1")
         .status()
         .unwrap();
     std::fs::remove_dir_all(&base).unwrap();

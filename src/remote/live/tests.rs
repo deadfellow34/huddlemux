@@ -50,6 +50,21 @@ impl Drop for Folder {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[cfg(unix)]
+#[test]
+fn a_migrated_long_home_uses_only_its_own_shorter_redirect() {
+    let dir = Folder::new();
+    let home = dir.0.join("a".repeat(90));
+    let base = home.join(".huddlemux");
+    let alias = home.join(".ortak");
+    fs::create_dir_all(&base).unwrap();
+    assert_eq!(socket_dir(&base), base.join("live"));
+    std::os::unix::fs::symlink("unrelated", &alias).unwrap();
+    assert_eq!(socket_dir(&base), base.join("live"));
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(".huddlemux", &alias).unwrap();
+    assert_eq!(socket_dir(&base), alias.join("live"));
+}
 fn chat() -> Chat {
     let mut chat = Chat::new(crate::model::Provider::Codex, None).unwrap();
     chat.cwd = std::env::temp_dir();

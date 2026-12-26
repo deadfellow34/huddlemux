@@ -69,8 +69,18 @@ const SUMMARY_CHECKS: [&str; 4] = [
     "agy summaries off",
     "agy approval",
 ];
+/// The same fixtures can still be launched with the previous test scripts.
+fn option(key: &str) -> Option<std::ffi::OsString> {
+    env::var_os(format!("HUDDLEMUX_{key}")).or_else(|| env::var_os(format!("ORTAK_{key}")))
+}
+pub(crate) fn setting(key: &str) -> Result<String, env::VarError> {
+    option(key)
+        .ok_or(env::VarError::NotPresent)?
+        .into_string()
+        .map_err(env::VarError::NotUnicode)
+}
 pub fn size(default: Size) -> Size {
-    env::var("ORTAK_WINDOW")
+    setting("WINDOW")
         .ok()
         .and_then(|v| {
             let (w, h) = v.split_once('x')?;
@@ -79,10 +89,10 @@ pub fn size(default: Size) -> Size {
         .unwrap_or(default)
 }
 pub fn subscription() -> Subscription<Msg> {
-    if env::var("ORTAK_PERF").as_deref() == Ok("cycles") {
+    if setting("PERF").as_deref() == Ok("cycles") {
         return iced::time::every(Duration::from_millis(40)).map(|_| Msg::Visual(Frame::Tick));
     }
-    if env::var_os("ORTAK_PERF").is_some() {
+    if option("PERF").is_some() {
         return window::frames().map(|_| Msg::Visual(Frame::Tick));
     }
     iced::time::every(Duration::from_millis(90)).map(|_| Msg::Visual(Frame::Tick))
@@ -101,10 +111,10 @@ pub fn shot(app: &mut App, name: &'static str) -> Task<Msg> {
     .map(move |s| Msg::Visual(Frame::Shot(name, s)))
 }
 pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
-    if let Ok(mode) = env::var("ORTAK_PERF") {
+    if let Ok(mode) = setting("PERF") {
         return perf(app, event, &mode);
     }
-    let Some(dir) = env::var_os("ORTAK_SCREENSHOTS").map(PathBuf::from) else {
+    let Some(dir) = option("SCREENSHOTS").map(PathBuf::from) else {
         return Task::none();
     };
     if let Frame::Shot(name, s) = event {
@@ -131,7 +141,8 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
     if !app.ready || app.scanning || app.visual.taking {
         return Task::none();
     }
-    if env::var("ORTAK_CASE").as_deref() == Ok("prefs-reopen") {
+    let case = setting("CASE").unwrap_or_default();
+    if case == "prefs-reopen" {
         assert!(!app.prefs.summary);
         assert!(app.current().draft.text().is_empty());
         return app.update(Msg::Quit);
@@ -153,49 +164,24 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
             std::sync::Arc::new(s.to_owned()),
         )))
     };
-    if env::var("ORTAK_CASE").as_deref() == Ok("agents") {
-        return agent_cases(app);
+    match case.as_str() {
+        "agents" => return agent_cases(app),
+        "ssh-layout" => return ssh_cases(app),
+        "layout" => return layout_cases(app),
+        "type" => return crate::typecase::run(app),
+        "settings-size" => return settings::run(app, &dir),
+        "summaries" => return summaries(app),
+        "busy-line" => return busy::run(app, &dir),
+        "times" => return times::run(app),
+        "turns" => return turns::run(app),
+        "live" => return live::run(app),
+        "effort-menu" => return effort::run(app),
+        "pictures" => return crate::pictures::live(app),
+        "touched" => return crate::touched::live(app),
+        "showcase" => return showcase::run(app),
+        _ => {}
     }
-    if env::var("ORTAK_CASE").as_deref() == Ok("ssh-layout") {
-        return ssh_cases(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("layout") {
-        return layout_cases(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("type") {
-        return crate::typecase::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("settings-size") {
-        return settings::run(app, &dir);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("summaries") {
-        return summaries(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("busy-line") {
-        return busy::run(app, &dir);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("times") {
-        return times::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("turns") {
-        return turns::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("live") {
-        return live::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("effort-menu") {
-        return effort::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("pictures") {
-        return crate::pictures::live(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("touched") {
-        return crate::touched::live(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("showcase") {
-        return showcase::run(app);
-    }
-    if env::var("ORTAK_CASE").as_deref() == Ok("summaries-reopen") {
+    if case == "summaries-reopen" {
         assert!(app.prefs.show_summary(Connection::Codex));
         assert!(app.prefs.show_summary(Connection::Claude));
         assert!(
@@ -204,7 +190,7 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
         );
         return app.update(Msg::Quit);
     }
-    if env::var("ORTAK_CASE").is_ok_and(|v| v == "failure" || v == "partial") {
+    if matches!(case.as_str(), "failure" | "partial") {
         let stage = app.visual.stage;
         if stage == 0 {
             let _ = app.update(cmd("Bu projenin test sonuçlarını özetle."));
@@ -222,10 +208,7 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
                 a.failure.as_ref().unwrap().kind,
                 huddlemux_core::failure::Kind::Model
             );
-            assert_eq!(
-                docs[1].raw.contains("Parça 12"),
-                env::var("ORTAK_CASE").unwrap() == "partial"
-            );
+            assert_eq!(docs[1].raw.contains("Parça 12"), case == "partial");
             assert!(!docs[1].raw.contains("private"));
             return shot(app, "error");
         }
@@ -383,16 +366,14 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
             app.visual.stage += 1;
             return app.update(Msg::Close(id));
         }
-        15 if env::var("ORTAK_WORK_CASE").as_deref() == Ok("git") => {
+        15 if setting("WORK_CASE").as_deref() == Ok("git") => {
             let cwd = app.current().chat.cwd.canonicalize().unwrap();
             let home = PathBuf::from(huddlemux_core::model::home().unwrap())
                 .canonicalize()
                 .unwrap();
+            let folder = home.file_name().unwrap().to_string_lossy();
             assert!(
-                home.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("ortak-desktop-")
+                folder.starts_with("huddlemux-desktop-") || folder.starts_with("ortak-desktop-")
             );
             assert_eq!(cwd, home.join("Türkçe Proje"));
             assert_eq!(
@@ -647,12 +628,12 @@ fn perf(app: &mut App, event: Frame, mode: &str) -> Task<Msg> {
 
 /// Whether a script has put made-up assistants in place. Nobody else may be asked.
 pub(crate) fn has_peers() -> bool {
-    env::var("ORTAK_CASE").as_deref() == Ok("agents")
+    setting("CASE").as_deref() == Ok("agents")
 }
 pub fn is_browser() -> bool {
-    env::var("ORTAK_CASE").as_deref() == Ok("browser")
+    setting("CASE").as_deref() == Ok("browser")
         && env::var("OPENAI_API_KEY").as_deref() == Ok("local-test-only")
-        && env::var_os("ORTAK_SCREENSHOTS").is_some()
+        && option("SCREENSHOTS").is_some()
 }
 pub struct Fixture;
 impl huddlemux_core::http::Transport for Fixture {

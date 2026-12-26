@@ -79,7 +79,7 @@ fn start(app: &mut App, mut chats: Vec<Entry>) -> Task<Msg> {
     app.list = Default::default();
     app.toast = None;
     app.page = Page::Chat;
-    // With ORTAK_KEEP the question before the end says what comes back.
+    // With HUDDLEMUX_KEEP the question before the end says what comes back.
     let store = app.keep.store.take();
     app.keep = Keep {
         store,

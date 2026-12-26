@@ -182,7 +182,7 @@ impl Host {
         });
         let end = Instant::now() + life;
         let thread = thread::Builder::new()
-            .name("ortak-serve".into())
+            .name("huddlemux-serve".into())
             .spawn(move || {
                 let mut last_check = Instant::now();
                 while !service.stop.load(Ordering::Acquire) && Instant::now() < end && proxy.alive()
@@ -356,6 +356,13 @@ fn gone(s: &TcpStream) -> bool {
         ),
     }
 }
+// Treat both spellings as a single header, including duplicate rejection.
+fn valid_code(headers: &HashMap<String, &str>, expected: &str) -> bool {
+    match (headers.get("x-huddlemux-code"), headers.get("x-ortak-code")) {
+        (Some(value), None) | (None, Some(value)) => same_code(value, expected),
+        _ => false,
+    }
+}
 fn same_code(actual: &str, expected: &str) -> bool {
     actual.len() == expected.len()
         && actual
@@ -384,7 +391,7 @@ impl Service {
         let server = self.clone();
         self.open.fetch_add(1, Ordering::Relaxed);
         let started = thread::Builder::new()
-            .name("ortak-rpc".into())
+            .name("huddlemux-rpc".into())
             .spawn(move || {
                 let _ = server.handle(stream);
                 server.open.fetch_sub(1, Ordering::Relaxed);
@@ -548,7 +555,7 @@ impl Service {
                 }
                 "POST /rpc HTTP/1.1"
                     if header("content-type") == "application/json"
-                        && same_code(header("x-ortak-code"), &self.code) => {}
+                        && valid_code(&headers, &self.code) => {}
                 _ => return deny(&mut s),
             }
         }
@@ -726,7 +733,7 @@ mod tests {
         page.write_all(&share.head("GET /api/v1/x", "")).unwrap();
         let mut answer = String::new();
         page.read_to_string(&mut answer).unwrap();
-        let cookie = "__Host-ortak-8744=ab12; Secure; HttpOnly; SameSite=Strict; Path=/\r\n";
+        let cookie = "__Host-huddlemux-8744=ab12; Secure; HttpOnly; SameSite=Strict; Path=/\r\n";
         assert!(answer.contains(&format!("\r\nSet-Cookie: {cookie}")));
         share.end()
     }

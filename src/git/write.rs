@@ -121,7 +121,7 @@ impl Temp {
             NEXT.fetch_add(1, Ordering::Relaxed),
             SystemTime::now(),
         );
-        let name = format!("ortak-git-{:016x}", crate::cache::hash(id));
+        let name = format!("huddlemux-git-{:016x}", crate::cache::hash(id));
         let error = |e| format!("Geçici klasör açılamadı. Diskte yer olduğunu kontrol et. {e}");
         let path = std::path::absolute(env::temp_dir().join(name)).map_err(error)?;
         let mut folder = fs::DirBuilder::new();

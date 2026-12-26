@@ -1,6 +1,6 @@
-//! Notes to try by hand, in test builds only. `ORTAK_NOTIFY=ready,failed,waiting`
-//! shows one of each kind while Ortak opens as usual, and prints clicks and what
-//! `Notifier::state` says. With `ORTAK_NOTIFY=app` Ortak itself sends its notes,
+//! Notes to try by hand, in test builds only. `HUDDLEMUX_NOTIFY=ready,failed,waiting`
+//! shows one of each kind while Huddlemux opens as usual, and prints clicks and what
+//! `Notifier::state` says. With `HUDDLEMUX_NOTIFY=app` Huddlemux itself sends its notes,
 //! as it does in a release. More in scripts/README.md.
 use super::{Click, Kind, Note, Notifier, Offer};
 use std::{
@@ -14,7 +14,7 @@ const PAUSE: Duration = Duration::from_secs(4);
 
 /// None without the variable. The notes go when the result is dropped.
 pub fn start() -> Option<Arc<Notifier>> {
-    let steps = std::env::var("ORTAK_NOTIFY").ok().filter(|_| !app())?;
+    let steps = crate::visual::setting("NOTIFY").ok().filter(|_| !app())?;
     let clicked = |click: Click| println!("notify: clicked {} {:?}", click.chat, click.act);
     let notifier = Arc::new(Notifier::start(clicked));
     let watched = Arc::downgrade(&notifier);
@@ -26,7 +26,7 @@ pub fn start() -> Option<Arc<Notifier>> {
 }
 /// Whether the notes of the app itself are wanted.
 pub fn app() -> bool {
-    std::env::var("ORTAK_NOTIFY").is_ok_and(|v| v == "app")
+    crate::visual::setting("NOTIFY").is_ok_and(|v| v == "app")
 }
 fn run(steps: &str, notifier: &Weak<Notifier>) {
     let mut steps = steps.split(',');

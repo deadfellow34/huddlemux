@@ -8,6 +8,7 @@ use crate::{
 
 /// Stands in the header of a file of which only the first lines follow, before the number of
 /// all its added and of all its removed lines.
+// Keep this wire marker readable by previous clients and archived turns.
 pub const COUNT: &str = "ortak-count ";
 /// Less than this of a file is not worth the room.
 const LEAST: usize = 1024;

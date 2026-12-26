@@ -465,7 +465,7 @@ fn files_of_the_client_reach_the_agent() {
     }
     other.call("grant", r#","write":false"#, ok);
     assert!(other.call("file", r#","name":"a","size":1"#, refused));
-    let own = f.0.join(".ortak/ssh-files");
+    let own = f.0.join(".huddlemux/ssh-files");
     let (picture, plan) = (own.join(picture), own.join(plan));
     let plan = plan.join("iş planı.md");
     assert_eq!(fs::read(&plan).unwrap(), b"Plan12");

@@ -33,6 +33,17 @@ if [[ -e "$target" ]]; then
         /usr/bin/cmp -s "$cli" "$backup/yeni" || fail "Kopya doğrulanamadı."
         [[ "$target" -ef "$backup/huddlemux" && ! -L "$target" ]] || fail "Kurulum sırasında hedef değişti."
         /bin/mv -f "$backup/yeni" "$target"
+        # Only refresh aliases linked to the exact executable we replaced.
+        for name in hmux ortak; do
+            alias_file="$HOME/.local/bin/$name"
+            [[ ! -L "$alias_file" && "$alias_file" -ef "$backup/huddlemux" ]] || continue
+            /bin/ln "$target" "$backup/yeni"
+            [[ ! -L "$alias_file" && "$alias_file" -ef "$backup/huddlemux" ]] || fail "Güncelleme sırasında komut değişti."
+            /bin/mv -f "$backup/yeni" "$alias_file"
+        done
+        if [[ ! -e "$HOME/.local/bin/hmux" && ! -L "$HOME/.local/bin/hmux" ]]; then
+            /bin/ln "$target" "$HOME/.local/bin/hmux"
+        fi
     fi
 fi
 exec "$cli" ssh

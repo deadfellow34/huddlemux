@@ -3,7 +3,7 @@ use super::*;
 use codex::THREAD;
 
 fn keep(stage: &Stage, text: &str) {
-    let dir = stage.home.join(".ortak");
+    let dir = stage.home.join(".huddlemux");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("persona.json"), text).unwrap()
 }

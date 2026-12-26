@@ -234,7 +234,7 @@ pub(crate) const SCENES: &[Scene] = &[
         let home = app.ssh.profiles[1].clone();
         app.update(message(Ui::Test(Some(home))))
     }),
-    // Ortak is put on the other computer from here.
+    // Huddlemux is put on the other computer from here.
     scene("show-far-install", |app| {
         let _ = app.update(page(Access::Connect));
         app.toast = None;
@@ -270,7 +270,7 @@ pub(crate) const SCENES: &[Scene] = &[
         app.ssh.hello = json!(null);
         app.ssh_failed(Trouble::Missing);
         let _ = app.update(message(Ui::Install(install::Event::Go)));
-        let _ = app.install_ends(Ok("/usr/local/bin/ortak"));
+        let _ = app.install_ends(Ok("/usr/local/bin/huddlemux"));
         Task::none()
     }),
     scene("show-far-install-outdated", |app| {

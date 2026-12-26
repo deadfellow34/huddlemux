@@ -1,4 +1,4 @@
-//! ORTAK_CASE=effort-menu: the effort menu of a Claude Code chat, which has
+//! HUDDLEMUX_CASE=effort-menu: the effort menu of a Claude Code chat, which has
 //! ultracode beside the levels, and of a Codex chat on gpt-6.3-astra, which lists
 //! persistent, first on the empty page and then in a conversation, where the
 //! composer sits at the bottom. HOME is empty, so the levels come from the fixed lists

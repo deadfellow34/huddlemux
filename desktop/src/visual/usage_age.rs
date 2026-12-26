@@ -1,4 +1,4 @@
-//! ORTAK_CASE=layout, last steps: the Usage page with readings over a day
+//! HUDDLEMUX_CASE=layout, last steps: the Usage page with readings over a day
 //! old. A Codex card measured six days ago (its weekly window still runs, its
 //! five-hour window has reset) and a Claude card whose five-hour row is fresh
 //! and whose low weekly row was carried over from a report three days old.

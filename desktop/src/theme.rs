@@ -420,11 +420,11 @@ pub fn weight(weight: iced::font::Weight) -> iced::Font {
 pub fn mono() -> iced::Font {
     crate::fonts::mono()
 }
-/// The face of all text: the ORTAK_FONT candidate when one resolved, else the platform face.
+/// The face of all text: the HUDDLEMUX_FONT candidate when one resolved, else the platform face.
 pub fn face() -> iced::Font {
     crate::fonts::chosen().unwrap_or_else(system_face)
 }
-/// The face that Ortak draws with when none is chosen.
+/// The face that Huddlemux draws with when none is chosen.
 pub fn system_face() -> iced::Font {
     if cfg!(target_os = "windows") {
         iced::Font::with_name("Segoe UI")

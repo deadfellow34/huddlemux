@@ -19,7 +19,7 @@ use iced::{
     },
 };
 
-/// The three required window sizes, then arbitrary ones. ORTAK_SCALE keeps
+/// The three required window sizes, then arbitrary ones. HUDDLEMUX_SCALE keeps
 /// the logical size, so the small ones are not what the @1.25 runs see.
 const WINDOWS: [(f32, f32); 7] = [
     (760., 520.),

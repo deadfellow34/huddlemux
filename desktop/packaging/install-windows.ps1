@@ -50,8 +50,12 @@ try {
     $bin = Join-Path $programs 'Huddlemux CLI\bin'
     $legacyBin = Join-Path $programs 'Ortak CLI\bin'
     $cli = Join-Path $bin 'huddlemux.exe'
-    $hmux = Join-Path $bin 'hmux.exe'
-    $ortak = Join-Path $bin 'ortak.exe'
+    $cliTargets = @($cli, (Join-Path $bin 'hmux.exe'))
+    $legacyAlias = Join-Path $bin 'ortak.exe'
+    $legacyCli = Join-Path $legacyBin 'ortak.exe'
+    if ([IO.File]::Exists($legacyAlias) -or [IO.File]::Exists($legacyCli)) {
+        $cliTargets += $legacyAlias
+    }
     $desktop = Join-Path $programs 'Huddlemux Desktop\huddlemux-desktop.exe'
     $sourceCli = Join-Path $PSScriptRoot 'huddlemux.exe'
     $sourceGui = Join-Path $PSScriptRoot 'huddlemux-desktop.exe'
@@ -60,14 +64,13 @@ try {
     foreach ($file in @($sourceCli,$sourceGui)) {
         if (($DesktopOnly -and $file -eq $sourceCli) -or ($CliOnly -and $file -eq $sourceGui)) { continue }
         if (-not [IO.File]::Exists($file)) { throw 'MISSING' }
-        $required += (Get-Item -LiteralPath $file).Length
+        $copies = if ($file -eq $sourceCli) { $cliTargets.Count } else { 1 }
+        $required += (Get-Item -LiteralPath $file).Length * $copies
     }
     if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($base)).AvailableFreeSpace -lt $required) { throw 'SPACE' }
     if (-not $DesktopOnly) {
         $phase = 'CLI hazirlama'
-        Add-HuddlemuxFile $sourceCli $cli ''
-        Add-HuddlemuxFile $sourceCli $hmux ''
-        Add-HuddlemuxFile $sourceCli $ortak ''
+        foreach ($target in $cliTargets) { Add-HuddlemuxFile $sourceCli $target '' }
     }
     if (-not $CliOnly) {
         $phase = 'Masaustu hazirlama'
@@ -111,7 +114,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, S
             $result=[UIntPtr]::Zero
             [void][Huddlemux.EnvChange]::SendMessageTimeout([IntPtr]65535,26,[IntPtr]::Zero,'Environment',2,1000,[ref]$result)
         } catch { Write-Warning 'PATH kaydedildi. Oturumu yeniden acin.' }
-        Remove-Item -LiteralPath (Join-Path $legacyBin 'ortak.exe') -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $legacyCli -Force -ErrorAction SilentlyContinue
     }
     if (-not $CliOnly) {
         Remove-Item -LiteralPath (Join-Path $programs 'Ortak Desktop\ortak-desktop.exe') -Force -ErrorAction SilentlyContinue

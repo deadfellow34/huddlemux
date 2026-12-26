@@ -200,7 +200,7 @@ impl Endpoint {
                 ptr::null_mut(),
             ))?;
             if !(200..300).contains(&status) {
-                return Err(format!("API isteği başarısız. HTTP {status}"));
+                return Err(huddlemux_core::http::status_message(status as u16));
             }
             while !cancel.load(Ordering::Acquire) {
                 let mut count = 0;
@@ -242,7 +242,7 @@ impl Endpoint {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         thread::Builder::new()
-            .name("ortak-https".into())
+            .name("huddlemux-https".into())
             .spawn(move || {
                 let done = self.request(headers, body, &tx, &stop);
                 let _ = tx.send(Part::End(done));

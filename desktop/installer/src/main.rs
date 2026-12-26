@@ -274,7 +274,7 @@ fn header_view(app: &App) -> Element<'_, Action> {
     } else if let Some(ver) = &app.env.installed_version {
         pill(format!("Kurulu: v{ver}"), theme::MINT)
     } else if app.env.has_legacy {
-        pill("Ortak’tan geçiş", theme::COPPER)
+        pill("Sürüm yükseltme", theme::COPPER)
     } else {
         pill("Yeni kurulum", theme::MUTED)
     };
@@ -309,9 +309,9 @@ fn header_view(app: &App) -> Element<'_, Action> {
 }
 
 fn config_view(app: &App) -> Element<'_, Action> {
-    let both_mb = install::format_mb((install::cli_bytes() * 3 + install::gui_bytes()) as u64);
+    let both_mb = install::format_mb((app.env.cli_install_bytes() + install::gui_bytes()) as u64);
     let gui_mb = install::format_mb(install::gui_bytes() as u64);
-    let cli_mb = install::format_mb((install::cli_bytes() * 3) as u64);
+    let cli_mb = install::format_mb(app.env.cli_install_bytes() as u64);
 
     struct ModeChoice<'a> {
         mode: Mode,
@@ -326,7 +326,7 @@ fn config_view(app: &App) -> Element<'_, Action> {
         ModeChoice {
             mode: Mode::Both,
             title: "Masaüstü + CLI",
-            desc: "Huddlemux Desktop penceresi, Başlat kısayolu ve terminal komutları (huddlemux, hmux, ortak)",
+            desc: "Huddlemux Desktop, Başlat kısayolu ve terminal komutları (huddlemux, hmux)",
             badge: Some("Önerilen"),
             size: Some(both_mb),
             danger: false,
@@ -342,7 +342,7 @@ fn config_view(app: &App) -> Element<'_, Action> {
         ModeChoice {
             mode: Mode::Cli,
             title: "Yalnız CLI",
-            desc: "Sadece terminal araçları (huddlemux, hmux, ortak) ve kullanıcı PATH kaydı",
+            desc: "Sadece terminal araçları (huddlemux, hmux) ve kullanıcı PATH kaydı",
             badge: None,
             size: Some(cli_mb),
             danger: false,
@@ -358,7 +358,7 @@ fn config_view(app: &App) -> Element<'_, Action> {
         ModeChoice {
             mode: Mode::Remove,
             title: "Huddlemux’u kaldır",
-            desc: "Program dosyalarını ve kısayolları siler · Sohbetlerin ve projelerin (~/.ortak) korunur",
+            desc: "Uygulamayı ve kısayolları siler. Sohbetlerin ve ayarların korunur.",
             badge: None,
             size: None,
             danger: true,

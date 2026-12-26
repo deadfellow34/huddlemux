@@ -70,7 +70,7 @@ impl Fixture {
         fs::read_to_string(self.home.join("capture")).unwrap_or_default()
     }
     fn entries(&self) -> Vec<registry::Entry> {
-        registry::read(&self.home.join(".ortak")).unwrap()
+        registry::read(&self.home.join(".huddlemux")).unwrap()
     }
 }
 #[test]
@@ -95,7 +95,7 @@ fn two_prompts_one_process_and_opaque_identity_on_all_profiles() {
         assert_eq!(all[0].usage.len(), 2);
         assert_eq!(all[0].usage[0].2, "pro");
         assert_eq!(all[0].usage[1].2, "flash");
-        let content = fs::read_to_string(f.home.join(".ortak/acp-v1/registry.jsonl")).unwrap();
+        let content = fs::read_to_string(f.home.join(".huddlemux/acp-v1/registry.jsonl")).unwrap();
         for secret in [
             "ilk soru",
             "Akış başladı",
@@ -133,9 +133,9 @@ fn two_prompts_one_process_and_opaque_identity_on_all_profiles() {
 #[test]
 fn an_agent_hears_once_how_the_user_wants_to_be_answered() {
     let f = Fixture::new();
-    fs::create_dir_all(f.home.join(".ortak")).unwrap();
+    fs::create_dir_all(f.home.join(".huddlemux")).unwrap();
     let chosen = r#"{"tone":"candid","language":"tr"}"#;
-    fs::write(f.home.join(".ortak/persona.json"), chosen).unwrap();
+    fs::write(f.home.join(".huddlemux/persona.json"), chosen).unwrap();
     f.run("ok", &["new", "agy"], "ilk soru\nikinci\n/exit\n", true);
     let wire = f.wire();
     assert_eq!(wire.matches("Be direct.").count(), 1, "{wire}");

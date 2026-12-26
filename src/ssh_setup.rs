@@ -93,16 +93,9 @@ fn install(path: &Path) -> Result<(), String> {
     }
     drop(out);
     if let Some(parent) = target.parent() {
-        for alias in if cfg!(windows) {
-            ["hmux.exe", "ortak.exe"]
-        } else {
-            ["hmux", "ortak"]
-        } {
-            let link = parent.join(alias);
-            if link.symlink_metadata().is_err() {
-                let _ = fs::hard_link(&target, &link);
-            }
-        }
+        let alias = if cfg!(windows) { "hmux.exe" } else { "hmux" };
+        // A pre-existing command belongs to the user.
+        let _ = fs::hard_link(&target, parent.join(alias));
     }
     Ok(())
 }

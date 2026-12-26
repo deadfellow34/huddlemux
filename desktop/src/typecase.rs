@@ -1,4 +1,4 @@
-//! ORTAK_CASE=type: text rendering specimen and the screens with the densest
+//! HUDDLEMUX_CASE=type: text rendering specimen and the screens with the densest
 //! small text, for 400% crops. Deterministic: fixed seeds and no clock text.
 //! Never compiled into the shipped app.
 use crate::lang::text;
@@ -166,12 +166,12 @@ fn seed_chat(app: &mut App) {
 }
 
 /// Shots compare pixel density with Windows 100%, so the OS must draw one
-/// physical pixel per logical pixel (ORTAK_SCALE then scales on top).
+/// physical pixel per logical pixel (HUDDLEMUX_SCALE then scales on top).
 fn check_scale(app: &App) {
     let os = app.graphics.os_scale.unwrap_or_default();
     assert!(
         (os - 1.0).abs() < f32::EPSILON,
-        "ekran ölçeği {os}: ORTAK_SCALE=1 artık Windows %100 yoğunluğu değil; 1x ekranda çalıştırın"
+        "ekran ölçeği {os}: HUDDLEMUX_SCALE=1 artık Windows %100 yoğunluğu değil; 1x ekranda çalıştırın"
     );
 }
 

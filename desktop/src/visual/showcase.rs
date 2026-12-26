@@ -1,7 +1,7 @@
-//! ORTAK_CASE=showcase: one believable workspace for judging the design as a
+//! HUDDLEMUX_CASE=showcase: one believable workspace for judging the design as a
 //! whole: four projects, every kind of assistant, chats in each state, a long
 //! answer with a table, code and lists, then every panel and settings page.
-//! ORTAK_SCENE=a,b limits the run to the named scenes. No provider is
+//! HUDDLEMUX_SCENE=a,b limits the run to the named scenes. No provider is
 //! started; the Git scene reads a small repository made in HOME. Never
 //! compiled into the shipped app.
 use super::shot;
@@ -999,7 +999,7 @@ const SCENES: &[Scene] = &[
 ];
 
 fn wanted(name: &str) -> bool {
-    std::env::var("ORTAK_SCENE").map_or(true, |list| {
+    super::setting("SCENE").map_or(true, |list| {
         list.split(',')
             .any(|s| name.strip_prefix("show-") == Some(s.trim()))
     })
@@ -1012,11 +1012,11 @@ pub fn run(app: &mut App) -> Task<Msg> {
     let stage = app.visual.stage;
     if stage == 0 {
         app.visual.stage = 1;
-        let code = std::env::var("ORTAK_LANGUAGE").unwrap_or_default();
+        let code = super::setting("LANGUAGE").unwrap_or_default();
         app.prefs.language = crate::lang::Language::read(&code);
         return workspace(app);
     }
-    let from = std::env::var("ORTAK_FROM").ok().filter(|_| stage == 1);
+    let from = super::setting("FROM").ok().filter(|_| stage == 1);
     let (index, phase) = ((stage - 1) / (SETTLE + 1), (stage - 1) % (SETTLE + 1));
     let scenes = SCENES.iter().chain(super::stories::SCENES);
     let scenes = scenes.chain(crate::git::SCENES).chain(super::asks::SCENES);
@@ -1048,7 +1048,7 @@ pub fn run(app: &mut App) -> Task<Msg> {
     let scenes = scenes.chain(super::depth::SCENES);
     // Last, for they change the window.
     let scenes = scenes.chain(super::bar::SCENES);
-    // ORTAK_FROM begins with a scene that needs none of those before it.
+    // HUDDLEMUX_FROM begins with a scene that needs none of those before it.
     let first = from.and_then(|name| scenes.clone().position(|scene| scene.name == name));
     if let Some(first) = first {
         app.visual.stage = first * (SETTLE + 1) + 1;

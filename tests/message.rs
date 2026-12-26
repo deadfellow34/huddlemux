@@ -37,7 +37,7 @@ case " $* " in
   esac; done;;
 *' --input-format '*) while read -r line; do case "$line" in
   *'"subtype":"initialize"'*) account=$(account) || exit
-    echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"ortak\",\"response\":{\"account\":$account}}}";;
+    echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"huddlemux\",\"response\":{\"account\":$account}}}";;
   esac; done;;
 *) env > "$HOME/$name.env"; pwd > "$HOME/$name.pwd"; cat > "$HOME/$name.asked"; cat "$HOME/$name.answer";;
 esac
@@ -150,7 +150,7 @@ fn a_program_on_the_path_writes_the_message() {
         assert!(asked.contains("-bir\n+iki\n") && asked.contains("- ilk\n"));
         assert!(!read(&home, &format!("{name}.env")).contains("gizli"));
         // The same empty folder every time, and never the project.
-        let room = home.join(".ortak/commit-message");
+        let room = home.join(".huddlemux/commit-message");
         assert_eq!(Path::new(read(&home, &format!("{name}.pwd")).trim()), room);
         assert_eq!(fs::read_dir(&room).unwrap().count(), 0);
         let mode = room.metadata().unwrap().permissions().mode();

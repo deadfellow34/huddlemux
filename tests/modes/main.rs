@@ -234,7 +234,7 @@ impl Stage {
     }
     /// What the lock file of the only session says.
     fn trace(&self) -> String {
-        let locks = self.home.join(".ortak/locks");
+        let locks = self.home.join(".huddlemux/locks");
         let mut files = fs::read_dir(locks).unwrap();
         let text = fs::read_to_string(files.next().unwrap().unwrap().path()).unwrap();
         assert!(files.next().is_none());

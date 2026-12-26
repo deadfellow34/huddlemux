@@ -3,7 +3,7 @@
 //! 2. Last-page story cache per SSH chat (LRU, capped at 50 chats and 25 MB total on disk)
 //!    paired with stamp revalidation. Tool steps and queued messages stay off this cache.
 //!
-//! Files live under `~/.ortak/cache/` with private permissions, may include chat text,
+//! Files live under `~/.huddlemux/cache/` with private permissions, may include chat text,
 //! and can be cleared in one click from Settings → About.
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use huddlemux_core::{cache::hash, system};
@@ -323,13 +323,13 @@ fn dir_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// Total bytes currently used by `~/.ortak/cache/`.
+/// Total bytes currently used by `~/.huddlemux/cache/`.
 pub(crate) fn total_bytes() -> u64 {
     let Some(base) = root() else { return 0 };
     dir_bytes(&base)
 }
 
-/// Clears all files in `~/.ortak/cache/` and returns the remaining size (0).
+/// Clears all files in `~/.huddlemux/cache/` and returns the remaining size (0).
 pub(crate) fn clear_all() -> u64 {
     let Some(base) = root() else { return 0 };
     let _ = fs::remove_dir_all(&base);

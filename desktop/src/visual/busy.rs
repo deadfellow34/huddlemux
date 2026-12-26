@@ -1,4 +1,4 @@
-//! ORTAK_CASE=busy-line: a long live answer from the Codex test peer
+//! HUDDLEMUX_CASE=busy-line: a long live answer from the Codex test peer
 //! (scripts/test_peer.py, case busy-line), scrolled up, then the same turn
 //! with the busy line hidden, quiet, without summaries, waiting for approval and
 //! finished. Records the composer and viewport geometry per shot in

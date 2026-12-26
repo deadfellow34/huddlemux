@@ -220,7 +220,7 @@ impl Slot {
             let (tx, rx) = mpsc::sync_channel(1);
             tx.send(job).map_err(|_| BAD)?;
             let handle = thread::Builder::new()
-                .name("ortak-ssh".into())
+                .name("huddlemux-ssh".into())
                 .spawn(move || run(rx))
                 .map_err(|_| BAD)?;
             self.worker = Some((tx, handle));

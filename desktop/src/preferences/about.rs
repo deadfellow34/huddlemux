@@ -38,7 +38,7 @@ pub struct About {
     checked: Option<i64>,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
-    /// Cached byte count of `~/.ortak/cache/` after a manual clear.
+    /// Cached byte count of `~/.huddlemux/cache/` after a manual clear.
     cache_bytes: Option<u64>,
 }
 #[derive(Clone, Debug)]

@@ -20,14 +20,7 @@ pub fn path(cx: &Path, cl: &Path) -> Option<PathBuf> {
     if env::var_os("HUDDLEMUX_NO_CACHE").is_some() || env::var_os("ORTAK_NO_CACHE").is_some() {
         return None;
     }
-    let home = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::model::home().map(|p| PathBuf::from(p).join(".cache")))?;
-    Some(
-        home.join("ortak")
-            .join(format!("v1-{:016x}.idx", hash((cx, cl)))),
-    )
+    Some(crate::system::cache_dir()?.join(format!("v1-{:016x}.idx", hash((cx, cl)))))
 }
 
 #[derive(Default)]

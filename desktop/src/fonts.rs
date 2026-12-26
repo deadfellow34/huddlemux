@@ -1,6 +1,6 @@
 //! The faces for text and for code: the ones chosen in the settings, or those of the
-//! system. For comparing text, ORTAK_FONT picks the UI and chat face before the settings
-//! do, and ORTAK_SMALL the 12 px text.
+//! system. For comparing text, HUDDLEMUX_FONT picks the UI and chat face before the settings
+//! do, and HUDDLEMUX_SMALL the 12 px text.
 use iced::{
     Font,
     advanced::graphics::text::{
@@ -24,7 +24,7 @@ pub use weights::{drawn, plain};
 const SYNTH_WEIGHTS: [u16; 3] = [500, 600, 700];
 const REGULAR: u16 = 400;
 /// Shaped to find the face that really draws UI and chat text.
-const PROBE_TEXT: &str = "Ortak İşğü 12";
+const PROBE_TEXT: &str = "Huddlemux İşğü 12";
 const PROBE_SIZE: f32 = 14.;
 const PROBE_LINE: f32 = 18.;
 
@@ -82,8 +82,10 @@ impl Small {
 
 static RESOLVED: OnceLock<Resolved> = OnceLock::new();
 
-fn env(key: &str) -> Option<String> {
-    std::env::var(key).ok()
+fn small_setting() -> Option<String> {
+    std::env::var("HUDDLEMUX_SMALL")
+        .or_else(|_| std::env::var("ORTAK_SMALL"))
+        .ok()
 }
 
 /// A face of macOS that has pictures instead of outlines, and so no size. Its
@@ -91,7 +93,7 @@ fn env(key: &str) -> Option<String> {
 /// of sight, also in a command that waits for a yes.
 const ENDLESS: &str = "GB18030 Bitmap";
 
-/// What the settings said when Ortak started. Another face needs another start.
+/// What the settings said when Huddlemux started. Another face needs another start.
 struct Wish {
     text: String,
     code: String,
@@ -120,8 +122,9 @@ pub fn prepare(text: &str, code: &str) {
     }
     RESOLVED.get_or_init(|| {
         resolve(&wish(
-            env("HUDDLEMUX_FONT")
-                .or_else(|| env("ORTAK_FONT"))
+            std::env::var("HUDDLEMUX_FONT")
+                .or_else(|_| std::env::var("ORTAK_FONT"))
+                .ok()
                 .as_deref(),
             text,
         ))
@@ -212,21 +215,14 @@ fn unless_default(choice: &Choice, load: impl FnOnce() -> Resolved) -> Resolved 
     load()
 }
 
-/// The font ORTAK_FONT resolved to, if it is not the default.
+/// The font HUDDLEMUX_FONT resolved to, if it is not the default.
 pub fn chosen() -> Option<Font> {
     RESOLVED.get().and_then(|r| r.font)
 }
 
 pub fn small() -> Small {
     static SMALL: OnceLock<Small> = OnceLock::new();
-    *SMALL.get_or_init(|| {
-        Small::parse(
-            env("HUDDLEMUX_SMALL")
-                .or_else(|| env("ORTAK_SMALL"))
-                .as_deref(),
-        )
-        .unwrap_or(Small::Twelve)
-    })
+    *SMALL.get_or_init(|| Small::parse(small_setting().as_deref()).unwrap_or(Small::Twelve))
 }
 
 fn leak(name: String) -> &'static str {
@@ -339,19 +335,19 @@ fn load_inter(db: &mut fontdb::Database) -> Result<String, String> {
 }
 #[cfg(not(feature = "inter"))]
 fn load_inter(_: &mut fontdb::Database) -> Result<String, String> {
-    Err("ORTAK_FONT=inter bu derlemede yok (inter özelliği)".into())
+    Err("HUDDLEMUX_FONT=inter bu derlemede yok (inter özelliği)".into())
 }
 
 fn family_for(choice: &Choice, fs: &mut FontSystem) -> Result<String, String> {
     match choice {
-        Choice::Default => Err("ORTAK_FONT boş".into()),
+        Choice::Default => Err("HUDDLEMUX_FONT boş".into()),
         Choice::Inter => load_inter(fs.db_mut()),
         Choice::SegoeVariable => pick_variable(&families(fs.db()))
-            .ok_or_else(|| "ORTAK_FONT=segoe-variable: Segoe UI Variable bulunamadı".into()),
+            .ok_or_else(|| "HUDDLEMUX_FONT=segoe-variable: Segoe UI Variable bulunamadı".into()),
         Choice::Named(name) => families(fs.db())
             .into_iter()
             .find(|n| n.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("ORTAK_FONT={name} bulunamadı")),
+            .ok_or_else(|| format!("HUDDLEMUX_FONT={name} bulunamadı")),
         Choice::Set(name) => families(fs.db())
             .into_iter()
             .find(|n| n == name)
@@ -407,9 +403,9 @@ pub fn label(resolved: &Resolution) -> String {
 /// Notes for the version row: a font that was not found, a non-default small size.
 pub fn notes() -> Vec<String> {
     let font = RESOLVED.get().and_then(|r| r.note.clone());
-    let small = match (env("ORTAK_SMALL"), small()) {
+    let small = match (small_setting(), small()) {
         (Some(v), Small::Twelve) if Small::parse(Some(&v)).is_none() => {
-            Some(format!("ORTAK_SMALL={v} tanınmadı"))
+            Some(format!("HUDDLEMUX_SMALL={v} tanınmadı"))
         }
         (_, Small::Twelve) => None,
         (_, Small::Thirteen) => Some("küçük yazı 13 px".into()),
@@ -558,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ortak_font() {
+    fn parses_huddlemux_font() {
         for v in [
             None,
             Some(""),
@@ -577,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ortak_small() {
+    fn parses_huddlemux_small() {
         assert_eq!(Small::parse(None), Some(Small::Twelve));
         assert_eq!(Small::parse(Some("12")), Some(Small::Twelve));
         assert_eq!(Small::parse(Some("13")), Some(Small::Thirteen));
@@ -766,7 +762,7 @@ mod tests {
         assert!(r.font.is_none());
         assert_eq!(
             r.note.as_deref(),
-            Some("ORTAK_FONT=Yok Böyle Yazı bulunamadı, varsayılan yazı")
+            Some("HUDDLEMUX_FONT=Yok Böyle Yazı bulunamadı, varsayılan yazı")
         );
     }
 

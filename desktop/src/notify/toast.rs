@@ -1,5 +1,5 @@
 //! What a Windows toast says, where its click leads and what the registry has to
-//! know about Ortak. The calls to Windows are in `windows`; this part is tested
+//! know about Huddlemux. The calls to Windows are in `windows`; this part is tested
 //! on every system.
 use super::{About, Act, Click, Kind, Note, Offer, State, chats::Chats, text::escape};
 use crate::lang::say;
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// AppUserModelID, the name Windows knows a program by. The settings the user
-/// made for Ortak hang on it, so it must not change.
+/// made for Huddlemux hang on it, so it must not change.
 pub const ID: &str = "com.github.deadfellow34.huddlemux";
 /// The COM class that Windows hands a click to.
 pub const CLASS: u128 = 0xb5c95e1b_fc1f_40af_8522_ac6820013438;
@@ -24,7 +24,7 @@ pub struct Entry {
     pub name: &'static str,
     pub data: String,
 }
-/// Everything Windows has to know. Ortak-Setup removes both keys and the icon
+/// Everything Windows has to know. Huddlemux-Setup removes both keys and the icon
 /// again (desktop/installer/src/install.rs), so another one belongs there, too.
 pub fn entries(program: &Path, icon: Option<&Path>) -> Vec<Entry> {
     let class = class_name();
@@ -138,7 +138,7 @@ pub fn payload(note: &Note, ticket: &str) -> String {
 /// Windows reports a click twice, through the toast and through the class, and in
 /// any order. A ticket leads to its chat only once, whatever was done with the toast,
 /// and it knows what that was about. It names the run as well: the class can be asked
-/// about a toast of an earlier or of another running Ortak.
+/// about a toast of an earlier or of another running Huddlemux.
 pub struct Tickets {
     run: String,
     open: Mutex<(u64, Chats<Ticket>)>,

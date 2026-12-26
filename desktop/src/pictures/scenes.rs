@@ -127,7 +127,7 @@ fn turn(app: &mut App, text: &str, pictures: Vec<Shot>, answer: &str) {
 fn act(app: &mut App, act: Act) -> Task<Msg> {
     app.update(act.into())
 }
-/// ORTAK_CASE=pictures: pictures that are dropped on the window reach the stand-in
+/// HUDDLEMUX_CASE=pictures: pictures that are dropped on the window reach the stand-in
 /// Codex, and one that is gone keeps its message here. scripts/turn_smoke.py looks at
 /// what was sent.
 pub(crate) fn live(app: &mut App) -> Task<Msg> {

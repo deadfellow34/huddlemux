@@ -60,7 +60,7 @@ while True:
         if req["type"] == "control_request" and req["request"]["subtype"] == "initialize":
             reply = dict(account=dict(apiProvider="firstParty", subscriptionType="pro"),
                          commands=[dict(name="review", description="Bir isteği incele", argumentHint="[no]")])
-            send(type="control_response", response=dict(request_id="ortak", response=reply))
+            send(type="control_response", response=dict(request_id="huddlemux", response=reply))
         elif req["type"] == "user":
             replay()
     elif rid is not None and method:

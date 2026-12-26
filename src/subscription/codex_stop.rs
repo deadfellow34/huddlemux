@@ -111,7 +111,7 @@ impl Turns {
     pub(super) fn end(&self, thread: &str) -> Option<End> {
         let turn = self.threads.get(thread).filter(|turn| !turn.is_empty())?;
         Some(End::Line(format!(
-            r#"{{"method":"turn/interrupt","id":"ortak-end","params":{{"threadId":{},"turnId":{}}}}}"#,
+            r#"{{"method":"turn/interrupt","id":"huddlemux-end","params":{{"threadId":{},"turnId":{}}}}}"#,
             quote(thread),
             quote(turn)
         )))
@@ -171,7 +171,7 @@ impl Backend {
     fn interrupt(&mut self) -> Result<(), String> {
         for (thread, turn) in self.turns.untold() {
             self.pipe.send(&format!(
-                r#"{{"method":"turn/interrupt","id":"ortak-stop","params":{{"threadId":{},"turnId":{}}}}}"#,
+                r#"{{"method":"turn/interrupt","id":"huddlemux-stop","params":{{"threadId":{},"turnId":{}}}}}"#,
                 quote(&thread),
                 quote(&turn)
             ))?
@@ -186,7 +186,7 @@ impl Backend {
             self.turns.stop(&turn);
             if self.turns.threads.get(&thread) != Some(&turn) {
                 let _ = self.pipe.send(&format!(
-                    r#"{{"method":"turn/interrupt","id":"ortak-stop","params":{{"threadId":{},"turnId":{}}}}}"#,
+                    r#"{{"method":"turn/interrupt","id":"huddlemux-stop","params":{{"threadId":{},"turnId":{}}}}}"#,
                     quote(&thread),
                     quote(&turn)
                 ));
@@ -250,7 +250,7 @@ impl Backend {
             return false;
         }
         for (n, request) in self.turns.sweep().into_iter().enumerate() {
-            let id = format!("ortak-end-{n}");
+            let id = format!("huddlemux-end-{n}");
             if self
                 .pipe
                 .send(&format!(r#"{{"id":"{id}",{request}}}"#))

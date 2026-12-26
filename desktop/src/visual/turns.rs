@@ -1,4 +1,4 @@
-//! ORTAK_CASE=turns: consecutive answers of one provider turn. A Codex log
+//! HUDDLEMUX_CASE=turns: consecutive answers of one provider turn. A Codex log
 //! and a Claude log are written into HOME and loaded through the real
 //! history path (App::load -> load_history -> story::past::read ->
 //! Msg::Loaded). Shots: the end of the Codex conversation (a turn that

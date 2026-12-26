@@ -1,5 +1,5 @@
 //! Project-scoped configuration (`huddlemux.toml`) and project decision log
-//! (`~/.ortak/decisions/<hash>.json`), usable both locally and over SSH.
+//! (`~/.huddlemux/decisions/<hash>.json`), usable both locally and over SSH.
 use crate::{
     cache::hash,
     json::{self, Value, quote},

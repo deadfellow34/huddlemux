@@ -1,4 +1,4 @@
-//! ORTAK_CASE=live: a chat that a terminal writes. Made-up logs of Claude Code
+//! HUDDLEMUX_CASE=live: a chat that a terminal writes. Made-up logs of Claude Code
 //! and Codex grow line by line in HOME while the window is open. The scene
 //! prints how long each line took to be seen. Never compiled into the shipped
 //! app.

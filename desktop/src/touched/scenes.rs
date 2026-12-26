@@ -110,7 +110,7 @@ fn still(app: &App) -> bool {
     known.all(|t| !t.busy)
 }
 
-/// ORTAK_CASE=touched: a turn of the stand-in Codex, the files it changed and the way
+/// HUDDLEMUX_CASE=touched: a turn of the stand-in Codex, the files it changed and the way
 /// back. scripts/turn_smoke.py looks at the folder afterwards.
 pub(crate) fn live(app: &mut App) -> Task<Msg> {
     let over = !app.current().busy && app.tab().touched(1).is_some();

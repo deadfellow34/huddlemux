@@ -1,5 +1,5 @@
 "use strict"
-// The page of `ortak remote serve`. The code of the share stays in the memory
+// The page of `huddlemux remote serve`. The code of the share stays in the memory
 // of this page and is gone with it. A message is never sent twice.
 
 const talk = new Conversation($("feed"), $("messages"), $("latest"))
@@ -35,7 +35,7 @@ async function rpc(op, args = {}) {
   const post = {
     method: "POST",
     credentials: "omit",
-    headers: { "Content-Type": "application/json", "X-Ortak-Code": code },
+    headers: { "Content-Type": "application/json", "X-Huddlemux-Code": code },
     body: JSON.stringify({ page: true, op, ...args }),
   }
   const { status, data: result } = await request("/rpc", post, 25000).catch(() => ({ status: 0 }))

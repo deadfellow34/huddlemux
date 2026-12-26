@@ -1,4 +1,4 @@
-//! User-defined command allowlist and denylist rules stored in `~/.ortak/command-rules.json`.
+//! User-defined command allowlist and denylist rules stored in `~/.huddlemux/command-rules.json`.
 //! Denylist rules always take precedence over allowlist rules.
 use crate::{
     json::{self, Value, quote},

@@ -32,11 +32,11 @@ class Refused extends Error {
   }
 }
 async function api(path, body, token = proof, patience = 20000) {
-  const headers = { "Content-Type": "application/json", "X-Ortak-CSRF": token }
+  const headers = { "Content-Type": "application/json", "X-Huddlemux-CSRF": token }
   const post = body && { method: "POST", body: JSON.stringify(body), headers }
   const { status, data } = await request(`/api/v1/${path}`, post, patience).catch(() => ({ status: 0 }))
   if (data) return data
-  // Any other answer comes from the network in between, not from Ortak.
+  // Any other answer comes from the network in between, not from Huddlemux.
   throw new Refused(status === 403 || status === 409 ? status : 0)
 }
 /** A small question to a computer that is there is answered in no time. */

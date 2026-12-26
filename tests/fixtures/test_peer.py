@@ -9,7 +9,7 @@ import time
 name = Path(sys.argv[0]).name
 home = Path(os.environ["HOME"])
 cwd = os.getcwd()
-case = os.getenv("ORTAK_CASE", "ok")
+case = os.getenv("HUDDLEMUX_CASE", os.getenv("ORTAK_CASE", "ok"))
 assert not any(key in os.environ for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
 if sys.argv[1:] == ["--version"]:
     print("agy 1.5.22" if case in ("quota","agents") and name=="agy" else "test-1")
@@ -76,7 +76,7 @@ def hold():
         time.sleep(1.7)
 
 def busy_line():
-    """ORTAK_CASE=busy-line: a long answer with tokens, a running test command,
+    """HUDDLEMUX_CASE=busy-line: a long answer with tokens, a running test command,
     then a wait for the desktop's go-file and one command approval."""
     usage = dict(inputTokens=600, outputTokens=2400, totalTokens=3000)
     event("thread/tokenUsage/updated", tokenUsage=dict(last=usage, total=usage, modelContextWindow=258400))
@@ -121,7 +121,7 @@ for line in sys.stdin:
                 send(type="stream_event", event=dict(type="content_block_delta", index=0, delta=dict(type="thinking_delta", thinking=part)))
             send(type="stream_event", event=dict(type="content_block_stop", index=0))
             send(type="stream_event", event=dict(type="content_block_start", index=1, content_block=dict(type="redacted_thinking", data="PRIVATE")))
-            if case=="agents" and os.getenv("ORTAK_PROOF") and Path("demo.rs").read_text()=="ilk\nikinci\n":
+            if case=="agents" and (os.getenv("HUDDLEMUX_PROOF") or os.getenv("ORTAK_PROOF")) and Path("demo.rs").read_text()=="ilk\nikinci\n":
                 path = Path("demo.rs").resolve()
                 send(type="assistant", message=dict(content=[dict(type="tool_use",id="edit1",name="Edit",input=dict(file_path=str(path)))]))
                 path.write_text("ilk\nikinci\nyeni\n")
@@ -173,7 +173,7 @@ for line in sys.stdin:
                   "turn/start": {"turn": {"id": "t"}}}.get(method, {})
         if case.startswith("steer") or (case=="ssh" and (method in ("initialize","turn/steer") or (method=="turn/start" and words(p)=="yönlendir"))):
             if method == "initialize":
-                result = dict(userAgent="ortak/0.200.0 (Test)", capabilities={"methods":["turn/steer"]})
+                result = dict(userAgent="huddlemux/0.200.0 (Test)", capabilities={"methods":["turn/steer"]})
             if method == "turn/start":
                 send(id=rid, result=result)
                 event("item/agentMessage/delta", delta="Yönlendirme bekliyorum")

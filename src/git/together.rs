@@ -12,6 +12,7 @@ use std::{fs::File, io::Read, process::Command};
 
 /// Stands in the header of a file whose lines were left out, before the number of its added
 /// and of its removed lines. A reader that does not know this line sees a file without lines.
+// Older SSH clients parse this literal in saved and live patches.
 pub const LONG: &str = "ortak-long ";
 /// Nobody reads more changed lines of one file than this from end to end.
 pub const LINES: u32 = 4000;

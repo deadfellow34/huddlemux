@@ -11,10 +11,10 @@ use crate::{
 };
 use std::time::Instant;
 
-const ID: &str = "ortak-limits";
+const ID: &str = "huddlemux-limits";
 /// Detached, so that what is sent after it does not wait. Without the behaviours, because
 /// Claude Code would first count the logs of a week for them.
-pub(super) const ASK: &str = r#"{"type":"control_request","request_id":"ortak-limits","request":{"subtype":"get_usage","skip_behaviors":true,"detached":true}}"#;
+pub(super) const ASK: &str = r#"{"type":"control_request","request_id":"huddlemux-limits","request":{"subtype":"get_usage","skip_behaviors":true,"detached":true}}"#;
 /// What Claude Code calls itself when it can answer beside a turn.
 pub(super) const BESIDE: &str = "get_usage_detached_v1";
 /// The first versions that know the request count those logs all the same.
@@ -119,7 +119,7 @@ mod tests {
 
     fn reply(body: &str) -> Result<Vec<Card>, String> {
         let line = format!(
-            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"ortak-limits","response":{body}}}}}"#
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"huddlemux-limits","response":{body}}}}}"#
         );
         let v = json::parse(line.as_bytes()).unwrap();
         assert!(answers(&v));
@@ -175,7 +175,7 @@ mod tests {
         // No session is open and no week was begun.
         let quiet = r#"{"rate_limits_available":true,"rate_limits":{"five_hour":null}}"#;
         assert!(reply(quiet).unwrap().is_empty());
-        let old = r#"{"type":"control_response","response":{"subtype":"error","request_id":"ortak-limits","error":"Unsupported control request subtype: get_usage"}}"#;
+        let old = r#"{"type":"control_response","response":{"subtype":"error","request_id":"huddlemux-limits","error":"Unsupported control request subtype: get_usage"}}"#;
         let old = json::parse(old.as_bytes()).unwrap();
         assert_eq!(read(&old, None).unwrap_err(), OLD);
     }

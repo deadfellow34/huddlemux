@@ -125,6 +125,9 @@ fn run() -> Result<u8, String> {
         }
         _ => "panel".into(),
     };
+    if cmd != "__worker" && !(cmd == "ssh" && args.peek().is_some_and(|arg| arg == "--check")) {
+        huddlemux_core::system::enable_storage_migration();
+    }
     if cmd == "ssh" {
         let check = match args.collect::<Vec<_>>().as_slice() {
             [] => false,

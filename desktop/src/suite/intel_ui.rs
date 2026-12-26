@@ -958,7 +958,7 @@ impl App {
         };
         let targets = [
             ("all", "Tümü (AGENTS + CLAUDE + GEMINI)"),
-            ("agents", "AGENTS.md (Codex/Ortak)"),
+            ("agents", "AGENTS.md (Codex/Paylaşılan)"),
             ("claude", "CLAUDE.md"),
             ("gemini", "GEMINI.md"),
         ];

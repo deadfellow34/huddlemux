@@ -57,6 +57,7 @@ fn safe(name: &str) -> bool {
                     ".git"
                         | ".ssh"
                         | ".aws"
+                        | ".huddlemux"
                         | ".ortak"
                         | ".gnupg"
                         | ".npmrc"

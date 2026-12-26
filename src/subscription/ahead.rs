@@ -118,7 +118,7 @@ impl Pipe {
     }
     /// The id of a question to Codex between two turns.
     pub(super) fn name(method: &str) -> String {
-        format!("ortak-{method}")
+        format!("huddlemux-{method}")
     }
     /// Asks Codex something. The line can also say that it refused.
     pub(super) fn query(
@@ -148,7 +148,7 @@ impl Pipe {
     /// Sends a request to Claude Code and gives the name its answer will have.
     pub(super) fn request(&mut self, request: &str) -> Result<String, String> {
         self.serial += 1;
-        let id = format!("ortak-{}", self.serial);
+        let id = format!("huddlemux-{}", self.serial);
         self.send(&format!(
             r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#
         ))?;

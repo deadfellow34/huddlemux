@@ -61,10 +61,14 @@ if [ -L "$to" ]; then no link; fi;
 if [ -d "$to" ]; then no owner; fi;
 mv -f "$new" "$to" || no write;
 new=;
-# Keep short alias hmux and legacy ortak beside huddlemux without touching unrelated files.
+# Keep hmux current. Refresh the legacy command only when an older install left it here.
 for alias in hmux ortak; do
 p="${to%/*}/$alias";
-if [ -L "$p" ]; then :; elif [ -e "$p" ]; then if [ -f "$p" ] && [ -O "$p" ] && sane "$(version "$p")"; then ln -f "$to" "$p" 2>/dev/null || :; fi; else ln -f "$to" "$p" 2>/dev/null || :; fi;
+if [ -L "$p" ]; then continue; fi;
+if [ -e "$p" ]; then
+if [ -f "$p" ] && [ -O "$p" ] && sane "$(version "$p")"; then ln -f "$to" "$p" 2>/dev/null || :; fi;
+elif [ "$alias" = hmux ]; then ln "$to" "$p" 2>/dev/null || :;
+fi;
 done;
 
 # Another one may still come first in the PATH, and that is the one a connection finds.

@@ -3855,7 +3855,8 @@ Artık & geçici dosya avcısı	Orphan & temp file detector
 Tara	Scan
 Takip edilmeyen artık veya boş geçici dosya bulunamadı.	No untracked leftover or empty temp files found.
 Tümü (AGENTS + CLAUDE + GEMINI)	All (AGENTS + CLAUDE + GEMINI)
-AGENTS.md (Codex/Ortak)	AGENTS.md (Codex/Shared)
+Paylaşılan	Shared
+AGENTS.md (Codex/Paylaşılan)	AGENTS.md (Codex/Shared)
 Örn: Her zaman pnpm kullan, asla unwrap yazma	e.g. Always use pnpm, never write unwrap
 Düzeltmeden Kural Çıkarıcı (CLAUDE.md / AGENTS.md / GEMINI.md)	Mistake-to-Rule Catcher (CLAUDE.md / AGENTS.md / GEMINI.md)
 Seçili dosyalara eklenecek satırları kaydetmeden önce incele.	Review the lines that will be added to the selected files before saving.

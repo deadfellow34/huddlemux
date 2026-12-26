@@ -52,7 +52,7 @@ use windows::{
     },
 };
 
-/// desktop/packaging/ortak.svg at 128 pixels. The program file itself has no icon
+/// desktop/packaging/huddlemux.svg at 128 pixels. The program file itself has no icon
 /// that Windows could show.
 const ICON: &[u8] = include_bytes!("huddlemux.png");
 const ELEVATED: &str = "Huddlemux yönetici olarak açık. Windows bu durumda bildirime tıklamayı Huddlemux’a iletmiyor. Bildirim almak için Huddlemux’u kapat ve yönetici olarak çalıştırmadan aç.";
@@ -109,7 +109,7 @@ fn prepare(desk: &Arc<Desk>) -> Result<Toasts> {
     })
 }
 /// Windows does not tell an elevated program about a click, and would start a
-/// second Ortak for it. This is only true for somebody who also runs programs
+/// second Huddlemux for it. This is only true for somebody who also runs programs
 /// that are not elevated, not for a system without that difference.
 fn elevated() -> bool {
     let mut kind = TOKEN_ELEVATION_TYPE::default();
@@ -338,7 +338,7 @@ impl Drop for Com {
         unsafe { CoUninitialize() }
     }
 }
-/// Windows finds the running Ortak by this. Its calls arrive on threads of COM.
+/// Windows finds the running Huddlemux by this. Its calls arrive on threads of COM.
 struct Class(u32);
 impl Class {
     fn register(door: Door) -> Result<Self> {

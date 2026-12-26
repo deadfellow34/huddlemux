@@ -1,8 +1,8 @@
 //! Workspace & productivity metadata engines (zero extra tokens, zero new crates):
-//! - #2 Custom Multi-Agent Pipeline Builder storage (`~/.ortak/pipelines.json`)
-//! - #19 Chat Tags & Workspaces (`~/.ortak/tags.json`)
+//! - #2 Custom Multi-Agent Pipeline Builder storage (`~/.huddlemux/pipelines.json`)
+//! - #19 Chat Tags & Workspaces (`~/.huddlemux/tags.json`)
 //! - #23 Local TTS speech synthesis (`speak` / `stop`)
-//! - #24 Project Event Hooks trust registry (`~/.ortak/trusted-hooks.json`)
+//! - #24 Project Event Hooks trust registry (`~/.huddlemux/trusted-hooks.json`)
 //! - #25 Password-encrypted Settings Backup & Restore (pure Rust SHA-256 CTR + HMAC, excludes secrets)
 use crate::{
     json::{self, Value, quote},

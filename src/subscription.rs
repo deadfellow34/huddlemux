@@ -119,7 +119,7 @@ impl Direction {
             return Ok(());
         }
         self.serial += 1;
-        let id = format!("ortak-steer-{}-{}", turn, self.serial);
+        let id = format!("huddlemux-steer-{}-{}", turn, self.serial);
         pipe.send(&format!(r#"{{"method":"turn/steer","id":{},"params":{{"threadId":{},"expectedTurnId":{},"input":[{{"type":"text","text":{},"text_elements":[]}}]}}}}"#,quote(&id),quote(thread),quote(turn),quote(&text)))?;
         self.waiting = Some(id);
         Ok(())
@@ -613,7 +613,7 @@ fn claude_start(
     let deadline = std::time::Instant::now();
     let words = words.map(|words| format!(r#","appendSystemPrompt":{}"#, quote(words)));
     pipe.send(&format!(
-        r#"{{"type":"control_request","request_id":"ortak","request":{{"subtype":"initialize"{}}}}}"#,
+        r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}}}}}"#,
         words.unwrap_or_default()
     ))?;
     loop {
@@ -633,7 +633,9 @@ fn claude_start(
             claude_ask::control(pipe, &v, None)?;
             continue;
         }
-        if v["type"].text() != "control_response" || v["response"]["request_id"].text() != "ortak" {
+        if v["type"].text() != "control_response"
+            || v["response"]["request_id"].text() != "huddlemux"
+        {
             continue;
         }
         let acct = &v["response"]["response"]["account"];
@@ -993,8 +995,9 @@ impl Backend {
         self.turn += 1;
         let id = &*self.id.clone().ok_or("Codex kimliği eksik.")?;
         if self.turn == 4 {
-            self.pipe
-                .send(r#"{"method":"account/rateLimits/read","id":"ortak-limits","params":{}}"#)?;
+            self.pipe.send(
+                r#"{"method":"account/rateLimits/read","id":"huddlemux-limits","params":{}}"#,
+            )?;
         }
         let mut opt = self
             .effort
@@ -1055,7 +1058,7 @@ impl Backend {
                 reply.steering(status);
                 continue;
             }
-            if v["id"].text() == "ortak-limits"
+            if v["id"].text() == "huddlemux-limits"
                 || v["method"].text() == "account/rateLimits/updated"
             {
                 let limits = if v["result"].exists() {
@@ -1070,8 +1073,8 @@ impl Backend {
                 if v["error"].exists() {
                     continue;
                 }
-                let full =
-                    v["id"].text() == "ortak-limits" && (!cards.is_empty() || empty_limits(limits));
+                let full = v["id"].text() == "huddlemux-limits"
+                    && (!cards.is_empty() || empty_limits(limits));
                 reply.limits(cards, full);
                 if let Some(mut q) = Quota::live(&limits["rateLimitsByLimitId"]["codex"])
                     .or_else(|| Quota::live(&limits["rateLimits"]))
@@ -1330,7 +1333,7 @@ impl Backend {
                 return Ok(());
             }
             if reply.cancelled() {
-                let _=self.pipe.send(r#"{"type":"control_request","request_id":"ortak-stop","request":{"subtype":"interrupt"}}"#);
+                let _=self.pipe.send(r#"{"type":"control_request","request_id":"huddlemux-stop","request":{"subtype":"interrupt"}}"#);
             }
             let line = result?;
             let Some(v) = json::parse(&line) else {

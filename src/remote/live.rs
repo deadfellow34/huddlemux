@@ -1,7 +1,7 @@
 //! Opt-in, local same-account publication of the current terminal turn.
 //! Only visible messages, public progress, counters and turn results. No terminal capture.
 //! That is the snapshot, which each reader gets and which never changes its form: a terminal
-//! runs on beside a newer Ortak, and an older one reads a new terminal.
+//! works alongside newer and older versions of Huddlemux.
 //! Beside it is a second channel. Who asks there gets what was thought and done as well: the
 //! bridge, for a window over SSH. It is kept in memory only.
 use super::bridge::story::{Kept, Steps};
@@ -215,8 +215,29 @@ impl Terminal {
             && c.connection.provider().bin() == self.bin
     }
 }
+// Unix sockets include the whole pathname in a small fixed buffer. Once a
+// long home has been migrated, the longer product name can push the steps
+// socket over that limit. Only use the exact redirect created by migration.
+#[cfg(unix)]
+fn socket_dir(base: &Path) -> PathBuf {
+    use std::os::unix::net::SocketAddr;
+    let live = base.join("live");
+    if base.ends_with(".huddlemux")
+        && SocketAddr::from_pathname(live.join("000000000000000000000000.steps")).is_err()
+    {
+        let alias = base.with_file_name(".ortak");
+        if fs::read_link(&alias).is_ok_and(|to| to == Path::new(".huddlemux")) {
+            return alias.join("live");
+        }
+    }
+    live
+}
 fn dir() -> Result<PathBuf, String> {
-    let path = system::own()?.join("live");
+    let base = system::own()?;
+    #[cfg(unix)]
+    let path = socket_dir(&base);
+    #[cfg(not(unix))]
+    let path = base.join("live");
     system::private(&path).map_err(|_| super::BAD)?;
     if path.is_symlink() || !path.is_dir() {
         return Err(super::BAD.into());

@@ -72,7 +72,7 @@ Pushes and pull requests run a quick Linux check. For the full Linux, macOS and 
 
 ## Storage
 
-Huddlemux stores local preferences, locks, and metadata in `~/.ortak` (override with `HUDDLEMUX_HOME`). Assistant transcripts remain in each assistant's own folder.
+Huddlemux stores settings and local session data in `~/.huddlemux` (override with `HUDDLEMUX_HOME`). On upgrade, Huddlemux moves the previous data folder and keeps old paths working. Existing profiles are never merged. Claude and Codex keep their transcripts in their own folders.
 
 ## License
 

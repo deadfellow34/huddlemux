@@ -108,7 +108,10 @@ fn a_summary_that_is_stopped_leaves_the_connection_as_it_was() {
         used(70000, 70000)
     );
     let answers = format!(r#"{CAN},"skills/list":["silent"]"#);
-    let late = format!(r#"{{"id":"ortak-skills/list","result":{}}}"#, skills("pdf"));
+    let late = format!(
+        r#"{{"id":"huddlemux-skills/list","result":{}}}"#,
+        skills("pdf")
+    );
     let scenes = [begins, format!("{late},{DONE}"), DONE.into()];
     let play = play(&answers, &scenes);
     let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {

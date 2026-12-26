@@ -73,7 +73,13 @@ impl Web for Hub {
             .filter_map(|v| v.trim().split_once('='))
             .find_map(|(name, token)| (name == own).then_some(token))
             .unwrap_or_default();
-        let csrf = header("x-ortak-csrf");
+        // Already open pages may still use the legacy spelling. Reject
+        // ambiguous requests instead of giving one header precedence.
+        let csrf = match (headers.get("x-huddlemux-csrf"), headers.get("x-ortak-csrf")) {
+            (Some(value), None) | (None, Some(value)) => *value,
+            (None, None) => "",
+            _ => return Page::Denied,
+        };
         let mut s = self.0.lock().unwrap();
         s.expire();
         if s.closed {
