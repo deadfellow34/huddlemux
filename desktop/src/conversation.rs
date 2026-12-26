@@ -82,6 +82,7 @@ impl App {
         let viewport = self.list_viewport();
         let t = self.tab();
         let (start, end, _, _) = t.visible(viewport);
+        t.keep_markdown(start, end);
         for i in start..end {
             let waits = t.docs[i].raw_view && t.docs[i].selection.is_none();
             if waits && !t.hidden(i) {

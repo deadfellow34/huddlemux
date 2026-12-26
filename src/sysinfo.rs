@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostHealth {
-    /// 1-minute load average formatted (e.g. `"1.4"`), or empty if unavailable.
+    /// Windows processor utilization including %, otherwise 1-minute load average formatted (e.g. `"1.4"`), or empty if unavailable.
     pub load: String,
     /// Approximate RAM usage percentage (0..=100), or None if unavailable.
     pub ram_pct: Option<u8>,
@@ -72,6 +72,11 @@ fn run_small(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(windows)]
+fn sample_load() -> String {
+    windows::cpu().unwrap_or_default()
+}
+#[cfg(not(windows))]
 fn sample_load() -> String {
     #[cfg(target_os = "linux")]
     if let Ok(s) = std::fs::read_to_string("/proc/loadavg")
@@ -89,7 +94,7 @@ fn sample_load() -> String {
     String::new()
 }
 
-fn sample_ram_pct() -> Option<u8> {
+pub fn sample_ram_pct() -> Option<u8> {
     #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -110,10 +115,20 @@ fn sample_ram_pct() -> Option<u8> {
     }
     #[cfg(target_os = "macos")]
     {
-        let total: u64 = run_small("sysctl", &["-n", "hw.memsize"])?
-            .trim()
-            .parse()
-            .ok()?;
+        // Installed physical memory is constant during a session. Retry on errors.
+        static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let total = if let Some(total) = TOTAL.get() {
+            *total
+        } else {
+            let bytes = run_small("sysctl", &["-n", "hw.memsize"])?
+                .trim()
+                .parse()
+                .ok()?;
+            if bytes == 0 {
+                return None;
+            }
+            *TOTAL.get_or_init(|| bytes)
+        };
         let vm = run_small("vm_stat", &[])?;
         let page_size: u64 = vm
             .lines()
@@ -146,9 +161,9 @@ fn sample_ram_pct() -> Option<u8> {
             .checked_div(total)
             .map(|n| n.min(100) as u8)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
-        None
+        windows::ram()
     }
 }
 
@@ -162,20 +177,165 @@ fn sample_disk_free_gb(dir: &Path) -> Option<u64> {
         let avail_kb: u64 = cols.get(3)?.parse().ok()?;
         Some(avail_kb / (1024 * 1024))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = dir;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            None
+        windows::disk(dir)
+    }
+}
+
+#[cfg(windows)]
+mod windows;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    pub label: &'static str,
+    pub rss_kib: u64,
+    /// Processor use relative to one logical CPU.
+    pub cpu: Option<String>,
+}
+struct Row {
+    process: Process,
+    parent: u32,
+}
+impl Row {
+    fn new(pid: u32, parent: u32, name: &str, rss_kib: u64, cpu: Option<String>) -> Self {
+        let lower = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let label = match lower.split('.').next().unwrap_or("") {
+            "codex" => "Codex",
+            "claude" => "Claude",
+            "agy" | "antigravity" => "AGY",
+            "node" => "Node.js",
+            "ssh" => "SSH",
+            "git" => "Git",
+            "huddlemux" | "ortak" => "Huddlemux",
+            _ => "—",
+        };
+        Self {
+            process: Process {
+                pid,
+                label,
+                rss_kib,
+                cpu,
+            },
+            parent,
         }
     }
+}
+fn descendants(rows: Vec<Row>, root: u32) -> Vec<Process> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut tree = HashMap::<u32, Vec<Process>>::new();
+    let mut result = Vec::new();
+    for mut row in rows {
+        if row.process.pid == root {
+            row.process.label = "Huddlemux";
+            result.push(row.process);
+        } else {
+            tree.entry(row.parent).or_default().push(row.process);
+        }
+    }
+    let mut seen = HashSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(id) = queue.pop_front() {
+        for p in tree.remove(&id).unwrap_or_default() {
+            if seen.insert(p.pid) {
+                queue.push_back(p.pid);
+                result.push(p);
+            }
+        }
+    }
+    result
+}
+
+pub fn processes() -> Vec<Process> {
+    #[cfg(windows)]
+    {
+        windows::sample_processes().1
+    }
+    #[cfg(unix)]
+    {
+        let fields = "pid=,ppid=,rss=,pcpu=,comm=";
+        let out = run_small("/bin/ps", &["-axo", fields]).unwrap_or_default();
+        let rows = out
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split_whitespace();
+                let pid = f.next()?.parse().ok()?;
+                let parent = f.next()?.parse().ok()?;
+                let rss = f.next()?.parse().ok()?;
+                let cpu = f.next()?.replace(',', ".");
+                let name = f.collect::<Vec<_>>().join(" ");
+                if parent == std::process::id() && (name == "ps" || name == "/bin/ps") {
+                    return None;
+                }
+                Some(Row::new(pid, parent, &name, rss, Some(cpu)))
+            })
+            .collect();
+        descendants(rows, std::process::id())
+    }
+}
+pub fn process_report(dir: &Path) -> String {
+    #[cfg(windows)]
+    let (health, rows) = {
+        let (load, rows) = windows::sample_processes();
+        let health = HostHealth {
+            load: load.unwrap_or_default(),
+            ram_pct: sample_ram_pct(),
+            disk_free_gb: sample_disk_free_gb(dir),
+        };
+        (health, rows)
+    };
+    #[cfg(not(windows))]
+    let (health, rows) = (HostHealth::sample(dir), processes());
+    let mut value = health.encode();
+    value.pop();
+    value.push_str(",\"processes\":[");
+    for (i, p) in rows.into_iter().take(256).enumerate() {
+        if i > 0 {
+            value.push(',')
+        }
+        value.push_str(&format!(
+            r#"{{"pid":{},"label":{},"rss":{},"cpu":{}}}"#,
+            p.pid,
+            quote(p.label),
+            p.rss_kib,
+            quote(p.cpu.as_deref().unwrap_or(""))
+        ));
+    }
+    value.push_str("]}");
+    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn report_is_scoped_to_the_requested_subtree() {
+        let rows = vec![
+            Row::new(4, 3, "agy.exe.123", 4, None),
+            Row::new(1, 0, "/private/mine", 1, None),
+            Row::new(3, 1, "/secret/codex", 3, None),
+            Row::new(2, 0, "claude", 2, None),
+        ];
+        let ours = descendants(rows, 1);
+        assert_eq!(
+            ours.iter().map(|p| p.label).collect::<Vec<_>>(),
+            ["Huddlemux", "Codex", "AGY"]
+        );
+        let raw = process_report(Path::new("."));
+        let report = crate::json::parse(raw.as_bytes()).unwrap();
+        assert!(
+            report["processes"]
+                .items()
+                .iter()
+                .all(|p| !p["label"].text().contains('/'))
+        );
+    }
     #[test]
     fn encodes_and_samples_health() {
         let h = HostHealth {

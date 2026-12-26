@@ -8,12 +8,14 @@ use crate::{
 use huddlemux_core::picture::{self, Picture};
 use iced::{
     Task,
+    futures::{StreamExt, stream},
     widget::text_editor::{Action, Edit},
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -46,7 +48,28 @@ pub struct Shot {
     /// Rises in the order in which they were chosen.
     key: u64,
     pub file: Picture,
-    look: Arc<OnceLock<Option<read::Small>>>,
+    look: Arc<Look>,
+}
+type Look = OnceLock<Option<read::Small>>;
+
+/// Group only pending reads from this reload. A later drop of the same path
+/// must see any changes to the file. A closed tab should not keep reads alive.
+struct Preview {
+    path: PathBuf,
+    targets: Vec<Weak<Look>>,
+}
+impl Preview {
+    fn read(self) {
+        let mut targets = self.targets.into_iter().filter_map(|look| look.upgrade());
+        let Some(first) = targets.find(|look| look.get().is_none()) else {
+            return;
+        };
+        let seen = first.get_or_init(|| read::small(&self.path));
+        for look in targets {
+            // Cloning a handle shares both the RGBA bytes and the texture id.
+            let _ = look.set(seen.clone());
+        }
+    }
 }
 impl PartialEq for Shot {
     fn eq(&self, other: &Self) -> bool {
@@ -67,9 +90,11 @@ impl Shot {
     }
     /// Reads it small, beside the window.
     fn look(&self) -> Task<Msg> {
-        let (path, look) = (self.file.path.clone(), self.look.clone());
+        let (path, look) = (self.file.path.clone(), Arc::downgrade(&self.look));
         let read = move || {
-            look.get_or_init(|| read::small(&path));
+            if let Some(look) = look.upgrade() {
+                look.get_or_init(|| read::small(&path));
+            }
         };
         blocking(read, |()| Act::Seen.into())
     }
@@ -258,10 +283,36 @@ pub(crate) fn admit(
 impl Tab {
     /// Reads how the pictures look that nobody has seen yet.
     pub(crate) fn read_pictures(&self) -> Task<Msg> {
-        let sent = self.docs.iter().flat_map(|d| &d.pictures);
+        let sent = self.docs.iter().rev().flat_map(|d| &d.pictures);
         let shots = self.pictures.iter().chain(self.followups.shots());
-        let shots = shots.chain(sent);
-        Task::batch(shots.filter(|s| s.seen().is_none()).map(Shot::look))
+        let mut reads = Vec::new();
+        let mut index = HashMap::new();
+        for shot in shots.chain(sent).filter(|s| s.seen().is_none()) {
+            let path = shot.file.path.as_os_str();
+            let i = index.entry(path).or_insert_with(|| {
+                reads.push(Preview {
+                    path: shot.file.path.clone(),
+                    targets: Vec::new(),
+                });
+                reads.len() - 1
+            });
+            reads[*i].targets.push(Arc::downgrade(&shot.look));
+        }
+        if reads.is_empty() {
+            return Task::none();
+        }
+        // The decoder already runs one at a time. Queue the next file only
+        // after it returns, leaving blocking workers available for chat and SSH.
+        let reads = stream::iter(reads).filter_map(|preview| async move {
+            if preview.targets.iter().all(|t| t.strong_count() == 0) {
+                return None;
+            }
+            Some(tokio::task::spawn_blocking(move || preview.read()).await)
+        });
+        Task::run(reads, |result| match result {
+            Ok(()) => Act::Seen.into(),
+            Err(e) => Msg::Saved(Err(e.to_string())),
+        })
     }
     /// What stands in the box, as it goes out.
     pub(crate) fn written(&self) -> Message {
@@ -398,9 +449,11 @@ impl App {
         let Some(v) = &self.current().viewer else {
             return Task::none();
         };
-        let (path, large) = (v.shots[v.at].file.path.clone(), v.large.clone());
+        let (path, large) = (v.shots[v.at].file.path.clone(), Arc::downgrade(&v.large));
         let read = move || {
-            large.get_or_init(|| read::large(&path));
+            if let Some(large) = large.upgrade() {
+                large.get_or_init(|| read::large(&path));
+            }
         };
         blocking(read, |()| Act::Seen.into())
     }

@@ -68,34 +68,45 @@ impl Spot {
 /// Puts chats into sections, newest first. Active ones keep their rank, the
 /// waiting ones on top, so rows do not trade places while several answers
 /// stream in. `shelf` shows the chats that were put away.
-pub fn arrange(mut chats: Vec<(ArchiveRow, Spot)>, now: i64, shelf: bool) -> Vec<ArchiveRow> {
+pub fn arrange(chats: Vec<(ArchiveRow, Spot)>, now: i64, shelf: bool) -> Vec<ArchiveRow> {
     let today = time::day(now);
-    chats.sort_by_key(|(_, spot)| {
-        let order = if spot.active {
-            (i64::from(!spot.waiting), spot.rank)
-        } else {
-            (spot.last.saturating_neg(), 0)
-        };
-        (spot.section(today), order)
-    });
-    let filed = |(_, spot): &&(ArchiveRow, Spot)| spot.section(today) == Section::Away;
-    let away = chats.iter().filter(filed).count();
+    // Looking up the local day can call the OS. Do it once per chat, never
+    // inside the comparison. Folded archive rows need no sorting at all.
+    let mut away = 0;
+    let mut chats: Vec<_> = chats
+        .into_iter()
+        .filter_map(|(row, spot)| {
+            let section = spot.section(today);
+            if section == Section::Away {
+                away += 1;
+                if !shelf {
+                    return None;
+                }
+            }
+            let (order, rank) = if spot.active {
+                (i64::from(!spot.waiting), spot.rank)
+            } else {
+                (spot.last.saturating_neg(), 0)
+            };
+            Some((row, section, order, rank))
+        })
+        .collect();
+    chats.sort_by_key(|&(_, section, order, rank)| (section, order, rank));
     let mut rows = Vec::with_capacity(chats.len() + 8);
     let mut open = None;
-    for (row, spot) in chats {
-        let section = spot.section(today);
+    for (row, section, _, _) in chats {
         let first = open.replace(section) != Some(section);
         if section == Section::Away {
             if first {
                 rows.push(ArchiveRow::Shelf(away))
             }
-            if !shelf {
-                continue;
-            }
         } else if first {
             rows.push(ArchiveRow::Group(section.title()))
         }
         rows.push(row)
+    }
+    if away > 0 && !shelf {
+        rows.push(ArchiveRow::Shelf(away));
     }
     rows
 }
@@ -126,11 +137,7 @@ pub fn by_project(
     shelf: bool,
     shown: impl Fn(&Path) -> Shown,
 ) -> (Vec<ArchiveRow>, Vec<Group>) {
-    let today = time::day(now);
-    let filed = |spot: &Spot| {
-        let section = spot.section(today);
-        !matches!(section, Section::Active | Section::Pinned | Section::Away)
-    };
+    let filed = |spot: &Spot| !(spot.active || spot.pinned || spot.away);
     let mut projects: HashMap<PathBuf, Vec<(ArchiveRow, i64)>> = HashMap::new();
     let mut others = Vec::new();
     for (row, spot, dir) in chats {
@@ -177,18 +184,21 @@ pub fn by_project(
 /// Takes out the chats that lie in a folder of the user. What works or was put away stays
 /// where it would be without one.
 pub fn filed(
-    chats: Vec<(ArchiveRow, Spot)>,
+    mut chats: Vec<(ArchiveRow, Spot)>,
     folder: impl Fn(&ArchiveRow) -> Option<String>,
 ) -> (Vec<(ArchiveRow, Spot)>, Folders) {
     let mut folders = Folders::new();
-    let mut others = Vec::with_capacity(chats.len());
-    for (row, spot) in chats {
-        match folder(&row).filter(|_| !spot.active && !spot.away) {
-            Some(name) => folders.entry(name).or_default().push((row, spot.last)),
-            None => others.push((row, spot)),
+    chats.retain(|(row, spot)| {
+        if !spot.active
+            && !spot.away
+            && let Some(name) = folder(row)
+        {
+            folders.entry(name).or_default().push((*row, spot.last));
+            return false;
         }
-    }
-    (others, folders)
+        true
+    });
+    (chats, folders)
 }
 /// The chats of each folder, with the time of their last message.
 pub type Folders = std::collections::BTreeMap<String, Vec<(ArchiveRow, i64)>>;
@@ -199,6 +209,9 @@ pub fn with_folders(
     folders: Folders,
     closed: &[String],
 ) {
+    if folders.is_empty() {
+        return;
+    }
     let above = [Section::Active.title(), Section::Pinned.title()];
     let ends = |row: &ArchiveRow| match row {
         ArchiveRow::Group(title) => !above.contains(title),

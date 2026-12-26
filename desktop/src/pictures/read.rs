@@ -1,6 +1,6 @@
 //! How a picture looks. It is read beside the window and made smaller there.
 use iced::widget::image::Handle;
-use image::{DynamicImage, ImageDecoder, ImageReader, imageops::FilterType, metadata::Orientation};
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use std::{
     path::Path,
     sync::{Mutex, PoisonError},
@@ -13,26 +13,12 @@ pub(super) const LARGE: u32 = 2400;
 /// Larger ones are not drawn. The assistants still take them.
 const MEMORY: u64 = 400_000_000;
 
-/// The same in the message box, where only its middle is shown.
-const TILE: u32 = 128;
-
 /// A picture as the chat shows it.
 #[derive(Clone, Debug)]
 pub struct Small {
     pub handle: Handle,
-    /// The square in the middle of it.
-    pub tile: Handle,
     /// Width and height of the file itself.
     pub size: (u32, u32),
-}
-impl Small {
-    fn of(picture: &DynamicImage, size: (u32, u32)) -> Self {
-        Self {
-            handle: handle(picture.clone()),
-            tile: handle(picture.resize_to_fill(TILE, TILE, FilterType::Triangle)),
-            size,
-        }
-    }
 }
 fn handle(picture: DynamicImage) -> Handle {
     let pixels = picture.into_rgba8();
@@ -42,7 +28,10 @@ fn handle(picture: DynamicImage) -> Handle {
 /// None for a file that cannot be drawn.
 pub(super) fn small(path: &Path) -> Option<Small> {
     let (picture, size) = read(path, SMALL)?;
-    Some(Small::of(&picture, size))
+    Some(Small {
+        handle: handle(picture),
+        size,
+    })
 }
 pub(super) fn large(path: &Path) -> Option<Handle> {
     sized(path).map(|(picture, _)| picture)
@@ -121,7 +110,6 @@ mod tests {
                 ((900, 600), (480, 320)),
                 "{name}"
             );
-            assert_eq!(drawn(&seen.tile), (128, 128), "{name}");
             assert_eq!(drawn(&large(&path).unwrap()), (900, 600), "{name}");
             std::fs::remove_file(path).unwrap();
         }

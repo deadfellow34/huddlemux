@@ -551,6 +551,7 @@ pub struct Tab {
     pub(crate) origin: Option<crate::branch::Origin>,
     pub(crate) due: Option<crate::renewed::Due>,
     pub docs: Vec<Doc>,
+    pub(crate) markdown_window: std::ops::Range<usize>,
     pub(crate) heights: Heights,
     pub tools: Vec<Tool>,
     pub options: Settings,
@@ -572,7 +573,7 @@ pub struct Tab {
     pub start: Option<Instant>,
     pub duration: u64,
     pub worker: Option<Handle>,
-    worker_idle_since: Option<Instant>,
+    pub(crate) worker_idle_since: Option<Instant>,
     pub follow: bool,
     pub scroll: f32,
     pub end: Option<u64>,
@@ -664,6 +665,7 @@ impl Tab {
             origin: None,
             due: None,
             docs: Vec::new(),
+            markdown_window: 0..0,
             heights: Heights::default(),
             tools: Vec::new(),
             options: Default::default(),
@@ -798,7 +800,7 @@ impl Tab {
             && self.followups.direction.is_none()
             && self.followups.queue.rows().is_empty()
     }
-    fn release_idle_worker(&mut self, delay: Duration) -> bool {
+    pub(crate) fn release_idle_worker(&mut self, delay: Duration) -> bool {
         if !self.releasable(delay) {
             return false;
         }
@@ -999,7 +1001,7 @@ impl Tab {
             },
             // The plan has a card of its own already. Claude Code ends the turn with
             // either answer, and the user decides with the next message.
-            Output::Ask(r) if r.ask.plan && self.lets_pass(&r) => {}
+            Output::Ask(r) if self.lets_pass(&r) => {}
             Output::Ask(r) => {
                 if r.id == self.id
                     && r.turn == self.turn
@@ -1034,6 +1036,7 @@ impl Tab {
                 self.busy = false;
                 self.worker_idle_since = Some(Instant::now());
                 self.streaming = false;
+                self.finished_markdown(self.response);
                 self.pending.clear();
                 if self.notice == STOPPING {
                     self.notice.clear()
@@ -1639,6 +1642,10 @@ impl App {
         let bus = self.bus.clone();
         let records = self.records.clone();
         let cat = self.library.catalog.clone();
+        let subagent_limit = self
+            .prefs
+            .agent_limits
+            .get(self.current().chat.connection, false);
         let t = self.tab();
         if t.busy || t.loading || t.transfer.is_some() || t.approval.is_some() {
             return Task::none();
@@ -1694,6 +1701,7 @@ impl App {
         let worker = t
             .worker
             .get_or_insert_with(|| Handle::start(&bus, t.id, base, records));
+        t.chat.subagent_limit = subagent_limit;
         let result = worker.run(Input {
             chat: t.chat.clone(),
             turn: t.turn,
@@ -2134,7 +2142,29 @@ impl App {
                 self.tab().show_hud = !self.current().show_hud;
                 Task::none()
             }
-            "/tools" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hub)),
+            "/resources" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Resources))
+            }
+            "/timeline" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Timeline))
+            }
+            "/ghost" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Ghost)),
+            "/continuity" => self.suite_act(crate::suite::Act::Open(
+                crate::suite::DialogKind::Continuity,
+            )),
+            "/xray" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Xray)),
+            "/release" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Release))
+            }
+            "/map" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Map)),
+            "/conflicts" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Conflicts))
+            }
+            "/inbox" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Inbox)),
+            "/historypoints" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::History))
+            }
+            "/tools" => self.launch_shortcut(arg),
             "/pipeline" => {
                 if !arg.is_empty() && !self.extra.suite.pipeline.running {
                     self.extra.suite.pipeline.prompt = arg.into();
@@ -2722,19 +2752,26 @@ impl App {
                     return self.activate();
                 }
             }
-            // Tab takes the highlighted row under a typed "/" or "@".
-            Msg::NextFocus(false) if self.menu.is_none() && self.chosen().is_some() => {
-                return self.update(Msg::Send);
-            }
             // The field keeps the keyboard; Tab walks through what it found.
             Msg::NextFocus(back) if self.palette_open() => {
                 return self.palette_event(Move::Step(!back));
             }
+            // Only a visible composer can accept a "/" or "@" suggestion.
+            Msg::NextFocus(false)
+                if !self.sheet() && self.menu.is_none() && self.chosen().is_some() =>
+            {
+                return self.update(Msg::Send);
+            }
             Msg::NextFocus(back) => {
-                return if back {
+                let step = if back {
                     operation::focus_previous()
                 } else {
                     operation::focus_next()
+                };
+                return if self.extra.card.is_some() {
+                    step.chain(crate::fade::show_focus())
+                } else {
+                    step
                 };
             }
             Msg::Cycle(back) => {
@@ -3124,6 +3161,7 @@ impl App {
                     return self.persona_look();
                 }
                 if tab == SettingsTab::Tools {
+                    self.prime_tools();
                     return self.find_tools(crate::preferences::Finds::Read);
                 }
             }
@@ -3796,13 +3834,7 @@ impl App {
             }
             // The page is drawn anew, because it tells how old the numbers are.
             Msg::QuotaTime => {
-                if self.prefs.idle_minutes > 0 {
-                    let delay = Duration::from_secs(u64::from(self.prefs.idle_minutes) * 60);
-                    for t in &mut self.tabs {
-                        t.release_idle_worker(delay);
-                    }
-                }
-                return self.ask_for_page(false);
+                return Task::batch([self.idle_sweep(), self.ask_for_page(false)]);
             }
             Msg::Quota(provider, answer) => return self.quota_told(provider, answer),
             Msg::UsageDay(day) => self.usage.day = Some(day),

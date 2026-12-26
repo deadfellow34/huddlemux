@@ -1,7 +1,9 @@
 //! One engine and one revision at a time per SSH conversation. The ordinary
 //! HTTPS sink remains deny-only. This sink is reachable only over stdio.
 use super::{
-    BAD, Reply, Root, STALE, ask, branch, commands, files,
+    BAD, Reply, Root, STALE, ask, branch, commands,
+    delivery::{Ticket, Tracker},
+    files,
     follow::Watched,
     random_code, roots,
     story::{Kept, Steps},
@@ -42,6 +44,7 @@ pub(super) struct Slot {
     /// The log of a sub-agent, while a window shows what that one does.
     pub aide: Option<super::aide::Opened>,
     pub progress: Shared,
+    pub detached: Option<Ticket>,
     worker: Option<(mpsc::SyncSender<Job>, thread::JoinHandle<()>)>,
 }
 pub(super) type Shared = Arc<Mutex<State>>;
@@ -75,6 +78,8 @@ impl Permit {
 }
 #[derive(Default)]
 pub(super) struct State {
+    delivery: Option<Tracker>,
+    direction_delivery: Option<Tracker>,
     steering: Option<Steering>,
     /// Byte and step boundaries when the assistant accepted the latest instruction.
     steer_position: (usize, usize),
@@ -91,6 +96,7 @@ pub(super) struct State {
     metrics: crate::remote::metrics::Metrics,
     /// For a window that wants to see what is in a step.
     steps: Kept,
+    idle_recoverable: bool,
     active: bool,
     cancelled: bool,
     pub chat: Option<Chat>,
@@ -133,13 +139,15 @@ impl Slot {
             aide: None,
             progress: Default::default(),
             worker: None,
+            detached: None,
         }
     }
     pub fn matches(&self, c: &Chat) -> bool {
         self.chat.id == c.id && self.chat.connection == c.connection && self.chat.cwd == c.cwd
     }
     pub fn active(&self) -> bool {
-        self.progress.lock().is_ok_and(|s| s.active)
+        self.detached.as_ref().is_some_and(|t| t.lock().is_err())
+            || self.progress.lock().is_ok_and(|s| s.active)
     }
     pub fn merge_limits(&self, report: &mut crate::allowance::Dashboard) {
         if let Ok(state) = self.progress.lock()
@@ -147,6 +155,23 @@ impl Slot {
         {
             report.merge(cards)
         }
+    }
+    pub(super) fn release_idle(&mut self) -> bool {
+        if self.detached.is_some() || self.worker.as_ref().is_none_or(|(_, t)| t.is_finished()) {
+            return false;
+        }
+        let Ok(mut state) = self.progress.lock() else {
+            return false;
+        };
+        if !state.idle_recoverable
+            || state.active
+            || !state.permits.is_empty()
+            || state.direction.is_some()
+        {
+            return false;
+        }
+        state.idle_recoverable = false;
+        self.worker.take().is_some()
     }
     pub fn release(&mut self) {
         self.worker = None;
@@ -164,9 +189,12 @@ impl Slot {
         capacity: Option<u64>,
         asks: bool,
         rights: Rights,
+        ticket: Option<Ticket>,
     ) -> Result<String, String> {
+        self.detached = None;
         let state = Arc::new(Mutex::new(State {
             active: true,
+            delivery: ticket.map(Tracker::begin).transpose()?,
             ..State::default()
         }));
         let job = Job {
@@ -217,7 +245,16 @@ impl Slot {
         s.picked = Some(mode);
         Ok("{}".into())
     }
+    #[cfg(test)]
     pub fn steer(&mut self, text: &str, serial: u64) -> Result<String, String> {
+        self.steer_tracked(text, serial, None)
+    }
+    pub fn steer_tracked(
+        &mut self,
+        text: &str,
+        serial: u64,
+        ticket: Option<Ticket>,
+    ) -> Result<String, String> {
         crate::queue::validate(text)?;
         let mut s = self.progress.lock().map_err(|_| STALE)?;
         if !s.active
@@ -230,10 +267,12 @@ impl Slot {
         {
             return Err("Etkin tur yönlendirmeye açık değil.".into());
         }
+        let info = ticket.as_ref().map(Ticket::fields);
+        s.direction_delivery = ticket.map(Tracker::begin).transpose()?;
         s.serial += 1;
         s.steering = None;
         s.direction = Some(text.to_string());
-        Ok("{}".into())
+        Ok(format!("{{{}}}", info.unwrap_or_default()))
     }
     /// What the client says does not count before it fits what it was asked.
     pub fn answer(&mut self, token: &str, answer: Answer) -> Result<String, String> {
@@ -345,6 +384,7 @@ impl Drop for Slot {
     }
 }
 struct Output {
+    dir: PathBuf,
     hud: Hud,
     progress: Shared,
     start: Instant,
@@ -365,6 +405,14 @@ impl Sink for Output {
             if status == Steering::Accepted {
                 s.steps.refresh(&self.hud.progress);
                 s.steer_position = (s.text.len(), s.steps.live_message());
+            }
+            if let Some(receipt) = s.direction_delivery.take() {
+                let session = s.session.as_deref();
+                if status == Steering::Accepted {
+                    receipt.finish("done", "accepted", session);
+                } else {
+                    receipt.finish("interrupted", "unknown", session);
+                }
             }
             s.report_unknown |= status == Steering::Unconfirmed;
             s.steering = Some(status)
@@ -389,11 +437,25 @@ impl Sink for Output {
     fn session(&mut self, chat: &Chat) {
         let mut chat = chat.clone();
         chat.restrain();
-        self.progress.lock().expect("SSH session").chat = Some(chat)
+        let mut p = self.progress.lock().expect("SSH session");
+        if let Some(id) = &chat.id
+            && p.session.as_ref() != Some(id)
+        {
+            if let Some(receipt) = &mut p.delivery {
+                receipt.session(id);
+            }
+            p.session = Some(id.clone());
+        }
+        p.chat = Some(chat)
     }
     fn push(&mut self, text: &str) {
         let mut p = self.progress.lock().expect("SSH turn");
         let text = safe(text);
+        if !text.is_empty()
+            && let Some(receipt) = &mut p.delivery
+        {
+            receipt.accepted();
+        }
         if p.text.len() + text.len() > 1024 * 1024 {
             p.cancelled = true;
             p.failure = Some(Failure::of(Kind::Length))
@@ -418,7 +480,14 @@ impl Sink for Output {
             Event::Commands(list) => p.commands = list,
             Event::Mark(mark) => p.mark.hear(mark),
             Event::Mode(real) => p.in_force = Some(real),
-            Event::Session(id) => p.session = Some(id),
+            Event::Session(id) => {
+                if p.session.as_deref() != Some(id.as_str())
+                    && let Some(receipt) = &mut p.delivery
+                {
+                    receipt.session(&id);
+                }
+                p.session = Some(id)
+            }
             Event::Plan(items) => {
                 p.steps.plan(&items);
                 p.metrics.plan(&items)
@@ -429,6 +498,9 @@ impl Sink for Output {
             Event::Notice(text) if self.asks && known(&text) => p.notice = text,
             // The diffs of Claude Code go only to a window that asks for them.
             Event::Tool(t) => {
+                if let Some(receipt) = &mut p.delivery {
+                    receipt.accepted();
+                }
                 let patch = self.hud.connection.provider() != Provider::Claude;
                 p.steps.step(&t);
                 p.metrics.tool(&t, patch)
@@ -458,7 +530,7 @@ impl Sink for Output {
     }
     fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
         if ask.permission() && !ask.detail.is_empty() {
-            match crate::rules::Rules::read().check(&ask.detail) {
+            match crate::rules::Rules::for_project(&self.dir).check_ask(self.hud.connection, ask) {
                 crate::rules::Verdict::Deny => return Some(Answer::Deny),
                 crate::rules::Verdict::Allow => return Some(Answer::Allow),
                 crate::rules::Verdict::Ask => {}
@@ -556,6 +628,7 @@ fn run(rx: mpsc::Receiver<Job>) {
         let mut chat = job.chat;
         (chat.mode, chat.plan) = job.rights;
         let mut sink = Output {
+            dir: chat.cwd.clone(),
             hud: Hud::new(&chat, &Default::default()),
             progress: job.state.clone(),
             start: Instant::now(),
@@ -583,7 +656,14 @@ fn run(rx: mpsc::Receiver<Job>) {
             }
             match job.action {
                 Action::Send(text, paths) => {
-                    files::send(&mut engine, &mut chat, (&text, &paths), &mut sink)
+                    let point = super::history::before(&chat.cwd);
+                    let result = files::send(&mut engine, &mut chat, (&text, &paths), &mut sink);
+                    if let Some(point) = point
+                        && let Err(why) = super::history::finish(&chat.cwd, point)
+                    {
+                        job.state.lock().expect("SSH result").notice = why;
+                    }
+                    result
                 }
                 Action::Load => {
                     engine = Engine::default();
@@ -617,6 +697,33 @@ fn run(rx: mpsc::Receiver<Job>) {
             s.settings = acp.settings.clone()
         }
         chat.restrain();
+        if let Some(receipt) = s.direction_delivery.take() {
+            receipt.finish("interrupted", "unknown", chat.id.as_deref());
+        }
+        if let Some(receipt) = s.delivery.take() {
+            let (outcome, delivery) = if s.cancelled {
+                ("cancelled", "unknown")
+            } else if s.failure.is_some() {
+                ("failed", "unknown")
+            } else {
+                ("done", "accepted")
+            };
+            receipt.finish(
+                outcome,
+                delivery,
+                chat.id.as_deref().or(s.session.as_deref()),
+            );
+        }
+        s.idle_recoverable = chat.id.is_some()
+            && (chat.connection.subscription()
+                || chat.remote.is_some()
+                    && engine
+                        .local
+                        .as_ref()
+                        .is_some_and(|c| c.can_resume_after_idle()))
+            && !engine.attends()
+            && engine.can_release()
+            && !sink.hud.progress.agents.running();
         s.chat = Some(chat);
         s.active = false;
         s.permits.clear();
@@ -648,6 +755,7 @@ mod tests {
     fn output(provider: Provider) -> Output {
         let chat = Chat::new(provider, None).unwrap();
         Output {
+            dir: chat.cwd.clone(),
             hud: Hud::new(&chat, &Default::default()),
             progress: Shared::default(),
             start: Instant::now(),

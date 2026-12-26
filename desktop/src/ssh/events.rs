@@ -62,6 +62,18 @@ pub(super) fn settings_from_value(v: &Value) -> Option<Settings> {
 pub(super) fn reply(v: &Value) -> Result<Reply, String> {
     Reply::decode(v.to_string().as_bytes())
 }
+/// The SSH extensions are decoded directly from the original Value. Avoid
+/// serializing and parsing the full tool log and queued attachments a second time.
+fn history_reply(v: &Value) -> Result<Reply, String> {
+    let Some(fields) = v.as_object() else {
+        return reply(v);
+    };
+    let core: std::collections::BTreeMap<_, _> = fields
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "entries" | "queue"))
+        .collect();
+    Reply::decode(&serde_json::to_vec(&core).map_err(|e| e.to_string())?)
+}
 fn notice(t: &mut Tab, value: Output) {
     t.receive(Wire {
         id: t.id,
@@ -186,6 +198,8 @@ fn history(t: &mut Tab, r: Reply, older: bool) {
         t.add_doc(d)
     }
     if older {
+        t.markdown_window.start += t.docs.len();
+        t.markdown_window.end += t.docs.len();
         t.response = t.response.map(|i| i + t.docs.len());
         for d in previous {
             t.add_doc(d)
@@ -247,6 +261,7 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
             if v["steering"] == "accepted"
                 && let Some(text) = f.direction.take()
             {
+                s.delivery.accepted();
                 s.accepted_entry = f.steered_id();
                 // Older hosts do not supply positions and keep the original order.
                 let at = number(v, "steer_at") as usize;
@@ -353,6 +368,9 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
             if code.is_empty() { Ok(()) } else { Err(why) },
         ),
     );
+    if let Some(s) = &mut t.ssh {
+        s.delivery.finished();
+    }
     if t.followups.pending.is_some() {
         t.followups.ready = false;
     }
@@ -729,7 +747,7 @@ impl App {
                 session,
                 &steps_word,
             )
-            && let Ok(r) = reply(&cached_v)
+            && let Ok(r) = history_reply(&cached_v)
         {
             t.reads_steps(false);
             if let Ok(first) = t.takes_page(cached_v, &r.older) {
@@ -814,6 +832,16 @@ impl App {
             // Only the worker of this computer tells that an assistant speaks.
             Command::Listen => return Task::none(),
         };
+        if matches!(cmd, Command::Send(_))
+            && let Some(limit) = self.prefs.agent_limits.get(t.chat.connection, true)
+        {
+            let key = huddlemux_core::remote::bridge::SUBAGENT_LIMIT;
+            if !self.ssh_link().is_some_and(|l| l.knows(key)) {
+                self.tab().error = "Alt ajan sınırı için uzak bilgisayarda Huddlemux’u güncelle veya Ayarlar → Sohbet’te SSH sınırını temizle. Mesaj gönderilmedi.".into();
+                return Task::none();
+            }
+            req[key] = json!(limit);
+        }
         if self.files_first(&cmd) {
             return self.bring_files(cmd, retry);
         }
@@ -834,7 +862,14 @@ impl App {
             req["mode"] = json!(t.rights.mode.name());
             req["plan"] = json!(t.rights.plan)
         }
+        let track = matches!(cmd, Command::Send(_))
+            && self.ssh_link().is_some_and(|l| l.knows("delivery-v1"));
+        let persistent = self.ssh_link().is_some_and(|l| l.knows("persistent-v1"));
         let t = self.tab();
+        if track && let Err(e) = t.ssh.as_mut().unwrap().delivery.issue(&mut req, persistent) {
+            t.error = e;
+            return Task::none();
+        }
         t.order = match &cmd {
             Command::Open(history) => Some(Command::Open(*history)),
             _ => None,
@@ -845,6 +880,14 @@ impl App {
         t.leave_terminal();
         t.steps_begin();
         let s = t.ssh.as_mut().unwrap();
+        // Keep attachments and the original text before a reconnect can replace
+        // the visible history. Claimed messages already belong to the host queue.
+        if track
+            && s.claim.is_none()
+            && let Command::Send(message) = &cmd
+        {
+            s.delivery.recover = Some(message.clone());
+        }
         s.follow.step_back();
         s.offset = 0;
         s.starting = true;
@@ -942,6 +985,15 @@ impl App {
             }
             if s.lost {
                 continue;
+            }
+            if self
+                .ssh
+                .links
+                .get(&s.space)
+                .is_some_and(|l| l.knows("delivery-v1"))
+                && let Some(req) = s.delivery.due()
+            {
+                queue.push((t.id, Op::Receipt, req))
             }
             if s.polling || s.key == 0 || t.loading {
                 continue;
@@ -1086,6 +1138,48 @@ impl App {
             return Task::none();
         };
         let worked = t.busy;
+        if op == Op::Receipt {
+            let s = t.ssh.as_mut().unwrap();
+            let mut restore = None;
+            if let Ok((_, v)) = result {
+                s.delivery.received(&v, t.busy);
+                if s.delivery.for_run(&v) && !t.busy {
+                    if matches!(v["delivery"].as_str(), Some("unknown" | "failed")) {
+                        restore = s.delivery.recover.take();
+                    } else if v["delivery"] != "accepted" {
+                        restore = s.delivery.receipt_error(false);
+                    }
+                    if v["delivery"] == "accepted"
+                        && v["provider"] == t.chat.connection.provider().bin()
+                        && s.uncertain
+                    {
+                        let session = get(&v, "session");
+                        if safe_id(&session)
+                            && t.chat.id.as_ref().is_none_or(|prior| prior == &session)
+                            && let Some(row) = link
+                                .rows
+                                .iter()
+                                .find(|r| r["session"] == session && r["provider"] == v["provider"])
+                        {
+                            s.uncertain = false;
+                            if s.key == 0 && number(row, "key") != 0 {
+                                s.key = number(row, "key");
+                                s.terminal = get(row, "terminal");
+                                t.chat.id = Some(session);
+                                return self.ssh_read(id, false);
+                            }
+                        }
+                    }
+                }
+            } else {
+                restore = s.delivery.receipt_error(t.busy);
+            }
+            if let Some(draft) = restore {
+                t.comes_back(draft);
+                t.notice = UNCONFIRMED.into();
+            }
+            return Task::none();
+        }
         if op == Op::Follow {
             return self.ssh_seen(id, result.map(|(_, v)| v));
         }
@@ -1113,6 +1207,8 @@ impl App {
             if s.steer_serial != expected || t.followups.direction.is_none() {
                 return Task::none();
             }
+            s.delivery
+                .acknowledged(result.as_ref().is_ok_and(|(_, v)| s.delivery.matches(v)));
             if let Err(e) = result {
                 // A refused command has not advanced the host's serial.
                 s.steer_serial = expected.saturating_sub(1);
@@ -1170,6 +1266,11 @@ impl App {
         let (seq, v) = match result {
             Ok(res) => res,
             Err(e) => {
+                if op == Op::Run && t.ssh.as_ref().unwrap().delivery.pending_send() {
+                    let s = t.ssh.as_mut().unwrap();
+                    s.starting = false;
+                    s.delivery.acknowledged(false);
+                }
                 if matches!(op, Op::Run | Op::Read(false) | Op::Poll | Op::Watch) {
                     fail(t, &e, op == Op::Poll)
                 } else {
@@ -1246,6 +1347,10 @@ impl App {
             Op::Run => {
                 s.key = number(&v, "_key");
                 s.starting = false;
+                if s.delivery.pending_send() {
+                    s.delivery
+                        .acknowledged(s.delivery.for_run(&v) && v["delivery"] == "received");
+                }
                 if s.key == 0 || number(&v, "revision") != s.revision + 1 {
                     fail(t, "Uzak sürüm değişti.", true);
                     return Task::none();
@@ -1263,10 +1368,8 @@ impl App {
                     t.follow_far(&v, &mut link.follow);
                     return Task::none();
                 }
-                match reply(&v) {
+                match history_reply(&v) {
                     Ok(r) => {
-                        let stamp = v["stamp"].as_str().unwrap_or_default().to_owned();
-                        let raw_for_cache = (!older && !stamp.is_empty()).then(|| v.clone());
                         let v = match t.takes_page(v, &r.older) {
                             Ok(first) => first,
                             Err(before) => return self.ssh_request(id, op, before),
@@ -1279,20 +1382,26 @@ impl App {
                         t.sure_of(unsure);
                         if !older {
                             t.follow_far(&v, &mut link.follow);
-                            if let (Some(raw), Some(session), Some(s)) =
-                                (raw_for_cache, t.chat.id.clone(), t.ssh.as_mut())
-                            {
-                                s.cached_stamp.clone_from(&stamp);
-                                let steps_word =
-                                    s.cache_look.unwrap_or(steps::Look::Names).word().to_owned();
-                                crate::fast_cache::save_story(
-                                    s.space.clone(),
-                                    t.chat.connection.provider().bin().to_owned(),
-                                    session,
-                                    steps_word,
-                                    stamp,
-                                    raw,
-                                );
+                            // takes_page returns the first (newest) page. Only
+                            // that page has the revalidation stamp, even when
+                            // the start of a turn took several requests.
+                            if let Some(s) = t.ssh.as_mut() {
+                                let stamp = v["stamp"].as_str().unwrap_or_default();
+                                s.cached_stamp.clear();
+                                if !stamp.is_empty()
+                                    && let Some(session) = &t.chat.id
+                                {
+                                    s.cached_stamp.push_str(stamp);
+                                    let look = s.cache_look.unwrap_or(steps::Look::Names);
+                                    crate::fast_cache::save_story(
+                                        s.space.clone(),
+                                        t.chat.connection.provider().bin().to_owned(),
+                                        session.clone(),
+                                        look.word().to_owned(),
+                                        s.cached_stamp.clone(),
+                                        v,
+                                    );
+                                }
                             }
                         }
                         let shown = t.stays_there();
@@ -1306,6 +1415,13 @@ impl App {
             Op::Poll => {
                 if let Err(e) = update(t, &v) {
                     fail(t, &e, true)
+                } else if !t.pending.is_empty()
+                    && writable(t, link)
+                    && let keys = t.granted_tools()
+                    && !keys.is_empty()
+                {
+                    let turn = t.turn;
+                    return self.allow_tools(id, turn, keys);
                 } else if let Some((op, req)) = pump(t, link) {
                     let scroll = if active && t.follow {
                         bottom()
@@ -1320,7 +1436,8 @@ impl App {
                 }
             }
             Op::Watch => watch(t, &v),
-            Op::RefreshJobs
+            Op::Receipt
+            | Op::RefreshJobs
             | Op::Steer(_)
             | Op::Queue
             | Op::Work(_)
@@ -1462,16 +1579,20 @@ fn writable(t: &Tab, link: &Link) -> bool {
             .any(|p| p["installed"] == true && p["bin"] == t.chat.connection.provider().bin())
 }
 
-fn steer(t: &mut Tab, text: String, from: Option<u64>) -> Option<(Op, Value)> {
+fn steer(t: &mut Tab, text: String, from: Option<u64>, track: bool) -> Option<(Op, Value)> {
     if let Err(e) = huddlemux_core::queue::validate(&text) {
         t.error = e;
         return None;
     }
     let s = t.ssh.as_mut()?;
     let serial = s.steer_serial;
+    let mut req = json!({"op":"steer","serial":serial,"text":text});
+    if track && let Err(e) = s.delivery.issue(&mut req, false) {
+        t.error = e;
+        return None;
+    }
     s.steer_serial = serial.checked_add(1)?;
     let op = Op::Steer(s.steer_serial);
-    let req = json!({"op":"steer","serial":serial,"text":text});
     t.on_way(text, from);
     Some((op, req))
 }
@@ -1506,7 +1627,7 @@ fn pump(t: &mut Tab, link: &Link) -> Option<(Op, Value)> {
     let id = f.next_steer()?;
     let row = f.queue.rows().iter().find(|e| e.id == id)?;
     let text = row.text.clone();
-    steer(t, text, Some(id))
+    steer(t, text, Some(id), link.knows("delivery-v1"))
 }
 
 fn queue_reply(t: &mut Tab, result: Result<Value, String>) {
@@ -1667,7 +1788,8 @@ impl App {
             } else {
                 (t.written().text, None)
             };
-            return match steer(self.tab(), text, from) {
+            let track = link.knows("delivery-v1");
+            return match steer(self.tab(), text, from, track) {
                 Some((op, req)) => self.ssh_request(id, op, req),
                 None => Task::none(),
             };
@@ -2263,6 +2385,14 @@ mod tests {
         history(&mut t, r, false);
         let at: Vec<_> = t.docs.iter().map(|d| (d.user, d.at)).collect();
         assert_eq!(at, [(true, Some(1_798_000_000)), (false, None)]);
+        t.keep_markdown(0, 2);
+        let older = reply(&json!({"v": 1, "revision": 0, "offset": 0, "messages": [
+            {"user": true, "text": "Önceki soru"},
+        ]}))
+        .unwrap();
+        history(&mut t, older, true);
+        assert_eq!(t.markdown_window, 1..3);
+        assert_eq!(t.docs[2].raw, "Yanıt");
     }
     #[test]
     fn watched_turns_do_not_invent_times() {

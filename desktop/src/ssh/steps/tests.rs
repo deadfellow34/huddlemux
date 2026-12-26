@@ -159,10 +159,9 @@ fn an_older_host_is_not_asked_for_steps() {
 #[test]
 fn a_page_that_begins_in_a_turn_waits_for_its_beginning() {
     let (mut a, host) = far(Depth::Full);
-    host.says(history(
-        &[ran("t2", "ls", "b"), said(false, "Bitti.")],
-        "90.2",
-    ));
+    let mut newest = history(&[ran("t2", "ls", "b"), said(false, "Bitti.")], "90.2");
+    newest["stamp"] = json!("101:321");
+    host.says(newest);
     host.says(earlier(
         &[said(true, "Uzun iş"), ran("t1", "ls", "a")],
         "40.0",
@@ -179,6 +178,7 @@ fn a_page_that_begins_in_a_turn_waits_for_its_beginning() {
     let t = a.current();
     assert!(!t.loading && t.log.is_some(), "it is followed from now on");
     assert_eq!(t.ssh.as_ref().unwrap().before, "40.0");
+    assert_eq!(t.ssh.as_ref().unwrap().cached_stamp, "101:321");
 
     // Older ones go before them, in the same way.
     host.says(earlier(&[said(false, "Eski yanıt")], "30.1"));
@@ -189,6 +189,16 @@ fn a_page_that_begins_in_a_turn_waits_for_its_beginning() {
     assert_eq!(raw, ["Eski", "Eski yanıt", "Uzun iş", "Bitti."]);
     assert_eq!(steps(&a, 1), [("pwd", "/")]);
     assert!(a.current().ssh.as_ref().unwrap().before.is_empty());
+    assert_eq!(a.current().ssh.as_ref().unwrap().cached_stamp, "101:321");
+
+    // A fresh read revalidates the newest page. If the server no longer
+    // supplies a stamp, an old one must not survive.
+    host.asked();
+    host.says(history(&[said(true, "Güncel")], ""));
+    let read = a.ssh_read(a.current().id, false);
+    settle(&mut a, read);
+    assert_eq!(host.asked()[0]["stamp"], "101:321");
+    assert!(a.current().ssh.as_ref().unwrap().cached_stamp.is_empty());
 }
 
 #[test]

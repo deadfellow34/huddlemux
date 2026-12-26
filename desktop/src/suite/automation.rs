@@ -1,4 +1,5 @@
 //! #1 Multi-Agent Orchestrator Pipeline, #2 Auto-Verify Loop, and #3 Autonomous Sprint Mode.
+mod flow;
 use super::{Act, DialogKind};
 use crate::{
     app::{App, Msg, Tab},
@@ -11,6 +12,7 @@ use crate::{
     view::{El, cut, glyph, short_name, small},
     worker::{Command, Message},
 };
+pub use flow::Flow;
 use huddlemux_core::connection::{Connection, Profile};
 use iced::{
     Alignment::Center,
@@ -78,7 +80,7 @@ pub struct PipelineState {
     pub preset: Option<u8>,
     pub steps: Vec<PipeStep>,
     pub active_step: Option<usize>,
-    current: Option<Run>,
+    flow: flow::Graph,
     pub running: bool,
 }
 
@@ -89,7 +91,7 @@ impl Default for PipelineState {
             preset: Some(0),
             steps: preset_steps(0),
             active_step: None,
-            current: None,
+            flow: flow::Graph::default(),
             running: false,
         }
     }
@@ -167,7 +169,7 @@ pub fn preset_steps(preset: u8) -> Vec<PipeStep> {
 pub struct VerifyState {
     pub enabled: bool,
     pub command: String,
-    pub max_retries: u8,
+    pub max_retries: Option<u8>,
     pub(super) project: Option<Project>,
     /// A retry consumes only the budget of its own tab and next turn.
     attempts: HashMap<u64, (u64, u8)>,
@@ -176,12 +178,15 @@ pub struct VerifyState {
     sequence: u64,
     failed: HashMap<u64, u64>,
     pub last_ok: Option<bool>,
+    evidence: flow::Evidence,
+    ignore: Option<Run>,
     pub last_output: String,
 }
 
 #[derive(Default)]
 pub struct SprintState {
     pub running: bool,
+    stopping: bool,
     pub queue: Vec<(u64, String)>,
     current: Option<(u64, String, Run)>,
     pub report: Vec<(String, bool, String)>,
@@ -229,6 +234,16 @@ impl App {
         agent: Connection,
         prompt: String,
     ) -> Result<(Run, Task<Msg>), String> {
+        self.configured_run(target, agent, prompt, None, None)
+    }
+    fn configured_run(
+        &mut self,
+        target: Project,
+        agent: Connection,
+        prompt: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(Run, Task<Msg>), String> {
         if !self.project_writable(&target) {
             return Err("Hedef proje veya yazma izni kullanılamıyor.".into());
         }
@@ -238,7 +253,13 @@ impl App {
         if !huddlemux_core::secrets::scan(&prompt).is_empty() {
             return Err("Olası gizli bilgi bulundu. Mesajı gözden geçir.".into());
         }
-        let (id, task) = self.begins((&target.dir, target.space.as_deref()), agent, prompt)?;
+        let (id, task) = self.begins_configured(
+            (&target.dir, target.space.as_deref()),
+            agent,
+            prompt,
+            model,
+            effort,
+        )?;
         let tab = self
             .tabs
             .iter()
@@ -340,20 +361,17 @@ impl App {
     pub(super) fn pipeline_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::PipePrompt(s) if !self.extra.suite.pipeline.running => {
+                self.extra.suite.pipeline.flow.reset_recovery();
                 self.extra.suite.pipeline.prompt = s
             }
             Act::PipePreset(p) => {
                 if !self.extra.suite.pipeline.running {
                     self.extra.suite.pipeline.preset = Some(p);
                     self.extra.suite.pipeline.steps = preset_steps(p);
+                    self.extra.suite.pipeline.flow = flow::Graph::default();
                 }
             }
-            Act::PipeStop => {
-                self.extra.suite.pipeline.running = false;
-                self.extra.suite.pipeline.active_step = None;
-                self.extra.suite.pipeline.current = None;
-                return self.toast(Toast::new("Orkestratör zinciri durduruldu."));
-            }
+            Act::PipeStop => return self.cancel_pipeline(),
             Act::PipeStart if !self.extra.suite.pipeline.running => {
                 let goal = self.extra.suite.pipeline.prompt.trim().to_owned();
                 if goal.is_empty() {
@@ -364,98 +382,21 @@ impl App {
                     step.failed = false;
                     step.tab = None;
                 }
-                return self.launch_pipeline_step(0, goal, self.automation_project(self.current()));
+                return self.start_graph(0, self.automation_project(self.current()));
             }
             _ => {}
         }
         Task::none()
     }
 
-    pub(super) fn launch_pipeline_step(
-        &mut self,
-        idx: usize,
-        input: String,
-        project: Project,
-    ) -> Task<Msg> {
-        let Some(step) = self.extra.suite.pipeline.steps.get(idx).cloned() else {
-            self.extra.suite.pipeline.running = false;
-            self.extra.suite.pipeline.active_step = None;
-            self.extra.suite.pipeline.current = None;
-            return self.toast(Toast::new("Orkestratör zinciri tamamlandı."));
-        };
-        let prompt = format!("{}\n\n{input}", step.instruction);
-        match self.start_run(project, step.conn, prompt) {
-            Ok((run, task)) => {
-                self.extra.suite.pipeline.running = true;
-                let tab = run.tab;
-                self.extra.suite.pipeline.current = Some(run);
-                if let Some(s) = self.extra.suite.pipeline.steps.get_mut(idx) {
-                    s.tab = Some(tab);
-                }
-                self.extra.suite.pipeline.active_step = Some(idx);
-                let note = format!(
-                    "Zincir {}/{}: {} ({}) başladı.",
-                    idx + 1,
-                    self.extra.suite.pipeline.steps.len(),
-                    step.role,
-                    short_name(step.conn)
-                );
-                Task::batch([task, self.toast(Toast::new(note))])
-            }
-            Err(why) => {
-                if let Some(s) = self.extra.suite.pipeline.steps.get_mut(idx) {
-                    s.failed = true;
-                }
-                self.extra.suite.pipeline.running = false;
-                self.extra.suite.pipeline.active_step = None;
-                self.extra.suite.pipeline.current = None;
-                self.toast(Toast::error(format!("Zincir adımı başlatılamadı: {why}")))
-            }
-        }
-    }
-
-    pub(super) fn pipeline_follows(&mut self) -> Task<Msg> {
-        if !self.extra.suite.pipeline.running {
-            return Task::none();
-        }
-        let Some(idx) = self.extra.suite.pipeline.active_step else {
-            return Task::none();
-        };
-        let Some(run) = &self.extra.suite.pipeline.current else {
-            return Task::none();
-        };
-        let Some(result) = self.run_result(run) else {
-            return Task::none();
-        };
-        let project = run.project.clone();
-        if let Some(s) = self.extra.suite.pipeline.steps.get_mut(idx) {
-            s.done = result.is_ok();
-            s.failed = result.is_err();
-        }
-        let answer = match result {
-            Ok(answer) => answer,
-            Err(why) => {
-                self.extra.suite.pipeline.running = false;
-                self.extra.suite.pipeline.active_step = None;
-                self.extra.suite.pipeline.current = None;
-                return self.toast(Toast::error(why));
-            }
-        };
-        let next_input = format!(
-            "Ana hedef:\n{}\n\nÖnceki adımın çıktısı:\n{}",
-            self.extra.suite.pipeline.prompt.trim(),
-            answer
-        );
-        self.launch_pipeline_step(idx + 1, next_input, project)
-    }
-
     pub(super) fn pipeline_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pipeline;
         let pro = &self.extra.suite.pro;
         let target = p
-            .current
-            .as_ref()
-            .map(|r| r.project.clone())
+            .flow
+            .target()
+            .filter(|_| p.running)
+            .cloned()
             .unwrap_or_else(|| self.automation_project(self.current()));
         let place = match &target.space {
             Some(space) => self
@@ -471,7 +412,7 @@ impl App {
             && check.project.as_ref() == Some(&target)
             && !check.command.trim().is_empty()
         {
-            check.max_retries.clamp(1, 5)
+            check.max_retries.unwrap_or(1).min(5)
         } else {
             0
         };
@@ -686,36 +627,6 @@ impl App {
         let input = field("Zincire verilecek hedef görev…", &p.prompt)
             .on_input(|s| Act::PipePrompt(s).into())
             .on_submit(Act::PipeStart.into());
-        let rows = p.steps.iter().enumerate().map(|(i, s)| {
-            let tone = if s.failed {
-                c.red
-            } else if s.done {
-                c.success
-            } else if p.active_step == Some(i) && p.running {
-                c.copper
-            } else {
-                c.muted
-            };
-            let go = s
-                .tab
-                .map(|id| press_small("Sohbete git", Look::Outline, Some(Msg::Focus(id))));
-            let line = row![
-                lamp(tone),
-                small(
-                    format!("{}. {} · {}", i + 1, s.role, short_name(s.conn)),
-                    c.fg
-                ),
-                space().width(Fill),
-                go
-            ]
-            .spacing(8)
-            .align_y(Center);
-            container(line)
-                .padding([8, 10])
-                .width(Fill)
-                .style(move |_| surface(c.sunken, c.line(), 8.))
-                .into()
-        });
         let action = if p.running {
             press("Durdur", Look::Danger, Some(Act::PipeStop.into()))
         } else {
@@ -738,11 +649,12 @@ impl App {
                     segmented(presets, c),
                     preview,
                     input,
-                    Column::with_children(rows).spacing(6)
+                    self.graph_editor(c)
                 ],
                 bar: row![
                     super::back_to_hub(),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
+                    p.running.then(||press("Adım sonunda dur",Look::Outline,Some(Act::Flow(Flow::Pause).into()))),
                     action
                 ],
                 width: 680.,
@@ -767,6 +679,10 @@ impl App {
         v.enabled = true;
     }
 
+    pub(super) fn verifying(&self) -> bool {
+        let v = &self.extra.suite.verify;
+        v.active.is_some() || !v.queue.is_empty()
+    }
     pub(super) fn verify_act(&mut self, act: Act) -> Task<Msg> {
         let project = self.automation_project(self.current());
         let v = &mut self.extra.suite.verify;
@@ -779,7 +695,7 @@ impl App {
                 v.last_ok = None;
                 v.last_output.clear();
             }
-            Act::VerifyRetries(n) => v.max_retries = n.min(5),
+            Act::VerifyRetries(n) if v.active.is_none() => v.max_retries = Some(n.min(5)),
             Act::VerifyToggle(on) => {
                 if on && v.active.is_some() {
                     return Task::none();
@@ -814,8 +730,23 @@ impl App {
                 let Some(check) = v.active.take() else {
                     return Task::none();
                 };
+                if v.ignore.take().as_ref() == Some(&check) {
+                    v.last_ok = None;
+                    return self.start_next_check();
+                }
+                let retries = v
+                    .attempts
+                    .get(&check.tab)
+                    .filter(|(turn, _)| *turn == check.turn)
+                    .map_or(0, |(_, n)| *n);
+                let record = match &res {
+                    Ok((passed, code, _)) if self.tabs.iter().any(|t| check.matches(self, t)) => {
+                        super::timeline::checked(&check, *passed, *code, retries)
+                    }
+                    _ => Task::none(),
+                };
                 let finished = self.finish_check(check, res);
-                return Task::batch([finished, self.start_next_check()]);
+                return Task::batch([record, finished, self.start_next_check()]);
             }
             _ => {}
         }
@@ -847,7 +778,7 @@ impl App {
             v.failed.remove(&run.tab);
             return self.toast(Toast::new("Otomatik doğrulama geçti."));
         }
-        let max = v.max_retries.clamp(1, 5);
+        let max = v.max_retries.unwrap_or(1).min(5);
         if !v.enabled || v.project.as_ref() != Some(&run.project) || attempts >= max {
             return self.toast(Toast::error(format!("Doğrulama başarısız (çıkış {code}).")));
         }
@@ -868,8 +799,8 @@ impl App {
         // Follow only the retry we dispatched, never a user's later message.
         let watched = suite
             .pipeline
-            .current
-            .iter_mut()
+            .flow
+            .live_runs()
             .chain(suite.sprint.current.iter_mut().map(|(_, _, run)| run))
             .chain(suite.pro.council_tabs.iter_mut());
         for tracked in watched.filter(|tracked| **tracked == run) {
@@ -899,6 +830,7 @@ impl App {
         let v = &mut self.extra.suite.verify;
         let cmd_line = v.command.trim().to_owned();
         v.active = Some(run);
+        v.evidence = flow::Evidence::default();
         v.sequence += 1;
         let sequence = v.sequence;
         if !allowed {
@@ -919,9 +851,11 @@ impl App {
                     v["ok"] == true,
                     v["code"].as_i64().unwrap_or(-1) as i32,
                     v["output"].as_str().unwrap_or_default().to_owned(),
+                    None,
                 ))
             },
             move |dir| {
+                let before = flow::stamp(&dir);
                 let plan = huddlemux_core::jobs::Plan::new(&dir, &format!("!{cmd_local}"))?;
                 let mut child = plan.command();
                 child
@@ -947,23 +881,31 @@ impl App {
                     .chars()
                     .rev()
                     .collect();
-                Ok((out.status.success(), out.status.code().unwrap_or(-1), tail))
+                let stamp = before.map(|before| (before, flow::stamp(&dir)));
+                Ok((
+                    out.status.success(),
+                    out.status.code().unwrap_or(-1),
+                    tail,
+                    stamp,
+                ))
             },
-            move |res| Act::VerifyDone(sequence, res).into(),
+            move |res| Act::Flow(Flow::Checked(sequence, res)).into(),
         )
     }
 
     pub(super) fn verify_card(&self, c: Ink) -> El<'_> {
         let v = &self.extra.suite.verify;
-        let retries = [1u8, 2, 3, 5].map(|n| {
+        let retries = [0u8, 1, 2, 3, 4, 5].map(|n| {
             (
                 match n {
+                    0 => "0",
+                    4 => "4",
                     1 => "1",
                     2 => "2",
                     3 => "3",
                     _ => "5",
                 },
-                v.max_retries.max(1) == n,
+                v.max_retries.unwrap_or(1) == n,
                 Act::VerifyRetries(n).into(),
             )
         });
@@ -973,6 +915,7 @@ impl App {
         let command = if here { v.command.as_str() } else { "" };
         let status = match (running, v.last_ok.filter(|_| here)) {
             (true, _) => Some(notice("info", c.copper, "Doğrulama çalışıyor…", c)),
+            (false, Some(true)) if v.evidence.before != v.evidence.current => None,
             (false, Some(true)) => Some(notice("check", c.success, "Son doğrulama geçti.", c)),
             (false, Some(false)) => Some(notice(
                 "warn",
@@ -1005,7 +948,8 @@ impl App {
                         segmented(retries, c)
                     ]
                     .align_y(Center),
-                    status
+                    status,
+                    (here && v.last_ok.is_some()).then(|| self.evidence_view(c))
                 ],
                 bar: row![
                     super::back_to_hub(),
@@ -1028,10 +972,14 @@ impl App {
     pub(super) fn sprint_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::SprintStop => {
-                self.extra.suite.sprint.running = false;
-                self.extra.suite.sprint.queue.clear();
-                self.extra.suite.sprint.current = None;
-                self.toast(Toast::new("Gece modu (Sprint) durduruldu."))
+                let sp = &mut self.extra.suite.sprint;
+                sp.queue.clear();
+                if let Some((_, _, run)) = sp.current.clone() {
+                    sp.stopping = true;
+                    return self.cancel_run(&run);
+                }
+                sp.running = false;
+                Task::none()
             }
             Act::SprintStart if !self.extra.suite.sprint.running => {
                 let todo = self.board_todo_items();
@@ -1042,6 +990,7 @@ impl App {
                 }
                 self.extra.suite.sprint.queue = todo;
                 self.extra.suite.sprint.report.clear();
+                self.extra.suite.sprint.stopping = false;
                 self.extra.suite.sprint.running = true;
                 self.extra.suite.sprint.current = None;
                 self.advance_sprint(
@@ -1096,13 +1045,16 @@ impl App {
         let Some((_, _, run)) = &self.extra.suite.sprint.current else {
             return Task::none();
         };
-        let Some(result) = self.run_result(run) else {
+        let Some(mut result) = self.run_result(run) else {
             return Task::none();
         };
         let sp = &mut self.extra.suite.sprint;
         let Some((entry, title, run)) = sp.current.take() else {
             return Task::none();
         };
+        if std::mem::take(&mut sp.stopping) {
+            result = Err("Gece modu (Sprint) durduruldu.".to_owned());
+        }
         match result {
             Ok(answer) => {
                 sp.report.push((title, true, cut(&answer, 140)));
@@ -1121,7 +1073,9 @@ impl App {
     pub(super) fn sprint_card(&self, c: Ink) -> El<'_> {
         let sp = &self.extra.suite.sprint;
         let todo_count = self.board_todo_items().len();
-        let status = if let Some((_, title, _)) = &sp.current {
+        let status = if sp.stopping {
+            crate::app::STOPPING.to_owned()
+        } else if let Some((_, title, _)) = &sp.current {
             format!("Şu an çalışıyor: {}", cut(title, 60))
         } else if sp.running {
             "Sıradaki görev hazırlanıyor…".into()
@@ -1307,7 +1261,7 @@ impl App {
 
     fn trusted_project_hook(&self, ok: bool) -> Option<String> {
         let key = self.profile_key();
-        if !huddlemux_core::workspace_meta::is_hook_trusted(&key) {
+        if !self.trusts_profile(&key) {
             return None;
         }
         let prof = self.extra.suite.profiles.get(&key)?;
@@ -1320,15 +1274,22 @@ impl App {
         (!cmd.is_empty()).then(|| cmd.to_owned())
     }
 
-    fn run_trusted_hook(&self, cmd_line: String) -> Task<Msg> {
+    pub(super) fn run_trusted_hook(&self, cmd_line: String) -> Task<Msg> {
         if !self.may_work() {
             return Task::none();
         }
+        let Some(p) = self.extra.suite.profiles.get(&self.profile_key()) else {
+            return Task::none();
+        };
+        let expected = p.encode();
         let cmd_local = cmd_line.clone();
         self.suite_bridge(
-            json!({"op":"verify","command":cmd_line}),
+            json!({"op":"profile-hook","command":cmd_line,"expected":expected}),
             |_| Ok(()),
             move |dir| {
+                if huddlemux_core::profile::ProjectProfile::load(&dir).encode() != expected {
+                    return Err("Profil değişti. Yenileyip tekrar onayla.".into());
+                }
                 let plan = huddlemux_core::jobs::Plan::new(&dir, &format!("!{cmd_local}"))?;
                 let mut child = plan.command();
                 child
@@ -1357,18 +1318,18 @@ mod tests {
     use huddlemux_core::profile::DecisionLog;
     use iced::widget::text_editor::Content;
 
-    fn app() -> App {
+    pub(super) fn app() -> App {
         let mut app = App::new().0;
         app.tab().chat.cwd = std::env::temp_dir();
         app
     }
 
-    fn finish(t: &mut Tab, result: Result<(), String>) {
+    pub(super) fn finish(t: &mut Tab, result: Result<(), String>) {
         t.apply_output(Output::Delta("Yanıt".into()));
         t.apply_output(Output::Done(Box::new(t.chat.clone()), result));
     }
 
-    fn pipeline(a: &mut App) {
+    pub(super) fn pipeline(a: &mut App) {
         let _ = a.suite_act(Act::PipePrompt("Sınama".into()));
         let _ = a.suite_act(Act::PipeStart);
         assert!(a.extra.suite.pipeline.running);

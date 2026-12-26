@@ -129,6 +129,8 @@ fn the_chosen_editor_stays_in_use() {
 fn a_copy_opens_only_where_it_cannot_start_anything() {
     for (name, what) in [
         ("rapor.md", Fate::Edited),
+        ("index.HTM", Fate::Edited),
+        ("index.html", Fate::Edited),
         ("Makefile", Fate::Edited),
         ("kur.ps1", Fate::Edited),
         ("rapor.PDF", Fate::Shown),
@@ -243,4 +245,39 @@ fn a_short_name_finds_its_file_when_there_is_only_one() {
     assert!(of("view.rs").unwrap_err().contains("birden çok"));
     assert!(of("yok.rs").unwrap_err().contains("bulunamadı"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn html_names_in_inline_code_are_clickable_in_both_cases() {
+    for name in ["ARAYUZ.html", "rapor.htm", "Özet.HTML", "Özet.HTM"] {
+        assert!(names_file(name), "{name}");
+    }
+}
+
+#[test]
+fn clicking_a_local_html_report_resolves_the_file_even_with_an_editor() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("İki sözcük.HTML");
+    std::fs::write(&file, "report").unwrap();
+    let mut a = app();
+    a.tab().chat.cwd = temp.path().to_owned();
+    for link in [
+        "İki%20sözcük.HTML#özet".to_owned(),
+        file.display().to_string(),
+    ] {
+        let task = a.update(Open::Link(link).into());
+        let messages = crate::testing::answers(task);
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Msg::Editor(Open::Reveal(p)) if *p == file))
+        );
+    }
+    a.tab().chat.cwd = PathBuf::new();
+    let task = a.update(Open::Link(file.display().to_string()).into());
+    assert!(
+        crate::testing::answers(task)
+            .iter()
+            .any(|m| matches!(m, Msg::Editor(Open::Reveal(p)) if *p == file))
+    );
 }

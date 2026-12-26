@@ -154,6 +154,7 @@ fn boot(
     #[cfg(not(feature = "visual-test"))]
     let real = true;
     if real {
+        huddlemux_core::git::snapshot::history::maintain();
         app.alerts.allow()
     }
     (app, task)

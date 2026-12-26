@@ -208,3 +208,96 @@ fn a_path_of_this_computer_and_an_older_ortak_are_not_asked() {
     }
     assert!(sees(&a, "(0.13.0) dosya gönderemiyor"));
 }
+
+#[test]
+fn only_clicked_html_reports_are_downloads_and_cancelled_ones_are_ignored() {
+    let f = Folder::new("report-click");
+    let mut a = f.far();
+    let _ = a.update(click("ARAYUZ.html"));
+    let fetch = a.ssh.fetching.as_ref().unwrap();
+    assert_eq!(fetch.target, Target::Download);
+    let number = fetch.number;
+    let _ = a.update(Open::File("ARAYUZ.html".into(), None).into());
+    let explicit = a.ssh.fetching.as_ref().unwrap();
+    assert_ne!(number, explicit.number);
+    assert_eq!(explicit.target, Target::Open(None));
+    let late = a.update(message(Ui::Fetched(number, Ok(f.0.join("ARAYUZ.html")))));
+    assert!(told(&mut a, late).is_empty());
+    for (link, target) in [
+        ("file:///tmp/rapor%20dosyası.HTM", Target::Download),
+        ("rapor.html#özet", Target::Download),
+        ("index.html#L42", Target::Open(Some(42))),
+        ("index.htm:3", Target::Open(Some(3))),
+        ("A.html.txt", Target::Open(None)),
+        ("dosya.md", Target::Open(None)),
+    ] {
+        let _ = a.update(click(link));
+        assert_eq!(a.ssh.fetching.as_ref().unwrap().target, target, "{link}");
+    }
+}
+
+#[test]
+fn identical_names_in_two_ssh_chats_can_mean_different_reports() {
+    let f = Folder::new("report-chat");
+    let mut a = f.far();
+    a.tab().ssh.as_mut().unwrap().key = 7;
+    let _ = a.update(click("report.html"));
+    let first = a.ssh.fetching.as_ref().unwrap().number;
+    let _ = a.update(click("report.html"));
+    assert_eq!(a.ssh.fetching.as_ref().unwrap().number, first);
+    a.tab().ssh.as_mut().unwrap().key = 8;
+    let _ = a.update(click("report.html"));
+    let second = a.ssh.fetching.as_ref().unwrap().number;
+    assert_ne!(second, first);
+    let _ = a.update(message(Ui::Fetched(second, Ok(f.0.join("report.html")))));
+    assert!(sees(&a, "İndirilenler klasörüne kaydediliyor…"));
+    assert!(!sees(&a, "Durdur"));
+}
+
+#[test]
+fn downloads_keep_both_copies_and_are_independent_of_cache_cleanup() {
+    let f = Folder::new("report-keep");
+    let folder = f.0.join("Downloads");
+    let cache = f.0.join("cache");
+    let name = "Özet dosyası.HTML";
+    let bytes = vec![b'a'; 900_000];
+    f.write(name, &bytes);
+    let a = f.far();
+    let source = bring(&pipe(&a), ("proje", 0), name, &cache, &Way::default()).unwrap();
+    let first = save_report(&source, &folder).unwrap();
+    assert_eq!(first, folder.join(name));
+    let second = save_report(&source, &folder).unwrap();
+    assert_eq!(second, folder.join("Özet dosyası (1).HTML"));
+    let third = save_report(&source, &folder).unwrap();
+    assert_eq!(third, folder.join("Özet dosyası (2).HTML"));
+    shrink(&cache, 0);
+    for p in [first, second, third] {
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        #[cfg(windows)]
+        assert!(
+            fs::read_to_string(format!("{}:Zone.Identifier", p.display()))
+                .unwrap()
+                .contains("ZoneId=3")
+        );
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+}
+
+#[test]
+fn a_failed_export_leaves_existing_downloads_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Downloads");
+    fs::write(&folder, b"existing").unwrap();
+    let page = dir.path().join("report.html");
+    fs::write(&page, b"page").unwrap();
+    assert!(save_report(&page, &folder).is_err());
+    assert_eq!(fs::read(&folder).unwrap(), b"existing");
+    for bad in ["page.html.exe", "file.url", "page.htm.", "report:zone.html"] {
+        assert_eq!(
+            save_report(&dir.path().join(bad), dir.path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}

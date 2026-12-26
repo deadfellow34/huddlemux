@@ -40,6 +40,21 @@ impl App {
         conn: Connection,
         text: String,
     ) -> Result<(u64, Task<Msg>), String> {
+        self.begins_configured((dir, far), conn, text, None, None)
+    }
+
+    /// Apply any explicit step settings to the new tab before the first message.
+    pub(crate) fn begins_configured(
+        &mut self,
+        (dir, far): (&str, Option<&str>),
+        conn: Connection,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(u64, Task<Msg>), String> {
+        for value in model.iter().chain(effort.iter()) {
+            huddlemux_core::chat::validate(value)?;
+        }
         let dir = PathBuf::from(dir);
         if far.is_none() && !dir.is_dir() {
             return Err("Klasör yerinde yok.".into());
@@ -63,6 +78,13 @@ impl App {
                     t.worker = Some(idle)
                 }
             }
+        }
+        if model.is_some() || effort.is_some() {
+            self.tabs
+                .last_mut()
+                .expect("new job tab")
+                .chat
+                .select(model, effort)?;
         }
         let open = std::mem::replace(&mut self.active, self.tabs.len() - 1);
         self.behind = true;

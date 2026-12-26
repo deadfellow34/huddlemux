@@ -58,6 +58,140 @@ fn told(a: &mut App, real: Option<Mode>) {
 }
 
 #[test]
+fn full_access_mid_turn_answers_pending_and_new_tools_until_revoked() {
+    for (conn, action) in [(Connection::Codex, "Komut"), (Connection::Claude, "Bash")] {
+        let (mut a, asked) = app(conn);
+        assert_eq!(send(&mut a, &asked, "test").mode, Mode::Provider);
+        let (worker, given) = Handle::asking(4);
+        a.tab().worker = Some(worker);
+        let (id, turn) = (a.current().id, a.current().turn);
+        let request = |key| {
+            Output::Ask(Request::new(
+                id,
+                turn,
+                key,
+                action.into(),
+                r#"{"command":"ls"}"#.into(),
+            ))
+        };
+        emit(&mut a, request(1));
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        let _ = a.update(Act::Full(false).into());
+        assert!(given.try_recv().is_err());
+        assert_eq!(a.current().pending.len(), 1);
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        let _ = a.update(Act::Full(true).into());
+        assert_eq!(given.try_recv(), Ok((turn, 1, Answer::Allow)));
+        emit(&mut a, request(2));
+        assert_eq!(given.try_recv(), Ok((turn, 2, Answer::Allow)));
+        assert!(a.current().pending.is_empty());
+        assert_eq!(
+            a.current().open_attempt().unwrap().status,
+            crate::turn::Phase::Running
+        );
+        let _ = a.update(Act::Pick(Mode::Provider).into());
+        emit(&mut a, request(3));
+        assert!(given.try_recv().is_err());
+        assert_eq!(a.current().pending[0].key, 3);
+    }
+}
+
+#[test]
+fn full_access_mid_turn_is_limited_to_this_turn_and_ordinary_permissions() {
+    use huddlemux_core::stream::{Ask, Question};
+    let (mut a, asked) = app(Connection::Codex);
+    send(&mut a, &asked, "test");
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    let _ = a.update(Act::Full(true).into());
+    let t = a.tab();
+    let mut r = Request::new(t.id, t.turn, 8, "Komut".into(), "ls".into());
+    assert!(t.grants_tool(&r));
+    r.ask.lasting = true;
+    assert!(!t.grants_tool(&r));
+    r.ask.lasting = false;
+    r.limit = Some(std::time::Duration::ZERO);
+    assert!(!t.grants_tool(&r));
+    r.limit = None;
+    r.turn += 1;
+    assert!(!t.grants_tool(&r));
+    r.turn = t.turn;
+    r.id += 1;
+    assert!(!t.grants_tool(&r));
+    r.id = t.id;
+    t.cancelled = true;
+    assert!(!t.grants_tool(&r));
+    t.cancelled = false;
+    for other in [
+        Ask::new("MCP aracı", "external"),
+        Ask::new("Komut", ""),
+        Ask::with_plan("Komut", "Plan"),
+        Ask::with_questions(
+            "Komut",
+            vec![Question {
+                free: true,
+                ..Question::new("q", "Proje", "Hangi proje?")
+            }],
+        ),
+    ] {
+        assert!(!t.grants_tool(&Request::of(t.id, t.turn, 9, other, None)));
+    }
+    assert!(t.grants_tool(&r));
+    end(&mut a);
+    assert_eq!(send(&mut a, &asked, "iki").mode, Mode::Full);
+    told(&mut a, Some(Mode::Ask));
+    r.turn = a.current().turn;
+    emit(&mut a, Output::Ask(r));
+    assert_eq!(a.current().pending.len(), 1);
+}
+
+#[test]
+fn full_access_mid_turn_leaves_a_running_plan_alone() {
+    for conn in [Connection::Codex, Connection::Claude] {
+        let (mut a, asked) = app(conn);
+        let _ = a.update(Act::Plan.into());
+        assert!(send(&mut a, &asked, "planla").plan);
+        let _ = a.update(Act::Plan.into());
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        let _ = a.update(Act::Full(true).into());
+        assert!(!a.current().upgraded());
+        end(&mut a);
+        let next = send(&mut a, &asked, "uygula");
+        assert_eq!((next.mode, next.plan), (Mode::Full, false));
+    }
+}
+
+#[test]
+fn full_access_mid_turn_answers_an_ssh_token_once() {
+    for pending in [true, false] {
+        let (mut a, _) = App::new();
+        a.ssh_saved();
+        a.far("Ofis", "/srv/proje".into());
+        let asked = a.far_hears();
+        a.ssh_offers(&["codex"]);
+        a.tab().chat.connection = Connection::Codex;
+        a.tab().busy = true;
+        a.tab().ssh.as_mut().unwrap().key = 7;
+        if pending {
+            let _ = a.far_asks();
+            assert_eq!(a.current().pending.len(), 1);
+        }
+        let _ = a.update(Act::Pick(Mode::Full).into());
+        let _ = crate::testing::answers(a.update(Act::Full(true).into()));
+        for _ in 0..2 {
+            let _ = crate::testing::answers(a.far_asks());
+        }
+        assert!(a.current().pending.is_empty());
+        let sent = asked.lock().unwrap();
+        let replies: Vec<_> = sent.iter().filter(|v| v["op"] == "answer").collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["token"], "a".repeat(24));
+        assert_eq!(replies[0]["key"], 7);
+        assert_eq!(replies[0]["allow"], true);
+        assert_ne!(replies[0]["session"], true);
+    }
+}
+
+#[test]
 fn a_message_goes_with_the_mode_of_this_window_and_a_turn_brings_back_none() {
     for conn in [Connection::Codex, Connection::Claude] {
         let (mut a, asked) = app(conn);

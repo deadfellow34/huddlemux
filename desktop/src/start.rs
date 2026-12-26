@@ -11,7 +11,7 @@ use crate::{
     palette::{Level, Move, Sign},
     sidebar::order::{above, folder_name, when},
     theme::{Ink, RADIUS, control, weight},
-    view::{El, glyph, short_name, small},
+    view::{El, glyph, short_name},
 };
 use huddlemux_core::{chat::Chat, connection::Connection, mode::Mode, time};
 use iced::{
@@ -30,7 +30,9 @@ const SMALL: f32 = 21.;
 const LINE: f32 = 40.;
 /// Height of an assistant and of a row below the message box.
 const PILL: f32 = 32.;
+const GROUP_PAD: f32 = 3.;
 const ROW: f32 = 36.;
+const WAY_GAP: f32 = 4.;
 /// Between the parts, and to the edges of the page.
 const GAP: f32 = 12.;
 /// What stands over and under the message box begins with its words.
@@ -48,7 +50,9 @@ const NAME: f32 = 130.;
 const REST: &str = "projesinde ne yapalım?";
 /// The same without a project.
 const FREE: &str = "sohbette ne yapalım?";
-const ARROW: f32 = 18. + 6. + 8. + 1.;
+const TITLE_GAP: f32 = 10.;
+const ARROW: f32 = 18. + 6. + 2. * 8. + TITLE_GAP;
+const PROJECT_ICON: f32 = 18. + 6.;
 
 /// A row below the message box.
 #[derive(Clone, Debug)]
@@ -256,7 +260,7 @@ impl App {
     /// how many rows fit below. The parts stand in the middle together.
     fn halves(&self) -> (f32, f32, usize) {
         let pills = if self.names_partners() {
-            PILL + GAP
+            PILL + 2. * GROUP_PAD + GAP
         } else {
             0.
         };
@@ -268,10 +272,11 @@ impl App {
         } else {
             WAYS
         };
-        let fits = ((free - 3. * GAP) / ROW).max(0.) as usize;
+        // A row includes its gap to the next. There is no gap after the last one.
+        let fits = ((free - 3. * GAP + WAY_GAP) / ROW).max(0.) as usize;
         let rows = most.min(fits);
         let list = if rows > 0 {
-            GAP + rows as f32 * ROW
+            GAP + rows as f32 * ROW - WAY_GAP
         } else {
             0.
         };
@@ -302,9 +307,21 @@ impl App {
             true => FREE,
             false => REST,
         };
-        let needs = |size| measure(&project, size, font) + measure(rest, size, font) + ARROW;
-        let small = width < 560. || self.height < 600. || needs(LARGE) > width - 2. * INSET;
-        let size = if small { SMALL } else { LARGE };
+        let needs = |size| {
+            let label = if t.free() {
+                measure(&project, size, font)
+            } else {
+                crate::fit::measure_raw(&project, size, font)
+            };
+            let question = measure(rest, size, font);
+            (label + question + ARROW, question)
+        };
+        let roomy = width - 2. * INSET;
+        let large = (width >= 560. && self.height >= 600.).then(|| needs(LARGE));
+        let (size, (needed, question)) = match large {
+            Some(pair) if pair.0 <= roomy => (LARGE, pair),
+            _ => (SMALL, needs(SMALL)),
+        };
         let words = |words| {
             text(words)
                 .size(size)
@@ -325,13 +342,33 @@ impl App {
         } else {
             Move::Open(Level::Projects, String::new()).into()
         };
-        let name = crate::fit::own(project).size(size).font(font).color(c.fg);
-        let face = row![name, glyph("down", c.muted, 18.)]
+        let name = if t.free() {
+            crate::fit::own(project)
+        } else {
+            crate::fit::raw(project)
+        };
+        let name = name.size(size).font(font).color(c.fg);
+        // Drop the icon first when space is tight, keeping the project readable.
+        let sign = (needed + PROJECT_ICON <= roomy && !t.free()).then(|| {
+            glyph(
+                if t.ssh.is_some() { "server" } else { "folder" },
+                c.copper,
+                18.,
+            )
+        });
+        let face = row![sign, name, glyph("down", c.muted, 18.)]
             .spacing(6)
             .align_y(Center);
         let face = button(face)
             .padding([3, 8])
-            .style(|t, s| control(t, s, false))
+            .style(move |theme, status| {
+                let mut style = control(theme, status, false);
+                if status == button::Status::Active {
+                    style.background = Some(c.layer.into());
+                }
+                style.border = style.border.width(1).color(c.edge);
+                style
+            })
             .on_press(msg.clone());
         let hint = if t.ssh.is_some() {
             let link = self.ssh_link();
@@ -344,14 +381,14 @@ impl App {
         let hint = format!("{hint}\nBaşka bir proje seç");
         let face = tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom);
         // The name gives way, not the question.
-        let room = width - 2. * INSET - measure(rest, size, font);
+        let room = roomy - TITLE_GAP - question;
         let pad = Padding::ZERO.left(INSET - 8.);
         if room < NAME {
             let below = container(words(rest)).padding(Padding::ZERO.left(8));
             return column![face, below].spacing(2).padding(pad).into();
         }
         let line = row![container(face).max_width(room), words(rest)]
-            .spacing(1)
+            .spacing(TITLE_GAP)
             .align_y(Center);
         line.height(LINE).padding(pad).into()
     }
@@ -361,7 +398,7 @@ impl App {
         let font = weight(Weight::Medium);
         let wide = |c: &Connection| measure(name(*c), 13., font) + 45.;
         let roomy = all.iter().map(wide).sum::<f32>() <= width - 2. * INSET;
-        let mut line = Row::new().spacing(4);
+        let mut line = Row::new().spacing(3);
         for &conn in all {
             let on = conn == chosen;
             let tone = c.provider(conn.provider());
@@ -384,8 +421,13 @@ impl App {
                     if !on {
                         return control(theme, status, false);
                     }
+                    let alpha = match status {
+                        button::Status::Hovered => 0.20,
+                        button::Status::Pressed => 0.25,
+                        _ => 0.13,
+                    };
                     button::Style {
-                        background: Some(tone.scale_alpha(0.13).into()),
+                        background: Some(tone.scale_alpha(alpha).into()),
                         border: Border::default()
                             .rounded(RADIUS)
                             .width(1)
@@ -401,42 +443,102 @@ impl App {
                 tip(face, name(conn), tooltip::Position::Bottom)
             })
         }
-        container(line)
-            .padding(Padding::ZERO.left(INSET - INNER))
+        let group = container(line)
+            .padding(GROUP_PAD)
+            .style(move |_| crate::theme::surface(c.sunken, c.edge, RADIUS + GROUP_PAD));
+        container(group)
+            .padding(Padding::ZERO.left(INSET - INNER - GROUP_PAD))
             .into()
     }
     /// The rows below the message box.
     pub(crate) fn start_ways(&self, width: f32, c: Ink) -> El<'_> {
         let (_, under, rows) = self.halves();
-        let mut list = Column::new().width(width).padding(Padding::ZERO.top(GAP));
+        let mut list = Column::new()
+            .width(width)
+            .spacing(WAY_GAP)
+            .padding(Padding::ZERO.top(GAP));
         let ways = self.ways();
         // Without any project to choose, one is opened first of all.
         if ways.len() == 1 && self.current().homeless() {
             let open = press("Proje klasörü aç", Look::Primary, Some(Msg::Choose));
-            let pad = Padding::from([0, INSET as u16]).bottom(6);
-            list = list.push(container(open).padding(pad))
+            list = list.push(open)
         }
         // The last of the projects leads to all others.
         let rest = ways.len().saturating_sub(rows);
         let skip = if self.current().homeless() { rest } else { 0 };
+        // Project and history links take a full row. Short prompts can share
+        // one, wrapping in keyboard order when space runs out.
+        let group = |prompts| {
+            Row::with_children(prompts)
+                .spacing(8)
+                .wrap()
+                .vertical_spacing(WAY_GAP)
+        };
+        let mut prompts = Vec::new();
         for way in ways.into_iter().skip(skip).take(rows) {
             let sign = match way.sign {
                 Sign::Mark(provider) => mark(provider, 16., c),
                 Sign::Icon(name) => glyph(name, c.muted, 16.),
                 Sign::Theme(_) => continue,
             };
-            let note = small(way.note, way.tone.unwrap_or(c.muted));
-            let body = row![sign, fit(way.title).color(c.fg).width(Fill), note]
-                .spacing(11)
-                .align_y(Center)
-                .height(Fill);
+            let prompt = matches!(way.go, Msg::Write(_));
+            let compact = prompt && way.note.is_empty();
+            let title = if matches!(way.sign, Sign::Mark(_) | Sign::Icon("folder")) {
+                crate::fit::raw(way.title)
+            } else {
+                fit(way.title)
+            };
+            let title = title.size(13.5).font(weight(Weight::Medium)).color(c.fg);
+            let length = if compact { iced::Length::Shrink } else { Fill };
+            let note = (!way.note.is_empty()).then(|| {
+                container(
+                    fit(way.note.clone())
+                        .size(12.)
+                        .color(way.tone.unwrap_or(c.muted)),
+                )
+                .max_width(width * 0.4)
+            });
+            let body = row![
+                sign,
+                title.width(length),
+                note,
+                (!prompt).then(|| glyph("next", c.muted, 13.))
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .height(Fill);
             let face = button(body)
-                .width(Fill)
-                .height(ROW)
-                .padding([0, INSET as u16])
-                .style(|t, s| control(t, s, false))
+                .width(length)
+                .height(ROW - WAY_GAP)
+                .padding([0, 12])
+                .style(move |_, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(if hot { c.active } else { c.bg }.into()),
+                        border: Border::default()
+                            .width(1)
+                            .rounded(if compact { 16. } else { 10. })
+                            .color(if hot { c.strong } else { c.edge }),
+                        ..Default::default()
+                    }
+                })
                 .on_press(way.go.clone());
-            list = list.push(focusable(face.into(), way.go))
+            let face = focusable(face.into(), way.go);
+            if compact {
+                prompts.push(face);
+            } else {
+                if !prompts.is_empty() {
+                    list = list.push(group(std::mem::take(&mut prompts)));
+                }
+                list = list.push(if way.note.is_empty() {
+                    face
+                } else {
+                    tip(face, way.note, tooltip::Position::Bottom)
+                });
+            }
+        }
+        if !prompts.is_empty() {
+            list = list.push(group(prompts));
         }
         container(container(list).center_x(Fill))
             .height(FillPortion(under as u16))

@@ -74,6 +74,44 @@ fn a_press_with_a_held_key_chooses_chats() {
 }
 
 #[test]
+fn overlapping_ranges_stay_unique_and_follow_the_project_filter() {
+    let mut a = app(&CHATS);
+    let pick = |a: &mut App, i: usize, range| {
+        let key = a.library.rows[i].key.clone();
+        a.pick_chat(key, range);
+    };
+    pick(&mut a, 3, false);
+    pick(&mut a, 0, true);
+    pick(&mut a, 1, true);
+    assert_eq!(chosen(&a), ["a", "b", "c", "d"]);
+    a.prefs.scope = Some("/isler/kargo".into());
+    a.arrange();
+    assert_eq!(chosen(&a), ["a", "c"]);
+    // The previous anchor left the list. Shift now toggles just this row.
+    pick(&mut a, 2, true);
+    assert_eq!(chosen(&a), ["a"]);
+}
+
+#[test]
+fn a_group_scrolled_past_its_header_still_names_the_assistant() {
+    let ids: Vec<_> = (0..90).map(|i| format!("chat-{i}")).collect();
+    let chats: Vec<_> = ids.iter().map(|s| (s.as_str(), "kargo", 0)).collect();
+    let mut a = app(&chats);
+    a.prefs.grouped = true;
+    a.whole.push("/isler/kargo".into());
+    a.arrange();
+    a.archive_offset = 1800.;
+    let labels = Window::new().read(a.recent(a.ink()));
+    assert!(labels.iter().any(|s| s.starts_with("Sohbet chat-")));
+    assert!(!labels.iter().any(|s| s == "kargo"));
+    assert!(
+        labels
+            .iter()
+            .any(|s| s == crate::view::short_name(Connection::Codex))
+    );
+}
+
+#[test]
 fn chosen_chats_are_put_away_together_and_come_back_together() {
     let mut a = app(&CHATS);
     press(&mut a, Modifiers::COMMAND, "Sohbet b");
@@ -130,6 +168,53 @@ fn the_list_stands_by_project_when_the_user_wants_it() {
     // A list of one project has nothing to group.
     let _ = a.update(Msg::Only(Some("/isler/rapor".into())));
     assert!(!a.rows.iter().any(|r| matches!(r, ArchiveRow::Project(_))));
+}
+
+#[test]
+fn the_narrowest_sidebar_keeps_the_folder_button_beside_a_long_name() {
+    use iced::{Event, Point, mouse};
+    let long = "çalışma-alanı-".repeat(12);
+    let mut a = app(&[("a", &long, 0)]);
+    a.prefs.left = 216.;
+    let mut w = Window::new();
+    let y = w.spot(&a, "Tüm projeler").unwrap().center().y;
+    a.prefs.scope = Some(PathBuf::from("/isler").join(&long));
+    a.arrange();
+    let at = Point::new(a.prefs.left - 30., y);
+    let mut click = |button| {
+        let event = Event::Mouse(button);
+        w.send(&a, &event, mouse::Cursor::Available(at))
+    };
+    click(mouse::Event::ButtonPressed(mouse::Button::Left));
+    assert!(
+        click(mouse::Event::ButtonReleased(mouse::Button::Left))
+            .iter()
+            .any(|msg| matches!(msg, Msg::Choose))
+    );
+}
+
+#[test]
+fn the_current_chat_stays_aligned_and_status_clicks_open_the_chat() {
+    use iced::{Event, Point, mouse};
+    let mut a = app(&[("a", "kargo", 0), ("b", "rapor", 0)]);
+    a.prefs.left = 216.;
+    let mut w = Window::new();
+    let current = w.spot(&a, "Sohbet a").unwrap();
+    let other = w.spot(&a, "Sohbet b").unwrap();
+    assert_eq!(current.x, other.x);
+    assert_eq!(current.width, other.width);
+    assert!((other.y - current.y - crate::layout::CARD).abs() < 1.);
+    // The right end of the second line is below the hover controls.
+    let at = Point::new(a.prefs.left - 42., other.y + 29.);
+    let mut messages = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved { position: at },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        messages.extend(w.send(&a, &Event::Mouse(event), mouse::Cursor::Available(at)));
+    }
+    assert!(messages.iter().any(|m| matches!(m, Msg::Open(1))));
 }
 
 #[test]

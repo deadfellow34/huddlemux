@@ -54,6 +54,7 @@ impl ProjectProfile {
     pub fn parse(text: &str) -> Self {
         let mut p = Self {
             present: true,
+            verify_retries: 1,
             ..Self::default()
         };
         for raw in text.lines() {
@@ -161,7 +162,7 @@ impl ProjectProfile {
             effort: clean(v["effort"].text()),
             mode: clean(v["mode"].text()),
             verify: clean(v["verify"].text()),
-            verify_retries: v["verify_retries"].number::<u64>().unwrap_or(0).min(5) as u8,
+            verify_retries: v["verify_retries"].number::<u64>().unwrap_or(1).min(5) as u8,
             allow: list("allow"),
             deny: list("deny"),
             on_turn_done: clean(v["on_turn_done"].text()),

@@ -443,6 +443,56 @@ fn cached_shelves_are_shared_until_a_row_changes() {
 }
 
 #[test]
+fn cached_order_follows_changed_pins_notes_and_folded_archive() {
+    let mut a = full();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = |id: &str| note_key(&space, Connection::Claude, id).unwrap();
+    let first = |a: &App| {
+        let seen = lines(a);
+        let i = seen.iter().position(|s| s == "Sabitlenenler").unwrap();
+        seen[i + 1].clone()
+    };
+    a.prefs.pinned = vec![key("p2")];
+    assert_eq!(first(&a), "Sohbet p2");
+    a.ready = false;
+    let initial = a.shelves();
+    a.ready = true;
+    let snapshot = a.shelves();
+    assert!(!Arc::ptr_eq(&initial, &snapshot));
+    a.archive_offset = 5.;
+    let _ = lines(&a);
+    assert!(Arc::ptr_eq(&snapshot, &a.shelves()));
+    a.prefs.pinned[0] = key("p1");
+    assert_eq!(first(&a), "Sohbet p1");
+    let mut file = a.notes.clone();
+    file.file(&key("k1"), "İncele", 3);
+    file.rename(&key("k1"), "Bugünkü görev");
+    let turn = a.notes.turn();
+    assert!(a.notes.follow(file, turn));
+    let seen = lines(&a);
+    let at = seen.iter().position(|s| s == "İncele").unwrap();
+    assert_eq!(seen[at + 1], "Bugünkü görev");
+    a.notes.put_away(&key("k1"), Some(time::now()));
+    assert!(!lines(&a).iter().any(|s| s == "Bugünkü görev"));
+    a.shelf = true;
+    assert!(lines(&a).iter().any(|s| s == "Bugünkü görev"));
+}
+
+#[test]
+fn the_cached_folder_changes_with_the_remote_label_before_a_refresh() {
+    let mut a = full();
+    let _heard = marks_at(&mut a);
+    let space = &a.current().ssh.as_ref().unwrap().space;
+    let key = note_key(space, Connection::Claude, "p1").unwrap();
+    let before = a.shelves();
+    let _ = a.label_there(&key, 1, "Sonra");
+    assert!(!Arc::ptr_eq(&before, &a.shelves()));
+    assert!(lines(&a).iter().any(|s| s == "Sonra"));
+    let _ = a.label_there(&key, 0, "");
+    assert!(!lines(&a).iter().any(|s| s == "Sonra"));
+}
+
+#[test]
 fn remote_marks_follow_the_first_matching_session_after_a_refresh() {
     let mut a = app();
     let space = a.current().ssh.as_ref().unwrap().space.clone();

@@ -10,6 +10,7 @@ use crate::{
     paths, platform,
     shortcuts::{Do, spelled},
     sidebar::act::Act,
+    ssh::fetch::Target,
     theme::{Ink, control, surface, weight},
     toast::Toast,
     view::{El, glyph, icon, line, small},
@@ -72,6 +73,8 @@ pub enum Open {
     File(String, Option<u32>),
     /// What an answer links to: a file of the project, or something else.
     Link(String),
+    /// A report clicked in a chat, or its completed local download.
+    Reveal(PathBuf),
     /// A file on this computer that Ortak has found itself.
     Own(PathBuf),
     /// What became of a file outside of the project.
@@ -213,6 +216,9 @@ fn ends(path: &Path, with: &[&str]) -> bool {
     let ending = path.extension().and_then(|e| e.to_str());
     ending.is_some_and(|e| with.contains(&&*e.to_ascii_lowercase()))
 }
+fn html(path: &str) -> bool {
+    ends(Path::new(path), &["html", "htm"])
+}
 /// "~" stands for the folder of the user.
 fn whole(path: &str) -> Result<PathBuf, String> {
     Ok(match path.strip_prefix('~') {
@@ -305,8 +311,8 @@ fn show(editor: Option<&Editor>, path: &Path, line: Option<u32>) -> Result<There
 /// Endings of names that are files also without a folder in front.
 const KNOWN: &[&str] = &[
     "bat", "c", "cc", "cfg", "conf", "cpp", "cs", "css", "csv", "dart", "ex", "exs", "go",
-    "gradle", "h", "hpp", "html", "ini", "java", "js", "json", "jsx", "kt", "less", "lock", "lua",
-    "m", "md", "mjs", "php", "proto", "ps1", "py", "rb", "rs", "sass", "scss", "sh", "sql",
+    "gradle", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsx", "kt", "less", "lock",
+    "lua", "m", "md", "mjs", "php", "proto", "ps1", "py", "rb", "rs", "sass", "scss", "sh", "sql",
     "svelte", "svg", "swift", "toml", "ts", "tsx", "txt", "vue", "xml", "yaml", "yml", "zig",
 ];
 /// These are texts too, but no names that stand in a sentence by themselves.
@@ -328,7 +334,8 @@ pub fn names_file(code: &str) -> bool {
     let folder = path.len() > name.len() && !path.starts_with("//");
     // `a.b.c` is more likely a field than a file of C.
     let field = end.len() == 1 && stem.contains('.');
-    let known = !stem.is_empty() && !field && (line.is_some() || KNOWN.contains(&end));
+    let known =
+        !stem.is_empty() && !field && (line.is_some() || KNOWN.contains(&end) || html(name));
     ending && !path.contains(':') && (folder || known)
 }
 /// Answers often leave out the first folders. The file they mean, if there is
@@ -347,6 +354,17 @@ fn find(root: &Path, name: &str) -> Result<PathBuf, String> {
             "{name} adında birden çok dosya var: {first}, {second}."
         )),
         _ => Err(format!("{name} projede bulunamadı.")),
+    }
+}
+/// Resolve a local report without opening its HTML in a browser or text editor.
+fn report_path(project: Option<&Chat>, name: &str) -> Result<PathBuf, String> {
+    match project {
+        Some(chat) => find(&chat.cwd, name).or_else(|why| {
+            log_of(chat)
+                .and_then(|log| named::find(&log, name))
+                .ok_or(why)
+        }),
+        None => whole(name),
     }
 }
 /// Runs on a worker. A folder is shown, a file is opened in the editor.
@@ -447,19 +465,54 @@ impl App {
                     Some(l) => l.dir.clone(),
                     None => self.current().chat.cwd.display().to_string(),
                 };
-                if let Some((path, line)) = file_of(&link, &dir).filter(|_| !dir.is_empty()) {
-                    return match self.fetches() {
-                        true => self.fetch(path, line),
-                        false => self.launch(Some((path, line))),
-                    };
-                }
-                let Some((path, line)) = elsewhere(&link) else {
+                let project = file_of(&link, &dir).filter(|_| !dir.is_empty());
+                let inside = project.is_some();
+                let Some((path, line)) = project.or_else(|| elsewhere(&link)) else {
                     return self.update(Msg::CopyLink(link));
                 };
-                match self.fetches() && self.far_name(&path).is_some() {
-                    true => self.fetch(path, line),
-                    false => self.visit(path, line),
+                let remote = inside || self.far_name(&path).is_some();
+                // A line number indicates source navigation. The explicit
+                // editor command (Open::File) also keeps its usual behavior.
+                if line.is_none() && html(&path) {
+                    if remote && self.current().ssh.is_some() {
+                        return if self.fetches() {
+                            self.fetch(path, Target::Download)
+                        } else {
+                            self.toast(Toast::error(self.far_behind()))
+                        };
+                    }
+                    let chat = inside.then(|| self.current().chat.clone());
+                    return blocking(
+                        move || report_path(chat.as_ref(), &path),
+                        |found| match found {
+                            Ok(path) => Open::Reveal(path).into(),
+                            Err(why) => Msg::Say(Toast::error(why)),
+                        },
+                    );
                 }
+                if remote && self.fetches() {
+                    self.fetch(path, Target::Open(line))
+                } else if inside {
+                    self.launch(Some((path, line)))
+                } else {
+                    self.visit(path, line)
+                }
+            }
+            Open::Reveal(path) => {
+                let name = path.display().to_string();
+                blocking(
+                    move || {
+                        if !path.is_absolute() || !path.exists() {
+                            return Ok(There::Missing);
+                        }
+                        platform::point_at(&path)?;
+                        Ok(There::Shown)
+                    },
+                    move |shown| match shown {
+                        Ok(There::Shown) => Msg::Seen,
+                        other => Open::There(name.clone(), other).into(),
+                    },
+                )
             }
             Open::Own(path) => self.visit(path.display().to_string(), None),
             Open::There(path, there) => {
@@ -560,7 +613,9 @@ impl App {
                 return blocking(move || platform::open_target(link.into()), done);
             }
             let words = match (file, editor) {
-                (Some((path, line)), _) if self.fetches() => return self.fetch(path, line),
+                (Some((path, line)), _) if self.fetches() => {
+                    return self.fetch(path, Target::Open(line));
+                }
                 (Some(_), _) => self.far_behind(),
                 (None, Some(e)) => format!("{} uzak projeyi bağlantıyla açamıyor.", e.name),
                 (None, None) => "Uzak projeyi açabilen bir düzenleyici bulunamadı.".into(),

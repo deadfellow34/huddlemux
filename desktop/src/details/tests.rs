@@ -82,6 +82,60 @@ fn an_empty_chat_has_no_details_beside_it() {
     assert!(a.right);
 }
 #[test]
+fn the_header_has_room_to_click_and_the_keyboard_can_fold_it() {
+    use iced::{Event, Point, Size, mouse};
+    let mut a = app();
+    a.width = 1366.;
+    a.right = true;
+    a.tab().add_doc(Doc::new(true, "Merhaba".into()));
+    let mut w = Window::of(Size::new(a.width, 840.));
+    let title = w.spot(&a, "Bağlam").unwrap();
+    let over = mouse::Cursor::Available(Point::new(a.width - 60., title.center_y()));
+    let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let released = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    w.send(&a, &pressed, over);
+    let toggle = |msg: &Msg| matches!(msg, Msg::Aside(Act::Toggle("context")));
+    assert!(w.send(&a, &released, over).iter().any(toggle));
+    assert!(w.stops(&a).iter().any(toggle));
+}
+
+#[test]
+fn processor_percent_is_distinct_from_load_and_resource_spacing_wraps_cleanly() {
+    let a = app();
+    let mut host = HostHealth {
+        load: "94%".into(),
+        ram_pct: Some(86),
+        disk_free_gb: Some(5),
+    };
+    let mut w = Window::new();
+    let fields = w.read(health_view(&host, a.ink()));
+    assert_eq!(fields, ["CPU %94", "RAM %86", "Disk 5 GB boş"]);
+    host.load = "1.4".into();
+    assert_eq!(w.read(health_view(&host, a.ink()))[0], "Yük 1.4");
+}
+
+#[test]
+fn token_tiles_share_a_row_at_both_panel_widths() {
+    let mut a = app();
+    a.width = 1512.;
+    a.right = true;
+    a.tab().add_doc(Doc::new(true, "Merhaba".into()));
+    let t = &mut a.tab().state.stats.tokens;
+    t.input = 221_500_000;
+    t.read = 215_700_000;
+    t.output = 924_700;
+    t.total = t.input + t.output;
+    let mut w = Window::of(iced::Size::new(a.width, 840.));
+    for width in [300., 520.] {
+        a.prefs.right = width;
+        let [input, cache, output] = ["5,8M", "215,7M", "924,7K"].map(|v| w.spot(&a, v).unwrap());
+        assert!((input.y - cache.y).abs() < 1. && (cache.y - output.y).abs() < 1.);
+        assert!(input.x >= a.width - width && output.x + output.width <= a.width);
+        assert!(input.x + input.width < cache.x && cache.x + cache.width < output.x);
+    }
+}
+
+#[test]
 fn a_full_context_offers_to_make_room_and_keeps_the_draft() {
     let mut a = app();
     a.width = 1366.;

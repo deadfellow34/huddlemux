@@ -322,6 +322,8 @@ impl App {
                 "pin" => row.pin = on,
                 _ => row.away = on,
             }
+            // The host sequence number is unchanged until the next snapshot.
+            self.ssh.shelf_cache.get_mut().take();
         }
         let mut ask = json!({"op":huddlemux_core::marks::FEATURE,"provider":conn.provider().bin(),"session":session});
         ask[what] = json!(on);
@@ -343,6 +345,7 @@ impl App {
         if let Some(row) = rows.and_then(|rows| rows.iter_mut().find(same)) {
             row.tint = tint.min(6);
             row.folder = folder.trim().chars().take(80).collect();
+            self.ssh.shelf_cache.get_mut().take();
         }
         let ask = json!({
             "op": huddlemux_core::marks::FEATURE,

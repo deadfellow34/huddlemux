@@ -55,7 +55,37 @@ pub struct Chosen {
     last: i64,
     key: Option<String>,
 }
-pub(super) type Shelves = Arc<[Shelf]>;
+pub(super) type Shelves = Arc<ShelfList>;
+
+/// The sorted chats and their visible order form one snapshot. Part indices
+/// only point into this snapshot, never into a subsequent host response.
+#[derive(Default)]
+pub(super) struct ShelfList {
+    shelves: Vec<Shelf>,
+    parts: Vec<Part>,
+    heights: Heights,
+}
+impl std::ops::Deref for ShelfList {
+    type Target = [Shelf];
+    fn deref(&self) -> &[Shelf] {
+        &self.shelves
+    }
+}
+enum Part {
+    Name(String),
+    Empty,
+    Away(usize),
+    Chat(usize, usize),
+}
+impl Part {
+    fn height(&self) -> f32 {
+        if matches!(self, Self::Chat(..)) {
+            CARD
+        } else {
+            HEADER
+        }
+    }
+}
 
 /// A folder of the computer with its chats.
 pub(super) struct Shelf {
@@ -111,8 +141,7 @@ fn computer(space: &str) -> &str {
 
 /// Where the notes of this window keep a chat of another computer.
 pub(crate) fn note_key(space: &str, conn: Connection, session: &str) -> Option<String> {
-    let own = crate::notes::key_of(conn, session);
-    (!session.is_empty()).then(|| format!("{}/{own}", computer(space)))
+    (!session.is_empty()).then(|| format!("{}/{conn}:{session}", computer(space)))
 }
 /// Where the notes keep an open chat of another computer.
 pub(crate) fn tab_key(t: &Tab) -> Option<String> {
@@ -319,7 +348,9 @@ impl App {
                 t.draft.is_empty().hash(&mut h);
             }
         }
-        self.prefs.pinned.len().hash(&mut h);
+        self.prefs.pinned.hash(&mut h);
+        // Initial notes may arrive after SSH, still at revision zero.
+        self.ready.hash(&mut h);
         self.notes.revision().hash(&mut h);
         self.shelf.hash(&mut h);
         h.finish()
@@ -363,17 +394,11 @@ impl App {
             }
         }
         for shelf in &mut all {
-            for far in &mut shelf.chats {
-                let key = note_key(&own.space, far.conn, &far.session);
-                if let Some(name) = key.and_then(|key| self.notes.name(&key).map(str::to_owned)) {
-                    far.title = name
-                }
-            }
             shelf.chats.sort_by_key(|far| Reverse(far.last))
         }
         all.sort_by_key(|shelf| Reverse(shelf.newest()));
         name(&mut all);
-        let all: Shelves = all.into();
+        let all = Arc::new(self.layout_shelves(all, &own.space));
         *self.ssh.shelf_cache.borrow_mut() = Some((key, all.clone()));
         all
     }
@@ -427,36 +452,24 @@ impl App {
             .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y));
         crate::smooth::smooth(list, self.moves())
     }
-    /// Only the rows that are in view become widgets: there can be hundreds.
-    fn shelf_rows<'a>(
-        &'a self,
-        mut col: Column<'a, Msg>,
-        link: &'a Link,
-        above: f32,
-        c: Ink,
-    ) -> Column<'a, Msg> {
-        enum Part<'s> {
-            Name(&'s str),
-            Empty,
-            Away(usize),
-            Chat(&'s Far, &'s str),
-        }
-        let mut heights = Heights::default();
+    /// Classify rows only when the shelf cache changes. Scrolling and status
+    /// updates just look up the visible range and rebuild its widgets.
+    fn layout_shelves(&self, mut shelves: Vec<Shelf>, own: &str) -> ShelfList {
         let mut parts = Vec::new();
-        let own = &self.current().ssh.as_ref().expect("a link").space;
-        let shelves = self.shelves();
-        // Classify each row once. Only visible rows need owned widget data.
-        let mut filed: BTreeMap<&str, Vec<(&Far, &str)>> = BTreeMap::new();
+        let mut filed: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
         let mut normal = Vec::with_capacity(shelves.len());
         let mut away = Vec::new();
         let mut top = Vec::new();
-        for shelf in shelves.iter() {
+        for (i, shelf) in shelves.iter_mut().enumerate() {
             let mut lifted = false;
             let mut ordinary = Vec::with_capacity(shelf.chats.len());
-            for far in &shelf.chats {
+            for (j, far) in shelf.chats.iter_mut().enumerate() {
                 let key = note_key(own, far.conn, &far.session);
                 let key = key.as_deref();
-                let row = (far, shelf.dir.as_str());
+                if let Some(name) = key.and_then(|k| self.notes.name(k)) {
+                    name.clone_into(&mut far.title);
+                }
+                let row = (i, j);
                 if !far.current && key.is_some_and(|k| self.shelved(k, far.last)) {
                     away.push(row);
                 } else if key.is_some_and(|k| self.pinned(k)) {
@@ -469,59 +482,65 @@ impl App {
                     ordinary.push(row);
                 }
             }
-            normal.push((shelf.name.as_str(), lifted, ordinary));
+            normal.push((i, lifted, ordinary));
         }
         // What is pinned stands over all folders, the newest first.
-        top.sort_by_key(|(far, _)| Reverse(far.last));
+        top.sort_by_key(|&(i, j)| Reverse(shelves[i].chats[j].last));
         let top = (!top.is_empty()).then_some(("Sabitlenenler", top));
+        let chat = |(i, j)| Part::Chat(i, j);
         for (name, chats) in top.into_iter().chain(filed) {
-            heights.push(HEADER);
-            parts.push(Part::Name(name));
-            for (far, dir) in chats {
-                heights.push(CARD);
-                parts.push(Part::Chat(far, dir))
-            }
+            parts.push(Part::Name(name.to_owned()));
+            parts.extend(chats.into_iter().map(chat));
         }
-        for (name, lifted, chats) in normal {
-            heights.push(HEADER);
-            parts.push(Part::Name(name));
+        for (i, lifted, chats) in normal {
+            parts.push(Part::Name(shelves[i].name.clone()));
             if chats.is_empty() && !lifted {
-                heights.push(HEADER);
                 parts.push(Part::Empty)
             }
-            for (far, dir) in chats {
-                heights.push(CARD);
-                parts.push(Part::Chat(far, dir))
-            }
+            parts.extend(chats.into_iter().map(chat));
         }
         if !away.is_empty() {
-            heights.push(HEADER);
             parts.push(Part::Away(away.len()));
-            for (far, dir) in away.into_iter().filter(|_| self.shelf) {
-                heights.push(CARD);
-                parts.push(Part::Chat(far, dir))
+            if self.shelf {
+                parts.extend(away.into_iter().map(chat));
             }
         }
+        let mut heights = Heights::default();
+        heights.rebuild(parts.iter().map(Part::height));
+        ShelfList {
+            shelves,
+            parts,
+            heights,
+        }
+    }
+    /// Only the rows that are in view become widgets: there can be hundreds.
+    fn shelf_rows<'a>(
+        &'a self,
+        mut col: Column<'a, Msg>,
+        link: &'a Link,
+        above: f32,
+        c: Ink,
+    ) -> Column<'a, Msg> {
+        let own = &self.current().ssh.as_ref().expect("a link").space;
+        let shelves = self.shelves();
         let offset = self.archive_offset - above;
-        let (range, before, after) = heights.window(offset, self.height, false);
+        let (range, before, after) = shelves.heights.window(offset, self.height, false);
         let now = time::now();
         col = col.push(space().height(before));
-        let shown = parts.into_iter().skip(range.start).take(range.len());
         let mut y = LIST_TOP + above + before - self.archive_offset;
-        for part in shown {
+        for part in &shelves.parts[range] {
             let at = y;
-            y += match part {
-                Part::Chat(..) => CARD,
-                _ => HEADER,
-            };
+            y += part.height();
             col = col.push(match part {
                 Part::Name(name) => heading(name, c),
-                Part::Away(n) => fold("Arşiv", n, self.shelf, Act::Shelf.into(), c),
+                Part::Away(n) => fold("Arşiv", *n, self.shelf, Act::Shelf.into(), c),
                 Part::Empty => container(small("Bu projede henüz sohbet yok.", c.muted))
                     .padding([0, 9])
                     .height(HEADER)
                     .into(),
-                Part::Chat(far, dir) => {
+                Part::Chat(i, j) => {
+                    let shelf = &shelves[*i];
+                    let far = &shelf.chats[*j];
                     let naming = self.naming.as_ref().filter(|n| {
                         let key = note_key(own, far.conn, &far.session);
                         !n.here
@@ -530,14 +549,14 @@ impl App {
                     });
                     match naming {
                         Some(naming) => name_card(naming, far.conn.provider(), c),
-                        None => chat_row(self.shelf_line(far.clone(), (dir, at), link, now, c), c),
+                        None => chat_row(self.shelf_line(far, (&shelf.dir, at), link, now, c), c),
                     }
                 }
             })
         }
         col.push(space().height(after))
     }
-    fn shelf_line(&self, far: Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
+    fn shelf_line(&self, far: &Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
         let space = self.current().ssh.as_ref().map_or("", |s| &s.space);
         let key = note_key(space, far.conn, &far.session);
         let tint = key.as_ref().map_or(0, |key| self.chat_tint(key));
@@ -609,13 +628,13 @@ impl App {
                 link.profile.name,
                 plain(dir)
             ),
-            title: far.title,
+            title: far.title.clone(),
             place: short_name(far.conn).into(),
             apart: false,
             state,
             fresh: far.news || tab.is_some_and(Tab::calls),
             current: far.current,
-            open: far.msg,
+            open: far.msg.clone(),
             pin,
             shelf: put,
             menu: Some(menu),

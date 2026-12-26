@@ -1,0 +1,42 @@
+<!doctype html><html lang="@LANG@"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Huddlemux · @URL@</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#181a1f;color:#eff1f7;font:14px system-ui}
+header{display:flex;gap:14px;padding:14px 18px;align-items:center;flex-wrap:wrap}
+a,button{color:#d7e0ff;font:inherit}button{background:#2d354a;border:1px solid #475270;border-radius:7px;padding:6px 11px;cursor:pointer}
+main{display:flex;gap:18px;padding:0 18px 18px;overflow:auto}
+section{flex:none;overflow:hidden}iframe{transform-origin:top left;display:block;border:0;border-radius:8px;background:white;margin-top:8px;height:max(420px,calc(100vh - 112px))}
+small{color:#bac2d4}
+</style>
+<header><strong>Huddlemux</strong><code>@URL@</code><button>@RELOAD@</button>
+<a href="@URL@" target="_blank" rel="noopener noreferrer">@OPEN@</a><small>@HELP@</small></header>
+<template id="viewport"><iframe sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer"></iframe></template>
+<main></main>
+<script>
+for(const width of [390,1280]){
+ const section=document.createElement('section'),select=document.createElement('select'),frame=document.getElementById('viewport').content.firstElementChild.cloneNode(false)
+ for(const n of [320,390,430,768,1024,1280,1440,1920]) select.add(new Option(n+' px',n,false,width===n))
+ select.setAttribute('aria-label','Viewport '+width)
+ frame.title='Preview '+width
+ frame.width=width
+ select.onchange=()=>{frame.width=select.value;fit()}
+ frame.src='@URL@'
+ section.append(select,frame)
+ document.querySelector('main').append(section)
+}
+function fit(){
+ const widths=[...document.querySelectorAll('iframe')].map(f=>Number(f.width))
+ const scale=Math.max(.4,Math.min(1,(innerWidth-56)/(widths[0]+widths[1])))
+ const height=Math.max(420,innerHeight-document.querySelector('header').offsetHeight-48)
+ document.querySelectorAll('iframe').forEach(f=>{
+   f.style.transform='scale('+scale+')'
+   f.style.height=Math.floor(height/scale)+'px'
+   f.parentElement.style.width=Math.ceil(f.width*scale)+'px'
+   f.parentElement.style.height=(height+32)+'px'
+ })
+}
+window.addEventListener('resize',fit)
+fit()
+document.querySelector('button').onclick=()=>document.querySelectorAll('iframe').forEach(frame=>frame.src='@URL@')
+</script></html>

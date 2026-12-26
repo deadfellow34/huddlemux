@@ -541,3 +541,36 @@ fn content_that_git_throws_away_after_the_files_were_listed() {
         "Eski içerik artık Git deposunda yok, fark gösterilemiyor. Başka bir dosya seç."
     );
 }
+
+#[test]
+fn selective_undo_preserves_independent_edits_and_refuses_conflicts_or_races() {
+    let lab = Lab::with_files();
+    let store = lab.store();
+    lab.write("a", "base\n2\n3\n4\n5\n");
+    let before = lab.take(&store);
+    lab.write("a", "agent\n2\n3\n4\n5\n");
+    let after = lab.take(&store);
+    let plan = || Restore::selective(&store, &lab.repo, &before, &after, &["a".into()]).unwrap();
+    lab.write("a", "agent\n2\n3\n4\nlater\n");
+    let prepared = plan();
+    assert_eq!(prepared.merge_preview("a"), Some("L1 · agent → base"));
+    lab.write("a", "conflict\n2\n3\n4\nlater\n");
+    assert!(prepared.run().is_err());
+    assert!(plan().files().is_empty());
+    assert_eq!(
+        fs::read_to_string(lab.path("a")).unwrap(),
+        "conflict\n2\n3\n4\nlater\n"
+    );
+    lab.write("a", "agent\n2\n3\n4\nlater\n");
+    plan().run().unwrap();
+    assert_eq!(
+        fs::read_to_string(lab.path("a")).unwrap(),
+        "base\n2\n3\n4\nlater\n"
+    );
+    let redo = Restore::selective(&store, &lab.repo, &after, &before, &["a".into()]).unwrap();
+    redo.run().unwrap();
+    assert_eq!(
+        fs::read_to_string(lab.path("a")).unwrap(),
+        "agent\n2\n3\n4\nlater\n"
+    );
+}

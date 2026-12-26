@@ -497,6 +497,17 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn agent_badges_are_legible_on_their_tinted_background() {
+        for (name, c) in themes() {
+            for base in [c.layer, c.panel, c.bg] {
+                let tint = mix(base, c.gold.scale_alpha(crate::kit::TINT));
+                let ratio = contrast(c.gold, tint);
+                assert!(ratio >= 4.5, "{name}: contrast={ratio}");
+            }
+        }
+    }
+
+    #[test]
     fn text_is_readable_on_every_surface_of_every_theme() {
         for (name, c) in themes() {
             let surfaces = [c.bg, c.panel, c.layer, c.sunken, c.active];

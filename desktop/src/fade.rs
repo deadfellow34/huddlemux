@@ -5,20 +5,27 @@ use iced::{
     Background, Color, Degrees, Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
-        widget::{Id, Operation, Tree, operate, operation::Scrollable, tree},
+        widget::{
+            Id, Operation, Tree, operate,
+            operation::{Focusable, Outcome, Scrollable, scrollable},
+            tree,
+        },
     },
     gradient::Linear,
 };
 
 /// Height of the fading edge.
 const EDGE: f32 = 24.;
-/// Air between the button and the edge.
-const UNDER: f32 = 6.;
+const FOOTER_EDGE: f32 = 9.;
+/// Keep at least two lines of the list readable above the page-down button.
+const MIN_LIST: f32 = 48.;
+const BUTTON_GAP: f32 = 6.;
 
 /// The part of the content in view, and how much of it lies above and below.
 #[derive(Default, Clone, Copy)]
 struct Cut {
     view: Rectangle,
+    content_height: f32,
     above: f32,
     below: f32,
 }
@@ -33,7 +40,7 @@ struct Fade<'a> {
     /// The line over what has been scrolled away.
     line: Option<Color>,
 }
-/// `list` scrolls and stands on `tone`. `more` stands on its lower edge while there is
+/// `list` scrolls and stands on `tone`. `more` stands below it while there is
 /// more below.
 pub fn fade<'a>(list: El<'a>, tone: Color, sides: [f32; 2], more: Option<El<'a>>) -> El<'a> {
     El::new(Fade {
@@ -82,6 +89,66 @@ pub fn further(list: &'static str) -> Task<Msg> {
     operate(Further(Id::new(list))).discard()
 }
 
+/// Follow Tab and Shift+Tab only. Wheel scrolling must not snap back to focus.
+pub(crate) fn show_focus() -> Task<Msg> {
+    operate(ShowFocus::default()).discard()
+}
+
+#[derive(Default)]
+struct ShowFocus {
+    entering: Option<Rectangle>,
+    body: Option<Rectangle>,
+    delta: f32,
+}
+impl Operation for ShowFocus {
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        view: Rectangle,
+        _: Rectangle,
+        moved: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        if id == Some(&Id::new(crate::dialog::BODY)) {
+            self.entering = Some(view + moved);
+        }
+    }
+    fn traverse(&mut self, each: &mut dyn FnMut(&mut dyn Operation)) {
+        // The fixed search field, page-down button and footer are outside the body.
+        let outer = self.body;
+        self.body = self.entering.take().or(outer);
+        each(self);
+        self.body = outer;
+    }
+    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        if let Some(view) = self.body
+            && state.is_focused()
+        {
+            let room = (view.height - bounds.height).max(0.);
+            let margin = (room * 0.5).min(18.);
+            let top = bounds.y - view.y;
+            if top < 0. {
+                self.delta = top - margin;
+            } else if top > room - FOOTER_EDGE.min(margin) {
+                self.delta = top - room + margin;
+            }
+        }
+    }
+    fn finish(&self) -> Outcome<()> {
+        if self.delta == 0. {
+            return Outcome::None;
+        }
+        let by = scrollable::AbsoluteOffset {
+            x: 0.,
+            y: self.delta,
+        };
+        Outcome::Chain(Box::new(scrollable::scroll_by(
+            Id::new(crate::dialog::BODY),
+            by,
+        )))
+    }
+}
+
 /// Reads what the first list in here shows.
 #[derive(Default)]
 struct Look(Option<Cut>);
@@ -101,6 +168,7 @@ impl Operation for Look {
     ) {
         self.0 = self.0.or(Some(Cut {
             view,
+            content_height: content.height,
             above: moved.y,
             below: content.height - view.height - moved.y,
         }))
@@ -147,20 +215,47 @@ impl Widget<Msg, Theme, Renderer> for Fade<'_> {
         self.list.as_widget().size()
     }
     fn layout(&mut self, tree: &mut Tree, r: &Renderer, limits: &layout::Limits) -> layout::Node {
-        let list = self.list.as_widget_mut();
-        let list = list.layout(&mut tree.children[0], r, limits);
-        self.note(tree, Layout::new(&list), r);
-        let size = list.size();
-        let mut nodes = vec![list];
-        if let Some(more) = &mut self.more {
-            let limits = layout::Limits::new(Size::ZERO, size);
-            let more = more.as_widget_mut();
-            let more = more.layout(&mut tree.children[1], r, &limits);
-            let own = more.size();
-            let x = (size.width - own.width) / 2.;
-            nodes.push(more.move_to([x, size.height - own.height - UNDER]))
+        let button = self.more.as_mut().map(|more| {
+            more.as_widget_mut()
+                .layout(&mut tree.children[1], r, &limits.loose())
+        });
+        // Compare the whole content with the full viewport, regardless of scroll
+        // offset. Reaching the end hides the button without moving the last row.
+        let footer = |tree: &Tree| {
+            button.as_ref().is_some_and(|b| {
+                limits.max().height >= MIN_LIST + BUTTON_GAP + b.size().height
+                    && Self::state_of(tree).content_height > limits.max().height + 1.
+            })
+        };
+        let layout_list = |this: &mut Self, tree: &mut Tree, reserve: bool| {
+            let gap = button
+                .as_ref()
+                .filter(|_| reserve)
+                .map_or(0., |b| b.size().height + BUTTON_GAP);
+            let list = this.list.as_widget_mut().layout(
+                &mut tree.children[0],
+                r,
+                &limits.shrink(Size::new(0., gap)),
+            );
+            this.note(tree, Layout::new(&list), r);
+            list
+        };
+        // Use the last measurement so only transitions need a second pass.
+        let had = footer(tree);
+        let mut list = layout_list(self, tree, had);
+        let needs = footer(tree);
+        if had != needs {
+            list = layout_list(self, tree, needs);
         }
-        layout::Node::with_children(size, nodes)
+        let mut size = list.size();
+        let Some(button) = button.filter(|_| needs) else {
+            return layout::Node::with_children(size, vec![list]);
+        };
+        let own = button.size();
+        size.width = size.width.max(own.width);
+        let at = [(size.width - own.width) / 2., size.height + BUTTON_GAP];
+        size.height += own.height + BUTTON_GAP;
+        layout::Node::with_children(size, vec![list, button.move_to(at)])
     }
     fn draw(
         &self,
@@ -174,16 +269,8 @@ impl Widget<Msg, Theme, Renderer> for Fade<'_> {
     ) {
         let mut parts = layout.children().zip(&tree.children);
         let (place, state) = parts.next().expect("the list");
-        // What is under the button is not under the pointer.
-        let button = layout.children().nth(1);
-        let over = self.cut(tree) && button.is_some_and(|b| cursor.is_over(b.bounds()));
-        let beside = if over {
-            mouse::Cursor::Unavailable
-        } else {
-            cursor
-        };
         let list = self.list.as_widget();
-        list.draw(state, r, theme, style, place, beside, viewport);
+        list.draw(state, r, theme, style, place, cursor, viewport);
         let at = place.bounds();
         let cut = Self::state_of(tree);
         if let Some(line) = self.line.filter(|_| cut.above > 1.) {
@@ -197,7 +284,12 @@ impl Widget<Msg, Theme, Renderer> for Fade<'_> {
         let Some(tone) = self.tone.filter(|_| self.cut(tree)) else {
             return;
         };
-        let height = EDGE.min(at.height);
+        let height = if self.more.is_some() {
+            FOOTER_EDGE
+        } else {
+            EDGE
+        }
+        .min(at.height);
         let edge = Rectangle {
             x: at.x + self.sides[0],
             y: at.y + at.height - height,
@@ -217,7 +309,7 @@ impl Widget<Msg, Theme, Renderer> for Fade<'_> {
             })
         }
         if let (Some(more), Some((place, state))) = (&self.more, parts.next())
-            && let Some(seen) = at.intersection(viewport)
+            && let Some(seen) = layout.bounds().intersection(viewport)
         {
             let more = more.as_widget();
             r.with_layer(seen, |r| {
@@ -301,5 +393,67 @@ impl Widget<Msg, Theme, Renderer> for Fade<'_> {
         let place = layout.children().next().expect("the list");
         let list = self.list.as_widget_mut();
         list.overlay(&mut tree.children[0], place, r, viewport, moved)
+    }
+}
+
+#[test]
+fn tab_and_shift_tab_reveal_tool_actions_without_moving_the_toolbar() {
+    use crate::{app::App, testing::Window};
+
+    let size = Size::new(560., 530.);
+    let mut app = App::new().0;
+    app.tab().chat.cwd = std::env::temp_dir().join("tool-focus");
+    let _ = app.update(Msg::Size(size));
+    // A command suggestion behind the dialog must not consume Tab.
+    app.tab().draft = iced::widget::text_editor::Content::with_text("/ti");
+    assert!(app.chosen().is_some());
+    let _ = app.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hub));
+    let mut window = Window::of(size);
+    let first = |w: &mut Window, a: &App| w.spot(a, "Gelen kutusu").unwrap().y;
+    let start = first(&mut window, &app);
+    let toolbar = window.spot(&app, "Tümü").unwrap();
+    let step = |w: &mut Window, app: &mut App, back| {
+        let task = app.update(Msg::NextFocus(back));
+        w.carry(app, task);
+    };
+    for _ in 0..20 {
+        step(&mut window, &mut app, false);
+    }
+    let down = first(&mut window, &app);
+    assert!(down < start - 50.);
+    assert_eq!(window.spot(&app, "Tümü"), Some(toolbar));
+    for _ in 0..14 {
+        step(&mut window, &mut app, true);
+    }
+    assert!(first(&mut window, &app) > down + 50.);
+    assert_eq!(window.spot(&app, "Tümü"), Some(toolbar));
+    assert_eq!(app.current().draft.text(), "/ti");
+}
+
+#[test]
+fn overflow_button_has_its_own_row_and_yields_to_short_or_tiny_lists() {
+    use crate::{kit, testing::renderer, theme::Ink};
+
+    let r = renderer();
+    let c = Ink::new(false);
+    let body = iced::widget::space().width(Length::Fill).height(210);
+    let mut el = kit::more_below(kit::scroll(body), "test-list", 0., c.layer, c);
+    let mut tree = Tree::new(&el);
+    let mut at = |height| {
+        let limits = layout::Limits::new(Size::ZERO, Size::new(320., height));
+        el.as_widget_mut().layout(&mut tree, &r, &limits)
+    };
+    for height in [140., 140., 210., 200., 50., 240.] {
+        let node = at(height);
+        let list = node.children()[0].bounds();
+        assert!((node.size().height - height.min(210.)).abs() < 0.01);
+        if (100.0..210.0).contains(&height) {
+            let more = node.children()[1].bounds();
+            assert!(more.y >= list.y + list.height + BUTTON_GAP);
+            assert!(more.y + more.height <= node.size().height + 0.01);
+        } else {
+            assert_eq!(node.children().len(), 1);
+            assert_eq!(list.height, node.size().height);
+        }
     }
 }

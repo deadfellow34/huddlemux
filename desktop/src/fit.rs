@@ -35,6 +35,10 @@ pub fn fit(content: impl Into<String>) -> Fit {
 pub fn own(content: impl Into<String>) -> Fit {
     line(crate::lang::name(&content.into()).into_owned())
 }
+/// A literal value, even if it happens to match a translated label.
+pub fn raw(content: impl Into<String>) -> Fit {
+    line(content.into())
+}
 fn line(content: String) -> Fit {
     Fit {
         content,
@@ -72,8 +76,12 @@ impl Fit {
 
 /// The width of one line, outside of a widget.
 pub fn measure(words: &str, size: f32, font: Font) -> f32 {
+    measure_raw(&crate::lang::say(words), size, font)
+}
+/// Measure the literal label displayed by `raw`, including user folder names.
+pub(crate) fn measure_raw(words: &str, size: f32, font: Font) -> f32 {
     Paragraph::with_text(text::Text {
-        content: &crate::lang::say(words),
+        content: words,
         bounds: Size::INFINITE,
         size: size.into(),
         line_height: Default::default(),

@@ -126,6 +126,52 @@ fn saving_a_resumed_session_does_not_charge_a_replayed_usage_event() {
 }
 
 const DONE: &str = r#"echo '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'"#;
+
+#[test]
+fn subagent_limit_guides_only_ordinary_agy_prompts() {
+    for (name, profile, text, limit, expected) in [
+        ("agy-limit", Profile::Antigravity, "dene", Some(20), true),
+        (
+            "agy-command",
+            Profile::Antigravity,
+            " /plan",
+            Some(20),
+            false,
+        ),
+        ("agy-default", Profile::Antigravity, "dene", None, false),
+        ("other-limit", Profile::OpenCode, "dene", Some(20), false),
+    ] {
+        let (dir, mut c) = client(
+            name,
+            &format!("IFS= read -r line\nprintf '%s' \"$line\" > prompt\n{DONE}\nread end"),
+        );
+        c.profile = profile;
+        c.words = Some("Keep it brief.".into());
+        let mut out = crate::subscription::window::Window::new();
+        c.send_with_limit(
+            text,
+            &[],
+            limit.and_then(std::num::NonZeroU8::new),
+            &mut out,
+        )
+        .unwrap();
+        let bytes = fs::read(dir.join("prompt")).unwrap();
+        let req = json::parse(&bytes).unwrap();
+        let parts = req["params"]["prompt"].items();
+        assert_eq!(parts[0]["text"].text(), text);
+        if text.trim_start().starts_with('/') {
+            assert_eq!(parts.len(), 1);
+            assert!(c.words.is_some());
+        } else {
+            let words = parts[1]["text"].text();
+            assert!(words.contains("Keep it brief."));
+            assert_eq!(words.contains("at most 20 subagents"), expected);
+        }
+        drop(c);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// How a turn ends with an agent that does this after it got the message.
 fn turn(name: &str, does: &str) -> Result<()> {
     let (dir, mut c) = client(name, &format!("read a\n{does}\n{DONE}\nread b"));

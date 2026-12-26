@@ -298,6 +298,8 @@ Hafif işte daha ucuz model öner	Suggest a cheaper model for light work
 Çeviri, özet, açıklama gibi işlerde mesaj kutusunun üstünde bir satır çıkar. Kendiliğinden bir şey değişmez.	A line appears above the message box for work like translating, summarising or explaining. Nothing changes by itself.
 Fotoğraf veya dosya ekle	Add a photo or file
 \nÇalışan yanıt değişmez, sonraki mesajda geçerli olur.	\nThe running answer does not change, this counts from the next message on.
+\nAraç izinleri otomatik onaylanır. Asistanın modu sonraki mesajda değişir.	\nTool permissions are approved automatically. The assistant switches modes with your next message.
+Bu yanıtta bekleyen ve yeni araç izinleri hemen onaylanır. Asistanın modu sonraki mesajda değişir.	Pending and new tool permissions for this reply are approved immediately. The assistant switches modes with your next message.
 Çaba düzeyi: {what}	Effort: {what}
 Bağlam: {}	Context: {}
 Soruyu yanıtla ({keys})	Answer the question ({keys})
@@ -4020,3 +4022,261 @@ Mesaj kutusunun üstünde değişir. Gerçek durumu görmek için sözcüğün �
 Karışık	Mixed
 Uydurma	Nonsense
 Klasik	Classic
+Eş zamanlı alt ajan sınırı	Concurrent subagent limit
+Standart alt ajanlar için oturum sınırı.	Session limit for standard subagents.
+Açık alt ajan sınırı. Ana ajan sayılmaz.	Limit on open subagents. The main agent is excluded.
+Alt ajan sınırı modele talimat olarak iletilir. Model bu sayıyı aşabilir.	The model receives the subagent limit as an instruction. It may exceed the limit.
+1–255 arası bir sayı gir. Varsayılana dönmek için alanı boşalt. Yeni sohbetlerde geçerlidir. SSH için uzak Huddlemux’u da güncelle.	Enter 1–255. Clear the field to restore the default. Applies to new chats. For SSH, update Huddlemux on the remote host too.
+Alt ajan sınırı için uzak bilgisayarda Huddlemux’u güncelle veya Ayarlar → Sohbet’te SSH sınırını temizle. Mesaj gönderilmedi.	Update Huddlemux on the remote host or clear the SSH limit in Settings → Chat. The message was not sent.
+En çok 24 sekme ve 568 KB kodlanmış veri kaydedilebilir.	Save up to 24 tabs and 568 KB of encoded data.
+Çalışma alanı okunamadı.	Could not read workspace.
+SSH için yazma izni ve güncel sunucu gerekir.	SSH requires write permission and an updated host.
+Taslak kopyası	Draft copy
+Bu projedeki sekmeleri ve taslakları proje bilgisayarında saklar. Yazma izni olan cihazlar okuyabilir. Her kayıt ayrı tutulur.	Save tabs and drafts on the project host. Devices with write access can read them. Each save is separate.
+Çakışmalar ve düzenlenen sıra mesajları ayrı taslak olur. Hiçbir mesaj gönderilmez.	Conflicts and queued edits become separate drafts. No messages are sent.
+✓ Görseller dahil	✓ Images included
+Görselleri dahil et	Include images
+Yeni kayıt	New save
+Yalnızca sohbetler	Chats only
+Silmeyi onayla	Confirm deletion
+Cihazlar arası devam	Continue across devices
+Açık sohbetleri ve taslakları taşı (/continuity)	Move open chats and drafts (/continuity)
+bekliyor	pending
+Git deposunun kök klasörünü aç.	Open the root folder of the Git repository.
+Başlangıç commit’i değişti.	The starting commit changed.
+Yerel dosyaların otomatik kopyalanmasını önlemek için .worktreeinclude içeren projelerde bu işlem kapalı.	To prevent copying private local files, this action is disabled when .worktreeinclude selects files.
+Test zaman aşımı (5 dk)	Test timed out (5 min)
+Çalışma ağacı bulunamadı.	Worktree not found.
+Dal değişti. Kopyayı elle incele.	The branch changed. Inspect the copy manually.
+Mesaj çok uzun veya gizli bilgi içeriyor.	The message is too long or contains a possible secret.
+Aynı Git commit’inden iki dal oluşturur. Yerel düzenlemeler taşınmaz. Git filtreleri çalışabilir. Kopyalar ve dallar diskte kalır.	Creates two branches from the same Git commit. Uncommitted edits stay in the original folder. Git filters may run. Copies and branches remain on disk.
+İki ajana da gönderilecek görev	Task for both agents
+İki ajan da token kullanır. Ayrı klasörler sistem erişimini sınırlamaz.	Both agents use tokens. Separate folders do not restrict system access.
+İki ajanı başlat	Start both agents
+İsteğe bağlı yerel test komutu	Optional local test command
+Farkları karşılaştır	Compare changes
+İkisinde de test et	Test both
+Yeni karşılaştırma	New comparison
+İki çalışma ağacı oluştur	Create two worktrees
+Yazılabilir yerel bir Git projesi aç.	Open a writable local Git project.
+İki ayrı Git çalışma alanında karşılaştır (/ghost)	Compare two separate Git worktrees (/ghost)
+Gelen kutusu	Inbox
+İşlem bekleyenler	Needs attention
+Açık sohbetler · İzinler yalnızca ilgili sohbette yanıtlanır.	Open chats · Review permissions in the original chat.
+İşlem bekleyen sohbet yok.	No chats need attention.
+Yeni etkinlik yok.	No new activity.
+SSH bağlantısı kesildi	SSH disconnected
+Teslim doğrulanamadı	Delivery unconfirmed
+Git hatası	Git error
+Yeni yanıt	New reply
+Sohbete git	Go to chat
+İzinler, hatalar ve çalışan görevler (/inbox)	Requests, errors and running tasks (/inbox)
+Proje haritası	Project map
+Dosyalar, semboller ve ajan etkinliği (/map)	Files, symbols and agent activity (/map)
+Geçersiz yanıt.	Invalid response.
+Proje değişti. Haritayı yenile.	Project changed. Refresh the map.
+‹ Liste	‹ List
+Açık sohbetlerdeki son değişiklikler	Recent changes in open chats
+Olası bağımlılıklar · İçeri aktarma satırlarına göre	Possible dependencies based on imports
+Dosya, sembol veya ajan ara…	Search for a file, symbol or agent…
+Sembol tara	Scan symbols
+Değişenler	Changed files
+SSH · En fazla 40 sembol. Daraltmak için sembol tara.	SSH · Up to 40 symbols. Scan for a symbol to narrow the results.
+En fazla 600 kaynak dosyada 2.000 sembol ve açık sohbetlerdeki değişiklikler.	Up to 2,000 symbols in 600 source files, plus changes in open chats.
+Kayıt bulunamadı veya bu projeye ait değil.	No workflow found for this project.
+Adımın süre veya maliyet sınırına ulaşıldı.	Step time or cost limit reached.
+Başarılıysa	On success
+Hata olursa	On failure
+Her durumda	Always
+Tam yanıt	Full response
+Yalnızca hedef	Goal only
+Süre 1–1440 dakika ve maliyet pozitif olmalı. Sınırsız için boş bırak.	Use 1–1440 minutes and a positive cost. Leave blank for no limit.
+Adım talimatlarını, süre ve bütçeyi kontrol et.	Check the step instructions, time and budget.
+Zincir durduruldu.	Pipeline stopped.
+Zincir duraklatıldı.	Pipeline paused.
+Doğrulama sırasında dosyalar değişti. Yeniden dene.	Files changed during verification. Try again.
+Zincir yüklendi. Devam etmeden önce adımları kontrol et.	Pipeline loaded. Review steps before resuming.
+Zincir kaydedildi.	Pipeline saved.
+Son kontrolde dosyalar aynıydı.	Files were unchanged at the last check.
+Dosyalar değişti. Son sonuç güncel değil.	Files changed. The last result is stale.
+Dosya durumu doğrulanamadı.	Could not verify file state.
+Güncelliği kontrol et	Check freshness
+Eşzamanlı adım	Concurrent steps
+Yükle	Load
+Paralel adımlar aynı klasörde çalışır. Yalnızca bağımsız işler seç.	Parallel steps share one folder. Choose independent tasks only.
+Çalışan adımlar bitince duracak.	Pausing after active steps finish.
+Model	Model
+Dakika	Minutes
+Sınırlar bildirilen maliyete ve geçen süreye göre uygulanır.	Limits use reported cost and elapsed time.
+Öncekiyle paralel	Run alongside previous step
+Aktarım	Handoff
+Özet, önceki çıktının ilk 2.000 karakterini kullanır.	The summary uses the first 2,000 characters of the previous output.
+Zincir kaydedilemedi.	Could not save pipeline.
+Adım	Step
+Aşamadan devam et	Resume from stage
+Adım sonunda dur	Pause after step
+Gece modu (Sprint) durduruldu.	Overnight sprint stopped.
+Ekran boyutları	Screen sizes
+Ekran boyutları, sayfayı tarayıcıda iki genişlikte açar. Denetle, HTTP yanıtını ölçer.	Use Screen sizes to preview two widths in your browser. Use Check to measure the HTTP response.
+HTTP yanıtı bekleniyor…	Waiting for HTTP response…
+Port kullanılamıyor.	The port is unavailable.
+Tarayıcı önizlemeye bağlanmadı.	The browser did not connect to the preview.
+Doğrudan aç	Open directly
+Site bu görünümü engelliyorsa doğrudan aç.	If framing is blocked, open directly.
+Taslağa ekle	Add to draft
+Bu yerel web yanıtını veya hatasını incele.	Review this local web response or error.
+Sürüm yöneticisi	Release manager
+Hedef veya değişiklikler farklı. Yenile ve tekrar denetle.	The target or working tree changed. Refresh and check again.
+GitHub hedefi veya denetimleri doğrulanamadı. gh oturumunu kontrol et.	Unable to verify the GitHub target or checks. Check your gh login.
+Yerel bir Git projesi aç.	Open a local Git project.
+Yayın için temiz çalışma alanı, yeni commit ve GitHub origin gerekir.	Publishing requires a clean working tree, new commits and a GitHub origin.
+Eksik, bekleyen veya başarısız GitHub denetimleri var.	GitHub checks are missing, pending or unsuccessful.
+Etiket kullanımda. Başka bir sürüm seç.	Tag in use. Choose another version.
+Yayın sonucu belirsiz. Tekrar denemeden önce GitHub’ı kontrol et.	Publication status unknown. Check GitHub before trying again.
+Yayın notları · En son 64 commit başlığı	Release notes · Latest 64 commit subjects
+Daha yüksek bir vX.Y.Z sürümü gir.	Enter a higher vX.Y.Z version.
+GitHub denetimlerini sorgula	Check GitHub status
+Bu işlem etiketi oluşturur ve notları hemen yayımlar. Onaylamak için aşağıdaki metni gir.	This creates the tag and immediately publishes the notes. Enter the text below to confirm.
+Onay metnini kopyala	Copy confirmation text
+GitHub’da yayımla	Publish on GitHub
+Sürüm notlarını ve GitHub yayınını hazırla (/release)	Prepare notes and a GitHub release (/release)
+Süreçler ve kaynaklar	Processes and resources
+Bellek, işlemci ve boşta bekleme (/resources)	Memory, CPU and idle time (/resources)
+Tasarruf	Economy
+Dengeli	Balanced
+Onay bekliyor	Awaiting approval
+Boşta · {n} dk	Idle · {n} min
+Yalnızca Huddlemux ve alt süreçleri. CPU tek çekirdeğe göre ölçülür.	Huddlemux and its child processes only. CPU use is relative to a single core.
+Yerel bilgisayar	Local computer
+Toplam RSS · {total} MB	Total RSS · {total} MB
+Süreç ölçümü alınamadı.	Process measurements unavailable.
+Tüm süreçler	All processes
+Yerel kaynak profili	Local resource profile
+Tasarruf 30 sn, Dengeli 2–5 dk, Performans 10–30 dk. Otomatik, RAM kullanımına göre ayarlar.	Economy 30 sec, Balanced 2–5 min, Performance 10–30 min. Automatic adapts to memory use.
+Boştaki yerel asistanları kapat	Stop idle local assistants
+Kaynaklar ve süreçler	Resources and processes
+Yerel bilgisayar ve bağlı SSH sunucuları	Local computer and connected SSH hosts
+Süreçleri göster	Show processes
+Sonraki bağımsız düzenlemeler korunacak. İlk değişen satır yukarıda gösteriliyor.	Later independent edits will be preserved. The first changed line appears above.
+! Teslim doğrulanamadı	! Delivery unconfirmed
+✓ Sunucu aldı · ajan bekleniyor	✓ Received by host · awaiting agent
+✓✓ Ajan kabul etti	✓✓ Accepted by agent
+↑ Gönderiliyor	↑ Sending
+✓ Sunucu aldı	✓ Received by host
+! Teslim başarısız	! Delivery failed
+Uzak görev	Remote task
+Uzak görevler	Remote tasks
+Kalıcı · Görevler	Persistent · Tasks
+Çalışan uzak görev yok.	No remote tasks running.
+Açıkken bu sekmedeki yeni görevler bağlantı kesilse de sürer. Yazma iznini kapatmak bağlı işleri durdurur.	When enabled, new tasks in this tab continue after disconnecting. Revoking write access stops attached tasks.
+Kalıcı oturumları kapat	Disable persistent sessions
+Kalıcı oturumları aç	Enable persistent sessions
+Bu projede açık sohbetlerin yüklenen turları	Loaded turns from open chats in this project
+Son işaretten beri	Since you last marked as read
+Yüklenen geçmiş	Loaded history
+Okundu işaretle	Mark as read
+{finished} tur tamamlandı · {count} dosya · {pending} izin bekliyor	{finished} turns completed · {count} files · {pending} approvals pending
+Son 256 doğrulama · başarılı / çalıştırılan · tekrarsız başarı	Last 256 checks · passed / run · passed without retries
+{when} · {agent} · çıkış {code}	{when} · {agent} · exit {code}
+Tüm turlar	All turns
+Hata kaydı	Failure log
+Gösterilecek tur yok.	No turns to show.
+Başarısız	Failed
+Kesildi	Interrupted
+Tura git	Go to turn
+{} · {tokens} token · {} adım	{} · {tokens} tokens · {} steps
+çıkış {code}	exit {code}
+Proje zaman çizelgesi	Project timeline
+Son olaylar, testler ve ajan sonuçları (/timeline)	Recent events, checks and agent results (/timeline)
+Son kararlı sürüm {v} · Denetim {at}	Latest stable release {v} · Checked {at}
+Sürüm doğrulanamadı · Son deneme {at}	Version unavailable · Last attempt {at}
+Kurulum ve önceki sürüme dönüş	Installing and reverting to an earlier release
+“İndir” düğmesi GitHub sürüm sayfasını açar. Kurulumdan önce ayarlarını yedekle ve dosyanın SHA-256 değerini yayımlanan özetle karşılaştır. Geri dönmek için Sürümler’den önceki paketi seç. Yeni verilerin eski sürümle uyumunu kontrol et.	Download opens the GitHub release page. Before installing, back up your settings and compare the file’s SHA-256 hash with the published checksum. To revert, select a previous package under Releases. Check that it supports your newer data.
+Depolama ve geçmiş	Storage and history
+Proje geçmişini aç, saklama süresini ve disk sınırını ayarla.	Enable project history and set the retention period and storage limit.
+Geçmişi yönet	Manage history
+Ana hedef:\n{goal}\n\nÖnceki adımın çıktısı:\n{details}	Main goal\n{goal}\n\nOutput from the previous step\n{details}
+Dosyalar projenin bulunduğu makinede saklanır. Kapatmak eski kayıtları silmez.	Files stay on the project host. Turning this off preserves existing snapshots.
+Kalıcı proje geçmişi	Persistent project history
+Etkinleştir	Enable
+Saklama süresi (gün) · Bu makinedeki tüm projeler	Retention in days · All projects on this computer
+Seçici geri alma · Düzenlenmiş metin dosyaları (en fazla 1 MB)	Selective undo · Modified text files up to 1 MB
+İlk 500 dosya gösteriliyor.	Showing the first 500 files.
+İlk değişen satır gösterilir. Onay, dosyadaki tüm tur değişikliklerini geri alır.	The preview shows the first changed line. Confirming undoes all changes from this turn in the file.
+Ayrı klasöre çıkar	Extract to a separate folder
+Bu projenin sabitlenmemiş kayıtları silinecek.	All unpinned snapshots for this project will be deleted.
+Bu sırada sabitlenmiş araç yok.	No tool is pinned in that position.
+Geçmişi yönet veya ayrı klasöre çıkar (/historypoints)	Manage history or extract to a separate folder (/historypoints)
+Son kullanılanlar	Recently used
+Kapatılan uzak oturum sayısı: {n}	Remote sessions closed · {n}
+Bu bağlantıdaki boşta kalanları kapat	Close idle sessions on this connection
+Geçişten sonra profili yeni sohbette uygula.	Apply the profile in the new chat after switching.
+Proje komut izinleri güncellendi.	Project command permissions updated.
+Komut kurallarını onayla	Approve command rules
+Onayı kaldır	Revoke approval
+Bekleniyor…	Waiting…
+Uygun dosya yok.	No eligible files.
+Dosyadaki turu geri al	Undo this turn in the file
+Zaman Makinesi	Time Machine
+Gizle	Hide
+Proje karar defteri	Project decision log
+Sohbetleri Acil, Bug, Refactor gibi etiketlerle grupla (/tags)	Group chats with tags like Urgent, Bug and Refactor (/tags)
+Telegram / Discord / Webhook bildirimleri	Telegram, Discord and webhook notifications
+Favoriler · /tools 1, /tools 2…	Favorites · /tools 1, /tools 2…
+{} → HEAD · {} commit	{} → HEAD · {} commits
+Taslak içeriği ve tekrarları incele (/xray)	Inspect draft contents and duplicates (/xray)
+Geçmiş aktarımı	Carried history
+Açılıştaki taslak · Yerel inceleme, hiçbir içerik gönderilmedi.	Draft snapshot · Local review. Nothing was sent.
+Sohbet değişti. Yenile.	Chat changed. Refresh the view.
+Metin için 2–4 bayt/token. Dosya içeriği, görseller ve sağlayıcının eklediği bağlam hariç.	Estimate of 2–4 bytes per text token. Excludes file contents, images and context added by the provider.
+Ekler yükleniyor. Bitince yenile.	Loading attachments. Refresh when complete.
+İlk 30 bölüm gösteriliyor.	Showing the first 30 sections.
+Olası gizli bilgi. Göndermeden önce şu satırları kontrol et.	Possible sensitive information. Review these lines before sending.
+Tekrarlanan satırlar	Repeated lines
+Aynı dosya yolu	Same file path
+Taslakta ve son 32 iletideki metin ve araç çıktılarında en az 32 baytlık aynı satırlar aranır. Geçmiş taraması en fazla 512 KB. Eklerin yalnızca yolları karşılaştırılır.	Checks identical lines of 32 bytes or more in the draft and the last 32 messages, including tool output. Up to 512 KB of history is scanned. Compares attachments by path only.
+Proje kökünde görülen kurallar · Ajanın bunları okuması garanti edilmez.	Rule files in the project root · The agent may or may not read them.
+Proje kökünde bilinen kural dosyası görülmedi.	No known rule files found in the project root.
+Proje kuralları doğrulanmadı.	Project rules were not verified.
+Dosya çakışmaları	File conflicts
+İki eşzamanlı tur aynı dosyayı bildiriyor.	Two concurrent turns report changes to the same file.
+İncele	Review
+Açık sohbet başına son 12 tur. Yama satırları farklı dosya sürümlerine ait olabilir.	Last 12 turns per open chat. Patch lines may refer to different file revisions.
+Çakışma varsa ikinci izni beklet. Yeni işleri ayrı çalışma alanında başlat.	If there is a conflict, leave the second approval pending. Start new tasks in a separate workspace.
+Geçmişi de göster	Include past turns
+Yalnızca çalışanlar	Running only
+Kilit yalnızca hedefini bildiren yerel işleri engeller. Ajanı durdurmaz ve tur bitince kalkar.	Locks block only local jobs that declare their target. The agent continues and the lock expires when the turn ends.
+Kilidi bırak	Release lock
+Olası satır çakışması · {lo}–{hi}	Possible line overlap · {lo}–{hi}
+Klasör değişikliği gözlendi. Yazarı kesin değil.	Folder changes detected. Authorship is uncertain.
+Ortak dosya · Satır çakışması doğrulanmadı.	Shared file · No confirmed line overlap.
+Tur için kilitle	Lock for turn
+Bildirilen eşzamanlı dosya değişikliği yok.	No simultaneous file changes reported.
+İlk 40 eşleşme gösteriliyor.	Showing the first 40 matches.
+Deney alanı	Sandbox
+Ortak dosyaları ve yazma kilitlerini incele (/conflicts)	Review shared files and write locks (/conflicts)
+Sırada	Queued
+{used:.1} MB / {mb} MB · {days} gün	{used:.1} MB / {mb} MB · {days} days
+Süre ve disk sınırını uzak bilgisayardan değiştirebilirsin.	Change retention and disk limits on the remote computer.
+{} gün · {} MB	{} days · {} MB
+Bu sınırlar tüm projelere uygulanır. Sınırı aşan sabitlenmemiş kayıtlar silinebilir.	These limits apply to every project. Unpinned snapshots over the limit may be deleted.
+Sınırları uygula	Apply limits
+Etiket oluşturulamadı veya hedefi doğrulanamadı. Yayın durdu. GitHub’daki etiketi kontrol et.	The tag could not be created or verified. Publication stopped. Check the tag on GitHub.
+Onay, GitHub’da etiket oluşturur ve ardından sürümü yayımlar. Yayın başarısız olursa etiket korunur. Onay için aşağıdaki metni gir.	Confirmation creates a GitHub tag and then publishes the release. If publication fails, the tag is kept. Enter the text below to confirm.
+Süreç · PID	Process · PID
+Boş disk	Free disk
+Sabit süre	Fixed timeout
+Yük	Load
+Otomasyon	Automation
+Kod ve Git	Code & Git
+Aramayı temizle	Clear search
+Bu tura ilet	Steer reply
+İndirilenler klasörü bulunamadı.	The Downloads folder could not be found.
+İndirilenler klasörüne kaydedilemedi: {e}	Could not save to Downloads: {e}
+{name} İndirilenler klasörüne kaydedildi.	{name} was saved to Downloads.
+Klasörde göster	Show in folder
+Dosya İndirilenler klasörüne kaydedildi ancak klasör açılamadı.	The file was saved to Downloads but the folder could not be opened.
+Geçici kopyayı göster	Show temporary copy
+İndirilenler klasörüne kaydediliyor…	Saving to Downloads…
+<%1 önbellek	<1% cached
+>%99 önbellek	>99% cached

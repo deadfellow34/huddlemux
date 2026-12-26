@@ -360,3 +360,76 @@ fn the_log_is_read_beside_the_window_while_it_grows() {
     );
     let _ = std::fs::remove_file(log);
 }
+
+fn nine_agents(size: Size) -> (App, Window) {
+    let mut a = app();
+    let _ = a.update(Msg::Size(size));
+    a.prefs.chat_width = 0;
+    let mut roster = Roster::default();
+    for number in 1..=9 {
+        let line = format!(
+            r#"{{"type":"system","subtype":"task_started","task_id":"test-{number}","task_type":"local_agent","subagent_type":"Explore","description":"Worker {number}"}}"#
+        );
+        roster.claude(&json::parse(line.as_bytes()).unwrap());
+    }
+    let turn = a.current().turn;
+    a.tab().docs.last_mut().unwrap().agents(roster.rows);
+    a.tab().attempt().unwrap().roster_open = false;
+    let _ = a.update(Act::Open(turn, 1).into());
+    (a, Window::of(size))
+}
+
+#[test]
+fn the_sheet_uses_the_window_and_the_ninth_agent_is_one_click_away() {
+    let size = Size::new(1366., 768.);
+    let (mut a, mut w) = nine_agents(size);
+    let sheet = w.place(&a, "aide-sheet").unwrap();
+    let log = w.place(&a, "aide-detail").unwrap();
+    assert!(
+        sheet.width > size.width * 0.9 && sheet.height > size.height * 0.84,
+        "{sheet:?}"
+    );
+    assert!(log.width > 950. && log.height > 520., "{log:?}");
+    let last = w.spot(&a, "Worker 9").unwrap();
+    assert!(
+        last.x + last.width < log.x && last.y + last.height < sheet.y + sheet.height,
+        "{last:?}, {sheet:?}"
+    );
+    w.settle_on(&mut a, "Worker 9");
+    assert_eq!(a.current().aides.open.as_ref().unwrap().row.id(), "test-9");
+    assert!(w.texts(&a).iter().any(|s| s == "9 / 9"));
+    assert_eq!(w.place(&a, "aide-sheet").unwrap(), sheet);
+}
+
+#[test]
+fn a_narrow_window_can_pick_an_agent_and_return_to_the_log() {
+    let (mut a, mut w) = nine_agents(Size::new(550., 700.));
+    assert!(w.place(&a, "aide-detail").unwrap().width > 500.);
+    w.settle_on(&mut a, "Alt ajanlar");
+    assert!(a.current().aides.open.as_ref().unwrap().choosing);
+    w.click(&mut a, "Worker 8");
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert!(!sheet.choosing);
+    assert_eq!(sheet.row.id(), "test-8");
+    assert!(w.texts(&a).iter().any(|s| s == "8 / 9"));
+    tell(
+        &mut a,
+        vec![
+            entry(true, Part::Text("Review the package".into())),
+            entry(false, Part::Text("Answer stays".into())),
+        ],
+    );
+    let before = w.texts(&a);
+    let serial = a.current().aides.open.as_ref().unwrap().serial;
+    w.settle_on(&mut a, "Alt ajanlar");
+    assert!(a.current().aides.open.as_ref().unwrap().choosing);
+    w.click(&mut a, "Geri");
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert!(!sheet.choosing);
+    assert_eq!(sheet.serial, serial);
+    assert_eq!(sheet.docs.last().unwrap().raw, "Answer stays");
+    let after = w.texts(&a);
+    assert_eq!(before, after);
+    assert!(after.iter().any(|s| s == "Görev"));
+    assert!(w.place(&a, "aide-detail").is_some());
+}

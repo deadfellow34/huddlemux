@@ -114,14 +114,10 @@ fn nothing_but_headings_stands_outside_the_rows() {
         "Bildirimler",
         "Harcama sınırı",
         "Bilgisayar",
+        "Depolama ve geçmiş",
         "Proje",
     ];
-    let general = general.into_iter();
-    let general = general.filter(|title| *title != "Bilgisayar" || crate::awake::offered());
-    assert_eq!(
-        rest(&mut a, SettingsTab::General),
-        general.collect::<Vec<_>>()
-    );
+    assert_eq!(rest(&mut a, SettingsTab::General), general);
     let looks = [
         "Görsel stil",
         "Koyu temanın renkleri",
@@ -136,6 +132,8 @@ fn nothing_but_headings_stands_outside_the_rows() {
         "Mesaj yazma",
         "Yanıtın arkasındaki iş",
         "Bu seçenekler yalnızca görünümü değiştirir, modelin çabası aynı kalır.",
+        "Eş zamanlı alt ajan sınırı",
+        "1–255 arası bir sayı gir. Varsayılana dönmek için alanı boşalt. Yeni sohbetlerde geçerlidir. SSH için uzak Huddlemux’u da güncelle.",
         "İzin politikası",
     ];
     assert_eq!(rest(&mut a, SettingsTab::Chat), chat);

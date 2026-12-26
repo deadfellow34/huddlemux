@@ -6,6 +6,7 @@ mod aide;
 mod ask;
 mod chats;
 mod computers;
+mod delivery;
 pub(crate) mod devices;
 mod events;
 pub(crate) mod fetch;
@@ -200,6 +201,7 @@ const DEVICE: u8 = 4;
 
 #[derive(Clone)]
 pub enum Ui {
+    Delivery(delivery::Action),
     Step(Step),
     /// On to the next step, or the connection after the last one.
     Next,
@@ -266,6 +268,7 @@ impl std::fmt::Debug for Ui {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Op {
+    Receipt,
     RefreshJobs,
     Queue,
     /// Serial expected in the poll after the host accepts this direction.
@@ -380,6 +383,7 @@ pub struct Link {
 }
 #[derive(Default)]
 pub struct Target {
+    pub(crate) delivery: delivery::Delivery,
     pub queue_version: String,
     pub steer_serial: u64,
     /// Acknowledged while a queue change may still be in flight.
@@ -582,6 +586,7 @@ impl App {
     pub fn ssh_event(&mut self, event: Ui) -> Task<Msg> {
         let state = &mut self.ssh;
         match event {
+            Ui::Delivery(a) => return self.delivery_event(a),
             Ui::Step(step) if state.guide && !state.busy() => {
                 state.abort();
                 state.settle();
@@ -999,7 +1004,17 @@ impl App {
                 if let Some(space) = space {
                     match write {
                         true => self.ssh.granted.insert(space),
-                        false => self.ssh.granted.remove(&space),
+                        false => {
+                            for s in self
+                                .tabs
+                                .iter_mut()
+                                .filter_map(|t| t.ssh.as_mut())
+                                .filter(|s| s.space == space)
+                            {
+                                s.delivery.revoke();
+                            }
+                            self.ssh.granted.remove(&space)
+                        }
                     };
                 }
                 return self.ssh_request(

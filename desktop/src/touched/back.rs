@@ -1,5 +1,5 @@
-//! Takes back what a turn changed, or makes it again. Every file has to be as the
-//! turn left it. What will happen to each of them is shown first.
+//! Takes back what a turn changed, or makes it again. Later edits can be
+//! preserved if they merge cleanly. Show the result before writing.
 use super::{Act, At};
 use crate::lang::text;
 use crate::{
@@ -90,7 +90,7 @@ impl App {
                 } else {
                     (&before, &after)
                 };
-                let plan = |store: &_| Restore::look(store, &dir, from, to, &paths);
+                let plan = |store: &_| Restore::selective(store, &dir, from, to, &paths);
                 records.with(plan).map(Box::new)
             },
             move |plan| Act::Ready(at, again, plan).into(),
@@ -233,13 +233,25 @@ impl App {
                     let notes = [to, mixed].into_iter().flatten();
                     let notes = notes.map(|note| small(note, c.muted));
                     let notes = Column::with_children(notes).spacing(4);
-                    let body = column![place(&one.path, c).push(notes), about(alone(ask.again))];
-                    (question(one, ask.again), body, bar)
+                    let (title, detail) = if plan.merge_preview(&one.path).is_some() {
+                        (act.to_owned(), MERGE)
+                    } else {
+                        (question(one, ask.again), alone(ask.again))
+                    };
+                    let body = column![place(&one.path, c).push(notes), about(detail)];
+                    (title, body, bar)
                 } else {
                     let count = plan.files().len();
-                    let title = match ask.again {
-                        true => format!("{count} dosyadaki değişiklik yeniden uygulansın mı?"),
-                        false => format!("{count} dosya bu turdan önceki haline dönsün mü?"),
+                    let title = if plan
+                        .files()
+                        .iter()
+                        .any(|f| plan.merge_preview(&f.path).is_some())
+                    {
+                        act.to_owned()
+                    } else if ask.again {
+                        format!("{count} dosyadaki değişiklik yeniden uygulansın mı?")
+                    } else {
+                        format!("{count} dosya bu turdan önceki haline dönsün mü?")
                     };
                     // What does not go along is said first.
                     let stay = match plan.left() {
@@ -281,7 +293,11 @@ impl App {
             list = list.push(entry("Aynı kalacak", c.gold, &left.path, notes, c))
         }
         for file in plan.files().iter().take(ROWS) {
-            let (what, tone) = verb(file.kind, again, c);
+            let (what, tone) = if plan.merge_preview(&file.path).is_some() {
+                ("Birleştirme", c.fg)
+            } else {
+                verb(file.kind, again, c)
+            };
             list = list.push(entry(what, tone, &file.path, remarks(plan, file), c))
         }
         let more = |count: usize| count.saturating_sub(ROWS);
@@ -331,8 +347,13 @@ fn question(file: &FileChange, again: bool) -> String {
         (Kind::Modified, _) => format!("{one} bu turdan önceki haline dönsün mü?"),
     }
 }
+const MERGE: &str =
+    "Sonraki bağımsız düzenlemeler korunacak. İlk değişen satır yukarıda gösteriliyor.";
 /// What else happens to a file.
 fn remarks(plan: &Restore, file: &FileChange) -> [Option<String>; 2] {
+    if let Some(preview) = plan.merge_preview(&file.path) {
+        return [None, Some(preview.to_owned())];
+    }
     let to = file.from.as_ref();
     let to = to.map(|to| format!("{} olacak", clean(to)));
     let mixed = plan.mixed(file);

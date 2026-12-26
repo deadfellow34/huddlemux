@@ -114,7 +114,13 @@ impl Watch {
     pub fn compare(self) -> Touched {
         let pair = self.before.and_then(|before| Ok((before, self.after?)));
         let found = pair.and_then(|(before, after)| {
-            let files = self.records.with(|store| store.changes(&before, &after))?;
+            let files = self.records.with(|store| {
+                let files = store.changes(&before, &after)?;
+                // The archive reports errors on its status page. A failed save
+                // must not disable in-session diff, undo or redo.
+                let _ = store.archive_turn(&self.dir, &before, &after, files.len());
+                Ok(files)
+            })?;
             Ok((files, (before, after)))
         });
         match found {

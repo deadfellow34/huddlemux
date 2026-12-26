@@ -136,3 +136,14 @@ fn over_ssh_the_question_goes_to_another_assistant_there() {
     assert!(a.tabs.last().unwrap().followups.pending.is_some());
     assert_eq!((a.current().id, a.pair.other), (first, Some(id)));
 }
+
+#[test]
+fn file_links_use_the_project_of_the_pane_that_was_clicked() {
+    let (mut a, first, second) = app();
+    let _ = a.update(beside(second));
+    let link = |s: &str| Act::Link(Open::Link(s.into())).into();
+    let _ = a.update(link("https://example.org/report.html"));
+    assert_eq!(a.current().id, first);
+    let _ = a.update(link("file:///tmp/report.html"));
+    assert_eq!(a.current().id, second);
+}

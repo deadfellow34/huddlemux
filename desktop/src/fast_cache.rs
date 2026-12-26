@@ -10,7 +10,7 @@ use huddlemux_core::{cache::hash, system};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -30,23 +30,57 @@ fn root() -> Option<PathBuf> {
     Some(system::own().ok()?.join("cache"))
 }
 
-fn deflate_write(path: &Path, payload: &[u8]) -> Result<(), String> {
+/// Bound the original JSON even when it compresses to a few bytes. Buffer
+/// the many small writes from serde, never the whole uncompressed response.
+struct Limited<W> {
+    writer: W,
+    remaining: u64,
+}
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn deflate_write(path: &Path, payload: &Value) -> Result<bool, String> {
+    let enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    let mut limit = Limited {
+        writer: BufWriter::new(enc),
+        remaining: MAX_ENTRY_BYTES,
+    };
+    if let Err(e) = serde_json::to_writer(&mut limit, payload) {
+        if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            return Ok(false);
+        }
+        return Err(e.to_string());
+    }
+    let enc = limit.writer.into_inner().map_err(|e| e.to_string())?;
+    let packed = enc.finish().map_err(|e| e.to_string())?;
+    if packed.len() as u64 > MAX_ENTRY_BYTES {
+        return Ok(false);
+    }
     if let Some(parent) = path.parent() {
         system::private(parent).map_err(|e| e.to_string())?;
     }
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(payload).map_err(|e| e.to_string())?;
-    let packed = enc.finish().map_err(|e| e.to_string())?;
-    system::atomic(path, &packed).map_err(|e| e.to_string())
+    system::atomic(path, &packed).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn inflate_read(path: &Path) -> Option<Vec<u8>> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_ENTRY_BYTES {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ENTRY_BYTES {
         return None;
     }
-    let packed = fs::read(path).ok()?;
-    let dec = DeflateDecoder::new(packed.as_slice());
+    let dec = DeflateDecoder::new(file.take(MAX_ENTRY_BYTES));
     let mut out = Vec::new();
     dec.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= MAX_ENTRY_BYTES).then_some(out)
@@ -99,11 +133,9 @@ impl ChatWriter {
         if self.saved.is_some_and(|old| old.0 == fingerprint) && self.saved == stamp() {
             return Ok(false);
         }
-        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+        if !deflate_write(path, payload)? {
             return Ok(false);
         }
-        deflate_write(path, &bytes)?;
         self.saved = stamp();
         Ok(true)
     }
@@ -131,41 +163,49 @@ pub(crate) fn save_story(
 ) {
     let Some(base) = root() else { return };
     std::thread::spawn(move || {
-        let _ = save_story_at(&base, &space, &bin, &session, &steps, &stamp, &payload);
+        let _ = save_story_at(&base, &space, &bin, &session, &steps, &stamp, payload);
     });
 }
 
 /// Keep the visible transcript only. A partial transcript must always fetch
 /// the full page, even when the remote file stamp has not changed.
-fn transcript(payload: &Value) -> (Value, bool) {
-    let mut page = json!({});
+fn transcript(mut payload: Value) -> (Value, bool) {
+    let Some(page) = payload.as_object_mut() else {
+        return (Value::Null, true);
+    };
     let mut partial = false;
-    for key in ["v", "revision", "offset", "older", "now", "follow", "page"] {
-        if let Some(value) = payload.get(key) {
-            page[key] = value.clone();
-        }
-    }
-    for key in ["entries", "messages"] {
-        let Some(rows) = payload[key].as_array() else {
-            continue;
-        };
-        let mut texts = Vec::new();
-        for row in rows {
-            if !row["text"].is_string() {
+    page.retain(|key, value| match key.as_str() {
+        "v" | "revision" | "offset" | "now" => value.is_number(),
+        "older" => value.is_string(),
+        "follow" | "page" => value.is_boolean(),
+        "entries" | "messages" => {
+            let Some(rows) = value.as_array_mut() else {
                 partial = true;
-                continue;
-            }
-            let mut text = json!({});
-            for field in ["text", "user", "at", "pictures", "mark"] {
-                if let Some(value) = row.get(field) {
-                    text[field] = value.clone();
-                }
-            }
-            texts.push(text);
+                return false;
+            };
+            rows.retain_mut(|row| {
+                let Some(fields) = row
+                    .as_object_mut()
+                    .filter(|m| m.get("text").is_some_and(Value::is_string))
+                else {
+                    partial = true;
+                    return false;
+                };
+                fields.retain(|field, v| match field.as_str() {
+                    "text" => true,
+                    "user" => v.is_boolean(),
+                    "at" => v.is_null() || v.is_i64(),
+                    "pictures" => v.is_u64(),
+                    "mark" => v.as_str().is_some_and(huddlemux_core::model::safe_id),
+                    _ => false,
+                });
+                true
+            });
+            true
         }
-        page[key] = Value::Array(texts);
-    }
-    (page, partial)
+        _ => false,
+    });
+    (payload, partial)
 }
 
 fn save_story_at(
@@ -175,21 +215,20 @@ fn save_story_at(
     session: &str,
     steps: &str,
     stamp: &str,
-    payload: &Value,
+    payload: Value,
 ) -> Result<(), String> {
     if stamp.is_empty() || session.is_empty() {
         return Ok(());
     }
     let (page, partial) = transcript(payload);
-    let envelope = json!({ "stamp": stamp, "v": page, "partial": partial,
+    let mut envelope = json!({ "stamp": stamp, "partial": partial,
         "saved": huddlemux_core::time::now() });
-    let bytes = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
-        return Ok(());
-    }
+    // json! serializes expressions into new Values, so move the transcript in separately.
+    envelope["v"] = page;
     let path = story_path(base, space, bin, session, steps);
-    deflate_write(&path, &bytes)?;
-    prune_stories(&base.join("stories"), MAX_STORIES, MAX_STORY_BYTES);
+    if deflate_write(&path, &envelope)? {
+        prune_stories(&base.join("stories"), MAX_STORIES, MAX_STORY_BYTES);
+    }
     Ok(())
 }
 
@@ -212,14 +251,14 @@ fn load_story_at(
     steps: &str,
 ) -> Option<(String, Value)> {
     let raw = inflate_read(&story_path(base, space, bin, session, steps))?;
-    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let mut v: Value = serde_json::from_slice(&raw).ok()?;
     let stamp = v["stamp"].as_str()?.to_owned();
     if stamp.is_empty() {
         return None;
     }
     // Ignore older files that included unfiltered tool output and no clock.
     let saved = v["saved"].as_i64()?;
-    let mut body = v.get("v")?.clone();
+    let mut body = v.get_mut("v")?.take();
     if let Some(now) = body["now"].as_i64() {
         // Clock::of compares the host clock with the local clock at read time.
         let elapsed = huddlemux_core::time::now().saturating_sub(saved);
@@ -315,6 +354,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_transcript_moves_text_and_drops_private_and_nested_values() {
+        let page = json!({
+            "entries":[{"text":"Açık 🌍", "user":true, "pictures":3, "mark":"turn_7", "sent":["private"]},
+                       {"text":"Yanıt", "user":{"key":"private"}, "mark":{"nested":"private"},
+                        "at":["private"], "pictures":["private"], "step":{"input":"private"}},
+                       {"thought":"private"}],
+            "messages":[{"text":"Eski kayıt", "mark":"bad id", "at":null}],
+            "queue":{"photo":"private"}, "older":{"nested":"private"}, "follow":true
+        });
+        let text = page["entries"][0]["text"].as_str().unwrap().as_ptr();
+        let (filtered, partial) = transcript(page);
+        assert!(partial);
+        assert_eq!(
+            filtered["entries"][0]["text"].as_str().unwrap().as_ptr(),
+            text
+        );
+        assert_eq!(
+            filtered,
+            json!({
+                "entries":[{"text":"Açık 🌍", "user":true, "pictures":3, "mark":"turn_7"},
+                           {"text":"Yanıt"}],
+                "messages":[{"text":"Eski kayıt", "at":null}], "follow":true
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_json_never_replaces_a_good_cache_file() {
+        let path = std::env::temp_dir().join(format!("huddlemux-limit-{}.z", std::process::id()));
+        let old = json!({"ok":true});
+        assert!(deflate_write(&path, &old).unwrap());
+        // The quotes take it over the limit even though deflate would compress it well.
+        let huge = Value::String("a".repeat(MAX_ENTRY_BYTES as usize));
+        assert!(!deflate_write(&path, &huge).unwrap());
+        assert_eq!(
+            inflate_read(&path).unwrap(),
+            serde_json::to_vec(&old).unwrap()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn ssh_chats_and_stories_round_trip_with_lru_eviction() {
         let dir = std::env::temp_dir().join(format!("huddlemux-fast-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -342,7 +423,7 @@ mod tests {
                 &format!("s{i}"),
                 "short",
                 &format!("100:{i}"),
-                &body,
+                body.clone(),
             )
             .unwrap();
         }
@@ -355,7 +436,7 @@ mod tests {
             {"user":true,"text":"hi","at":now-300}, {"step":{"input":"secret","patch":"+private"}},
             {"thought":"private"},{"remark":"temporary"}
         ]});
-        save_story_at(&dir, "mac#p1", "agy", "detail", "full", "123:4", &page).unwrap();
+        save_story_at(&dir, "mac#p1", "agy", "detail", "full", "123:4", page).unwrap();
         let path = story_path(&dir, "mac#p1", "agy", "detail", "full");
         let raw = inflate_read(&path).unwrap();
         let mut record: Value = serde_json::from_slice(&raw).unwrap();
@@ -365,7 +446,7 @@ mod tests {
         );
         assert!(record["v"].get("queue").is_none());
         record["saved"] = json!(now - 3600);
-        deflate_write(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(deflate_write(&path, &record).unwrap());
         let (stamp, body) = load_story_at(&dir, "mac#p1", "agy", "detail", "full").unwrap();
         assert_eq!(stamp, "");
         assert!(huddlemux_core::remote::Reply::decode(&serde_json::to_vec(&body).unwrap()).is_ok());

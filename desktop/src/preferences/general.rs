@@ -114,6 +114,18 @@ impl App {
                     c,
                 )),
                 Some(setting(
+                    "Yerel kaynak profili",
+                    "Tasarruf 30 sn, Dengeli 2–5 dk, Performans 10–30 dk. Otomatik, RAM kullanımına göre ayarlar.",
+                    iced::widget::container(crate::suite::resources::profiles(self.prefs.idle_minutes, c)).width(220),
+                    c,
+                )),
+                Some(setting(
+                    "Kaynaklar ve süreçler",
+                    "Yerel bilgisayar ve bağlı SSH sunucuları",
+                    kit::press("Süreçleri göster", kit::Look::Outline, Some(crate::suite::Act::Open(crate::suite::DialogKind::Resources).into())),
+                    c,
+                )),
+                Some(setting(
                     "Boştaki asistanlar",
                     free,
                     kit::press("Şimdi kapat", kit::Look::Outline, (count > 0).then_some(crate::app::Msg::ReleaseIdle)),
@@ -121,6 +133,7 @@ impl App {
                 )),
                 crate::awake::offered().then(|| self.awake_setting(c)),
             ], c),
+            group("Depolama ve geçmiş", [Some(setting("Zaman Makinesi", "Proje geçmişini aç, saklama süresini ve disk sınırını ayarla.", kit::press("Geçmişi yönet", kit::Look::Outline, Some(crate::suite::Act::Open(crate::suite::DialogKind::History).into())),c))], c),
             group("Proje", rows, c)
         ]
         .spacing(22)

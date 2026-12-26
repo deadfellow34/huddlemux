@@ -111,6 +111,43 @@ fn sent(asked: &std::sync::mpsc::Receiver<Input>) -> (String, Option<String>, Op
 }
 
 #[test]
+fn subagent_limit_follows_the_local_or_ssh_chat() {
+    use huddlemux_core::connection::Connection;
+    use std::num::NonZeroU8;
+    for remote in [None, Some(false), Some(true)] {
+        let mut a = app();
+        let local = NonZeroU8::new(5);
+        a.prefs.agent_limits.set(Connection::Claude, false, local);
+        a.prefs
+            .agent_limits
+            .set(Connection::Claude, true, NonZeroU8::new(20));
+        if let Some(old) = remote {
+            a.ssh_saved();
+            a.far_from("Ofis", "/srv/proje".into(), old);
+            let asked = a.far_hears();
+            a.tab().draft = text_editor::Content::with_text("Derle");
+            let _ = crate::testing::answers(a.update(Msg::Send));
+            let heard = asked.lock().unwrap();
+            let send = heard.iter().find(|v| v["op"] == "send");
+            if old {
+                assert!(send.is_none());
+                assert!(a.current().error.contains("SSH"));
+                assert_eq!(a.current().draft.text(), "Derle");
+            } else {
+                assert_eq!(send.unwrap()["subagent_limit"], 20);
+            }
+        } else {
+            a.tab().chat.connection = Connection::Claude;
+            let (worker, asked) = Handle::idle();
+            a.tab().worker = Some(worker);
+            write(&mut a, "Derle");
+            let _ = a.update(Msg::Send);
+            assert_eq!(asked.try_recv().unwrap().chat.subagent_limit, local);
+        }
+    }
+}
+
+#[test]
 fn enter_during_a_turn_queues_the_message() {
     let mut a = app();
     let asked = running(&mut a);

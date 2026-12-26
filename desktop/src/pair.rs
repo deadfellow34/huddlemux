@@ -155,7 +155,7 @@ impl App {
             }
             Act::Link(what) => {
                 // The name of a file means one in the project of that chat.
-                let web = matches!(&what, Open::Link(url) if url.contains("://"));
+                let web = matches!(&what, Open::Link(url) if url.contains("://") && !url.starts_with("file://"));
                 let swap = match web {
                     true => Task::none(),
                     false => self.pair_act(Act::Swap),

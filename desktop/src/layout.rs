@@ -58,6 +58,18 @@ impl Heights {
     pub fn clear(&mut self) {
         self.sums.clear();
     }
+    /// Build a complete list in one pass, reusing its previous storage.
+    /// Each finished subtree adds its sum to the next larger one.
+    pub fn rebuild(&mut self, heights: impl Iterator<Item = f32>) {
+        self.sums.clear();
+        self.sums.extend(heights.map(f64::from));
+        for i in 0..self.sums.len() {
+            let parent = i | (i + 1);
+            if parent < self.sums.len() {
+                self.sums[parent] += self.sums[i];
+            }
+        }
+    }
     fn prefix(&self, mut n: usize) -> f64 {
         let mut y = 0.;
         while n > 0 {
@@ -138,6 +150,26 @@ impl Heights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_a_sidebar_matches_pushing_even_after_it_folds_and_reopens() {
+        let mut rebuilt = Heights::default();
+        for n in [1203, 6, 0, 1, 512] {
+            let heights = (0..n).map(|i| if i % 9 == 0 { HEADER } else { CARD });
+            let mut pushed = Heights::default();
+            for h in heights.clone() {
+                pushed.push(h);
+            }
+            rebuilt.rebuild(heights);
+            assert_eq!(rebuilt.sums, pushed.sums);
+            for offset in [0., 481., 25000., 55000.] {
+                assert_eq!(
+                    rebuilt.window(offset, 760., false),
+                    pushed.window(offset, 760., false)
+                );
+            }
+        }
+    }
 
     fn slot(answer: bool, day: Option<i64>) -> Slot {
         Slot { answer, day }

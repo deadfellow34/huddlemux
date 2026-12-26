@@ -31,7 +31,7 @@ const SCROLLER_MARGIN: f32 = 2.;
 /// this much padding there.
 pub const SCROLL_LANE: f32 = SCROLLER + 2. * SCROLLER_MARGIN;
 /// Share of a tone in a fill behind text of the same tone.
-const TINT: f32 = 0.14;
+pub(crate) const TINT: f32 = 0.14;
 const TIP_DELAY: Duration = Duration::from_millis(350);
 const TIP_WIDTH: f32 = 380.;
 
@@ -210,9 +210,8 @@ pub fn floating(radius: f32, c: Ink) -> impl Fn(&Theme, button::Status) -> butto
         }
     }
 }
-/// A list that is cut off at its lower edge says so there: its last lines fade out,
-/// and a button scrolls on. `name` is the id of the list; its content begins `left`
-/// from its edge.
+/// An overflowing list fades at the bottom and offers a page-down button in
+/// its own row when space permits. Content starts `left` from the edge of `name`.
 pub fn more_below<'a>(
     list: Scrollable<'a, Msg>,
     name: &'static str,
@@ -428,15 +427,21 @@ fn segment<'a>((title, chosen, msg): (&'a str, bool, Msg)) -> El<'a> {
             button::Style {
                 background: Some(
                     if chosen {
-                        c.layer
-                    } else if hot {
                         c.active
+                    } else if hot {
+                        c.layer
                     } else {
                         Color::TRANSPARENT
                     }
                     .into(),
                 ),
-                text_color: if chosen { c.fg } else { c.muted },
+                text_color: if chosen {
+                    c.mint
+                } else if hot {
+                    c.fg
+                } else {
+                    c.muted
+                },
                 border: Border::default().rounded(6).width(1).color(if chosen {
                     c.strong.scale_alpha(0.6)
                 } else {
@@ -477,7 +482,10 @@ pub fn setting_in<'a>(
 ) -> El<'a> {
     let (title, hint) = (title.into(), hint.into());
     let words = column![
-        text(title.clone()).size(14).color(ink),
+        text(title.clone())
+            .size(14)
+            .font(weight(Weight::Medium))
+            .color(ink),
         (!hint.is_empty()).then(|| small(hint.clone(), c.muted))
     ];
     let row = row![words.spacing(3).width(Fill), control.into()]
@@ -528,16 +536,26 @@ pub fn still<'a>(on: bool, c: Ink) -> El<'a> {
     knob(on, None, c)
 }
 fn knob<'a>(on: bool, msg: Option<Msg>, c: Ink) -> El<'a> {
-    toggler(on)
+    // iced starts a freshly built toggler with Disabled until the first
+    // redraw, even when the control already accepts input.
+    let still = msg.is_none();
+    let switch = toggler(on)
         .size(20)
-        .on_toggle_maybe(msg.map(|msg| move |_| msg.clone()))
+        .on_toggle_maybe(msg.clone().map(|msg| move |_| msg.clone()))
         .style(move |theme, status| {
             let hot = matches!(status, toggler::Status::Hovered { .. });
-            let still = matches!(status, toggler::Status::Disabled { .. });
             let (track, edge, knob) = if still {
                 (c.sunken, c.edge, if on { c.strong } else { c.edge })
             } else if on {
-                (c.mint, c.mint, c.bg)
+                (
+                    if hot {
+                        c.mint.scale_alpha(0.85)
+                    } else {
+                        c.mint
+                    },
+                    c.mint,
+                    c.bg,
+                )
             } else {
                 (c.sunken, if hot { c.muted } else { c.strong }, c.muted)
             };
@@ -551,7 +569,11 @@ fn knob<'a>(on: bool, msg: Option<Msg>, c: Ink) -> El<'a> {
                 ..toggler::default(theme, status)
             }
         })
-        .into()
+        .into();
+    match msg {
+        Some(action) => focusable(switch, action),
+        None => switch,
+    }
 }
 /// A number between two buttons. A button without a message is at its end.
 pub fn stepper<'a>(value: String, less: Option<Msg>, more: Option<Msg>, c: Ink) -> El<'a> {

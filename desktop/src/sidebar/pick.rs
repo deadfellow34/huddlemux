@@ -19,7 +19,7 @@ use iced::{
     keyboard::Modifiers,
     widget::{container, row},
 };
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 /// Chats that nobody has used for so many days are old.
 const OLD: i64 = 30;
@@ -66,29 +66,47 @@ fn counted(n: usize, done: &str) -> String {
 }
 
 impl App {
-    fn row_key(&self, row: ArchiveRow) -> Option<String> {
-        let (tab, row) = match row {
-            ArchiveRow::Open(tab, row) => (Some(tab), row),
-            ArchiveRow::Session(row) => (None, Some(row)),
-            _ => return None,
-        };
-        self.key_of(Which { tab, row })
+    pub(super) fn row_key(&self, row: ArchiveRow) -> Option<Cow<'_, str>> {
+        match row {
+            ArchiveRow::Open(_, Some(i)) | ArchiveRow::Session(i) => {
+                Some(Cow::Borrowed(&self.library.rows.get(i)?.key))
+            }
+            ArchiveRow::Open(id, None) => self
+                .key_of(Which {
+                    tab: Some(id),
+                    row: None,
+                })
+                .map(Cow::Owned),
+            _ => None,
+        }
     }
     /// Chooses a chat or gives it back. `range`: all from the last chosen one on.
     pub(super) fn pick_chat(&mut self, key: String, range: bool) {
-        let keys: Vec<_> = self.rows.iter().filter_map(|r| self.row_key(*r)).collect();
-        // Without a chosen one the open chat is where it begins.
-        let from = self.picked.from.clone().filter(|_| !self.picked.none());
-        let from = from.or_else(|| self.key_of(self.this_chat()));
-        let place = |key: &str| keys.iter().position(|k| k == key);
-        let ends = from.and_then(|from| Some((place(&from)?, place(&key)?)));
-        if let Some((a, b)) = ends.filter(|_| range) {
-            for key in &keys[a.min(b)..=a.max(b)] {
-                if !self.picked.has(key) {
-                    self.picked.keys.push(key.clone())
-                }
+        if range {
+            // Without a chosen one the open chat is where it begins.
+            let from = self.picked.from.clone().filter(|_| !self.picked.none());
+            let from = from.or_else(|| self.key_of(self.this_chat()));
+            let place = |key: &str| {
+                self.rows
+                    .iter()
+                    .position(|r| self.row_key(*r).as_deref() == Some(key))
+            };
+            if let Some((a, b)) = from.and_then(|from| Some((place(&from)?, place(&key)?))) {
+                let mut seen: HashSet<_> = self
+                    .picked
+                    .keys
+                    .iter()
+                    .map(|k| Cow::Borrowed(k.as_str()))
+                    .collect();
+                let more: Vec<_> = self.rows[a.min(b)..=a.max(b)]
+                    .iter()
+                    .filter_map(|r| self.row_key(*r))
+                    .filter(|k| seen.insert(k.clone()))
+                    .map(Cow::into_owned)
+                    .collect();
+                self.picked.keys.extend(more);
+                return;
             }
-            return;
         }
         if self.picked.has(&key) {
             self.picked.keys.retain(|k| *k != key)
@@ -102,8 +120,21 @@ impl App {
         if self.picked.none() {
             return;
         }
-        let keys: Vec<_> = self.rows.iter().filter_map(|r| self.row_key(*r)).collect();
-        self.picked.keys.retain(|key| keys.contains(key))
+        let mut chosen = std::mem::take(&mut self.picked.keys);
+        let mut missing: HashSet<_> = chosen.iter().map(String::as_str).collect();
+        for row in &self.rows {
+            if let Some(key) = self.row_key(*row) {
+                missing.remove(key.as_ref());
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let removed: HashSet<_> = missing.into_iter().map(str::to_owned).collect();
+            chosen.retain(|key| !removed.contains(key));
+        }
+        self.picked.keys = chosen;
     }
     fn tab_of(&self, key: &str) -> Option<&Tab> {
         let mut tabs = self.tabs.iter().filter(|t| t.ssh.is_none());

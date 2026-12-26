@@ -41,6 +41,7 @@ const SHOWN: usize = 80;
 const NEAR: f32 = 40.;
 /// The name of the part that scrolls.
 pub(crate) const LIST: &str = "aide";
+pub(crate) const ROSTER: &str = "aide-roster";
 
 const UNKEPT: &str =
     "Bu asistan alt ajanlarının ne yaptığını ayrıca kaydetmiyor. Bildirdikleri bunlar:";
@@ -59,6 +60,10 @@ pub enum Act {
     Last,
     /// On to the next one of the same turn, or back to the one before.
     Go(bool),
+    /// Show the turn's roster instead of the log on a narrow screen.
+    Roster,
+    /// The row is already visible. Keep the list still under the pointer.
+    Pick(u64, u64),
     /// What was read for a sheet: the tab, the number of the sheet, and the news.
     Told(u64, u64, Arc<Seen>),
     /// Time goes by for one that works.
@@ -119,6 +124,7 @@ pub(crate) struct Sheet {
     /// The end is in view and stays there.
     pub follow: bool,
     pub shown: usize,
+    pub choosing: bool,
     /// How far the other computer was asked for it.
     pub(crate) far: crate::ssh::Asked,
 }
@@ -159,6 +165,7 @@ impl Sheet {
             sealed: false,
             follow: true,
             shown: SHOWN,
+            choosing: false,
             far: Default::default(),
         }
     }
@@ -421,22 +428,35 @@ impl App {
     }
     pub(crate) fn aide_act(&mut self, act: Act) -> Task<Msg> {
         match act {
-            Act::Open(turn, number) => return self.open_aide(turn, number),
+            Act::Open(turn, number) => return self.open_aide(turn, number, true),
+            Act::Pick(turn, number) => return self.open_aide(turn, number, false),
             Act::Last => match self.current().last_aide() {
                 Some((turn, number)) if self.reads_aides() => {
                     self.show_chat();
-                    return self.open_aide(turn, number);
+                    return self.open_aide(turn, number, true);
                 }
                 Some(_) => return self.update(Msg::AgentList(0)),
                 None => return self.toast(Toast::new(format!("{NONE}."))),
             },
+            Act::Roster => {
+                self.on_sheet(|sheet| sheet.choosing = !sheet.choosing);
+                if self
+                    .current()
+                    .aides
+                    .open
+                    .as_ref()
+                    .is_some_and(|s| s.choosing)
+                {
+                    return self.position_roster();
+                }
+            }
             Act::Go(on) => {
                 let next = self.current().beside_aide().and_then(|(a, i)| {
                     let next = if on { i + 1 } else { i.checked_sub(1)? };
                     Some((a.id, a.agents.get(next)?.number))
                 });
                 if let Some((turn, number)) = next {
-                    return self.open_aide(turn, number);
+                    return self.open_aide(turn, number, true);
                 }
             }
             Act::Told(tab, serial, seen) => {
@@ -491,11 +511,33 @@ impl App {
             change(sheet)
         }
     }
-    fn open_aide(&mut self, turn: u64, number: u64) -> Task<Msg> {
+    fn position_roster(&self) -> Task<Msg> {
+        let Some((turn, i)) = self
+            .current()
+            .beside_aide()
+            .filter(|(turn, _)| turn.agents.len() > 1)
+        else {
+            return Task::none();
+        };
+        let at = operation::RelativeOffset {
+            x: 0.,
+            y: i as f32 / (turn.agents.len() - 1) as f32,
+        };
+        operation::snap_to(ROSTER, at)
+    }
+    fn open_aide(&mut self, turn: u64, number: u64, reveal: bool) -> Task<Msg> {
         let t = self.current();
         let Some(row) = t.aide(turn, number).cloned() else {
             return Task::none();
         };
+        if t.aides
+            .open
+            .as_ref()
+            .is_some_and(|sheet| sheet.is(turn, &row))
+        {
+            self.on_sheet(|s| s.choosing = false);
+            return Task::none();
+        }
         let keeps = t.chat.connection.subscription()
             && !matches!(t.chat.connection.provider(), Provider::Acp(_));
         let source = match &t.ssh {
@@ -508,7 +550,12 @@ impl App {
         self.tab().aides.open = Some(Box::new(Sheet::new(turn, row, source)));
         // The one before may have been scrolled. Counted from the end, this is the end.
         let end = AbsoluteOffset { x: 0., y: 0. };
-        operation::scroll_to(LIST, end)
+        let reset = operation::scroll_to(LIST, end);
+        if reveal {
+            Task::batch([reset, self.position_roster()])
+        } else {
+            reset
+        }
     }
     fn stop_aide(&mut self) -> Task<Msg> {
         let t = self.tab();

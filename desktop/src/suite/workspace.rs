@@ -1,5 +1,6 @@
 //! #4 GitHub Issues/PRs, #5 Split-Pane (2x1 / 2x2 across local & multi-SSH),
 //! #6 Embedded Interactive Terminal (PTY + ANSI), and #7 SSH Port Tunnels.
+pub mod preview;
 use super::Act;
 use crate::{
     app::{App, Msg, Tab},
@@ -79,7 +80,7 @@ pub struct TermState {
     /// #13 Persistent `tmux` session mode (survives SSH disconnect / sleep).
     pub use_tmux: bool,
     /// #15 Live Web Preview probe result for `/ports`.
-    pub preview_report: String,
+    preview: preview::Preview,
 }
 
 impl Default for TermState {
@@ -96,7 +97,7 @@ impl Default for TermState {
             active: 0,
             input: String::new(),
             use_tmux: false,
-            preview_report: String::new(),
+            preview: preview::Preview::default(),
         }
     }
 }
@@ -266,7 +267,7 @@ impl App {
                 Task::none()
             }
             Act::CiFetchLog(id) => self.suite_bridge_v21(
-                json!({"op":"ci","action":"log","id":id}),
+                json!({"op":"ci","action":"log","item_id":id}),
                 |v| Ok(v["log"].as_str().unwrap_or_default().to_owned()),
                 move |dir| huddlemux_core::ops::ci_failed_log(&dir, id),
                 |res| Act::CiLogLoaded(res).into(),
@@ -785,7 +786,7 @@ impl App {
             project: Some(project),
             drafts,
             use_tmux: term.use_tmux,
-            preview_report: std::mem::take(&mut term.preview_report),
+            preview: std::mem::take(&mut term.preview),
             ..TermState::default()
         };
     }
@@ -1062,36 +1063,17 @@ impl App {
                 }
                 return self.toast(Toast::new("SSH port tüneli kapatıldı."));
             }
-            Act::PreviewProbe(port) => {
-                return crate::app::blocking(
-                    move || {
-                        let url = format!("http://127.0.0.1:{port}/");
-                        let mut c = std::process::Command::new("curl");
-                        huddlemux_core::system::background(&mut c)
-                            .args(["-sS", "-i", "--max-time", "5", &url])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped());
-                        let out = c
-                            .output()
-                            .map_err(|e| format!("Önizleme denetlenemedi: {e}"))?;
-                        let text = String::from_utf8_lossy(&out.stdout);
-                        let status = text.lines().next().unwrap_or("Yanıt yok").to_owned();
-                        let clean = huddlemux_core::symbols::html_to_clean_text(&text);
-                        let snippet: String = clean.chars().take(1200).collect();
-                        Ok(format!("URL: {url}\nDurum: {status}\n\n{snippet}"))
-                    },
-                    |res| Act::PreviewProbed(res).into(),
-                );
-            }
-            Act::PreviewProbed(Ok(report)) => self.extra.suite.term.preview_report = report,
-            Act::PreviewProbed(Err(e)) => return self.toast(Toast::error(e)),
+            Act::PreviewProbe(port) => return self.check_preview(port),
+            Act::Preview(action) => return self.preview_act(action),
             Act::PreviewSendError => {
-                let rep = self.extra.suite.term.preview_report.trim().to_owned();
+                let p = &self.extra.suite.term.preview;
+                if p.project.as_ref() != Some(&self.automation_project(self.current())) {
+                    return Task::none();
+                }
+                let rep = p.report.trim().replace("```", "` ` `");
                 if !rep.is_empty() {
-                    self.inject_into_draft(format!(
-                        "Yerel/tünelli web önizlemesindeki şu yanıtı veya hatayı incele:\n```\n{rep}\n```"
-                    ));
+                    let intro = crate::lang::say("Bu yerel web yanıtını veya hatasını incele.");
+                    self.inject_into_draft(format!("{intro}\n```\n{rep}\n```"));
                     self.extra.card = None;
                     return crate::app::focus();
                 }
@@ -1103,15 +1085,45 @@ impl App {
 
     pub(super) fn tunnel_card(&self, c: Ink) -> El<'_> {
         let detected = self.detected_ports();
-        let det_rows = detected.iter().map(|&p| {
+        let preview = &self.extra.suite.term.preview;
+        let current = preview.project.as_ref() == Some(&self.automation_project(self.current()));
+        let ssh = self.current().ssh.is_some();
+        let actions = |port: Option<u16>| {
             row![
-                small(format!("localhost:{p}"), c.fg),
-                space().width(Fill),
+                press_small(
+                    "Denetle",
+                    Look::Outline,
+                    port.filter(|_| !preview.pending)
+                        .map(|p| Act::PreviewProbe(p).into())
+                ),
+                press_small(
+                    "Ekran boyutları",
+                    Look::Outline,
+                    port.map(|p| Act::Preview(preview::Action::Responsive(p)).into())
+                ),
+                press_small(
+                    "Tarayıcıda aç",
+                    Look::Outline,
+                    port.map(|p| Msg::OpenLink(preview::url(p)))
+                )
+            ]
+            .spacing(6)
+            .align_y(Center)
+        };
+        let det_rows = detected.iter().take(8).map(|&p| {
+            let choices: El<'_> = if ssh {
                 press_small(
                     "Tünel aç ve önizle",
                     Look::Primary,
-                    Some(Act::TunnelOpen(p, p).into())
+                    Some(Act::TunnelOpen(p, p).into()),
                 )
+            } else {
+                actions(Some(p)).into()
+            };
+            row![
+                small(format!("localhost:{p}"), c.fg),
+                space().width(Fill),
+                choices
             ]
             .align_y(Center)
             .into()
@@ -1125,88 +1137,100 @@ impl App {
                 list.iter()
                     .enumerate()
                     .map(|(i, t)| {
-                        row![
-                            small(
-                                format!(
-                                    "{} · 127.0.0.1:{} → :{}",
-                                    t.host_label, t.local_port, t.remote_port
-                                ),
-                                c.fg
-                            ),
-                            space().width(Fill),
-                            press_small(
-                                "Önizlemeyi denetle",
-                                Look::Outline,
-                                Some(Act::PreviewProbe(t.local_port).into()),
-                            ),
-                            press_small(
-                                "Tarayıcıda aç",
-                                Look::Outline,
-                                Some(Msg::OpenLink(t.url()))
-                            ),
-                            press_small("Kapat", Look::Danger, Some(Act::TunnelClose(i).into()))
+                        column![
+                            row![
+                                container(small(
+                                    format!(
+                                        "{} · 127.0.0.1:{} → :{}",
+                                        cut(&t.host_label, 42),
+                                        t.local_port,
+                                        t.remote_port
+                                    ),
+                                    c.fg
+                                ))
+                                .width(Fill),
+                                press_small(
+                                    "Kapat",
+                                    Look::Danger,
+                                    Some(Act::TunnelClose(i).into())
+                                )
+                            ]
+                            .align_y(Center),
+                            actions(Some(t.local_port))
                         ]
-                        .spacing(6)
-                        .align_y(Center)
+                        .spacing(4)
                         .into()
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let remote_n = self.extra.suite.tunnel_port.trim().parse::<u16>().ok();
-        let local_n = self
+        let remote_n = self
             .extra
             .suite
-            .tunnel_local
+            .tunnel_port
             .trim()
             .parse::<u16>()
             .ok()
-            .or(remote_n);
-        let manual = row![
-            field("Uzak port (ör. 3000)", &self.extra.suite.tunnel_port)
-                .on_input(|s| Act::TunnelRemote(s).into()),
-            field("Yerel port", &self.extra.suite.tunnel_local)
-                .on_input(|s| Act::TunnelLocal(s).into()),
-            press(
-                "Tünel aç",
-                Look::Primary,
-                local_n
-                    .zip(remote_n)
-                    .map(|(l, r)| Act::TunnelOpen(l, r).into())
-            )
-        ]
-        .spacing(8)
-        .align_y(Center);
+            .filter(|n| *n > 0);
+        let local_n = if ssh && self.extra.suite.tunnel_local.trim().is_empty() {
+            remote_n
+        } else {
+            self.extra.suite.tunnel_local.trim().parse::<u16>().ok()
+        }
+        .filter(|n| *n >= 1024);
+        let local = field("Yerel port", &self.extra.suite.tunnel_local)
+            .on_input(|s| Act::TunnelLocal(s).into());
+        let manual: El<'_> = if ssh {
+            row![
+                field("Uzak port (ör. 3000)", &self.extra.suite.tunnel_port)
+                    .on_input(|s| Act::TunnelRemote(s).into()),
+                local,
+                press(
+                    "Tünel aç",
+                    Look::Primary,
+                    local_n
+                        .zip(remote_n)
+                        .map(|(l, r)| Act::TunnelOpen(l, r).into())
+                )
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .into()
+        } else {
+            row![local, actions(local_n)]
+                .spacing(8)
+                .align_y(Center)
+                .into()
+        };
         self.dialog(
             Dialog {
                 sign: glyph("globe", c.fg, 18.),
                 title: "SSH port tünelleri & canlı önizleme".into(),
                 body: column![
-                    small(
-                        "Uzak bilgisayardaki dev sunucularını SSH -L tüneliyle yerel tarayıcıda aç.",
-                        c.muted
-                    ),
+                    ssh.then(||small("Uzak bilgisayardaki dev sunucularını SSH -L tüneliyle yerel tarayıcıda aç.", c.muted)),
+                    small("Ekran boyutları, sayfayı tarayıcıda iki genişlikte açar. Denetle, HTTP yanıtını ölçer.",c.muted),
+                    manual,
                     (!detected.is_empty()).then(|| small("Sohbette algılanan portlar", c.muted)),
                     Column::with_children(det_rows).spacing(6),
-                    manual,
                     (!active_rows.is_empty()).then(|| small("Açık tüneller", c.muted)),
-                    active_rows
-                        .is_empty()
+                    (ssh && active_rows.is_empty())
                         .then(|| small("Açık port tüneli yok.", c.muted)),
                     Column::with_children(active_rows).spacing(6),
-                    (!self.extra.suite.term.preview_report.is_empty()).then(|| container(
+                    (current && preview.pending).then(||small("HTTP yanıtı bekleniyor…",c.muted)),
+                    (current && !preview.report.is_empty()).then(|| container(
                         column![
                             row![
                                 small("Önizleme denetim çıktısı", c.muted),
                                 space().width(Fill),
+                                press_small("Yenile",Look::Outline,Some(Act::PreviewProbe(preview.port).into())),
                                 press_small(
-                                    "Hatayı sohbete aktar",
+                                    "Taslağa ekle",
                                     Look::Primary,
                                     Some(Act::PreviewSendError.into())
                                 )
                             ]
                             .align_y(Center),
-                            crate::lang::own(cut(&self.extra.suite.term.preview_report, 1200))
+                            crate::lang::own(cut(&preview.report, 1200))
                                 .size(11.5)
                                 .font(mono())
                                 .color(c.fg)

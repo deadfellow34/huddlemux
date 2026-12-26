@@ -137,7 +137,7 @@ pub(crate) fn text_of(d: &Doc) -> String {
     }
     let texts = d.pieces.iter().map(|piece| match spoken(piece.kind) {
         true => plain(&piece.text),
-        false => joined(&prose::read(piece.items(&d.raw), Ink::new(true))),
+        false => piece.inspect(&d.raw, |items| joined(&prose::read(items, Ink::new(true)))),
     });
     texts.collect()
 }
@@ -248,10 +248,12 @@ impl App {
     }
     fn read_doc(&self, d: &Doc, state: u64) -> Read {
         let c = self.ink();
+        let live = d.attempt.as_ref().is_some_and(|turn| turn.end.is_none());
         let text = |n: usize| match d.pieces.get(n) {
             _ if d.asked() => plain(&d.raw),
             Some(piece) if spoken(piece.kind) => plain(&piece.text),
-            Some(piece) => joined(&prose::read(piece.items(&d.raw), c)),
+            Some(piece) if live => joined(&prose::read(piece.items(&d.raw), c)),
+            Some(piece) => piece.inspect(&d.raw, |items| joined(&prose::read(items, c))),
             None => String::new(),
         };
         Read {
@@ -607,6 +609,8 @@ impl Tab {
     /// Puts older messages before the others.
     pub(crate) fn put_before(&mut self, mut docs: Vec<Doc>) {
         self.response = self.response.map(|i| i + docs.len());
+        self.markdown_window.start += docs.len();
+        self.markdown_window.end += docs.len();
         docs.append(&mut self.docs);
         self.docs = docs;
         let clocks = self.clocks();

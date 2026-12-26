@@ -1,7 +1,6 @@
-//! Whether there is a newer Ortak. Nothing is asked before the user wants to
-//! know it, and Ortak downloads nothing by itself.
+//! Check for a published stable release. Never download or execute an asset.
 use crate::platform;
-use huddlemux_core::{git, json, system};
+use huddlemux_core::json;
 use std::fmt;
 
 /// The page of the project.
@@ -18,15 +17,24 @@ impl Version {
         let mut parts = tag.strip_prefix('v')?.split('.');
         let mut next = || {
             let part = parts.next()?;
-            let digits = part.bytes().all(|b| b.is_ascii_digit());
+            let digits =
+                (part == "0" || !part.starts_with('0')) && part.bytes().all(|b| b.is_ascii_digit());
             digits.then(|| part.parse().ok())?
         };
         let version = Self([next()?, next()?, next()?]);
         parts.next().is_none().then_some(version)
     }
-    /// Whether this Ortak is older.
+    /// Stable 1.2.3 supersedes 1.2.3-rc.1. The installed version may also
+    /// have a build identifier, which must not affect this comparison.
     pub fn newer(self) -> bool {
-        Self::read(concat!("v", env!("CARGO_PKG_VERSION"))).is_some_and(|own| own < self)
+        self.newer_than(env!("CARGO_PKG_VERSION"))
+    }
+    fn newer_than(self, installed: &str) -> bool {
+        let base = installed.split('+').next().unwrap_or_default();
+        let (base, preview) = base
+            .split_once('-')
+            .map_or((base, false), |(v, _)| (v, true));
+        Self::read(&format!("v{base}")).is_some_and(|own| own < self || (preview && own == self))
     }
     /// Where it can be downloaded. Only the number comes from the answer.
     pub fn page(self) -> String {
@@ -39,24 +47,21 @@ impl fmt::Display for Version {
         write!(f, "{major}.{minor}.{patch}")
     }
 }
-/// Asks the project for its newest release. While its page is not open to
-/// everyone, the login that Git has on this computer is good enough.
+/// A tag can exist before the release is published, even for a failed build.
+/// Do not fall back to Git credentials or advertise an unconfirmed download.
 pub(super) fn ask() -> Result<Version, String> {
     let page = platform::fetch(NEWEST, MOST).ok();
     let told = page.and_then(|page| released(&page));
-    told.or_else(tagged).ok_or_else(|| {
+    told.ok_or_else(|| {
         "Son sürüm öğrenilemedi. Bağlantını kontrol et ya da Sürümler sayfasına bak.".into()
     })
 }
 fn released(page: &[u8]) -> Option<Version> {
-    Version::read(json::parse(page)?["tag_name"].text())
-}
-fn tagged() -> Option<Version> {
-    let tags = git::write::tags(PROJECT, &system::own().ok()?).ok()?;
-    newest(&tags)
-}
-fn newest(tags: &[String]) -> Option<Version> {
-    tags.iter().filter_map(|tag| Version::read(tag)).max()
+    let release = json::parse(page)?;
+    if release["draft"].yes() || release["prerelease"].yes() {
+        return None;
+    }
+    Version::read(release["tag_name"].text())
 }
 #[cfg(any(test, feature = "visual-test"))]
 impl Version {
@@ -81,6 +86,7 @@ mod tests {
             "v0.9",
             "v0.9.4.1",
             "v0.9.4-rc1",
+            "v0.09.4",
             "v0.+9.4",
             "v0..4",
             "v0.9.x",
@@ -92,16 +98,17 @@ mod tests {
     #[test]
     fn versions_are_compared_by_their_numbers() {
         let tags = ["v0.9.9", "deneme", "v0.10.1", "v0.10.0-rc1", "v0.2.30"];
-        let tags = tags.map(str::to_owned);
-        let newest = newest(&tags).unwrap();
+        let newest = tags.into_iter().filter_map(Version::read).max().unwrap();
         assert_eq!(newest.to_string(), "0.10.1");
         let page = "https://github.com/deadfellow34/huddlemux/releases/tag/v0.10.1";
         assert_eq!(newest.page(), page);
         assert!(crate::platform::web_address(&newest.page()));
-        // This very Ortak is not newer than itself.
-        let own = Version::read(concat!("v", env!("CARGO_PKG_VERSION"))).unwrap();
-        assert!(!own.newer() && !Version::sample(0).newer() && Version::sample(99).newer());
-        assert_eq!(super::newest(&[]), None);
+        assert!(!newest.newer_than("0.10.1"));
+        assert!(!newest.newer_than("0.10.1+abcdef"));
+        assert!(newest.newer_than("0.10.1-rc.1+abcdef"));
+        assert!(newest.newer_than("0.9.9"));
+        assert!(!newest.newer_than("0.11.0-rc.1"));
+        assert!(!Version::sample(0).newer() && Version::sample(99).newer());
     }
     #[test]
     fn an_answer_gives_a_number_and_nothing_else() {
@@ -110,6 +117,8 @@ mod tests {
         // What GitHub says about a project that is not public, and nonsense.
         for page in [
             &br#"{"message":"Not Found","status":"404"}"#[..],
+            br#"{"tag_name":"v0.9.4","draft":true}"#,
+            br#"{"tag_name":"v0.9.4","prerelease":true}"#,
             b"<html>",
             b"",
         ] {

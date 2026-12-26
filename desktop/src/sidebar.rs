@@ -7,7 +7,7 @@ use crate::{
     fit,
     kit::{Look, SCROLL_LANE, bare_field, keys, lamp, mark, press, scroll, tip},
     layer::focusable,
-    layout::{CARD, HEADER, Heights, ROW},
+    layout::{CARD, HEADER, ROW},
     navigation::{card, entry, order, tool},
     notes,
     permit::Want,
@@ -48,6 +48,13 @@ const MARK: f32 = 16.;
 /// Projects listed in the menu; older ones are reached through search.
 const PROJECTS: usize = 14;
 
+fn under_project(above: &[ArchiveRow]) -> bool {
+    matches!(
+        above.iter().rev().find(|row| !row.chat()),
+        Some(ArchiveRow::Project(_))
+    )
+}
+
 /// How a chat stands, with a sign that is seen before the words are read.
 #[derive(Clone, Debug)]
 pub(crate) struct Standing {
@@ -57,6 +64,16 @@ pub(crate) struct Standing {
 }
 /// In place of a drawn sign: something is running.
 pub(crate) const LAMP: &str = "lamp";
+
+/// Translate the virtual folder only. A real project may have the same name.
+fn local_label(dir: &Path) -> String {
+    if crate::free::is(dir) {
+        crate::lang::say(crate::free::NAME).into_owned()
+    } else {
+        folder_name(dir)
+    }
+}
+
 impl Standing {
     pub(crate) fn new(sign: &'static str, words: impl Into<String>, tone: Color) -> Self {
         Self {
@@ -108,15 +125,18 @@ pub(crate) struct Line {
 }
 /// Side of a button that a row shows under the pointer.
 const SMALL: f32 = 26.;
-fn row_button<'a>(sign: &str, hint: Option<&'static str>, msg: Msg, c: Ink) -> El<'a> {
+fn row_button<'a>(sign: &str, hint: &'static str, msg: Msg, c: Ink) -> El<'a> {
     let face = button(container(glyph(sign, c.fg, 15.)).center(SMALL))
         .padding(0)
         .on_press(msg)
-        .style(|theme, status| control(theme, status, false));
-    match hint {
-        Some(hint) => tip(face, hint, tooltip::Position::Bottom),
-        None => face.into(),
-    }
+        .style(|theme, status| {
+            let mut style = control(theme, status, false);
+            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                style.background = Some(colors(theme).sunken.into());
+            }
+            style
+        });
+    tip(face, hint, tooltip::Position::Bottom)
 }
 pub(crate) fn chat_row<'a>(l: Line, c: Ink) -> El<'a> {
     let title =
@@ -136,7 +156,7 @@ pub(crate) fn chat_row<'a>(l: Line, c: Ink) -> El<'a> {
     let place = row![
         label,
         apart,
-        fit::own(l.place).size(12.).width(Fill).color(c.muted)
+        fit::raw(l.place).size(12.).width(Fill).color(c.muted)
     ];
     let detail = row![place.spacing(4).align_y(Center).width(Fill), l.state.view()]
         .spacing(8)
@@ -155,11 +175,26 @@ pub(crate) fn chat_row<'a>(l: Line, c: Ink) -> El<'a> {
         column![title, detail].spacing(3).width(Fill)
     ]
     .spacing(9);
+    // Keep the title and provider aligned when switching chats. The marker
+    // uses the existing left inset and stays distinct from a multi-selection.
+    let (body, left): (El, f32) = if l.current {
+        let tone = c.provider(l.provider);
+        let marker = container(space().width(3).height(26))
+            .style(move |_| surface(tone, Color::TRANSPARENT, 2.));
+        (
+            row![container(marker).center_x(9), body]
+                .align_y(Center)
+                .into(),
+            0.,
+        )
+    } else {
+        (body.into(), 9.)
+    };
     let current = l.current || l.picked;
     let face = button(body)
         .width(Fill)
         .height(CARD - 2.)
-        .padding([7, 9])
+        .padding(Padding::from([7, 9]).left(left))
         .style(move |t, s| control(t, s, current))
         .on_press(l.open.clone());
     let face = container(tip(
@@ -173,35 +208,38 @@ pub(crate) fn chat_row<'a>(l: Line, c: Ink) -> El<'a> {
     };
     let pin = l.pin.map(|(on, msg)| {
         let hint = if on { "Sabitlemeyi kaldır" } else { "Sabitle" };
-        row_button("pin", Some(hint), msg, c)
+        row_button("pin", hint, msg, c)
     });
     let shelf = l.shelf.map(|(away, msg)| match away {
-        true => row_button("restore", Some("Arşivden çıkar"), msg, c),
-        false => row_button("archive", Some("Arşivle"), msg, c),
+        true => row_button("restore", "Arşivden çıkar", msg, c),
+        false => row_button("archive", "Arşivle", msg, c),
     });
-    let more = row_button("more", None, menu.clone(), c);
-    // The buttons cover the end of the title, so they need their own ground.
-    let ground = crate::diff::tints::mix(c.panel, c.active, if current { 1. } else { 0.7 });
+    let more = row_button("more", "Sohbet menüsü", menu.clone(), c);
+    // Only cover the end of the title. Leave the status and its click target
+    // visible, even when an approval arrives under a stationary pointer.
     let dots = container(row![pin, shelf, more])
-        .center_y(CARD - 6.)
-        .padding([0, 2])
-        .style(move |_| surface(ground, Color::TRANSPARENT, 7.));
+        .padding([1, 2])
+        .style(move |_| surface(c.layer, c.edge, 7.));
     let dots = container(dots)
         .align_right(Fill)
-        .center_y(CARD - 2.)
-        .padding([0, 4]);
+        .padding(Padding::ZERO.right(3).top(1));
     mouse_area(hover(face, dots)).on_right_press(menu).into()
 }
 
 /// The heading of a section. Its height is part of the scroll arithmetic.
 pub(crate) fn heading<'a>(name: impl Into<String>, c: Ink) -> El<'a> {
     container(
-        text(name.into())
-            .size(12)
-            .font(weight(Weight::Medium))
-            .color(c.muted),
+        row![
+            fit::fit(name)
+                .size(12.)
+                .font(weight(Weight::Semibold))
+                .color(c.muted),
+            line(c)
+        ]
+        .spacing(10)
+        .align_y(Center),
     )
-    .padding(Padding::ZERO.left(9).bottom(6))
+    .padding(Padding::ZERO.left(9).right(9).bottom(6))
     .align_bottom(HEADER)
     .into()
 }
@@ -227,11 +265,15 @@ impl Tab {
     }
     /// Its name in the list. One that was only begun to be written is called by that.
     fn listed(&self) -> String {
-        let words = self.draft.text();
-        if self.named || !self.welcome() || words.trim().is_empty() {
+        if self.named || !self.welcome() {
             return self.title.clone();
         }
-        huddlemux_core::model::title(&words)
+        let words = self.draft.text();
+        if words.trim().is_empty() {
+            self.title.clone()
+        } else {
+            huddlemux_core::model::title(&words)
+        }
     }
     /// What the list says about an open chat, None when its age is enough.
     pub(crate) fn standing(&self, c: Ink) -> Option<Standing> {
@@ -283,19 +325,28 @@ impl App {
     pub(crate) fn arrange(&mut self) {
         let now = time::now();
         let current = self.current().id;
-        let mut taken = Vec::new();
+        let mut taken = vec![false; self.library.rows.len()];
         let (mut chats, mut who) = (Vec::new(), Vec::new());
         for t in &self.tabs {
-            let record = self.library.rows.iter().position(|r| t.matches(&r.chat));
-            taken.extend(record);
+            let record = t
+                .chat
+                .id
+                .as_ref()
+                .and_then(|_| self.library.rows.iter().position(|r| t.matches(&r.chat)));
+            if let Some(i) = record {
+                taken[i] = true;
+            }
             let active = t.busy || self.works_there(t) || t.makes() || t.waiting();
             // The list of one project shows these of other projects too.
             let shown = active || t.stands_still() || t.id == current;
             let started = t.chat.id.is_some() || !t.docs.is_empty() || active;
-            let written = !t.draft.text().trim().is_empty() || t.laden();
-            let waits = !t.followups.queue.rows().is_empty();
-            let left_behind = written || waits || t.worker.is_some();
-            if !(started || t.id != current && left_behind)
+            let left_behind = || {
+                t.worker.is_some()
+                    || !t.followups.queue.rows().is_empty()
+                    || t.laden()
+                    || t.draft.lines().any(|line| !line.text.trim().is_empty())
+            };
+            if !(started || t.id != current && left_behind())
                 || !(shown || self.in_scope(&t.chat.cwd, t.ssh.is_some()))
             {
                 continue;
@@ -323,14 +374,17 @@ impl App {
                     rank: 0,
                 },
             ));
-            who.push((Some(t.id), key));
+            if active {
+                who.push((Some(t.id), key));
+            }
         }
         for (i, r) in self.library.rows.iter().enumerate() {
-            if self.in_scope(&r.chat.cwd, false) && !taken.contains(&i) {
+            if !taken[i] && self.in_scope(&r.chat.cwd, false) {
+                let active = self.live.runs(&r.key);
                 chats.push((
                     ArchiveRow::Session(i),
                     Spot {
-                        active: self.live.runs(&r.key),
+                        active,
                         waiting: false,
                         pinned: self.prefs.pinned.contains(&r.key),
                         away: self.notes.away(&r.key, r.last),
@@ -338,32 +392,18 @@ impl App {
                         rank: 0,
                     },
                 ));
-                who.push((None, Some(r.key.clone())))
+                if active {
+                    who.push((None, Some(r.key.clone())))
+                }
             }
         }
         let works = |(_, spot): &&mut (ArchiveRow, Spot)| spot.active;
-        let who = who
-            .into_iter()
-            .zip(&chats)
-            .filter(|(_, chat)| chat.1.active);
-        let who: Vec<_> = who.map(|(who, _)| who).collect();
         let ranks = self.live.ranks(&who);
         for ((_, spot), rank) in chats.iter_mut().filter(works).zip(ranks) {
             spot.rank = rank
         }
         self.groups.clear();
-        let folder = |row: &ArchiveRow| {
-            let which = match *row {
-                ArchiveRow::Open(id, row) => Which { tab: Some(id), row },
-                ArchiveRow::Session(row) => Which {
-                    tab: None,
-                    row: Some(row),
-                },
-                _ => return None,
-            };
-            let key = self.key_of(which)?;
-            self.notes.folder(&key).map(str::to_owned)
-        };
+        let folder = |row: &ArchiveRow| self.notes.folder(&self.row_key(*row)?).map(str::to_owned);
         let (chats, folders) = filed(chats, folder);
         self.rows = if self.prefs.grouped && self.prefs.scope.is_none() {
             let home = |row: &ArchiveRow| {
@@ -391,11 +431,11 @@ impl App {
         };
         let closed = &self.prefs.closed;
         with_folders(&mut self.rows, &mut self.groups, folders, closed);
-        let mut heights = Heights::default();
-        for row in &self.rows {
-            heights.push(if row.chat() { CARD } else { HEADER })
-        }
-        self.archive_heights = heights;
+        self.archive_heights.rebuild(
+            self.rows
+                .iter()
+                .map(|row| if row.chat() { CARD } else { HEADER }),
+        );
         self.keep_picked()
     }
     fn in_scope(&self, dir: &Path, remote: bool) -> bool {
@@ -420,14 +460,12 @@ impl App {
     pub fn sidebar(&self, c: Ink) -> El<'_> {
         let brand = row![
             glyph("mark", c.copper, 22.),
-            text("Huddlemux").size(17).font(weight(Weight::Semibold)),
-            space().width(Fill),
-            tool(
-                "search",
-                Do::Palette.hint("Ara ve komut çalıştır"),
-                Msg::Do(Do::Palette),
-                c
-            ),
+            fit::own("Huddlemux")
+                .size(17.)
+                .font(weight(Weight::Semibold))
+                .width(Fill)
+                .color(c.fg),
+            crate::navigation::search_tool(c),
             // The bar on top has it as well.
             (!self.extra.bar.on).then(|| tool(
                 "panel",
@@ -437,7 +475,7 @@ impl App {
             ))
         ]
         .height(BRAND_H)
-        .spacing(8)
+        .spacing(if self.prefs.left < 248. { 4 } else { 8 })
         .align_y(Center)
         .padding(Padding::ZERO.left(9));
         let foot = row![
@@ -458,7 +496,15 @@ impl App {
             self.new_chat(c),
             self.picked_bar(c).unwrap_or_else(|| self.scope_bar(c))
         ];
-        let below = column![self.ssh_dock(c), line(c), foot];
+        let tools = crate::navigation::choice(
+            icon("tools", c.muted),
+            "Araçlar",
+            "",
+            Some(keys("/tools", c)),
+            Some(crate::suite::Act::Open(crate::suite::DialogKind::Hub).into()),
+            c,
+        );
+        let below = column![self.ssh_dock(c), line(c), tools, foot];
         let clear = Padding::ZERO.right(SCROLL_LANE);
         container(column![above.padding(clear), list, below.padding(clear)])
             .padding(Padding::ZERO.left(INSET))
@@ -471,12 +517,10 @@ impl App {
         let msg = Msg::New(self.current().chat.connection);
         let face = button(
             row![
-                icon("plus", c.fg),
-                text("Yeni sohbet")
-                    .size(14)
-                    .font(weight(Weight::Medium))
-                    .width(Fill)
-                    .wrapping(text::Wrapping::None),
+                icon("plus", c.mint),
+                fit::fit("Yeni sohbet")
+                    .font(weight(Weight::Semibold))
+                    .width(Fill),
                 keys(Do::NewChat.combo(), c)
             ]
             .spacing(8)
@@ -490,7 +534,7 @@ impl App {
             let c = colors(theme);
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(c.layer.into()),
+                background: Some(if hot { c.active } else { c.layer }.into()),
                 text_color: c.fg,
                 border: Border::default().rounded(RADIUS).width(1).color(if hot {
                     c.strong
@@ -507,19 +551,19 @@ impl App {
     fn scope_bar(&self, c: Ink) -> El<'_> {
         let (name, hint) = if let Some(l) = self.ssh_link() {
             let dir = l.dir.rsplit(['/', '\\']).next().unwrap_or(&l.dir);
-            (dir.to_owned(), format!("{}\n{}", l.profile.name, l.place()))
+            (fit::raw(dir), format!("{}\n{}", l.profile.name, l.place()))
         } else if let Some(dir) = &self.prefs.scope {
-            (folder_name(dir), dir.display().to_string())
+            (fit::raw(local_label(dir)), dir.display().to_string())
         } else {
-            ("Tüm projeler".into(), "Listelenen projeyi seç".into())
+            (fit::fit("Tüm projeler"), "Listelenen projeyi seç".into())
         };
         let open = self.projects;
         let face = button(
             row![
-                fit::own(name)
+                name.width(Fill)
                     .size(13.)
-                    .font(weight(Weight::Medium))
-                    .color(if open { c.fg } else { c.muted }),
+                    .font(weight(Weight::Semibold))
+                    .color(if open { c.mint } else { c.fg }),
                 glyph("down", c.muted, 14.)
             ]
             .spacing(5)
@@ -534,7 +578,6 @@ impl App {
                 hint,
                 tooltip::Position::Right
             ),
-            space().width(Fill),
             // A folder is chosen on this computer.
             self.current()
                 .ssh
@@ -561,11 +604,22 @@ impl App {
         if before > 0. {
             list = list.push(space().height(before))
         }
-        let chat = |r: &&ArchiveRow| r.chat();
         let numbers = self.numbers.shown && self.heeds(&Msg::Nth(0));
-        let mut nth = self.rows[..range.start].iter().filter(chat).count();
+        let above = &self.rows[..range.start];
+        let mut nth = if numbers {
+            above.iter().filter(|r| r.chat()).take(9).count()
+        } else {
+            0
+        };
+        // Look up a heading above the viewport once per frame, not once per row.
+        let grouped = self.prefs.grouped && self.prefs.scope.is_none();
+        let mut project = grouped && under_project(above);
         for item in &self.rows[range] {
-            nth += usize::from(chat(&item));
+            if item.chat() {
+                nth += 1;
+            } else {
+                project = grouped && matches!(item, ArchiveRow::Project(_));
+            }
             if let ArchiveRow::Group(name) = item {
                 list = list.push(heading(*name, c));
                 y += HEADER;
@@ -587,7 +641,7 @@ impl App {
                 y += CARD;
                 continue;
             }
-            list = list.push(match self.recent_line(*item, y, now, c) {
+            list = list.push(match self.line_at(*item, y, now, c, project) {
                 Some(line) => {
                     let number = (numbers && nth <= 9).then_some(nth);
                     chat_row(Line { number, ..line }, c)
@@ -621,7 +675,7 @@ impl App {
             return fold(name, g.chats, g.open, msg, c);
         }
         let face = fold(
-            folder_name(&g.dir),
+            local_label(&g.dir),
             g.chats,
             g.open,
             Act::Fold(g.dir.clone()).into(),
@@ -641,7 +695,7 @@ impl App {
         let plus = container(plus)
             .align_right(Fill)
             .align_bottom(HEADER)
-            .padding(Padding::ZERO.right(26).bottom(2));
+            .padding(Padding::ZERO.right(5).bottom(2));
         hover(face, plus)
     }
     /// The rest of a long project.
@@ -680,6 +734,23 @@ impl App {
         Some(name_card(naming, chat.connection.provider(), c))
     }
     pub(crate) fn recent_line(&self, item: ArchiveRow, y: f32, now: i64, c: Ink) -> Option<Line> {
+        let project = self.prefs.grouped
+            && self.prefs.scope.is_none()
+            && self
+                .rows
+                .iter()
+                .position(|r| *r == item)
+                .is_some_and(|at| under_project(&self.rows[..at]));
+        self.line_at(item, y, now, c, project)
+    }
+    fn line_at(
+        &self,
+        item: ArchiveRow,
+        y: f32,
+        now: i64,
+        c: Ink,
+        under_project: bool,
+    ) -> Option<Line> {
         let (open, index) = match item {
             ArchiveRow::Open(id, i) => (Some(id), i),
             ArchiveRow::Session(i) => (None, Some(i)),
@@ -693,14 +764,20 @@ impl App {
             _ => return None,
         };
         let home = self.home_of(&chat.cwd);
-        let project = tab.map_or_else(|| folder_name(home), |t| self.project_name(t));
+        let project = match tab {
+            Some(t) if t.ssh.is_some() => self.project_name(t),
+            _ => local_label(home),
+        };
         let key = self.key_of(Which {
             tab: open,
             row: index,
         });
         let picked = key.as_ref().is_some_and(|key| self.picked.has(key));
         // While one of the keys is held, a press chooses the chat.
-        let choose = key.clone().zip(self.picked.picks());
+        let choose = self
+            .picked
+            .picks()
+            .and_then(|range| key.clone().map(|key| (key, range)));
         let msg = choose.map_or(msg, |(key, range)| Act::Pick(key, range).into());
         let last = tab
             .and_then(Tab::last_used)
@@ -717,7 +794,7 @@ impl App {
         });
         let tint = key.as_ref().map_or(0, |key| self.notes.tint(key));
         let tint = crate::labels::tone(tint);
-        let later = key.is_some_and(|key| self.notes.later(&key));
+        let later = key.as_ref().is_some_and(|key| self.notes.later(key));
         let state = tab
             .and_then(|t| t.standing(c))
             .or(runs)
@@ -734,16 +811,15 @@ impl App {
         let hint = format!("{title}\n{} · {project}\n{folder}", chat.connection);
         // The name of the listed project stands over the list. One that runs in
         // another project is listed as well.
-        let under = self.prefs.grouped && self.prefs.scope.is_none();
         let listed = self.prefs.scope.as_deref() == Some(home);
-        let listed = far.is_none() && (listed || under && self.under_project(item));
+        let listed = far.is_none() && (listed || under_project);
         let menu = Popup::Row(open, index, y.min(self.height - ROW_MENU_H).max(12.) as u32);
         let which = Which {
             tab: open,
             row: index,
         };
         let at_work = tab.is_some_and(|t| t.busy || t.waiting());
-        let mark = self.label_key(which);
+        let mark = key.or_else(|| self.far_key(tab?));
         Some(Line {
             pin: mark
                 .clone()
@@ -790,7 +866,11 @@ impl App {
         let line = |t: &Tab| {
             let line = self.recent_line(ArchiveRow::Open(t.id, None), 0., now, c)?;
             Some(Line {
-                place: self.project_name(t),
+                place: if t.ssh.is_some() {
+                    self.project_name(t)
+                } else {
+                    local_label(self.home_of(&t.chat.cwd))
+                },
                 pin: None,
                 shelf: None,
                 menu: None,
@@ -928,12 +1008,6 @@ impl App {
         };
         entry("pin", name, Act::Pin(key).into(), false, c)
     }
-    /// The chat stands under the name of its project.
-    fn under_project(&self, item: ArchiveRow) -> bool {
-        let at = self.rows.iter().position(|r| *r == item);
-        let above = at.map(|at| self.rows[..at].iter().rev().find(|r| !r.chat()));
-        matches!(above.flatten(), Some(ArchiveRow::Project(_)))
-    }
     /// How the list stands, and a way to clear it up.
     fn sorting(&self, c: Ink) -> Column<'_, Msg> {
         let mut items = Column::new().spacing(1).push(line(c));
@@ -1022,7 +1096,7 @@ impl App {
             items = items.push(tip(
                 choice(
                     "folder",
-                    folder_name(dir),
+                    local_label(dir),
                     if chats > 0 {
                         chats.to_string()
                     } else {
@@ -1089,13 +1163,25 @@ pub(crate) fn fold<'a>(
     msg: Msg,
     c: Ink,
 ) -> El<'a> {
-    let name = fit::own(name).size(12.).font(weight(Weight::Medium));
+    // A project row has a floating new-chat button at the right edge.
+    let right = if matches!(msg, Msg::Act(Act::Fold(_))) {
+        35.
+    } else {
+        9.
+    };
+    let name = if matches!(msg, Msg::Act(Act::Fold(_))) {
+        fit::raw(name)
+    } else {
+        fit::own(name)
+    }
+    .width(Fill)
+    .size(12.)
+    .font(weight(Weight::Semibold));
     let face = button(
         row![
-            name.color(c.muted),
-            small(chats.to_string(), c.muted),
-            space().width(Fill),
-            glyph(if open { "down" } else { "next" }, c.muted, 14.)
+            glyph(if open { "down" } else { "next" }, c.muted, 14.),
+            name.color(if open { c.fg } else { c.muted }),
+            small(chats.to_string(), c.muted)
         ]
         .spacing(6)
         .align_y(Center)
@@ -1103,7 +1189,7 @@ pub(crate) fn fold<'a>(
     )
     .width(Fill)
     .height(HEADER - 4.)
-    .padding([0, 9])
+    .padding(Padding::ZERO.left(9).right(right))
     .style(|theme, status| button::Style {
         text_color: colors(theme).muted,
         ..control(theme, status, false)
@@ -1123,10 +1209,15 @@ fn choice<'a>(
     chosen: bool,
     c: Ink,
 ) -> El<'a> {
+    let title = if matches!(msg, Msg::Only(Some(_))) {
+        fit::raw(title)
+    } else {
+        fit::own(title)
+    };
     let face = button(
         row![
             icon(name, c.muted),
-            fit::own(title).width(Fill).color(c.fg),
+            title.width(Fill).color(c.fg),
             small(value, c.muted)
         ]
         .spacing(10)

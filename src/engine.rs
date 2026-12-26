@@ -374,7 +374,7 @@ impl Engine {
                 return Err(told(why, out));
             }
             client.rule(chat.rights().0);
-            let result = client.send(text, pictures, out);
+            let result = client.send_with_limit(text, pictures, chat.subagent_limit, out);
             if let Some(mode) = client.picked() {
                 chat.mode = mode
             }

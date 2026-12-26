@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app::Menu,
     composer::Choice,
-    kit::{Look, heading, press},
+    kit::{Look, heading, press, press_small},
     navigation::entry,
     theme::Ink,
     view::{El, cut, glyph, line, small},
@@ -195,14 +195,39 @@ impl App {
             ("server", c.muted, words, quiet)
         };
         let act = act.map(|(title, msg)| press(title, Look::Outline, Some(msg)));
-        row![
+        let controls = l.write && !s.lost && !l.pipe.closed() && l.knows("persistent-v1");
+        let panel = controls.then(|| self.delivery_panel(c)).flatten();
+        let jobs = (controls && panel.is_none()).then(|| {
+            press_small(
+                if s.delivery.enabled {
+                    "Kalıcı · Görevler"
+                } else {
+                    "Uzak görevler"
+                },
+                Look::Outline,
+                Some(message(Ui::Delivery(delivery::Action::Open))),
+            )
+        });
+        let words = if !s.lost
+            && l.write
+            && !s.delivery.label().is_empty()
+            && s.terminal.is_empty()
+            && !s.released
+            && !l.pipe.closed()
+        {
+            format!("{name} · {}", s.delivery.label())
+        } else {
+            words
+        };
+        let head = row![
             glyph(sign, tone, 15.),
             container(small(words, c.muted)).width(Fill),
+            jobs,
             act
         ]
         .spacing(10)
-        .align_y(Center)
-        .into()
+        .align_y(Center);
+        column![head, panel].spacing(6).into()
     }
     pub fn ssh_models(&self) -> Vec<Choice> {
         let t = self.current();

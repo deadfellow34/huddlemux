@@ -98,6 +98,110 @@ fn chosen_pictures_stand_in_their_order() {
 }
 
 #[test]
+fn history_reads_each_path_once_and_shares_the_same_pixels() {
+    use crate::app::Doc;
+    use iced::widget::image::Handle as Image;
+    use std::cell::Cell;
+
+    let f = Folder::new("repeated");
+    let (mut a, _asked) = app();
+    let file = f.0.join("repeated.png");
+    image::RgbaImage::new(480, 320).save(&file).unwrap();
+    for _ in 0..12 {
+        let mut doc = Doc::new(true, "Bak".into());
+        doc.hold(kept(vec![file.clone()]));
+        a.tab().docs.push(doc);
+    }
+    let updates = Cell::new(0);
+    let task = a.current().read_pictures();
+    run(&mut a, task, |msg| {
+        assert!(matches!(msg, Msg::Picture(Act::Seen)));
+        updates.set(updates.get() + 1);
+        // Count this stream only, without dispatching unrelated app updates.
+        false
+    });
+    assert_eq!(updates.get(), 1);
+    let mut previews = a.current().docs.iter().map(|doc| {
+        let view = doc.pictures[0].seen().flatten().unwrap();
+        let Image::Rgba { pixels, .. } = &view.handle else {
+            panic!("expected decoded pixels")
+        };
+        assert_eq!(pixels.len(), 480 * 320 * 4);
+        (view.handle.id(), pixels.as_ptr())
+    });
+    let first = previews.next().unwrap();
+    assert!(previews.all(|p| p == first));
+
+    // A fresh read must see a newly written file, even while its old version
+    // is still shown in the conversation.
+    image::RgbImage::new(72, 40).save(&file).unwrap();
+    a.tab().pictures = kept(vec![file]);
+    let task = a.current().read_pictures();
+    done(&mut a, task);
+    let new = a.current().pictures[0].seen().flatten().unwrap();
+    assert_eq!(new.size, (72, 40));
+    assert_ne!(new.handle.id(), first.0);
+}
+
+#[test]
+fn a_panorama_stays_inside_its_queue_tile_in_the_software_renderer() {
+    use iced::{
+        Color, Rectangle, Size, Theme,
+        advanced::{
+            Layout, Renderer as _,
+            layout::Limits,
+            renderer::{Headless, Style},
+            widget::Tree,
+        },
+        mouse,
+    };
+    let f = Folder::new("tile");
+    let file = f.0.join("wide.png");
+    image::RgbaImage::from_pixel(480, 80, image::Rgba([255, 0, 0, 255]))
+        .save(&file)
+        .unwrap();
+    let (mut app, _asked) = app();
+    drop(&mut app, &[file]);
+    let mut el = line(&app.current().pictures, app.ink()).unwrap();
+    let mut tree = Tree::new(&el);
+    let mut r = crate::testing::renderer();
+    let size = Size::new(100., 40.);
+    let viewport = Rectangle::with_size(size);
+    let node = el
+        .as_widget_mut()
+        .layout(&mut tree, &r, &Limits::new(Size::ZERO, size));
+    assert_eq!(node.size(), Size::new(22., 22.));
+    r.reset(viewport);
+    el.as_widget().draw(
+        &tree,
+        &mut r,
+        &Theme::Dark,
+        &Style::default(),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let pixels = r.screenshot(Size::new(100, 40), 1., Color::BLACK);
+    let red = |x: usize| pixels[4 * (11 * 100 + x)];
+    assert_eq!(red(11), 255);
+    assert_eq!(red(32), 0);
+}
+
+#[test]
+fn discarded_attachments_need_no_decoder_or_redraw() {
+    let f = Folder::new("closed");
+    let (mut a, _asked) = app();
+    a.tab().pictures = kept(vec![f.picture("one.png"), f.picture("two.png")]);
+    let task = a.current().read_pictures();
+    let first = Arc::downgrade(&a.current().pictures[0].look);
+    a.tab().pictures.clear();
+    assert!(first.upgrade().is_none());
+    run(&mut a, task, |_| {
+        panic!("there are no previews left to draw")
+    });
+}
+
+#[test]
 fn what_is_no_picture_stays_out_and_says_why() {
     let f = Folder::new("wrong");
     let (mut a, _asked) = app();

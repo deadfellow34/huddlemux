@@ -4,7 +4,7 @@
 use super::{Access, Profile, Ui, message, page};
 use crate::{
     app::App,
-    fit::fit,
+    fit::{fit, raw},
     kit::{badge, lamp, tip},
     layout::ROW,
     navigation::{entry, tool},
@@ -61,12 +61,14 @@ impl App {
             }
             false => ("Uzak sunucu".to_owned(), c.muted),
         };
-        let name = fit(there.place())
+        let name = raw(there.place())
+            .width(Fill)
             .size(14.)
             .font(weight(Weight::Semibold))
             .color(c.fg);
         let head = row![name, badge("SSH", c.copper)].spacing(8);
-        let body = column![head.align_y(Center), small(words, tone)].spacing(2);
+        let detail = fit(words).size(crate::fonts::small().size()).color(tone);
+        let body = column![head.align_y(Center), detail].spacing(2).width(Fill);
         let card = container(
             row![glyph("server", c.copper, 18.), body]
                 .spacing(10)
@@ -99,11 +101,11 @@ impl App {
         let trying_id = self.ssh.trying();
         let head = row![
             glyph("server", c.muted, 12.),
-            crate::lang::text("Uzak bilgisayarlar")
-                .size(11.5)
-                .font(weight(Weight::Medium))
+            fit("Uzak bilgisayarlar")
+                .width(Fill)
+                .size(12.)
+                .font(weight(Weight::Semibold))
                 .color(c.muted),
-            space().width(Fill),
             tool("plus", "Bilgisayar ekle", page(Access::Ssh), c),
             tool("settings", "Bilgisayarları yönet", page(Access::Connect), c),
         ]
@@ -161,8 +163,8 @@ impl App {
                 glyph("server", if active { c.copper } else { c.muted }, 12.)
             };
             let label_text = cut(&p.name, 16);
-            let label = crate::lang::own(label_text)
-                .size(12)
+            let label = raw(label_text)
+                .size(12.)
                 .font(weight(if active {
                     Weight::Semibold
                 } else {
@@ -234,4 +236,18 @@ impl App {
             .padding(Padding::from([6, 4]).bottom(8));
         Some(column![line(c), box_view].into())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn english_dock_keeps_distinct_user_supplied_names() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.ssh.profiles[0].name = "Sunucu".to_owned();
+    a.ssh.profiles[1].name = "Server".to_owned();
+    a.prefs.language = crate::lang::Language::English;
+    a.left = true;
+    let seen = crate::testing::Window::new().texts(&a);
+    assert!(seen.iter().any(|word| word == "Sunucu"));
+    assert!(seen.iter().any(|word| word == "Server"));
 }

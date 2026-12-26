@@ -554,6 +554,73 @@ fn a_larger_interface_leaves_less_room_in_the_same_window() {
 }
 
 #[test]
+fn subagent_limit_accepts_a_custom_value_and_clears_to_default() {
+    use iced::{
+        advanced::widget::operation::focusable,
+        keyboard::{Modifiers, key::Named},
+    };
+    let mut a = app();
+    let _ = a.update(Msg::Preferences(SettingsTab::Chat));
+    let mut w = Window::new();
+    w.operate(
+        &a,
+        &mut focusable::focus::<()>(Id::new("agent-limit-codex-local")),
+    );
+    for key in ["2", "0", "x", "0", "1"] {
+        for msg in w.press(&a, key, Modifiers::empty()) {
+            let _ = a.update(msg);
+        }
+    }
+    let limit = |a: &App| {
+        a.prefs
+            .agent_limits
+            .get(Connection::Codex, false)
+            .map(|n| n.get())
+    };
+    assert_eq!(limit(&a), Some(200));
+    for _ in 0..3 {
+        for msg in w.key(&a, Named::Backspace, Modifiers::empty()) {
+            let _ = a.update(msg);
+        }
+    }
+    assert_eq!(limit(&a), None);
+}
+
+#[test]
+fn subagent_limits_are_independent_and_reset_with_chat_preferences() {
+    use crate::platform::{Prefs, limits::SUPPORTED};
+    use std::num::NonZeroU8;
+    let mut a = app();
+    let _ = a.update(Msg::Preferences(SettingsTab::Chat));
+    let mut w = Window::new();
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Eş zamanlı alt ajan sınırı"));
+    assert!(has(&texts, "Antigravity (agy)"));
+    for (i, conn) in SUPPORTED.into_iter().enumerate() {
+        for ssh in [false, true] {
+            let n = NonZeroU8::new(1 + i as u8 + 10 * u8::from(ssh));
+            let _ = a.update(Set::AgentLimit(conn, ssh, n).into());
+        }
+    }
+    let saved = Prefs::parse(a.prefs.encode().as_bytes());
+    assert_eq!(saved.agent_limits, a.prefs.agent_limits);
+    assert_eq!(
+        saved.agent_limits.get(Connection::Codex, true),
+        NonZeroU8::new(12)
+    );
+    assert_eq!(saved.agent_limits.get(Connection::OpenAI, false), None);
+    let (changes, _) = a.prefs.changed(SettingsTab::Chat);
+    assert_eq!(changes.len(), 6);
+    let _ = a.update(Msg::Defaults(SettingsTab::Chat));
+    assert_eq!(a.prefs.agent_limits, Default::default());
+    let _ = a.update(Set::Several(changes).into());
+    assert_eq!(a.prefs.agent_limits, saved.agent_limits);
+    let bad =
+        Prefs::parse(br#"{"agent_limits":{"local":{"codex":0,"claude":-1},"ssh":{"agy":256}}}"#);
+    assert_eq!(bad.agent_limits, Default::default());
+}
+
+#[test]
 fn what_has_no_effect_rests_and_keeps_its_place() {
     let mut a = app();
     let mut w = Window::new();

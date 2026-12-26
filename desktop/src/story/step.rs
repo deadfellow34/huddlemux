@@ -117,6 +117,15 @@ impl Step {
 impl App {
     /// Steps that followed each other without a word in between.
     pub(super) fn group<'a>(&'a self, a: &'a Attempt, range: Range<usize>, c: Ink) -> El<'a> {
+        self.group_in(a, range, self.chat_width(), c)
+    }
+    pub(super) fn group_in<'a>(
+        &'a self,
+        a: &'a Attempt,
+        range: Range<usize>,
+        width: f32,
+        c: Ink,
+    ) -> El<'a> {
         let steps = &a.steps[range];
         let Some(first) = steps.first() else {
             return space().into();
@@ -150,7 +159,7 @@ impl App {
         for step in &steps[skipped..] {
             rows = rows.push(self.step(a, step, c));
             if step.shown(self.prefs.detail) {
-                rows = rows.push(self.behind(a, step, c))
+                rows = rows.push(self.behind(a, step, width, c))
             }
         }
         rows.into()
@@ -221,7 +230,7 @@ impl App {
         pressed(words, 5., Msg::Step(a.id, s.id.clone()))
     }
     /// What was asked and what came back.
-    fn behind<'a>(&'a self, a: &'a Attempt, s: &'a Step, c: Ink) -> El<'a> {
+    fn behind<'a>(&'a self, a: &'a Attempt, s: &'a Step, width: f32, c: Ink) -> El<'a> {
         let inset = LANE + ROOM;
         let mut body = Column::new().width(Fill).spacing(8);
         if !s.reason.is_empty() {
@@ -234,7 +243,7 @@ impl App {
             )
         }
         if !s.files.is_empty() {
-            let room = self.chat_width() - inset;
+            let room = (width - inset).max(1.);
             let open = self.editor().is_some();
             let look = diff::Look {
                 wrap: self.current().wrap,

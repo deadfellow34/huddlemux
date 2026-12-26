@@ -54,6 +54,7 @@ pub enum Set {
     Steps(bool),
     WaitingWords(crate::lang::waiting::Style),
     Agents(bool),
+    AgentLimit(Connection, bool, Option<std::num::NonZeroU8>),
     /// Whether the summaries of this provider show.
     Thoughts(Provider, bool),
     LowQuota(bool),
@@ -159,6 +160,11 @@ fn values(tab: SettingsTab, p: &Prefs) -> Vec<Set> {
     .map(|read| read(p))
     .collect();
     if tab == SettingsTab::Chat {
+        for conn in crate::platform::limits::SUPPORTED {
+            for ssh in [false, true] {
+                all.push(Set::AgentLimit(conn, ssh, p.agent_limits.get(conn, ssh)));
+            }
+        }
         all.extend(Connection::providers().map(|one| Set::Thoughts(one, p.provider_enabled(one))))
     }
     all
@@ -231,6 +237,7 @@ impl Prefs {
             Set::Steps(on) => self.steps = on,
             Set::WaitingWords(style) => self.waiting_words = style,
             Set::Agents(on) => self.subagents = on,
+            Set::AgentLimit(conn, ssh, limit) => self.agent_limits.set(conn, ssh, limit),
             Set::Thoughts(provider, on) => self.set_provider(provider, on),
             Set::LowQuota(on) => {
                 self.warn_low = on;

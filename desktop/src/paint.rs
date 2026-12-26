@@ -5,7 +5,7 @@ mod begun;
 mod long;
 
 pub use begun::begun;
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -41,6 +41,24 @@ struct Grammar {
     block: &'static [(&'static str, &'static str)],
     quotes: &'static str,
     words: &'static str,
+    keywords: OnceLock<Vec<&'static str>>,
+}
+
+impl Grammar {
+    /// The list is fixed per grammar. Avoid re-splitting all keywords for
+    /// each identifier when a code block is drawn again.
+    fn keyword(&self, word: &str) -> bool {
+        let index = self.keywords.get_or_init(|| {
+            let mut words = self.words.split_ascii_whitespace().collect::<Vec<_>>();
+            words.sort_unstable();
+            words
+        });
+        if self.names.starts_with("sql") {
+            index.iter().any(|w| w.eq_ignore_ascii_case(word))
+        } else {
+            index.binary_search(&word).is_ok()
+        }
+    }
 }
 const C_BLOCK: &[(&str, &str)] = &[("/*", "*/")];
 const fn code(
@@ -57,9 +75,10 @@ const fn code(
         block,
         quotes,
         words,
+        keywords: OnceLock::new(),
     }
 }
-const GRAMMARS: &[Grammar] = &[
+static GRAMMARS: [Grammar; 16] = [
     code(
         "rust rs",
         &["//"],
@@ -144,6 +163,7 @@ const GRAMMARS: &[Grammar] = &[
         block: C_BLOCK,
         quotes: "\"'",
         words: "true false null yes no on off",
+        keywords: OnceLock::new(),
     },
     // Here "apps/*" is a pattern for files and begins no comment.
     Grammar {
@@ -153,6 +173,7 @@ const GRAMMARS: &[Grammar] = &[
         block: &[],
         quotes: "\"'",
         words: "true false null yes no on off",
+        keywords: OnceLock::new(),
     },
     Grammar {
         names: "bash sh zsh shell fish console terminal powershell ps1 pwsh cmd bat batch dockerfile docker makefile make",
@@ -161,6 +182,7 @@ const GRAMMARS: &[Grammar] = &[
         block: &[],
         quotes: "\"'",
         words: "case do done elif else esac exit export fi for function if in local return set then until while ADD ARG CMD COPY ENTRYPOINT ENV EXPOSE FROM RUN USER WORKDIR",
+        keywords: OnceLock::new(),
     },
     Grammar {
         names: "html xml svg xhtml plist",
@@ -169,6 +191,7 @@ const GRAMMARS: &[Grammar] = &[
         block: &[("<!--", "-->")],
         quotes: "\"'",
         words: "",
+        keywords: OnceLock::new(),
     },
     Grammar {
         names: "diff patch",
@@ -177,6 +200,7 @@ const GRAMMARS: &[Grammar] = &[
         block: &[],
         quotes: "",
         words: "",
+        keywords: OnceLock::new(),
     },
 ];
 
@@ -478,11 +502,7 @@ impl Scan<'_> {
         }
         let word = &self.source[start..self.at];
         let sql = self.grammar.names.starts_with("sql");
-        let known = self
-            .grammar
-            .words
-            .split(' ')
-            .any(|w| w == word || sql && w.eq_ignore_ascii_case(word));
+        let known = self.grammar.keyword(word);
         let rest = self.rest();
         let after = rest.trim_start_matches([' ', '\t']);
         match shape {
@@ -527,6 +547,18 @@ mod tests {
             .filter(|(_, r)| *r == role)
             .map(|(range, _)| source[range].trim())
             .collect()
+    }
+
+    #[test]
+    fn keywords_keep_the_case_rules_of_each_language() {
+        for grammar in &GRAMMARS {
+            for word in grammar.words.split_ascii_whitespace() {
+                assert!(grammar.keyword(word));
+            }
+            assert!(!grammar.keyword("sözcük"));
+        }
+        assert!(grammar(Some("sql")).unwrap().keyword("sElEcT"));
+        assert!(!grammar(Some("rs")).unwrap().keyword("LET"));
     }
 
     #[test]

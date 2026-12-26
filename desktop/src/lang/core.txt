@@ -1131,3 +1131,23 @@ Nisan	April
 Haziran	June
 Temmuz	July
 Ekim	October
+Çalışma alanı çok büyük. Daha az sekme veya görsel seç.	Workspace too large. Select fewer tabs or images.
+Bu projede 12 kayıt var. Önce eski bir kaydı sil.	This project already has 12 saves. Delete an older one first.
+Profil değişti. Yenileyip tekrar onayla.	The profile changed. Refresh it and approve it again.
+Dosya değişti veya çakışma var. Hiçbir değişiklik yapılmadı.	The file changed or there was a conflict. No changes were made.
+SSH teslim kaydı yazılamadı. Mesajı yeniden göndermeden önce durumunu kontrol et.	Could not save the SSH delivery receipt. Check the message status before resending.
+Bu mesaj için zaten bir teslim kaydı var. Tekrar gönderilmedi.	This message already has a delivery receipt. It was not sent again.
+Geçersiz doğrulama komutu.	Invalid verification command.
+Kalıcı göreve erişilemiyor. Teslim kaydını denetle. Mesaj tekrar gönderilmedi.	Cannot reach the persistent task. Check the delivery receipt. The message was not sent again.
+Doğrulama sırası dolu.	The verification queue is full.
+Doğrulama işlemi bulunamadı.	Verification task not found.
+Doğrulama işlemi kapandı.	The verification process ended.
+Yedekleme parolası en az 6 karakter olmalı.	Use at least 6 characters for the backup password.
+Yedek dosyası okunamadı: {e}	Could not read the backup file. {e}
+Geçersiz Huddlemux yedek dosyası.	Invalid Huddlemux backup file.
+Parola yanlış veya yedek dosyası bozulmuş.	The password is incorrect or the backup is corrupt.
+Yedek içeriği okunamadı.	Could not read the backup contents.
+Geçmiş kaydı geçersiz veya eksik.	The history entry is invalid or missing.
+Geçmiş sınırı doldu. Korunan noktaları veya disk sınırını denetle.	History is full. Check your pinned snapshots or storage limit.
+Geçersiz geçmiş sınırı.	Invalid history limit.
+Zaman Makinesi: {e}	Time Machine: {e}

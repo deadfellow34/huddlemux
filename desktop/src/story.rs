@@ -58,7 +58,7 @@ pub struct Piece {
     /// Exclusive end in Doc::raw for an answer. All other kinds own their text.
     end: usize,
     /// A hidden message normally needs only its original bytes. Parse and
-    /// keep Markdown on first display, search, or code access.
+    /// keep Markdown on first display or code access.
     content: OnceCell<Box<Rendered>>,
 }
 struct Rendered {
@@ -89,11 +89,22 @@ impl Piece {
             &self.text
         }
     }
+    fn parse(&self, raw: &str) -> markdown::Content {
+        markdown::Content::parse(&kept("", self.source(raw)))
+    }
+    /// Search keeps its own plain text index. Inspect cold pieces without
+    /// retaining a second copy of the entire chat as parsed Markdown.
+    pub(crate) fn inspect<T>(&self, raw: &str, f: impl FnOnce(&[markdown::Item]) -> T) -> T {
+        if let Some(rendered) = self.content.get() {
+            f(rendered.body.items())
+        } else {
+            f(self.parse(raw).items())
+        }
+    }
     pub(crate) fn items(&self, raw: &str) -> &[markdown::Item] {
         self.content
             .get_or_init(|| {
-                let source = self.source(raw);
-                let body = markdown::Content::parse(&kept("", source));
+                let body = self.parse(raw);
                 Box::new(Rendered { body, paths: None })
             })
             .body
@@ -371,6 +382,44 @@ impl Doc {
 }
 
 impl Tab {
+    /// A live reply was deliberately skipped during a scroll. Its parser
+    /// can be freed once the turn is complete, even without another scroll.
+    pub(crate) fn finished_markdown(&mut self, response: Option<usize>) {
+        for i in [response, self.docs.len().checked_sub(1)]
+            .into_iter()
+            .flatten()
+        {
+            if !self.markdown_window.contains(&i)
+                && let Some(doc) = self.docs.get_mut(i)
+            {
+                for piece in &mut doc.pieces {
+                    piece.content.take();
+                }
+            }
+        }
+    }
+    /// Keep neighboring turns warm for scroll reversals and tab switches.
+    /// Visit only the rows leaving the previous window, even on a long jump.
+    pub(crate) fn keep_markdown(&mut self, start: usize, end: usize) {
+        const NEAR: usize = 24;
+        let len = self.docs.len();
+        let next = start.saturating_sub(NEAR)..(end + NEAR).min(len);
+        if self.markdown_window == next {
+            return;
+        }
+        let old = std::mem::replace(&mut self.markdown_window, next.clone());
+        let end = old.end.min(len);
+        let before = old.start..end.min(next.start);
+        let after = old.start.max(next.end)..end;
+        for i in before.chain(after) {
+            if (self.busy || self.streaming) && (self.response == Some(i) || i + 1 == len) {
+                continue;
+            }
+            for piece in &mut self.docs[i].pieces {
+                piece.content.take();
+            }
+        }
+    }
     /// The provider took in what was sent into the running turn.
     pub(crate) fn steered(&mut self, text: String) {
         self.followups.taken();
@@ -412,3 +461,58 @@ fn seam(open: &str, chunk: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retention {
+    use super::*;
+    use crate::app::App;
+
+    fn warm(doc: &Doc) -> bool {
+        doc.pieces.iter().any(|p| p.content.get().is_some())
+    }
+
+    #[test]
+    fn scrolling_history_keeps_nearby_replies_and_reopens_the_same_code() {
+        let mut app = App::new().0;
+        let t = app.tab();
+        t.docs = (0..1000)
+            .map(|i| Doc::new(i % 2 == 0, format!("**{i}**\n\n```rust\nlet n = {i};\n```")))
+            .collect();
+        for start in (0..1000).step_by(10).rev() {
+            t.keep_markdown(start, start + 10);
+            for d in t.docs[start..start + 10].iter().filter(|d| !d.user) {
+                assert_eq!(d.code(0).unwrap().0, Some("rust"));
+            }
+        }
+        assert!(warm(&t.docs[11]));
+        assert_eq!(t.docs.iter().filter(|d| warm(d)).count(), 17);
+        assert!(crate::find::text_of(&t.docs[999]).contains("999"));
+        assert!(!warm(&t.docs[999]));
+        t.put_before(vec![Doc::new(true, "Earlier".into())]);
+        t.keep_markdown(991, 1001);
+        assert_eq!(t.docs[1000].code(0).unwrap().1.trim(), "let n = 999;");
+        assert_eq!(t.docs.iter().filter(|d| warm(d)).count(), 1);
+    }
+
+    #[test]
+    fn an_offscreen_stream_keeps_its_incremental_parser() {
+        let mut app = App::new().0;
+        let t = app.tab();
+        t.docs = (0..100).map(|_| Doc::new(false, "Bak C:".into())).collect();
+        t.busy = true;
+        t.response = Some(97);
+        t.keep_markdown(90, 100);
+        for d in &t.docs[97..] {
+            let _ = d.pieces[0].items(&d.raw);
+        }
+        t.keep_markdown(0, 10);
+        assert!(warm(&t.docs[97]) && !warm(&t.docs[98]) && warm(&t.docs[99]));
+        let d = &mut t.docs[97];
+        d.append(r"\src\_örnek");
+        let cold = Doc::new(false, d.raw.clone());
+        assert_eq!(crate::find::text_of(d), crate::find::text_of(&cold));
+        t.busy = false;
+        t.finished_markdown(t.response);
+        assert!(!warm(&t.docs[97]) && !warm(&t.docs[99]));
+    }
+}

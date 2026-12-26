@@ -189,9 +189,11 @@ impl App {
         let probe = self.graphics.backend.is_none();
         let mut layers = stack![crate::layer::background(base.into(), modal, probe)];
         if self.settings_open() {
-            // Tool dialogs share the settings launcher and must be the top layer.
-            let settings = layers.push(self.settings_shell(c));
-            return settings.push(self.extra_window(c)).into();
+            // Keep the launcher in place, but route keys and focus traversal
+            // only to the tool dialog while it covers the settings.
+            let tool = self.extra_window(c);
+            let settings = crate::layer::background(self.settings_shell(c), tool.is_some(), false);
+            return layers.push(settings).push(tool).into();
         }
         if tab.approval.is_some() && tab.pending.is_empty() {
             return layers.push(self.approval(c)).into();

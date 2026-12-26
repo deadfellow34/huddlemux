@@ -793,7 +793,9 @@ impl Sink for Gui<'_> {
             return Some(Answer::Deny);
         }
         if ask.permission() && !ask.detail.is_empty() {
-            match huddlemux_core::rules::Rules::read().check(&ask.detail) {
+            match huddlemux_core::rules::Rules::for_project(self.dir)
+                .check_ask(self.hud.connection, ask)
+            {
                 huddlemux_core::rules::Verdict::Deny => return Some(Answer::Deny),
                 huddlemux_core::rules::Verdict::Allow => return Some(Answer::Allow),
                 huddlemux_core::rules::Verdict::Ask => {}

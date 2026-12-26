@@ -5,7 +5,6 @@
 //! - #24 Project Event Hooks trust registry (`~/.ortak/trusted-hooks.json`)
 //! - #25 Password-encrypted Settings Backup & Restore (pure Rust SHA-256 CTR + HMAC, excludes secrets)
 use crate::{
-    cache::hash,
     json::{self, Value, quote},
     model::clean,
     system,
@@ -289,17 +288,19 @@ pub fn is_hook_trusted(project_key: &str) -> bool {
     let Ok(base) = system::own() else {
         return false;
     };
-    let key = format!("{:016x}", hash(project_key));
-    fs::read_to_string(base.join("trusted-hooks.json"))
+    fs::read(base.join("trusted-hooks.json"))
         .ok()
-        .is_some_and(|s| s.contains(&key))
+        .is_some_and(|bytes| {
+            json::parse(&bytes)
+                .is_some_and(|v| v["trusted"].items().iter().any(|k| k.text() == project_key))
+        })
 }
 
 pub fn set_hook_trusted(project_key: &str, trusted: bool) -> Result<(), String> {
     let base = system::own()?;
     system::private(&base).map_err(|e| e.to_string())?;
     let path = base.join("trusted-hooks.json");
-    let key = format!("{:016x}", hash(project_key));
+    let key = project_key.to_owned();
     let mut keys: Vec<String> = fs::read(&path)
         .ok()
         .map(|d| {

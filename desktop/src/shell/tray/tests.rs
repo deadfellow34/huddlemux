@@ -124,7 +124,7 @@ fn the_question_offers_it_for_once() {
     cross(&mut a);
     assert!(a.asks_stop() && sees(&a, "Tepside sürdür"));
     // Nobody has read the question yet.
-    let _ = a.update(keep::Event::Stay.into());
+    a.stay_immediately();
     assert!(a.asks_stop());
     a.stay_answer();
     assert!(!a.asks_stop());

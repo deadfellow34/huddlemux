@@ -88,7 +88,7 @@ try {
     if (-not $DesktopOnly) {
         $phase = 'CLI surumu'
         $version = & $cli --version
-        if ($LASTEXITCODE -ne 0 -or "$version".Trim().Split('+')[0] -ne 'huddlemux 0.21.0') { throw 'VERIFY' }
+        if ($LASTEXITCODE -ne 0 -or "$version".Trim().Split('+')[0] -ne 'huddlemux 0.22.0') { throw 'VERIFY' }
         $phase = 'Kullanici PATH'
         $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         $opt = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
@@ -118,7 +118,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, S
         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Ortak Desktop.lnk') -Force -ErrorAction SilentlyContinue
     }
     $code = 0
-    Write-Host "Huddlemux 0.21.0 kuruldu. $programs"
+    Write-Host "Huddlemux 0.22.0 kuruldu. $programs"
     Write-HuddlemuxResult 'Kurulum tamamlandi. Kod 0'
 } catch {
     $reason = switch ($_.Exception.Message) {

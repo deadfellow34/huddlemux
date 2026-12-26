@@ -15,6 +15,7 @@ use iced::{
     widget::{Column, Row, column, container, opaque, row, space, stack},
 };
 
+pub(crate) const BODY: &str = "dialog-body";
 const INSIDE: f32 = 18.;
 const OUTSIDE: f32 = 24.;
 /// Height that everything but the body takes: the margins, the title and the
@@ -36,6 +37,15 @@ pub(crate) struct Dialog<'a> {
 
 impl App {
     pub(crate) fn dialog<'a>(&'a self, dialog: Dialog<'a>, c: Ink) -> El<'a> {
+        self.dialog_with_toolbar(dialog, None, c)
+    }
+    /// Keep optional controls within the same height budget as the scrolling list.
+    pub(crate) fn dialog_with_toolbar<'a>(
+        &'a self,
+        dialog: Dialog<'a>,
+        toolbar: Option<El<'a>>,
+        c: Ink,
+    ) -> El<'a> {
         let title = text(dialog.title)
             .size(16)
             .font(weight(Weight::Semibold))
@@ -44,9 +54,14 @@ impl App {
         let head = row![dialog.sign, title].spacing(10).align_y(Center);
         let bar = row![space().width(Fill), dialog.bar.spacing(8).align_y(Center)];
         let body = scroll_beside(dialog.body.spacing(14), 6.).width(Fill);
-        let body = more_below(body, "dialog-body", 0., c.layer, c);
+        let body = more_below(body, BODY, 0., c.layer, c);
         let room = (self.height - AROUND).max(LOWEST);
-        let card = column![head, container(body).max_height(room), bar].spacing(14);
+        // Keep search and dismissal in place while a query narrows the results.
+        let body = match toolbar {
+            Some(tools) => container(column![tools, body].spacing(14)).height(room),
+            None => container(body).max_height(room),
+        };
+        let card = column![head, body, bar].spacing(14);
         let card = container(card)
             .padding(INSIDE)
             .width(Fill)

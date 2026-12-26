@@ -1,3 +1,4 @@
+pub(crate) mod limits;
 pub(crate) mod many;
 use crate::{alert::Level, composer::usual::Usual, preferences::ZOOMS};
 use huddlemux_core::{
@@ -32,6 +33,7 @@ pub struct Prefs {
     /// The command that makes a new copy of a project ready.
     pub setup: Vec<(PathBuf, String)>,
     pub subagents: bool,
+    pub agent_limits: limits::AgentLimits,
     pub warn_low: bool,
     /// How much may be spent before somebody hears of it.
     pub cap: crate::cap::Cap,
@@ -145,6 +147,7 @@ impl Default for Prefs {
             along: Vec::new(),
             summary: true,
             subagents: true,
+            agent_limits: Default::default(),
             warn_low: true,
             cap: Default::default(),
             gauges: 0,
@@ -289,12 +292,13 @@ impl Prefs {
             } else {
                 v["idle_minutes"]
                     .number::<u8>()
-                    .filter(|n| matches!(n, 0 | 1 | 5 | 10))
+                    .filter(|n| matches!(n, 0 | 1 | 5 | 10 | 251..=254))
                     .unwrap_or(1)
             };
             p.auto_update = !v["auto_update"].exists() || v["auto_update"].yes();
             p.cap = crate::cap::Cap::read(&v["cap"]);
             p.subagents = !v["subagents"].exists() || v["subagents"].yes();
+            p.agent_limits = limits::AgentLimits::parse(&v["agent_limits"]);
             p.summary = !v["summary"].exists() || v["summary"].yes();
             p.hidden_summaries = Connection::providers()
                 .filter(|p| {
@@ -460,7 +464,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -488,6 +492,7 @@ impl Prefs {
             pins,
             self.summary,
             self.subagents,
+            self.agent_limits.encode(),
             self.warn_low,
             self.cap.write(),
             self.gauges,
@@ -797,6 +802,45 @@ pub fn home() -> Option<PathBuf> {
     let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
     home.map(PathBuf::from).filter(|home| home.is_absolute())
 }
+/// The client's Downloads folder, including a location moved in Explorer.
+#[cfg(windows)]
+pub(crate) fn downloads() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+    // SAFETY: The shell returns a NUL-terminated string. Copy it before
+    // freeing the shell allocation exactly once.
+    let path = unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let path = std::ffi::OsString::from_wide(ptr.as_wide());
+        CoTaskMemFree(Some(ptr.0.cast()));
+        PathBuf::from(path)
+    };
+    path.is_absolute().then_some(path)
+}
+#[cfg(unix)]
+pub(crate) fn downloads() -> Option<PathBuf> {
+    let home = home()?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(out) = std::process::Command::new("/usr/bin/xdg-user-dir")
+            .arg("DOWNLOAD")
+            .output()
+            && out.status.success()
+        {
+            let bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+            // xdg-user-dir reports HOME when this directory is disabled.
+            if path.is_absolute() && path != home {
+                return Some(path);
+            }
+        }
+    }
+    Some(home.join("Downloads"))
+}
 /// Opens a file in the program that the system has for it. The caller knows
 /// that its kind cannot run anything.
 pub fn open_file(path: &Path) -> Result<(), String> {
@@ -816,9 +860,33 @@ pub fn read_text(path: &Path) -> Result<(), String> {
 }
 /// Shows a file in its folder.
 pub fn point_at(path: &Path) -> Result<(), String> {
-    if cfg!(windows) {
-        return explorer(path, "/select,");
+    if !path.is_absolute() {
+        return Err("Hedef açılamadı.".into());
     }
+    #[cfg(windows)]
+    {
+        let path: PathBuf = path.components().collect();
+        let path = match path.to_str() {
+            Some(name) => PathBuf::from(huddlemux_core::editors::plain(name)),
+            None => path,
+        };
+        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&b'"') {
+            return Err("Hedef açılamadı.".into());
+        }
+        explorer(&path, "/select,")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status()
+        {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("Hedef açılamadı.".into()),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     reveal(path.parent().unwrap_or(path).to_owned())
 }
 /// The Explorer ends a name at its first comma unless it stands in quotes. No
@@ -904,7 +972,7 @@ mod tests {
         let mut prefs = Prefs::parse(br#"{"auto_quota":false,"release_idle":false}"#);
         assert_eq!(prefs.quota_mode, QuotaMode::Manual);
         assert_eq!(prefs.idle_minutes, 0);
-        for minutes in [0, 1, 5, 10] {
+        for minutes in [0, 1, 5, 10, 251, 252, 253, 254] {
             for mode in [QuotaMode::Manual, QuotaMode::Usage, QuotaMode::Background] {
                 prefs.idle_minutes = minutes;
                 prefs.quota_mode = mode;

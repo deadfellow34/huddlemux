@@ -11,6 +11,7 @@ use crate::{
     theme::{Ink, weight},
     view::{El, glyph, small},
 };
+use huddlemux_core::time;
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -32,8 +33,9 @@ const MAKER: &str = "Geliştirici: Aytuğ Yayman · 2026";
 pub struct About {
     /// The facts for the report of a problem are in view.
     facts: bool,
+    safety: bool,
     asking: bool,
-    silent_asking: bool,
+    checked: Option<i64>,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
     /// Cached byte count of `~/.ortak/cache/` after a manual clear.
@@ -42,6 +44,7 @@ pub struct About {
 #[derive(Clone, Debug)]
 pub enum News {
     Facts,
+    Safety,
     Ask,
     /// Silent startup check: does not show an error banner if offline.
     AskSilent,
@@ -67,28 +70,32 @@ impl App {
     pub(crate) fn news(&mut self, news: News) -> Task<Msg> {
         match news {
             News::Facts => self.about.facts ^= true,
+            News::Safety => self.about.safety ^= true,
             News::Ask if !self.about.asking => {
                 self.about.asking = true;
                 self.about.latest = None;
                 return blocking(latest::ask, |told| News::Told(told).into());
             }
-            News::AskSilent if !self.about.asking && !self.about.silent_asking => {
-                self.about.silent_asking = true;
+            News::AskSilent if !self.about.asking && self.about.latest.is_none() => {
+                self.about.asking = true;
                 return blocking(latest::ask, |told| News::ToldSilent(told).into());
             }
             News::Ask | News::AskSilent => {}
             News::Told(told) => {
                 self.about.asking = false;
+                self.about.checked = Some(time::now());
                 self.about.latest = Some(told);
             }
             News::ToldSilent(told) => {
-                self.about.silent_asking = false;
-                if let Ok(v) = told
-                    && v.newer()
-                {
+                self.about.asking = false;
+                self.about.checked = Some(time::now());
+                if let Ok(v) = told {
+                    self.about.latest = Some(Ok(v));
+                    if !v.newer() || !self.prefs.auto_update {
+                        return Task::none();
+                    }
                     let msg =
                         format!("Huddlemux {v} hazır. Ayarlar → Hakkında’dan indirebilirsin.");
-                    self.about.latest = Some(Ok(v));
                     return self.toast(crate::toast::Toast::new(msg));
                 }
             }
@@ -217,11 +224,33 @@ impl App {
             ),
             c,
         );
+        let checked = self.about.checked.filter(|_| !self.about.asking).map(|at| {
+            let at = format!("{} · {}", time::calendar(at), time::clock(at));
+            let result = match latest {
+                Some(Ok(v)) => format!("Son kararlı sürüm {v} · Denetim {at}"),
+                _ => format!("Sürüm doğrulanamadı · Son deneme {at}"),
+            };
+            small(result, c.muted)
+        });
+        let safety = fold(
+            "Kurulum ve önceki sürüme dönüş",
+            self.about.safety,
+            News::Safety.into(),
+            c,
+        );
+        let guide = self.about.safety.then(|| small(
+            "“İndir” düğmesi GitHub sürüm sayfasını açar. Kurulumdan önce ayarlarını yedekle ve dosyanın SHA-256 değerini yayımlanan özetle karşılaştır. Geri dönmek için Sürümler’den önceki paketi seç. Yeni verilerin eski sürümle uyumunu kontrol et.",
+            c.muted
+        ));
         column![
             column![head, trouble].spacing(12),
-            group("Güncellemeler", [Some(auto_update)], c),
-            group("Dosyalar", files, c),
-            column![title, table].spacing(8)
+            group(
+                "Güncellemeler",
+                [checked, Some(auto_update), Some(safety), guide],
+                c
+            ),
+            column![title, table].spacing(8),
+            group("Dosyalar", files, c)
         ]
         .spacing(22)
         .into()

@@ -388,3 +388,35 @@ fn later_directions_cannot_skip_a_paused_one() {
     a.tab().apply_output(Output::Steering(Steering::Accepted));
     assert_eq!(direction(&a), Some("Üç"));
 }
+
+#[test]
+fn queue_labels_live_steering_only_when_there_is_room_and_the_turn_can_take_it() {
+    let (mut a, _inbox) = answering();
+    let f = &mut a.tab().followups;
+    f.show = true;
+    f.queue.add("Sıradaki".into(), 1).unwrap();
+    f.queue
+        .admit("/tmp/notlar.txt dosyasını oku".into(), 1)
+        .unwrap();
+    let mut w = Window::new();
+    a.width = crate::testing::WINDOW.width;
+    assert_eq!(
+        w.texts(&a).iter().filter(|s| *s == "Bu tura ilet").count(),
+        1
+    );
+    assert!(
+        w.clicked(&a, "Bu tura ilet")
+            .iter()
+            .any(|msg| matches!(msg, Msg::Queue(Action::Into(1))))
+    );
+    a.width = 500.;
+    assert!(!sees(&a, "Bu tura ilet"));
+    assert!(
+        w.stops(&a)
+            .iter()
+            .any(|msg| matches!(msg, Msg::Queue(Action::Into(1))))
+    );
+    a.width = crate::testing::WINDOW.width;
+    a.tab().followups.can_steer = false;
+    assert!(!sees(&a, "Bu tura ilet"));
+}

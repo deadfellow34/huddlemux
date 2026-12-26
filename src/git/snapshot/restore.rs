@@ -1,5 +1,6 @@
 //! Puts chosen files back to how they were before a turn. `prepare` only looks. `apply` looks at
 //! every file once more before it touches the first one.
+mod merge;
 use super::{
     Fail, FileChange, Inner, Kind, Limits, MIB, Skip, Snapshot, Store,
     age::steady,
@@ -84,6 +85,8 @@ pub struct Restore {
     files: Vec<FileChange>,
     left: Vec<Left>,
     content: Content,
+    /// Exact preconditions and a preview for non-overlapping edits.
+    merged: BTreeMap<String, (Entry, String)>,
 }
 
 /// The old content of the chosen files, read before anybody is asked. What is missing in the
@@ -151,6 +154,7 @@ impl Restore {
             files: Vec::new(),
             left: wanted.into_iter().map(|p| leave(p, UNCHANGED)).collect(),
             content,
+            merged: BTreeMap::new(),
         };
         let found = plan.check(chosen)?;
         plan.files = found.files;
@@ -357,7 +361,8 @@ impl Restore {
             return Err(SUBMODULE);
         }
         let look = disk.looks.get(path).cloned();
-        let (same, now) = match (new, disk.files.get(name)) {
+        let expected = self.merged.get(path).map(|(e, _)| e).or(new.as_ref());
+        let (same, now) = match (expected, disk.files.get(name)) {
             (Some(new), Some(now)) => (new.same(now) && look.is_some(), look),
             // Something that is not recorded may lie there. See [`Self::make_room`].
             (None, None) => (true, None),

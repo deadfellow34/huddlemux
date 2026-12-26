@@ -34,6 +34,7 @@ use std::{
 mod age;
 mod compare;
 mod disk;
+pub mod history;
 mod home;
 mod index;
 mod keeps;

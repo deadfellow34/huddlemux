@@ -90,6 +90,9 @@ fn a_version_is_compared_by_its_numbers() {
             && older("huddlemux 0.12.0+aaa", "0.12.1+bbb")
             && older("ortak 0.12.0+aaa", "0.12.1+bbb")
     );
+    assert!(older("0.22.0-rc.1+abc", "0.22.0-rc.2"));
+    assert!(older("0.22.0-rc.1", "0.22.0+sha"));
+    assert!(!older("huddlemux 0.22.0", "0.22.0-rc.1"));
     assert!(!older("0.12.0+aaa", "0.12.0+bbb") && !older("0.13.0", "0.12.9"));
     for odd in [
         "",

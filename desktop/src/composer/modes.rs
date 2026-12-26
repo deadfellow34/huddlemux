@@ -55,6 +55,9 @@ pub struct Rights {
     pub plan: bool,
     /// Full access was picked and waits for a yes.
     pub asks: bool,
+    /// Explicit consent to handle ordinary tool permissions while this turn
+    /// still runs with its original provider settings.
+    full_turn: Option<u64>,
     /// What the provider told last: the mode it was asked for and the one in force.
     /// None inside: one that only the provider has a name for.
     told: Option<(Mode, Option<Mode>)>,
@@ -94,6 +97,7 @@ impl Tab {
     }
     /// The next message goes with what the user picked.
     pub(crate) fn arm(&mut self) {
+        self.rights.full_turn = None;
         let known = offered(self.chat.connection).contains(&self.rights.mode);
         let mode = if known {
             self.rights.mode
@@ -107,12 +111,63 @@ impl Tab {
     pub(crate) fn mode_told(&mut self, real: Option<Mode>) {
         self.rights.told = Some((self.chat.mode, real))
     }
-    /// Answers the request that goes with a plan. False when it has to wait for the
-    /// user, as on another computer.
-    pub(crate) fn lets_pass(&self, plan: &Request) -> bool {
+    fn can_upgrade(&self) -> bool {
+        self.busy
+            && !self.cancelled
+            && !self.chat.background
+            && !self.chat.plan
+            && self.chat.mode != Mode::Full
+            && self.chat.connection.subscription()
+            && self.governed()
+    }
+    fn upgraded(&self) -> bool {
+        self.rights.full_turn == Some(self.turn)
+            && self.rights.mode == Mode::Full
+            && self.rights.other().is_none()
+            && self.can_upgrade()
+    }
+    /// Provider questions, MCP prompts and persistent grants still need a person.
+    fn grants_tool(&self, r: &Request) -> bool {
+        self.upgraded()
+            && r.id == self.id
+            && r.turn == self.turn
+            && r.limit.is_none_or(|limit| r.at.elapsed() < limit)
+            && r.ask.permission()
+            && r.ask.fits()
+            && !r.ask.lasting
+            && match self.chat.connection {
+                Connection::Codex => matches!(
+                    r.ask.action.as_str(),
+                    "Komut" | "Dosya değişikliği" | "Ağ erişimi" | "Ek izinler"
+                ),
+                Connection::Claude => matches!(
+                    r.ask.action.as_str(),
+                    "Bash"
+                        | "Read"
+                        | "Edit"
+                        | "Write"
+                        | "MultiEdit"
+                        | "Grep"
+                        | "Glob"
+                        | "WebFetch"
+                        | "WebSearch"
+                ),
+                _ => false,
+            }
+    }
+    pub(crate) fn granted_tools(&self) -> Vec<u64> {
+        self.pending
+            .iter()
+            .filter(|r| self.grants_tool(r))
+            .map(|r| r.key)
+            .collect()
+    }
+    /// A local plan has its own card. SSH answers go through the host's token check.
+    pub(crate) fn lets_pass(&self, r: &Request) -> bool {
         let worker = self.worker.as_ref().filter(|_| self.ssh.is_none());
-        let mine = plan.id == self.id && plan.turn == self.turn;
-        mine && worker.is_some_and(|w| w.answer(plan, Answer::Allow))
+        let mine = r.id == self.id && r.turn == self.turn;
+        mine && (r.ask.plan || self.grants_tool(r))
+            && worker.is_some_and(|w| w.answer(r, Answer::Allow))
     }
     /// Claude Code changes its mode in the middle of a turn, and for an agent it is Ortak
     /// that says yes to its steps.
@@ -201,7 +256,11 @@ impl App {
             Some(None) => hint.push_str("\nŞu an asistanın kendi belirlediği bir mod geçerli."),
             None => {}
         }
-        if t.busy && !t.changes_now() && t.chat.mode != r.mode {
+        if t.upgraded() {
+            hint.push_str(
+                "\nAraç izinleri otomatik onaylanır. Asistanın modu sonraki mesajda değişir.",
+            )
+        } else if t.busy && !t.changes_now() && t.chat.mode != r.mode {
             hint.push_str("\nÇalışan yanıt değişmez, sonraki mesajda geçerli olur.")
         }
         hint
@@ -266,6 +325,12 @@ impl App {
             tab.chat.mode = Mode::Full;
         }
     }
+    pub(crate) fn allow_tools(&mut self, id: u64, turn: u64, keys: Vec<u64>) -> Task<Msg> {
+        Task::batch(
+            keys.into_iter()
+                .map(|key| self.respond(id, turn, key, Answer::Allow)),
+        )
+    }
     pub(crate) fn mode_act(&mut self, act: Act) -> Task<Msg> {
         if !self.current().governed() {
             return Task::none();
@@ -283,6 +348,9 @@ impl App {
             Act::Pick(mode) => t.set_mode(mode),
             Act::Full(yes) => {
                 if std::mem::take(&mut t.rights.asks) && yes {
+                    if t.can_upgrade() {
+                        t.rights.full_turn = Some(t.turn);
+                    }
                     t.set_mode(Mode::Full);
                     let key = project_bypass_key(t);
                     match self.prefs.bypass_policy {
@@ -301,6 +369,10 @@ impl App {
             }
         }
         let t = self.current();
+        if t.upgraded() && (t.ssh.is_none() || self.ssh_writable()) {
+            let allow = self.allow_tools(t.id, t.turn, t.granted_tools());
+            return Task::batch([allow, focus()]);
+        }
         if t.ssh.is_some() && t.changes_now() && t.chat.mode == t.rights.mode {
             let ask = serde_json::json!({"op":"modes","mode":t.rights.mode.name()});
             let told = self.ssh_request(t.id, crate::ssh::Op::Mode, ask);
@@ -329,6 +401,9 @@ impl App {
         let conn = self.current().chat.connection;
         let what = "Bu sohbette neredeyse hiçbir adımı sana sormaz. Projenin dışındakiler dahil her dosyayı değiştirebilir, her komutu çalıştırabilir ve internete bağlanabilir. Terminaldeki “bypass permissions” ile aynıdır.";
         let what = text(what).size(13.5).line_height(1.5).color(c.fg);
+        let now = self.current().can_upgrade().then(|| {
+            notice("warn", c.gold, "Bu yanıtta bekleyen ve yeni araç izinleri hemen onaylanır. Asistanın modu sonraki mesajda değişir.", c)
+        });
         let there = self.far_place().map(|(_, _, name)| {
             let words = format!("Bu yetki uzak bilgisayarda geçerli olur: {name}");
             notice("warn", c.gold, words, c)
@@ -346,7 +421,7 @@ impl App {
         let dialog = Dialog {
             sign: glyph("unlock", c.gold, 18.),
             title: format!("{} tam yetki verilsin mi?", to_name(conn)),
-            body: column![what, there, unread, small(scope, c.muted)],
+            body: column![what, now, there, unread, small(scope, c.muted)],
             bar: row![
                 press("Vazgeç", Look::Outline, Some(leave.clone())),
                 press("Tam yetki ver", Look::Danger, Some(Act::Full(true).into()))
@@ -360,6 +435,13 @@ impl App {
 impl Tab {
     fn set_mode(&mut self, mode: Mode) {
         self.rights.mode = mode;
+        if mode != Mode::Full {
+            self.rights.full_turn = None;
+        } else if self.rights.full_turn == Some(self.turn) {
+            // Codex fixes its sandbox at turn start. Claude may need a new process.
+            // Keep attributing their reports to the mode they actually received.
+            return;
+        }
         if self.changes_now() && (self.ssh.is_some() || self.worker.is_some()) {
             if let Some(worker) = self.worker.as_ref().filter(|_| self.ssh.is_none()) {
                 worker.pick(self.turn, mode)

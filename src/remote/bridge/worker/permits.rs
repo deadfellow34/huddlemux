@@ -14,6 +14,7 @@ fn turn(provider: Provider, asks: bool) -> (Slot, Output) {
         ..State::default()
     }));
     let out = Output {
+        dir: slot.chat.cwd.clone(),
         hud: Hud::new(&slot.chat, &Default::default()),
         progress: slot.progress.clone(),
         start: Instant::now(),

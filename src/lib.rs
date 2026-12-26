@@ -67,4 +67,4 @@ pub mod tunnel;
 pub mod voice;
 pub mod vt;
 pub mod workspace_meta;
-mod write_targets;
+pub mod write_targets;

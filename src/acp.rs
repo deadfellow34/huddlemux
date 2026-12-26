@@ -762,12 +762,42 @@ impl Client {
         self.picked.take()
     }
     pub fn send(&mut self, text: &str, pictures: &[Picture], out: &mut dyn Sink) -> Result<()> {
+        self.send_with_limit(text, pictures, None, out)
+    }
+    pub(crate) fn send_with_limit(
+        &mut self,
+        text: &str,
+        pictures: &[Picture],
+        limit: Option<std::num::NonZeroU8>,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
         if self.closed {
             return Err(EOF.into());
         }
         // A command of the agent stands alone. The first real message brings the words.
         let words = self.words.take_if(|_| !text.trim_start().starts_with('/'));
-        let mut prompt = picture::acp(text, pictures, words.as_deref())?;
+        // agy ACP has no concurrency switch. Keep the preference separate from user text.
+        let profile = self.profile;
+        let request = |text: &str, pictures: &[Picture], words: Option<String>| {
+            let mut words = words;
+            if profile == Profile::Antigravity
+                && !text.trim_start().starts_with('/')
+                && let Some(n) = limit
+            {
+                let note = format!(
+                    "For this request, if you delegate, keep at most {n} subagents running at once across this conversation. Wait for a slot before starting another."
+                );
+                match &mut words {
+                    Some(s) => {
+                        s.push('\n');
+                        s.push_str(&note);
+                    }
+                    None => words = Some(note),
+                }
+            }
+            picture::acp(text, pictures, words.as_deref())
+        };
+        let mut prompt = request(text, pictures, words)?;
         let line = loop {
             self.tools.clear();
             self.pieces = Default::default();
@@ -809,7 +839,7 @@ impl Client {
                             && !self.closed
                             && !out.cancelled() =>
                     {
-                        prompt = picture::acp(&text, &[], None)
+                        prompt = request(&text, &[], None)
                             .inspect_err(|_| out.steering(Steering::Unconfirmed))?;
                         self.steered = Some(Direction::AwaitingReceipt);
                         continue;

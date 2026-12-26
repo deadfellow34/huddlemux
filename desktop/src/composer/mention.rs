@@ -297,7 +297,19 @@ impl App {
                 .hint("@")
                 .sign(Sign::Icon("chat"))
         });
-        std::iter::once(any).chain(own).chain(talk).collect()
+        let inspect = (!self.current().draft.is_empty() || self.current().laden()).then(|| {
+            Choice::new(
+                "Context X-Ray",
+                crate::suite::Act::Open(crate::suite::DialogKind::Xray).into(),
+            )
+            .hint("/xray")
+            .sign(Sign::Icon("eye"))
+        });
+        std::iter::once(any)
+            .chain(own)
+            .chain(talk)
+            .chain(inspect)
+            .collect()
     }
     /// The assistant of this chat reads the files of this computer.
     pub(crate) fn reads_files(&self) -> bool {

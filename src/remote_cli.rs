@@ -249,6 +249,11 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
         huddlemux_core::remote::bridge::serve(io::stdin().lock(), io::stdout().lock())?;
         return Ok(0);
     }
+    #[cfg(unix)]
+    if command == "turn-owner" && args.len() == 1 {
+        huddlemux_core::remote::bridge::persistent::serve()?;
+        return Ok(0);
+    }
     if command == "keep" && args.len() == 1 {
         huddlemux_core::remote::bridge::keeper::keep()?;
         return Ok(0);

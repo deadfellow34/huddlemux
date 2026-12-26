@@ -171,6 +171,21 @@ impl Pipe {
     ) -> Result<Self, String> {
         let mut cmd = spec.command(&chat.cwd)?;
         let provider = chat.connection.provider();
+        if !check
+            && !chat.background
+            && let Some(limit) = chat.subagent_limit
+        {
+            match chat.connection {
+                crate::connection::Connection::Codex => {
+                    cmd.arg("-c")
+                        .arg(format!("agents.max_concurrent_threads_per_session={limit}"));
+                }
+                crate::connection::Connection::Claude => {
+                    cmd.env("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", limit.to_string());
+                }
+                _ => {}
+            }
+        }
         let memory = (!check).then(|| persona::memory(&persona::of(chat), provider));
         let memory = memory.flatten();
         match provider {

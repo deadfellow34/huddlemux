@@ -47,7 +47,7 @@ pub struct Notes {
     chats: BTreeMap<String, Note>,
     /// Chats whose note was changed here since the last time it was handed over.
     changed: BTreeSet<String>,
-    /// How often a note was changed here.
+    /// Revision of this window's notes, including updates from other windows.
     turn: u64,
 }
 impl PartialEq for Notes {
@@ -57,7 +57,7 @@ impl PartialEq for Notes {
 }
 
 impl Notes {
-    /// Monotonic revision counter incremented whenever a note changes locally.
+    /// Monotonic revision counter for derived views.
     pub(crate) fn revision(&self) -> u64 {
         self.turn
     }
@@ -157,7 +157,8 @@ impl Notes {
     pub(crate) fn follow(&mut self, file: Self, turn: u64) -> bool {
         let new = self.turn == turn && self.changed.is_empty() && *self != file;
         if new {
-            self.chats = file.chats
+            self.chats = file.chats;
+            self.turn += 1;
         }
         new
     }

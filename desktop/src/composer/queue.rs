@@ -5,7 +5,7 @@ use crate::{
     app::{App, Msg},
     fit::fit,
     follow::{Action, Attachment, State},
-    kit::{Look, SCROLL_LANE, press, scroll, sends, writing},
+    kit::{Look, SCROLL_LANE, press, scroll, sends, tip, writing},
     layer::focusable,
     navigation::small_tool,
     pictures,
@@ -19,13 +19,13 @@ use iced::{
     Padding,
     border::Radius,
     font::Weight,
-    widget::{Column, button, column, container, row, text_editor},
+    widget::{Column, button, column, container, row, text_editor, tooltip},
 };
 
 /// The editor of a waiting message.
 pub const EDITOR: &str = "queue-edit";
-const HEAD: f32 = 30.;
-const ROW: f32 = 30.;
+const HEAD: f32 = 32.;
+const ROW: f32 = 34.;
 /// How far the drawer stands in from the sides of the box.
 const INSET: f32 = 14.;
 
@@ -53,17 +53,69 @@ fn on_way<'a>(f: &State, c: Ink) -> El<'a> {
 }
 /// A message without its lines.
 fn line<'a>(text: &str, c: Ink) -> El<'a> {
-    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    fit(words).size(13.).color(c.fg).width(Fill).into()
+    // Only shape a row's worth of text, even for a large pasted log.
+    let mut words = String::with_capacity(text.len().min(1024));
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !words.is_empty();
+            continue;
+        }
+        if words.len() >= 1024 {
+            words.push('…');
+            break;
+        }
+        if space {
+            words.push(' ');
+            space = false;
+        }
+        words.push(ch);
+    }
+    crate::fit::raw(words)
+        .size(13.)
+        .color(c.fg)
+        .width(Fill)
+        .into()
 }
 /// What can be done with a waiting message. `up`: others come before it. `down`: others come
 /// after it. `steers`: the answer that runs takes it.
-fn tools<'a>(id: u64, up: bool, down: bool, steers: bool, c: Ink) -> El<'a> {
+fn tools<'a>(id: u64, up: bool, down: bool, steers: bool, roomy: bool, c: Ink) -> El<'a> {
     let tool = |sign, hint, action| small_tool(sign, hint, Msg::Queue(action), false, c);
     row![
-        steers.then(|| tool("push", "Çalışan yanıta ilet", Action::Into(id))),
+        steers.then(|| {
+            let hint = "Çalışan yanıta ilet";
+            let go = Msg::Queue(Action::Into(id));
+            let tone = c.link();
+            let label = roomy.then(|| {
+                text("Bu tura ilet")
+                    .size(12)
+                    .font(weight(Weight::Medium))
+                    .color(tone)
+            });
+            let face = button(
+                row![glyph("push", tone, 14.), label]
+                    .spacing(5)
+                    .height(Fill)
+                    .align_y(Center),
+            )
+            .height(26)
+            .padding([0, if roomy { 8 } else { 6 }])
+            .style(move |t, s| {
+                let mut style = control(t, s, false);
+                if s == button::Status::Active {
+                    style.background = Some(tone.scale_alpha(0.08).into());
+                }
+                style.border = style.border.width(1).color(tone.scale_alpha(0.27));
+                style
+            })
+            .on_press(go.clone());
+            tip(focusable(face.into(), go), hint, tooltip::Position::Top)
+        }),
+        // Keep the steering, edit and remove targets aligned down a wide queue.
+        (roomy && !up && down).then(|| iced::widget::space().width(crate::navigation::SMALL)),
         up.then(|| tool("rise", "Öne al", Action::Earlier(id))),
         down.then(|| tool("down", "Sona al", Action::Later(id))),
+        (roomy && up && !down).then(|| iced::widget::space().width(crate::navigation::SMALL)),
         tool("rename", "Düzenle", Action::Edit(id)),
         tool("close", "Sıradan çıkar", Action::Remove(id)),
     ]
@@ -131,9 +183,12 @@ impl App {
             (!still).then(|| glyph(if open { "down" } else { "next" }, c.muted, 13.)),
             text(count)
                 .size(13)
-                .font(weight(Weight::Medium))
+                .font(weight(Weight::Semibold))
                 .color(c.fg),
-            small(state, if f.queue.paused { c.gold } else { c.muted }),
+            (!state.is_empty()).then(|| fit(state)
+                .size(12.)
+                .width(Fill)
+                .color(if f.queue.paused { c.gold } else { c.muted })),
         ]
         .spacing(7)
         .align_y(Center)
@@ -159,6 +214,9 @@ impl App {
         });
         let head = row![toggle, pause].spacing(2).align_y(Center).height(HEAD);
         let mut body = column![sent, head];
+        if open || edited {
+            body = body.push(crate::view::line(c));
+        }
         if let Some((_, draft)) = &f.editing {
             body = body.push(self.queue_editor(draft, c))
         } else if open {
@@ -203,16 +261,19 @@ impl App {
                         i > 0,
                         i + 1 < rows.len(),
                         steers && f.goes_in(entry),
+                        self.chat_width() >= 560.,
                         c,
                     )
                 };
                 let line = row![
-                    container(small((i + 1).to_string(), c.muted)).width(14),
+                    container(small((i + 1).to_string(), c.muted))
+                        .center(20)
+                        .style(move |_| surface(c.layer, Color::TRANSPARENT, 6.)),
                     pictures::line(f.pictures(entry.id), c),
                     line(&entry.text, c),
                     end,
                 ]
-                .spacing(4)
+                .spacing(8)
                 .align_y(Center)
                 .height(ROW)
                 .padding(Padding::ZERO.left(8).right(lane));

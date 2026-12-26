@@ -115,26 +115,32 @@ pub fn within(marks: &[Mark], stretch: Range<usize>) -> Vec<Mark> {
     })
     .collect()
 }
-/// Cuts a stretch of a text where a mark begins or ends. A piece without a
-/// mark comes with None.
-pub fn cut(stretch: Range<usize>, marks: &[Mark]) -> Vec<(Range<usize>, Option<bool>)> {
-    let mut pieces = Vec::new();
+/// Cuts a stretch at matching marks in reading order. Marks come from
+/// `Words::find` or the path scanner and have nondecreasing starts and ends.
+/// A syntax-highlighted block may ask for thousands of consecutive stretches.
+/// Start at the first possible intersection and yield runs without allocating.
+pub fn cut(
+    stretch: Range<usize>,
+    marks: &[Mark],
+) -> impl Iterator<Item = (Range<usize>, Option<bool>)> {
     let mut at = stretch.start;
-    for mark in marks {
-        let (start, end) = (mark.at.start.max(at), mark.at.end.min(stretch.end));
-        if start >= end {
-            continue;
+    let mut marks = &marks[marks.partition_point(|m| m.at.end <= at)..];
+    std::iter::from_fn(move || {
+        if at >= stretch.end {
+            return None;
         }
-        if at < start {
-            pieces.push((at..start, None))
+        while marks.first().is_some_and(|m| m.at.end <= at) {
+            marks = &marks[1..];
         }
-        pieces.push((start..end, Some(mark.here)));
-        at = end
-    }
-    if at < stretch.end {
-        pieces.push((at..stretch.end, None))
-    }
-    pieces
+        let (end, here) = match marks.first() {
+            Some(m) if m.at.start <= at => (m.at.end.min(stretch.end), Some(m.here)),
+            Some(m) => (m.at.start.min(stretch.end), None),
+            None => (stretch.end, None),
+        };
+        let range = at..end;
+        at = end;
+        Some((range, here))
+    })
 }
 
 #[cfg(test)]
@@ -178,8 +184,9 @@ mod tests {
     fn a_text_is_cut_where_marks_begin_and_end() {
         let mark = |at: Range<usize>, here| Mark { at, here };
         let marks = [mark(2..4, false), mark(6..9, true)];
+        let runs = |range| cut(range, &marks).collect::<Vec<_>>();
         assert_eq!(
-            cut(0..10, &marks),
+            runs(0..10),
             [
                 (0..2, None),
                 (2..4, Some(false)),
@@ -189,12 +196,33 @@ mod tests {
             ]
         );
         // A mark that begins before a stretch and ends behind it.
-        assert_eq!(cut(7..8, &marks), [(7..8, Some(true))]);
-        assert_eq!(cut(3..7, &marks).len(), 3);
-        assert_eq!(cut(4..6, &marks), [(4..6, None)]);
-        assert_eq!(cut(3..3, &marks), []);
+        assert_eq!(runs(7..8), [(7..8, Some(true))]);
+        assert_eq!(runs(3..7).len(), 3);
+        assert_eq!(runs(4..6), [(4..6, None)]);
+        assert_eq!(runs(3..3), []);
         assert_eq!(within(&marks, 3..7), [mark(0..1, false), mark(3..4, true)]);
         assert_eq!(within(&marks, 4..6), []);
+    }
+
+    #[test]
+    fn cuts_match_a_linear_scan_across_many_small_tokens() {
+        let marks: Vec<_> = (0..240)
+            .step_by(5)
+            .map(|start| Mark {
+                at: start..start + 4,
+                here: start == 100,
+            })
+            .collect();
+        for from in 0..250 {
+            for len in [0, 1, 3, 9, 75] {
+                let expected: Vec<_> = (from..from + len)
+                    .map(|i| marks.iter().find(|m| m.at.contains(&i)).map(|m| m.here))
+                    .collect();
+                let runs = cut(from..from + len, &marks);
+                let actual: Vec<_> = runs.flat_map(|(r, here)| r.map(move |_| here)).collect();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

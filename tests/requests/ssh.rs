@@ -295,6 +295,54 @@ fn a_client_brings_along_how_its_user_wants_to_be_answered() {
     assert!(starts[1].contains("playful") && !starts[1].contains("Be direct."))
 }
 
+#[test]
+fn subagent_limits_reach_only_the_requested_provider() {
+    use std::os::unix::fs::PermissionsExt;
+    let done = r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}
+{"type":"result","subtype":"success","session_id":"demo","result":"Bitti"}"#;
+    let f = Fixture::new(done);
+    let bin = f.0.join("bin/claude");
+    // Observe the child environment without changing the parent or the shared replay peer.
+    fs::create_dir(f.0.join("peer")).unwrap();
+    fs::rename(&bin, f.0.join("peer/claude")).unwrap();
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+echo "${CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS:-default}" >> "$HOME/limits"
+exec "$HOME/peer/claude" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut client = Client::open(&f, "");
+    client.key = client.call("new", r#","provider":"codex""#, |v| {
+        v["data"]["key"].number().unwrap()
+    });
+    for bad in ["0", "-1", "256", "1.5", r#""20""#] {
+        let data = format!(r#","revision":0,"text":"dene","subagent_limit":{bad}"#);
+        client.call("send", &data, |v| assert!(v["error"].exists()));
+    }
+    for (provider, extra) in [
+        ("codex", r#","subagent_limit":20"#),
+        ("claude", r#","subagent_limit":7"#),
+        ("claude", ""),
+        ("codex", ""),
+    ] {
+        client.ask(provider, extra);
+        assert_eq!(client.end(), "");
+    }
+    let args = fs::read_to_string(f.0.join("argv")).unwrap();
+    assert_eq!(
+        args.matches("agents.max_concurrent_threads_per_session=20")
+            .count(),
+        1,
+        "{args}"
+    );
+    let limits = fs::read_to_string(f.0.join("limits")).unwrap();
+    assert_eq!(limits.lines().filter(|s| *s == "7").count(), 1, "{limits}");
+    assert!(limits.ends_with("default\n"));
+}
+
 /// The modes of Ortak are the user's pick in the window. Any other word starts nothing.
 #[test]
 fn a_mode_that_ortak_does_not_have_starts_no_turn() {
@@ -528,4 +576,136 @@ fn a_new_chat_begins_with_a_part_of_another_one() {
     assert_eq!(told, (true, "request_failed".into()));
     c.call("grant", r#","write":false"#, ok);
     assert!(c.call("fork", from, refused));
+}
+
+#[test]
+fn delivery_ids_prevent_replay_across_ssh_processes() {
+    let f = Fixture::new(
+        r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}"#,
+    );
+    let id = r#","delivery_id":"0123456789abcdef0123456789abcdef""#;
+    let mut first = Client::open(&f, "");
+    first.ask("codex", id);
+    assert_eq!(first.end(), "");
+    drop(first);
+    let mut second = Client::open(&f, "");
+    second.call("receipt", id, |v| {
+        assert_eq!(v["data"]["delivery"].text(), "accepted", "{}", v.encode());
+        assert_eq!(v["data"]["state"].text(), "done");
+    });
+    second.key = second.call("new", r#","provider":"codex""#, |v| {
+        v["data"]["key"].number().unwrap()
+    });
+    second.call(
+        "send",
+        &format!(r#","revision":0,"text":"dene"{id}"#),
+        |v| assert!(v["error"].exists()),
+    );
+    second.call("receipt", r#","delivery_id":"../../../../file""#, |v| {
+        assert!(v["error"].exists())
+    });
+    assert_eq!(
+        fs::read_to_string(f.0.join("wire"))
+            .unwrap()
+            .matches("turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn persistent_run_survives_a_disconnected_ssh_client_and_retains_pending_approval() {
+    let f = Fixture::new(LINES);
+    let id = r#","delivery_id":"abcdef0123456789abcdef0123456789""#;
+    let mut first = Client::open(&f, r#","features":["asks"]"#);
+    first.ask("codex", &format!(r#"{id},"persistent":true"#));
+    let (token, _) = first.permit();
+    drop(first);
+    let mut second = Client::open(&f, r#","features":["asks"]"#);
+    second.call("runs", "", |v| {
+        assert_eq!(v["data"]["runs"].items().len(), 1, "{}", v.encode())
+    });
+    second.call("grant", r#","write":false"#, ok);
+    second.call("attach", id, |v| assert!(v["error"].exists()));
+    second.call("grant", r#","write":true"#, ok);
+    second.key = second.call("attach", id, |v| {
+        ok(v);
+        assert_eq!(v["data"]["revision"].number(), Some(1u64));
+        v["data"]["key"].number().unwrap()
+    });
+    assert_eq!(token, second.permit().0);
+    second.call("cancel", r#","revision":1"#, ok);
+    second.end();
+    second.call("receipt", id, |v| {
+        assert_eq!(v["data"]["state"].text(), "cancelled", "{}", v.encode())
+    });
+}
+
+#[test]
+fn a_request_number_is_never_used_as_a_decision_id() {
+    let f = Fixture::new("");
+    let mut c = Client::open(&f, "");
+    let id = c.call(
+        "decisions",
+        r#","action":"add","text":"decide on a unique item""#,
+        |v| {
+            let raw = v["data"].encode();
+            let parsed = json::parse(raw.as_bytes()).unwrap();
+            huddlemux_core::profile::DecisionLog::decode(&parsed).items[0].id
+        },
+    );
+    c.call("decisions", r#","action":"remove""#, |v| {
+        assert!(v["error"].exists())
+    });
+    c.call(
+        "decisions",
+        &format!(r#","action":"remove","item_id":{id}"#),
+        ok,
+    );
+}
+
+#[test]
+fn profile_approvals_match_the_reviewed_contents_and_require_write_access() {
+    let f = Fixture::new("");
+    let dir = f.0.join("proje");
+    let path = dir.join("huddlemux.toml");
+    fs::write(
+        &path,
+        "allow = [\"cargo check\"]\n[hooks]\non_checkpoint = \"echo safe\"\n",
+    )
+    .unwrap();
+    let p = huddlemux_core::profile::ProjectProfile::load(&dir);
+    let grant = format!(r#","expected":{},"approve":true"#, quote(&p.encode()));
+    let mut c = Client::open(&f, "");
+    c.call(
+        "history-v1",
+        r#","action":"configure","enabled":true,"days":1,"limit":250,"confirmed":true"#,
+        |v| assert!(v["error"].exists()),
+    );
+    c.call(
+        "history-v1",
+        r#","action":"recording","enabled":true"#,
+        |v| {
+            assert!(v["data"]["enabled"].yes());
+            assert_eq!(v["data"]["days"].number::<u16>(), Some(14));
+            assert_eq!(v["data"]["limit"].number::<u64>(), Some(1024));
+        },
+    );
+    c.call("profile-rules", &grant, ok);
+    fs::write(&path, "[hooks]\non_checkpoint = \"echo changed\"\n").unwrap();
+    c.call("profile-rules", &grant, |v| assert!(v["error"].exists()));
+    c.call(
+        "profile-hook",
+        &format!(r#"{grant},"command":"echo safe""#),
+        |v| assert!(v["error"].exists()),
+    );
+    c.call("grant", r#","write":false"#, ok);
+    c.call(
+        "history-v1",
+        r#","action":"configure","enabled":true,"days":14,"limit":1024"#,
+        |v| assert!(v["error"].exists()),
+    );
+    c.call("profile-rules", r#","approve":false"#, |v| {
+        assert!(v["error"].exists())
+    });
 }

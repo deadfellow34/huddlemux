@@ -1,11 +1,11 @@
 //! A file of the computer that a chat runs on, after a click on its name. It comes over the
-//! connection of the chat into a folder of its own, and what opens here is a copy. Nobody
-//! can write into it, for nothing of that would go back.
+//! connection of the chat into a folder of its own. Only a complete, current
+//! transfer may be exported to Downloads. Cache cleanup never sees that folder.
 use super::{
     files::{FIRST, Way, next},
     *,
 };
-use crate::{open::Open, toast::Toast};
+use crate::{open::Open, platform, toast::Toast};
 use huddlemux_core::{
     remote::bridge::{
         fetch::{FEATURE, LARGEST},
@@ -49,9 +49,15 @@ pub struct Fetching {
     number: u64,
     /// As the answer names it.
     asked: String,
-    line: Option<u32>,
+    target: Target,
     space: String,
+    key: u64,
     way: Arc<Way>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Open(Option<u32>),
+    Download,
 }
 impl Drop for Fetching {
     fn drop(&mut self) {
@@ -158,6 +164,12 @@ impl Drop for Half {
         }
     }
 }
+#[cfg(windows)]
+fn mark_remote(path: &Path) -> std::io::Result<()> {
+    let mut zone = path.as_os_str().to_owned();
+    zone.push(":Zone.Identifier");
+    fs::write(zone, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
 /// It is a copy from another computer, and says so to the programs that open it.
 fn finish(path: &Path, file: File) -> Result<(), &'static str> {
     file.sync_all().map_err(|_| DISK)?;
@@ -165,9 +177,7 @@ fn finish(path: &Path, file: File) -> Result<(), &'static str> {
     {
         // Office opens such a file in its protected view. Not every disk can keep it.
         const BARE: &str = "Bu diskte dosyanın başka bilgisayardan geldiği işaretlenemiyor. Güvenlik için açılmadı.";
-        let mut zone = path.as_os_str().to_owned();
-        zone.push(":Zone.Identifier");
-        let marked = fs::write(zone, "[ZoneTransfer]\r\nZoneId=3\r\n").is_ok();
+        let marked = mark_remote(path).is_ok();
         let office = ["docx", "odt", "pptx", "xlsx"].contains(&&*ending(&path.to_string_lossy()));
         if office && !marked {
             return Err(BARE);
@@ -179,6 +189,77 @@ fn finish(path: &Path, file: File) -> Result<(), &'static str> {
         fs::set_permissions(path, rights)
     });
     shut.map_err(|_| DISK)
+}
+/// Stage in the destination directory so publishing never replaces an existing
+/// report, even if another download picked the same name in the meantime.
+fn save_report(source: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{self, ErrorKind};
+    let name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(ErrorKind::InvalidInput)?;
+    let (stem, ext) = name.rsplit_once('.').ok_or(ErrorKind::InvalidInput)?;
+    if kept(name) != name || !matches!(ending(name).as_str(), "html" | "htm") {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut input = File::open(source)?;
+    let size = input.metadata()?.len();
+    fs::create_dir_all(folder)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".huddlemux-")
+        .suffix(".part")
+        .tempfile_in(folder)?;
+    if io::copy(&mut input, &mut staged)? != size {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    staged.as_file().sync_all()?;
+    // Copying the bytes does not copy the Windows origin marker.
+    #[cfg(windows)]
+    mark_remote(staged.path())?;
+    for i in 0..1000 {
+        let path = if i == 0 {
+            folder.join(name)
+        } else {
+            folder.join(format!("{stem} ({i}).{ext}"))
+        };
+        match staged.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => staged = e.file,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+fn download(source: PathBuf) -> Task<Msg> {
+    let fallback = source.clone();
+    blocking(
+        move || {
+            let folder = platform::downloads().ok_or("İndirilenler klasörü bulunamadı.")?;
+            let path = save_report(&source, &folder)
+                .map_err(|e| format!("İndirilenler klasörüne kaydedilemedi: {e}"))?;
+            let shown = platform::point_at(&path);
+            Ok((path, shown))
+        },
+        move |result: Result<_, String>| {
+            let toast = match result {
+                Ok((saved, Ok(()))) => {
+                    let name = saved.file_name().unwrap_or_default().to_string_lossy();
+                    Toast::new(format!("{name} İndirilenler klasörüne kaydedildi."))
+                        .action("Klasörde göster", Open::Reveal(saved).into())
+                }
+                Ok((saved, Err(_))) => {
+                    Toast::error("Dosya İndirilenler klasörüne kaydedildi ancak klasör açılamadı.")
+                        .action("Yolu kopyala", Msg::CopyLink(saved.display().to_string()))
+                }
+                Err(why) => Toast::error(why).action(
+                    "Geçici kopyayı göster",
+                    Open::Reveal(fallback.clone()).into(),
+                ),
+            };
+            Msg::Say(toast)
+        },
+    )
 }
 /// Takes away the copies of long ago, and the oldest when there are too many.
 pub(crate) fn tidy() {
@@ -196,7 +277,7 @@ fn coming(name: &str) -> Toast {
 
 impl App {
     /// Brings a file of the computer of the open chat and opens the copy.
-    pub(crate) fn fetch(&mut self, asked: String, line: Option<u32>) -> Task<Msg> {
+    pub(crate) fn fetch(&mut self, asked: String, target: Target) -> Task<Msg> {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
         let far = self.current().ssh.as_ref();
         let far = far.map(|far| (far.space.clone(), far.key));
@@ -208,7 +289,10 @@ impl App {
             return self.toast(Toast::error(words));
         }
         let (pipe, root) = (link.pipe.clone(), link.root.clone());
-        let same = |f: &Fetching| f.asked == asked && f.line == line && f.space == space;
+        // The server also looks up short names in this chat's log.
+        let same = |f: &Fetching| {
+            f.asked == asked && f.target == target && f.space == space && f.key == key
+        };
         if self.ssh.fetching.as_ref().is_some_and(same) {
             // Something else may have been told since.
             return self.toast(coming(&asked));
@@ -219,8 +303,9 @@ impl App {
         self.ssh.fetching = Some(Fetching {
             number,
             asked: asked.clone(),
-            line,
+            target,
             space,
+            key,
             way: way.clone(),
         });
         let job = move || {
@@ -248,7 +333,13 @@ impl App {
             return Task::none();
         };
         match done {
-            Ok(path) => self.update(Open::Copy(path, fetching.line).into()),
+            Ok(path) => match fetching.target {
+                Target::Download => {
+                    let saving = self.toast(Toast::working("İndirilenler klasörüne kaydediliyor…"));
+                    Task::batch([saving, download(path)])
+                }
+                Target::Open(line) => self.update(Open::Copy(path, line).into()),
+            },
             Err(why) => {
                 let copy = Msg::CopyLink(fetching.asked.clone());
                 self.toast(Toast::error(why).action("Yolu kopyala", copy))

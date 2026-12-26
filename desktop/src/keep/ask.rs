@@ -278,6 +278,11 @@ impl App {
         (self.keep.asked, self.keep.crossed) = (None, None)
     }
     #[cfg(test)]
+    pub(crate) fn stay_immediately(&mut self) {
+        // Layout and font loading can take longer than GLANCE on a busy host.
+        let _ = self.stay(self.keep.asked.expect("open question"));
+    }
+    #[cfg(test)]
     pub(crate) fn stay_answer(&mut self) {
         self.keep.asked = None;
         let _ = self.update(Event::Stay.into());

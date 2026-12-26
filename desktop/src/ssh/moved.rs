@@ -25,7 +25,12 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         space: space.into(),
         terminal: row.map_or_else(String::new, |row| get(row, "terminal")),
         uncertain: old.uncertain,
-        unsure: old.unsure || old.starting,
+        unsure: !old.delivery.tracked() && (old.unsure || old.starting),
+        delivery: if same_space {
+            old.delivery.rejoin()
+        } else {
+            Default::default()
+        },
         ..Default::default()
     };
     // The queue there is read again. What is being written anew for it is only here.

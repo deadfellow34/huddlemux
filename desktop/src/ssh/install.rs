@@ -136,15 +136,20 @@ fn other(system: &str) -> String {
 }
 
 /// The three numbers of `0.12.0`, `huddlemux 0.18.0+3ec39be` or `ortak 0.12.0+3ec39be`.
-fn number(version: &str) -> Option<[u32; 3]> {
+fn number(version: &str) -> Option<([u32; 3], bool, u32)> {
     let version = version
         .strip_prefix("huddlemux ")
         .or_else(|| version.strip_prefix("ortak "))
         .unwrap_or(version);
-    let version = version.split(['+', '-', ' ']).next()?;
+    let version = version.split(['+', ' ']).next()?;
+    let (version, stable, rc) = if let Some((v, rc)) = version.split_once("-rc.") {
+        (v, false, rc.parse().ok()?)
+    } else {
+        (version, true, 0)
+    };
     let mut parts = version.split('.').map(|n| n.parse().ok());
     let all = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(all)
+    parts.next().is_none().then_some((all, stable, rc))
 }
 /// Whether the first of two versions is the older one. What cannot be read never is.
 pub(super) fn older(one: &str, other: &str) -> bool {

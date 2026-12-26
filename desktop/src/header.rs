@@ -28,8 +28,6 @@ const NAME_W: f32 = 560.;
 /// Below this width the bar keeps the title and what needs attention.
 pub const NARROW: f32 = 640.;
 const FLAG_H: f32 = 28.;
-/// Characters of the project name before the title.
-const PROJECT: usize = 22;
 const SHARED: &str = "Seçtiğin sohbetler telefondan izlenebilir\nPaylaşım ayarları";
 const ASKED: &str = "Bir cihaz sohbetlerini görmek istiyor\nİki ekrandaki sayıyı karşılaştır";
 
@@ -82,16 +80,26 @@ impl App {
         let t = self.current();
         let narrow = self.pane_width() < NARROW;
         let mut bar = row![].spacing(2).align_y(Center).height(HEADER_H);
-        if self.left_width() == 0. && !self.extra.bar.on {
-            let hint = Do::Sidebar.hint("Sohbetleri göster");
-            bar = bar.push(tool("panel", hint, Msg::ToggleLeft, c))
+        let naming = self.naming.as_ref().is_some_and(|n| n.here);
+        let flags = if !naming || !narrow && self.pane_width() >= ROOMY {
+            self.flags(narrow, c)
+        } else {
+            Vec::new()
+        };
+        if self.left_width() == 0. {
+            if !self.extra.bar.on {
+                let hint = Do::Sidebar.hint("Sohbetleri göster");
+                bar = bar.push(tool("panel", hint, Msg::ToggleLeft, c))
+            }
+            // Leave room for a pending approval and the editable title.
+            if !naming && (!narrow || flags.is_empty() || t.welcome()) {
+                bar = bar.push(crate::navigation::search_tool(c))
+            }
         }
         bar = bar.push(container(self.place(narrow, c)).width(Fill).clip(true));
-        let naming = self.naming.as_ref().is_some_and(|n| n.here);
-        if !naming || !narrow && self.pane_width() >= ROOMY {
-            for flag in self.flags(narrow, c) {
-                bar = bar.push(container(flag).padding(Padding::ZERO.right(6)))
-            }
+        let show_tasks = !narrow || t.welcome() && flags.len() < 2;
+        for flag in flags {
+            bar = bar.push(container(flag).padding(Padding::ZERO.right(6)))
         }
         if !narrow && let Some(open) = self.open_button(self.pane_width() >= ROOMY, c) {
             bar = bar.push(container(open).padding(Padding::ZERO.right(6)))
@@ -99,7 +107,7 @@ impl App {
         if self.has_git() {
             bar = bar.push(self.changes_button(c))
         }
-        if !narrow {
+        if show_tasks {
             let hint = Do::Tasks.hint("Görevler");
             bar = bar.push(toggle("tasks", hint, Msg::Tasks, self.tasks, c))
         }
@@ -181,7 +189,15 @@ impl App {
             let msg = Msg::from(Act::Folder(t.chat.cwd.clone()));
             let apart = t.ssh.is_none() && self.is_copy(&t.chat.cwd);
             let sign = apart.then(|| glyph(crate::apart::SIGN, c.muted, 14.));
-            let name = row![sign, small(cut(&project, PROJECT), c.muted)];
+            let label = if t.free() {
+                fit::own(project)
+            } else {
+                fit::raw(project)
+            };
+            let name = row![
+                sign,
+                container(label.size(12.).color(c.muted)).max_width(152)
+            ];
             let face = button(name.spacing(5).align_y(Center))
                 .padding([6, 7])
                 .style(|t, s| control(t, s, false))
@@ -334,6 +350,54 @@ mod tests {
         assert!(sees(&a, words));
         let _ = a.update(Msg::Focus(first));
         assert!(!sees(&a, words), "the open chat shows the request itself");
+    }
+
+    #[test]
+    fn collapsing_the_sidebar_moves_search_to_the_chat_header() {
+        let mut a = app(1100.);
+        for left in [true, false] {
+            a.left = left;
+            let stops = Window::new().stops(&a);
+            assert_eq!(
+                stops
+                    .iter()
+                    .filter(|m| matches!(m, Msg::Do(Do::Palette)))
+                    .count(),
+                1
+            );
+        }
+        let _ = a.update(Msg::New(Connection::Claude));
+        let size = Size::new(560., 650.);
+        let _ = a.update(Msg::Size(size));
+        a.left = false;
+        let stops = Window::of(size).stops(&a);
+        assert!(stops.iter().any(|m| matches!(m, Msg::Do(Do::Palette))));
+        assert!(stops.iter().any(|m| matches!(m, Msg::Tasks)));
+    }
+
+    #[test]
+    fn real_project_names_stay_literal_in_the_header_and_sidebar() {
+        let mut a = app(1150.);
+        a.prefs.language = crate::lang::Language::English;
+        let mut w = Window::new();
+        crate::lang::choose(a.prefs.language);
+        for (path, label) in [
+            ("/projeler/Sunucu".into(), "Sunucu"),
+            ("/projeler/Projesiz".into(), "Projesiz"),
+            (crate::free::dir().unwrap(), "No project"),
+        ] {
+            a.tab().chat.cwd = path.clone();
+            a.prefs.scope = Some(path);
+            a.arrange();
+            assert!(
+                w.read(a.chat_header(a.ink())).iter().any(|p| p == label),
+                "header: {label}"
+            );
+            assert!(
+                w.read(a.sidebar(a.ink())).iter().any(|p| p == label),
+                "sidebar: {label}"
+            );
+        }
     }
 
     #[test]

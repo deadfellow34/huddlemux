@@ -318,3 +318,60 @@ fn a_chat_without_a_project_can_go_on_in_one() {
     let _ = a.update(free::Act::Carry(Some(project("web"))).into());
     assert!(a.current().transfer.is_none());
 }
+
+#[test]
+fn project_picker_and_prompts_have_separate_targets_in_both_languages() {
+    use crate::lang::Language;
+    for (language, question, first, last) in [
+        (
+            Language::Turkish,
+            REST,
+            "Bu projeyi anlat",
+            "Bir hatayı bul ve düzelt",
+        ),
+        (
+            Language::English,
+            "what’s next?",
+            "Describe this project",
+            "Find and fix a bug",
+        ),
+    ] {
+        let mut a = app();
+        a.prefs.language = language;
+        for width in [560., 1250.] {
+            let size = iced::Size::new(width, 635.);
+            let _ = a.update(Msg::Size(size));
+            let mut w = Window::of(size);
+            let project = w.spot(&a, "kargo").unwrap();
+            let q = w.spot(&a, question).unwrap();
+            let one = w.spot(&a, first).unwrap();
+            let two = w.spot(&a, last).unwrap();
+            assert!(project.x + project.width < q.x);
+            assert!(one.x + one.width < two.x || one.y + one.height < two.y);
+            assert!(two.x + two.width <= width && two.y + two.height < size.height);
+            assert!(
+                w.clicked(&a, last)
+                    .iter()
+                    .any(|m| matches!(m, Msg::Write(_)))
+            );
+        }
+    }
+}
+
+#[test]
+fn short_windows_keep_all_short_prompts_and_literal_folder_names() {
+    let mut a = app();
+    let size = iced::Size::new(900., 420.);
+    let _ = a.update(Msg::Size(size));
+    a.tab().chat.cwd = free::dir().unwrap();
+    a.diagnostics = Probes::sample(&a.current().chat.cwd, 0);
+    let mut w = Window::of(size);
+    assert!(a.names_partners());
+    let first = w.spot(&a, "Bir konuyu açıkla").unwrap();
+    let last = w.spot(&a, "Bir hatayı yorumla").unwrap();
+    assert_eq!(first.y, last.y);
+    assert!(last.y + last.height < size.height);
+    a.prefs.language = crate::lang::Language::English;
+    a.tab().chat.cwd = project("Sunucu");
+    assert!(w.spot(&a, "Sunucu").is_some());
+}

@@ -118,7 +118,7 @@ pub(crate) fn part<'a>(
     let head = head.align_y(Center).height(20);
     Some(column![head, body.into()].spacing(8).into())
 }
-fn gauge<'a>(share: f64, ink: Color, track: Color) -> El<'a> {
+pub(crate) fn gauge<'a>(share: f64, ink: Color, track: Color) -> El<'a> {
     progress_bar(0. ..=100., share.clamp(0., 100.) as f32)
         .girth(6)
         .style(move |_| progress_bar::Style {
@@ -148,22 +148,29 @@ fn words<'a>(value: impl Into<String>, c: Ink) -> El<'a> {
 fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
     let mut items: Vec<El<'a>> = Vec::new();
     let mut warnings: Vec<&'static str> = Vec::new();
-    let sep = |items: &mut Vec<El<'a>>| {
-        if !items.is_empty() {
-            items.push(crate::lang::own(" · ").size(13).color(c.muted).into());
-        }
-    };
     if !h.load.is_empty() {
-        let high = h.load.parse::<f32>().is_ok_and(|v| v >= 6.0);
+        let (label, high) = match h.load.strip_suffix('%') {
+            Some(pct) => (
+                if crate::lang::english() {
+                    format!("CPU {pct}%")
+                } else {
+                    format!("CPU %{pct}")
+                },
+                pct.parse::<f32>().is_ok_and(|v| v >= 90.),
+            ),
+            None => (
+                format!("Yük {}", h.load),
+                h.load.parse::<f32>().is_ok_and(|v| v >= 6.),
+            ),
+        };
         let color = if high { c.gold } else { c.fg };
-        let t = text(format!("Yük {}", h.load))
+        let t = text(label)
             .size(13)
             .font(weight(if high { Weight::Medium } else { Weight::Normal }))
             .color(color);
         items.push(t.into());
     }
     if let Some(ram) = h.ram_pct {
-        sep(&mut items);
         let (color, bold) = if ram >= 95 {
             warnings.push("RAM kullanımı kritik (%95 üstü)");
             (c.red, true)
@@ -184,7 +191,6 @@ fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
         items.push(t.into());
     }
     if let Some(gb) = h.disk_free_gb {
-        sep(&mut items);
         let (color, bold) = if gb < 3 {
             warnings.push("Disk alanı kritik (3 GB altı)");
             (c.red, true)
@@ -204,7 +210,10 @@ fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
             .color(color);
         items.push(t.into());
     }
-    let line = Row::with_children(items).wrap().vertical_spacing(2);
+    let line = Row::with_children(items)
+        .spacing(12)
+        .wrap()
+        .vertical_spacing(4);
     if warnings.is_empty() {
         line.into()
     } else {
@@ -213,6 +222,10 @@ fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
 }
 
 impl App {
+    pub(crate) fn detail_folded(&self, id: &str) -> bool {
+        self.prefs.details_folded.iter().any(|s| s == id)
+    }
+
     pub(crate) fn details_section<'a>(
         &self,
         id: &'static str,
@@ -221,33 +234,45 @@ impl App {
         body: impl Into<El<'a>>,
         c: Ink,
     ) -> Option<El<'a>> {
-        let folded = self.prefs.details_folded.iter().any(|s| s == id);
+        let folded = self.detail_folded(id);
+        let icon = match id {
+            "context" => "columns",
+            "quota" => "clock",
+            "spent" => "bars",
+            "hotspots" => "pulse",
+            "tools" => "tools",
+            "agents" => "agent",
+            "plan" => "list",
+            "chores" => "tasks",
+            _ => "chat",
+        };
         let arrow = glyph(if folded { "next" } else { "down" }, c.muted, 13.);
-        let toggle = button(row![arrow, heading(title, c)].spacing(5).align_y(Center))
-            .padding([2, 4])
-            .style(|t, s| control(t, s, false))
-            .on_press(Act::Toggle(id).into());
-        let head = row![
-            crate::bleed::bleed(toggle.into(), 4.),
-            space().width(Fill),
-            beside
-        ]
-        .align_y(Center)
-        .spacing(6);
-        let card = if folded {
-            column![head]
-        } else {
-            column![head, body.into()].spacing(10)
-        };
-        let pad = if folded {
-            Padding::from([8., 12.])
-        } else {
-            Padding::from([11., 12.])
-        };
+        let title = text(title)
+            .size(13.5)
+            .font(weight(Weight::Semibold))
+            .color(c.fg);
+        let action: Msg = Act::Toggle(id).into();
+        let toggle = button(
+            row![glyph(icon, c.muted, 15.), title, arrow]
+                .spacing(7)
+                .align_y(Center),
+        )
+        .width(Fill)
+        .padding([8, 6])
+        .style(|t, s| control(t, s, false))
+        .on_press(action.clone());
+        // The spare space belongs to the toggle. Quota and info controls stay independent.
+        let head = row![focusable(toggle.into(), action), beside]
+            .align_y(Center)
+            .spacing(4);
+        let mut card = column![head];
+        if !folded {
+            card = card.push(container(body).padding(Padding::ZERO.left(6).top(4).bottom(8)));
+        }
         Some(
             container(card)
                 .width(Fill)
-                .padding(pad)
+                .padding(Padding::from([4., 6.]).right(12))
                 .style(move |_| surface(c.layer.scale_alpha(0.62), c.edge.scale_alpha(0.85), 10.))
                 .into(),
         )
@@ -389,10 +414,16 @@ impl App {
         Some((title, rows.join("\n")))
     }
     fn context_part(&self, c: Ink) -> Option<El<'_>> {
+        let context = self.current().state.context_snapshot();
+        if self.detail_folded("context") {
+            let hint = context
+                .percent()
+                .map(|used| small(format!("%{used:.0} dolu"), told(used, c)));
+            return self.details_section("context", "Bağlam", hint, space(), c);
+        }
         let impact = self
             .draft_impact()
             .map(|(title, hint)| tip(small(title, c.muted), hint, tooltip::Position::Left));
-        let context = self.current().state.context_snapshot();
         let Some(used) = context.percent() else {
             let words = "Ne kadarının dolduğu ilk yanıttan sonra görünür.";
             return self.details_section(
@@ -415,23 +446,22 @@ impl App {
             )
         });
         let head = row![
-            text(format!("%{used:.0} dolu")).size(13.5).color(ink),
+            text(format!("%{used:.0} dolu"))
+                .size(13.5)
+                .font(weight(Weight::Medium))
+                .color(ink),
             space().width(Fill),
             numbers
-        ];
+        ]
+        .spacing(4);
         let room = (used >= FULL && self.may_compact()).then(|| {
             let hint = "Eski mesajların özeti çıkarılır, sohbet yer açılarak sürer.";
             let press = press("Sohbeti özetle", Look::Outline, Some(Act::Compact.into()));
             container(tip(press, hint, tooltip::Position::Bottom)).padding(Padding::ZERO.top(4))
         });
-        let body = column![head.align_y(Center), gauge(used, ink, c.edge), impact, room].spacing(8);
-        let folded_hint = self
-            .prefs
-            .details_folded
-            .iter()
-            .any(|s| s == "context")
-            .then(|| small(format!("%{used:.0} dolu"), ink));
-        self.details_section("context", "Bağlam", folded_hint, body, c)
+        let bar = if ink == c.fg { c.link() } else { ink };
+        let body = column![head.align_y(Center), gauge(used, bar, c.edge), impact, room].spacing(8);
+        self.details_section("context", "Bağlam", None, body, c)
     }
     /// The last turn that has something of a kind.
     fn last_with(&self, has: impl Fn(&Attempt) -> bool) -> Option<&Attempt> {
@@ -445,7 +475,7 @@ impl App {
             "plan",
             "Plan",
             Some(count),
-            plan::rows(a, 0, usize::MAX, c),
+            (!self.detail_folded("plan")).then(|| plan::rows(a, 0, usize::MAX, c)),
             c,
         )
     }
@@ -501,44 +531,51 @@ impl App {
             "agents",
             "Alt ajanlar",
             Some(count),
-            self.agent_rows(a, c, true),
+            (!self.detail_folded("agents")).then(|| self.agent_rows(a, c, true)),
             c,
         )
     }
     fn quota_part(&self, c: Ink) -> Option<El<'_>> {
         let conn = self.current().chat.connection;
         let rights = self.rights();
+        if !rights.iter().any(|r| r.used.is_some()) {
+            return None;
+        }
+        let more = tool("bars", "Kullanım sayfasını aç", Msg::Page(Page::Usage), c);
+        if self.detail_folded("quota") {
+            return self.details_section("quota", "Kota", Some(more), space(), c);
+        }
+        let now = time::now();
         let rows = rights.into_iter().filter_map(|r| {
             let used = r.used?;
             let left = 100. - used;
             let ink = told(used, c);
             let head = row![
-                fit(r.name).size(13.).color(c.fg).width(Fill),
-                small(format!("%{} kaldı", pct(left)), ink)
+                tip(
+                    fit(&r.name).size(13.).color(c.fg).width(Fill),
+                    r.name,
+                    tooltip::Position::Left
+                ),
+                text(format!("%{} kaldı", pct(left)))
+                    .size(13)
+                    .font(weight(Weight::Medium))
+                    .color(ink)
             ];
-            let again = r.reset.map(|at| crate::usage::renewal(at, time::now()));
+            let again = r.reset.map(|at| crate::usage::renewal(at, now));
             let again = again.map(|words| small(words, c.muted));
             let bar = lasting(used, conn, c);
             let bar = gauge(left, bar, bar.scale_alpha(TRACK));
             let row = column![head.spacing(8).align_y(Center), bar, again];
             Some(El::from(row.spacing(5)))
         });
-        let rows: Vec<_> = rows.collect();
-        if rows.is_empty() {
-            return None;
-        }
-        let more = tool("bars", "Kullanım sayfasını aç", Msg::Page(Page::Usage), c);
-        let rows = Column::with_children(rows).spacing(12);
-        self.details_section(
-            "quota",
-            "Kota",
-            Some(crate::bleed::bleed(more, 9.)),
-            rows,
-            c,
-        )
+        let rows = Column::with_children(rows).spacing(14);
+        self.details_section("quota", "Kota", Some(more), rows, c)
     }
     /// With what the chat works, where, and how to go on with it elsewhere.
     fn chat_part(&self, c: Ink) -> Option<El<'_>> {
+        if self.detail_folded("chat") {
+            return self.details_section("chat", "Sohbet", None, space(), c);
+        }
         let t = self.current();
         let conn = t.chat.connection;
         let who = conn.label().replace(" · ", ", ");
@@ -552,7 +589,11 @@ impl App {
         let mut facts = Column::new()
             .spacing(9)
             .push(fact("Asistan", who.align_y(Center), c))
-            .push(fact("Model", words(model, c), c));
+            .push(fact(
+                "Model",
+                tip(words(model, c), model, tooltip::Position::Left),
+                c,
+            ));
         if let Some(level) = effort {
             facts = facts.push(fact("Çaba", words(effort_name(&level), c), c))
         }

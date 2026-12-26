@@ -40,16 +40,24 @@ fn hollow<'a>(width: f32, height: f32, c: Ink) -> El<'a> {
         .height(height)
         .into()
 }
+/// The second child of a clipped stack is drawn in its own renderer layer.
+/// tiny-skia clips to the layer, even when Cover draws a panorama much wider
+/// than the tile. Share one texture with the message instead of resizing twice.
+fn crop<'a>(look: &super::read::Small, width: f32, height: f32, radius: f32) -> El<'a> {
+    let photo = image(look.handle.clone())
+        .width(Fill)
+        .height(Fill)
+        .content_fit(ContentFit::Cover)
+        .border_radius(radius);
+    stack![space().width(width).height(height), photo]
+        .clip(true)
+        .into()
+}
 /// The middle of a picture, inside an edge of one point.
 fn square<'a>(shot: &Shot, side: f32, corner: f32, c: Ink) -> El<'a> {
     let side = side - 2.;
     match shot.seen().flatten() {
-        Some(look) => image(look.tile.clone())
-            .width(side)
-            .height(side)
-            .content_fit(ContentFit::Cover)
-            .border_radius(corner - 1.)
-            .into(),
+        Some(look) => crop(look, side, side, corner - 1.),
         None => hollow(side, side, c),
     }
 }
@@ -208,12 +216,7 @@ pub(crate) fn band<'a>(i: usize, d: &Doc, room: f32, c: Ink) -> Option<El<'a>> {
         }
         let width = width(shot, height, room);
         let face: El = match shot.seen().flatten() {
-            Some(look) => image(look.handle.clone())
-                .width(width)
-                .height(height)
-                .content_fit(ContentFit::Cover)
-                .border_radius(13)
-                .into(),
+            Some(look) => crop(look, width, height, 13.),
             None => hollow(width, height, c),
         };
         let face = opener(face, 14., Act::Show(Source::Doc(i), at).into(), c);

@@ -33,21 +33,24 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(20);
 impl App {
     // --- #8 Host Health (CPU load / RAM % / Disk GB) ---
     pub(crate) fn current_health(&self) -> Option<&HostHealth> {
-        let key = self
-            .current()
-            .ssh
-            .as_ref()
-            .map_or_else(String::new, |s| s.space.clone());
-        let (h, _) = self.extra.suite.health.get(&key)?;
-        (!h.summary().is_empty()).then_some(h)
+        let (h, _) = self.extra.suite.health.get(self.health_key())?;
+        (!h.load.is_empty() || h.ram_pct.is_some() || h.disk_free_gb.is_some()).then_some(h)
     }
-
+    fn health_key(&self) -> &str {
+        self.current().ssh.as_ref().map_or("", |s| s.space.as_str())
+    }
+    /// Local counters are displayed only in the expanded chat details.
+    /// The SSH header also shows them in its connection tooltip.
+    fn health_visible(&self) -> bool {
+        self.current().ssh.is_some()
+            || (self.panel_shows(crate::panel::Tab::Details) && !self.detail_folded("chat"))
+    }
     pub(crate) fn current_health_summary(&self) -> Option<String> {
         self.current_health().map(HostHealth::summary)
     }
 
     pub(super) fn health_maybe_poll(&mut self) -> Task<Msg> {
-        if cfg!(test) || self.extra.suite.health_asking {
+        if cfg!(test) || self.extra.suite.health_asking || !self.health_visible() {
             return Task::none();
         }
         if self.current().ssh.is_some()
@@ -57,16 +60,11 @@ impl App {
         {
             return Task::none();
         }
-        let key = self
-            .current()
-            .ssh
-            .as_ref()
-            .map_or_else(String::new, |s| s.space.clone());
         let stale = self
             .extra
             .suite
             .health
-            .get(&key)
+            .get(self.health_key())
             .is_none_or(|(_, at)| at.elapsed() >= HEALTH_INTERVAL);
         if !stale {
             return Task::none();
@@ -112,7 +110,16 @@ impl App {
 
     // --- #9 Checkpoints ---
     pub(super) fn checkpoint_act(&mut self, act: Act) -> Task<Msg> {
+        let origin = self.profile_key();
         match act {
+            Act::CpLoaded(k, _)
+            | Act::CpCaptured(k, _)
+            | Act::CpRestored(k, _)
+            | Act::CpSilentLoaded(k, _)
+                if k != origin =>
+            {
+                self.extra.suite.checkpoint_busy = false;
+            }
             Act::CpLabel(s) => self.extra.suite.checkpoint_label = s,
             Act::CpAuto(on) => self.extra.suite.auto_checkpoint = on,
             Act::CpRefresh => {
@@ -126,7 +133,7 @@ impl App {
                         Ok(huddlemux_core::checkpoint::decode_list(&p))
                     },
                     |dir| Ok(Checkpoint::list(&dir)),
-                    |res| Act::CpLoaded(res).into(),
+                    move |res| Act::CpLoaded(origin.clone(), res).into(),
                 );
             }
             Act::CpCapture => {
@@ -150,14 +157,14 @@ impl App {
                         Checkpoint::capture(&dir, &l2)?;
                         Ok(Checkpoint::list(&dir))
                     },
-                    |res| Act::CpCaptured(res).into(),
+                    move |res| Act::CpCaptured(origin.clone(), res).into(),
                 );
             }
             Act::CpRestore(id) => {
                 self.extra.suite.checkpoint_busy = true;
                 let id2 = id.clone();
                 return self.suite_bridge(
-                    json!({"op":"checkpoint","action":"restore","id":id}),
+                    json!({"op":"checkpoint","action":"restore","item_id":id}),
                     |v| {
                         let raw = v.to_string();
                         let p = huddlemux_core::json::parse(raw.as_bytes())
@@ -168,28 +175,32 @@ impl App {
                         Checkpoint::restore(&dir, &id2)?;
                         Ok(Checkpoint::list(&dir))
                     },
-                    |res| Act::CpRestored(res).into(),
+                    move |res| Act::CpRestored(origin.clone(), res).into(),
                 );
             }
-            Act::CpLoaded(Ok(list)) => {
+            Act::CpLoaded(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
                 self.extra.suite.checkpoints = list;
             }
-            Act::CpCaptured(Ok(list)) => {
+            Act::CpCaptured(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
                 self.extra.suite.checkpoints = list;
-                return self.toast(Toast::new("Anlık görüntü kaydedildi."));
+                return Task::batch([
+                    self.checkpoint_hook(),
+                    self.toast(Toast::new("Anlık görüntü kaydedildi.")),
+                ]);
             }
-            Act::CpRestored(Ok(list)) => {
+            Act::CpRestored(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
                 self.extra.suite.checkpoints = list;
                 return self.toast(Toast::new("Anlık görüntü geri yüklendi."));
             }
-            Act::CpSilentLoaded(Ok(list)) => {
+            Act::CpSilentLoaded(_, Ok(list)) => {
                 self.extra.suite.checkpoints = list;
+                return self.checkpoint_hook();
             }
-            Act::CpSilentLoaded(Err(_)) => {}
-            Act::CpLoaded(Err(e)) | Act::CpCaptured(Err(e)) | Act::CpRestored(Err(e)) => {
+            Act::CpSilentLoaded(_, Err(_)) => {}
+            Act::CpLoaded(_, Err(e)) | Act::CpCaptured(_, Err(e)) | Act::CpRestored(_, Err(e)) => {
                 self.extra.suite.checkpoint_busy = false;
                 return self.toast(Toast::error(e));
             }
@@ -289,11 +300,29 @@ impl App {
     // --- #10 Project Profile (`huddlemux.toml`) ---
     pub(super) fn profile_key(&self) -> String {
         match &self.current().ssh {
-            Some(s) => format!("ssh:{}", s.space),
+            Some(s) => format!("ssh:{}:{}", s.space, self.current().chat.cwd.display()),
             None => self.current().chat.cwd.to_string_lossy().into_owned(),
         }
     }
 
+    fn consent(&self, key: &str) -> Option<String> {
+        let p = self.extra.suite.profiles.get(key).filter(|p| p.present)?;
+        Some(json!(["hooks-v2", key, p.encode()]).to_string())
+    }
+    pub(super) fn trusts_profile(&self, key: &str) -> bool {
+        self.consent(key)
+            .is_some_and(|id| huddlemux_core::workspace_meta::is_hook_trusted(&id))
+    }
+    fn checkpoint_hook(&self) -> Task<Msg> {
+        let key = self.profile_key();
+        if self.trusts_profile(&key)
+            && let Some(p) = self.extra.suite.profiles.get(&key)
+            && !p.on_checkpoint.trim().is_empty()
+        {
+            return self.run_trusted_hook(p.on_checkpoint.trim().to_owned());
+        }
+        Task::none()
+    }
     pub(super) fn profile_act(&mut self, act: Act) -> Task<Msg> {
         let key = self.profile_key();
         match act {
@@ -341,6 +370,23 @@ impl App {
                 if !p.present {
                     return Task::none();
                 }
+                if !p.verify.is_empty() && self.verifying() {
+                    return self.toast(Toast::error("Doğrulama çalışıyor…"));
+                }
+                if !p.assistant.is_empty() {
+                    match huddlemux_core::connection::Connection::slash("/sub", &p.assistant) {
+                        Ok(to) if to.provider() != self.current().chat.connection.provider() => {
+                            return Task::batch([
+                                self.switch_provider(to),
+                                self.toast(Toast::new(
+                                    "Geçişten sonra profili yeni sohbette uygula.",
+                                )),
+                            ]);
+                        }
+                        Err(e) => return self.toast(Toast::error(e)),
+                        _ => {}
+                    }
+                }
                 let mut tasks = Vec::new();
                 if !p.model.is_empty() {
                     tasks.push(self.update(Msg::Pick("model".into(), p.model)));
@@ -354,15 +400,34 @@ impl App {
                 }
                 if !p.verify.is_empty() {
                     let _ = self.verify_act(Act::VerifyCmd(p.verify));
-                    if p.verify_retries > 0 {
-                        self.extra.suite.verify.max_retries = p.verify_retries;
-                    }
+                    let _ = self.verify_act(Act::VerifyRetries(p.verify_retries));
                 }
                 tasks.push(self.toast(Toast::new("Proje profili bu sohbete uygulandı.")));
                 Task::batch(tasks)
             }
+            Act::ProfileRules(approve) => {
+                let Some(p) = self.extra.suite.profiles.get(&key) else {
+                    return Task::none();
+                };
+                let expected = p.encode();
+                self.suite_bridge(
+                    json!({"op":"profile-rules","expected":expected,"approve":approve}),
+                    |_| Ok(()),
+                    move |dir| {
+                        huddlemux_core::rules::Rules::approve_project(&dir, &expected, approve)
+                    },
+                    |res| Act::ProfileGranted(res).into(),
+                )
+            }
+            Act::ProfileGranted(Ok(())) => {
+                self.toast(Toast::new("Proje komut izinleri güncellendi."))
+            }
+            Act::ProfileGranted(Err(e)) => self.toast(Toast::error(e)),
             Act::ProfileTrustHooks(trusted) => {
-                match huddlemux_core::workspace_meta::set_hook_trusted(&key, trusted) {
+                let Some(id) = self.consent(&key) else {
+                    return Task::none();
+                };
+                match huddlemux_core::workspace_meta::set_hook_trusted(&id, trusted) {
                     Ok(()) => {
                         let msg = if trusted {
                             "Bu projenin olay kancaları onaylandı."
@@ -375,16 +440,6 @@ impl App {
                 }
             }
             Act::ProfileLoaded(k, Ok(prof)) => {
-                if k == key
-                    && prof.present
-                    && !prof.verify.is_empty()
-                    && self.extra.suite.verify.command.is_empty()
-                {
-                    let _ = self.verify_act(Act::VerifyCmd(prof.verify.clone()));
-                    if prof.verify_retries > 0 {
-                        self.extra.suite.verify.max_retries = prof.verify_retries;
-                    }
-                }
                 self.extra.suite.profiles.insert(k, prof);
                 Task::none()
             }
@@ -394,6 +449,7 @@ impl App {
     }
 
     pub(super) fn profile_card(&self, c: Ink) -> El<'_> {
+        let trusted = self.trusts_profile(&self.profile_key());
         let prof = self.extra.suite.profiles.get(&self.profile_key());
         let body: El<'_> = match prof.filter(|p| p.present) {
             Some(p) => column![
@@ -419,14 +475,18 @@ impl App {
                     ),
                     c.muted,
                 ),
+                small(format!("on_checkpoint: {}",p.on_checkpoint),c.muted),
+                small(format!("allow: {} · deny: {}",p.allow.join(", "),p.deny.join(", ")),c.fg),
+                row![
+                    press_small("Komut kurallarını onayla", Look::Outline,Some(Act::ProfileRules(true).into())),
+                    press_small("Onayı kaldır", Look::Outline,Some(Act::ProfileRules(false).into()))
+                ].spacing(8),
                 row![
                     small("Bu projenin [hooks] komutlarına güven", c.fg),
                     space().width(Fill),
                     switch(
-                        huddlemux_core::workspace_meta::is_hook_trusted(&self.profile_key()),
-                        Act::ProfileTrustHooks(!huddlemux_core::workspace_meta::is_hook_trusted(
-                            &self.profile_key()
-                        ))
+                        trusted,
+                        Act::ProfileTrustHooks(!trusted)
                         .into(),
                         c
                     )
@@ -857,7 +917,7 @@ impl App {
             }
             Act::DecRemove(id) => {
                 return self.suite_bridge(
-                    json!({"op":"decisions","action":"remove","id":id}),
+                    json!({"op":"decisions","action":"remove","item_id":id}),
                     |v| {
                         let raw = v.to_string();
                         let p = huddlemux_core::json::parse(raw.as_bytes())
@@ -965,5 +1025,23 @@ impl App {
             },
             c,
         )
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_local_status_needs_no_background_samples() {
+        let mut app = App::new().0;
+        app.tab().chat.id = Some("history".into());
+        app.right = false;
+        assert!(!app.health_visible());
+        app.right = true;
+        app.prefs.tab = crate::panel::Tab::Details;
+        assert!(app.health_visible());
+        app.prefs.details_folded.push("chat".into());
+        assert!(!app.health_visible());
     }
 }

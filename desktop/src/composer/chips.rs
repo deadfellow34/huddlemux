@@ -88,6 +88,7 @@ pub(super) fn arrow<'a>(words: Words, c: Ink) -> Option<El<'a>> {
     words.arrows.then(|| glyph("down", c.muted, ARROW))
 }
 pub(super) fn chip<'a>(body: Row<'a, Msg>, msg: Msg, open: bool, hint: String) -> El<'a> {
+    let model = matches!(msg, Msg::Menu(Menu::Model));
     let face = button(body.spacing(APART).align_y(Center).height(Fill))
         .padding([0., SIDE])
         .height(CHIP)
@@ -95,7 +96,13 @@ pub(super) fn chip<'a>(body: Row<'a, Msg>, msg: Msg, open: bool, hint: String) -
             let c = crate::theme::colors(theme);
             let mut style = control(theme, status, false);
             if open {
-                style.background = Some(c.active.into())
+                style.background = Some(c.active.into());
+                style.border = style.border.width(1).color(c.line());
+            } else if model {
+                if status == button::Status::Active {
+                    style.background = Some(c.sunken.into());
+                }
+                style.border = style.border.width(1).color(c.edge);
             }
             style
         })

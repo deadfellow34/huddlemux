@@ -164,7 +164,7 @@ impl<'a> Page<'a> {
     /// The text, and whether the reader was led to words in it. `leading` is the height of a
     /// line in parts of `size`.
     fn line(&self, spans: &Text, style: Style, size: f32, leading: f32) -> (Line<'a>, bool) {
-        let spans = pathed(&spans.spans(style), style.link_color);
+        let spans = pathed(spans.spans(style), style.link_color);
         let marks = match self.sought {
             Some(_) => self.marks(&written(&spans)),
             None => Vec::new(),
@@ -381,15 +381,12 @@ pub fn painted<'a>(
         }
         span
     };
-    let spans: Vec<_> = roles
-        .into_iter()
-        .flat_map(|(range, role)| {
-            cut(range, marks)
-                .into_iter()
-                .map(move |(range, here)| (range, role, here))
-        })
-        .map(|(range, role, here)| draw(range, role, here))
-        .collect();
+    let mut spans = Vec::with_capacity(roles.len());
+    for (range, role) in roles {
+        for (range, here) in cut(range, marks) {
+            spans.push(draw(range, role, here));
+        }
+    }
     iced_selection::rich_text(spans).font(mono())
 }
 
@@ -492,38 +489,36 @@ pub const JOINER: char = '\u{2060}';
 
 /// Whole paths in the text lead to their files. Markdown can have cut one into
 /// several parts.
-fn pathed(spans: &[Words], ink: Color) -> Arc<[Words]> {
+fn pathed(spans: Arc<[Words]>, ink: Color) -> Arc<[Words]> {
     let own = |span: &Words| span.link.is_none() && !coded(span);
-    let places = match spans.iter().any(|s| own(s) && s.text.contains(['/', '\\'])) {
-        true => paths::within(&written(spans)),
-        false => Vec::new(),
-    };
-    if places.is_empty() {
-        return spans.into();
+    // Text::spans caches this Arc. Ordinary paragraphs can share it with
+    // the widget instead of copying each styled string on every update.
+    if !spans.iter().any(|s| own(s) && s.text.contains(['/', '\\'])) {
+        return spans;
     }
-    let whole = written(spans);
-    let mut done = Vec::with_capacity(spans.len() + 2 * places.len());
+    let whole = written(&spans);
+    let marks: Vec<_> = paths::within(&whole)
+        .into_iter()
+        .map(|at| Mark { at, here: true })
+        .collect();
+    if marks.is_empty() {
+        return spans;
+    }
+    let mut done = Vec::with_capacity(spans.len() + 2 * marks.len());
     let mut at = 0;
-    for span in spans {
+    for span in spans.iter() {
         let stretch = at..at + span.text.len();
         at = stretch.end;
         if !own(span) {
             done.push(span.clone());
             continue;
         }
-        let marks: Vec<Mark> = places
-            .iter()
-            .map(|at| Mark {
-                at: at.clone(),
-                here: true,
-            })
-            .collect();
         for (range, path) in cut(stretch, &marks) {
             let mut part = span.clone();
             part.text = whole[range.clone()].to_owned().into();
             if path.is_some() {
-                let place = places.iter().find(|p| p.contains(&range.start));
-                part.link = place.map(|p| whole[p.clone()].to_owned());
+                let index = marks.partition_point(|m| m.at.end <= range.start);
+                part.link = Some(whole[marks[index].at.clone()].to_owned());
                 part.color = Some(ink)
             }
             done.push(part)
@@ -567,7 +562,16 @@ fn finished(spans: &[Words], size: f32, leading: f32, marks: &[Mark], c: Ink) ->
         });
         let own = at..at + span.text.len();
         at = own.end;
-        for (n, (range, here)) in cut(own.clone(), marks).into_iter().enumerate() {
+        if marks.is_empty() {
+            if !span.text.is_empty() {
+                if joined {
+                    span.text.to_mut().insert(0, JOINER);
+                }
+                done.push(span);
+            }
+            continue;
+        }
+        for (n, (range, here)) in cut(own.clone(), marks).enumerate() {
             let mut part = span.clone();
             let words = &span.text[range.start - own.start..range.end - own.start];
             part.text = if joined && n == 0 {
@@ -744,6 +748,42 @@ mod tests {
         Size,
         advanced::{layout::Limits, widget::Tree},
     };
+
+    #[test]
+    fn unlinked_paragraphs_share_the_styled_text() {
+        let style = style(Ink::new(true));
+        let page = markdown::Content::parse("Çalışıyor **şimdi** 🌍 ve 1/2.");
+        let Item::Paragraph(words) = &page.items()[0] else {
+            panic!()
+        };
+        let cached = words.spans(style);
+        let shown = pathed(cached.clone(), style.link_color);
+        assert!(Arc::ptr_eq(&cached, &shown));
+        assert_eq!(written(&shown), "Çalışıyor şimdi 🌍 ve 1/2.");
+    }
+
+    #[test]
+    fn a_path_across_styles_keeps_its_full_target_and_accents() {
+        let style = style(Ink::new(true));
+        let page = markdown::Content::parse("🦀 /tmp/**örnek**.rs ve /tmp/üç.md");
+        let Item::Paragraph(words) = &page.items()[0] else {
+            panic!()
+        };
+        let cached = words.spans(style);
+        let shown = pathed(cached.clone(), style.link_color);
+        assert_eq!(written(&shown), "🦀 /tmp/örnek.rs ve /tmp/üç.md");
+        let links: Vec<_> = shown.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(
+            links,
+            [
+                "/tmp/örnek.rs",
+                "/tmp/örnek.rs",
+                "/tmp/örnek.rs",
+                "/tmp/üç.md"
+            ]
+        );
+        assert!(cached.iter().all(|s| s.link.is_none()));
+    }
 
     #[test]
     fn code_is_found_by_its_place_in_reading_order() {

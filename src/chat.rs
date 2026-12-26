@@ -38,6 +38,8 @@ pub struct Chat {
     pub quota: Option<Quota>,
     pub remote: Option<String>,
     pub native: Option<String>,
+    /// Per-chat preference supplied by the desktop. None preserves provider defaults.
+    pub subagent_limit: Option<std::num::NonZeroU8>,
     pub background: bool,
     /// How freely Codex or Claude Code may work from the next message on.
     pub mode: Mode,
@@ -101,6 +103,7 @@ impl Chat {
             },
             last_diff: None,
             native: None,
+            subagent_limit: None,
             background: false,
             mode: Mode::Provider,
             plan: false,
@@ -182,6 +185,7 @@ impl Chat {
             remote: None,
             last_diff: None,
             native: None,
+            subagent_limit: None,
             background: false,
             mode: Mode::Provider,
             plan: false,

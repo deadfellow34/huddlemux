@@ -321,6 +321,7 @@ impl App {
                     huddlemux_core::mode::AGENTS.into(),
                     huddlemux_core::jobs::shells::FEATURE.into(),
                     huddlemux_core::persona::FEATURE.into(),
+                    huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),
                     huddlemux_core::takeover::FEATURE.into(),
                     huddlemux_core::remote::bridge::roads::FEATURE.into(),
                     huddlemux_core::remote::bridge::commands::FEATURE.into(),

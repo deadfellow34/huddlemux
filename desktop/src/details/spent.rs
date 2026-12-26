@@ -8,7 +8,7 @@ use crate::{
     theme::{Ink, control, surface, weight},
     view::{El, line, small},
 };
-use huddlemux_core::{index::Stats, remote::bridge::ledger::FEATURE, time};
+use huddlemux_core::{archive::ledger::Turn, index::Stats, remote::bridge::ledger::FEATURE, time};
 use iced::{
     Alignment::Center,
     Color,
@@ -44,6 +44,21 @@ fn split(stats: &Stats) -> [(&'static str, u64); 3] {
         ("Çıkan", t.output),
     ]
 }
+/// Round percentages in the middle without claiming a complete hit or miss.
+fn cache_label(read: u64, input: u64) -> Option<String> {
+    if read == 0 || read > input {
+        return None;
+    }
+    let cache_pct = read as f64 * 100. / input as f64;
+    Some(if cache_pct < 1. {
+        "<%1 önbellek".into()
+    } else if cache_pct > 99. && read != input {
+        ">%99 önbellek".into()
+    } else {
+        format!("%{cache_pct:.0} önbellek")
+    })
+}
+
 impl Spent {
     /// "245K token · 0,42 $"
     fn sum(&self) -> String {
@@ -86,6 +101,24 @@ fn chip<'a>(name: String, count: u64, c: Ink) -> El<'a> {
         .style(move |_| surface(c.edge.scale_alpha(0.45), Color::TRANSPARENT, 7.))
         .into()
 }
+/// Keep only the most expensive five turns, in the original order for ties.
+fn heaviest(turns: &[Turn]) -> Vec<(usize, &Turn)> {
+    const LIMIT: usize = 5;
+    let mut top: Vec<(usize, &Turn)> = Vec::with_capacity(LIMIT);
+    for (i, turn) in turns.iter().enumerate() {
+        let total = turn.stats.tokens.total;
+        if total == 0 || (top.len() == LIMIT && top[LIMIT - 1].1.stats.tokens.total >= total) {
+            continue;
+        }
+        if top.len() == LIMIT {
+            top.pop();
+        }
+        let pos = top.partition_point(|(_, t)| t.stats.tokens.total >= total);
+        top.insert(pos, (i, turn));
+    }
+    top
+}
+
 impl App {
     pub(super) fn spent_part(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
@@ -94,10 +127,11 @@ impl App {
         if stats.tokens.total == 0 {
             return self.spent_behind(c);
         }
+        let folded = self.detail_folded("spent");
         let reads = told.is_some_and(|told| !told.whole);
         let beside = if reads {
             Some(small("Hesaplanıyor…", c.muted))
-        } else if self.prefs.details_folded.iter().any(|s| s == "spent") {
+        } else if folded {
             Some(small(
                 format!("{} token", many(stats.tokens.total)),
                 c.muted,
@@ -105,16 +139,15 @@ impl App {
         } else {
             None
         };
+        if folded {
+            return self.details_section("spent", "Bu sohbette harcanan", beside, space(), c);
+        }
         let parts = split(stats);
         let cache_n = stats.tokens.read;
-        let cache_pct = if stats.tokens.input > 0 {
-            (cache_n as f64 * 100. / stats.tokens.input as f64).clamp(0., 100.)
-        } else {
-            0.
-        };
-        let cache_pill = (cache_n > 0).then(|| {
-            let tone = if cache_pct >= 50. { c.success } else { c.muted };
-            let pill = container(small(format!("%{cache_pct:.0} önbellek"), tone))
+        let high = cache_n >= stats.tokens.input.div_ceil(2) && cache_n <= stats.tokens.input;
+        let cache_pill = cache_label(cache_n, stats.tokens.input).map(|label| {
+            let tone = if high { c.success } else { c.muted };
+            let pill = container(small(label, tone))
                 .padding([2, 7])
                 .style(move |_| surface(tone.scale_alpha(0.13), Color::TRANSPARENT, 999.));
             let note = format!(
@@ -124,36 +157,38 @@ impl App {
             );
             tip(pill, note, tooltip::Position::Left)
         });
-        let headline = row![
-            text(format!("{} token", many(stats.tokens.total)))
-                .size(16.5)
-                .font(weight(Weight::Semibold))
-                .color(c.fg),
-            space().width(Fill),
-            cache_pill,
-        ]
-        .align_y(Center)
-        .spacing(6);
+        let exact = |n| format!("{} token", huddlemux_core::hud::amount(n));
+        let total = text(format!("{} token", many(stats.tokens.total)))
+            .size(17)
+            .font(weight(Weight::Semibold))
+            .color(c.fg);
+        let total = tip(total, exact(stats.tokens.total), tooltip::Position::Left);
+        // Wrap the badge as a unit when the total or its translation is long.
+        let headline = row![total, cache_pill]
+            .align_y(Center)
+            .spacing(10)
+            .wrap()
+            .vertical_spacing(4);
 
+        let narrow = self.panel_room() < 340.;
         let tiles = parts.into_iter().enumerate().map(|(i, (name, n))| {
-            let val_color = if i == 1 && cache_n > 0 && cache_pct >= 50. {
+            let val_color = if i == 1 && cache_n > 0 && high {
                 c.success
             } else {
                 c.fg
             };
-            let tile = column![
-                text(name).size(12).color(c.muted),
-                text(many(n))
-                    .size(13)
-                    .font(weight(Weight::Medium))
-                    .color(val_color),
-            ]
-            .spacing(2);
-            container(tile)
+            let label = text(name).size(12).color(c.muted);
+            let value = text(many(n))
+                .size(if narrow { 13. } else { 14. })
+                .font(weight(Weight::Semibold))
+                .color(val_color);
+            let tile = column![label, value].align_x(Center).spacing(3);
+            let tile = container(tile)
                 .width(Fill)
-                .padding([6, 8])
-                .style(move |_| surface(c.sunken, c.edge.scale_alpha(0.55), 7.))
-                .into()
+                .align_x(Center)
+                .padding([7, if narrow { 3 } else { 6 }])
+                .style(move |_| surface(c.sunken, c.edge.scale_alpha(0.55), 7.));
+            tip(tile, exact(n), tooltip::Position::Left)
         });
         let strip = Row::with_children(tiles).spacing(6);
 
@@ -202,6 +237,15 @@ impl App {
             return None;
         }
         let count = format!("{} kez", huddlemux_core::hud::amount(told.calls()));
+        if self.detail_folded("tools") {
+            return self.details_section(
+                "tools",
+                "Araçlar",
+                Some(small(count, c.muted)),
+                space(),
+                c,
+            );
+        }
         let shown = told.tools.iter().take(TOOLS);
         let mut chips: Vec<_> = shown.map(|(n, count)| chip(n.clone(), *count, c)).collect();
         let more: u64 = told.tools.iter().skip(TOOLS).map(|(_, n)| n).sum();
@@ -225,19 +269,48 @@ impl App {
             return None;
         }
         let tab_id = t.id;
-        let mut ranked: Vec<(usize, &huddlemux_core::archive::ledger::Turn)> = told
-            .turns
-            .iter()
-            .enumerate()
-            .filter(|(_, turn)| turn.stats.tokens.total > 0)
-            .map(|(i, turn)| (told.skipped_turns.saturating_add(i + 1), turn))
-            .collect();
+        let folded = self.detail_folded("hotspots");
+        if folded
+            && told
+                .turns
+                .iter()
+                .filter(|t| t.stats.tokens.total > 0)
+                .nth(1)
+                .is_none()
+        {
+            return None;
+        }
+        let right = tip(
+            row![
+                small(
+                    if told.skipped_turns == 0 {
+                        format!("{} tur", told.turns.len())
+                    } else {
+                        format!(
+                            "Son {} / {} tur",
+                            told.turns.len(),
+                            told.skipped_turns.saturating_add(told.turns.len())
+                        )
+                    },
+                    c.muted
+                ),
+                crate::view::glyph("info", c.muted, 12.),
+            ]
+            .spacing(4)
+            .align_y(Center),
+            "Sıcak noktalar: Bu sohbette en çok token tüketen mesaj turları (en ağırdan hafife sıralı).\nBir turun üstüne gelerek ayrıntısını görebilir, tıklayarak doğrudan o tura zıplayabilirsin.",
+            tooltip::Position::Left,
+        );
+        if folded {
+            return self.details_section("hotspots", "Sıcak noktalar", Some(right), space(), c);
+        }
+        let ranked = heaviest(&told.turns);
         if ranked.len() < 2 {
             return None;
         }
-        ranked.sort_by_key(|&(_, turn)| std::cmp::Reverse(turn.stats.tokens.total));
         let total_tok = told.stats.tokens.total.max(1) as f64;
-        let rows = ranked.into_iter().take(5).map(|(idx, turn)| {
+        let rows = ranked.into_iter().map(|(i, turn)| {
+            let idx = told.skipped_turns.saturating_add(i + 1);
             let tok = turn.stats.tokens.total;
             let tools = turn.tools;
             let pct = (tok as f64 * 100. / total_tok).round();
@@ -268,7 +341,7 @@ impl App {
                     .trim();
                 if !first.is_empty() {
                     let preview: String = first.chars().take(72).collect();
-                    let dots = if first.chars().count() > 72 {
+                    let dots = if first.len() > preview.len() {
                         "…"
                     } else {
                         ""
@@ -302,8 +375,8 @@ impl App {
                     .width(Fill)
                     .padding([4, 6])
                     .style(|t, s| control(t, s, false))
-                    .on_press(jump);
-                crate::bleed::bleed(face.into(), 6.)
+                    .on_press(jump.clone());
+                crate::bleed::bleed(crate::layer::focusable(face.into(), jump), 6.)
             } else {
                 content.into()
             };
@@ -316,27 +389,6 @@ impl App {
                 Some(crate::suite::Act::Open(crate::suite::DialogKind::Prune).into()),
             ),
             "En çok token yiyen gereksiz turları ayıklayıp daha hafif yeni bir sohbet açar.",
-            tooltip::Position::Left,
-        );
-        let right = tip(
-            row![
-                small(
-                    if told.skipped_turns == 0 {
-                        format!("{} tur", told.turns.len())
-                    } else {
-                        format!(
-                            "Son {} / {} tur",
-                            told.turns.len(),
-                            told.skipped_turns.saturating_add(told.turns.len())
-                        )
-                    },
-                    c.muted
-                ),
-                crate::view::glyph("info", c.muted, 12.),
-            ]
-            .spacing(4)
-            .align_y(Center),
-            "Sıcak noktalar: Bu sohbette en çok token tüketen mesaj turları (en ağırdan hafife sıralı).\nBir turun üstüne gelerek ayrıntısını görebilir, tıklayarak doğrudan o tura zıplayabilirsin.",
             tooltip::Position::Left,
         );
         self.details_section(
@@ -354,6 +406,39 @@ mod tests {
     use super::*;
     use huddlemux_core::model::Tokens;
 
+    #[test]
+    fn cache_label_preserves_partial_hits_at_both_ends() {
+        assert_eq!(cache_label(0, 0), None);
+        assert_eq!(cache_label(15, 10), None);
+        for (read, expected) in [
+            (1, "<%1 önbellek"),
+            (10, "%1 önbellek"),
+            (553, "%55 önbellek"),
+            (990, "%99 önbellek"),
+            (999, ">%99 önbellek"),
+            (1000, "%100 önbellek"),
+        ] {
+            assert_eq!(cache_label(read, 1000).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn hotspot_ranking_ignores_empty_turns_and_preserves_ties() {
+        let turns = [0, 3, 3, 1, 9, 5, 0, 5, 3, 8].map(|n| {
+            let mut turn = Turn::default();
+            turn.stats.tokens.total = n;
+            turn
+        });
+        let ranked = |slice: &[Turn]| {
+            heaviest(slice)
+                .into_iter()
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(&turns), [4, 9, 5, 7, 1]);
+        assert_eq!(ranked(&turns[..3]), [1, 2]);
+        assert!(ranked(&turns[..1]).is_empty());
+    }
     fn stats(usd: f64, unpriced: bool) -> Stats {
         Stats {
             tokens: Tokens {

@@ -1,10 +1,23 @@
 //! Unified suite of multi-agent automation, workspace, safety, voice, webhook,
 //! and project intelligence tools.
+#[cfg(test)]
+mod acceptance;
 pub mod automation;
+pub mod conflicts;
+pub mod continuity;
+pub mod ghost;
+pub mod history;
+pub mod inbox;
 pub mod intel_ui;
+pub mod launcher;
+pub mod map;
 pub mod pro_ui;
+pub mod release;
+pub mod resources;
+pub mod timeline;
 pub mod tools_ui;
 pub mod workspace;
+pub mod xray;
 
 use crate::{
     app::{App, Msg, Tab, blocking},
@@ -12,6 +25,7 @@ use crate::{
     extra::{self, Card},
     kit::{Look, badge, field, press, press_small, searching},
     theme::{Ink, surface, weight},
+    toast::Toast,
     view::{El, glyph, small},
 };
 use huddlemux_core::{
@@ -42,9 +56,36 @@ use std::{
 /// Title shared by the Command Palette, top menu bar, and Tools Hub dialog.
 pub(crate) const HUB_TITLE: &str = "Araçlar merkezi";
 
-/// Which modal dialog of the suite is currently open (inside `extra::Card::Suite`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DialogKind {
+// Persist stable names, never enum ordinals. Unknown names cannot invoke commands.
+macro_rules! tool_kinds {
+    ($($name:ident,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DialogKind { $($name,)* }
+        impl DialogKind {
+            pub fn key(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name),)* }
+            }
+            pub fn named(key: &str) -> Option<Self> {
+                match key {
+                    $(stringify!($name) => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+tool_kinds! {
+    Resources,
+    Timeline,
+    Ghost,
+    Continuity,
+    Xray,
+    Release,
+    Map,
+    Conflicts,
+    Inbox,
+    History,
     Hub,
     Pipeline,
     Verify,
@@ -74,7 +115,18 @@ pub enum DialogKind {
 
 #[derive(Default)]
 pub struct Suite {
+    pub resources: resources::State,
+    pub timeline: timeline::State,
+    pub ghost: ghost::State,
+    pub continuity: continuity::State,
+    pub xray: xray::State,
+    pub release: release::State,
+    pub map: map::State,
+    pub conflicts: conflicts::State,
+    pub inbox: inbox::State,
+    pub history: history::State,
     hub_filter: String,
+    launcher: launcher::Launcher,
     /// Active orchestrator pipeline (#1 & #2).
     pub pipeline: automation::PipelineState,
     /// Auto-verify loop configuration & live state (#2).
@@ -129,8 +181,20 @@ pub struct Suite {
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    Resources(resources::Action),
+    Timeline(timeline::Action),
+    Ghost(ghost::Action),
+    Continuity(continuity::Action),
+    Xray(xray::Action),
+    Release(release::Action),
+    Map(map::Action),
+    Conflicts(conflicts::Action),
+    Inbox(inbox::Action),
+    History(history::Action),
+    Flow(automation::Flow),
     Open(DialogKind),
     FilterTools(String),
+    Launcher(launcher::Change),
     Intel(intel_ui::IntelAct),
     // #1 Pipeline + Council + #2 Custom Builder
     PipePrompt(String),
@@ -198,7 +262,7 @@ pub enum Act {
     TunnelOpen(u16, u16),
     TunnelClose(usize),
     PreviewProbe(u16),
-    PreviewProbed(Result<String, String>),
+    Preview(workspace::preview::Action),
     PreviewSendError,
     // #8 Host Health
     HealthPoll,
@@ -209,14 +273,16 @@ pub enum Act {
     CpAuto(bool),
     CpCapture,
     CpRestore(String),
-    CpLoaded(Result<Vec<Checkpoint>, String>),
-    CpCaptured(Result<Vec<Checkpoint>, String>),
-    CpRestored(Result<Vec<Checkpoint>, String>),
-    CpSilentLoaded(Result<Vec<Checkpoint>, String>),
+    CpLoaded(String, Result<Vec<Checkpoint>, String>),
+    CpCaptured(String, Result<Vec<Checkpoint>, String>),
+    CpRestored(String, Result<Vec<Checkpoint>, String>),
+    CpSilentLoaded(String, Result<Vec<Checkpoint>, String>),
     // #10 Project Profile + #24 Trusted Hooks
     ProfileLoad,
     ProfileInit,
     ProfileApply,
+    ProfileRules(bool),
+    ProfileGranted(Result<(), String>),
     ProfileTrustHooks(bool),
     ProfileLoaded(String, Result<ProjectProfile, String>),
     // #11 MCP & Skills
@@ -389,7 +455,7 @@ impl App {
                     "SSH bağlantısı kapalı. Önce yeniden bağlan.".into()
                 )));
             };
-            if !link.knows("v20") {
+            if !link.knows("v20") || (req.get("item_id").is_some() && !link.knows("item-id-v1")) {
                 return Task::done(done(Err(
                     "Uzak bilgisayardaki Huddlemux bu özelliği desteklemiyor. Önce orayı güncelle."
                         .into(),
@@ -411,14 +477,55 @@ impl App {
 
     pub(crate) fn suite_act(&mut self, act: Act) -> Task<Msg> {
         match act {
+            Act::Flow(flow) => self.flow_act(flow),
+            Act::Resources(event) => self.resources_act(event),
+            Act::Timeline(event) => self.timeline_act(event),
+            Act::Ghost(event) => self.ghost_act(event),
+            Act::Continuity(event) => self.continuity_act(event),
+            Act::Xray(event) => self.xray_act(event),
+            Act::Release(event) => self.release_act(event),
+            Act::Map(event) => self.map_act(event),
+            Act::Conflicts(event) => self.conflicts_act(event),
+            Act::Inbox(event) => self.inbox_act(event),
+            Act::History(event) => self.history_act(event),
+            Act::Launcher(change) => {
+                let reset = matches!(change, launcher::Change::Category(_));
+                let key = self.profile_key();
+                if let Err(e) = self.extra.suite.launcher.apply(&key, change) {
+                    return self.toast(Toast::error(e));
+                }
+                if reset { self.hub_top() } else { Task::none() }
+            }
             Act::FilterTools(filter) => {
                 self.extra.suite.hub_filter = filter;
-                Task::none()
+                self.hub_top()
             }
             Act::Open(kind) => {
+                self.prime_tools();
+                if !matches!(kind, DialogKind::Hub) {
+                    let key = self.profile_key();
+                    if let Err(why) = self
+                        .extra
+                        .suite
+                        .launcher
+                        .apply(&key, launcher::Change::Recent(kind))
+                    {
+                        self.tab().error = why;
+                    }
+                }
                 self.close_popup();
                 self.extra.card = Some(Card::Suite(kind));
                 match kind {
+                    DialogKind::Resources => self.resources_act(resources::Action::Open),
+                    DialogKind::Timeline => self.timeline_act(timeline::Action::Open),
+                    DialogKind::Ghost => self.ghost_act(ghost::Action::Open),
+                    DialogKind::Continuity => self.continuity_act(continuity::Action::Open),
+                    DialogKind::Xray => self.xray_act(xray::Action::Open),
+                    DialogKind::Release => self.release_act(release::Action::Open),
+                    DialogKind::Map => self.map_act(map::Action::Open),
+                    DialogKind::Conflicts => self.conflicts_act(conflicts::Action::Open),
+                    DialogKind::Inbox => self.inbox_act(inbox::Action::Open),
+                    DialogKind::History => self.history_act(history::Action::Open),
                     DialogKind::Github => self.suite_act(Act::GithubRefresh),
                     DialogKind::Checkpoints => self.suite_act(Act::CpRefresh),
                     DialogKind::Profile => self.suite_act(Act::ProfileLoad),
@@ -506,7 +613,7 @@ impl App {
             | Act::TunnelOpen(..)
             | Act::TunnelClose(_)
             | Act::PreviewProbe(_)
-            | Act::PreviewProbed(_)
+            | Act::Preview(_)
             | Act::PreviewSendError => self.tunnel_act(act),
             Act::HealthPoll | Act::HealthLoaded(..) => self.health_act(act),
             Act::CpRefresh
@@ -514,12 +621,14 @@ impl App {
             | Act::CpAuto(_)
             | Act::CpCapture
             | Act::CpRestore(_)
-            | Act::CpLoaded(_)
-            | Act::CpCaptured(_)
-            | Act::CpRestored(_)
-            | Act::CpSilentLoaded(_) => self.checkpoint_act(act),
+            | Act::CpLoaded(..)
+            | Act::CpCaptured(..)
+            | Act::CpRestored(..)
+            | Act::CpSilentLoaded(..) => self.checkpoint_act(act),
             Act::ProfileLoad
             | Act::ProfileInit
+            | Act::ProfileRules(_)
+            | Act::ProfileGranted(_)
             | Act::ProfileApply
             | Act::ProfileTrustHooks(_)
             | Act::ProfileLoaded(..) => self.profile_act(act),
@@ -555,6 +664,16 @@ impl App {
     pub(crate) fn suite_card<'a>(&'a self, kind: DialogKind, c: Ink) -> El<'a> {
         match kind {
             DialogKind::Hub => self.hub_card(c),
+            DialogKind::Resources => self.resources_card(c),
+            DialogKind::Timeline => self.timeline_card(c),
+            DialogKind::Ghost => self.ghost_card(c),
+            DialogKind::Continuity => self.continuity_card(c),
+            DialogKind::Xray => self.xray_card(c),
+            DialogKind::Release => self.release_card(c),
+            DialogKind::Map => self.map_card(c),
+            DialogKind::Conflicts => self.conflicts_card(c),
+            DialogKind::Inbox => self.inbox_card(c),
+            DialogKind::History => self.history_card(c),
             DialogKind::Pipeline => self.pipeline_card(c),
             DialogKind::Verify => self.verify_card(c),
             DialogKind::Sprint => self.sprint_card(c),
@@ -582,261 +701,497 @@ impl App {
         }
     }
 
-    /// Clean, spacious launcher grouping all advanced tools into 4 calm sections.
+    /// The palette and Settings share one catalogue. Search always spans every
+    /// category, including hidden entries. Clearing it restores the browsing view.
     pub(crate) fn suite_hub(&self, c: Ink) -> Column<'_, Msg> {
+        let room = crate::preferences::body_width(iced::Size::new(self.width, self.height));
+        let (tools, list) = self.hub_parts(c, room);
+        column![tools, list.spacing(14)]
+    }
+    fn hub_top(&self) -> Task<Msg> {
+        if matches!(self.extra.card, Some(Card::Suite(DialogKind::Hub))) {
+            iced::widget::operation::snap_to(
+                crate::dialog::BODY,
+                iced::widget::scrollable::RelativeOffset::START,
+            )
+        } else {
+            Task::none()
+        }
+    }
+    fn hub_parts(&self, c: Ink, room: f32) -> (El<'_>, Column<'_, Msg>) {
+        use crate::kit::{heading, sheet, tip};
+        use iced::widget::{button, tooltip};
+        use launcher::{Category, Change};
+
         let filter = &self.extra.suite.hub_filter;
         let query = crate::seek::Query::new(filter);
-        let search = searching(
-            field("Araç adı veya komut ara…", filter)
-                .id("suite-tools-filter")
-                .on_input(|s| Act::FilterTools(s).into()),
-            c,
-        );
-        let entry =
-            |icon: &'static str, title: &'static str, note: &'static str, kind: DialogKind| {
-                let uses_agent = matches!(
-                    kind,
-                    DialogKind::Pipeline
-                        | DialogKind::Sprint
-                        | DialogKind::Verify
-                        | DialogKind::Github
-                        | DialogKind::Split
-                );
-                if !filter.trim().is_empty() {
-                    let labels = crate::seek::plain(&format!(
-                        "{title} {note} {} {}",
-                        crate::lang::say(title),
-                        crate::lang::say(note)
-                    ));
-                    query.score(&[(&labels, 1.)])?;
-                }
-                let line = row![
-                    glyph(icon, c.fg, 16.),
-                    column![
-                        crate::lang::text(title)
-                            .size(13.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium)),
-                        small(note, c.muted)
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    uses_agent.then(|| badge("Ajan çağrısı", c.copper)),
-                    press_small("Aç", Look::Outline, Some(Act::Open(kind).into()))
-                ]
-                .spacing(10)
-                .align_y(Center);
-                Some(El::from(
-                    container(line)
-                        .padding([8, 12])
-                        .width(Fill)
-                        .style(move |_| surface(c.sunken, c.line(), 9.)),
-                ))
+        let searching_tools = !filter.trim().is_empty();
+        let choices = self.launch_choices();
+        let launcher = &self.extra.suite.launcher;
+        let manage = launcher.manage;
+        // Reserve space for the longer shortcuts and for the extra Hide button in edit mode.
+        let separate_shortcut = room >= if manage { 700. } else { 620. };
+        let stack_actions = room < if manage { 556. } else { 426. };
+        let promote = !searching_tools && !manage && launcher.category == Category::All;
+        let mut favorites = Vec::new();
+        let mut recent = Vec::new();
+        let mut matches = Vec::new();
+
+        struct Tool(&'static str, &'static str, &'static str, DialogKind);
+        let mut render = |&Tool(icon, title, note, kind): &Tool| {
+            let key = kind.key();
+            let favorite = choices.favorites.iter().position(|s| s == key);
+            let hidden = choices.hidden.iter().any(|s| s == key);
+            if hidden && !manage && !searching_tools {
+                return None;
+            }
+            if searching_tools {
+                let labels = crate::seek::plain(&format!(
+                    "{title} {note} {} {}",
+                    crate::lang::say(title),
+                    crate::lang::say(note)
+                ));
+                query.score(&[(&labels, 1.)])?;
+                matches.push(kind);
+            }
+            let uses_agent = matches!(
+                kind,
+                DialogKind::Pipeline
+                    | DialogKind::Ghost
+                    | DialogKind::Sprint
+                    | DialogKind::Verify
+                    | DialogKind::Github
+                    | DialogKind::Split
+            );
+            let tone = if favorite.is_some() { c.gold } else { c.mint };
+            let sign = container(glyph(icon, tone, 16.))
+                .center(30)
+                .style(move |_| surface(tone.scale_alpha(0.09), iced::Color::TRANSPARENT, 8.));
+            let name = crate::lang::text(title)
+                .size(14)
+                .color(if hidden { c.muted } else { c.fg })
+                .font(weight(Weight::Semibold));
+            let labels = row![
+                name,
+                uses_agent.then(|| badge("Ajan çağrısı", c.gold)),
+                (hidden && !manage).then(|| badge("Gizli", c.muted)),
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .wrap();
+            // The translation key contains the command. Separate it only after translating.
+            let translated = crate::lang::say(note);
+            let (summary, shortcut) = translated
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once(" ("))
+                .filter(|(_, cmd)| separate_shortcut && cmd.starts_with('/'))
+                .map_or((translated.as_ref(), None), |(summary, cmd)| {
+                    let command = crate::lang::own(cmd.to_owned())
+                        .font(crate::theme::mono())
+                        .size(12)
+                        .color(c.muted);
+                    let cap = container(command)
+                        .padding([3, 7])
+                        .style(move |_| surface(c.sunken, c.edge, 6.));
+                    (summary, Some(cap))
+                });
+            let note =
+                crate::view::small_style(crate::lang::own(summary.to_owned())).color(c.muted);
+            let words = column![labels, note].spacing(3).width(Fill);
+            // The Open button is the keyboard target for the whole description.
+            let description = button(row![sign, words, shortcut].spacing(10).align_y(Center))
+                .width(Fill)
+                .padding([6, 7])
+                .style(|theme, status| crate::theme::control(theme, status, false))
+                .on_press(Act::Open(kind).into());
+            let pin: Msg = Act::Launcher(Change::Favorite(kind)).into();
+            let mark = favorite.map_or_else(|| "☆".to_owned(), |n| format!("★ {}", n + 1));
+            let star = button(
+                crate::lang::own(mark)
+                    .size(16)
+                    .color(if favorite.is_some() { c.gold } else { c.muted }),
+            )
+            .padding([6, 10])
+            .style(move |theme, status| crate::theme::control(theme, status, favorite.is_some()))
+            .on_press(pin.clone());
+            let star = tip(
+                crate::layer::focusable(star.into(), pin),
+                if favorite.is_some() {
+                    "Sabitlemeyi kaldır"
+                } else {
+                    "Sabitle"
+                },
+                tooltip::Position::Top,
+            );
+            let actions = row![
+                manage.then(|| press(
+                    if hidden { "Göster" } else { "Gizle" },
+                    Look::Outline,
+                    Some(Act::Launcher(Change::Hide(kind)).into())
+                )),
+                star,
+                press("Aç", Look::Outline, Some(Act::Open(kind).into()))
+            ]
+            .spacing(4)
+            .align_y(Center);
+            let card: El<'_> = if stack_actions {
+                column![description, container(actions).align_right(Fill)]
+                    .spacing(3)
+                    .into()
+            } else {
+                row![description, actions].spacing(6).align_y(Center).into()
             };
-        fn section<'a>(head: &'static str, rows: Vec<Option<El<'a>>>, c: Ink) -> Option<El<'a>> {
-            rows.iter().any(Option::is_some).then(|| {
+            if promote {
+                if let Some(n) = favorite {
+                    favorites.push((n, card));
+                    return None;
+                }
+                if let Some(n) = choices.recent.iter().position(|s| s == key) {
+                    recent.push((n, card));
+                    return None;
+                }
+            }
+            Some(card)
+        };
+        fn section<'a>(head: &'static str, rows: Vec<El<'a>>, c: Ink) -> Option<El<'a>> {
+            (!rows.is_empty()).then(|| {
                 column![
-                    crate::lang::text(head)
-                        .size(12.5)
-                        .color(c.muted)
-                        .font(weight(Weight::Semibold)),
-                    Column::with_children(rows.into_iter().flatten()).spacing(5)
+                    row![heading(head, c), small(rows.len().to_string(), c.muted)]
+                        .spacing(8)
+                        .align_y(Center),
+                    sheet(rows, iced::Padding::from([5, 8]), c),
                 ]
-                .spacing(6)
+                .spacing(7)
                 .into()
             })
         }
-        let auto = section(
+        let mut group = |category, head, tools: &[Tool]| {
+            if !searching_tools
+                && launcher.category != Category::All
+                && launcher.category != category
+            {
+                return None;
+            }
+            section(head, tools.iter().filter_map(&mut render).collect(), c)
+        };
+        let auto = group(
+            Category::Automation,
             "Otomasyon & Çoklu Ajan",
-            vec![
-                entry(
+            &[
+                Tool(
+                    "bell",
+                    "Gelen kutusu",
+                    "İzinler, hatalar ve çalışan görevler (/inbox)",
+                    DialogKind::Inbox,
+                ),
+                Tool(
+                    "branch",
+                    "Ghost Workspace",
+                    "İki ayrı Git çalışma alanında karşılaştır (/ghost)",
+                    DialogKind::Ghost,
+                ),
+                Tool(
+                    "clock",
+                    "Proje zaman çizelgesi",
+                    "Son olaylar, testler ve ajan sonuçları (/timeline)",
+                    DialogKind::Timeline,
+                ),
+                Tool(
+                    "clock",
+                    "Zaman Makinesi",
+                    "Geçmişi yönet veya ayrı klasöre çıkar (/historypoints)",
+                    DialogKind::History,
+                ),
+                Tool(
                     "swap",
                     "Orkestratör zinciri & Ajan Konseyi",
                     "Sabit şablonlar, özel zincir tasarımcısı ve 3’lü hakem konseyi (/pipeline)",
                     DialogKind::Pipeline,
                 ),
-                entry(
+                Tool(
                     "check",
                     "Otomatik doğrulama döngüsü",
                     "Yanıt bitince test/derleme çalıştırıp hatayı asistana geri yollar (/verify)",
                     DialogKind::Verify,
                 ),
-                entry(
+                Tool(
                     "clock",
                     "Otonom gece modu (Sprint)",
                     "İş panosundaki yapılacakları sırayla çalıştırıp raporlar (/sprint)",
                     DialogKind::Sprint,
                 ),
-                entry(
+                Tool(
                     "bug",
                     "Canlı log & hata avcısı",
                     "Proje/Docker loglarındaki ERROR/PANIC bloklarını sıfır tokenla yakala (/logs)",
                     DialogKind::Logs,
                 ),
             ],
-            c,
         );
-        let code = section(
+        let code = group(
+            Category::Code,
             "Kod, Git & Güvenlik",
-            vec![
-                entry(
+            &[
+                Tool(
+                    "branch",
+                    "Dosya çakışmaları",
+                    "Ortak dosyaları ve yazma kilitlerini incele (/conflicts)",
+                    DialogKind::Conflicts,
+                ),
+                Tool(
+                    "branch",
+                    "Proje haritası",
+                    "Dosyalar, semboller ve ajan etkinliği (/map)",
+                    DialogKind::Map,
+                ),
+                Tool(
+                    "branch",
+                    "Sürüm yöneticisi",
+                    "Sürüm notlarını ve GitHub yayınını hazırla (/release)",
+                    DialogKind::Release,
+                ),
+                Tool(
                     "branch",
                     "GitHub Issue, PR & Actions CI",
                     "Issue çöz, PR yorumlarını çek ve kırılan CI loglarını tek tıkla düzelt (/issues)",
                     DialogKind::Github,
                 ),
-                entry(
+                Tool(
                     "diff",
                     "Blok bazlı geri alma (Hunk)",
                     "Dosyanın tamamını bozmadan tek bir diff bloğunu geri sar (/hunks)",
                     DialogKind::Hunks,
                 ),
-                entry(
+                Tool(
                     "undo",
                     "Dosya anlık görüntüleri (Checkpoint)",
                     "Git geçmişini bozmadan çalışma dosyalarını kaydet ve geri al (/checkpoints)",
                     DialogKind::Checkpoints,
                 ),
-                entry(
+                Tool(
                     "shield",
                     "Gizli bilgi & sızıntı koruması",
                     "API anahtarı, özel anahtar ve .env sızıntılarını gönderim/commit öncesi yakala (/secrets)",
                     DialogKind::Secrets,
                 ),
             ],
-            c,
         );
-        let infra = section(
+        let infra = group(
+            Category::Workspace,
             "Çalışma Alanı, SSH & Altyapı",
-            vec![
-                entry(
+            &[
+                Tool(
+                    "server",
+                    "Cihazlar arası devam",
+                    "Açık sohbetleri ve taslakları taşı (/continuity)",
+                    DialogKind::Continuity,
+                ),
+                Tool(
+                    "server",
+                    "Süreçler ve kaynaklar",
+                    "Bellek, işlemci ve boşta bekleme (/resources)",
+                    DialogKind::Resources,
+                ),
+                Tool(
                     "columns",
                     "Çoklu bölünmüş ekran (Split-Pane)",
                     "Yerel ve farklı SSH sohbetlerini 2×1 veya 2×2 aynı anda yönet (/split)",
                     DialogKind::Split,
                 ),
-                entry(
+                Tool(
                     "shell",
                     "Gömülü terminal (VT100 & tmux)",
                     "Renkli VT100 ızgaralı ve kalıcı tmux oturumlu terminal (/term)",
                     DialogKind::Terminal,
                 ),
-                entry(
+                Tool(
                     "folder",
                     "Dosya gezgini & aktarım (Yerel & SSH)",
                     "Uzak SSH ve yerel proje dosyalarını oku, mesaja ekle veya yaz (/files)",
                     DialogKind::Files,
                 ),
-                entry(
+                Tool(
                     "globe",
                     "SSH port tünelleri & canlı önizleme",
                     "Uzak sunucudaki portları aç ve HTTP önizleme hatalarını denetle (/ports)",
                     DialogKind::Tunnels,
                 ),
-                entry(
+                Tool(
                     "server",
                     "Docker, servisler & açık portlar",
                     "Konteynerleri başlat/durdur, logları incele ve dinleyen portları gör (/services)",
                     DialogKind::Services,
                 ),
-                entry(
+                Tool(
                     "server",
                     "Çoklu sunucu filosu (Fleet)",
                     "Kayıtlı SSH sunucularının sağlığını gör ve bakım komutu çalıştır (/fleet)",
                     DialogKind::Fleet,
                 ),
-                entry(
+                Tool(
                     "table",
                     "Veritabanı şema & salt-okunur sorgu",
                     "SQLite/Postgres şemasını incele ve güvenli SELECT sorgusu çalıştır (/db)",
                     DialogKind::Db,
                 ),
             ],
-            c,
         );
-        let ctx = section(
+        let ctx = group(
+            Category::Context,
             "Bağlam, Proje & Ayarlar",
-            vec![
-                entry(
+            &[
+                Tool(
+                    "eye",
+                    "Context X-Ray",
+                    "Taslak içeriği ve tekrarları incele (/xray)",
+                    DialogKind::Xray,
+                ),
+                Tool(
                     "search",
                     "Akıllı bağlam araçları (@fn & @url)",
                     "Sadece tek fonksiyon gövdesi veya temiz web dokümanı ekle — token tasarrufu (/context)",
                     DialogKind::Context,
                 ),
-                entry(
+                Tool(
                     "bars",
                     "Cerrahi bağlam budama",
                     "Gereksiz ağır mesajları ayıklayıp hafif yeni sohbetle devam et (/prune)",
                     DialogKind::Prune,
                 ),
-                entry(
+                Tool(
                     "list",
                     "Proje karar defteri",
                     "Mimari kararları sakla ve sohbetlere ekle (/decisions)",
                     DialogKind::Decisions,
                 ),
-                entry(
+                Tool(
                     "list",
                     "Sohbet etiketleri & çalışma alanları",
                     "Sohbetleri Acil, Bug, Refactor gibi etiketlerle grupla (/tags)",
                     DialogKind::Tags,
                 ),
-                entry(
+                Tool(
                     "settings",
                     "Proje profili & olay kancaları (huddlemux.toml)",
                     "Proje varsayılanları ve onaylı [hooks] otomasyonu (/profile)",
                     DialogKind::Profile,
                 ),
-                entry(
+                Tool(
                     "tools",
                     "MCP & Beceri yöneticisi",
                     "Proje .mcp.json sunucularını ve becerileri aç/kapat (/mcp)",
                     DialogKind::Mcp,
                 ),
-                entry(
+                Tool(
                     "bell",
                     "Telegram / Discord / Webhook bildirimleri",
                     "Yanıt, hata ve izin beklerken dış kanala haber gönder (/notify)",
                     DialogKind::Webhook,
                 ),
-                entry(
+                Tool(
                     "shield",
                     "Şifreli ayar yedekleme & geri yükleme",
                     "Tema, kısayollar, kurallar ve istemleri parolayla şifreleyip taşı (/backup)",
                     DialogKind::Backup,
                 ),
-                entry(
+                Tool(
                     "tools",
                     "Sandbox & Akıllı Araçlar",
                     "İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano (/sandbox)",
                     DialogKind::Intel,
                 ),
             ],
-            c,
         );
-        let sections = [auto, code, infra, ctx];
+        fn sorted<'a>(mut items: Vec<(usize, El<'a>)>) -> Vec<El<'a>> {
+            items.sort_by_key(|item| item.0);
+            items.into_iter().map(|(_, card)| card).collect()
+        }
+        let sections = [
+            section("Favoriler · /tools 1, /tools 2…", sorted(favorites), c),
+            section("Son kullanılanlar", sorted(recent), c),
+            auto,
+            code,
+            infra,
+            ctx,
+        ];
         let empty = sections.iter().all(Option::is_none);
-        column![
-            search,
-            empty.then(|| small("Eşleşen araç bulunamadı.", c.muted))
+        let mut input = field("Araç adı veya komut ara…", filter)
+            .id("suite-tools-filter")
+            .on_input(|s| Act::FilterTools(s).into());
+        let enter = if let [only] = matches.as_slice() {
+            input = input.on_submit(Act::Open(*only).into());
+            (room >= 440.).then(|| crate::kit::keys("Enter", c))
+        } else {
+            None
+        };
+        let filters = (!searching_tools).then(|| {
+            let categories = [
+                ("Tümü", Category::All),
+                ("Otomasyon", Category::Automation),
+                ("Kod ve Git", Category::Code),
+                ("Çalışma alanı", Category::Workspace),
+                ("Bağlam", Category::Context),
+            ];
+            iced::widget::Row::with_children(categories.into_iter().map(|(label, category)| {
+                let selected = launcher.category == category;
+                let msg: Msg = Act::Launcher(Change::Category(category)).into();
+                let tab = button(
+                    crate::lang::text(label)
+                        .size(13)
+                        .font(weight(Weight::Medium)),
+                )
+                .padding([5, 10])
+                .style(move |theme, status| crate::theme::control(theme, status, selected))
+                .on_press(msg.clone());
+                crate::layer::focusable(tab.into(), msg)
+            }))
+            .spacing(4)
+            .wrap()
+        });
+        let tools = column![
+            row![
+                container(searching(input, c)).width(Fill),
+                (!filter.is_empty()).then(|| crate::navigation::small_tool(
+                    "close",
+                    "Aramayı temizle",
+                    Act::FilterTools(String::new()).into(),
+                    false,
+                    c
+                )),
+                enter,
+                press_small(
+                    if manage { "Bitti" } else { "Düzenle" },
+                    if manage { Look::Primary } else { Look::Outline },
+                    Some(Act::Launcher(Change::Manage).into())
+                )
+            ]
+            .spacing(8)
+            .align_y(Center),
+            filters
         ]
-        .extend(sections.into_iter().flatten())
+        .spacing(8);
+        let list = column![empty.then(|| small("Eşleşen araç bulunamadı.", c.muted))]
+            .extend(sections.into_iter().flatten());
+        (tools.into(), list)
     }
 
     fn hub_card(&self, c: Ink) -> El<'_> {
-        self.dialog(
+        // The dialog has a 24 px outside margin and 18 px inner padding on each side.
+        let (tools, body) = self.hub_parts(c, self.width - 2. * (24. + 18.));
+        self.dialog_with_toolbar(
             Dialog {
                 sign: glyph("tools", c.fg, 18.),
                 title: HUB_TITLE.into(),
-                body: self.suite_hub(c),
+                body,
                 bar: row![press(
                     "Kapat",
                     Look::Outline,
                     Some(extra::Act::Leave.into())
                 )],
-                width: 720.,
+                width: 800.,
                 leave: extra::Act::Leave.into(),
             },
+            Some(tools),
             c,
         )
     }
@@ -849,6 +1204,7 @@ impl App {
         }
         Task::batch([
             self.turn_hooks_follow(),
+            self.conflicts_follow(),
             self.pipeline_follows(),
             self.sprint_follows(),
             self.health_maybe_poll(),
@@ -871,6 +1227,7 @@ impl App {
             .chars()
             .take(60)
             .collect();
+        let origin = self.profile_key();
         self.suite_bridge(
             json!({"op":"checkpoint","action":"capture","label":label}),
             |v| {
@@ -880,10 +1237,10 @@ impl App {
                 Ok(huddlemux_core::checkpoint::decode_list(&parsed))
             },
             move |dir| {
-                let _ = Checkpoint::capture(&dir, &label);
+                Checkpoint::capture(&dir, &label)?;
                 Ok(Checkpoint::list(&dir))
             },
-            |res| Act::CpSilentLoaded(res).into(),
+            move |res| Act::CpSilentLoaded(origin.clone(), res).into(),
         )
     }
 }
@@ -916,6 +1273,16 @@ mod tests {
         a.tab().chat.cwd = std::env::temp_dir();
 
         let cmds = [
+            ("/historypoints", DialogKind::History),
+            ("/resources", DialogKind::Resources),
+            ("/timeline", DialogKind::Timeline),
+            ("/continuity", DialogKind::Continuity),
+            ("/ghost", DialogKind::Ghost),
+            ("/xray", DialogKind::Xray),
+            ("/release", DialogKind::Release),
+            ("/map", DialogKind::Map),
+            ("/conflicts", DialogKind::Conflicts),
+            ("/inbox", DialogKind::Inbox),
             ("/tools", DialogKind::Hub),
             ("/pipeline", DialogKind::Pipeline),
             ("/verify", DialogKind::Verify),
@@ -1064,7 +1431,9 @@ mod tests {
         assert!(a.extra.suite.verify.enabled);
         assert_eq!(a.extra.suite.verify.command, "cargo check");
         let _ = a.suite_act(Act::VerifyRetries(99));
-        assert_eq!(a.extra.suite.verify.max_retries, 5);
+        assert_eq!(a.extra.suite.verify.max_retries, Some(5));
+        let _ = a.suite_act(Act::VerifyRetries(0));
+        assert_eq!(a.extra.suite.verify.max_retries, Some(0));
     }
 
     #[test]

@@ -21,6 +21,15 @@ use iced::{
 pub fn tool<'a>(name: &str, hint: impl Into<String>, msg: Msg, c: Ink) -> El<'a> {
     toggle(name, hint, msg, false, c)
 }
+/// Search moves into the chat header when the sidebar is hidden.
+pub(crate) fn search_tool<'a>(c: Ink) -> El<'a> {
+    tool(
+        "search",
+        Do::Palette.hint("Ara ve komut çalıştır"),
+        Msg::Do(Do::Palette),
+        c,
+    )
+}
 /// Height of a row with a sentence below its title.
 const TALL: f32 = 48.;
 /// An icon button that shows whether its panel is open.

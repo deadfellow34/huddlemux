@@ -87,10 +87,54 @@ impl App {
         column![
             self.typing_settings(c),
             work.spacing(12),
+            self.agent_limits(c),
             group("İzin politikası", [Some(bypass)], c)
         ]
         .spacing(22)
         .into()
+    }
+    fn agent_limits(&self, c: Ink) -> El<'_> {
+        let rows = crate::platform::limits::SUPPORTED.map(|conn| {
+            let input = |ssh: bool| {
+                let old = self.prefs.agent_limits.get(conn, ssh);
+                let value = old.map(|n| n.to_string()).unwrap_or_default();
+                let scope = if ssh { "ssh" } else { "local" };
+                let field = crate::kit::field("Varsayılan", &value)
+                    .id(format!("agent-limit-{}-{scope}", conn.provider().bin()))
+                    .width(106)
+                    .on_input(move |s| {
+                        let n = if s.is_empty() {
+                            None
+                        } else {
+                            s.parse().ok().or(old)
+                        };
+                        Set::AgentLimit(conn, ssh, n).into()
+                    });
+                column![
+                    small(if ssh { "SSH" } else { "Bu bilgisayar" }, c.muted),
+                    field
+                ]
+                .spacing(4)
+            };
+            let (name, hint) = match conn {
+                Connection::Claude => ("Claude Code", "Standart alt ajanlar için oturum sınırı."),
+                Connection::Codex => ("Codex", "Açık alt ajan sınırı. Ana ajan sayılmaz."),
+                _ => (
+                    "Antigravity (agy)",
+                    "Alt ajan sınırı modele talimat olarak iletilir. Model bu sayıyı aşabilir.",
+                ),
+            };
+            Some(setting(
+                name,
+                hint,
+                row![input(false), input(true)].spacing(12),
+                c,
+            ))
+        });
+        column![
+            group("Eş zamanlı alt ajan sınırı", rows, c),
+            small("1–255 arası bir sayı gir. Varsayılana dönmek için alanı boşalt. Yeni sohbetlerde geçerlidir. SSH için uzak Huddlemux’u da güncelle.", c.muted)
+        ].spacing(10).into()
     }
     /// Whose summaries show.
     fn thoughts(&self, shown: bool, c: Ink) -> El<'_> {
