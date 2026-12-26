@@ -45,7 +45,7 @@ fn a_new_spelling_is_not_a_second_file() {
 }
 
 /// File systems know more spellings of one name than upper and lower case. "g\u{306}" is a "ğ" in
-/// two parts, as Finder writes it. Git puts the parts together, the disk keeps them.
+/// two parts, as Finder writes it. Git on macOS recomposes it, Git on Windows keeps both.
 #[test]
 fn spellings_that_only_the_disk_knows() {
     for (old, new, expected) in [
@@ -63,7 +63,11 @@ fn spellings_that_only_the_disk_knows() {
         (
             "dag\u{306}/Ş.txt",
             "dag\u{306}/ş.txt",
-            "R dağ/Ş.txt > dağ/ş.txt +0 -0",
+            if cfg!(target_os = "macos") {
+                "R dağ/Ş.txt > dağ/ş.txt +0 -0"
+            } else {
+                "R dag\u{306}/Ş.txt > dag\u{306}/ş.txt +0 -0"
+            },
         ),
         ("dağ.txt", "dag\u{306}.txt", ""),
     ] {

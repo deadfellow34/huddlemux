@@ -184,9 +184,22 @@ fn the_oldest_files_make_room() {
     let make = |n: u64| {
         let (_, path, file) = fresh(&dir, "a.txt").unwrap().unwrap();
         file.set_len(10).unwrap();
+        drop(file);
         let folder = path.parent().unwrap().to_owned();
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + n);
-        File::open(&folder).unwrap().set_modified(at).unwrap();
+        let mut options = File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(&folder).unwrap().set_modified(at).unwrap();
         folder
     };
     let all = [make(1), make(3), make(2)];

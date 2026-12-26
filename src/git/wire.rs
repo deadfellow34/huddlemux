@@ -348,14 +348,21 @@ mod tests {
     #[test]
     fn what_is_told_arrives_whole() {
         let r = Repo::new();
+        // Windows forbids double quotes on disk. The wire-only paths below
+        // still exercise their JSON escaping on every platform.
+        let quoted = if cfg!(windows) {
+            "alt/iki 'üç'.txt"
+        } else {
+            "alt/iki \"üç\".txt"
+        };
         r.write("alt/bir.txt", "bir\n");
-        r.write("alt/iki \"üç\".txt", "iki\n");
+        r.write(quoted, "iki\n");
         r.write("eski.txt", "eski ad\nikinci satır\n");
         r.git(&["add", "-A"]);
         r.git(&["commit", "-qm", "İlk \"kayıt\""]);
         r.write("alt/bir.txt", "bir\niki\n");
         r.git(&["mv", "eski.txt", "yeni.txt"]);
-        r.write("alt/iki \"üç\".txt", "");
+        r.write(quoted, "");
         let view = View::read(&r.dir.join("alt"), Some(0)).unwrap();
         assert_eq!(view.below, "alt/");
         let back = read(&view.write()).unwrap();
@@ -365,6 +372,7 @@ mod tests {
         let moved = find("yeni.txt").unwrap();
         assert_eq!((moved.kind, &*moved.from), (Kind::Renamed, "eski.txt"));
         assert_eq!(find("alt/bir.txt").unwrap().added, Some(1));
+        assert_eq!(find(quoted).unwrap().removed, Some(1));
         // Nothing of the folders of that computer travels.
         assert!(!view.write().contains(r.dir.to_str().unwrap()));
         assert!(View::read(&r.dir, None).unwrap().past.is_empty());

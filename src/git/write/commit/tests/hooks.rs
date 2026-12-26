@@ -41,7 +41,12 @@ fn a_failing_hook_leaves_index_branch_and_history_as_they_were() {
     assert_eq!(r.state(), before);
     let hook = r.path(".git/hooks/pre-commit");
     let text = fs::read_to_string(&hook).unwrap();
-    fs::write(&hook, text.replace("/bin/sh", "/yok/node")).unwrap();
+    // Git for Windows can resolve an interpreter's basename on PATH.
+    fs::write(
+        &hook,
+        text.replace("/bin/sh", "/yok/ortak-no-such-interpreter"),
+    )
+    .unwrap();
     let failure = finish(prepare(&r, "olmaz", &["a.txt"], None).unwrap()).0;
     let failure = failure.unwrap_err();
     assert!(failure.message.contains("programı bulamadı"), "{failure:?}");

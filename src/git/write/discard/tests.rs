@@ -31,19 +31,19 @@ fn chosen_files_go_back_to_the_last_commit_and_can_be_brought_back() {
     r.write("a.txt", "sıfır\nbir\niki\nüç\ndört\n");
     r.remove("sil.txt");
     r.git(&["mv", "eski ad.txt", "yeni ad.txt"]);
-    r.write("yeni/alt/*.txt", "yıldız\n");
+    // A literal glob in the path, including on Windows where '*' is illegal.
+    let pattern = if cfg!(windows) {
+        "yeni/alt/[ab].txt"
+    } else {
+        "yeni/alt/*.txt"
+    };
+    r.write(pattern, "yıldız\n");
     r.write("yeni/hazır.txt", "hazır\n");
     r.git(&["add", "yeni/hazır.txt"]);
     r.write("kalsın.txt", "buna dokunma\n");
     r.write("yeni.txt", "buna da\n");
     let before = porcelain(&r);
-    let chosen = [
-        "a.txt",
-        "sil.txt",
-        "yeni ad.txt",
-        "yeni/alt/*.txt",
-        "yeni/hazır.txt",
-    ];
+    let chosen = ["a.txt", "sil.txt", "yeni ad.txt", pattern, "yeni/hazır.txt"];
     let plan = throw(&r, &store, &chosen).unwrap();
     let fates: Vec<_> = plan.files().map(|(_, fate)| fate).collect();
     use Fate::*;
@@ -62,7 +62,7 @@ fn chosen_files_go_back_to_the_last_commit_and_can_be_brought_back() {
     // What was prepared for a commit is prepared again.
     assert_eq!(porcelain(&r), before);
     assert_eq!(r.git(&["show", ":a.txt"]), "sıfır\nbir\niki\nüç");
-    assert_eq!(r.read("yeni/alt/*.txt"), "yıldız\n");
+    assert_eq!(r.read(pattern), "yıldız\n");
 }
 
 #[test]

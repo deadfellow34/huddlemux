@@ -563,7 +563,9 @@ fn the_folder_of_the_main_branch_gets_the_files() {
     r.write("yan.txt", "benim\n");
     let before = r.state().1;
     let said = land(&copy).unwrap_err();
-    let folder = r.dir.display().to_string();
+    // The diagnostic quotes the folder as Git spells it, with slashes on Windows too.
+    let folder = r.git(&["rev-parse", "--show-toplevel"]);
+    assert_eq!(Path::new(&folder), r.dir);
     let start = format!("main dalı {folder} klasöründe açık. ");
     assert!(said.message.starts_with(&start), "{said:?}");
     assert!(

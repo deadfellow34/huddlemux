@@ -215,6 +215,8 @@ mod tests {
             assert!(s.success());
         };
         run(&["init", "-q"]);
+        // Keep this LF fixture independent of Git for Windows' checkout defaults.
+        run(&["config", "core.autocrlf", "false"]);
         fs::write(repo.join("a.txt"), "v1\n").unwrap();
         run(&["add", "a.txt"]);
         run(&["commit", "-q", "-m", "init"]);

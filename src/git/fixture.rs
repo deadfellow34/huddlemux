@@ -55,14 +55,10 @@ impl Repo {
     /// No commit yet. The folder name needs quoting as well.
     pub fn empty() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let temp = env::temp_dir();
-        // On macOS this folder lies behind a link. The resolved form of Windows, `\\?\C:\`, is
-        // no address for Git.
-        let temp = if cfg!(windows) {
-            temp
-        } else {
-            temp.canonicalize().unwrap()
-        };
+        // Expand symlinks and Windows short names, keeping the form that Git uses.
+        let temp = env::temp_dir().canonicalize().unwrap();
+        #[cfg(windows)]
+        let temp = PathBuf::from(crate::editors::plain(temp.to_str().unwrap()));
         let base = temp.join(format!(
             "ortak'ın git ışığı-{}-{}-{:x}",
             std::process::id(),

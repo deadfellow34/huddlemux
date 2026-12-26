@@ -500,12 +500,17 @@ mod tests {
         for (mode, plan) in [(Mode::Edits, true), (Mode::Full, false), (Mode::Ask, false)] {
             assert!(!modes.wants_folders(mode, plan));
         }
-        let config = r#"{"sandbox_workspace_write":{"writable_roots":["/srv","relative","~/x"],"network_access":true,"exclude_slash_tmp":true}}"#;
-        modes.folders = Some(folders(&value(config)));
-        let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":["/srv"],"networkAccess":true,"excludeSlashTmp":true,"excludeTmpdirEnvVar":false}"#;
+        let root = if cfg!(windows) { "C:/srv" } else { "/srv" };
+        let config = format!(
+            r#"{{"sandbox_workspace_write":{{"writable_roots":["{root}","relative","~/x"],"network_access":true,"exclude_slash_tmp":true}}}}"#
+        );
+        modes.folders = Some(folders(&value(&config)));
+        let sandbox = format!(
+            r#""sandboxPolicy":{{"type":"workspaceWrite","writableRoots":["{root}"],"networkAccess":true,"excludeSlashTmp":true,"excludeTmpdirEnvVar":false}}"#
+        );
         assert_eq!(
             next(&mut modes, Mode::Edits, false),
-            wire(r#""on-request""#, "user", sandbox)
+            wire(r#""on-request""#, "user", &sandbox)
         );
         assert!(!modes.wants_folders(Mode::Auto, false));
         // Without an answer nothing is assumed.
