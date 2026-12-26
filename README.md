@@ -30,7 +30,7 @@ Written in Rust with zero cloud relay: your assistants, keys, sessions, and git 
 
 ### Download
 
-Prebuilt Windows installers and portable packages are on the [Releases](https://github.com/deadfellow34/huddlemux/releases/latest) page.
+See [what changed in the latest release](https://github.com/deadfellow34/huddlemux/releases/latest) and download the Windows installer or portable ZIP.
 
 ### CLI
 
@@ -67,6 +67,8 @@ On Windows, package the installer and portable archive with:
 ```powershell
 ./desktop/packaging/windows.ps1 -NoFar
 ```
+
+Pushes and pull requests run a quick Linux check. For the full Linux, macOS and Windows test and build matrix, open [CI](https://github.com/deadfellow34/huddlemux/actions/workflows/ci.yml) and select **Run workflow**.
 
 ## Storage
 

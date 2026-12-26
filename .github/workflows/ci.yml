@@ -2,7 +2,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md', 'assets/**', 'LICENSE']
   pull_request:
+    paths-ignore: ['**/*.md', 'assets/**', 'LICENSE']
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +12,29 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  quick:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+          cargo fmt --manifest-path desktop/installer/Cargo.toml --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            desktop
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo test --locked --offline --lib --bins
+      - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --all-targets -- -D warnings
+  # Use Actions > Run workflow for the full test, release build and packaging matrix.
   cli:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +53,7 @@ jobs:
       - run: cargo test --locked --offline
       - run: cargo build --release --locked --offline
   desktop:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:

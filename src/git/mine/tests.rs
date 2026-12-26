@@ -147,20 +147,22 @@ fn a_chat_is_told_its_commits_and_what_it_left_open() {
     let now = crate::time::now();
     r.write("a.txt", "sohbet\n");
     let id = r.commit("feat: sohbetin yaptığı değişiklik");
+    // The edit must end after the commit even when Git took more than a second.
+    let after_commit = crate::time::now();
     r.write("a.txt", "yine sohbet\n");
     r.write("alt/b.txt", "komutla\n");
     r.write("yeni.txt", "başkası\n");
-    let mut wrote = act(now, now + 1, "");
+    let mut wrote = act(after_commit, after_commit + 1, "");
     wrote.files = vec![r.path("a.txt").display().to_string()];
     let acts = [
         act(
             now - 1,
-            now + 5,
+            after_commit + 5,
             "git commit -am 'feat: sohbetin yaptığı değişiklik'",
         ),
         act(
             now - 1,
-            now + 5,
+            after_commit + 5,
             "python3 - <<'E'\nopen('alt/b.txt','w')\nE",
         ),
         wrote.clone(),
@@ -180,7 +182,7 @@ fn a_chat_is_told_its_commits_and_what_it_left_open() {
     assert_eq!(seen(&[old]), Mine::default());
     // What was removed has no time any more.
     r.remove("alt/b.txt");
-    let told = seen(&[act(now - 1, now + 5, "rm alt/b.txt")]);
+    let told = seen(&[act(now - 1, after_commit + 5, "rm alt/b.txt")]);
     assert_eq!(told.files, ["alt/b.txt"]);
     // A commit on another branch counts, and one that was made anew is told once.
     r.git(&["stash", "-q"]);
