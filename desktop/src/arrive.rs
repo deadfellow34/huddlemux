@@ -327,6 +327,14 @@ impl App {
         self.load.files < 2 && self.starts() && t.ssh.is_none() && (t.homeless() || t.blank())
     }
     pub(crate) fn dropped(&mut self, paths: Vec<PathBuf>) -> Task<Msg> {
+        if self.current().followups.editing.is_some() {
+            self.held = false;
+            return if self.takes_files() && !paths.is_empty() {
+                self.queue_files(paths)
+            } else {
+                Task::none()
+            };
+        }
         if let [dir] = &paths[..]
             && self.takes_folder()
             && self.takes_files()

@@ -176,7 +176,7 @@ impl App {
         body = body.push(doc.recap.then(|| head(doc)));
         for (n, piece) in doc.pieces.iter().enumerate() {
             let page = page.clone().begin(crate::story::first_block(n));
-            body = body.push(page.view(piece.content.items()))
+            body = body.push(page.view(piece.items(&doc.raw)))
         }
         // Only the last answer to a message has something to do below it.
         let next = self.remote.docs.get(i + 1);

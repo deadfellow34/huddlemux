@@ -138,3 +138,24 @@ fn an_acp_agent_shows_its_own_mode() {
     mode.current = "agent".into();
     assert_eq!(a.current().own_mode(), Some("Agent"));
 }
+
+#[test]
+fn live_shortcut_and_stop_fit_together_at_typical_chat_widths() {
+    let r = renderer();
+    let mut a = app(Connection::Codex);
+    let t = a.tab();
+    t.busy = true;
+    t.turn = 1;
+    t.begin_attempt("Test".into(), None);
+    t.followups.can_steer = true;
+    t.chat.model = Some("gpt-6.3-codex".into());
+    t.chat.effort = Some("xhigh".into());
+    t.draft = iced::widget::text_editor::Content::with_text("Şunu da kontrol et");
+    for width in [608., 720., 940., 1320.] {
+        a.width = width;
+        let needs = taken(&a, &r);
+        let has = a.chat_width() - 2. * super::super::BESIDE;
+        assert!(needs <= has, "{width}: {needs} of {has}");
+        assert_eq!(a.live_button(), a.chat_width() >= 580.);
+    }
+}

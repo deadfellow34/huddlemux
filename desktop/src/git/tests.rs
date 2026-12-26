@@ -48,12 +48,11 @@ impl Project {
     /// A folder without a repository.
     pub(crate) fn bare() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let temp = env::temp_dir();
-        let temp = if cfg!(windows) {
-            temp
-        } else {
-            temp.canonicalize().unwrap()
-        };
+        // Git expands short Windows names and resolves symlinks in its worktree list.
+        // Use the same path for the chat, without Windows' verbatim prefix.
+        let temp = env::temp_dir().canonicalize().unwrap();
+        #[cfg(windows)]
+        let temp = PathBuf::from(huddlemux_core::editors::plain(temp.to_str().unwrap()));
         let base = temp.join(format!(
             "ortak sayfa ışığı-{}-{}",
             std::process::id(),
@@ -158,13 +157,19 @@ fn last(a: &App) -> (&str, bool) {
     let last = repo(a).last.as_ref().expect("a run that has ended");
     (&last.words, last.failed)
 }
+/// Leave room for the long labels even with a wider system font.
+fn full_labels(mut a: App) -> App {
+    let _ = a.update(Msg::Size(Size::new(1280., 720.)));
+    a.left = false;
+    a
+}
 fn sees(a: &App, words: &str) -> bool {
-    let texts = Window::new().texts(a);
+    let texts = Window::of(Size::new(a.width, a.height)).texts(a);
     texts.iter().any(|t| t.contains(words))
 }
 /// Presses a button with these words and does what it asks for.
 fn click(a: &mut App, words: &str) {
-    for msg in Window::new().clicked(a, words) {
+    for msg in Window::of(Size::new(a.width, a.height)).clicked(a, words) {
         send(a, msg)
     }
 }
@@ -332,7 +337,7 @@ fn a_push_goes_only_after_a_yes() {
 fn a_commit_can_go_on_to_the_question_about_sending_it() {
     let p = Project::shared();
     p.write("a.txt", "değişti\n");
-    let mut a = p.app();
+    let mut a = full_labels(p.app());
     open(&mut a);
     say(&mut a, "Düzelt");
     let _ = a.update(Msg::Popup(Some(Popup::Commit)));

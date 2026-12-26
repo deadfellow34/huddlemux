@@ -488,3 +488,15 @@ fn transient_follow_errors_pending_and_tab_wake_keep_multi_pc_sync_alive() {
     assert!(a.current().ssh.as_ref().unwrap().follow.on);
     assert_eq!(texts(&a).last(), Some(&(false, "Geldi")));
 }
+
+#[test]
+fn manual_disconnect_suspends_automatic_retries() {
+    let (mut a, host) = app(true);
+    let id = a.ssh.links.values().next().unwrap().profile.id();
+    let task = a.ssh_event(Ui::Disconnect(id.clone()));
+    settle(&mut a, task);
+    pulse(&mut a);
+    assert!(a.ssh.disconnected.contains(&id));
+    assert!(!a.ssh.auto_retries.contains_key(&id));
+    assert!(host.asked().is_empty());
+}

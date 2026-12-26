@@ -152,6 +152,7 @@ pub fn run_in_pty(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]

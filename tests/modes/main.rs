@@ -64,8 +64,10 @@ struct Window {
     stop_full: Option<u64>,
     /// The user picks these modes, each when this was written.
     picks: Vec<(&'static str, Mode)>,
-    /// The user sends these directions, each when this was written.
+    /// Send when this text was written or the tool with this ID is running.
     directions: Vec<(&'static str, &'static str)>,
+    /// IDs of tools still running at each acknowledgement.
+    accepted_during: Vec<String>,
     /// Shows questions and plans, and says yes to a card for the whole session.
     asks: bool,
     start: Option<Instant>,
@@ -114,13 +116,22 @@ impl Sink for Window {
     fn steering(&mut self, state: Steering) {
         self.told.push(format!("{state:?}"));
         if state == Steering::Accepted {
+            let active = &self.hud.as_ref().unwrap().progress.active;
+            self.accepted_during.extend(active.keys().cloned());
             // Shows between which words it was read.
             self.push("|")
         }
     }
     fn take_direction(&mut self) -> Option<String> {
         let next = self.directions.first()?;
-        let due = self.text.contains(next.0);
+        let due = self.text.contains(next.0)
+            || self
+                .hud
+                .as_ref()
+                .unwrap()
+                .progress
+                .active
+                .contains_key(next.0);
         due.then(|| self.directions.remove(0).1.into())
     }
     fn take_end(&mut self) -> Option<String> {

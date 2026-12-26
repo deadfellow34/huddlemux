@@ -123,7 +123,7 @@ impl Turns {
         let missed = self.before.as_deref().filter(|c| c.turn == turn);
         let c = missed.filter(|_| !v["over"].yes()).unwrap_or(&self.now);
         let (offset, seen) = if c.turn == turn { known } else { (0, 0) };
-        let (rows, until) = c.steps.since(seen, steps);
+        let (rows, (until, _)) = c.steps.since(seen, steps);
         let end = until.max(offset).min(c.text.len());
         let (at, now) = (c.at, time::now());
         let more = format!(r#""offset":{end},"at":{at},"now":{now},{rows}"#);

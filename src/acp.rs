@@ -14,7 +14,7 @@ use crate::{
     picture::{self, Picture},
     quiet,
     registry::{self, Entry},
-    stream::{CommandInfo, Event, OptionList, Settings, Sink, Tool, pieces::Pieces},
+    stream::{CommandInfo, Event, OptionList, Settings, Sink, Steering, Tool, pieces::Pieces},
     subscription::Pipe,
     system, takeover, time,
 };
@@ -145,6 +145,26 @@ pub(crate) fn run_probe(
     }
     Ok(clean(&String::from_utf8_lossy(&data)))
 }
+/// ACP has no in-turn steering RPC. Cancelling the previous prompt tells us
+/// nothing about delivery of the one that follows it.
+enum Direction {
+    Cancelling(String),
+    AwaitingReceipt,
+}
+
+/// Session metadata, counters and late updates about old tools can arrive
+/// between prompts. Only a new step from the agent confirms the next one.
+fn agent_step(update: &Value<'_>) -> bool {
+    match update["sessionUpdate"].text() {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            !update["content"]["text"].text().is_empty()
+        }
+        "tool_call" => !update["toolCallId"].text().is_empty(),
+        "plan" => !update["entries"].items().is_empty(),
+        _ => false,
+    }
+}
+
 pub struct Client {
     pipe: Pipe,
     profile: Profile,
@@ -171,8 +191,7 @@ pub struct Client {
     turn_log_offset: u64,
     /// Throttle for peeking Antigravity's on-disk transcript for live token/context usage.
     last_peek: Option<Instant>,
-    /// User direction intercepted mid-turn to inject before the next tool call.
-    steered: Option<String>,
+    steered: Option<Direction>,
     closed: bool,
     /// The user gave it full access: Ortak agrees to every step without a card.
     free: bool,
@@ -295,14 +314,29 @@ impl Client {
         Ok(())
     }
     fn rpc(&mut self, method: &str, params: &str, out: &mut dyn Sink) -> Result<Vec<u8>> {
+        self.rpc_with_history(method, params, false, out)
+    }
+    fn rpc_with_history(
+        &mut self,
+        method: &str,
+        params: &str,
+        history: bool,
+        out: &mut dyn Sink,
+    ) -> Result<Vec<u8>> {
         let prompt = method == "session/prompt";
         let replay = method == "session/load";
+        if prompt && out.cancelled() {
+            return Err("Durduruldu.".into());
+        }
         self.next += 1;
         let id = self.next;
         self.pipe.send(&format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":{},"params":{params}}}"#,
             quote(method)
         ))?;
+        if prompt && self.steered.is_none() {
+            out.steering(Steering::Ready);
+        }
         let mut deadline = Instant::now()
             + Duration::from_secs(if replay {
                 90
@@ -342,10 +376,15 @@ impl Client {
                 self.closed = true;
                 return Err(TIMEOUT.into());
             }
-            if prompt && !cancelling && self.steered.is_none() {
-                let busy_tool = self.tools.values().any(|t| t.status == "Çalışıyor");
+            if prompt && !cancelling && self.steered.is_none() && self.pending.is_empty() {
+                let busy_tool = self.tools.values().any(|t| {
+                    matches!(
+                        t.status.as_str(),
+                        "Çalışıyor" | "İzin bekliyor" | "İzin verildi"
+                    )
+                });
                 if !busy_tool && let Some(dir) = out.take_direction() {
-                    self.steered = Some(dir);
+                    self.steered = Some(Direction::Cancelling(dir));
                     self.pipe.send(&format!(
                         r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":{}}}}}"#,
                         quote(&self.remote)
@@ -393,7 +432,17 @@ impl Client {
                     && !self.remote.is_empty()
                     && v["params"]["sessionId"].text() == self.remote
                 {
-                    self.update(&v["params"]["update"], prompt, replay, out)
+                    let update = &v["params"]["update"];
+                    if prompt
+                        && !cancelling
+                        && matches!(self.steered, Some(Direction::AwaitingReceipt))
+                        && agent_step(update)
+                        && !out.cancelled()
+                    {
+                        self.steered = None;
+                        out.steering(Steering::Accepted);
+                    }
+                    self.update(update, prompt, replay && history, out)
                 }
                 continue;
             }
@@ -475,16 +524,16 @@ impl Client {
     }
     fn save(&mut self, out: &mut dyn Sink) -> Result<()> {
         let mut e = self.entry();
-        let usage = self.usage.take().or_else(|| self.turn_transcript_usage());
-        if let Some(t) = usage {
+        // Open, resume and config changes can replay usage from the old
+        // session. Only a prompt starts a new accounting interval.
+        let reported = self.usage.take();
+        if let Some(base) = self.base_stats.take()
+            && let Some(t) = reported.or_else(|| self.turn_transcript_usage())
+        {
             self.caps.usage = true;
-            if let Some(base) = self.base_stats.take() {
-                out.state().stats = base;
-            }
+            out.state().stats = base;
             out.state().stats.record(&e.model, t);
             e.usage.push((time::now(), t, e.model.clone()));
-        } else {
-            self.base_stats = None;
         }
         registry::merge(&self.base, vec![e])
     }
@@ -641,6 +690,11 @@ impl Client {
             let _ = registry::merge(&self.base, vec![entry]);
         }
     }
+    /// The initial personal instructions only exist on this client until the
+    /// first non-command message. A fresh process cannot recover them.
+    pub fn can_resume_after_idle(&self) -> bool {
+        self.words.is_none() && (self.caps.resume || self.caps.load)
+    }
     /// The chat that this process keeps for itself.
     pub(crate) fn holds(&self) -> Option<u64> {
         self.guard.as_ref().map(system::Lock::key)
@@ -676,7 +730,9 @@ impl Client {
         } else {
             "session/new"
         };
-        let line = c.rpc(method, &format!("{{{params}}}"), out)?;
+        // Load-only providers replay the session even when the window already
+        // has the transcript. Keep the longer load timeout but do not append it twice.
+        let line = c.rpc_with_history(method, &format!("{{{params}}}"), history, out)?;
         let r = &json::parse(&line).ok_or(BAD)?["result"];
         if method == "session/new" {
             let remote = r["sessionId"].text();
@@ -709,22 +765,12 @@ impl Client {
         if self.closed {
             return Err(EOF.into());
         }
-        let mut next_text = text.to_owned();
-        let mut next_pictures = pictures.to_vec();
-        let mut first = true;
+        // A command of the agent stands alone. The first real message brings the words.
+        let words = self.words.take_if(|_| !text.trim_start().starts_with('/'));
+        let mut prompt = picture::acp(text, pictures, words.as_deref())?;
         let line = loop {
-            // A command of the agent stands alone. The first real message brings the words.
-            let command = next_text.trim_start().starts_with('/');
-            let words = if first {
-                self.words.take_if(|_| !command)
-            } else {
-                None
-            };
-            first = false;
-            let prompt = picture::acp(&next_text, &next_pictures, words.as_deref())?;
             self.tools.clear();
             self.pieces = Default::default();
-            self.steered = None;
             self.base_stats = Some(out.state().stats);
             self.usage = None;
             self.turn_log_offset = if self.profile == Profile::Antigravity {
@@ -735,7 +781,6 @@ impl Client {
                 0
             };
             out.state().progress.phase = "Yanıt bekleniyor".into();
-            out.steering(crate::stream::Steering::Ready);
             let result = self.rpc(
                 "session/prompt",
                 &format!(
@@ -746,27 +791,36 @@ impl Client {
             );
             self.flush(true, out);
             // Usage updates are snapshots. Prefer the final report, including on cancellation.
-            if let Ok(line) = &result
-                && let Some(v) = json::parse(line)
+            let response = result.as_deref().ok().and_then(json::parse);
+            if let Some(v) = &response
                 && let Some(t) = usage(&v["result"]["usage"])
             {
                 self.apply_live_usage(t, out);
             }
-            if let Some(dir) = self.steered.take() {
-                if self.closed || out.cancelled() {
-                    out.steering(crate::stream::Steering::Unconfirmed);
-                    let saved = self.save(out);
-                    let line = result?;
-                    saved?;
-                    break line;
-                }
-                let _ = self.save(out);
-                out.steering(crate::stream::Steering::Accepted);
-                next_text = dir;
-                next_pictures.clear();
-                continue;
-            }
             let saved = self.save(out);
+            if let Some(direction) = self.steered.take() {
+                let stop = response
+                    .as_ref()
+                    .map_or("", |v| v["result"]["stopReason"].text());
+                match direction {
+                    Direction::Cancelling(text)
+                        if matches!(stop, "cancelled" | "end_turn")
+                            && saved.is_ok()
+                            && !self.closed
+                            && !out.cancelled() =>
+                    {
+                        prompt = picture::acp(&text, &[], None)
+                            .inspect_err(|_| out.steering(Steering::Unconfirmed))?;
+                        self.steered = Some(Direction::AwaitingReceipt);
+                        continue;
+                    }
+                    // Some agents answer without streaming a single step.
+                    Direction::AwaitingReceipt if stop == "end_turn" && !out.cancelled() => {
+                        out.steering(Steering::Accepted)
+                    }
+                    _ => out.steering(Steering::Unconfirmed),
+                }
+            }
             let line = result?;
             saved?;
             break line;
@@ -841,17 +895,25 @@ impl Client {
                     t.patch.clear();
                     break;
                 }
-                if !t.patch.is_empty() {
-                    t.patch.push('\n')
-                }
-                t.patch.push_str(&crate::stream::visible(c["path"].text()));
-                for (prefix, key) in [('-', "oldText"), ('+', "newText")] {
-                    for line in c[key].text().split_inclusive('\n') {
+                let path = c["path"].text();
+                let old_text = c["oldText"].text();
+                let new_text = c["newText"].text();
+                // ACP distinguishes a missing original from an empty file.
+                // An empty replacement is still a file.
+                let has_old = c["oldText"].exists();
+                let mut diff = crate::stream::diff::Diff::new(
+                    &self.dir,
+                    has_old.then_some(path),
+                    Some(path),
+                    256 * 1024,
+                );
+                diff.compare(old_text, new_text);
+                let part = if has_old { diff.text() } else { diff.named() };
+                if !part.is_empty() {
+                    if !t.patch.is_empty() {
                         t.patch.push('\n');
-                        t.patch.push(prefix);
-                        t.patch
-                            .push_str(&crate::stream::visible(line.trim_end_matches('\n')));
                     }
+                    t.patch.push_str(&part);
                 }
                 if t.patch.len() > 1024 * 1024 {
                     t.patch.clear();

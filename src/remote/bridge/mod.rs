@@ -16,6 +16,7 @@ mod queue;
 pub mod roads;
 pub mod rounds;
 pub mod story;
+mod verify;
 pub mod work;
 mod worker;
 use super::{BAD, Reply, Request, live, random_code, sessions::Board};
@@ -172,6 +173,7 @@ struct Project {
     files: files::Files,
     loans: fetch::Loans,
     books: ledger::Books,
+    checks: verify::Checks,
     catalog: Catalog,
     slots: HashMap<u64, Slot>,
     write: bool,
@@ -366,6 +368,7 @@ impl Project {
             "grant" => {
                 self.write = v["write"].yes();
                 if !self.write {
+                    self.checks.revoke();
                     self.jobs.revoke();
                     for slot in self.slots.values_mut() {
                         slot.stop()
@@ -445,6 +448,12 @@ impl Project {
                 _ => return Ok(crate::profile::ProjectProfile::load(&self.root.dir).encode()),
             },
             "decisions" => {
+                let _lock =
+                    if self.write && matches!(v["action"].text(), "add" | "extract" | "remove") {
+                        Some(crate::profile::DecisionLog::lock(&self.root.dir)?)
+                    } else {
+                        None
+                    };
                 let mut log = crate::profile::DecisionLog::load(&self.root.dir);
                 match v["action"].text() {
                     "add" if self.write => {
@@ -531,46 +540,17 @@ impl Project {
                 }
             },
             "verify" if self.write => {
-                let cmd_line = v["command"].text().trim();
-                if cmd_line.is_empty() || cmd_line.len() > 1024 {
+                let cmd = v["command"].text().trim();
+                if cmd.is_empty() || cmd.len() > 1024 {
                     return Err("Geçersiz doğrulama komutu.".into());
                 }
-                let plan = crate::jobs::Plan::new(&self.root.dir, &format!("!{cmd_line}"))?;
-                let mut child = std::process::Command::new(plan.program());
-                child
-                    .args(&plan.args()[1..])
-                    .current_dir(&self.root.dir)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                system::background(&mut child);
-                let out = child
-                    .output()
-                    .map_err(|e| format!("Doğrulama komutu çalıştırılamadı: {e}"))?;
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let err = String::from_utf8_lossy(&out.stderr);
-                if !err.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&err);
+                if v["background"].yes() {
+                    return self.checks.start(self.root.dir.clone(), cmd.to_owned());
                 }
-                let ok = out.status.success();
-                let code = out.status.code().unwrap_or(-1);
-                let tail: String = text
-                    .chars()
-                    .rev()
-                    .take(8000)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                return Ok(format!(
-                    r#"{{"ok":{ok},"code":{code},"output":{}}}"#,
-                    quote(&crate::stream::visible(&tail))
-                ));
+                return verify::run(&self.root.dir, cmd);
             }
-            "verify" => return Err(READ_ONLY.into()),
+            "verify_poll" if self.write => return self.checks.poll(v["check"].text()),
+            "verify" | "verify_poll" => return Err(READ_ONLY.into()),
             "fs" => match v["action"].text() {
                 "read" => {
                     let text = crate::ops::fs_read(&self.root.dir, v["path"].text())?;
@@ -685,6 +665,8 @@ impl Project {
                 let doc = crate::symbols::fetch_web_doc(v["url"].text())?;
                 return Ok(format!(r#"{{"doc":{}}}"#, quote(&doc)));
             }
+            "intel" => return crate::intelligence::bridge_dispatch(&self.root.dir, v, self.write),
+            "team" => return crate::team::bridge_dispatch(&self.root.dir, v, self.write),
             "file" if self.write => return self.files.request(v),
             "work" | "file" | rounds::FEATURE | roads::FEATURE | keeper::FEATURE => {
                 return Err(READ_ONLY.into());
@@ -994,6 +976,7 @@ impl Server {
                 files: files::Files::new()?,
                 loans: Default::default(),
                 books: Default::default(),
+                checks: Default::default(),
                 root,
                 board,
                 slots: Default::default(),

@@ -40,6 +40,51 @@ pub(crate) struct Waiting {
     pub text: String,
     pub pictures: Vec<PathBuf>,
 }
+/// The host owns the text of an SSH row. These local files may only return
+/// to the same row. Keep them separate from messages to enqueue.
+#[derive(Clone, Debug, Hash, PartialEq)]
+pub(crate) struct Attached {
+    pub id: u64,
+    pub turn: u64,
+    pub message: Waiting,
+    /// A separate, uncommitted editor. It has its own attachment limit.
+    pub edit: Option<Waiting>,
+}
+impl Attached {
+    fn encode(&self) -> String {
+        format!(
+            r#"{{"id":{},"turn":{},"message":{},"edit":{}}}"#,
+            self.id,
+            self.turn,
+            self.message.encode(),
+            self.edit
+                .as_ref()
+                .map_or_else(|| "null".into(), Waiting::encode)
+        )
+    }
+    fn decode(v: &Value<'_>) -> Option<Self> {
+        let message = Waiting::decode(&v["message"]);
+        let id = v["id"].number()?;
+        let edit = v["edit"]["text"]
+            .exists()
+            .then(|| Waiting::decode(&v["edit"]));
+        if id == 0
+            || (message.pictures.is_empty() && edit.is_none())
+            || message.pictures.len() != v["message"]["pictures"].items().len()
+            || edit
+                .as_ref()
+                .is_some_and(|e| e.pictures.len() != v["edit"]["pictures"].items().len())
+        {
+            return None;
+        }
+        Some(Self {
+            id,
+            turn: v["turn"].number()?,
+            message,
+            edit,
+        })
+    }
+}
 /// What the user wrote in a chat and nobody else has.
 #[derive(Clone, Debug, Default, Hash, PartialEq)]
 pub(crate) struct Words {
@@ -51,6 +96,7 @@ pub(crate) struct Words {
     pub along: Along,
     /// Messages that wait, in their order.
     pub queue: Vec<Waiting>,
+    pub remote: Vec<Attached>,
     /// The box held more than is kept.
     pub cut: bool,
     /// The file had no room for all of them.
@@ -134,7 +180,7 @@ fn paths(v: &Value<'_>) -> Vec<PathBuf> {
 impl Words {
     pub fn is_empty(&self) -> bool {
         let box_ = self.text.trim().is_empty() && self.pictures.is_empty();
-        box_ && self.along.is_empty() && self.queue.is_empty()
+        box_ && self.along.is_empty() && self.queue.is_empty() && self.remote.is_empty()
     }
     /// Keeps the bounds. The beginning of a text says more than its end.
     pub fn bounded(mut self) -> Self {
@@ -144,6 +190,15 @@ impl Words {
         let queue = self.queue.into_iter();
         let sound = |m: &Waiting| !m.text.trim().is_empty() && m.text.len() <= TEXT;
         self.pictures.truncate(picture::MOST);
+        self.remote.retain(|a| sound(&a.message));
+        for a in &mut self.remote {
+            if let Some(edit) = &mut a.edit {
+                self.cut |= edit.text.len() > TEXT;
+                edit.text = head(std::mem::take(&mut edit.text));
+            }
+        }
+        self.short |= self.remote.len() > WAITING;
+        self.remote.truncate(WAITING);
         Self {
             text: head(self.text),
             queue: queue.filter(sound).take(WAITING).collect(),
@@ -171,6 +226,12 @@ impl Words {
             .take_while(|&i| fits(self.queue[i].encode().len() + 1))
             .collect();
         kept.sort();
+        let remote = self
+            .remote
+            .iter()
+            .take_while(|a| fits(a.encode().len() + 1))
+            .cloned()
+            .collect();
         let along = fits(self.along.encode().len());
         Self {
             text: text.to_owned(),
@@ -182,6 +243,7 @@ impl Words {
             },
             sent: self.sent && (first == 0 || kept.first() == Some(&0)),
             queue: kept.into_iter().map(|i| self.queue[i].clone()).collect(),
+            remote,
             short: true,
             ..*self
         }
@@ -195,6 +257,12 @@ impl Words {
         };
         let mut pictures = self.pictures;
         let mut queue = self.queue;
+        let mut remote = self.remote;
+        for item in other.remote {
+            if !remote.contains(&item) {
+                remote.push(item);
+            }
+        }
         for message in other.queue {
             if !queue.contains(&message) {
                 queue.push(message)
@@ -217,6 +285,7 @@ impl Words {
             pictures,
             along: self.along.join(other.along),
             queue,
+            remote,
             cut: self.cut || other.cut,
             short: self.short || other.short,
             sent: self.sent || other.sent,
@@ -283,7 +352,7 @@ impl Entry {
         let words = &self.words;
         let queue = words.queue.iter().map(Waiting::encode);
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"queue":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -301,6 +370,12 @@ impl Entry {
             words.sent,
             words.carried,
             queue.collect::<Vec<_>>().join(","),
+            words
+                .remote
+                .iter()
+                .map(Attached::encode)
+                .collect::<Vec<_>>()
+                .join(","),
             files(&words.pictures),
             words.along.encode(),
             quote(&words.text),
@@ -320,6 +395,15 @@ impl Entry {
             pictures: paths(&v["pictures"]),
             along: Along::decode(&v["along"]),
             queue: v["queue"].items().iter().map(Waiting::decode).collect(),
+            remote: if id.is_some() && space.is_some() {
+                v["remote"]
+                    .items()
+                    .iter()
+                    .filter_map(Attached::decode)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             cut: v["cut"].yes(),
             // 0.10.0 does not know it and left the whole chat out.
             short: v["short"].yes(),
@@ -535,6 +619,18 @@ mod tests {
                 text: "  Satır\r\n\t\"tırnak\" \\ \u{1} 🙂\n".into(),
                 pictures: vec![picture("ekran \"1\".png"), picture("ş.jpg")],
                 along: crate::along::sample("Bu \"satır\" ne?"),
+                remote: vec![Attached {
+                    id: 12,
+                    turn: 8,
+                    edit: Some(Waiting {
+                        text: "Kaydedilmemiş".into(),
+                        pictures: vec![picture("yeni.png")],
+                    }),
+                    message: Waiting {
+                        text: "Uzaktaki soru".into(),
+                        pictures: vec![picture("ek.png")],
+                    },
+                }],
                 queue: vec![
                     "bir".into(),
                     Waiting {

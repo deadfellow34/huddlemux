@@ -311,15 +311,20 @@ fn a_new_chat_without_its_folder_moves_on_with_everything() {
     open(&mut a, Connection::Claude, "");
     write_in(&mut a, "taslak");
     queue(&mut a, &["bir"]);
-    a.tab().chat.cwd = "/yok/böyle/bir/yer".into();
+    let missing = home.0.join("yok/böyle/bir/yer");
+    a.tab().chat.cwd = missing.clone();
     let mut a = again(a, &home);
     let id = a.current().id;
     let _ = a.update(Event::Homeless(vec![id]).into());
-    assert!(a.current().error.contains("/yok/böyle/bir/yer"));
+    assert!(
+        a.current()
+            .error
+            .contains(&crate::platform::tilde(&missing))
+    );
     assert!(a.current().chat.cwd.as_os_str().is_empty());
     // The disk may only be away for a while: the next start looks again.
     let mut a = again(a, &home);
-    assert_eq!(a.current().chat.cwd, PathBuf::from("/yok/böyle/bir/yer"));
+    assert_eq!(a.current().chat.cwd, missing);
     let id = a.current().id;
     let _ = a.update(Event::Homeless(vec![id]).into());
     let count = a.tabs.len();
@@ -338,7 +343,7 @@ fn a_chat_that_lost_its_folder_does_not_slip_into_the_last_project() {
     let home = Home::new("lost");
     let mut a = start(&home);
     write_in(&mut a, "taslak");
-    a.tab().chat.cwd = "/yok/böyle/bir/yer".into();
+    a.tab().chat.cwd = home.0.join("yok/böyle/bir/yer");
     let mut a = again(a, &home);
     let id = a.current().id;
     let mut prefs = a.prefs.clone();
@@ -546,6 +551,142 @@ fn chats_of_other_computers_wait_until_they_are_opened_again() {
     let mut a = again(a, &home);
     assert_eq!(there(&mut a, &space, "uzak"), "uzak taslak");
 }
+#[test]
+fn an_uploading_ssh_queue_row_keeps_its_files_until_the_host_claims_it() {
+    let (mut a, _) = App::new();
+    a.far("Ofis", "/srv/proje".into());
+    let t = a.tab();
+    t.chat.id = Some("uzak".into());
+    t.ssh.as_mut().unwrap().key = 7;
+    t.followups.queue.add("Dosya".into(), 3).unwrap();
+    let path = std::env::temp_dir().join("yükleniyor.png");
+    t.followups.insert_pictures(1, pictures::kept(vec![path]));
+    let before = words(t, None);
+    let _upload = a.dequeue();
+    let t = a.current();
+    assert!(
+        t.brings() && t.followups.saved_rows().is_empty(),
+        "{}",
+        t.error
+    );
+    assert_eq!(before.remote.len(), 1);
+    assert_eq!(words(t, None).remote, before.remote);
+}
+
+#[test]
+fn ssh_editor_and_main_draft_recover_independent_attachment_limits() {
+    let home = Home::new("ssh-queue-edit-limit");
+    let open = |a: &mut App| {
+        a.far("Ofis", "/srv/proje".into());
+        a.tab().chat.id = Some("uzak".into());
+        look(a);
+    };
+    let receive = |a: &mut App, text: &str| {
+        a.tab().followups.queue.add(text.into(), 1).unwrap();
+        let id = a.current().id;
+        a.keep.queue_read(id);
+        look(a);
+    };
+    let paths = |name: &str| {
+        (0..huddlemux_core::picture::MOST)
+            .map(|i| home.0.join(format!("{name}-{i}.png")))
+            .collect::<Vec<_>>()
+    };
+    let mut a = start(&home);
+    open(&mut a);
+    write_in(&mut a, "taslak");
+    queue(&mut a, &["soru"]);
+    let t = a.tab();
+    t.pictures = pictures::kept(paths("main"));
+    t.followups.editing = Some((1, Content::with_text("düzenleme")));
+    t.followups.edit_pictures = pictures::kept(paths("edit"));
+    let mut a = again(a, &home);
+    open(&mut a);
+    receive(&mut a, "soru");
+    let t = a.current();
+    assert_eq!(t.draft.text(), "taslak");
+    assert_eq!(pictures::paths(&t.pictures), paths("main"));
+    assert_eq!(t.followups.edit_text(), Some((1, "düzenleme".into())));
+    assert_eq!(pictures::paths(&t.followups.edit_pictures), paths("edit"));
+    assert!(t.followups.queue.paused && t.followups.pictures(1).is_empty());
+
+    let mut a = again(a, &home);
+    open(&mut a);
+    receive(&mut a, "değişti");
+    assert_eq!(pictures::paths(&a.current().pictures), paths("main"));
+    assert!(a.current().error.contains("yer yok"));
+    a.tab().pictures.clear();
+    let long = "z".repeat(crate::composer::MOST - 1);
+    a.tab().draft = Content::with_text(&long);
+    let mut a = again(a, &home);
+    open(&mut a);
+    receive(&mut a, "değişti");
+    assert_eq!(a.current().draft.text(), long);
+    assert!(a.current().pictures.is_empty());
+    assert!(a.current().error.contains("yer yok"));
+    a.tab().draft = Content::new();
+    let mut a = again(a, &home);
+    open(&mut a);
+    receive(&mut a, "değişti");
+    assert_eq!(pictures::paths(&a.current().pictures), paths("edit"));
+    assert_eq!(a.current().draft.text(), "düzenleme");
+}
+
+#[test]
+fn only_the_same_ssh_queue_row_recovers_files_and_changed_rows_return_to_the_draft() {
+    let home = Home::new("ssh-queue-pictures");
+    let mut a = start(&home);
+    let open = |a: &mut App, id: &str| {
+        a.far("Ofis", "/srv/proje".into());
+        a.tab().chat.id = Some(id.into());
+        look(a);
+    };
+    open(&mut a, "uzak");
+    write_in(&mut a, "taslak");
+    let rows = ["aynı", "düzenlendi", "başka tur", "silindi"];
+    queue(&mut a, &rows);
+    let file = |i: u64| home.0.join(format!("{i}.png"));
+    for i in 1..=4 {
+        a.tab()
+            .followups
+            .insert_pictures(i, pictures::kept(vec![file(i)]));
+    }
+    // Even a second restart before the host replies keeps the association.
+    let mut a = again(a, &home);
+    let receive = |a: &mut App| {
+        let id = a.current().id;
+        a.keep.queue_read(id);
+        look(a);
+    };
+    open(&mut a, "yanlış");
+    queue(&mut a, &rows);
+    receive(&mut a);
+    assert_eq!(a.current().followups.shots().count(), 0);
+    open(&mut a, "uzak");
+    assert_eq!(a.current().draft.text(), "taslak");
+    assert!(waiting(a.current()).is_empty());
+    let mut a = again(a, &home);
+    open(&mut a, "uzak");
+    let q = &mut a.tab().followups.queue;
+    q.admit("aynı".into(), 1).unwrap();
+    q.admit("yeni metin".into(), 1).unwrap();
+    q.admit("başka tur".into(), 2).unwrap();
+    receive(&mut a);
+    let t = a.current();
+    assert!(t.followups.queue.paused && t.followups.show && !t.followups.ready);
+    assert_eq!(waiting(t), ["aynı", "yeni metin", "başka tur"]);
+    assert_eq!(pictures::paths(t.followups.pictures(1)), [file(1)]);
+    assert_eq!(t.followups.shots().count(), 1);
+    assert_eq!(pictures::paths(&t.pictures), [file(2), file(3), file(4)]);
+    assert_eq!(
+        t.draft.text(),
+        "düzenlendi\n\nbaşka tur\n\nsilindi\n\ntaslak"
+    );
+    assert!(t.error.contains("Uzak sıra değişti"));
+    receive(&mut a);
+    assert_eq!(a.current().pictures.len(), 3);
+}
+
 #[test]
 fn a_message_that_another_computer_did_not_confirm_is_kept() {
     let (mut a, _) = App::new();

@@ -195,3 +195,21 @@ fn an_older_ortak_there_is_named_where_the_spending_would_stand() {
     link.features.push("ledger".into());
     assert!(!sees(&a, "sayamıyor"));
 }
+
+#[test]
+fn draft_impact_uses_only_unsent_text_and_the_active_context() {
+    use iced::widget::text_editor::Content;
+    let mut a = app();
+    assert!(a.draft_impact().is_none());
+    a.tab().state.capacity = Some(1000);
+    a.tab().state.context = Some(200);
+    a.tab().draft = Content::with_text(&"x".repeat(300));
+    let (title, _) = a.draft_impact().unwrap();
+    assert!(title.contains("75–150") && title.contains("%30"), "{title}");
+    a.tab().along = crate::along::sample("Yerel açıklama");
+    let (_, hint) = a.draft_impact().unwrap();
+    assert!(hint.contains("a.rs"));
+    assert!(!hint.contains("Yerel açıklama"));
+    a.tab().draft = Content::with_text("/tools");
+    assert!(a.draft_impact().is_none());
+}

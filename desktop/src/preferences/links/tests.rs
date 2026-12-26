@@ -169,13 +169,20 @@ fn nothing_technical_shows_until_a_program_is_opened() {
     // The places that were searched stay folded as well.
     at(&texts, "Bakılan yerler (4)");
     at(&texts, "Sistem yolunda (PATH)");
-    assert!(!texts.iter().any(|t| t == "/usr/bin/codex"));
+    let searched = |bin: &str| {
+        std::path::Path::new("/usr/bin")
+            .join(bin)
+            .display()
+            .to_string()
+    };
+    let codex = searched("codex");
+    assert!(!texts.contains(&codex));
     let _ = a.update(Msg::ProbePlaces);
-    at(&seen(&a), "/usr/bin/codex");
+    at(&seen(&a), &codex);
     // Another program opens with its own list folded.
     let _ = a.update(Msg::ProbeDetail(AGY));
     let texts = seen(&a);
-    assert!(!texts.iter().any(|t| t == "/usr/bin/agy"));
+    assert!(!texts.contains(&searched("agy")));
     at(&texts, "agy");
 }
 #[test]

@@ -138,6 +138,8 @@ pub(crate) struct Keep {
     marks: HashMap<u64, Mark>,
     /// Words of chats that are not open.
     shelf: Vec<Entry>,
+    /// A fresh remote queue arrived during this update.
+    queue_read: Option<u64>,
     /// Chats that came back and were not shown yet.
     asleep: HashSet<u64>,
     /// The archive was read, so their records can be found.
@@ -258,7 +260,7 @@ fn quiet(msg: &Msg) -> bool {
         Msg::Wire(w) => !matches!(w.value, Output::Done(..) | Output::Steering(_)),
         Msg::Ssh(event) => match event.as_ref() {
             Ui::Pulse => true,
-            Ui::Result(_, _, _, _, op, _) => !matches!(op, Op::Run | Op::Queue | Op::Steer),
+            Ui::Result(_, _, _, _, op, _) => !matches!(op, Op::Run | Op::Queue | Op::Steer(_)),
             _ => false,
         },
         Msg::Elsewhere(event) => event.quiet(),
@@ -318,12 +320,18 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
     let f = &t.followups;
     // The other computer keeps the messages that wait there.
     let rows = if t.ssh.is_none() { f.queue.rows() } else { &[] };
-    let queue = rows.iter().map(|e| Waiting {
-        text: match &f.editing {
-            Some((id, edit)) if *id == e.id && !edit.text().trim().is_empty() => edit.text(),
-            _ => e.text.clone(),
-        },
-        pictures: pictures::paths(f.pictures(e.id)),
+    let mut editing = f.edit_text().filter(|(_, text)| !text.trim().is_empty());
+    let queue = rows.iter().map(|e| {
+        // Recover a valid edit as a whole. An empty edit would be rejected,
+        // so keep the original attachment list together with its wording.
+        let (text, files) = match &editing {
+            Some((id, edit)) if *id == e.id => (edit, f.pictures_during_edit(e.id)),
+            _ => (&e.text, f.pictures(e.id)),
+        };
+        Waiting {
+            text: text.clone(),
+            pictures: pictures::paths(files),
+        }
     });
     let mut words = Words {
         pictures: pictures::paths(&t.pictures),
@@ -332,6 +340,32 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         carried: t.carry.is_some() || t.chat.fork.is_some(),
         ..Words::default()
     };
+    if let Some(target) = &t.ssh
+        && t.chat.id.is_some()
+    {
+        let queued = f.saved_rows().iter().map(|row| (row, f.pictures(row.id)));
+        for (row, shots) in target.uploading_row().into_iter().chain(queued) {
+            let pictures = pictures::paths(shots);
+            let edit = editing
+                .take_if(|(id, _)| *id == row.id)
+                .map(|(_, text)| Waiting {
+                    text,
+                    pictures: pictures::paths(&f.edit_pictures),
+                })
+                .filter(|draft| draft.text != row.text || draft.pictures != pictures);
+            if !pictures.is_empty() || edit.is_some() {
+                words.remote.push(file::Attached {
+                    id: row.id,
+                    turn: row.turn,
+                    edit,
+                    message: Waiting {
+                        text: row.text.clone(),
+                        pictures,
+                    },
+                });
+            }
+        }
+    }
     let text = t.draft.text();
     if !t.answering() && answer != Some(number(text.trim_end())) {
         words.text = text
@@ -342,11 +376,15 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         let pictures = pictures::paths(&held.message.pictures);
         words.pictures.splice(0..0, pictures);
     }
-    // The other computer has the message as it was before.
-    if let (Some(_), Some((id, edit))) = (&t.ssh, &f.editing) {
-        let (edit, row) = (edit.text(), f.queue.rows().iter().find(|e| e.id == *id));
-        if !edit.trim().is_empty() && row.is_none_or(|e| e.text.trim() != edit.trim()) {
-            words.text = crate::follow::before(&edit, &words.text)
+    // If no named queue owns this edit, recover what fits as an unsent
+    // draft. A normal SSH edit is kept separately above.
+    if let (Some(_), Some((id, edit))) = (&t.ssh, editing) {
+        let row = f.saved_rows().iter().find(|e| e.id == id);
+        if row.is_none_or(|e| e.text.trim() != edit.trim()) || f.edit_pictures != f.pictures(id) {
+            words.text = crate::follow::before(&edit, &words.text);
+            words
+                .pictures
+                .splice(0..0, pictures::paths(&f.edit_pictures));
         }
     }
     // It may never be read.
@@ -495,6 +533,25 @@ impl App {
     }
     /// From now on the log of the chat has the last message.
     fn reaches(&self, msg: &Msg) -> bool {
+        // SSH confirms delivery on a later poll, not the steer RPC itself.
+        if let Msg::Ssh(event) = msg
+            && let crate::ssh::Ui::Result(_, space, id, turn, Op::Poll, result) = event.as_ref()
+        {
+            let changed = match result {
+                Ok((_, v)) => {
+                    matches!(v["steering"].as_str(), Some("accepted" | "unknown"))
+                        || v["reply"]["active"] == false
+                }
+                Err(_) => true,
+            };
+            return changed
+                && self.tabs.iter().any(|t| {
+                    t.id == *id
+                        && t.turn == *turn
+                        && t.followups.direction.is_some()
+                        && t.ssh.as_ref().is_some_and(|s| s.space == *space)
+                });
+        }
         let Msg::Wire(w) = msg else {
             return false;
         };
@@ -517,9 +574,10 @@ impl App {
             self.pick_again(id, picks)
         }
         let back = self.give_back();
+        let files = self.restore_queue_files();
         #[cfg(target_os = "macos")]
         quit::tell(self.holds());
-        let mut tasks = vec![back, self.wake(), self.settle_wish()];
+        let mut tasks = vec![back, files, self.wake(), self.settle_wish()];
         if before.sized && self.keep.sized.is_none() && self.saves() {
             // The window has just opened. It may be too big for the screen.
             tasks.push(self.look_at_window())

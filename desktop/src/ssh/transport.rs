@@ -518,6 +518,40 @@ impl Channel for Pipe {
     type Input = Value;
     type Output = (u64, Value);
     fn exchange(&self, req: Value) -> Result<(u64, Value), String> {
+        self.round_trip(req)
+    }
+}
+
+impl Pipe {
+    /// Release our strong reference while a remote verification runs. Idle
+    /// follow and history polls only run when the link owns the pipe alone.
+    pub(crate) fn suite_request(self: Arc<Self>, mut req: Value) -> Result<(u64, Value), String> {
+        if req["op"] != "verify" {
+            return self.round_trip(req);
+        }
+        let project = req["project"].clone();
+        req["background"] = json!(true);
+        let first = self.round_trip(req)?;
+        let Some(check) = first.1["check"].as_str() else {
+            return Ok(first); // Legacy hosts return the completed result directly.
+        };
+        let weak = Arc::downgrade(&self);
+        drop(self);
+        loop {
+            let pipe = weak.upgrade().filter(|p| !p.closed()).ok_or(LOST)?;
+            let next =
+                pipe.round_trip(json!({"op":"verify_poll","project":project,"check":check}))?;
+            drop(pipe);
+            if next.1["pending"] != true {
+                return Ok(next);
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+}
+
+impl Pipe {
+    fn round_trip(&self, req: Value) -> Result<(u64, Value), String> {
         debug_assert!(OURS.iter().all(|key| req[key].is_null()), "{req}");
         let (tx, rx) = mpsc::sync_channel(1);
         self.queue
@@ -551,6 +585,36 @@ impl Channel for Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_long_check_does_not_hold_the_ssh_channel() {
+        let mut polls = 0;
+        let pipe = Pipe::to(move |v| {
+            assert_eq!(v["project"], "here");
+            match v["op"].as_str().unwrap() {
+                "verify" => {
+                    assert_eq!(v["background"], true);
+                    Ok(json!({"check":"ticket"}))
+                }
+                "verify_poll" => {
+                    assert_eq!(v["check"], "ticket");
+                    polls += 1;
+                    Ok(if polls == 1 {
+                        json!({"pending":true})
+                    } else {
+                        json!({"ok":true})
+                    })
+                }
+                _ => Err("unexpected".into()),
+            }
+        });
+        let (sequence, result) = pipe
+            .clone()
+            .suite_request(json!({"op":"verify","project":"here","command":"build"}))
+            .unwrap();
+        assert_eq!(sequence, 3);
+        assert_eq!(result["ok"], true);
+    }
+
     #[test]
     fn controlled_ssh_args() {
         let mut p = Profile {

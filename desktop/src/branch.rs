@@ -3,7 +3,7 @@
 //! its own session up to that point. Where it cannot, quotes go along (transfer.rs).
 use crate::{
     app::{App, Doc, Msg, Tab, blocking},
-    composer::queue::drawer,
+    composer::queue::{drawer, small_press},
     fit::fit,
     kit::{Look, press},
     pictures::Shot,
@@ -79,6 +79,7 @@ pub struct Point {
 pub(crate) struct Start {
     /// So many messages come before it.
     pub count: usize,
+    anew: bool,
     /// The message that is written anew.
     text: String,
     pictures: Vec<Shot>,
@@ -97,6 +98,10 @@ impl Start {
 #[derive(Clone, Copy)]
 pub(crate) struct Origin {
     tab: u64,
+    /// Configuration requests may run before the first actual message.
+    pub(crate) sent: bool,
+    /// This draft edits the original question.
+    anew: bool,
     /// A turn of the old chat after the point that has changed files.
     changed: Option<u64>,
 }
@@ -213,6 +218,7 @@ impl Tab {
         let taken = anew.then_some(d);
         let last = self.docs[i + 1..].iter().all(|d| !d.user);
         Start {
+            anew,
             instead: anew && last && self.spent(),
             count: self.kept(i, anew),
             text: taken.map_or(String::new(), |d| d.raw.clone()),
@@ -347,6 +353,7 @@ impl App {
     /// session, or quotes go with the first message.
     pub(crate) fn branch_into(&mut self, dir: PathBuf, whole: Option<Fork>) -> Task<Msg> {
         let start = Start {
+            anew: false,
             count: self.current().docs.len(),
             text: String::new(),
             pictures: Vec::new(),
@@ -404,10 +411,13 @@ impl App {
             ..Default::default()
         });
         (next.show_hud, next.wrap) = (old.show_hud, old.wrap);
-        next.origin = old.origin.filter(|_| instead).or(Some(Origin {
-            tab: old.id,
-            changed: old.changed_after(start.count),
-        }));
+        let origin = old.origin.filter(|_| instead);
+        next.origin = Some(Origin {
+            tab: origin.map_or(old.id, |o| o.tab),
+            sent: false,
+            anew: start.anew,
+            changed: origin.map_or_else(|| old.changed_after(start.count), |o| o.changed),
+        });
         // The first words are those of the old chat.
         next.named = !docs.is_empty();
         docs.into_iter().for_each(|d| next.add_doc(d));
@@ -471,17 +481,21 @@ impl App {
     /// Above the message box, until the first message is sent.
     pub(crate) fn branched(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
-        t.origin.as_ref().filter(|_| t.turn == 0)?;
+        let origin = t.origin.as_ref().filter(|origin| !origin.sent)?;
         let line = |sign, words, more: Option<El<'static>>| -> El<'static> {
             let words = fit(words).size(13.).color(c.fg).width(Fill);
             let line = row![glyph(sign, c.muted, 14.), words, more].spacing(8);
             line.align_y(Center).padding([4, 6]).into()
         };
-        let knows = t
-            .chat
-            .fork
-            .is_some()
-            .then(|| line("branch", KNOWS.to_owned(), None));
+        let attach = (origin.anew && self.no_pictures().is_none() && !t.makes())
+            .then(|| small_press("Fotoğraf veya dosya ekle…", Msg::Attach(false), c));
+        let knows = if t.chat.fork.is_some() {
+            Some(line("branch", KNOWS.to_owned(), attach))
+        } else if origin.anew {
+            Some(line("rename", EDIT.to_owned(), attach))
+        } else {
+            None
+        };
         let files = self.changed_there().map(|_| {
             let show = press(
                 "Değişiklikleri göster",

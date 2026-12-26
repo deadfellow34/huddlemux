@@ -140,6 +140,34 @@ fn the_message_follows_its_files() {
 }
 
 #[test]
+fn an_edited_ssh_message_uploads_the_new_picture_to_the_same_project() {
+    let f = Folder::new("edit-sent");
+    let (mut a, asked) = app(u64::MAX);
+    let old = a.current().id;
+    a.tab()
+        .add_doc(crate::app::Doc::new(true, "Buna bak".into()));
+    let _ = a.update(crate::branch::Act::From(0, true).into());
+    let tab = a.current().id;
+    assert_ne!(tab, old);
+    assert!(a.current().ssh.is_some());
+    let task = a.update(crate::pictures::Act::Picked(tab, vec![f.picture("yeni.png")]).into());
+    done(&mut a, task);
+    assert_eq!(names(&a), ["yeni.png"]);
+    let task = a.update(Msg::Send);
+    done(&mut a, task);
+
+    let asked = asked.lock().unwrap();
+    let files = of(&asked, "file");
+    assert_eq!(files[0]["name"], "yeni.png");
+    assert_eq!(files[0]["project"], "proje");
+    let sent = of(&asked, "send");
+    assert_eq!(sent[0]["text"], "Buna bak");
+    assert_eq!(sent[0]["files"], json!([format!("{:024}", 1)]));
+    let first = a.tabs.iter().find(|t| t.id == old).unwrap();
+    assert!(first.docs[0].pictures.is_empty());
+}
+
+#[test]
 fn what_does_not_get_there_stays_in_the_box() {
     let f = Folder::new("fails");
     let (mut a, asked) = app(FIRST as u64);
@@ -303,21 +331,21 @@ fn a_message_that_cannot_go_after_its_files_comes_back() {
 }
 
 #[test]
-fn a_file_that_comes_after_enter_is_for_the_next_message() {
+fn enter_waits_for_a_drop_before_uploading_the_ssh_message() {
     let f = Folder::new("late");
     let (mut a, _asked) = app(u64::MAX);
     drop_in(&mut a, &[f.file("a.pdf", b"a")]);
-    // It is still looked at while the message leaves.
     let late = a.update(Msg::Dropped(vec![f.file("b.pdf", b"b")]));
     write(&mut a, "Bak");
     let task = a.update(Msg::Send);
-    done(&mut a, late);
-    assert_eq!(names(&a), ["a.pdf", "b.pdf"]);
     done(&mut a, task);
+    assert!(!a.current().busy && !a.current().makes());
+    assert_eq!(names(&a), ["a.pdf"]);
+    done(&mut a, late);
     assert!(a.current().busy);
     let sent = a.current().docs.iter().find(|d| d.user).unwrap();
-    assert_eq!(sent.pictures.len(), 1);
-    assert_eq!(names(&a), ["b.pdf"]);
+    assert_eq!(sent.pictures.len(), 2);
+    assert!(names(&a).is_empty());
 }
 
 #[test]

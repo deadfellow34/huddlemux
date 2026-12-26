@@ -479,6 +479,27 @@ fn an_edit_that_is_open_counts_and_an_empty_one_does_not() {
     assert_eq!(edit("  "), ["bir".into(), "iki".into()]);
 }
 #[test]
+fn a_photo_only_queue_edit_recovers_its_caption_instead_of_the_erased_text() {
+    let (mut a, _) = App::new();
+    queue(&mut a, &["eski talimat"]);
+    let path = std::env::temp_dir().join("resim.png");
+    let f = &mut a.tab().followups;
+    f.editing = Some((1, Content::new()));
+    f.edit_pictures = pictures::kept(vec![path.clone()]);
+    let caption = pictures::caption(&f.edit_pictures);
+    let saved = words(a.current(), None);
+    assert_eq!(saved.queue[0].text, caption);
+    assert_eq!(saved.queue[0].pictures, [path]);
+    let f = &mut a.tab().followups;
+    let original = std::env::temp_dir().join("original.png");
+    f.insert_pictures(1, pictures::kept(vec![original.clone()]));
+    f.edit_pictures.clear();
+    let saved = words(a.current(), None);
+    assert_eq!(saved.queue[0].text, "eski talimat");
+    assert_eq!(saved.queue[0].pictures, [original]);
+}
+
+#[test]
 fn the_switch_takes_everything_away_and_starts_again() {
     let home = Home::new("switch");
     let mut a = start(&home);
@@ -631,4 +652,31 @@ fn a_message_with_an_earlier_chat_that_came_back_is_kept_once() {
     let t = a.current();
     assert_eq!(t.draft.text().trim_end(), "Bak");
     assert!(waiting(t).is_empty() && !t.along.is_empty());
+}
+
+#[test]
+fn a_late_ssh_receipt_updates_the_recovery_draft_once() {
+    let (mut a, _) = App::new();
+    a.far("Ofis", "/srv/proje".into());
+    let t = a.tab();
+    t.on_way("İlet".into(), None);
+    let (id, turn, space) = (t.id, t.turn, t.ssh.as_ref().unwrap().space.clone());
+    let poll = |turn, status: &str| {
+        let reply = serde_json::json!({"steering":status,"reply":{"active":true}});
+        Msg::Ssh(Arc::new(Ui::Result(
+            0,
+            space.clone(),
+            id,
+            turn,
+            Op::Poll,
+            Ok((1, reply)),
+        )))
+    };
+    assert!(!a.keep_watch(&poll(turn, "")).touched);
+    assert!(!a.keep_watch(&poll(turn + 1, "accepted")).touched);
+    assert!(a.keep_watch(&poll(turn, "accepted")).touched);
+    assert!(a.keep_watch(&poll(turn, "unknown")).touched);
+    let text = a.tab().followups.direction.take().unwrap();
+    a.tab().steered(text);
+    assert!(!a.keep_watch(&poll(turn, "accepted")).touched);
 }

@@ -268,7 +268,8 @@ impl std::fmt::Debug for Ui {
 pub enum Op {
     RefreshJobs,
     Queue,
-    Steer,
+    /// Serial expected in the poll after the host accepts this direction.
+    Steer(u64),
     Mode,
     Work(bool),
     Release,
@@ -332,6 +333,8 @@ pub struct State {
     granted: HashSet<String>,
     /// Automatic reconnect attempts and last try timestamp per SSH space.
     pub(crate) auto_retries: HashMap<String, (u8, Instant)>,
+    /// An explicit disconnect takes precedence over automatic recovery for every tab.
+    disconnected: HashSet<String>,
     pub(crate) folders: folders::Folders,
     install: install::Install,
     fetching: Option<fetch::Fetching>,
@@ -339,6 +342,8 @@ pub struct State {
     pub links: HashMap<String, Link>,
     generation: u64,
     save: u64,
+    /// Cached sorted SSH sidebar shelves to avoid rebuilding 500+ rows at 60fps.
+    shelf_cache: std::cell::RefCell<Option<(u64, list::Shelves)>>,
 }
 pub struct Link {
     /// The host sends whole requests and takes more than a yes or no.
@@ -377,6 +382,8 @@ pub struct Link {
 pub struct Target {
     pub queue_version: String,
     pub steer_serial: u64,
+    /// Acknowledged while a queue change may still be in flight.
+    pub(super) accepted_entry: Option<u64>,
     pub claim: Option<u64>,
     pub(crate) bringing: Option<files::Bringing>,
     /// The files that are there for the message that goes now.
@@ -423,6 +430,8 @@ pub struct Target {
     pub(crate) frees: bool,
     /// Remote file stamp (`len:mtime`) of the page currently displayed from cache.
     pub(super) cached_stamp: String,
+    pub(super) cache_look: Option<steps::Look>,
+    pub(super) cache_pending: bool,
 }
 impl State {
     /// Closes the form of a computer that was opened to be changed.
@@ -491,6 +500,14 @@ impl State {
             self.error.clear()
         }
     }
+    fn stop_reconnecting(&mut self, id: &str) {
+        self.disconnected.insert(id.to_owned());
+        self.auto_retries.remove(id);
+        if self.form.id() == id && (self.testing || self.candidate.is_some()) {
+            self.abort();
+        }
+    }
+
     pub(crate) fn abort(&mut self) {
         self.generation += 1;
         self.testing = false;
@@ -700,6 +717,7 @@ impl App {
             Ui::Doubt(id) => state.doubt = id,
             Ui::Forget(p) => {
                 state.doubt = None;
+                state.stop_reconnecting(&p.id());
                 for l in state.links.values().filter(|v| v.profile.id() == p.id()) {
                     l.pipe.close()
                 }
@@ -709,6 +727,7 @@ impl App {
                 return Task::batch(self.ssh_put(Edit::Forget(p.id())));
             }
             Ui::Disconnect(id) => {
+                state.stop_reconnecting(&id);
                 for link in state.links.values().filter(|l| l.profile.id() == id) {
                     link.pipe.close()
                 }
@@ -861,6 +880,7 @@ impl App {
                 }
                 let save = Task::batch([save, self.ssh_leave(&space)]);
                 let state = &mut self.ssh;
+                state.disconnected.remove(&profile.id());
                 state.auto_retries.remove(&profile.id());
                 let rows = items(&data["list"]["sessions"]).to_vec();
                 state.links.insert(
@@ -917,11 +937,9 @@ impl App {
                             Some(&space),
                             self.tabs[i].chat.model.as_deref(),
                         );
-                        if let Some(opts) = opts
-                            && self.tabs[i].options.model.items.is_empty()
-                            && self.tabs[i].options.effort.items.is_empty()
-                        {
-                            self.tabs[i].options = opts;
+                        self.tabs[i].options_ready = false;
+                        if self.tabs[i].chat.connection.profile().is_some() {
+                            self.tabs[i].options = opts.unwrap_or_default();
                         }
                     }
                 }

@@ -58,8 +58,7 @@ impl Look {
             self.0 = Some(Index::new()?)
         }
         let index = self.0.as_mut().expect("just made");
-        index.preview();
-        let lively = index.written_to();
+        let lively = index.scan_with_activity(false);
         let roots: Vec<_> = roots.into_iter().filter(Root::valid).collect();
         Ok(encode(
             index,

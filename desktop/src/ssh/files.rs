@@ -154,6 +154,13 @@ fn carry(pipe: &Pipe, root: &str, paths: &[PathBuf], way: &Way) -> Result<Vec<St
 }
 
 impl Target {
+    /// While local files are in flight the host still owns this queue row.
+    pub(crate) fn uploading_row(
+        &self,
+    ) -> Option<(&huddlemux_core::queue::Entry, &[crate::pictures::Shot])> {
+        let b = self.bringing.as_ref()?;
+        Some((b.queued.as_ref()?, &b.message.pictures))
+    }
     /// Marks the upload in flight as belonging to a dequeued message.
     pub(crate) fn bring_entry(&mut self, entry: huddlemux_core::queue::Entry) {
         if let Some(b) = &mut self.bringing {
@@ -183,7 +190,7 @@ impl Tab {
         self.occupied() || self.ssh.as_ref().is_some_and(Target::asks)
     }
     /// The chat itself takes no message now.
-    pub(super) fn occupied(&self) -> bool {
+    pub(crate) fn occupied(&self) -> bool {
         let asked = self.loading || self.followups.pending.is_some();
         asked || self.busy || self.waiting() || self.transfer.is_some()
     }

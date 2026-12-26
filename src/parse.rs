@@ -321,11 +321,11 @@ pub(crate) fn antigravity_call(row: &Value<'_>, at: i64, default_model: &str) ->
 
 /// Reads all model calls, latest model name, and latest timestamp from an Antigravity
 /// on-disk `transcript.jsonl`.
-pub(crate) fn antigravity_calls(path: &Path) -> (Vec<Call>, String, i64) {
+pub(crate) fn antigravity_calls(path: &Path) -> io::Result<(Vec<Call>, String, i64)> {
     let mut calls = Vec::new();
     let mut model = String::new();
     let mut last = 0i64;
-    let _ = lines(path, |_, line| {
+    lines(path, |_, line| {
         if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
             return;
         }
@@ -342,8 +342,8 @@ pub(crate) fn antigravity_calls(path: &Path) -> (Vec<Call>, String, i64) {
             }
             calls.push(call);
         }
-    });
-    (calls, model, last)
+    })?;
+    Ok((calls, model, last))
 }
 
 /// Finds the calls to the model in the rows of a log that is read as it grows.

@@ -59,6 +59,8 @@ pub enum Tone {
 pub struct Line {
     pub tone: Tone,
     pub label: String,
+    /// Provider status, retained on hover during a word rotation.
+    pub original: Option<String>,
     pub detail: String,
     pub meta: String,
     pub quiet: Option<String>,
@@ -157,7 +159,11 @@ fn chars(s: &str) -> usize {
 /// Cut the step detail first, then drop effort, then tokens. Elapsed time and
 /// the quiet warning always stay; the container clips as a last resort.
 fn fit(detail: &str, parts: &[String], fixed: usize, budget: usize) -> (String, String) {
-    let width = |parts: &[String]| fixed + chars(&parts.join(SEP));
+    let width = |parts: &[String]| {
+        fixed
+            + parts.iter().map(|s| chars(s)).sum::<usize>()
+            + parts.len().saturating_sub(1) * chars(SEP)
+    };
     let room = budget.saturating_sub(width(parts) + GAP_CHARS);
     if !detail.is_empty() && chars(detail) <= room {
         return (detail.to_owned(), parts.join(SEP));
@@ -200,9 +206,44 @@ pub fn compose(f: &Facts, budget: usize) -> Line {
     Line {
         tone,
         label,
+        original: None,
         detail,
         meta,
         quiet,
+    }
+}
+
+impl Line {
+    fn rotate(
+        &mut self,
+        words: crate::lang::waiting::Style,
+        seed: u64,
+        seconds: u64,
+        budget: usize,
+    ) {
+        if seconds < 2
+            || self.quiet.is_some()
+            || self.tone != Tone::Live
+            || !self.detail.is_empty()
+            || !matches!(
+                self.label.trim_end_matches('…'),
+                "Düşünüyor"
+                    | "Yanıt bekleniyor"
+                    | "Yanıt hazırlanıyor"
+                    | "Thinking"
+                    | "Waiting for the answer"
+                    | "Preparing the answer"
+            )
+        {
+            return;
+        }
+        let Some(label) = words.word(seed, (seconds - 2) / 4) else {
+            return;
+        };
+        // Keep every part of the real status visible, even in a narrow split.
+        if CHROME_CHARS + chars(&label) + META_WRAP + chars(&self.meta) <= budget {
+            self.original = Some(std::mem::replace(&mut self.label, label));
+        }
     }
 }
 
@@ -247,7 +288,20 @@ impl App {
                 .map_or(0, |base| t.state.stats.tokens.output.saturating_sub(base)),
             effort,
         };
-        Some(compose(&facts, budget(self.chat_width())))
+        let budget = budget(self.chat_width());
+        let mut line = compose(&facts, budget);
+        if p.motion && summary {
+            use std::hash::BuildHasher;
+            static RANDOM: std::sync::LazyLock<std::hash::RandomState> =
+                std::sync::LazyLock::new(std::hash::RandomState::new);
+            line.rotate(
+                p.waiting_words,
+                RANDOM.hash_one((a.start, a.id)),
+                facts.seconds,
+                budget,
+            );
+        }
+        Some(line)
     }
 }
 
@@ -270,16 +324,28 @@ pub fn view<'a>(l: Line, provider: Provider, c: Ink) -> El<'a> {
             .color(color)
             .wrapping(text::Wrapping::None)
     };
-    let body = row![
-        sign,
-        word(
+    let label: El<'a> = match l.original {
+        Some(original) => crate::kit::tip(
+            crate::lang::own(l.label)
+                .size(TEXT_SIZE)
+                .color(c.fg)
+                .wrapping(text::Wrapping::None),
+            original,
+            iced::widget::tooltip::Position::Top,
+        ),
+        None => word(
             l.label,
             if l.tone == Tone::Approval {
                 c.gold
             } else {
                 c.fg
-            }
-        ),
+            },
+        )
+        .into(),
+    };
+    let body = row![
+        sign,
+        label,
         (!l.detail.is_empty()).then(|| word(l.detail, c.muted)),
         word(format!("({})", l.meta), c.muted),
         l.quiet.map(|q| word(format!("· {q}"), c.gold)),
@@ -307,6 +373,35 @@ mod tests {
             tokens: 2400,
             effort: "high",
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn waiting_words_do_not_hide_actions_warnings_or_counters() {
+        use crate::lang::waiting::Style;
+        let mut f = running();
+        f.stage = Some("Düşünüyor");
+        f.detail = "";
+        let show = |f: &Facts, s, secs, limit| {
+            let mut line = compose(f, 120);
+            line.rotate(s, 24, secs, limit);
+            line
+        };
+        let old = compose(&f, 120);
+        let normal = show(&f, Style::Turkish, 2, 120);
+        assert_eq!(normal.original.as_ref(), Some(&old.label));
+        assert_eq!(normal.meta, old.meta);
+        assert_eq!(normal, show(&f, Style::Turkish, 5, 120));
+        assert_ne!(normal, show(&f, Style::Turkish, 6, 120));
+        assert_eq!(old, show(&f, Style::Mixed, 1, 120));
+        assert_eq!(old, show(&f, Style::Classic, 6, 120));
+        assert_eq!(old, show(&f, Style::Mixed, 6, 12));
+        f.silent = Some(QUIET_AFTER);
+        assert_eq!(compose(&f, 120), show(&f, Style::Mixed, 44, 120));
+        f.silent = None;
+        for stage in ["Komut çalışıyor", "İzin bekleniyor", "Yanıt yazılıyor"] {
+            f.stage = Some(stage);
+            assert_eq!(compose(&f, 120), show(&f, Style::Mixed, 6, 120));
         }
     }
 

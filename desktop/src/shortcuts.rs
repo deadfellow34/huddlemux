@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn the_readme_lists_every_shortcut() {
-        let readme = include_str!("../../README.md");
+        let readme = include_str!("../../SHORTCUTS.md");
         for s in all() {
             let combo = s.combo.replace("Mod", "Ctrl/Cmd").replace(' ', "+");
             let row = format!("| {combo} | {} |", s.title);

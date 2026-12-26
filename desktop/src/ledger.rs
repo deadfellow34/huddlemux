@@ -34,6 +34,7 @@ const SENT: i64 = 90;
 #[derive(Clone, Debug)]
 pub enum Act {
     Pulse,
+    Seek(u64, i64),
     /// The log of a chat was read, for the tab with this number.
     Told(u64, String, Option<Box<Ledger>>),
 }
@@ -52,6 +53,7 @@ pub struct Spent {
 #[derive(Default)]
 pub struct Book {
     pub(crate) told: Option<Box<Ledger>>,
+    seek: Option<(i64, usize)>,
     /// The chat that it is about, whether an answer was written, and how many messages
     /// there were when that was looked at last.
     seen: Option<(String, bool, usize)>,
@@ -60,6 +62,27 @@ pub struct Book {
     waits: bool,
     /// What a chat without a log had used when its answer began.
     base: Option<Stats>,
+}
+
+/// Match the question by time, never its index within the loaded page.
+/// A tie is safer to leave unresolved than to navigate to a different request.
+pub(crate) fn hotspot_doc(docs: &[Doc], at: i64) -> Option<&Doc> {
+    let mut best = None;
+    let mut distance = u64::MAX;
+    for doc in docs.iter().filter(|d| d.asked()) {
+        let Some(when) = doc.at else { continue };
+        let delta = when.abs_diff(at);
+        if delta > NEAR as u64 && !(doc.sent_here() && delta <= SENT as u64) {
+            continue;
+        }
+        if delta < distance {
+            best = Some(doc);
+            distance = delta;
+        } else if delta == distance {
+            best = None;
+        }
+    }
+    best
 }
 
 /// Adds what was used on top.
@@ -208,6 +231,11 @@ impl Tab {
 }
 impl App {
     pub(crate) fn ledger_act(&mut self, act: Act) -> Task<Msg> {
+        if let Act::Seek(tab, at) = act
+            && self.current().id == tab
+        {
+            self.tab().book.seek = Some((at, usize::MAX));
+        }
         if let Act::Told(id, chat, told) = act
             && let Some(t) = self.tabs.iter_mut().find(|t| t.id == id)
             && t.chat.id.as_deref() == Some(&*chat)
@@ -216,6 +244,37 @@ impl App {
             t.book_told(told, whole)
         }
         Task::none()
+    }
+    fn seek_hotspot(&mut self) -> Task<Msg> {
+        let t = self.current();
+        let Some((at, previous)) = t.book.seek else {
+            return Task::none();
+        };
+        if t.loading {
+            return Task::none();
+        }
+        if let Some(doc) = hotspot_doc(&t.docs, at) {
+            let go = crate::walk::Act::To(t.id, doc.key);
+            self.tab().book.seek = None;
+            return self.walk(go);
+        }
+        let count = t.docs.len();
+        if !t.busy
+            && t.end.is_some()
+            && count != previous
+            && t.docs
+                .iter()
+                .filter(|d| d.asked())
+                .find_map(|d| d.at)
+                .is_none_or(|first| first > at)
+        {
+            self.tab().book.seek = Some((at, count));
+            return self.load(false);
+        }
+        self.tab().book.seek = None;
+        self.toast(crate::toast::Toast::error(
+            "Bu turun mesajı kesin olarak eşleştirilemedi.",
+        ))
     }
     fn book_shown(&self) -> bool {
         self.page == Page::Chat && self.panel_shows(panel::Tab::Details)
@@ -229,10 +288,13 @@ impl App {
         let seen = self.book_shown() || watched.contains(&own);
         watched.retain(|id| *id != own);
         self.tab().turns_page(seen);
-        let mut tasks = vec![match self.current().ssh {
-            Some(_) => self.ssh_ledger(),
-            None => self.reads_book(self.active),
-        }];
+        let mut tasks = vec![
+            self.seek_hotspot(),
+            match self.current().ssh {
+                Some(_) => self.ssh_ledger(),
+                None => self.reads_book(self.active),
+            },
+        ];
         for id in watched {
             let there = |t: &Tab| t.id == id && t.ssh.is_none();
             if let Some(at) = self.tabs.iter().position(there) {
@@ -291,6 +353,7 @@ impl App {
                 tools: tools.map(|(name, n)| (name.to_owned(), n)).into(),
                 agents: 26,
                 seconds: 140_137,
+                skipped_turns: 0,
                 turns: Vec::new(),
                 whole: true,
             })),

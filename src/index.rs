@@ -1,7 +1,8 @@
+mod auxiliary;
 use crate::{
     archive::follow::{End, SILENCE},
-    cache, json,
-    model::{Log, Provider, Tokens, title},
+    cache,
+    model::{Log, Provider, Tokens},
     parse,
     quota::{self, Quota},
     time,
@@ -170,6 +171,7 @@ pub struct Index {
     data: HashMap<PathBuf, (Stamp, Log)>,
     direct: HashMap<PathBuf, (Stamp, Log)>,
     local: Vec<Log>,
+    aux: auxiliary::Auxiliary,
     preview_only: bool,
     pub own: PathBuf,
     titles: HashMap<String, String>,
@@ -195,6 +197,7 @@ impl Index {
             data: HashMap::new(),
             direct: HashMap::new(),
             local: Vec::new(),
+            aux: Default::default(),
             preview_only: false,
             own: crate::system::own()?,
             titles: HashMap::new(),
@@ -214,6 +217,7 @@ impl Index {
             data: HashMap::new(),
             direct: HashMap::new(),
             local: logs,
+            aux: Default::default(),
             preview_only: false,
             own: PathBuf::new(),
             titles: HashMap::new(),
@@ -317,19 +321,7 @@ impl Index {
     pub fn pulse(&mut self) -> Pulse {
         let mut files = self.logs().0;
         files.retain(|f| f.parent.is_none());
-        let mut lively_files = self.antigravity_files();
-        let (lively, new) = if lively_files.is_empty() {
-            self.lively(&files)
-        } else {
-            lively_files.extend(files.iter().map(|f| FileInfo {
-                path: f.path.clone(),
-                provider: f.provider,
-                stamp: f.stamp,
-                parent: f.parent.clone(),
-                cached: None,
-            }));
-            self.lively(&lively_files)
-        };
+        let (lively, new) = self.recent(&files);
         Pulse {
             lively: new.then_some(lively),
             grown: self.grew(files),
@@ -337,9 +329,35 @@ impl Index {
     }
     /// The listed chats that were written to in the last half hour.
     pub fn written_to(&mut self) -> Vec<Lively> {
-        let mut files = self.logs().0;
-        files.extend(self.antigravity_files());
-        self.lively(&files).0
+        self.recent(&self.logs().0).0
+    }
+    /// Scan and report activity from the same filesystem snapshot. A later
+    /// pulse still walks the tree independently to discover external writes.
+    pub fn scan_with_activity(&mut self, full: bool) -> Vec<Lively> {
+        self.scan(!full);
+        let logs = self.data.iter().filter_map(|(path, (stamp, log))| {
+            let p = log.connection.provider();
+            log.parent.is_none().then_some((path.as_path(), p, *stamp))
+        });
+        let local = self.antigravity_files();
+        let agy = local
+            .iter()
+            .map(|f| (f.path.as_path(), f.provider, f.stamp));
+        Self::lively(&mut self.ends, logs.chain(agy)).0
+    }
+    fn recent(&mut self, files: &[FileInfo]) -> (Vec<Lively>, bool) {
+        let logs = files.iter().filter(|f| {
+            f.parent.is_none()
+                && self
+                    .data
+                    .get(&f.path)
+                    .is_some_and(|(_, log)| log.parent.is_none())
+        });
+        let local = self.antigravity_files();
+        let all = logs
+            .chain(&local)
+            .map(|f| (f.path.as_path(), f.provider, f.stamp));
+        Self::lively(&mut self.ends, all)
     }
     /// On-disk transcripts of Antigravity chats in the local registry.
     fn antigravity_files(&self) -> Vec<FileInfo> {
@@ -380,42 +398,40 @@ impl Index {
     }
     /// The same with a word on whether something is new about them. It costs the
     /// end of each log that has grown.
-    fn lively(&mut self, files: &[FileInfo]) -> (Vec<Lively>, bool) {
+    fn lively<'a>(
+        previous: &mut HashMap<PathBuf, (Stamp, End)>,
+        files: impl Iterator<Item = (&'a Path, Provider, Stamp)>,
+    ) -> (Vec<Lively>, bool) {
         let since = time::now() - SILENCE;
         let mut ends = HashMap::new();
         let mut new = false;
         let mut all = Vec::new();
-        let listed = |f: &&FileInfo| {
-            f.parent.is_none()
-                && (self.data.contains_key(&f.path)
-                    || f.provider == Provider::Acp(crate::connection::Profile::Antigravity))
-        };
-        for f in files.iter().filter(listed) {
-            let last = time::seconds(f.stamp.modified);
+        for (path, provider, stamp) in files {
+            let last = time::seconds(stamp.modified);
             if last < since {
                 continue;
             }
-            let before = self.ends.get(&f.path).copied();
+            let before = previous.get(path).copied();
             let end = match before {
-                Some((stamp, end)) if stamp == f.stamp => end,
+                Some((old, end)) if old == stamp => end,
                 _ => {
                     let known = before.map(|(stamp, end)| (stamp.len, end));
-                    let known = known.filter(|(len, _)| *len <= f.stamp.len);
-                    let end = End::of(&f.path, f.provider, known).unwrap_or_default();
+                    let known = known.filter(|(len, _)| *len <= stamp.len);
+                    let end = End::of(path, provider, known).unwrap_or_default();
                     // A chat that goes on says so once.
                     new |= !(end.runs && before.is_some_and(|(_, old)| old == end));
                     end
                 }
             };
-            ends.insert(f.path.clone(), (f.stamp, end));
+            ends.insert(path.to_owned(), (stamp, end));
             all.push(Lively {
-                path: f.path.clone(),
+                path: path.to_owned(),
                 last,
                 end,
             })
         }
-        new |= self.ends.keys().any(|path| !ends.contains_key(path));
-        self.ends = ends;
+        new |= previous.keys().any(|path| !ends.contains_key(path));
+        *previous = ends;
         (all, new)
     }
     /// Whether a scan would find something new.
@@ -467,46 +483,7 @@ impl Index {
                 }
             });
         self.errors = 0;
-        self.local = match crate::registry::read(&self.own) {
-            Ok(v) => v
-                .into_iter()
-                .map(|e| {
-                    let mut log = e.log();
-                    if log.connection
-                        == crate::connection::Connection::LocalAcp(
-                            crate::connection::Profile::Antigravity,
-                        )
-                        && let crate::connection::Source::Remote(remote) = &log.source
-                        && let Some(path) = crate::chat::antigravity_transcript(remote)
-                    {
-                        if preview {
-                            if let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) {
-                                let at = time::seconds(modified);
-                                if at > log.last {
-                                    log.last = at;
-                                }
-                            }
-                        } else {
-                            let (calls, model, last) = parse::antigravity_calls(&path);
-                            if !calls.is_empty() {
-                                log.calls = calls;
-                                if !model.is_empty() {
-                                    log.model = model;
-                                }
-                                if last > log.last {
-                                    log.last = last;
-                                }
-                            }
-                        }
-                    }
-                    log
-                })
-                .collect(),
-            Err(_) => {
-                self.errors += 1;
-                Vec::new()
-            }
-        };
+        self.scan_registry(preview);
         let (mut files, errors) = self.logs();
         self.errors += errors;
         let paths: HashSet<_> = files.iter().map(|f| f.path.as_path()).collect();
@@ -538,8 +515,8 @@ impl Index {
         files.sort_unstable_by_key(|f| std::cmp::Reverse(f.stamp.len));
         if !files.is_empty() {
             let n = thread::available_parallelism()
-                .map_or(2, usize::from)
-                .min(if preview { 2 } else { 6 })
+                .map_or(4, usize::from)
+                .min(if preview { 4 } else { 8 })
                 .min(files.len());
             thread::scope(|scope| {
                 let mut batches = Vec::new();
@@ -630,21 +607,7 @@ impl Index {
             }
         }
         self.direct = current;
-        self.titles.clear();
-        let index = self.codex.join("session_index.jsonl");
-        if index.is_file()
-            && parse::lines(&index, |_, line| {
-                if let Some(v) = json::parse(line) {
-                    let name = title(v["thread_name"].text());
-                    if !name.is_empty() {
-                        self.titles.insert(v["id"].text().to_string(), name);
-                    }
-                }
-            })
-            .is_err()
-        {
-            self.errors += 1
-        }
+        self.scan_titles();
         self.claude_limits = quota::load_claude();
     }
 
@@ -664,7 +627,7 @@ impl Index {
             ..Report::default()
         };
         let mut roots = HashMap::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         let query = fold(&filter.search);
         let since = time::since(now, days);
         let month = time::since(now, 30);
@@ -730,12 +693,24 @@ impl Index {
             {
                 s.agents += 1;
             }
+            // Antigravity step numbers restart at zero in each transcript.
+            // Keep the global identity for copied Claude/Codex history.
+            let session_key = match p {
+                Provider::Acp(crate::connection::Profile::Antigravity) => Some(match &log.source {
+                    crate::connection::Source::Remote(id) if !id.is_empty() => id.as_str(),
+                    _ => log.id.as_str(),
+                }),
+                _ => None,
+            };
+            // A call ID is stored once as a u64. Keep its namespace on the
+            // whole set rather than repeating the provider and ID on every row.
+            let seen = seen.entry((p, session_key)).or_insert_with(HashSet::new);
             for call in log.calls.iter().rev() {
                 if filter.model.as_ref().is_some_and(|m| m != &call.model) {
                     continue;
                 }
                 if let Some(key) = &call.key
-                    && !seen.insert((p, *key))
+                    && !seen.insert(*key)
                 {
                     continue;
                 }

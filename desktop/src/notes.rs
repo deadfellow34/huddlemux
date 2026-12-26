@@ -56,6 +56,13 @@ impl PartialEq for Notes {
     }
 }
 
+impl Notes {
+    /// Monotonic revision counter incremented whenever a note changes locally.
+    pub(crate) fn revision(&self) -> u64 {
+        self.turn
+    }
+}
+
 /// The name of a chat in the notes; None before its first answer.
 pub fn key(chat: &Chat) -> Option<String> {
     Some(key_of(chat.connection, chat.id.as_ref()?))

@@ -4,7 +4,7 @@ use crate::lang::text;
 use crate::{
     app::{App, Msg},
     fit::fit,
-    follow::Action,
+    follow::{Action, Attachment, State},
     kit::{Look, SCROLL_LANE, press, scroll, sends, writing},
     layer::focusable,
     navigation::small_tool,
@@ -40,9 +40,14 @@ pub(crate) fn small_press<'a>(words: &'static str, msg: Msg, c: Ink) -> El<'a> {
     focusable(face.into(), msg)
 }
 /// What stands at the end of a message that the assistant has not read yet.
-fn on_way<'a>(c: Ink) -> El<'a> {
-    // Ends where the sign of a tool ends.
-    container(small("Yanıta iletiliyor", c.muted))
+fn on_way<'a>(f: &State, c: Ink) -> El<'a> {
+    let seconds = f.sent_at.map_or(0, |at| at.elapsed().as_secs());
+    let status = if seconds < 2 {
+        "Yanıta iletiliyor".to_owned()
+    } else {
+        format!("Kabul bekleniyor · {seconds} sn")
+    };
+    container(small(status, c.muted))
         .padding(Padding::ZERO.right(8))
         .into()
 }
@@ -90,7 +95,7 @@ impl App {
         let rows = f.queue.rows();
         let sent = f.sent().map(|text| {
             let sign = container(glyph("push", c.muted, 14.)).width(14);
-            let line = row![sign, line(text, c), on_way(c)].spacing(8);
+            let line = row![sign, line(text, c), on_way(f, c)].spacing(8);
             line.align_y(Center)
                 .height(ROW)
                 .padding(Padding::ZERO.left(8))
@@ -99,7 +104,7 @@ impl App {
             return sent.map(|line| drawer(line, c));
         }
         let remote = t.ssh.is_some();
-        let steers = t.steers();
+        let steers = t.accepts_directions();
         let count = if rows.len() == 1 {
             "Sırada 1 mesaj".to_owned()
         } else {
@@ -157,21 +162,49 @@ impl App {
         if let Some((_, draft)) = &f.editing {
             body = body.push(self.queue_editor(draft, c))
         } else if open {
-            // Three and a half rows say that there is more.
-            let most = if self.height < 625. { 2.5 } else { 3.5 };
+            // Keep the receipt and the controls of the last visible row readable.
+            let most = if self.height < 500. {
+                2.
+            } else if self.height < 625. {
+                3.
+            } else {
+                4.
+            };
             let more = rows.len() as f32 > most;
             let lane = if more { SCROLL_LANE } else { 0. };
             let mut list = Column::new();
             for (i, entry) in rows.iter().enumerate() {
-                let end = match f.goes(entry.id) {
-                    true => on_way(c),
-                    false => tools(
+                let end = if f.goes(entry.id) {
+                    on_way(f, c)
+                } else if f.wants_steer(entry.id) {
+                    row![
+                        small("Bu tura iletilecek", c.muted),
+                        small_tool(
+                            "queue",
+                            "Yanıt bitince gönder",
+                            Msg::Queue(Action::Keep(entry.id)),
+                            false,
+                            c
+                        ),
+                        small_tool(
+                            "close",
+                            "Sıradan çıkar",
+                            Msg::Queue(Action::Remove(entry.id)),
+                            false,
+                            c
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Center)
+                    .into()
+                } else {
+                    tools(
                         entry.id,
                         i > 0,
                         i + 1 < rows.len(),
                         steers && f.goes_in(entry),
                         c,
-                    ),
+                    )
                 };
                 let line = row![
                     container(small((i + 1).to_string(), c.muted)).width(14),
@@ -191,18 +224,65 @@ impl App {
     }
     fn queue_editor<'a>(&self, draft: &'a text_editor::Content, c: Ink) -> El<'a> {
         let enter = self.prefs.enter;
+        let f = &self.current().followups;
+        let saving = matches!(f.pending, Some(Action::Save));
+        let reading = !f.reading.is_empty();
+        let can_save = !reading && f.pending.is_none();
+        let attached = pictures::edit_attachment_row(
+            &f.edit_pictures,
+            |i| Msg::Queue(Action::RemovePicture(i)),
+            c,
+        );
         let editor = writing(draft, EDITOR, c)
-            .key_binding(move |event| sends(event, enter, Msg::Queue(Action::Save)))
-            .height(66)
+            .key_binding(
+                move |event| match sends(event, enter, Msg::Queue(Action::Save)) {
+                    Some(text_editor::Binding::Paste) => Some(text_editor::Binding::Custom(
+                        Msg::Queue(Action::Attach(Attachment::Paste)),
+                    )),
+                    other => other,
+                },
+            )
+            .height(if attached.is_some() { 54 } else { 66 })
             .on_action(|a| Msg::Queue(Action::Text(a)));
         let answers = row![
-            press("Vazgeç", Look::Outline, Some(Msg::Queue(Action::Leave))),
-            press("Kaydet", Look::Primary, Some(Msg::Queue(Action::Save)))
+            press(
+                "Vazgeç",
+                Look::Outline,
+                (!saving).then_some(Msg::Queue(Action::Leave))
+            ),
+            press(
+                "Kaydet",
+                Look::Primary,
+                can_save.then_some(Msg::Queue(Action::Save))
+            )
         ]
         .spacing(8);
-        let note = small("Düzenlerken sıra bekler.", Color { a: 0.9, ..c.muted });
-        let bar = row![container(note).width(Fill), answers].align_y(Center);
-        column![editor, bar]
+        let status = if reading {
+            "Dosyalar okunuyor…"
+        } else if f.pending.is_some() {
+            "Uzak sıra kaydediliyor…"
+        } else {
+            "Düzenlerken sıra bekler."
+        };
+        let note = small(status, Color { a: 0.9, ..c.muted });
+        let images = self.no_pictures().is_none();
+        let attach = (!saving && !reading && (images || self.reads_files())).then(|| {
+            let pick = Msg::Queue(Action::Attach(Attachment::Pick));
+            let title = if images {
+                "Fotoğraf veya dosya ekle…"
+            } else {
+                "Dosya ekle…"
+            };
+            if self.chat_width() >= 530. {
+                small_press(title, pick, c)
+            } else {
+                small_tool("plus", title, pick, false, c)
+            }
+        });
+        let bar = row![attach, container(note).width(Fill), answers]
+            .spacing(6)
+            .align_y(Center);
+        column![attached, editor, bar]
             .spacing(6)
             .padding(Padding::from([4, 4]).bottom(8))
             .into()

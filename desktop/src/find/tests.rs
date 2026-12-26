@@ -45,7 +45,7 @@ fn what_is_drawn_is_what_was_counted() {
         | kargo | b |\n|---|---|\n| 1 | kargo |\n| kargo kargo | 2 |\n\n\
         ![kargo resmi](a.png)\n\n---\n\n```py\nkargo = 1  # kargo\n```\n";
     let doc = Doc::new(false, text.into());
-    let items = doc.pieces[0].content.items();
+    let items = doc.pieces[0].items(&doc.raw);
     let words = Words::new("kargo");
     let counted = words.count(&joined(&prose::read(items, Ink::new(true))));
     assert_eq!(counted, 16);

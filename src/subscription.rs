@@ -885,7 +885,7 @@ impl Backend {
                     r.disconnected();
                     self.gone = true;
                     self.chores.clear();
-                    return ran;
+                    return ran || changed;
                 }
             };
             let id = self.id.as_deref().unwrap_or_default();
@@ -931,6 +931,9 @@ impl Backend {
                 }
                 Provider::Codex if v["id"].exists() && v["method"].exists() => {
                     let _ = codex_ask::control(&mut self.pipe, &v, None, None);
+                }
+                Provider::Codex if v["method"].text() == "thread/tokenUsage/updated" => {
+                    changed |= r.codex_usage(id, &v["params"]);
                 }
                 Provider::Codex
                     if matches!(v["method"].text(), "item/started" | "item/completed") =>
@@ -1121,6 +1124,11 @@ impl Backend {
                 continue;
             }
             if p["threadId"].text() != id {
+                if v["method"].text() == "thread/tokenUsage/updated"
+                    && reply.state().progress.agents.codex_usage(id, p)
+                {
+                    reply.agents();
+                }
                 continue;
             }
             let other = p["turnId"].text();

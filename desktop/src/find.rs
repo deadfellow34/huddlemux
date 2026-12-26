@@ -137,7 +137,7 @@ pub(crate) fn text_of(d: &Doc) -> String {
     }
     let texts = d.pieces.iter().map(|piece| match spoken(piece.kind) {
         true => plain(&piece.text),
-        false => joined(&prose::read(piece.content.items(), Ink::new(true))),
+        false => joined(&prose::read(piece.items(&d.raw), Ink::new(true))),
     });
     texts.collect()
 }
@@ -251,7 +251,7 @@ impl App {
         let text = |n: usize| match d.pieces.get(n) {
             _ if d.asked() => plain(&d.raw),
             Some(piece) if spoken(piece.kind) => plain(&piece.text),
-            Some(piece) => joined(&prose::read(piece.content.items(), c)),
+            Some(piece) => joined(&prose::read(piece.items(&d.raw), c)),
             None => String::new(),
         };
         Read {
@@ -521,7 +521,7 @@ impl App {
             return 0.;
         };
         let mut left = place.nth;
-        for spot in prose::read(piece.content.items(), c) {
+        for spot in prose::read(piece.items(&t.docs[i].raw), c) {
             let found = find.words.find(spot.text());
             let Some(at) = found.get(left) else {
                 left -= found.len();

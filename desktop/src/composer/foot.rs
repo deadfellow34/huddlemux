@@ -92,8 +92,12 @@ impl App {
         let f = &t.followups;
         let conn = t.chat.connection;
         // The words from the box stand over it.
-        if f.direction.is_some() && f.sent().is_none() {
-            ("", "Mesaj çalışan yanıta iletiliyor…".into())
+        if f.direction.is_some() && f.sent().is_none() && !self.writes() {
+            if f.sent_at.is_some_and(|at| at.elapsed().as_secs() >= 2) {
+                ("info", "Asistanın mesajı kabul etmesi bekleniyor…".into())
+            } else {
+                ("", "Mesaj çalışan yanıta iletiliyor…".into())
+            }
         } else if f.later.is_some() {
             ("", "Git bilgisi okunuyor, bitince mesajın gidecek…".into())
         } else if t.busy && t.response.is_none() && !t.cancelled {
@@ -117,6 +121,14 @@ impl App {
             )
         } else if t.busy && f.can_steer && self.writes() {
             ("", self.sending())
+        } else if t.busy
+            && !t.cancelled
+            && f.accepted_at.is_some_and(|at| at.elapsed().as_secs() < 5)
+        {
+            (
+                "info",
+                "Asistan mesajı aldı. Çalışan işlem devam edebilir.".into(),
+            )
         } else if t.makes() {
             self.place_words()
         } else if conn.api() {
@@ -179,12 +191,74 @@ impl App {
             None
         };
         let aside = self.drafts_aside(c);
-        container(row![left, aside, right].spacing(16).align_y(Center))
-            .width(Fill)
-            .padding([0, 14])
-            .center_y(FOOT_H)
-            .clip(true)
-            .into()
+        let heat = self.cache_heat(c);
+        let rule_pill = self.has_suggested_rule().then(|| {
+            let btn = button(
+                row![glyph("plus", c.mint, 11.), small("Kurala ekle", c.mint)]
+                    .spacing(4)
+                    .align_y(Center),
+            )
+            .padding([2, 6])
+            .style(|t, s| control(t, s, false))
+            .on_press(
+                crate::suite::Act::Intel(crate::suite::intel_ui::IntelAct::OpenSuggestedRule)
+                    .into(),
+            );
+            tip(
+                btn,
+                "Son düzeltmeni AGENTS.md / CLAUDE.md / GEMINI.md kurallarına ekle",
+                tooltip::Position::Top,
+            )
+        });
+        container(
+            row![left, rule_pill, heat, aside, right]
+                .spacing(12)
+                .align_y(Center),
+        )
+        .width(Fill)
+        .padding([0, 14])
+        .center_y(FOOT_H)
+        .clip(true)
+        .into()
+    }
+    /// #1 Prompt Cache Heat Timer: shows warm 5-minute prompt-cache countdown (0 extra tokens).
+    fn cache_heat(&self, c: Ink) -> Option<El<'_>> {
+        let t = self.current();
+        if t.busy || t.docs.is_empty() || self.chat_width() < NARROW {
+            return None;
+        }
+        let last_at = t.docs.iter().rev().find_map(|d| {
+            d.attempt
+                .as_ref()
+                .and_then(|a| a.ended)
+                .or_else(|| (!d.user).then_some(d.at).flatten())
+        })?;
+        let elapsed = huddlemux_core::time::now().saturating_sub(last_at);
+        if !(0..300).contains(&elapsed) {
+            return None;
+        }
+        let left = (300 - elapsed) as u64;
+        let urgent = left < 60;
+        let tone = if urgent { c.gold } else { c.mint };
+        let label = if left >= 60 {
+            format!(
+                "{} ≈ {}{}",
+                crate::lang::say("Önbellek"),
+                left.div_ceil(60),
+                crate::lang::say("dk")
+            )
+        } else {
+            format!(
+                "{} ≈ {left}{}",
+                crate::lang::say("Önbellek"),
+                crate::lang::say("sn")
+            )
+        };
+        let hint = "Tahmini 5 dakikalık önbellek süresi. Gerçek süre ve tasarruf sağlayıcıya göre değişir.";
+        let dot = container(space().width(6).height(6))
+            .style(move |_| surface(tone, Color::TRANSPARENT, 3.));
+        let pill = row![dot, small(label, tone)].spacing(5).align_y(Center);
+        Some(tip(pill, hint, tooltip::Position::Top))
     }
     /// Nothing is on its way to the assistant that the line has to tell first.
     fn followups_still(&self) -> bool {

@@ -7,7 +7,7 @@
 //! shipped app.
 use super::shot;
 use crate::{
-    app::{App, Doc, Msg, Prepared, Tab},
+    app::{App, Doc, Msg, Tab},
     clock,
 };
 use huddlemux_core::{archive::Archive, chat::Chat, connection::Connection, stream::Tool, time};
@@ -46,7 +46,7 @@ fn history(app: &mut App) {
     let t = app.tab();
     t.title = "Test raporu".into();
     for m in messages {
-        t.add_doc(Doc::from_prepared(Prepared::new(m)));
+        t.add_doc(Doc::from_message(m));
     }
 }
 

@@ -3,7 +3,7 @@
 //! found is shown while they go on.
 use super::{End, Go, Item, Level, Move, Sign};
 use crate::{
-    app::{App, Msg, Prepared, blocking},
+    app::{App, Msg, blocking},
     data::Library,
     find::{Ask, raw::Raw, words::Words},
     prose,
@@ -200,8 +200,7 @@ fn quote(message: Message, words: &Words) -> Option<Quote> {
         let at = words.find(own).pop()?;
         return Some(Quote::cut(own, at, true));
     }
-    let message = Prepared::new(message);
-    let (.., page) = message.parts();
+    let page = iced::widget::markdown::Content::parse(&crate::paths::kept("", &message.text));
     let spots = prose::read(page.items(), Ink::new(true));
     spots.iter().rev().find_map(|spot| {
         let at = words.find(spot.text()).pop()?;

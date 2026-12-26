@@ -19,6 +19,7 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         r["provider"] == tab.chat.connection.provider().bin()
             && tab.chat.id.as_ref().is_some_and(|id| r["session"] == *id)
     });
+    let same_space = old.space == space;
     *old = Target {
         key: row.map_or(0, |row| number(row, "key")),
         space: space.into(),
@@ -28,11 +29,14 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         ..Default::default()
     };
     // The queue there is read again. What is being written anew for it is only here.
-    let editing = tab.followups.editing.take();
-    tab.followups = Default::default();
     match row {
-        Some(_) => tab.followups.editing = editing,
-        None => tab.edit_ends(editing),
+        Some(_) => tab.followups.rejoin(same_space),
+        None => {
+            if let Some(edit) = tab.followups.take_edit() {
+                tab.comes_back(edit);
+            }
+            tab.followups = Default::default();
+        }
     }
     tab.git = Default::default();
     tab.patch = Vec::new();

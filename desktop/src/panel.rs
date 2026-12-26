@@ -58,12 +58,15 @@ pub enum Tab {
     Pair,
     /// Commands in the folder of the project.
     Console,
+    /// Shared-repo 2-person Team chat & live Git activity.
+    Team,
 }
 impl Tab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Details,
         Self::Changes,
         Self::Files,
+        Self::Team,
         Self::Console,
         Self::Pair,
     ];
@@ -74,6 +77,7 @@ impl Tab {
             Self::Files => "Dosyalar",
             Self::Pair => "Yan sohbet",
             Self::Console => crate::console::TITLE,
+            Self::Team => "Ekip",
         }
     }
     /// How the settings call it.
@@ -84,6 +88,7 @@ impl Tab {
             Self::Files => "files",
             Self::Pair => "pair",
             Self::Console => "console",
+            Self::Team => "team",
         }
     }
     pub fn named(name: &str) -> Self {
@@ -95,7 +100,7 @@ impl Tab {
         match self {
             Self::Details => Do::Details.hint(words),
             Self::Changes => Do::Changes.hint(words),
-            Self::Files | Self::Pair | Self::Console => words.to_owned(),
+            Self::Files | Self::Pair | Self::Console | Self::Team => words.to_owned(),
         }
     }
     /// It has lines to read, so it takes half of the room.
@@ -106,7 +111,7 @@ impl Tab {
     fn lacks(self) -> &'static str {
         match self {
             Self::Details => "Sohbet henüz boş.",
-            Self::Changes | Self::Files | Self::Console => "Önce klasör aç.",
+            Self::Changes | Self::Files | Self::Console | Self::Team => "Önce klasör aç.",
             Self::Pair => "Önce ikinci bir sohbet aç.",
         }
     }
@@ -168,7 +173,7 @@ impl App {
         match tab {
             Tab::Details => !self.current().welcome(),
             Tab::Changes => self.has_project() && !self.current().free(),
-            Tab::Files | Tab::Console => self.has_project(),
+            Tab::Files | Tab::Console | Tab::Team => self.has_project(),
             Tab::Pair => self.can_pair(),
         }
     }
@@ -414,15 +419,16 @@ impl App {
             None => !shown,
         };
         if same {
-            return Task::none();
+            return self.team_follows(shown && tab == Tab::Team);
         }
         self.panel.seen = shown.then(|| (tab, t.id, t.chat.cwd.clone()));
+        let team = self.team_follows(shown && tab == Tab::Team);
         self.panel.seek = None;
         let asked = std::mem::take(&mut self.panel.asked);
         match tab {
             Tab::Changes if shown => self.changes_arrive(asked),
             Tab::Files if shown => self.reader_arrive(),
-            _ => Task::none(),
+            _ => team,
         }
     }
     /// Width of the panel where it stands.
@@ -442,7 +448,9 @@ impl App {
             Tab::Files => self.files_tab(width, c),
             Tab::Pair => self.pair_tab(width, c),
             Tab::Console => self.console_tab(c),
+            Tab::Team => self.team_tab(c),
         };
+        let body = crate::smooth::smooth(body, self.moves());
         container(column![self.panel_head(width, whole, c), line(c), body])
             .width(if whole { Fill } else { width.into() })
             .height(Fill)
@@ -474,9 +482,13 @@ impl App {
     }
     fn tab_button(&self, tab: Tab, roomy: bool, c: Ink) -> El<'_> {
         let on = self.panel_tab() == tab;
-        if matches!(tab, Tab::Pair | Tab::Console) {
+        if matches!(tab, Tab::Pair | Tab::Console | Tab::Team) {
             // The names of the others need the room.
-            let sign = if tab == Tab::Pair { "chat" } else { "shell" };
+            let sign = match tab {
+                Tab::Pair => "chat",
+                Tab::Console => "shell",
+                _ => "person",
+            };
             return small_tool(sign, tab.title(), Act::Show(tab).into(), on, c);
         }
         let words = text(tab.title())

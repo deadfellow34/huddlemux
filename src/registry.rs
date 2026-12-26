@@ -62,8 +62,11 @@ impl Entry {
         )
     }
 }
+pub(crate) fn path(base: &Path) -> PathBuf {
+    base.join("acp-v1/registry.jsonl")
+}
 pub fn read(base: &Path) -> Result<Vec<Entry>, String> {
-    let path = base.join("acp-v1/registry.jsonl");
+    let path = path(base);
     if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(Vec::new());
     }
@@ -153,7 +156,7 @@ pub fn merge(base: &Path, entries: Vec<Entry>) -> Result<(), String> {
             return Err("ACP kayıt sınırı aşıldı.".into());
         }
     }
-    system::atomic(&dir.join("registry.jsonl"), data.as_bytes()).map_err(|e| e.to_string())
+    system::atomic(&path(base), data.as_bytes()).map_err(|e| e.to_string())
 }
 
 const OPTIONS_LIMIT: u64 = 512 * 1024;

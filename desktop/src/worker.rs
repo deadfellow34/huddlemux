@@ -262,6 +262,7 @@ pub struct Handle {
     picked: Picked,
     ends: Ends,
     attends: Arc<AtomicBool>,
+    resumable: Arc<AtomicBool>,
     /// Whatever it is asked to run, it starts nothing.
     #[cfg(test)]
     tame: bool,
@@ -290,6 +291,8 @@ impl Handle {
         let ending = ends.clone();
         let attends = Arc::new(AtomicBool::new(false));
         let attending = attends.clone();
+        let resumable = Arc::new(AtomicBool::new(false));
+        let can_resume = resumable.clone();
         let tx = bus.tx.clone();
         let (done, finished) = mpsc::channel();
         thread::spawn(move || {
@@ -302,6 +305,7 @@ impl Handle {
             }
             let mut hud: Option<Hud> = None;
             let mut previous = 0;
+            let mut recoverable = false;
             // What the window knows of the commands that run on.
             let mut told = Vec::new();
             let mut spoke: Option<Instant> = None;
@@ -317,6 +321,15 @@ impl Handle {
             };
             loop {
                 attending.store(engine.attends(), Ordering::Release);
+                // Helpers and detached commands can finish between turns. Do not
+                // permanently pin their worker based on a single snapshot at Done.
+                can_resume.store(
+                    recoverable
+                        && !engine.attends()
+                        && engine.can_release()
+                        && hud.as_ref().is_some_and(|h| !h.progress.agents.running()),
+                    Ordering::Release,
+                );
                 if engine.chores() != told {
                     told = engine.chores().to_vec();
                     if !tell(previous, Output::Notice(Event::Chores(told.clone()))) {
@@ -334,8 +347,8 @@ impl Handle {
                         // An assistant that is gone is noticed by the next look.
                         let _ = engine.end(&id, &old.progress.agents);
                     }
-                    let agents = old.progress.agents.running();
-                    if engine.idle(old) && agents {
+                    // A final usage event may follow the completion event.
+                    if engine.idle(old) && !old.progress.agents.rows.is_empty() {
                         let rows = old.progress.agents.rows.clone();
                         if !tell(previous, Output::Notice(Event::Agents(rows))) {
                             break;
@@ -381,6 +394,7 @@ impl Handle {
                     engine.outgrow()
                 }
                 previous = turn;
+                can_resume.store(false, Ordering::Release);
                 spoke = None;
                 let first_command = hud.is_none();
                 let mut state = Hud::new(&chat, &catalog);
@@ -491,6 +505,14 @@ impl Handle {
                     sink.emit(Output::Touched(files))
                 }
                 sink.snapshot();
+                // Never retire an ACP process unless the agent advertised a way back.
+                recoverable = chat.id.is_some()
+                    && (chat.connection.subscription()
+                        || chat.remote.is_some()
+                            && engine
+                                .local
+                                .as_ref()
+                                .is_some_and(|c| c.can_resume_after_idle()));
                 sink.emit(Output::Done(Box::new(chat), result));
                 if let Some(files) = late.and_then(|f| f.recv().ok()) {
                     sink.emit(Output::Touched(files))
@@ -509,6 +531,7 @@ impl Handle {
             picked,
             ends,
             attends,
+            resumable,
             #[cfg(test)]
             tame: false,
         }
@@ -537,6 +560,7 @@ impl Handle {
             picked: Picked::default(),
             ends: Ends::default(),
             attends: Arc::default(),
+            resumable: Arc::default(),
             tame: true,
         };
         (handle, asked)
@@ -556,9 +580,17 @@ impl Handle {
             picked: Picked::default(),
             ends: Ends::default(),
             attends: Arc::default(),
+            resumable: Arc::default(),
             #[cfg(test)]
             tame: true,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn allow_resume(&self) {
+        self.resumable.store(true, Ordering::Release);
+    }
+    pub(crate) fn can_resume(&self) -> bool {
+        self.resumable.load(Ordering::Acquire) && !self.attends()
     }
     pub fn close(mut self) -> mpsc::Receiver<()> {
         self.cancel();
@@ -695,6 +727,8 @@ impl Gui<'_> {
 }
 impl Sink for Gui<'_> {
     fn steering(&mut self, state: huddlemux_core::stream::Steering) {
+        self.settle();
+        self.flush();
         self.emit(Output::Steering(state))
     }
     fn take_direction(&mut self) -> Option<String> {

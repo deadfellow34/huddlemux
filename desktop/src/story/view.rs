@@ -265,13 +265,16 @@ impl App {
             } else {
                 &a.model
             };
-            page = page.push(small(
-                match a.past() {
-                    true => a.connection.label().to_owned(),
-                    false => format!("{}, {model}, deneme {}", a.connection.label(), a.id),
-                },
-                c.muted,
-            ))
+            // The worker's turn id also advances for configuration and history.
+            // Only another answer to the same input is a retry.
+            let label = if a.past() {
+                a.connection.label().to_owned()
+            } else if a.id == a.input {
+                format!("{} · {model}", a.connection.label())
+            } else {
+                format!("{} · {model} · Yeniden denendi", a.connection.label())
+            };
+            page = page.push(small(label, c.muted))
         }
         page
     }
@@ -329,7 +332,7 @@ impl App {
             .leading(self.prefs.leading())
             .seek(self.sought(i, n))
             .marked(&self.marking, (d.key, n))
-            .view(d.pieces[n].content.items())
+            .view(d.pieces[n].items(&d.raw))
     }
     fn piece<'a>(&'a self, i: usize, d: &'a Doc, n: usize, a: &'a Attempt, c: Ink) -> El<'a> {
         let piece = &d.pieces[n];
@@ -383,7 +386,7 @@ impl App {
             .begin(first_block(n))
             .seek(self.sought(i, n))
             .marked(&self.marking, (d.key, n))
-            .view(d.pieces[n].content.items());
+            .view(d.pieces[n].items(&d.raw));
         // Fixed width: only then the row makes it as tall as the text.
         let bar = container(space())
             .width(2)

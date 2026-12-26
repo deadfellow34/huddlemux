@@ -457,7 +457,7 @@ impl App {
 /// Part `i` of the answer of an assistant.
 fn answer(i: usize, doc: &Doc, size: f32, room: f32, c: Ink) -> El<'_> {
     let page = Page::new(c, size, room, Place::Task(i), doc);
-    let parts = doc.pieces.iter().map(|p| page.view(p.content.items()));
+    let parts = doc.pieces.iter().map(|p| page.view(p.items(&doc.raw)));
     Column::with_children(parts).spacing(12).width(Fill).into()
 }
 /// A row of the list.

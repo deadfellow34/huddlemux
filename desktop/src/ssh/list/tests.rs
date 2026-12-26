@@ -39,9 +39,12 @@ fn host() -> Value {
 }
 /// The names of the folders and the chats from top to bottom.
 fn order(a: &App) -> Vec<String> {
-    let shelves = a.shelves().into_iter();
-    let names = |s: Shelf| std::iter::once(s.name).chain(s.chats.into_iter().map(|f| f.title));
-    shelves.flat_map(names).collect()
+    a.shelves()
+        .iter()
+        .flat_map(|s| {
+            std::iter::once(s.name.clone()).chain(s.chats.iter().map(|f| f.title.clone()))
+        })
+        .collect()
 }
 fn full() -> App {
     let mut a = app();
@@ -394,4 +397,112 @@ fn an_older_computer_leaves_pins_and_archive_to_this_window() {
     assert!(lines(&a).iter().any(|t| t == "Sabitlenenler"));
     let _ = a.update(Act::Pin(key).into());
     assert!(a.prefs.pinned.is_empty() && order(&a) == FULL);
+}
+
+#[test]
+fn remote_label_and_folder_show_up_without_a_local_edit() {
+    let mut a = app();
+    lists(&mut a, &[(1, "p1")]);
+    let mut rows = told(&[("proje", "p1", NOW)]);
+    rows["rows"][0]["folder"] = json!("Uzaktaki klasör");
+    rows["rows"][0]["tint"] = json!(3);
+    a.far_tells(host(), Some(rows));
+    let space = &a.current().ssh.as_ref().unwrap().space;
+    let key = note_key(space, Connection::Claude, "p1").unwrap();
+    assert_eq!(a.chat_tint(&key), 3);
+    assert!(lines(&a).iter().any(|l| l == "Uzaktaki klasör"));
+    assert!(
+        !lines(&a)
+            .iter()
+            .any(|l| l.contains("Bu projede henüz sohbet yok"))
+    );
+}
+
+#[test]
+fn cached_shelves_follow_first_and_last_draft_character() {
+    use iced::widget::text_editor::Content;
+    let mut a = app();
+    let empty = order(&a);
+    a.tab().draft = Content::with_text("a");
+    assert_eq!(order(&a).len(), empty.len() + 1);
+    a.tab().draft = Content::new();
+    assert_eq!(order(&a), empty);
+}
+
+#[test]
+fn cached_shelves_are_shared_until_a_row_changes() {
+    let mut a = app();
+    lists(&mut a, &[(1, "p1"), (2, "p2")]);
+    let first = a.shelves();
+    assert!(Arc::ptr_eq(&first, &a.shelves()));
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh.links.get_mut(&space).unwrap().rows[1]["title"] = json!("Sohbet ZZ");
+    let changed = a.shelves();
+    assert!(!Arc::ptr_eq(&first, &changed));
+    assert_eq!(changed[0].chats[1].title, "Sohbet ZZ");
+}
+
+#[test]
+fn remote_marks_follow_the_first_matching_session_after_a_refresh() {
+    let mut a = app();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let key = note_key(&space, Connection::Claude, "p1").unwrap();
+    let mut rows = told(&[("proje", "p1", NOW), ("not", "p1", NOW)]);
+    rows["rows"][0]["pin"] = json!(true);
+    a.far_tells(host(), Some(rows));
+    assert!(a.pinned(&key));
+    let mut next = told(&[("not", "p2", NOW), ("proje", "p1", NOW)]);
+    next["rows"][1]["folder"] = json!("New folder");
+    a.far_tells(host(), Some(next));
+    assert!(!a.pinned(&key));
+    assert_eq!(a.chat_folder(&key), Some("New folder"));
+    a.far_tells(host(), Some(told(&[("not", "p2", NOW)])));
+    assert_eq!(a.chat_folder(&key), None);
+}
+
+#[test]
+#[ignore = "offline SSH sidebar viewport benchmark"]
+fn scrolling_a_thousand_remote_chats() {
+    let mut a = app();
+    let project = |i| {
+        if i == 0 {
+            "proje".into()
+        } else {
+            format!("project-{i}")
+        }
+    };
+    let projects = (0..20)
+        .map(|i| json!({"id":project(i), "dir":format!("/srv/{}",project(i))}))
+        .collect::<Vec<_>>();
+    let rows = (0..1000)
+        .map(|i| {
+            json!({"project":project(i % 20),"provider":"claude","session":format!("session-{i}"),
+            "title":format!("Chat {i}"),"last":1_700_000_000 - i,
+            "pin":i % 61 == 0, "away":i % 73 == 0, "folder": if i % 11 == 0 {"Work"} else {""}})
+        })
+        .collect::<Vec<_>>();
+    a.far_tells(host(), Some(json!({"projects":projects,"rows":rows})));
+    assert_eq!(order(&a).len(), 1020);
+    a.height = 900.;
+    let viewport = |a: &App| {
+        let column = a.shelf_rows(Column::new(), a.ssh_link().unwrap(), 0., a.ink());
+        let element: El<'_> = column.into();
+        element.as_widget().children().len() - 2
+    };
+    assert!(viewport(&a) > 10);
+    let mut times = Vec::new();
+    let mut shown = 0;
+    for i in 0..16 {
+        a.archive_offset = (i * 3000) as f32;
+        let start = Instant::now();
+        let count = viewport(&a);
+        times.push(start.elapsed().as_micros());
+        assert!((10..100).contains(&count));
+        shown += count;
+    }
+    times.sort_unstable();
+    println!(
+        "SSH 1000 chats, 20 projects, 16 viewports: median={}us max={}us rows={shown}",
+        times[8], times[15]
+    );
 }

@@ -153,7 +153,7 @@ impl App {
                 .begin(first_block(n))
                 .seek(self.sought(i, n))
                 .marked(&self.marking, (d.key, n))
-                .view(piece.content.items());
+                .view(piece.items(&d.raw));
             container(page).padding([2., SIDE])
         });
         // Not while the chat waits for its copy.

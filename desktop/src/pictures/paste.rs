@@ -27,7 +27,7 @@ pub enum Found {
 }
 /// Files come before text: a file manager adds their names. Text comes before a
 /// picture: a table adds how it looks.
-pub(super) fn find() -> Result<Found, String> {
+pub(crate) fn find() -> Result<Found, String> {
     let Ok(mut board) = arboard::Clipboard::new() else {
         return Ok(Found::Text);
     };

@@ -34,6 +34,9 @@ const SHORT: &str =
     "Göndermediğin yazılar 2 MiB sınırını aştığı için bu sohbettekilerin bir kısmı saklanamadı.";
 const CARRIED: &str = "Aktardığın geçmiş saklanmadı. Gerekiyorsa eski sohbetten yeniden aktar.";
 const PAUSED: &str = "Sıra duraklatıldı, sen sürdürene kadar gönderilmez.";
+const CHANGED: &str =
+    "Uzak sıra değişti. Eşleşmeyen mesaj ve ekleri taslağa döndü. Göndermeden önce kontrol et.";
+const FULL: &str = "Taslakta yer yok. Taslağı boşaltıp sohbeti yeniden açınca kalan mesaj ve ekleri kurtarabilirsin.";
 
 /// Seconds between the end of a turn here and the last line of its log.
 const ELSEWHERE: i64 = 60;
@@ -152,6 +155,40 @@ pub(super) fn blank(t: &Tab) -> bool {
 }
 
 impl Keep {
+    pub(crate) fn defer_queue_edits(
+        &mut self,
+        t: &Tab,
+        edits: Vec<(huddlemux_core::queue::Entry, Message)>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let remote = edits
+            .into_iter()
+            .map(|(row, draft)| super::file::Attached {
+                id: row.id,
+                turn: row.turn,
+                message: Waiting {
+                    text: row.text,
+                    pictures: Vec::new(),
+                },
+                edit: Some(Waiting {
+                    text: draft.text,
+                    pictures: pictures::paths(&draft.pictures),
+                }),
+            })
+            .collect();
+        let words = Words {
+            remote,
+            ..Words::default()
+        };
+        if let Some(e) = entry(t, words, time::now(), false) {
+            self.shelf.push(e);
+        }
+    }
+    pub(crate) fn queue_read(&mut self, tab: u64) {
+        self.queue_read = Some(tab);
+    }
     /// This chat came back, and the archive has not said yet how old it is.
     pub(crate) fn dateless(&self, id: u64) -> bool {
         !self.library && self.asleep.contains(&id)
@@ -430,10 +467,102 @@ impl App {
         let Some(i) = own else {
             return Task::none();
         };
-        let e = shelf.remove(i);
+        // The chat may open before the first SSH queue reply. Restore the
+        // draft now, but leave attachments on the shelf until that reply.
+        let mut e = shelf.remove(i);
+        let mut words = std::mem::take(&mut e.words);
+        if !words.remote.is_empty() {
+            e.words.remote = std::mem::take(&mut words.remote);
+            shelf.push(e);
+            if words.is_empty() && !words.short {
+                return Task::none();
+            }
+        }
         let t = &mut self.tabs[self.active];
-        let told = give(t, e.words);
+        let told = give(t, words);
         self.keep.say(t, &told);
+        t.read_pictures()
+    }
+    /// Only a fresh host reply can confirm the identity of each row. Never
+    /// add a queue entry here, even when the host removed one while offline.
+    pub(super) fn restore_queue_files(&mut self) -> Task<Msg> {
+        let Some(id) = self.keep.queue_read.take() else {
+            return Task::none();
+        };
+        let Some(t) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id && t.ssh.is_some() && t.chat.id.is_some())
+        else {
+            return Task::none();
+        };
+        let mut saved = Vec::new();
+        self.keep.shelf.retain_mut(|e| {
+            if e.is(t) && !e.words.remote.is_empty() {
+                saved.append(&mut e.words.remote);
+                !e.words.is_empty()
+            } else {
+                true
+            }
+        });
+        if saved.is_empty() {
+            return Task::none();
+        }
+        t.followups.halt();
+        t.followups.ready = false;
+        t.followups.show = !t.followups.queue.rows().is_empty();
+        let mut changed = false;
+        let mut deferred = Vec::new();
+        for a in saved.iter().rev() {
+            let matches = t
+                .followups
+                .queue
+                .rows()
+                .iter()
+                .any(|row| row.id == a.id && row.turn == a.turn && row.text == a.message.text);
+            let unique = saved.iter().all(|other| other.id != a.id || other == a);
+            let current = t.followups.pictures(a.id);
+            if matches
+                && unique
+                && (a.edit.is_none() || t.followups.editing.is_none())
+                && (current.is_empty() || pictures::paths(current) == a.message.pictures)
+            {
+                if current.is_empty() {
+                    t.followups
+                        .insert_pictures(a.id, pictures::kept(a.message.pictures.clone()));
+                }
+                if let Some(edit) = &a.edit {
+                    let mut text = Content::with_text(&edit.text);
+                    text.perform(Action::Move(Motion::DocumentEnd));
+                    t.followups.editing = Some((a.id, text));
+                    t.followups.edit_pictures = pictures::kept(edit.pictures.clone());
+                }
+                continue;
+            }
+            let draft = a.edit.as_ref().unwrap_or(&a.message);
+            if !t.fits_recovered_draft(&draft.text, draft.pictures.len()) {
+                deferred.push(a.clone());
+                continue;
+            }
+            changed = true;
+            t.comes_back(Message {
+                text: draft.text.clone(),
+                pictures: pictures::kept(draft.pictures.clone()),
+            });
+        }
+        if !deferred.is_empty() {
+            deferred.reverse();
+            let later = Words {
+                remote: deferred,
+                ..Words::default()
+            };
+            if let Some(e) = entry(t, later, time::now(), false) {
+                self.keep.shelf.push(e);
+            }
+            self.keep.say(t, FULL);
+        } else if changed {
+            self.keep.say(t, CHANGED);
+        }
         t.read_pictures()
     }
     /// This chat is about to be closed.

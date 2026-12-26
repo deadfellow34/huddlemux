@@ -82,6 +82,26 @@ fn tell(a: &mut App, entries: Vec<Entry>) {
 }
 
 #[test]
+fn details_and_chat_show_each_known_subagent_total_beside_its_time() {
+    use crate::lang::{Language, choose};
+    let mut a = app();
+    let data = r#"{"number":1,"title":"Ödeme paketini incele","status":"Tamamlandı","ms":61000,"tokens":24321}"#;
+    a.tab().attempt().unwrap().agents[0] =
+        Agent::decode(&json::parse(data.as_bytes()).unwrap()).unwrap();
+    let attempt = a.current().docs.last().unwrap().attempt.as_ref().unwrap();
+    let mut w = Window::new();
+    for narrow in [true, false] {
+        let labels = w.read(a.agent_rows(attempt, a.ink(), narrow));
+        assert!(labels.iter().any(|l| l == "1dk 1sn"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "24,3K token"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "0 token"));
+    }
+    choose(Language::English);
+    let labels = w.read(a.agent_rows(attempt, a.ink(), true));
+    choose(Language::Turkish);
+    assert!(labels.iter().any(|l| l == "24.3K tokens"), "{labels:?}");
+}
+#[test]
 fn a_press_on_a_row_opens_what_the_sub_agent_did() {
     let mut a = app();
     let mut w = Window::new();

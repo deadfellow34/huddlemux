@@ -101,10 +101,14 @@ fn a_window_sees_what_a_terminal_there_does() {
 
     // An older window does not ask for it, and nothing changes for it.
     assert_eq!(client.reads(""), (2, false));
-    let refused = |v: &Value<'_>| v["error"].exists();
-    assert!(client.call("follow", r#","revision":0"#, refused));
+    // A cached page may resume following without an explicit registration.
+    assert_eq!(client.follows(""), nothing());
+    log.asks(CHAT, "Önbellekten sürdür");
+    let news = client.follows("");
+    assert_eq!(news.0, vec![(true, "Önbellekten sürdür".into())]);
+    log.says(CHAT, "end_turn", "Hazır");
 
-    assert_eq!(client.reads(r#","follow":true"#), (2, true));
+    assert_eq!(client.reads(r#","follow":true"#), (4, true));
     assert_eq!(client.follows(""), nothing());
     log.asks(CHAT, "Paketleri incele");
     log.says(CHAT, "tool_use", "Bakıyorum.");

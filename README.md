@@ -26,6 +26,8 @@ Written in Rust with zero cloud relay: your assistants, keys, sessions, and git 
 
 ## Quick start
 
+[Keyboard shortcuts (Türkçe)](SHORTCUTS.md)
+
 ### Download
 
 Prebuilt Windows installers and portable packages are on the [Releases](https://github.com/deadfellow34/huddlemux/releases/latest) page.

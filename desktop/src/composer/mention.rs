@@ -318,17 +318,10 @@ impl App {
         }
         // A folder of another computer is none of this one.
         let dir = t.ssh.is_none().then(|| t.chat.cwd.clone());
-        let choose = async move {
-            let mut dialog =
-                rfd::AsyncFileDialog::new().set_title(crate::lang::say("Fotoğraf veya dosya ekle"));
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir)
-            }
-            let files = dialog.pick_files().await;
-            let files = files.unwrap_or_default();
-            files.iter().map(|f| f.path().to_owned()).collect()
-        };
-        Task::perform(choose, Msg::Dropped)
+        let tab = t.id;
+        Task::perform(pictures::pick(dir), move |paths| {
+            pictures::Act::Picked(tab, paths).into()
+        })
     }
     /// The blank that a word at the pointer needs in front of it.
     fn before_pointer(&self) -> &'static str {
@@ -382,6 +375,10 @@ impl App {
         for path in paths {
             self.write_mention(&named(path, &self.current().chat.cwd))
         }
+    }
+    /// The same project-relative, quoted mention in a queued message.
+    pub(crate) fn file_mention(path: &Path, project: &Path) -> String {
+        files::mention(&named(path, project))
     }
     /// Writes the name of a file at the pointer.
     pub(crate) fn write_mention(&mut self, name: &str) {

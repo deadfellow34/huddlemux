@@ -13,20 +13,23 @@ use crate::{
     panel,
     sidebar::act,
     story::plan,
-    theme::{Ink, control},
+    theme::{Ink, control, surface, weight},
     turn::Attempt,
-    view::{El, small},
+    view::{El, glyph, small},
 };
 use huddlemux_core::{
     allowance::pct, connection::Connection, git::status::Head, remote::bridge::commands::FEATURE,
-    stream::CommandInfo, time,
+    stream::CommandInfo, sysinfo::HostHealth, time,
 };
 use iced::{
     Alignment::Center,
     Color,
     Length::Fill,
     Padding, Task,
-    widget::{Column, button, column, container, progress_bar, row, space, text_editor, tooltip},
+    font::Weight,
+    widget::{
+        Column, Row, button, column, container, progress_bar, row, space, text_editor, tooltip,
+    },
 };
 mod spent;
 #[cfg(test)]
@@ -46,6 +49,8 @@ pub enum Act {
     /// Opens the panel.
     Open,
     Compact,
+    /// Collapses or expands one section card in the details sidebar.
+    Toggle(&'static str),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -140,8 +145,113 @@ fn fact<'a>(name: &'a str, value: impl Into<El<'a>>, c: Ink) -> El<'a> {
 fn words<'a>(value: impl Into<String>, c: Ink) -> El<'a> {
     fit(value).size(13.).color(c.fg).width(Fill).into()
 }
+fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
+    let mut items: Vec<El<'a>> = Vec::new();
+    let mut warnings: Vec<&'static str> = Vec::new();
+    let sep = |items: &mut Vec<El<'a>>| {
+        if !items.is_empty() {
+            items.push(crate::lang::own(" · ").size(13).color(c.muted).into());
+        }
+    };
+    if !h.load.is_empty() {
+        let high = h.load.parse::<f32>().is_ok_and(|v| v >= 6.0);
+        let color = if high { c.gold } else { c.fg };
+        let t = text(format!("Yük {}", h.load))
+            .size(13)
+            .font(weight(if high { Weight::Medium } else { Weight::Normal }))
+            .color(color);
+        items.push(t.into());
+    }
+    if let Some(ram) = h.ram_pct {
+        sep(&mut items);
+        let (color, bold) = if ram >= 95 {
+            warnings.push("RAM kullanımı kritik (%95 üstü)");
+            (c.red, true)
+        } else if ram >= 85 {
+            warnings.push("RAM kullanımı yüksek (%85 üstü)");
+            (c.gold, true)
+        } else {
+            (c.fg, false)
+        };
+        let t = text(format!("RAM %{ram}"))
+            .size(13)
+            .font(weight(if bold {
+                Weight::Semibold
+            } else {
+                Weight::Normal
+            }))
+            .color(color);
+        items.push(t.into());
+    }
+    if let Some(gb) = h.disk_free_gb {
+        sep(&mut items);
+        let (color, bold) = if gb < 3 {
+            warnings.push("Disk alanı kritik (3 GB altı)");
+            (c.red, true)
+        } else if gb < 10 {
+            warnings.push("Disk alanı düşük (10 GB altı)");
+            (c.gold, true)
+        } else {
+            (c.fg, false)
+        };
+        let t = text(format!("Disk {gb} GB boş"))
+            .size(13)
+            .font(weight(if bold {
+                Weight::Semibold
+            } else {
+                Weight::Normal
+            }))
+            .color(color);
+        items.push(t.into());
+    }
+    let line = Row::with_children(items).wrap().vertical_spacing(2);
+    if warnings.is_empty() {
+        line.into()
+    } else {
+        tip(line, warnings.join("\n"), tooltip::Position::Left)
+    }
+}
 
 impl App {
+    pub(crate) fn details_section<'a>(
+        &self,
+        id: &'static str,
+        title: &'a str,
+        beside: Option<El<'a>>,
+        body: impl Into<El<'a>>,
+        c: Ink,
+    ) -> Option<El<'a>> {
+        let folded = self.prefs.details_folded.iter().any(|s| s == id);
+        let arrow = glyph(if folded { "next" } else { "down" }, c.muted, 13.);
+        let toggle = button(row![arrow, heading(title, c)].spacing(5).align_y(Center))
+            .padding([2, 4])
+            .style(|t, s| control(t, s, false))
+            .on_press(Act::Toggle(id).into());
+        let head = row![
+            crate::bleed::bleed(toggle.into(), 4.),
+            space().width(Fill),
+            beside
+        ]
+        .align_y(Center)
+        .spacing(6);
+        let card = if folded {
+            column![head]
+        } else {
+            column![head, body.into()].spacing(10)
+        };
+        let pad = if folded {
+            Padding::from([8., 12.])
+        } else {
+            Padding::from([11., 12.])
+        };
+        Some(
+            container(card)
+                .width(Fill)
+                .padding(pad)
+                .style(move |_| surface(c.layer.scale_alpha(0.62), c.edge.scale_alpha(0.85), 10.))
+                .into(),
+        )
+    }
     pub(crate) fn details_panel(&self, c: Ink) -> El<'_> {
         let parts = [
             self.context_part(c),
@@ -154,18 +264,26 @@ impl App {
             self.chores_part(c),
             self.chat_part(c),
         ];
-        let parts = Column::with_children(parts.into_iter().flatten()).spacing(24);
-        let pad = Padding::new(16.)
-            .top(14)
+        let parts_col = Column::with_children(parts.into_iter().flatten()).spacing(10);
+        let pad = Padding::new(12.)
+            .top(12)
             .bottom(24)
-            .right(16. + SCROLL_LANE);
-        let body = scroll(container(parts).padding(pad).width(Fill)).height(Fill);
+            .right(12. + SCROLL_LANE);
+        let body = scroll(container(parts_col).padding(pad).width(Fill)).height(Fill);
         // Another chat is read from its top.
         crate::anew::anew(self.current().id, body.into())
     }
     pub(crate) fn detail_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::Open => self.update(panel::Act::Show(panel::Tab::Details).into()),
+            Act::Toggle(section) => {
+                if let Some(pos) = self.prefs.details_folded.iter().position(|s| s == section) {
+                    self.prefs.details_folded.remove(pos);
+                } else {
+                    self.prefs.details_folded.push(section.to_owned());
+                }
+                self.save()
+            }
             Act::Compact => {
                 if !self.may_compact() {
                     return Task::none();
@@ -218,11 +336,72 @@ impl App {
             "Önce bir mesaj gönder"
         })
     }
+    fn draft_impact(&self) -> Option<(String, String)> {
+        let t = self.current();
+        if t.slash()
+            || t.along.reads()
+            || self.prefs.details_folded.iter().any(|id| id == "context")
+        {
+            return None;
+        }
+        let bytes = t.draft.lines().map(|l| l.text.len()).sum::<usize>()
+            + t.draft.line_count().saturating_sub(1);
+        if bytes < 40 && t.along.is_empty() {
+            return None;
+        }
+        let mut parts = t.along.text_sizes(bytes);
+        if bytes > 0 {
+            parts.push((crate::lang::pick("Mesaj", "Message").into(), bytes));
+        }
+        let total = parts.iter().map(|p| p.1).sum::<usize>();
+        let estimate = |n: usize| {
+            format!(
+                "{}–{}",
+                many(n.div_ceil(4) as u64),
+                many(n.div_ceil(2) as u64)
+            )
+        };
+        let label = crate::lang::pick("Taslak", "Draft");
+        let mut title = format!("{label} ≈ {} token", estimate(total));
+        let context = t.state.context_snapshot();
+        if let (Some(before), Some(cap)) = (context.percent(), context.capacity) {
+            let after = before + 100.0 * total as f64 / 3.0 / cap as f64;
+            title.push_str(&format!(" · → %{after:.0}"));
+        }
+        parts.sort_by_key(|p| std::cmp::Reverse(p.1));
+        let mut rows: Vec<_> = parts
+            .iter()
+            .take(5)
+            .map(|(name, n)| format!("{name} · ≈ {} token", estimate(*n)))
+            .collect();
+        if parts.len() > 5 {
+            let rest = parts[5..].iter().map(|p| p.1).sum::<usize>();
+            rows.push(format!(
+                "{} · ≈ {} token",
+                crate::lang::pick("Diğer", "Other"),
+                estimate(rest)
+            ));
+        }
+        rows.push(crate::lang::pick(
+            "Yerel tahmin, token başına 2–4 bayt varsayar. Görseller, sistem talimatları ve yanıt hariç. Gerçek sayı modele göre değişir.",
+            "Local estimate using 2–4 bytes per token. Excludes images, system instructions and the reply. Actual counts vary by model."
+        ).into());
+        Some((title, rows.join("\n")))
+    }
     fn context_part(&self, c: Ink) -> Option<El<'_>> {
+        let impact = self
+            .draft_impact()
+            .map(|(title, hint)| tip(small(title, c.muted), hint, tooltip::Position::Left));
         let context = self.current().state.context_snapshot();
         let Some(used) = context.percent() else {
             let words = "Ne kadarının dolduğu ilk yanıttan sonra görünür.";
-            return part("Bağlam", None, small(words, c.muted), c);
+            return self.details_section(
+                "context",
+                "Bağlam",
+                None,
+                column![small(words, c.muted), impact].spacing(6),
+                c,
+            );
         };
         let ink = told(used, c);
         let numbers = context.used.zip(context.capacity);
@@ -245,8 +424,14 @@ impl App {
             let press = press("Sohbeti özetle", Look::Outline, Some(Act::Compact.into()));
             container(tip(press, hint, tooltip::Position::Bottom)).padding(Padding::ZERO.top(4))
         });
-        let body = column![head.align_y(Center), gauge(used, ink, c.edge), room].spacing(8);
-        part("Bağlam", None, body, c)
+        let body = column![head.align_y(Center), gauge(used, ink, c.edge), impact, room].spacing(8);
+        let folded_hint = self
+            .prefs
+            .details_folded
+            .iter()
+            .any(|s| s == "context")
+            .then(|| small(format!("%{used:.0} dolu"), ink));
+        self.details_section("context", "Bağlam", folded_hint, body, c)
     }
     /// The last turn that has something of a kind.
     fn last_with(&self, has: impl Fn(&Attempt) -> bool) -> Option<&Attempt> {
@@ -256,7 +441,13 @@ impl App {
     fn plan_part(&self, c: Ink) -> Option<El<'_>> {
         let a = self.last_with(|a| !a.plan.is_empty())?;
         let count = small(plan::count(a), c.muted);
-        part("Plan", Some(count), plan::rows(a, 0, usize::MAX, c), c)
+        self.details_section(
+            "plan",
+            "Plan",
+            Some(count),
+            plan::rows(a, 0, usize::MAX, c),
+            c,
+        )
     }
     /// The files that the chat has changed, for a folder that Git knows nothing of.
     pub(crate) fn files_part(&self, c: Ink) -> Option<El<'_>> {
@@ -306,7 +497,13 @@ impl App {
     fn agents_part(&self, c: Ink) -> Option<El<'_>> {
         let a = self.last_with(|a| !a.agents.is_empty())?;
         let count = small(a.agents.len().to_string(), c.muted);
-        part("Alt ajanlar", Some(count), self.agent_rows(a, c), c)
+        self.details_section(
+            "agents",
+            "Alt ajanlar",
+            Some(count),
+            self.agent_rows(a, c, true),
+            c,
+        )
     }
     fn quota_part(&self, c: Ink) -> Option<El<'_>> {
         let conn = self.current().chat.connection;
@@ -332,7 +529,13 @@ impl App {
         }
         let more = tool("bars", "Kullanım sayfasını aç", Msg::Page(Page::Usage), c);
         let rows = Column::with_children(rows).spacing(12);
-        part("Kota", Some(crate::bleed::bleed(more, 9.)), rows, c)
+        self.details_section(
+            "quota",
+            "Kota",
+            Some(crate::bleed::bleed(more, 9.)),
+            rows,
+            c,
+        )
     }
     /// With what the chat works, where, and how to go on with it elsewhere.
     fn chat_part(&self, c: Ink) -> Option<El<'_>> {
@@ -354,10 +557,33 @@ impl App {
             facts = facts.push(fact("Çaba", words(effort_name(&level), c), c))
         }
         if let Some(link) = self.ssh_link() {
-            facts = facts.push(fact("Bilgisayar", words(link.profile.name.clone(), c), c))
+            facts = facts.push(fact("Bilgisayar", words(link.profile.name.clone(), c), c));
+            if let Some(s) = &t.ssh {
+                let status = if s.lost || link.pipe.closed() {
+                    "Bağlantı kesildi"
+                } else if s.cache_pending {
+                    "Önbellek doğrulanıyor"
+                } else if t.loading {
+                    "Geçmiş yükleniyor"
+                } else if t.busy {
+                    "Yanıt alınıyor"
+                } else {
+                    s.follow.status()
+                };
+                let status = crate::lang::say(status);
+                let status = match link
+                    .pipe
+                    .latency_ms()
+                    .filter(|_| !s.lost && !link.pipe.closed())
+                {
+                    Some(ms) => format!("{status} · {ms} ms"),
+                    None => status.into_owned(),
+                };
+                facts = facts.push(fact("SSH", words(status, c), c));
+            }
         }
-        if let Some(health) = self.current_health_summary() {
-            facts = facts.push(fact("Kaynak", words(health, c), c))
+        if let Some(health) = self.current_health() {
+            facts = facts.push(fact("Kaynak", health_view(health, c), c))
         }
         let tags = self.current_chat_tags();
         if !tags.is_empty() {
@@ -380,7 +606,7 @@ impl App {
             let copied = kit::copied(line, "Komutu kopyala", true, c);
             column![hint, copied, self.resume_button()].spacing(6)
         });
-        part("Sohbet", None, column![facts, again].spacing(16), c)
+        self.details_section("chat", "Sohbet", None, column![facts, again].spacing(16), c)
     }
     fn folder_fact(&self, c: Ink) -> El<'_> {
         let t = self.current();

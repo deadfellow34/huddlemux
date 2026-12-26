@@ -1,21 +1,23 @@
 //! On which computer the open chat works. It stands over the list of the sidebar,
 //! in the bar over the chat and on the task bar, with the address first: whoever
 //! works on two computers at once must not have to look for it.
-use super::{Profile, Ui, message};
+use super::{Access, Profile, Ui, message, page};
 use crate::{
     app::App,
     fit::fit,
-    kit::{badge, tip},
+    kit::{badge, lamp, tip},
     layout::ROW,
-    navigation::entry,
-    theme::{Ink, RADIUS, surface, weight},
-    view::{El, glyph, small},
+    navigation::{entry, tool},
+    theme::{Ink, RADIUS, colors, surface, weight},
+    view::{El, cut, glyph, line, small},
 };
 use iced::{
     Alignment::Center,
+    Border,
     Length::Fill,
+    Padding,
     font::Weight,
-    widget::{column, container, row, space, tooltip},
+    widget::{Row, button, column, container, row, space, tooltip},
 };
 
 const CARD_H: f32 = 54.;
@@ -87,5 +89,149 @@ impl App {
             space().height(BELOW)
         ];
         Some(all.into())
+    }
+    /// Always-visible saved SSH quick-switch dock pinned above the sidebar footer.
+    pub(crate) fn ssh_dock(&self, c: Ink) -> Option<El<'_>> {
+        if self.is_far() || self.ssh.profiles.is_empty() {
+            return None;
+        }
+        let active_id = self.ssh_link().map(|l| l.profile.id());
+        let trying_id = self.ssh.trying();
+        let head = row![
+            glyph("server", c.muted, 12.),
+            crate::lang::text("Uzak bilgisayarlar")
+                .size(11.5)
+                .font(weight(Weight::Medium))
+                .color(c.muted),
+            space().width(Fill),
+            tool("plus", "Bilgisayar ekle", page(Access::Ssh), c),
+            tool("settings", "Bilgisayarları yönet", page(Access::Connect), c),
+        ]
+        .spacing(5)
+        .align_y(Center);
+
+        let mut pills: Vec<El<'_>> = Vec::new();
+        if self.current().ssh.is_some() {
+            let local_btn = button(
+                row![
+                    glyph("computer", c.fg, 12.),
+                    crate::lang::text("Bu PC")
+                        .size(12)
+                        .font(weight(Weight::Medium))
+                        .color(c.fg)
+                ]
+                .spacing(5)
+                .align_y(Center),
+            )
+            .padding([4, 8])
+            .style(|theme, status| {
+                let c = colors(theme);
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(if hot { c.active } else { c.layer }.into()),
+                    text_color: c.fg,
+                    border: Border::default().rounded(7.).width(1).color(if hot {
+                        c.strong
+                    } else {
+                        c.edge
+                    }),
+                    ..Default::default()
+                }
+            })
+            .on_press(message(Ui::Local));
+            pills.push(tip(local_btn, "Bu bilgisayara dön", tooltip::Position::Top));
+        }
+
+        const MAX_PILLS: usize = 6;
+        for p in self.ssh.profiles.iter().take(MAX_PILLS) {
+            let id = p.id();
+            let link = self
+                .ssh
+                .links
+                .values()
+                .find(|l| l.profile.id() == id && !l.pipe.closed());
+            let connected = link.is_some();
+            let active = active_id.as_deref() == Some(id.as_str());
+            let trying = trying_id.as_deref() == Some(id.as_str());
+            let status_sign: El<'_> = if connected {
+                lamp(c.success)
+            } else if trying {
+                small("…", c.gold)
+            } else {
+                glyph("server", if active { c.copper } else { c.muted }, 12.)
+            };
+            let label_text = cut(&p.name, 16);
+            let label = crate::lang::own(label_text)
+                .size(12)
+                .font(weight(if active {
+                    Weight::Semibold
+                } else {
+                    Weight::Medium
+                }))
+                .color(if active || connected { c.fg } else { c.muted });
+            let pill = button(row![status_sign, label].spacing(5).align_y(Center))
+                .padding([4, 8])
+                .style(move |theme, status| {
+                    let c = colors(theme);
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    let (bg, border) = if active {
+                        (
+                            c.copper.scale_alpha(if hot { 0.22 } else { 0.14 }),
+                            c.copper.scale_alpha(0.55),
+                        )
+                    } else if hot {
+                        (c.active, c.strong)
+                    } else {
+                        (c.layer, c.edge)
+                    };
+                    button::Style {
+                        background: Some(bg.into()),
+                        text_color: c.fg,
+                        border: Border::default().rounded(7.).width(1).color(border),
+                        ..Default::default()
+                    }
+                })
+                .on_press(message(Ui::Test(Some(p.clone()))));
+            let state_word = if let Some(l) = link {
+                format!("Bağlı · {}", super::computers::folder(&l.dir))
+            } else if trying {
+                "Bağlanıyor…".to_owned()
+            } else {
+                "Bağlanmak için tıkla".to_owned()
+            };
+            let tip_text = format!("{}\n{}\n{}", p.name, p.address(), state_word);
+            pills.push(tip(pill, tip_text, tooltip::Position::Top));
+        }
+
+        if self.ssh.profiles.len() > MAX_PILLS {
+            let extra = self.ssh.profiles.len() - MAX_PILLS;
+            let more = button(small(format!("+{extra}"), c.muted))
+                .padding([4, 8])
+                .style(|theme, status| {
+                    let c = colors(theme);
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(if hot { c.active } else { c.sunken }.into()),
+                        text_color: c.muted,
+                        border: Border::default().rounded(7.).width(1).color(c.edge),
+                        ..Default::default()
+                    }
+                })
+                .on_press(page(Access::Connect));
+            pills.push(tip(
+                more,
+                "Tüm bilgisayarları göster",
+                tooltip::Position::Top,
+            ));
+        }
+
+        let strip = Row::with_children(pills)
+            .spacing(5)
+            .wrap()
+            .vertical_spacing(5);
+        let box_view = container(column![head, strip].spacing(5))
+            .width(Fill)
+            .padding(Padding::from([6, 4]).bottom(8));
+        Some(column![line(c), box_view].into())
     }
 }

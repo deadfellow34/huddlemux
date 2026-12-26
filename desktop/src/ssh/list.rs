@@ -28,6 +28,7 @@ use std::{cmp::Reverse, collections::BTreeMap};
 const MENU_H: f32 = 420.;
 
 /// A chat on another computer.
+#[derive(Clone)]
 pub struct Far {
     pub title: String,
     pub conn: Connection,
@@ -54,14 +55,14 @@ pub struct Chosen {
     last: i64,
     key: Option<String>,
 }
+pub(super) type Shelves = Arc<[Shelf]>;
+
 /// A folder of the computer with its chats.
-struct Shelf {
+pub(super) struct Shelf {
     name: String,
     dir: String,
     project: String,
     chats: Vec<Far>,
-    /// Some of its chats stand on top of the list.
-    lifted: bool,
 }
 impl Shelf {
     /// One without a chat is the open one, where the next begins.
@@ -92,7 +93,6 @@ fn shelf<'a>(all: &'a mut Vec<Shelf>, project: &str, dir: &str) -> &'a mut Vec<F
             dir: dir.to_owned(),
             project: project.to_owned(),
             chats: Vec::new(),
-            lifted: false,
         });
         all.len() - 1
     });
@@ -143,9 +143,11 @@ impl App {
     /// What opens the chat of the connected computer that the notes keep under this key.
     pub(crate) fn far_opens(&self, key: &str) -> Option<Msg> {
         let space = &self.current().ssh.as_ref()?.space;
-        let mut all = self.shelves().into_iter().flat_map(|shelf| shelf.chats);
-        let own = |far: &Far| note_key(space, far.conn, &far.session).as_deref() == Some(key);
-        all.find(own).map(|far| far.msg)
+        self.shelves()
+            .iter()
+            .flat_map(|shelf| &shelf.chats)
+            .find(|far| note_key(space, far.conn, &far.session).as_deref() == Some(key))
+            .map(|far| far.msg.clone())
     }
     /// Both are on the same computer.
     pub(crate) fn neighbours(&self, one: &Tab, two: &Tab) -> bool {
@@ -284,12 +286,56 @@ impl App {
         rows.reverse();
         rows
     }
-    /// Every chat of the computer that is in view, by folder.
-    fn shelves(&self) -> Vec<Shelf> {
+    /// Fast hash of everything that affects SSH sidebar shelves ordering/state.
+    fn shelves_key(&self, link: &Link, own: &Target, others: Option<&Others>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        own.space.hash(&mut h);
+        self.current().id.hash(&mut h);
+        link.root.hash(&mut h);
+        link.dir.hash(&mut h);
+        link.rows.hash(&mut h);
+        // Each accepted host snapshot has a new sequence number, even in the same second.
+        others.map(|o| (o.at, o.heard)).hash(&mut h);
+        self.tabs.len().hash(&mut h);
+        for t in &self.tabs {
+            if let Some(remote) = &t.ssh {
+                (
+                    t.id,
+                    t.turn,
+                    t.busy,
+                    t.fresh,
+                    t.unread,
+                    &t.title,
+                    &remote.space,
+                    remote.key,
+                    remote.terminal.is_empty(),
+                    t.chat.connection,
+                    &t.chat.id,
+                )
+                    .hash(&mut h);
+                t.last_used().hash(&mut h);
+                t.docs.is_empty().hash(&mut h);
+                t.draft.is_empty().hash(&mut h);
+            }
+        }
+        self.prefs.pinned.len().hash(&mut h);
+        self.notes.revision().hash(&mut h);
+        self.shelf.hash(&mut h);
+        h.finish()
+    }
+    /// Every chat of the computer that is in view, by folder (cached across 60fps frames).
+    fn shelves(&self) -> Shelves {
         let Some((link, own)) = self.ssh_link().zip(self.current().ssh.as_ref()) else {
-            return Vec::new();
+            return Shelves::default();
         };
         let others = self.ssh.chats.of.get(&link.profile.id());
+        let key = self.shelves_key(link, own, others);
+        if let Some((cached_key, ref cached)) = *self.ssh.shelf_cache.borrow()
+            && cached_key == key
+        {
+            return cached.clone();
+        }
         let near = self.near_rows(link, &own.space, others);
         let sessions = link.rows.iter().map(|r| get(r, "session"));
         let sessions: HashSet<_> = sessions.collect();
@@ -309,7 +355,7 @@ impl App {
         let listed: HashSet<_> = listed.collect();
         for t in self.tabs.iter().filter(|t| self.on_shelf(t)) {
             let s = t.ssh.as_ref().expect("on a shelf");
-            let empty = t.docs.is_empty() && s.key == 0 && !t.busy && t.draft.text().is_empty();
+            let empty = t.docs.is_empty() && s.key == 0 && !t.busy && t.draft.is_empty();
             let link = &self.ssh.links[&s.space];
             if !empty && !listed.contains(&t.id) {
                 let last = t.last_used().unwrap_or_else(time::now);
@@ -327,6 +373,8 @@ impl App {
         }
         all.sort_by_key(|shelf| Reverse(shelf.newest()));
         name(&mut all);
+        let all: Shelves = all.into();
+        *self.ssh.shelf_cache.borrow_mut() = Some((key, all.clone()));
         all
     }
     /// The chats of the open project.
@@ -334,22 +382,28 @@ impl App {
         let Some(link) = self.ssh_link() else {
             return Vec::new();
         };
-        let own = |shelf: &Shelf| shelf.project == link.root;
-        let own = self.shelves().into_iter().find(own);
-        own.map(|shelf| shelf.chats).unwrap_or_default()
+        self.shelves()
+            .iter()
+            .find(|shelf| shelf.project == link.root)
+            .map(|shelf| shelf.chats.clone())
+            .unwrap_or_default()
     }
     /// Those of the other folders for the search, each with the name of its folder.
     pub(crate) fn ssh_others(&self) -> Vec<(String, Far)> {
         let Some(link) = self.ssh_link() else {
             return Vec::new();
         };
-        let others = self.shelves().into_iter();
-        let others = others.filter(|shelf| shelf.project != link.root);
-        let named = |shelf: Shelf| {
-            let name = folder(&shelf.dir).to_owned();
-            shelf.chats.into_iter().map(move |far| (name.clone(), far))
-        };
-        others.flat_map(named).collect()
+        self.shelves()
+            .iter()
+            .filter(|shelf| shelf.project != link.root)
+            .flat_map(|shelf| {
+                let name = folder(&shelf.dir);
+                shelf
+                    .chats
+                    .iter()
+                    .map(move |far| (name.to_owned(), far.clone()))
+            })
+            .collect()
     }
     pub fn ssh_archive(&self, c: Ink) -> El<'_> {
         let Some(link) = self.ssh_link() else {
@@ -368,10 +422,10 @@ impl App {
                 .fold(col, |col, line| col.push(chat_row(line, c)))
         }
         col = self.shelf_rows(col, link, above, c);
-        crate::kit::scroll(col.push(self.ssh_shelf(link, c)))
+        let list = crate::kit::scroll(col.push(self.ssh_shelf(link, c)))
             .height(Fill)
-            .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y))
-            .into()
+            .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y));
+        crate::smooth::smooth(list, self.moves())
     }
     /// Only the rows that are in view become widgets: there can be hundreds.
     fn shelf_rows<'a>(
@@ -381,78 +435,63 @@ impl App {
         above: f32,
         c: Ink,
     ) -> Column<'a, Msg> {
-        enum Part {
-            Name(String),
+        enum Part<'s> {
+            Name(&'s str),
             Empty,
             Away(usize),
-            Chat(Box<Far>, String),
+            Chat(&'s Far, &'s str),
         }
         let mut heights = Heights::default();
         let mut parts = Vec::new();
         let own = &self.current().ssh.as_ref().expect("a link").space;
-        let mut shelves = self.shelves();
-        // The folders of the user stand on top, whatever project a chat is from.
-        let mut filed: BTreeMap<String, Vec<(Far, String)>> = BTreeMap::new();
+        let shelves = self.shelves();
+        // Classify each row once. Only visible rows need owned widget data.
+        let mut filed: BTreeMap<&str, Vec<(&Far, &str)>> = BTreeMap::new();
+        let mut normal = Vec::with_capacity(shelves.len());
         let mut away = Vec::new();
         let mut top = Vec::new();
-        for shelf in &mut shelves {
-            let hidden = |far: &Far| {
+        for shelf in shelves.iter() {
+            let mut lifted = false;
+            let mut ordinary = Vec::with_capacity(shelf.chats.len());
+            for far in &shelf.chats {
                 let key = note_key(own, far.conn, &far.session);
-                !far.current && key.is_some_and(|key| self.shelved(&key, far.last))
-            };
-            let (gone, here) = std::mem::take(&mut shelf.chats)
-                .into_iter()
-                .partition(hidden);
-            shelf.chats = here;
-            let gone: Vec<Far> = gone;
-            away.extend(gone.into_iter().map(|far| (far, shelf.dir.clone())));
-            let pinned = |far: &Far| {
-                let key = note_key(own, far.conn, &far.session);
-                key.is_some_and(|key| self.pinned(&key))
-            };
-            let (lifted, here): (Vec<_>, _) = std::mem::take(&mut shelf.chats)
-                .into_iter()
-                .partition(pinned);
-            shelf.chats = here;
-            shelf.lifted = !lifted.is_empty();
-            top.extend(lifted.into_iter().map(|far| (far, shelf.dir.clone())));
-            let (kept, moved): (Vec<_>, Vec<_>) = std::mem::take(&mut shelf.chats)
-                .into_iter()
-                .map(|far| {
-                    let key = note_key(own, far.conn, &far.session);
-                    (
-                        key.and_then(|key| self.notes.folder(&key).map(str::to_owned)),
-                        far,
-                    )
-                })
-                .partition(|(folder, _)| folder.is_none());
-            shelf.chats = kept.into_iter().map(|(_, far)| far).collect();
-            for (folder, far) in moved {
-                let all = filed.entry(folder.unwrap_or_default()).or_default();
-                all.push((far, shelf.dir.clone()))
+                let key = key.as_deref();
+                let row = (far, shelf.dir.as_str());
+                if !far.current && key.is_some_and(|k| self.shelved(k, far.last)) {
+                    away.push(row);
+                } else if key.is_some_and(|k| self.pinned(k)) {
+                    top.push(row);
+                    lifted = true;
+                } else if let Some(folder) = key.and_then(|k| self.chat_folder(k)) {
+                    filed.entry(folder).or_default().push(row);
+                    lifted = true;
+                } else {
+                    ordinary.push(row);
+                }
             }
+            normal.push((shelf.name.as_str(), lifted, ordinary));
         }
         // What is pinned stands over all folders, the newest first.
         top.sort_by_key(|(far, _)| Reverse(far.last));
-        let top = (!top.is_empty()).then(|| ("Sabitlenenler".to_owned(), top));
+        let top = (!top.is_empty()).then_some(("Sabitlenenler", top));
         for (name, chats) in top.into_iter().chain(filed) {
             heights.push(HEADER);
             parts.push(Part::Name(name));
             for (far, dir) in chats {
                 heights.push(CARD);
-                parts.push(Part::Chat(far.into(), dir))
+                parts.push(Part::Chat(far, dir))
             }
         }
-        for shelf in shelves {
+        for (name, lifted, chats) in normal {
             heights.push(HEADER);
-            parts.push(Part::Name(shelf.name));
-            if shelf.chats.is_empty() && !shelf.lifted {
+            parts.push(Part::Name(name));
+            if chats.is_empty() && !lifted {
                 heights.push(HEADER);
                 parts.push(Part::Empty)
             }
-            for far in shelf.chats {
+            for (far, dir) in chats {
                 heights.push(CARD);
-                parts.push(Part::Chat(far.into(), shelf.dir.clone()))
+                parts.push(Part::Chat(far, dir))
             }
         }
         if !away.is_empty() {
@@ -460,7 +499,7 @@ impl App {
             parts.push(Part::Away(away.len()));
             for (far, dir) in away.into_iter().filter(|_| self.shelf) {
                 heights.push(CARD);
-                parts.push(Part::Chat(far.into(), dir))
+                parts.push(Part::Chat(far, dir))
             }
         }
         let offset = self.archive_offset - above;
@@ -483,15 +522,15 @@ impl App {
                     .height(HEADER)
                     .into(),
                 Part::Chat(far, dir) => {
-                    let key = note_key(own, far.conn, &far.session);
                     let naming = self.naming.as_ref().filter(|n| {
+                        let key = note_key(own, far.conn, &far.session);
                         !n.here
                             && (n.tab.is_some() && n.tab == far.tab
                                 || n.key.is_some() && n.key == key)
                     });
                     match naming {
                         Some(naming) => name_card(naming, far.conn.provider(), c),
-                        None => chat_row(self.shelf_line(*far, (&dir, at), link, now, c), c),
+                        None => chat_row(self.shelf_line(far.clone(), (dir, at), link, now, c), c),
                     }
                 }
             })
@@ -501,7 +540,7 @@ impl App {
     fn shelf_line(&self, far: Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
         let space = self.current().ssh.as_ref().map_or("", |s| &s.space);
         let key = note_key(space, far.conn, &far.session);
-        let tint = key.as_ref().map_or(0, |key| self.notes.tint(key));
+        let tint = key.as_ref().map_or(0, |key| self.chat_tint(key));
         let y = y.min(self.height - MENU_H).max(12.) as u32;
         let pin = key
             .clone()

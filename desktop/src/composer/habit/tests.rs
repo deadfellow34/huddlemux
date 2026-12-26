@@ -135,7 +135,7 @@ fn a_waiting_message_can_go_into_the_answer() {
     assert!(a.current().error.ends_with("Mesaj sırada duruyor."));
 }
 #[test]
-fn the_next_message_does_not_wait_for_one_on_its_way() {
+fn the_next_live_message_follows_the_receipt_in_the_same_turn() {
     let (mut a, _inbox) = answering();
     let _ = a.update(Set::Direct(true).into());
     write(&mut a, "Kısa tut");
@@ -144,14 +144,19 @@ fn the_next_message_does_not_wait_for_one_on_its_way() {
     assert!(a.current().draft.is_empty());
     assert!(sees(&a, "Kısa tut") && sees(&a, "Yanıta iletiliyor"));
     write(&mut a, "Sonra özetle");
-    assert_eq!(a.send_face().0, "queue");
-    assert!(sees(&a, "Enter sıraya ekler, yanıt bitince gider"));
+    enter(&mut a, Modifiers::COMMAND);
+    write(&mut a, "Önce test et");
     enter(&mut a, NONE);
-    assert_eq!(queue(&a), ["Sonra özetle"]);
-    write(&mut a, "Test ekle");
+    assert_eq!(queue(&a), ["Sonra özetle", "Önce test et"]);
+    write(&mut a, "Bu da taslak");
     a.tab().apply_output(Output::Steering(Steering::Accepted));
-    assert_eq!((direction(&a), queue(&a).len()), (None, 1));
-    assert_eq!(a.current().draft.text().trim_end(), "Test ekle");
+    assert_eq!(direction(&a), Some("Önce test et"));
+    assert_eq!(a.send_face().0, "up");
+    a.tab().apply_output(Output::Steering(Steering::Accepted));
+    assert_eq!(direction(&a), None);
+    assert_eq!(queue(&a), ["Sonra özetle"]);
+    assert_eq!(a.current().turn, 1);
+    assert_eq!(a.current().draft.text().trim_end(), "Bu da taslak");
     assert!(!sees(&a, "Yanıta iletiliyor"));
 }
 #[test]
@@ -264,4 +269,122 @@ fn the_tips_and_the_table_name_the_keys_that_were_chosen() {
     let again = Prefs::parse(a.prefs.encode().as_bytes());
     assert!(!again.enter && again.direct);
     assert!(Prefs::parse(b"{}").enter && !Prefs::parse(b"{}").direct);
+}
+
+#[test]
+fn codex_takes_clicked_rows_in_click_order_once_each() {
+    let (mut a, _inbox) = answering();
+    a.tab().chat.connection = Connection::Codex;
+    for words in ["Sonraya kalsın", "Üç", "Bir", "İki"] {
+        a.tab().followups.admit(words.into(), 1).unwrap();
+    }
+    a.tab().followups.show = true;
+    let ids: Vec<_> = a
+        .current()
+        .followups
+        .queue
+        .rows()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    for n in [2, 2, 3, 3, 1, 0] {
+        let _ = a.update(Msg::Queue(Action::Into(ids[n])));
+    }
+    assert!(sees(&a, "Bu tura iletilecek"));
+    let _ = a.update(Msg::Queue(Action::Keep(ids[0])));
+    for word in ["Bir", "İki", "Üç"] {
+        assert_eq!(direction(&a), Some(word));
+        a.tab().apply_output(Output::Steering(Steering::Accepted));
+    }
+    assert!(direction(&a).is_none());
+    assert_eq!(queue(&a), ["Sonraya kalsın"]);
+    assert!(sees(&a, "Asistan mesajı aldı"));
+}
+
+#[test]
+fn codex_shortcut_reports_elapsed_wait_and_restores_unconfirmed_input() {
+    let (mut a, _inbox) = answering();
+    a.tab().chat.connection = Connection::Codex;
+    write(&mut a, "Bekle");
+    enter(&mut a, Modifiers::COMMAND);
+    a.tab().followups.sent_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
+    assert!(sees(&a, "Kabul bekleniyor"));
+    write(&mut a, "A dosyasını atla");
+    enter(&mut a, Modifiers::COMMAND);
+    assert!(sees(&a, "Bu tura iletilecek"));
+    write(&mut a, "Taslak");
+    a.tab()
+        .apply_output(Output::Steering(Steering::Unconfirmed));
+    a.tab().apply_output(Output::Steering(Steering::Ready));
+    assert_eq!(direction(&a), None);
+    assert_eq!(a.current().draft.text().trim_end(), "Bekle\n\nTaslak");
+    assert_eq!(queue(&a), ["A dosyasını atla"]);
+    assert!(a.current().followups.queue.paused);
+    assert!(!sees(&a, "Bu tura iletilecek"));
+    assert!(!sees(&a, "Asistan mesajı aldı"));
+}
+
+#[test]
+fn pausing_and_removing_pending_directions_respects_the_original_turn() {
+    for finish in [true, false] {
+        let (mut a, _inbox) = answering();
+        for words in ["Bir", "İki", "Üç"] {
+            write(&mut a, words);
+            let _ = a.update(Msg::Queue(Action::Now));
+        }
+        let remove = a.current().followups.queue.rows()[0].id;
+        let _ = a.update(Msg::Queue(Action::Remove(remove)));
+        let _ = a.update(Msg::Queue(Action::Toggle));
+        a.tab().apply_output(Output::Steering(Steering::Accepted));
+        assert_eq!(direction(&a), None);
+        assert_eq!(queue(&a), ["Üç"]);
+        if finish {
+            let chat = Box::new(a.current().chat.clone());
+            a.tab().apply_output(Output::Done(chat, Ok(())));
+            assert!(a.current().followups.queue.paused);
+            assert!(!sees(&a, "Bu tura iletilecek"));
+        } else {
+            let _ = a.update(Msg::Queue(Action::Toggle));
+            assert_eq!(direction(&a), Some("Üç"));
+        }
+    }
+}
+
+#[test]
+fn the_live_button_cannot_start_a_new_turn_or_steer_another_chat() {
+    let (mut a, inbox) = answering();
+    let (id, turn) = (a.current().id, a.current().turn);
+    write(&mut a, "Sadece buraya");
+    for action in [
+        Action::SteerHere(id + 1, turn),
+        Action::SteerHere(id, turn + 1),
+    ] {
+        let _ = a.queue_action(action);
+        assert_eq!(direction(&a), None);
+    }
+    a.tab().busy = false;
+    let _ = a.queue_action(Action::SteerHere(id, turn));
+    assert!(inbox.try_recv().is_err() && queue(&a).is_empty());
+    assert_eq!(a.current().draft.text().trim_end(), "Sadece buraya");
+    a.tab().busy = true;
+    let _ = a.queue_action(Action::SteerHere(id, turn));
+    assert_eq!(direction(&a), Some("Sadece buraya"));
+}
+
+#[test]
+fn later_directions_cannot_skip_a_paused_one() {
+    let (mut a, _inbox) = answering();
+    for words in ["Bir", "İki"] {
+        write(&mut a, words);
+        let _ = a.queue_action(Action::Now);
+    }
+    let _ = a.queue_action(Action::Toggle);
+    a.tab().apply_output(Output::Steering(Steering::Accepted));
+    write(&mut a, "Üç");
+    let _ = a.queue_action(Action::Now);
+    assert_eq!(direction(&a), None);
+    let _ = a.queue_action(Action::Toggle);
+    assert_eq!(direction(&a), Some("İki"));
+    a.tab().apply_output(Output::Steering(Steering::Accepted));
+    assert_eq!(direction(&a), Some("Üç"));
 }

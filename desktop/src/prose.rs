@@ -893,8 +893,8 @@ mod tests {
             "1. bir\n\n   ```\n   a\n   ```\n2. iki\n\n```\nb\n```".into(),
         );
         let page = Page::new(Ink::new(true), 16., 736., Place::Chat(0), &doc);
-        let _ = page.view(doc.pieces[0].content.items());
+        let _ = page.view(doc.pieces[0].items(&doc.raw));
         assert_eq!(page.blocks.get(), 2);
-        assert!(block(doc.pieces[0].content.items(), 1).is_some_and(|(_, code)| code == "b\n"));
+        assert!(block(doc.pieces[0].items(&doc.raw), 1).is_some_and(|(_, code)| code == "b\n"));
     }
 }

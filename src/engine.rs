@@ -50,8 +50,6 @@ pub struct Engine {
     pub transport: Option<fn() -> Box<dyn Transport>>,
     /// Another Ortak wants the chat, but something still runs here.
     busy: Option<system::Lock>,
-    /// It has got the chat.
-    given: bool,
 }
 impl Engine {
     pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
@@ -87,8 +85,7 @@ impl Engine {
             self.busy = None;
             return false;
         };
-        let winds = self.winding.as_ref().is_some_and(|w| !w.over());
-        if working || winds || self.speaks() || !self.chores().is_empty() {
+        if working || !self.can_release() {
             if self.busy.is_none() {
                 self.busy = takeover::busy(key)
             }
@@ -101,8 +98,11 @@ impl Engine {
         self.api = None;
         self.lock = None;
         self.busy = None;
-        self.given = true;
         true
+    }
+    /// A stopped turn may still be waiting for its process to finish.
+    pub fn can_release(&self) -> bool {
+        self.winding.as_ref().is_none_or(|w| w.over()) && !self.speaks() && self.chores().is_empty()
     }
     /// Something can still come before the next message.
     pub fn attends(&self) -> bool {
@@ -256,20 +256,29 @@ impl Engine {
         out: &mut dyn Sink,
     ) -> Result<(), String> {
         if self.local.is_none() {
-            let (model, effort) = if chat.id.is_none() {
-                (chat.model.clone(), chat.effort.clone())
-            } else {
-                chat.acp_choice.clone()
-            };
-            let client = acp::Client::open(chat, history, out)?;
+            let mut choices = chat.acp_choice.clone();
+            if chat.id.is_none() {
+                choices.model = chat.model.clone();
+                choices.effort = chat.effort.clone();
+            }
+            // An ACP client holds unsent personal instructions until its first
+            // prompt. Commit its session ID only after setup succeeds too.
+            let mut opening = chat.clone();
+            let mut client = acp::Client::open(&mut opening, history, out)?;
+            // Do not retain a partially configured client on failure. A retry
+            // must never silently send with the provider's default settings.
+            for (kind, choice) in [
+                ("mode", choices.mode),
+                ("model", choices.model),
+                ("effort", choices.effort),
+            ] {
+                if let Some(value) = choice {
+                    client.configure(kind, &value, out)?;
+                }
+            }
             self.local = Some(client);
-            chat.acp_choice = Default::default();
-            if let Some(m) = model {
-                self.configure(chat, "model", &m, out)?
-            }
-            if let Some(e) = effort {
-                self.configure(chat, "effort", &e, out)?
-            }
+            opening.acp_choice = Default::default();
+            *chat = opening;
         }
         self.sync(chat);
         Ok(())
@@ -288,9 +297,31 @@ impl Engine {
         value: &str,
         out: &mut dyn Sink,
     ) -> Result<(), String> {
-        if self.local.is_none() && chat.remote.is_some() && self.given {
-            // Another window had the chat meanwhile.
-            self.open(chat, false, out)?
+        if self.local.is_none() && chat.connection.profile().is_some() {
+            // A cached picker can be used before the first turn or after an idle release.
+            // Don't reapply a stale choice just before replacing it.
+            let mut opening = chat.clone();
+            if kind == "model" {
+                opening.acp_choice.model = None;
+                opening.acp_choice.effort = None;
+                if opening.id.is_none() {
+                    opening.model = None;
+                    opening.effort = None;
+                }
+            } else if kind == "effort" {
+                opening.acp_choice.effort = None;
+                if opening.id.is_none() {
+                    opening.effort = None;
+                }
+            } else if kind == "mode" {
+                opening.acp_choice.mode = None;
+            }
+            let result = self.open(&mut opening, false, out);
+            if self.local.is_some() {
+                *chat = opening;
+                self.sync(chat);
+            }
+            result?;
         }
         self.local
             .as_mut()

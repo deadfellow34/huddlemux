@@ -21,7 +21,7 @@ pub fn detect() -> Backend {
     }
     #[cfg(windows)]
     {
-        return Backend::WindowsSpeech;
+        Backend::WindowsSpeech
     }
     #[cfg(not(windows))]
     {
@@ -67,7 +67,7 @@ pub fn dictate_once(english: bool, seconds: u8) -> Result<String, String> {
         if text.is_empty() {
             return Err("Ses algılanamadı veya Windows konuşma paketi kurulu değil.".into());
         }
-        return Ok(text);
+        Ok(text)
     }
     #[cfg(not(windows))]
     {

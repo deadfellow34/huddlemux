@@ -42,13 +42,23 @@ fn an_answer_counts_although_another_process_holds_its_pipe() {
     assert!(start.elapsed() < Duration::from_secs(3))
 }
 
-fn client(dir: &Path, spec: &crate::discovery::LaunchSpec) -> Client {
+fn client(name: &str, script: &str) -> (PathBuf, Client) {
+    let (dir, spec) = program(name, &format!("echo ready\n{script}"));
     let mut cmd = std::process::Command::new(&spec.exe);
-    cmd.current_dir(dir)
+    cmd.current_dir(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    Client {
-        pipe: Pipe::from_child(cmd.spawn().unwrap()).unwrap(),
+    let pipe = Pipe::from_child(cmd.spawn().unwrap()).unwrap();
+    // Time the agent after startup. On a busy build machine, spawning a new
+    // executable can itself take longer than the simulated silence limit.
+    let ready = pipe
+        .lines
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, b"ready\n");
+    let client = Client {
+        pipe,
         profile: Profile::Antigravity,
         dir: dir.to_owned(),
         base: dir.to_owned(),
@@ -73,14 +83,52 @@ fn client(dir: &Path, spec: &crate::discovery::LaunchSpec) -> Client {
         free: false,
         picked: None,
         words: None,
-    }
+    };
+    (dir, client)
 }
+#[test]
+fn idle_release_needs_a_way_back_and_no_unsent_instructions() {
+    let (dir, mut agent) = client("idle-release", "read end");
+    assert!(!agent.can_resume_after_idle());
+    agent.caps.resume = true;
+    assert!(agent.can_resume_after_idle());
+    agent.words = Some("Use the project conventions".into());
+    assert!(!agent.can_resume_after_idle());
+    agent.caps.resume = false;
+    agent.caps.load = true;
+    assert!(!agent.can_resume_after_idle());
+    agent.words = None;
+    assert!(agent.can_resume_after_idle());
+    drop(agent);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saving_a_resumed_session_does_not_charge_a_replayed_usage_event() {
+    let (dir, mut agent) = client("usage-on-resume", "read end");
+    let mut out = crate::subscription::window::Window::new();
+    let usage = Tokens {
+        input: 10,
+        total: 10,
+        ..Default::default()
+    };
+    agent.apply_live_usage(usage, &mut out);
+    agent.save(&mut out).unwrap();
+    assert_eq!(out.state().stats.tokens.total, 0);
+    agent.base_stats = Some(out.state().stats);
+    agent.apply_live_usage(usage, &mut out);
+    agent.save(&mut out).unwrap();
+    agent.save(&mut out).unwrap();
+    assert_eq!(out.state().stats.tokens.total, 10);
+    assert_eq!(registry::read(&dir).unwrap()[0].usage.len(), 1);
+    drop(agent);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 const DONE: &str = r#"echo '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'"#;
 /// How a turn ends with an agent that does this after it got the message.
 fn turn(name: &str, does: &str) -> Result<()> {
-    let (dir, spec) = program(name, "");
-    write(&spec.exe, &format!("read a\n{does}\n{DONE}\nread b"));
-    let mut c = client(&dir, &spec);
+    let (dir, mut c) = client(name, &format!("read a\n{does}\n{DONE}\nread b"));
     let limits = (Duration::from_secs(1), Duration::from_secs(4));
     crate::patience::SHORT.set(Some(limits));
     let end = c.rpc(
@@ -113,15 +161,13 @@ fn only_the_silence_of_an_agent_ends_its_turn() {
 
 /// What the agent hears when it asks for a step of a chat with this mode.
 fn heard(name: &str, mode: Mode, options: &str) -> (String, usize) {
-    let (dir, spec) = program(name, "");
     let asks = format!(
         r#"echo '{{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{{"sessionId":"s","toolCall":{{"toolCallId":"t","title":"make","kind":"execute","rawInput":{{"command":"make"}}}},"options":[{options}]}}}}'"#
     );
-    write(
-        &spec.exe,
+    let (dir, mut c) = client(
+        name,
         &format!("read a\n{asks}\nread b\necho \"$b\" > heard\n{DONE}\nread c"),
     );
-    let mut c = client(&dir, &spec);
     let mut window = crate::subscription::window::Window::new();
     c.rule(mode);
     let limits = (Duration::from_millis(1500), Duration::from_millis(1500));
@@ -152,4 +198,106 @@ fn with_full_access_an_agent_hears_yes_at_once() {
     let (words, _) = heard("asks", Mode::Provider, &all);
     assert!(!words.contains(r#""y1""#) && !words.contains(r#""y2""#));
     assert!(!heard("no-yes", Mode::Full, NO).0.contains(r#""y"#));
+}
+
+/// Two directions are already waiting when the agent runs its first tool.
+struct Directions {
+    window: crate::subscription::window::Window,
+    messages: std::array::IntoIter<&'static str, 2>,
+}
+impl Sink for Directions {
+    fn state(&mut self) -> &mut crate::hud::Hud {
+        self.window.state()
+    }
+    fn push(&mut self, text: &str) {
+        self.window.told.push(text.into());
+    }
+    fn steering(&mut self, status: Steering) {
+        self.window.told.push(format!("{status:?}"));
+    }
+    fn take_direction(&mut self) -> Option<String> {
+        if self.state().progress.tools == 0 {
+            return None;
+        }
+        assert!(self.state().progress.active.is_empty());
+        let direction = self.messages.next()?;
+        self.push(direction);
+        Some(direction.into())
+    }
+    fn event(&mut self, event: Event) {
+        if let Event::Commands(_) = event {
+            self.window.stopped = true;
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.window.stopped
+    }
+}
+
+fn steer(name: &str, after: &str) -> (Result<()>, Vec<String>) {
+    let script = r#"
+hear() {
+    IFS= read -r line || exit 1
+    case "$line" in *"$1"*) ;; *) exit 1 ;; esac
+}
+hear session/prompt
+echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t","kind":"execute","title":"make"},"options":[{"optionId":"y","kind":"allow_once"}]}}'
+hear selected
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}}}'
+hear session/cancel
+echo '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}'
+hear first
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"other"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":2}}}'
+"#;
+    let (dir, mut agent) = client(name, &format!("{script}\n{after}\nread end"));
+    agent.profile = Profile::OpenCode;
+    agent.rule(Mode::Full);
+    let mut out = Directions {
+        window: crate::subscription::window::Window::new(),
+        messages: ["first", "second"].into_iter(),
+    };
+    let limit = Duration::from_secs(2);
+    crate::patience::SHORT.set(Some((limit, limit)));
+    let result = agent.send("start", &[], &mut out);
+    crate::patience::SHORT.set(None);
+    drop(agent);
+    fs::remove_dir_all(dir).unwrap();
+    (result, out.window.told)
+}
+
+#[test]
+fn a_direction_waits_for_the_previous_prompt_to_be_heard() {
+    let after = r#"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}'
+hear session/cancel
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
+hear second
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#;
+    let (result, events) = steer("acp-steer", after);
+    result.unwrap();
+    assert_eq!(
+        events,
+        ["Ready", "first", "Accepted", "reply", "second", "Accepted"]
+    );
+}
+
+#[test]
+fn a_replacement_that_fails_or_is_stopped_gets_no_receipt() {
+    let rejected = r#"echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601}}'"#;
+    let stopped = r#"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}'
+hear session/cancel
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
+"#;
+    for (name, after, ok) in [
+        ("acp-rejected", rejected, false),
+        ("acp-disconnected", "exit 1", false),
+        ("acp-stopped", stopped, true),
+    ] {
+        let (result, events) = steer(name, after);
+        assert_eq!(result.is_ok(), ok, "{name}: {result:?}");
+        assert_eq!(events, ["Ready", "first", "Unconfirmed"], "{name}");
+    }
 }

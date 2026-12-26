@@ -160,22 +160,11 @@ pub fn kept<'a>(before: &str, more: &'a str) -> Cow<'a, str> {
     if !near(more) && !near(&before[line..]) && !(before.ends_with(':') && more.starts_with('\\')) {
         return Cow::Borrowed(more);
     }
-    let mut state = State::default();
-    let mut text = String::with_capacity(more.len() + 8);
-    for c in before.chars() {
-        state.next(c);
-    }
-    for c in more.chars() {
-        if state.next(c) {
-            text.push('\\')
-        }
-        text.push(c)
-    }
-    Cow::Owned(text)
+    State::after(before).push(more)
 }
 /// What has been read of a page so far, as far as paths need it.
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     /// Inside of a block of code, and of code in a sentence.
     block: bool,
     code: bool,
@@ -189,6 +178,32 @@ struct State {
     stroke: bool,
 }
 impl State {
+    pub(crate) fn after(text: &str) -> Self {
+        let mut state = Self::default();
+        for c in text.chars() {
+            state.next(c);
+        }
+        state
+    }
+
+    /// Carry fence and escape state across network chunks. A new string
+    /// is needed only when a backslash actually needs doubling.
+    pub(crate) fn push<'a>(&mut self, more: &'a str) -> Cow<'a, str> {
+        let mut output = String::new();
+        let mut start = 0;
+        for (at, c) in more.char_indices() {
+            if self.next(c) {
+                output.push_str(&more[start..at]);
+                output.push('\\');
+                start = at;
+            }
+        }
+        if output.is_empty() {
+            return Cow::Borrowed(more);
+        }
+        output.push_str(&more[start..]);
+        Cow::Owned(output)
+    }
     /// Whether Markdown would take the stroke in front of `c` away.
     fn next(&mut self, c: char) -> bool {
         if c == '`' {
@@ -312,6 +327,21 @@ mod tests {
             }
         }
         words
+    }
+    #[test]
+    fn chunks_match_a_single_pass_at_every_utf8_boundary() {
+        let input =
+            "Dosya C:\\iş\\.foo\\_bar ve `D:\\test\\_x`\n```\nD:\\test\\.x\n```\nE:\\src\\(a)\\*x";
+        let expected = kept("", input);
+        let mut state = State::default();
+        let mut out = String::new();
+        for (i, c) in input.char_indices() {
+            let chunk = &input[i..i + c.len_utf8()];
+            out.push_str(&state.push(chunk));
+            let mut resumed = State::after(&input[..i]);
+            assert_eq!(resumed.push(&input[i..]), kept(&input[..i], &input[i..]));
+        }
+        assert_eq!(out, expected);
     }
     #[test]
     fn markdown_takes_no_stroke_of_a_path_away() {

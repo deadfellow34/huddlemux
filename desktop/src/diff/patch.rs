@@ -406,6 +406,23 @@ impl Reader {
         }
     }
     fn line(&mut self, line: &str, next: &[Cow<str>]) {
+        if line == "\\ No newline at end of file"
+            && let Some(hunk) = self.files.last_mut().and_then(|f| f.hunks.last_mut())
+            && let Some(run) = hunk.runs.last()
+        {
+            let note = crate::lang::say(match run.kind {
+                Kind::Added => "Yeni sürümde son satır sonu yok",
+                Kind::Removed => "Eski sürümde son satır sonu yok",
+                _ => "Dosya sonunda satır sonu yok",
+            });
+            if !hunk.place.contains(note.as_ref()) {
+                if !hunk.place.is_empty() {
+                    hunk.place.push_str(" · ");
+                }
+                hunk.place.push_str(&note);
+            }
+            return;
+        }
         let follows = |i: usize, start: &str| next.get(i).is_some_and(|l| l.starts_with(start));
         // "--- a" and "+++ b" can be a removed and an added line as well. They
         // name a file only before a hunk or at the end.
@@ -599,6 +616,14 @@ mod tests {
         let new = &files[1];
         assert_eq!((new.change, new.added), (Change::Created, 2));
         assert_eq!(new.hunks[0].runs[0].text, "# Başlık\n\tgirinti");
+    }
+
+    #[test]
+    fn a_final_line_break_has_a_visible_explanation_but_no_extra_row() {
+        let rows =
+            files("--- a/t\n+++ b/t\n@@ -1 +1 @@\n-same\n\\ No newline at end of file\n+same\n");
+        assert!(rows[0].hunks[0].place.contains("Eski sürümde"));
+        assert_eq!((rows[0].removed, rows[0].added), (1, 1));
     }
 
     #[test]

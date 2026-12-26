@@ -511,7 +511,10 @@ fn acp_steps_show_what_was_asked_and_a_growing_output_at_a_calm_pace() {
         (edit.input.as_str(), edit.output.as_str()),
         ("src/ı.rs", "Tamam")
     );
-    assert_eq!(edit.patch, "src/ı.rs\n-a\n+b");
+    assert_eq!(
+        edit.patch,
+        "--- a/src/ı.rs\n+++ b/src/ı.rs\n@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file"
+    );
     // 600 cumulative updates came in, but not 600 copies went out.
     let count = turn.events.iter().filter(|e| matches!(e, Event::Tool(_)));
     let count = count.count();

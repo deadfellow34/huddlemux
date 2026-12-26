@@ -22,6 +22,10 @@ fn the_sub_agents_of_a_terminal_stand_in_its_turn_and_go_on_after_it() {
     log.asks("Paketleri incele");
     log.says("tool_use", "Bakıyorum.");
     let one = log.sends("a1", "Ödeme paketi");
+    // Untimed agents are numbered as they are discovered. Directory
+    // enumeration does not guarantee creation order.
+    look(&mut a);
+    assert_eq!(list(&a, 0), [("Ödeme paketi", Running)]);
     let two = log.sends("a2", "Kargo paketi");
     look(&mut a);
     let both = [("Ödeme paketi", Running), ("Kargo paketi", Running)];

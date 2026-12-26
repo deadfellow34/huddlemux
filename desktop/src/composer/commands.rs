@@ -57,6 +57,10 @@ const LOCAL: &[Local] = &[
     ("/acp copilot", "Copilot ile yeni sohbet", "goggles"),
     ("/load", "Asistandaki geçmişi yükle", "pull"),
     ("/tools", "Araçlar merkezi (otomasyon, SSH, proje)", "tools"),
+    ("/team", "Ekip sohbetini aç", "person"),
+    ("/sandbox", "Deney alanlarını aç", "branch"),
+    ("/intel", "Akıllı araçları aç", "tools"),
+    ("/standup", "Çalışma raporunu aç", "list"),
     ("/split", "Çoklu bölünmüş ekran (2×1 / 2×2)", "columns"),
     ("/term", "Gömülü gerçek terminal (PTY)", "shell"),
     ("/verify", "Otomatik doğrulama döngüsü", "check"),
@@ -357,6 +361,25 @@ mod tests {
         assert_eq!(spoken("//compact ".into()), "/compact");
         assert_eq!(spoken("/compact ".into()), "/compact");
         assert_eq!(spoken(" Merhaba ".into()), " Merhaba ");
+    }
+
+    #[test]
+    fn suite_shortcuts_reach_the_expected_page_through_send() {
+        use crate::suite::intel_ui::IntelTab;
+        for (cmd, page) in [
+            ("/standup", IntelTab::BridgeAndReport),
+            ("/sandbox", IntelTab::Sandbox),
+            ("/intel", IntelTab::Sandbox),
+        ] {
+            let mut a = App::new().0;
+            a.tab().draft = text_editor::Content::with_text(cmd);
+            assert_eq!(a.judge(cmd), Line::Ours);
+            let _ = a.update(Msg::Send);
+            assert_eq!(a.extra.suite.intel.tab, page);
+            assert!(a.extra.card.is_some());
+            assert!(!a.current().busy);
+        }
+        assert_eq!(App::new().0.judge("/team"), Line::Ours);
     }
 
     #[test]

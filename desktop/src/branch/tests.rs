@@ -80,6 +80,10 @@ fn a_message_is_written_anew_in_a_chat_beside_the_old_one() {
     assert_eq!(t.chat.model.as_deref(), Some("model-x"));
     let seen = Window::new().texts(&a);
     assert!(seen.contains(&KNOWS.into()), "{seen:?}");
+    assert!(
+        seen.contains(&"Fotoğraf veya dosya ekle…".into()),
+        "{seen:?}"
+    );
     assert!(!seen.contains(&STAYS.into()));
     let old = &a.tabs[0];
     assert_eq!((old.docs.len(), old.draft.text().trim_end()), (5, "yarım"));
@@ -87,6 +91,11 @@ fn a_message_is_written_anew_in_a_chat_beside_the_old_one() {
     begin(&mut a, 0, false, true);
     assert_eq!(a.current().chat.fork, at("t1"));
     assert_eq!(a.current().title, "Kargo listesi (3)");
+    assert!(
+        !Window::new()
+            .texts(&a)
+            .contains(&"Fotoğraf veya dosya ekle…".into())
+    );
 }
 
 #[test]
@@ -207,6 +216,13 @@ fn the_first_message_needs_nothing_from_the_old_chat() {
     let t = a.current();
     assert!(t.docs.is_empty() && t.chat.fork.is_none() && !t.named);
     assert_eq!(t.draft.text().trim_end(), "Önbellek ekle");
+    // Fetching or configuring model choices also increments the worker counter.
+    a.tab().turn = 3;
+    let mut w = Window::new();
+    let attach = "Fotoğraf veya dosya ekle…".to_owned();
+    assert!(w.texts(&a).contains(&attach));
+    a.tab().begin_attempt("Önbellek ekle".into(), None);
+    assert!(!w.texts(&a).contains(&attach));
 }
 
 #[test]

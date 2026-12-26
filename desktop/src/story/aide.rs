@@ -244,7 +244,7 @@ impl App {
         let page = |c: Ink, size: f32, room: f32| {
             let mut page = Page::new(c, size, room, Place::Aide(i), d);
             page.wrap = self.current().wrap;
-            page.begin(first_block(n)).view(piece.content.items())
+            page.begin(first_block(n)).view(piece.items(&d.raw))
         };
         let width = self.chat_width();
         let quiet = |words: El<'a>| -> El<'a> {

@@ -75,7 +75,7 @@ impl Turn {
     fn now(&self, offset: usize, seen: u64, reply: &mut Reply) -> Result<String, String> {
         self.read(offset, reply)?;
         let p = self.output.lock().map_err(|_| STALE)?;
-        let (steps, until) = p.steps.since(seen, Steps::Names);
+        let (steps, (until, _)) = p.steps.since(seen, Steps::Names);
         if reply.active {
             let end = until.max(offset).min(reply.offset);
             reply.delta.truncate(end - offset);

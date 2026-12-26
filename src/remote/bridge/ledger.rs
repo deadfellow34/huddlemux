@@ -70,13 +70,14 @@ pub fn encode(ledger: &Ledger) -> String {
     let turns = turns.map(|t| format!("[{},{},{}]", t.at, t.tools, stats(&t.stats)));
     let (tools, turns): (Vec<_>, Vec<_>) = (tools.collect(), turns.collect());
     format!(
-        r#"{{"whole":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"turns":[{}]}}"#,
+        r#"{{"whole":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"skipped_turns":{},"turns":[{}]}}"#,
         ledger.whole,
         time::now(),
         stats(&ledger.stats),
         ledger.agents,
         ledger.seconds,
         tools.join(","),
+        ledger.skipped_turns.saturating_add(skip),
         turns.join(",")
     )
 }
@@ -126,6 +127,7 @@ pub fn decode(v: &Value<'_>) -> Option<Ledger> {
         tools: tools.filter_map(tool).collect(),
         agents: v["agents"].number()?,
         seconds: v["seconds"].number()?,
+        skipped_turns: v["skipped_turns"].number::<usize>().unwrap_or_default(),
         turns: turns.filter_map(turn).collect(),
         whole: v["whole"].yes(),
     })
@@ -161,11 +163,13 @@ mod tests {
             tools: vec![("Bash".into(), 16), ("\"ad\"".into(), 1)],
             agents: 3,
             seconds: 77,
+            skipped_turns: 0,
             turns: (0..300).map(turn).collect(),
             whole: true,
         };
         let text = encode(&ledger);
         ledger.turns.drain(..100);
+        ledger.skipped_turns = 100;
         assert_eq!(decode(&json::parse(text.as_bytes()).unwrap()), Some(ledger));
         assert!(text.len() < 32 * 1024);
     }

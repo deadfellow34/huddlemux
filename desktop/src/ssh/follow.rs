@@ -62,6 +62,22 @@ pub struct Watch {
     news: Option<Value>,
 }
 impl Watch {
+    pub(crate) fn status(&self) -> &'static str {
+        if self.misses >= MAX_MISSES {
+            "İzleme durdu"
+        } else if self.misses > 0 {
+            "Yeniden deneniyor"
+        } else if !self.on {
+            "İzleme kapalı"
+        } else if self.news.is_some() {
+            "Yeni mesajlar alındı"
+        } else if self.heard {
+            "Canlı izleme"
+        } else {
+            "Güncellemeler bekleniyor"
+        }
+    }
+
     /// After a turn of this window the log is followed from its end on.
     pub(super) fn step_back(&mut self) {
         *self = Self {

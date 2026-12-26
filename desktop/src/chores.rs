@@ -271,7 +271,7 @@ impl App {
         let rows = Column::with_children(rows).spacing(10);
         let count = small(all.len().to_string(), c.muted);
         let body = column![rows, small(WHY, c.muted)].spacing(10);
-        details::part("Arkada çalışanlar", Some(count), body, c)
+        self.details_section("chores", "Arkada çalışanlar", Some(count), body, c)
     }
     /// The line over the message box while no answer is being written.
     pub(crate) fn chores_line(&self, c: Ink) -> Option<El<'_>> {

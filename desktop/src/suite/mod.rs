@@ -1,16 +1,16 @@
 //! Unified suite of multi-agent automation, workspace, safety, voice, webhook,
-//! and project intelligence tools (local + SSH parity, zero hidden token overhead).
+//! and project intelligence tools.
 pub mod automation;
+pub mod intel_ui;
 pub mod pro_ui;
 pub mod tools_ui;
 pub mod workspace;
 
 use crate::{
-    app::{App, Msg, blocking},
+    app::{App, Msg, Tab, blocking},
     dialog::Dialog,
     extra::{self, Card},
-    kit::{Look, press, press_small},
-    remote::Channel,
+    kit::{Look, badge, field, press, press_small, searching},
     theme::{Ink, surface, weight},
     view::{El, glyph, small},
 };
@@ -69,10 +69,12 @@ pub enum DialogKind {
     Prune,
     Tags,
     Backup,
+    Intel,
 }
 
 #[derive(Default)]
 pub struct Suite {
+    hub_filter: String,
     /// Active orchestrator pipeline (#1 & #2).
     pub pipeline: automation::PipelineState,
     /// Auto-verify loop configuration & live state (#2).
@@ -112,10 +114,13 @@ pub struct Suite {
     pub hook_testing: bool,
     /// Project decision log (#15).
     pub decisions: DecisionLog,
+    pub(super) decision_project: Option<automation::Project>,
     pub decision_input: String,
     pub auto_decisions: bool,
     /// Pro suite tools state (Council, Custom Builder, Logs, Hunks, Secrets, Symbols, FS, Fleet, Services, DB, Prune, Tags, TTS, Backup).
     pub pro: pro_ui::ProState,
+    /// Zero-token intelligence, Sandbox, A/B Arena, Clipboard Beam & Standup state.
+    pub intel: intel_ui::IntelState,
     /// Last finished turn ID seen per tab.
     pub seen_done: HashMap<u64, u64>,
     /// Last approval key notified via webhook.
@@ -125,6 +130,8 @@ pub struct Suite {
 #[derive(Clone, Debug)]
 pub enum Act {
     Open(DialogKind),
+    FilterTools(String),
+    Intel(intel_ui::IntelAct),
     // #1 Pipeline + Council + #2 Custom Builder
     PipePrompt(String),
     PipePreset(u8),
@@ -178,7 +185,7 @@ pub enum Act {
     // #6 + #13 + #14 Embedded VT100/tmux Terminal
     TermInput(String),
     TermRun,
-    TermDone(usize, Result<String, String>),
+    TermDone(automation::Project, usize, Result<String, String>),
     TermClear,
     TermNew,
     TermSelect(usize),
@@ -240,7 +247,7 @@ pub enum Act {
     DecAdd,
     DecRemove(u64),
     DecInject(u64),
-    DecLoaded(Result<DecisionLog, String>),
+    DecLoaded(automation::Project, Result<DecisionLog, String>),
     // #4 Log Watcher
     LogSource(String),
     LogScan,
@@ -295,7 +302,7 @@ pub enum Act {
     DbDone(Result<String, String>),
     DbInject,
     // #17 Surgical Context Pruner
-    PruneToggle(usize),
+    PruneToggle(u64, u64),
     PruneFork,
     // #19 Tags & Workspaces
     TagInput(String),
@@ -331,10 +338,8 @@ pub(super) fn back_to_hub<'a>() -> El<'a> {
 impl App {
     /// Returns `(project_dir, optional_ssh_space)` for starting new chats (Pipeline, Sprint, GitHub).
     pub(super) fn suite_target(&self) -> (String, Option<String>) {
-        match self.far_place() {
-            Some((space, dir, _)) => (dir, Some(space)),
-            None => (self.current().chat.cwd.to_string_lossy().into_owned(), None),
-        }
+        let target = self.automation_project(self.current());
+        (target.dir, target.space)
     }
 
     /// #6 Secret Guard check run before `Msg::Send` (zero tokens, zero delay on clean messages).
@@ -361,13 +366,25 @@ impl App {
     /// or locally via `local_fn`.
     pub(crate) fn suite_bridge<T: Send + 'static>(
         &self,
+        req: Value,
+        decode_ssh: impl FnOnce(Value) -> Result<T, String> + Send + 'static,
+        local_fn: impl FnOnce(std::path::PathBuf) -> Result<T, String> + Send + 'static,
+        done: impl Fn(Result<T, String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        self.suite_bridge_for(self.current(), req, decode_ssh, local_fn, done)
+    }
+
+    /// Background events belong to their originating tab, even after a focus change.
+    fn suite_bridge_for<T: Send + 'static>(
+        &self,
+        tab: &Tab,
         mut req: Value,
         decode_ssh: impl FnOnce(Value) -> Result<T, String> + Send + 'static,
         local_fn: impl FnOnce(std::path::PathBuf) -> Result<T, String> + Send + 'static,
         done: impl Fn(Result<T, String>) -> Msg + Send + 'static,
     ) -> Task<Msg> {
-        if self.current().ssh.is_some() {
-            let Some(link) = self.ssh_link().filter(|l| !l.pipe.closed()) else {
+        if let Some(ssh) = &tab.ssh {
+            let Some(link) = self.ssh.links.get(&ssh.space).filter(|l| !l.pipe.closed()) else {
                 return Task::done(done(Err(
                     "SSH bağlantısı kapalı. Önce yeniden bağlan.".into()
                 )));
@@ -382,18 +399,22 @@ impl App {
             let pipe = link.pipe.clone();
             return blocking(
                 move || {
-                    let (_, v) = pipe.exchange(req)?;
+                    let (_, v) = pipe.suite_request(req)?;
                     decode_ssh(v)
                 },
                 done,
             );
         }
-        let dir = self.current().chat.cwd.clone();
+        let dir = tab.chat.cwd.clone();
         blocking(move || local_fn(dir), done)
     }
 
     pub(crate) fn suite_act(&mut self, act: Act) -> Task<Msg> {
         match act {
+            Act::FilterTools(filter) => {
+                self.extra.suite.hub_filter = filter;
+                Task::none()
+            }
             Act::Open(kind) => {
                 self.close_popup();
                 self.extra.card = Some(Card::Suite(kind));
@@ -403,6 +424,10 @@ impl App {
                     DialogKind::Profile => self.suite_act(Act::ProfileLoad),
                     DialogKind::Mcp => self.suite_act(Act::McpRefresh),
                     DialogKind::Decisions => self.suite_act(Act::DecRefresh),
+                    DialogKind::Prune => {
+                        self.extra.suite.pro.prune_drop.clear();
+                        Task::none()
+                    }
                     DialogKind::Hunks => self.pro_act(Act::HunksRefresh),
                     DialogKind::Services => self.pro_act(Act::ServicesRefresh),
                     DialogKind::Files => self.pro_act(Act::FsList(String::new())),
@@ -427,6 +452,14 @@ impl App {
                     DialogKind::Split => {
                         self.ensure_split_slots();
                         Task::none()
+                    }
+                    DialogKind::Terminal => {
+                        self.prepare_terminal();
+                        Task::none()
+                    }
+                    DialogKind::Intel => {
+                        let tab = self.extra.suite.intel.tab;
+                        self.intel_act(intel_ui::IntelAct::Tab(tab))
                     }
                     _ => Task::none(),
                 }
@@ -513,7 +546,8 @@ impl App {
             | Act::DecAdd
             | Act::DecRemove(_)
             | Act::DecInject(_)
-            | Act::DecLoaded(_) => self.decisions_act(act),
+            | Act::DecLoaded(..) => self.decisions_act(act),
+            Act::Intel(a) => self.intel_act(a),
             other => self.pro_act(other),
         }
     }
@@ -544,13 +578,38 @@ impl App {
             DialogKind::Prune => self.prune_card(c),
             DialogKind::Tags => self.tags_card(c),
             DialogKind::Backup => self.backup_card(c),
+            DialogKind::Intel => self.intel_dialog(c),
         }
     }
 
     /// Clean, spacious launcher grouping all advanced tools into 4 calm sections.
-    fn hub_card(&self, c: Ink) -> El<'_> {
+    pub(crate) fn suite_hub(&self, c: Ink) -> Column<'_, Msg> {
+        let filter = &self.extra.suite.hub_filter;
+        let query = crate::seek::Query::new(filter);
+        let search = searching(
+            field("Araç adı veya komut ara…", filter)
+                .id("suite-tools-filter")
+                .on_input(|s| Act::FilterTools(s).into()),
+            c,
+        );
         let entry =
             |icon: &'static str, title: &'static str, note: &'static str, kind: DialogKind| {
+                let uses_agent = matches!(
+                    kind,
+                    DialogKind::Pipeline
+                        | DialogKind::Sprint
+                        | DialogKind::Verify
+                        | DialogKind::Github
+                        | DialogKind::Split
+                );
+                if !filter.trim().is_empty() {
+                    let labels = crate::seek::plain(&format!(
+                        "{title} {note} {} {}",
+                        crate::lang::say(title),
+                        crate::lang::say(note)
+                    ));
+                    query.score(&[(&labels, 1.)])?;
+                }
                 let line = row![
                     glyph(icon, c.fg, 16.),
                     column![
@@ -562,27 +621,30 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Fill),
+                    uses_agent.then(|| badge("Ajan çağrısı", c.copper)),
                     press_small("Aç", Look::Outline, Some(Act::Open(kind).into()))
                 ]
                 .spacing(10)
                 .align_y(Center);
-                El::from(
+                Some(El::from(
                     container(line)
                         .padding([8, 12])
                         .width(Fill)
                         .style(move |_| surface(c.sunken, c.line(), 9.)),
-                )
+                ))
             };
-        fn section<'a>(head: &'static str, rows: Vec<El<'a>>, c: Ink) -> El<'a> {
-            column![
-                crate::lang::text(head)
-                    .size(12.5)
-                    .color(c.muted)
-                    .font(weight(Weight::Semibold)),
-                Column::with_children(rows).spacing(5)
-            ]
-            .spacing(6)
-            .into()
+        fn section<'a>(head: &'static str, rows: Vec<Option<El<'a>>>, c: Ink) -> Option<El<'a>> {
+            rows.iter().any(Option::is_some).then(|| {
+                column![
+                    crate::lang::text(head)
+                        .size(12.5)
+                        .color(c.muted)
+                        .font(weight(Weight::Semibold)),
+                    Column::with_children(rows.into_iter().flatten()).spacing(5)
+                ]
+                .spacing(6)
+                .into()
+            })
         }
         let auto = section(
             "Otomasyon & Çoklu Ajan",
@@ -743,14 +805,30 @@ impl App {
                     "Tema, kısayollar, kurallar ve istemleri parolayla şifreleyip taşı (/backup)",
                     DialogKind::Backup,
                 ),
+                entry(
+                    "tools",
+                    "Sandbox & Akıllı Araçlar",
+                    "İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano (/sandbox)",
+                    DialogKind::Intel,
+                ),
             ],
             c,
         );
+        let sections = [auto, code, infra, ctx];
+        let empty = sections.iter().all(Option::is_none);
+        column![
+            search,
+            empty.then(|| small("Eşleşen araç bulunamadı.", c.muted))
+        ]
+        .extend(sections.into_iter().flatten())
+    }
+
+    fn hub_card(&self, c: Ink) -> El<'_> {
         self.dialog(
             Dialog {
                 sign: glyph("tools", c.fg, 18.),
                 title: HUB_TITLE.into(),
-                body: column![auto, code, infra, ctx],
+                body: self.suite_hub(c),
                 bar: row![press(
                     "Kapat",
                     Look::Outline,
@@ -770,15 +848,16 @@ impl App {
             self.extra.suite.hook_loaded = true;
         }
         Task::batch([
+            self.turn_hooks_follow(),
             self.pipeline_follows(),
             self.sprint_follows(),
-            self.turn_hooks_follow(),
             self.health_maybe_poll(),
         ])
     }
 
     /// Runs before a user message is sent (auto-checkpoint if enabled, silently skipping non-git/read-only).
     pub(crate) fn suite_before_send(&mut self, prompt: &str) -> Task<Msg> {
+        self.maybe_suggest_rule(prompt);
         if !self.extra.suite.auto_checkpoint || prompt.trim().is_empty() || !self.may_work() {
             return Task::none();
         }
@@ -943,6 +1022,35 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("RAM %52")), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Sıcak noktalar"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Tur #2"), "{texts:?}");
+    }
+
+    #[test]
+    fn tools_filter_preserves_keyboard_focus_and_finds_localized_commands() {
+        let mut a = App::new().0;
+        let _ = a.suite_act(Act::Open(DialogKind::Hub));
+        let mut window = Window::new();
+        window.texts(&a);
+        window.next(&a);
+        for letter in ["d", "o", "g", "r", "u"] {
+            for msg in window.press(&a, letter, iced::keyboard::Modifiers::empty()) {
+                let _ = a.update(msg);
+            }
+        }
+        assert_eq!(a.extra.suite.hub_filter, "dogru");
+        let found = window.texts(&a);
+        assert!(found.iter().any(|t| t.contains("/verify")));
+        assert!(!found.iter().any(|t| t.contains("/sprint")));
+        a.prefs.language = crate::lang::Language::English;
+        let _ = a.suite_act(Act::FilterTools("night mode".into()));
+        let found = window.texts(&a);
+        a.prefs.language = crate::lang::Language::Turkish;
+        assert!(
+            found.iter().any(|t| t == "Autonomous night mode (Sprint)"),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|t| t == "Agent call"));
+        let _ = a.suite_act(Act::FilterTools("/sandbox".into()));
+        assert!(window.texts(&a).iter().any(|t| t.contains("/sandbox")));
     }
 
     #[test]

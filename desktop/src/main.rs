@@ -90,6 +90,7 @@ mod shells;
 mod shortcuts;
 mod side;
 mod sidebar;
+mod smooth;
 mod squeeze;
 mod ssh;
 mod start;
@@ -98,6 +99,7 @@ mod stored;
 mod story;
 mod suite;
 mod tasks;
+mod team_panel;
 mod terminal;
 #[cfg(test)]
 mod testing;
@@ -250,6 +252,7 @@ fn main() -> iced::Result {
             // Present on demand on Metal. The synchronized single-frame queue
             // can hold up the next scroll update across multiple refreshes.
             vsync: !cfg!(target_os = "macos"),
+            antialiasing: true,
             default_font: theme::face(),
             default_text_size: iced::Pixels(14.),
             ..Default::default()

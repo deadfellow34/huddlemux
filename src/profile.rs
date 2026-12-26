@@ -214,6 +214,18 @@ pub struct DecisionLog {
 }
 
 impl DecisionLog {
+    /// Hold through the full read/edit/save cycle. The data file itself is
+    /// replaced atomically so writers coordinate through a separate lock.
+    pub fn lock(dir: &Path) -> Result<system::Lock, String> {
+        Self::lock_in(&system::own()?, dir)
+    }
+
+    fn lock_in(base: &Path, dir: &Path) -> Result<system::Lock, String> {
+        let path = Self::path_in(base, dir).with_extension("lock");
+        system::private(&base.join("decisions")).map_err(|e| e.to_string())?;
+        system::lock(&path, true)
+    }
+
     fn path_in(base: &Path, dir: &Path) -> PathBuf {
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         base.join("decisions").join(format!(
@@ -401,6 +413,30 @@ deny = ["rm -rf"]
         assert_eq!(p.deny, ["rm -rf"]);
         let decoded = ProjectProfile::decode(&json::parse(p.encode().as_bytes()).unwrap());
         assert_eq!(decoded, p);
+    }
+
+    #[test]
+    fn concurrent_decision_writers_keep_every_entry() {
+        let home = std::env::temp_dir().join(format!(
+            "hmux-decisions-{}-{:x}",
+            std::process::id(),
+            hash(std::time::SystemTime::now())
+        ));
+        system::private(&home).unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let home = &home;
+                scope.spawn(move || {
+                    let _guard = DecisionLog::lock_in(home, home).unwrap();
+                    let mut log = DecisionLog::load_in(home, home);
+                    assert!(log.add(&format!("Decision {n}"), false));
+                    log.save_in(home, home).unwrap();
+                });
+            }
+        });
+        let saved = DecisionLog::load_in(&home, &home);
+        std::fs::remove_dir_all(home).unwrap();
+        assert_eq!(saved.items.len(), 8);
     }
 
     #[test]

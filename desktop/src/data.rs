@@ -41,12 +41,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         *guard = Some(Index::new()?)
     }
     let index = guard.as_mut().ok_or("Arşiv açılamadı.")?;
-    if full {
-        index.refresh()
-    } else {
-        index.preview()
-    }
-    let lively = index.written_to();
+    let lively = index.scan_with_activity(full);
     let report = index.snapshot(
         &Filter {
             all: true,

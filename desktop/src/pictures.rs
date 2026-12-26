@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) mod old;
-mod paste;
+pub(crate) mod paste;
 mod read;
 #[cfg(feature = "visual-test")]
 mod scenes;
@@ -31,7 +31,7 @@ pub(crate) use paste::sweep;
 pub(crate) use read::sized;
 #[cfg(feature = "visual-test")]
 pub(crate) use scenes::{SCENES, live};
-pub(crate) use view::{band, height, line};
+pub(crate) use view::{band, edit_attachment_row, height, line};
 
 /// What stands in the box when only pictures are sent.
 const ONE: &str = "Ekteki görsele bak.";
@@ -103,6 +103,17 @@ pub struct Viewer {
     /// The one in view, larger than it stands in the chat.
     large: Arc<OnceLock<Option<iced::widget::image::Handle>>>,
 }
+/// Reads for this tab's composer. Each drop may finish in a different order.
+#[derive(Default)]
+pub(crate) struct Opening {
+    batches: Vec<u64>,
+    send: Option<Box<Submission>>,
+}
+struct Submission {
+    msg: Msg,
+    turn: u64,
+    text: String,
+}
 /// The clipboard is being read for this chat.
 pub struct Pasting {
     tab: u64,
@@ -134,6 +145,8 @@ pub enum Act {
     /// The text of the clipboard goes into the box, however long it is.
     Plain,
     Typed(u64, Option<String>),
+    /// Picker for the main message box, separate from a drop on the window.
+    Picked(u64, Vec<PathBuf>),
     /// Chosen files, each with its place among them.
     Opened(u64, Vec<(u64, Result<Picture, String>)>),
     /// Something can be drawn now.
@@ -171,6 +184,77 @@ pub(crate) fn paths(shots: &[Shot]) -> Vec<PathBuf> {
     shots.iter().map(|s| s.file.path.clone()).collect()
 }
 
+pub(crate) fn caption(shots: &[Shot]) -> String {
+    let words = match (shots.len(), shots.iter().any(Shot::plain)) {
+        (0, _) => return String::new(),
+        (1, false) => ONE,
+        (1, true) => FILE,
+        (_, false) => MANY,
+        (_, true) => FILES,
+    };
+    crate::lang::say(words).into()
+}
+
+pub(crate) async fn pick(dir: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dialog =
+        rfd::AsyncFileDialog::new().set_title(crate::lang::say("Fotoğraf veya dosya ekle"));
+    if let Some(dir) = dir {
+        dialog = dialog.set_directory(dir)
+    }
+    let files = dialog.pick_files().await;
+    let files = files.unwrap_or_default();
+    files.iter().map(|f| f.path().to_owned()).collect()
+}
+
+fn numbered(paths: Vec<PathBuf>) -> Vec<(u64, PathBuf)> {
+    paths.into_iter().map(|p| (next(), p)).collect()
+}
+
+pub(crate) fn open_files(paths: Vec<PathBuf>, remote: bool) -> Vec<(u64, Result<Picture, String>)> {
+    read_files(numbered(paths), remote)
+}
+
+fn read_files(paths: Vec<(u64, PathBuf)>, remote: bool) -> Vec<(u64, Result<Picture, String>)> {
+    let look = if remote {
+        crate::ssh::files::open
+    } else {
+        Picture::open
+    };
+    paths
+        .into_iter()
+        .map(|(key, path)| (key, look(&path)))
+        .collect()
+}
+
+/// Check the whole attachment set before adding a file, in either editor.
+pub(crate) fn admit(
+    shots: &mut Vec<Shot>,
+    key: u64,
+    file: Picture,
+    remote: bool,
+) -> Result<Task<Msg>, String> {
+    if shots.iter().any(|s| s.file.path == file.path) {
+        return Ok(Task::none());
+    }
+    if remote && shots.len() >= picture::MOST {
+        let most = picture::MOST;
+        return Err(format!("Bir mesaja en çok {most} dosya eklenebilir."));
+    }
+    let mut all: Vec<_> = shots.iter().map(|s| s.file.clone()).collect();
+    all.push(file.clone());
+    picture::fit(&all)?;
+    let shot = Shot::new(key, file);
+    let task = if shot.file.known() {
+        shot.look()
+    } else {
+        let _ = shot.look.set(None);
+        Task::none()
+    };
+    let at = shots.partition_point(|s| s.key < key);
+    shots.insert(at, shot);
+    Ok(task)
+}
+
 impl Tab {
     /// Reads how the pictures look that nobody has seen yet.
     pub(crate) fn read_pictures(&self) -> Task<Msg> {
@@ -182,18 +266,10 @@ impl Tab {
     /// What stands in the box, as it goes out.
     pub(crate) fn written(&self) -> Message {
         let text = self.draft.text();
-        let text = match self.pictures.len() {
-            n if n > 0 && text.trim().is_empty() && self.along.is_empty() => {
-                let plain = self.pictures.iter().any(Shot::plain);
-                let words = match (n, plain) {
-                    (1, false) => ONE,
-                    (1, true) => FILE,
-                    (_, false) => MANY,
-                    (_, true) => FILES,
-                };
-                crate::lang::say(words).into()
-            }
-            _ => text,
+        let text = if !self.pictures.is_empty() && text.trim().is_empty() && self.along.is_empty() {
+            caption(&self.pictures)
+        } else {
+            text
         };
         Message {
             text: self.along.spoken(crate::composer::spoken(text)),
@@ -254,6 +330,11 @@ impl App {
                     None => Task::none(),
                 };
                 return Task::batch([typed, self.paste_done()]);
+            }
+            Act::Picked(tab, paths) => {
+                if self.current().id == tab && self.takes_files() {
+                    return self.drop_files(&paths);
+                }
             }
             Act::Opened(tab, found) => return self.opened(tab, found),
             Act::Seen => {}
@@ -334,50 +415,89 @@ impl App {
             return Task::none();
         }
         let tab = self.current().id;
-        let look = match self.current().ssh {
-            Some(_) => crate::ssh::files::open,
-            None => Picture::open,
+        let remote = self.current().ssh.is_some();
+        // Reserve positions before starting a read. Another drop can finish first.
+        let paths = numbered(paths);
+        let key = paths[0].0;
+        self.tab().opening.batches.push(key);
+        let read = async move {
+            let task = tokio::task::spawn_blocking(move || read_files(paths, remote));
+            // A stalled drive or a failed reader must not lock the composer.
+            match tokio::time::timeout(Duration::from_secs(15), task).await {
+                Ok(Ok(files)) => files,
+                _ => vec![(key, Err("Dosyalar okunamadı.".into()))],
+            }
         };
-        let paths: Vec<_> = paths.into_iter().map(|p| (next(), p)).collect();
-        let open = move || {
-            let open = |(key, path): (u64, PathBuf)| (key, look(&path));
-            paths.into_iter().map(open).collect()
-        };
-        blocking(open, move |found| Act::Opened(tab, found).into())
+        Task::perform(read, move |found| Act::Opened(tab, found).into())
+    }
+    /// Enter and the other send shortcut wait for every file selected for this draft.
+    pub(crate) fn waits_for_files(&mut self, msg: &Msg) -> bool {
+        use crate::follow::Action as Queue;
+        let t = self.tab();
+        if t.opening.batches.is_empty()
+            || !matches!(
+                msg,
+                Msg::Send
+                    | Msg::Queue(
+                        Queue::Now
+                            | Queue::Add
+                            | Queue::AddLive
+                            | Queue::Steer
+                            | Queue::SteerHere(..)
+                    )
+            )
+        {
+            return false;
+        }
+        t.opening.send = Some(Box::new(Submission {
+            msg: msg.clone(),
+            turn: t.turn,
+            text: t.draft.text(),
+        }));
+        true
     }
     fn opened(&mut self, tab: u64, found: Vec<(u64, Result<Picture, String>)>) -> Task<Msg> {
+        // A delayed Enter must never select a menu item or answer another dialog.
+        let front = self.current().id == tab
+            && self.takes_files()
+            && self.menu.is_none()
+            && self.popup.is_none()
+            && !self.projects;
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
             return Task::none();
         };
+        let Some((key, _)) = found.first() else {
+            return Task::none();
+        };
+        let batches = &mut t.opening.batches;
+        let Some(at) = batches.iter().position(|batch| batch == key) else {
+            return Task::none();
+        };
+        batches.swap_remove(at);
         let mut looks = Vec::new();
+        let remote = t.ssh.is_some();
         for (key, file) in found {
-            let added = file.and_then(|file| {
-                let mut all: Vec<_> = t.pictures.iter().map(|s| s.file.clone()).collect();
-                if all.iter().any(|f| f.path == file.path) {
-                    return Ok(());
+            match file.and_then(|file| admit(&mut t.pictures, key, file, remote)) {
+                Ok(task) => looks.push(task),
+                Err(why) => {
+                    t.error = why;
+                    t.opening.send = None;
                 }
-                if t.ssh.is_some() && all.len() >= picture::MOST {
-                    let most = picture::MOST;
-                    return Err(format!("Bir mesaja en çok {most} dosya eklenebilir."));
-                }
-                all.push(file.clone());
-                picture::fit(&all)?;
-                let shot = Shot::new(key, file);
-                if shot.file.known() {
-                    looks.push(shot.look())
-                } else {
-                    let _ = shot.look.set(None);
-                }
-                let at = t.pictures.partition_point(|s| s.key < key);
-                t.pictures.insert(at, shot);
-                Ok(())
-            });
-            if let Err(why) = added {
-                t.error = why
             }
         }
-        let after = self.paste_done();
-        Task::batch(looks.into_iter().chain([focus(), after]))
+        if front && t.followups.editing.is_none() {
+            looks.push(focus());
+        }
+        if batches.is_empty()
+            && let Some(send) = t.opening.send.take()
+        {
+            if front && send.turn == t.turn && send.text == t.draft.text() {
+                looks.push(self.apply(send.msg));
+            } else {
+                t.error = "Mesajın gönderilmedi. Yazdıkların duruyor.".into();
+            }
+        }
+        Task::batch(looks)
     }
     /// The chat that waits for the clipboard from now on. None: it waits already.
     fn begin_paste(&mut self) -> Option<u64> {
@@ -413,19 +533,12 @@ impl App {
             }
             Ok(paste::Found::Files(paths)) if front => {
                 let added = self.drop_files(&paths);
-                let opens = self.current().ssh.is_some() || paths.iter().any(|p| named(p));
-                // They are opened first; only names are there already.
-                if opens && self.no_pictures().is_none() {
-                    return added;
-                }
+                // A deferred Send now waits for the file reads in this tab.
                 Task::batch([added, self.paste_done()])
             }
             Ok(paste::Found::Picture(path)) if front => {
                 let added = self.add_pictures(vec![path]);
-                if self.no_pictures().is_some() {
-                    return Task::batch([added, self.paste_done()]);
-                }
-                added
+                Task::batch([added, self.paste_done()])
             }
             Ok(_) => self.paste_done(),
             Err(why) => {

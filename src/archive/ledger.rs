@@ -56,6 +56,8 @@ pub struct Ledger {
     pub agents: u64,
     /// Seconds in which the assistant was at work.
     pub seconds: u64,
+    /// Earlier entries omitted when a remote response is bounded.
+    pub skipped_turns: usize,
     pub turns: Vec<Turn>,
     /// The logs were read to their ends.
     pub whole: bool,
@@ -157,6 +159,7 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool) -> Ledger {
         tools,
         agents: logs.values().filter(|log| log.sub).count() as u64,
         seconds: main.busy,
+        skipped_turns: 0,
         turns,
         whole,
     }

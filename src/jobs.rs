@@ -122,16 +122,19 @@ impl Job {
         self.finished = Some(self.started.elapsed());
     }
     fn poll(&mut self) -> bool {
+        self.poll_status().is_ok_and(|status| status.is_some())
+    }
+    /// Return the real exit status once, without parsing translated job summaries.
+    pub(crate) fn poll_status(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
         let Some(child) = &mut self.child else {
-            return false;
+            return Ok(None);
         };
         let status = match child.try_wait() {
-            Ok(None) => return false,
-            Ok(Some(s)) if s.success() => "Bitti · çıkış 0".to_owned(),
-            Ok(Some(s)) => format!("Hata {}", s.code().unwrap_or(-1)),
+            Ok(None) => return Ok(None),
+            Ok(Some(s)) => s,
             Err(e) => {
                 self.state = format!("Durum hatası {e}");
-                return false;
+                return Err(self.state.clone());
             }
         };
         // Give the output pipes a chance to drain, without waiting on descendants.
@@ -141,8 +144,12 @@ impl Job {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        self.finish(status);
-        true
+        self.finish(if status.success() {
+            "Bitti · çıkış 0".to_owned()
+        } else {
+            format!("Hata {}", status.code().unwrap_or(-1))
+        });
+        Ok(Some(status))
     }
     fn stop(&mut self) {
         if self.poll() {
@@ -372,17 +379,7 @@ impl Jobs {
         } else {
             crate::write_targets::acquire(&crate::system::own()?, &plan.targets)?
         };
-        let mut cmd = Command::new(&plan.exe);
-        plan.gives(&mut cmd);
-        crate::system::local(&mut cmd, &plan.dir);
-        if !plan.more.is_empty() {
-            // npm looks for node, and a script for what it calls.
-            let path = env::var_os("PATH").unwrap_or_default();
-            let path = env::split_paths(&path).filter(|d| !d.as_os_str().is_empty());
-            if let Ok(path) = env::join_paths(path.chain(plan.more)) {
-                cmd.env("PATH", path);
-            }
-        }
+        let mut cmd = plan.command();
         self.spawn(
             &mut cmd,
             &plan.dir,
@@ -421,6 +418,21 @@ pub struct Plan {
     pub detail: String,
 }
 impl Plan {
+    /// Prepare the selected executable, Windows arguments and local project environment.
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        self.gives(&mut cmd);
+        crate::system::local(&mut cmd, &self.dir);
+        if !self.more.is_empty() {
+            // npm looks for node, and a script for what it calls.
+            let path = env::var_os("PATH").unwrap_or_default();
+            let path = env::split_paths(&path).filter(|d| !d.as_os_str().is_empty());
+            if let Ok(path) = env::join_paths(path.chain(self.more.iter().cloned())) {
+                cmd.env("PATH", path);
+            }
+        }
+        cmd
+    }
     fn gives(&self, cmd: &mut Command) {
         let rest = &self.args[1..];
         #[cfg(windows)]

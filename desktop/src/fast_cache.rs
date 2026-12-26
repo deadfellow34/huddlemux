@@ -1,9 +1,9 @@
 //! Compressed, size-bounded local disk cache for instant startup and SSH chat re-opening:
 //! 1. Cached SSH chat lists per remote host (0 ms sidebar on launch, revalidated on connect).
 //! 2. Last-page story cache per SSH chat (LRU, capped at 50 chats and 25 MB total on disk)
-//!    paired with remote `len:mtime` stamp revalidation so unchanged chats transfer 0 bytes.
+//!    paired with stamp revalidation. Tool steps and queued messages stay off this cache.
 //!
-//! Files live under `~/.ortak/cache/` with private permissions, never store credentials,
+//! Files live under `~/.ortak/cache/` with private permissions, may include chat text,
 //! and can be cleared in one click from Settings → About.
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use huddlemux_core::{cache::hash, system};
@@ -12,6 +12,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -60,20 +61,52 @@ fn story_path(base: &Path, space: &str, bin: &str, session: &str, steps: &str) -
     base.join("stories").join(format!("{key:016x}.z"))
 }
 
-/// Persists the decoded SSH chat-list payload for `host_id` in the background.
-pub(crate) fn save_ssh_chats(host_id: String, payload: Value) {
-    let Some(base) = root() else { return };
-    std::thread::spawn(move || {
-        let _ = save_ssh_chats_at(&base, &host_id, &payload);
-    });
+/// Each host serializes only its own writes. The UI never acquires this lock.
+#[derive(Default)]
+pub(crate) struct ChatCache(Arc<Mutex<ChatWriter>>);
+
+impl ChatCache {
+    pub(crate) fn save(&self, host_id: String, sequence: u64, payload: Value) {
+        let Some(base) = root() else { return };
+        let writer = self.0.clone();
+        std::thread::spawn(move || {
+            if let Ok(mut writer) = writer.lock() {
+                let _ = writer.save_at(&chats_path(&base, &host_id), sequence, &payload);
+            }
+        });
+    }
 }
 
-fn save_ssh_chats_at(base: &Path, host_id: &str, payload: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
-        return Ok(());
+#[derive(Default)]
+struct ChatWriter {
+    latest: u64,
+    saved: Option<(u64, SystemTime, u64)>,
+}
+
+impl ChatWriter {
+    /// Skip an identical response only while the successful write is still on disk.
+    /// Clearing the cache or a failed write must allow the next poll to repopulate it.
+    fn save_at(&mut self, path: &Path, sequence: u64, payload: &Value) -> Result<bool, String> {
+        if sequence < self.latest {
+            return Ok(false);
+        }
+        self.latest = sequence;
+        let fingerprint = hash(payload);
+        let stamp = || {
+            let meta = fs::metadata(path).ok()?;
+            Some((fingerprint, meta.modified().ok()?, meta.len()))
+        };
+        if self.saved.is_some_and(|old| old.0 == fingerprint) && self.saved == stamp() {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return Ok(false);
+        }
+        deflate_write(path, &bytes)?;
+        self.saved = stamp();
+        Ok(true)
     }
-    deflate_write(&chats_path(base, host_id), &bytes)
 }
 
 /// Loads the last cached SSH chat-list payload for `host_id`, if present.
@@ -102,6 +135,39 @@ pub(crate) fn save_story(
     });
 }
 
+/// Keep the visible transcript only. A partial transcript must always fetch
+/// the full page, even when the remote file stamp has not changed.
+fn transcript(payload: &Value) -> (Value, bool) {
+    let mut page = json!({});
+    let mut partial = false;
+    for key in ["v", "revision", "offset", "older", "now", "follow", "page"] {
+        if let Some(value) = payload.get(key) {
+            page[key] = value.clone();
+        }
+    }
+    for key in ["entries", "messages"] {
+        let Some(rows) = payload[key].as_array() else {
+            continue;
+        };
+        let mut texts = Vec::new();
+        for row in rows {
+            if !row["text"].is_string() {
+                partial = true;
+                continue;
+            }
+            let mut text = json!({});
+            for field in ["text", "user", "at", "pictures", "mark"] {
+                if let Some(value) = row.get(field) {
+                    text[field] = value.clone();
+                }
+            }
+            texts.push(text);
+        }
+        page[key] = Value::Array(texts);
+    }
+    (page, partial)
+}
+
 fn save_story_at(
     base: &Path,
     space: &str,
@@ -114,7 +180,9 @@ fn save_story_at(
     if stamp.is_empty() || session.is_empty() {
         return Ok(());
     }
-    let envelope = json!({ "stamp": stamp, "v": payload });
+    let (page, partial) = transcript(payload);
+    let envelope = json!({ "stamp": stamp, "v": page, "partial": partial,
+        "saved": huddlemux_core::time::now() });
     let bytes = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_ENTRY_BYTES {
         return Ok(());
@@ -149,8 +217,22 @@ fn load_story_at(
     if stamp.is_empty() {
         return None;
     }
-    let body = v.get("v")?.clone();
-    Some((stamp, body))
+    // Ignore older files that included unfiltered tool output and no clock.
+    let saved = v["saved"].as_i64()?;
+    let mut body = v.get("v")?.clone();
+    if let Some(now) = body["now"].as_i64() {
+        // Clock::of compares the host clock with the local clock at read time.
+        let elapsed = huddlemux_core::time::now().saturating_sub(saved);
+        body["now"] = json!(now.saturating_add(elapsed));
+    }
+    Some((
+        if v["partial"] == true {
+            String::new()
+        } else {
+            stamp
+        },
+        body,
+    ))
 }
 
 fn prune_stories(dir: &Path, max_files: usize, max_bytes: u64) {
@@ -239,8 +321,17 @@ mod tests {
 
         let chats =
             json!({"projects":[{"id":"p1","dir":"/tmp"}],"rows":[{"title":"Test"}],"more":false});
-        save_ssh_chats_at(&dir, "mac@host:22", &chats).unwrap();
-        assert_eq!(load_ssh_chats_at(&dir, "mac@host:22"), Some(chats));
+        let path = chats_path(&dir, "mac@host:22");
+        let mut writer = ChatWriter::default();
+        assert!(writer.save_at(&path, 1, &chats).unwrap());
+        assert!(!writer.save_at(&path, 2, &chats).unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(writer.save_at(&path, 3, &chats).unwrap());
+        assert_eq!(load_ssh_chats_at(&dir, "mac@host:22"), Some(chats.clone()));
+        let changed = json!({"rows":[{"title":"New"}]});
+        assert!(writer.save_at(&path, 5, &changed).unwrap());
+        assert!(!writer.save_at(&path, 4, &chats).unwrap());
+        assert_eq!(load_ssh_chats_at(&dir, "mac@host:22"), Some(changed));
 
         let body = json!({"entries":[{"user":true,"text":"hi"}],"older":""});
         for i in 0..4 {
@@ -258,6 +349,28 @@ mod tests {
         let (stamp, loaded) = load_story_at(&dir, "mac#p1", "agy", "s3", "short").unwrap();
         assert_eq!(stamp, "100:3");
         assert_eq!(loaded, body);
+
+        let now = huddlemux_core::time::now();
+        let page = json!({"v":1,"revision":0,"offset":0, "now":now + 30, "queue":{"text":"not sent"}, "entries":[
+            {"user":true,"text":"hi","at":now-300}, {"step":{"input":"secret","patch":"+private"}},
+            {"thought":"private"},{"remark":"temporary"}
+        ]});
+        save_story_at(&dir, "mac#p1", "agy", "detail", "full", "123:4", &page).unwrap();
+        let path = story_path(&dir, "mac#p1", "agy", "detail", "full");
+        let raw = inflate_read(&path).unwrap();
+        let mut record: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            record["v"]["entries"],
+            json!([{"user":true,"text":"hi","at":now-300}])
+        );
+        assert!(record["v"].get("queue").is_none());
+        record["saved"] = json!(now - 3600);
+        deflate_write(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+        let (stamp, body) = load_story_at(&dir, "mac#p1", "agy", "detail", "full").unwrap();
+        assert_eq!(stamp, "");
+        assert!(huddlemux_core::remote::Reply::decode(&serde_json::to_vec(&body).unwrap()).is_ok());
+        assert!(body["now"].as_i64().unwrap() >= now + 3630);
+        assert_eq!(body["entries"][0]["at"], now - 300);
 
         prune_stories(&dir.join("stories"), 2, MAX_STORY_BYTES);
         let left = fs::read_dir(dir.join("stories")).unwrap().count();

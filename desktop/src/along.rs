@@ -212,6 +212,33 @@ impl Along {
         let talks = self.talks.iter().zip(cuts);
         self.fixed() + talks.map(|(talk, cut)| talk.size(cut) + 2).sum::<usize>()
     }
+    /// Break up the same budget used for sending. Only text already in memory
+    /// is counted. In particular, old chats contribute only their retained lines.
+    pub(crate) fn text_sizes(&self, words: usize) -> Vec<(String, usize)> {
+        let mut parts = Vec::new();
+        for (i, paste) in self.pastes.iter().enumerate() {
+            let label = crate::lang::pick("Yapıştırılan metin", "Pasted text");
+            parts.push((format!("{label} {}", i + 1), paste.size() + 2));
+        }
+        for (i, note) in self.written().enumerate() {
+            let header = if i == 0 { HEAD.len() + 2 } else { 0 };
+            let path = note.path.rsplit(['/', '\\']).next().unwrap_or_default();
+            parts.push((
+                format!(
+                    "{} · {}",
+                    path.chars().take(28).collect::<String>(),
+                    note.line()
+                ),
+                note.spoken().len() + 2 + header,
+            ));
+        }
+        for (i, (talk, cut)) in self.talks.iter().zip(self.cuts(words)).enumerate() {
+            let label = crate::lang::pick("Sohbet", "Chat");
+            parts.push((format!("{label} {}", i + 1), talk.size(cut) + 2));
+        }
+        parts
+    }
+
     /// The same without the chats, which give way to all others.
     fn fixed(&self) -> usize {
         let pastes = self.pastes.iter().map(Paste::size);

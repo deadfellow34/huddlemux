@@ -105,30 +105,111 @@ impl App {
         .spacing(22)
         .into()
     }
-    /// The faces for text and for code, each with a line that is written in it.
+    /// The faces for text and for code, with 5 curated visual quick-pick cards + full dropdown.
     fn faces(&self, c: Ink) -> [Option<El<'_>>; 3] {
         let p = &self.prefs;
         let offer = fonts::offer();
-        let one =
-            |title, sample, own: &str, all: &[&'static str], plain, set: fn(String) -> Set| {
-                let names = std::iter::once(REGULAR).chain(all.iter().copied());
-                // One that is gone stays chosen, so that it can be seen and changed.
-                let gone = (!own.is_empty() && !all.contains(&own)).then(|| own.to_owned());
-                let names: Vec<_> = names.map(str::to_owned).chain(gone).collect();
-                let chosen = Some(if own.is_empty() { REGULAR } else { own }.to_owned());
-                let choose = move |name: String| {
-                    let own = if name == REGULAR { String::new() } else { name };
-                    set(own).into()
-                };
-                let face = fonts::sample(own).unwrap_or(plain);
-                let words = column![
-                    text(title).size(14).color(c.fg),
-                    text(sample).size(13).font(face).color(c.muted)
-                ];
-                let words = words.spacing(3).width(Fill);
-                let row = row![words, kit::pick(names, chosen, choose, c)];
-                El::from(row.spacing(24).align_y(Center))
+        let one = |title,
+                   sample,
+                   glyph_preview: &'static str,
+                   own: &str,
+                   all: &[&'static str],
+                   plain: iced::Font,
+                   set: fn(String) -> Set| {
+            let names = std::iter::once(REGULAR).chain(all.iter().copied());
+            // One that is gone stays chosen, so that it can be seen and changed.
+            let gone = (!own.is_empty() && !all.contains(&own)).then(|| own.to_owned());
+            let names: Vec<_> = names.map(str::to_owned).chain(gone).collect();
+            let chosen = Some(if own.is_empty() { REGULAR } else { own }.to_owned());
+            let choose = move |name: String| {
+                let own = if name == REGULAR { String::new() } else { name };
+                set(own).into()
             };
+            let face = fonts::sample(own).unwrap_or(plain);
+            let words = column![
+                text(title).size(14).color(c.fg),
+                text(sample).size(13).font(face).color(c.muted)
+            ];
+            let words = words.spacing(3).width(Fill);
+            let head = row![words, kit::pick(names, chosen, choose, c)]
+                .spacing(24)
+                .align_y(Center);
+
+            // Top 5 curated quick-pick visual cards rendered in their own real font face.
+            let quick: Vec<&'static str> = std::iter::once(REGULAR)
+                .chain(all.iter().copied().take(4))
+                .collect();
+            let cards = quick.into_iter().map(|name| {
+                let active = (name == REGULAR && own.is_empty()) || own == name;
+                let preview_font = if name == REGULAR {
+                    plain
+                } else {
+                    fonts::sample(name).unwrap_or(plain)
+                };
+                let short = if name == "Segoe UI Variable Text" {
+                    "Segoe Variable"
+                } else {
+                    name
+                };
+                let target = if name == REGULAR {
+                    String::new()
+                } else {
+                    name.to_owned()
+                };
+                let title = if name == REGULAR {
+                    text(REGULAR)
+                } else {
+                    crate::lang::own(short.to_owned())
+                };
+                let card_body = column![
+                    iced::widget::text(glyph_preview)
+                        .size(18)
+                        .font(preview_font)
+                        .color(if active { c.fg } else { c.muted }),
+                    title
+                        .size(11.5)
+                        .font(crate::theme::weight(if active {
+                            iced::font::Weight::Semibold
+                        } else {
+                            iced::font::Weight::Normal
+                        }))
+                        .color(if active { c.fg } else { c.muted }),
+                ]
+                .spacing(2)
+                .align_x(Center);
+                El::from(
+                    iced::widget::button(card_body)
+                        .padding([6, 10])
+                        .style(move |theme, status| {
+                            let c = crate::theme::colors(theme);
+                            let hot = matches!(
+                                status,
+                                iced::widget::button::Status::Hovered
+                                    | iced::widget::button::Status::Pressed
+                            );
+                            let (bg, border) = if active {
+                                (c.copper.scale_alpha(0.14), c.copper.scale_alpha(0.6))
+                            } else if hot {
+                                (c.active, c.strong)
+                            } else {
+                                (c.sunken, c.edge)
+                            };
+                            iced::widget::button::Style {
+                                background: Some(bg.into()),
+                                text_color: if active { c.fg } else { c.muted },
+                                border: iced::Border::default().rounded(8.).width(1).color(border),
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(set(target).into()),
+                )
+            });
+            let strip = iced::widget::Row::with_children(cards)
+                .spacing(6)
+                .wrap()
+                .vertical_spacing(6);
+            El::from(column![head, strip].spacing(10))
+        };
         let system = crate::theme::system_face();
         let words = "Pijamalı hasta yağız şoföre çabucak güvendi. 0123456789";
         let code = "let ağırlık = [0, 1, 2]; // İşçi, ürün O0 l1";
@@ -142,6 +223,7 @@ impl App {
                 one(
                     "Arayüz ve mesajlar",
                     words,
+                    "Aa",
                     &p.face,
                     &offer.text,
                     system,
@@ -151,7 +233,15 @@ impl App {
             Some(named(
                 "Kod yazı tipi",
                 "font",
-                one("Kod", code, &p.code_face, &offer.code, mono, Set::CodeFace),
+                one(
+                    "Kod",
+                    code,
+                    "{}",
+                    &p.code_face,
+                    &offer.code,
+                    mono,
+                    Set::CodeFace,
+                ),
             )),
             waits.then(|| {
                 row![glyph("info", c.gold, 14.), small(note, c.muted)]

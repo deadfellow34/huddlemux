@@ -25,6 +25,8 @@ pub(in crate::remote) struct Kept {
     said: usize,
     /// So much of the thinking stands in the rows.
     thought: usize,
+    /// Earlier summaries may no longer grow across a user message.
+    live_boundary: usize,
     /// What comes next is another remark.
     next: bool,
 }
@@ -78,6 +80,12 @@ impl Row {
     }
 }
 impl Kept {
+    /// Index of the first row that can follow a live user message.
+    pub(in crate::remote) fn live_message(&mut self) -> usize {
+        self.next = true;
+        self.live_boundary = self.rows.len();
+        self.live_boundary
+    }
     /// So long is the answer now. A thought that comes after more of it is another one.
     pub(in crate::remote) fn said(&mut self, length: usize) {
         self.said = length
@@ -220,7 +228,10 @@ impl Kept {
         let (summary, cut) = (&p.summary, p.summary_cut);
         let told = std::mem::replace(&mut self.thought, cut + summary.len());
         let from = |at: usize| safe(summary.get(at.saturating_sub(cut)..).unwrap_or_default());
-        let going = self.rows.last();
+        let going = self
+            .rows
+            .last()
+            .filter(|_| self.rows.len() > self.live_boundary);
         let going = going.filter(|row| matches!(row.part, Part::Thought(_)));
         let going = going.filter(|row| row.after == self.said);
         let place = self.rows.len().saturating_sub(1);
@@ -241,20 +252,22 @@ impl Kept {
     /// The next question gets what does not fit. New rows are chosen in the order in which
     /// they began, so a window never hears of one before those that stand above it. The text
     /// goes only to where the first of the others stands, for what is written after it.
-    pub(in crate::remote) fn since(&self, seen: u64, steps: Steps) -> (String, usize) {
+    pub(in crate::remote) fn since(&self, seen: u64, steps: Steps) -> (String, (usize, usize)) {
         let new = self.rows.iter().enumerate();
         let mut new: Vec<_> = new.filter(|(_, row)| row.changed > seen).collect();
         new.sort_by_key(|(_, row)| row.turn(seen));
         let mut room = Room::of(Some(steps));
         let (mut rows, mut told, mut left) = (Vec::new(), self.count, false);
-        let (mut last, mut until) = (seen, usize::MAX);
+        let (mut last, mut until) = (seen, (usize::MAX, usize::MAX));
         let mut new = new.into_iter();
         while let Some((number, row)) = new.next() {
             let text = row.encode(number, seen, steps);
             if !room.takes(text.len()) {
                 (told, left) = (last, true);
-                let mut others = std::iter::once(row).chain(new.map(|(_, row)| row));
-                until = others.find(|r| r.began > seen).map_or(until, |r| r.after);
+                let mut others = std::iter::once((number, row)).chain(new);
+                if let Some((n, next)) = others.find(|(_, r)| r.began > seen) {
+                    until = (next.after, n);
+                }
                 break;
             }
             rows.push((number, text));

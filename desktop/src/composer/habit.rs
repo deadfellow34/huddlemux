@@ -43,7 +43,7 @@ impl Prefs {
     pub(crate) fn send_keys(&self) -> String {
         spelled(if self.enter { ENTER } else { WITH })
     }
-    fn other_keys(&self) -> String {
+    pub(super) fn other_keys(&self) -> String {
         spelled(if self.enter { WITH } else { BOTH })
     }
     /// The name and the keys of a shortcut, as the settings made them.
@@ -72,17 +72,25 @@ impl Prefs {
     }
 }
 impl Tab {
-    /// The answer that runs takes a text now.
+    /// Another instruction can be written while the assistant confirms the last one.
+    pub(crate) fn accepts_directions(&self) -> bool {
+        self.busy
+            && !self.cancelled
+            && self.response.is_some()
+            && self.followups.can_steer
+            && !self.waiting()
+    }
     pub(crate) fn steers(&self) -> bool {
-        let f = &self.followups;
-        let runs = self.busy && !self.cancelled && self.response.is_some();
-        runs && f.can_steer && f.direction.is_none() && !self.waiting()
+        self.accepts_directions() && self.followups.direction.is_none()
     }
     /// The same for what stands in the box. Pictures go with a message of their own, and
     /// a command does as well.
     pub(crate) fn steers_draft(&self) -> bool {
-        let command = self.draft.text().trim_start().starts_with('/');
-        self.steers() && self.pictures.is_empty() && !command
+        let text = self.draft.text();
+        self.accepts_directions()
+            && self.pictures.is_empty()
+            && !text.trim_start().starts_with('/')
+            && super::commands::shell(&text).is_none()
     }
 }
 impl App {

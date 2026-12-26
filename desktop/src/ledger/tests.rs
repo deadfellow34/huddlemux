@@ -139,3 +139,11 @@ fn an_assistant_without_a_log_tells_it_itself() {
     t.turns_page(false);
     assert_eq!(told(&t.docs), [None, Some((20, 0))]);
 }
+
+#[test]
+fn hotspots_match_the_timestamp_even_when_only_the_last_page_is_loaded() {
+    let docs = [doc(true, 960), doc(false, 962), doc(true, 1000)];
+    assert!(hotspot_doc(&docs, 10).is_none());
+    assert_eq!(hotspot_doc(&docs, 1000).unwrap().key, docs[2].key);
+    assert!(hotspot_doc(&[doc(true, 3), doc(true, 3)], 3).is_none());
+}

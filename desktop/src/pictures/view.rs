@@ -150,6 +150,34 @@ pub(crate) fn line<'a>(shots: &[Shot], c: Ink) -> Option<El<'a>> {
     let more = (more > 0).then(|| small(format!("+{more}"), c.muted));
     Some(row.push(more).into())
 }
+/// Show each attachment and its own remove button while editing a queued message.
+pub(crate) fn edit_attachment_row<'a>(
+    shots: &[Shot],
+    remove: impl Fn(usize) -> Msg,
+    c: Ink,
+) -> Option<El<'a>> {
+    if shots.is_empty() {
+        return None;
+    }
+    let item = |(i, shot): (usize, &Shot)| {
+        let (icon, hint) = if shot.plain() {
+            (glyph("file", c.muted, 16.), "Dosyayı çıkar")
+        } else {
+            (square(shot, TINY, 6., c), "Görseli çıkar")
+        };
+        let name = small(crate::view::cut(&shot.name(), 16), c.fg);
+        let face = row![icon, name].spacing(4).align_y(Center);
+        let label = tip(face, about(shot), tooltip::Position::Top);
+        let off = crate::navigation::small_tool("close", hint, remove(i), false, c);
+        container(row![label, off].spacing(4).align_y(Center))
+            .padding([2, 4])
+            .style(move |_| surface(c.sunken, c.edge, 8.))
+            .into()
+    };
+    let row = Row::with_children(shots.iter().enumerate().map(item)).spacing(6);
+    let row = container(row).padding(Padding::ZERO.bottom(8));
+    Some(scroll_sideways(row).width(Shrink).height(Shrink).into())
+}
 /// The width a picture has over its message.
 fn width(shot: &Shot, height: f32, room: f32) -> f32 {
     let look = shot.seen().flatten();
@@ -309,9 +337,12 @@ impl App {
         if !self.held {
             return None;
         }
-        let folder = self.takes_folder();
+        let editing = self.current().followups.editing.is_some();
+        let folder = !editing && self.takes_folder();
         let bare = folder && self.current().homeless();
-        let title = if bare {
+        let title = if editing {
+            "Düzenlenen mesaja eklemek için bırak"
+        } else if bare {
             "Projeyi açmak için klasörünü bırak"
         } else {
             "Mesaja eklemek için bırak"

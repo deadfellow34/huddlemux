@@ -30,7 +30,7 @@ use iced::{
     Subscription, Task,
     keyboard::{self, Key, key::Named},
     mouse,
-    widget::{markdown, operation, scrollable, text_editor},
+    widget::{operation, scrollable, text_editor},
     window,
 };
 use std::{
@@ -225,6 +225,7 @@ pub enum Msg {
     AgentList(u64),
     AgentChoice(u64, Option<u64>),
     Aide(crate::aide::Act),
+    Team(crate::team_panel::TeamAct),
     Step(u64, String),
     /// Opens a step with all of its command.
     WholeStep(u64, String),
@@ -312,6 +313,7 @@ pub enum Msg {
         Result<huddlemux_core::allowance::Dashboard, String>,
     ),
     QuotaRefresh,
+    ReleaseIdle,
     Quota(huddlemux_core::model::Provider, crate::usage::Answer),
     UsageDay(i64),
     QuotaTime,
@@ -342,18 +344,6 @@ pub struct History {
     pub end: Option<u64>,
     /// What comes to the log after this page.
     pub log: Option<crate::elsewhere::Source>,
-}
-#[derive(Debug)]
-pub struct Prepared(Message, markdown::Content);
-impl Prepared {
-    /// Whether the user wrote it, its text, and the text as a page.
-    pub fn parts(&self) -> (bool, &str, &markdown::Content) {
-        (self.0.user, &self.0.text, &self.1)
-    }
-    pub(crate) fn new(m: Message) -> Self {
-        let body = markdown::Content::parse(&crate::paths::kept("", &m.text));
-        Self(m, body)
-    }
 }
 /// The list follows its end again when it is scrolled this close to it.
 const NEAR_END: f32 = 40.;
@@ -423,12 +413,8 @@ impl Doc {
             ..Default::default()
         })
     }
+    /// The estimate includes the clock line. Tab::add_doc fits it to the tab's setting.
     pub fn from_message(m: Message) -> Self {
-        Self::from_prepared(Prepared::new(m))
-    }
-    /// The estimate counts the clock line, which is shown by default;
-    /// Tab::add_doc fits it to the tab's setting.
-    pub fn from_prepared(Prepared(m, content): Prepared) -> Self {
         static NEXT: atomic::AtomicU64 = atomic::AtomicU64::new(1);
         let mut doc = Self {
             key: NEXT.fetch_add(1, atomic::Ordering::Relaxed),
@@ -449,7 +435,7 @@ impl Doc {
             pieces: if m.text.is_empty() {
                 Vec::new()
             } else {
-                Vec::from([Piece::answer(content)])
+                Vec::from([Piece::answer(m.text.len())])
             },
             raw: m.text,
             thought: 0,
@@ -539,6 +525,7 @@ pub struct Tab {
     pub draft: text_editor::Content,
     /// The pictures in the message box, in the order they were chosen.
     pub pictures: Vec<Shot>,
+    pub(crate) opening: crate::pictures::Opening,
     /// Notes on lines that go with it, the one that is being written, and
     /// whether the window with all of them is open.
     pub along: crate::along::Along,
@@ -567,6 +554,8 @@ pub struct Tab {
     pub(crate) heights: Heights,
     pub tools: Vec<Tool>,
     pub options: Settings,
+    /// Reported by the running session, not copied from a previous model.
+    pub options_ready: bool,
     pub limits_known: bool,
     pub limits: Vec<huddlemux_core::allowance::Card>,
     pub state: Snapshot,
@@ -583,6 +572,7 @@ pub struct Tab {
     pub start: Option<Instant>,
     pub duration: u64,
     pub worker: Option<Handle>,
+    worker_idle_since: Option<Instant>,
     pub follow: bool,
     pub scroll: f32,
     pub end: Option<u64>,
@@ -658,6 +648,7 @@ impl Tab {
             restore: None,
             draft: text_editor::Content::new(),
             pictures: Vec::new(),
+            opening: Default::default(),
             along: Default::default(),
             noting: None,
             listing: false,
@@ -676,6 +667,7 @@ impl Tab {
             heights: Heights::default(),
             tools: Vec::new(),
             options: Default::default(),
+            options_ready: false,
             state,
             pending: vec![],
             reply: Default::default(),
@@ -688,6 +680,7 @@ impl Tab {
             start: None,
             duration: 0,
             worker: None,
+            worker_idle_since: None,
             follow: true,
             scroll: 0.,
             end: None,
@@ -791,6 +784,41 @@ impl Tab {
             && self.chat.connection == chat.connection
             && self.chat.cwd == chat.cwd
     }
+    pub(crate) fn releasable(&self, delay: Duration) -> bool {
+        self.ssh.is_none()
+            && self
+                .worker_idle_since
+                .is_some_and(|at| at.elapsed() >= delay)
+            && self.worker.as_ref().is_some_and(Handle::can_resume)
+            && !self.needs_a_yes()
+            && !self.waiting()
+            && !self.loading
+            && !self.makes()
+            && self.transfer.is_none()
+            && self.followups.direction.is_none()
+            && self.followups.queue.rows().is_empty()
+    }
+    fn release_idle_worker(&mut self, delay: Duration) -> bool {
+        if !self.releasable(delay) {
+            return false;
+        }
+        if let Some(worker) = self.worker.take() {
+            // A new worker builds its initial HUD from Chat instead of
+            // carrying forward the previous worker's live measurements.
+            self.chat.stats = self.state.stats;
+            self.chat.context = self.state.context;
+            self.chat.capacity = self.state.capacity;
+            if self.options_ready && self.chat.connection.profile().is_some() {
+                self.chat.remember_acp_options(&self.options);
+            }
+            drop(worker.close());
+            self.options_ready = false;
+            self.worker_idle_since = None;
+            return true;
+        }
+        false
+    }
+
     pub fn waiting(&self) -> bool {
         !self.pending.is_empty() || self.approval.is_some()
     }
@@ -944,6 +972,7 @@ impl Tab {
                     }
                 }
                 Event::Options(opts, can) => {
+                    self.options_ready = true;
                     self.options = *opts;
                     self.sees = Some(can.pictures)
                 }
@@ -997,12 +1026,13 @@ impl Tab {
             // `receive` has taken it, whichever turn it belongs to.
             Output::Touched(_) | Output::Speaks => {}
             Output::Done(chat, result) => {
-                self.followups.can_steer = false;
+                self.followups.finish_steering();
                 if let Some(why) = self.unsure() {
                     self.followups.halt();
                     self.error = why.into()
                 }
                 self.busy = false;
+                self.worker_idle_since = Some(Instant::now());
                 self.streaming = false;
                 self.pending.clear();
                 if self.notice == STOPPING {
@@ -1056,6 +1086,7 @@ impl Tab {
                 self.carry = self.spent.take().filter(|_| lost).or(self.carry.take());
             }
         }
+        self.send_next_direction();
     }
 }
 /// What did not work when the assistant was not reached for something else than a
@@ -1195,6 +1226,7 @@ pub struct App {
     pub(crate) rounds: Option<crate::rounds::Form>,
     pub(crate) timed: crate::timed::Timetable,
     pub(crate) extra: crate::extra::Extra,
+    pub(crate) team: crate::team_panel::TeamState,
     pub(crate) pair: crate::pair::Pair,
     /// Chats that were put away are unfolded.
     pub shelf: bool,
@@ -1337,6 +1369,7 @@ impl App {
             rounds: None,
             timed: Default::default(),
             extra: Default::default(),
+            team: Default::default(),
             pair: Default::default(),
             shelf: false,
             toast: None,
@@ -1991,7 +2024,13 @@ impl App {
         if self.remote.host.is_some() {
             subs.push(iced::time::every(Duration::from_millis(225)).map(|_| Msg::Tick))
         }
-        if self.page == Page::Usage || self.tabs.iter().any(|t| t.busy) {
+        if self.page == Page::Usage
+            || (self.prefs.idle_minutes > 0
+                && self
+                    .tabs
+                    .iter()
+                    .any(|t| !t.busy && t.worker.is_some() && t.worker_idle_since.is_some()))
+        {
             subs.push(iced::time::every(Duration::from_secs(30)).map(|_| Msg::QuotaTime))
         }
         if self.list.active > 0
@@ -2097,15 +2136,14 @@ impl App {
             }
             "/tools" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hub)),
             "/pipeline" => {
-                if !arg.is_empty() {
+                if !arg.is_empty() && !self.extra.suite.pipeline.running {
                     self.extra.suite.pipeline.prompt = arg.into();
                 }
                 self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Pipeline))
             }
             "/verify" => {
                 if !arg.is_empty() {
-                    self.extra.suite.verify.command = arg.into();
-                    self.extra.suite.verify.enabled = true;
+                    self.enable_verify(arg);
                 }
                 self.open_verify_dialog()
             }
@@ -2138,6 +2176,18 @@ impl App {
             "/prune" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Prune)),
             "/tags" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Tags)),
             "/backup" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Backup)),
+            command @ ("/sandbox" | "/intel" | "/standup") => {
+                use crate::suite::intel_ui::IntelTab;
+                if command != "/intel" {
+                    self.extra.suite.intel.tab = if command == "/standup" {
+                        IntelTab::BridgeAndReport
+                    } else {
+                        IntelTab::Sandbox
+                    };
+                }
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Intel))
+            }
+            "/team" => self.panel_act(crate::panel::Act::Show(crate::panel::Tab::Team)),
             "/failover" => self.suite_act(crate::suite::Act::FailoverNow),
             "/speak" => {
                 if self.extra.suite.pro.speaking {
@@ -2151,9 +2201,9 @@ impl App {
             "/split" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Split)),
             "/term" => {
                 if !arg.is_empty() {
-                    self.extra.suite.term.input = arg.into();
                     let open =
                         self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Terminal));
+                    self.extra.suite.term.input = arg.into();
                     let run = self.suite_act(crate::suite::Act::TermRun);
                     return Task::batch([open, run]);
                 }
@@ -2193,6 +2243,26 @@ impl App {
         }
     }
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        // 60fps fast path for pure scroll/layout/cursor events: skip 25+ heavy bookkeeping scans.
+        if matches!(
+            msg,
+            Msg::ArchiveScroll(_)
+                | Msg::ComposerSize(..)
+                | Msg::Panel(crate::panel::Act::Scrolled(_))
+        ) || matches!(&msg, Msg::Edit(a) if !a.is_edit())
+        {
+            return self.apply(msg);
+        }
+        if let Msg::Scrolled(_, remaining) = msg {
+            let had_badge = self.current().fresh || self.current().unread;
+            let task = self.apply(msg);
+            self.raw_editors();
+            if had_badge && remaining <= NEAR_END && self.focused && self.page == Page::Chat {
+                (self.tab().fresh, self.tab().unread) = (false, false);
+                self.arrange();
+            }
+            return task;
+        }
         crate::shortcuts::say(&self.prefs.keys);
         crate::lang::choose(self.prefs.language);
         if self.unfolds(&msg) {
@@ -2531,6 +2601,7 @@ impl App {
             Msg::Shelf(act) => return self.shelf_act(act),
             Msg::Along(act) => return self.along_act(act),
             Msg::Aide(act) => return self.aide_act(act),
+            Msg::Team(act) => return self.team_act(act),
             Msg::Quote(act) => return self.quote_act(act),
             Msg::OutputQuestion(input) => return self.question_typed(input),
             Msg::AskOutput(id, provider) => {
@@ -2585,6 +2656,7 @@ impl App {
                 self.tasks = false;
                 return self.add_to_message(&words);
             }
+            Msg::Queue(_) if self.waits_for_files(&msg) => return Task::none(),
             Msg::Queue(action) => return self.queue_action(action),
             Msg::Switch(c) => return self.switch_provider(c),
             Msg::Relieve(c, input) => return self.relieve(c, None, input),
@@ -3071,7 +3143,12 @@ impl App {
                 }
                 let t = self.current();
                 let reads = t.along.reads();
-                if t.loading || t.approval.is_some() || reads || self.waits_for_paste() {
+                if t.loading
+                    || t.approval.is_some()
+                    || reads
+                    || self.waits_for_paste()
+                    || self.waits_for_files(&Msg::Send)
+                {
                     return Task::none();
                 }
                 if let Some(action) = self.chosen() {
@@ -3312,6 +3389,26 @@ impl App {
                 self.menu = if self.menu == Some(m) { None } else { Some(m) };
                 if matches!(self.menu, Some(Menu::Model | Menu::Effort)) {
                     self.refresh_catalog();
+                }
+                // Only an explicit request for effort can start a cold provider.
+                let t = self.current();
+                if self.menu == Some(Menu::Effort)
+                    && t.chat.connection.profile().is_some()
+                    && !t.options_ready
+                    && t.options.effort.items.is_empty()
+                    && !t.occupied()
+                    && !t.makes()
+                    && t.error.is_empty()
+                    && if t.ssh.is_some() {
+                        self.ssh_writable()
+                    } else {
+                        !t.chat.cwd.as_os_str().is_empty()
+                    }
+                {
+                    let task =
+                        self.start(Command::Open(t.chat.remote.is_some() && t.docs.is_empty()));
+                    self.menu = Some(Menu::Effort);
+                    return task;
                 }
                 if self.menu == Some(Menu::Place) {
                     return Task::batch([focus(), self.read_start()]);
@@ -3679,14 +3776,35 @@ impl App {
                 self.diagnostics.places = false;
                 return self.update(Msg::Page(Page::Connections));
             }
+            Msg::ReleaseIdle => {
+                let count = self
+                    .tabs
+                    .iter_mut()
+                    .map(|t| usize::from(t.release_idle_worker(Duration::ZERO)))
+                    .sum::<usize>();
+                let words = match count {
+                    0 => "Kapatılabilecek boşta asistan yok.".to_string(),
+                    1 => "Bir asistan kapatılıyor. Sohbet açık kalacak.".to_string(),
+                    _ => format!("{count} asistan kapatılıyor. Sohbetler açık kalacak."),
+                };
+                return self.toast(Toast::new(words));
+            }
             Msg::QuotaRefresh if self.current().ssh.is_some() => return self.measure(true),
             Msg::QuotaRefresh => {
                 let ask = self.ask_for_page(true);
                 return Task::batch([ask, self.totals()]);
             }
             // The page is drawn anew, because it tells how old the numbers are.
-            Msg::QuotaTime => return self.ask_for_page(false),
-            Msg::Quota(provider, answer) => self.quota_told(provider, answer),
+            Msg::QuotaTime => {
+                if self.prefs.idle_minutes > 0 {
+                    let delay = Duration::from_secs(u64::from(self.prefs.idle_minutes) * 60);
+                    for t in &mut self.tabs {
+                        t.release_idle_worker(delay);
+                    }
+                }
+                return self.ask_for_page(false);
+            }
+            Msg::Quota(provider, answer) => return self.quota_told(provider, answer),
             Msg::UsageDay(day) => self.usage.day = Some(day),
             Msg::Totals(n, owner, r) if n == self.usage_epoch && owner == self.usage_owner() => {
                 self.usage.loading = false;
@@ -3822,6 +3940,65 @@ mod tests {
         a.tab().chat.cwd = PathBuf::from("/proje");
         a
     }
+    #[test]
+    fn only_long_idle_recoverable_workers_are_released() {
+        let mut a = app();
+        let t = a.tab();
+        let delay = Duration::from_secs(60);
+        t.worker = Some(Handle::idle().0);
+        t.worker_idle_since = Instant::now().checked_sub(Duration::from_secs(61));
+        assert!(!t.release_idle_worker(delay));
+        t.worker.as_ref().unwrap().allow_resume();
+        t.busy = true;
+        assert!(!t.release_idle_worker(Duration::ZERO));
+        t.busy = false;
+        t.worker_idle_since = Some(Instant::now());
+        assert!(!t.release_idle_worker(delay));
+        t.worker_idle_since = Instant::now().checked_sub(Duration::from_secs(61));
+        t.followups.queue.add("Sonra".into(), 1).unwrap();
+        assert!(!t.release_idle_worker(Duration::ZERO));
+        t.followups.queue.remove(1);
+        t.worker.as_ref().unwrap().attend();
+        assert!(!t.release_idle_worker(Duration::ZERO));
+    }
+
+    #[test]
+    fn memory_saver_and_release_now_keep_the_draft_and_the_chat() {
+        for (minutes, manual, released) in [
+            (0, false, false),
+            (0, true, true),
+            (1, false, true),
+            (5, false, false),
+            (10, true, true),
+        ] {
+            let mut a = app();
+            a.prefs.idle_minutes = minutes;
+            let t = a.tab();
+            t.worker = Some(Handle::idle().0);
+            t.worker.as_ref().unwrap().allow_resume();
+            t.worker_idle_since = Instant::now().checked_sub(Duration::from_secs(95));
+            t.chat.id = Some("s1".into());
+            t.state.stats.tokens.total = 421;
+            t.state.context = Some(175);
+            t.state.capacity = Some(4096);
+            t.draft = text_editor::Content::with_text("Kaybolmasın");
+            let _ = a.update(if manual {
+                Msg::ReleaseIdle
+            } else {
+                Msg::QuotaTime
+            });
+            let t = a.current();
+            assert_eq!(t.worker.is_none(), released);
+            assert_eq!(t.chat.id.as_deref(), Some("s1"));
+            assert_eq!(t.draft.text().trim_end(), "Kaybolmasın");
+            if released {
+                let hud = huddlemux_core::hud::Hud::new(&t.chat, &a.library.catalog);
+                assert_eq!(hud.stats.tokens.total, 421);
+                assert_eq!((hud.context, hud.capacity), (Some(175), Some(4096)));
+            }
+        }
+    }
+
     fn emit(a: &mut App, id: u64, turn: u64, value: Output) {
         let _ = a.update(Msg::Wire(Wire {
             id,
@@ -4530,6 +4707,14 @@ mod tests {
         let line = a.busy_line().unwrap();
         assert_eq!(line.label, "Düşünüyor…");
         assert!(line.meta.contains("↓ 2,4K token"), "{line:?}");
+        a.tab().attempt().unwrap().start -= std::time::Duration::from_secs(6);
+        assert_eq!(
+            a.busy_line().unwrap().original.as_deref(),
+            Some("Düşünüyor…")
+        );
+        a.prefs.motion = false;
+        assert_eq!(a.busy_line().unwrap().label, "Düşünüyor…");
+        a.prefs.motion = true;
         let tool = Tool {
             id: "x".into(),
             kind: "commandExecution".into(),

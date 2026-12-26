@@ -83,6 +83,7 @@ fn a_file_that_changes_loses_the_choice_of_its_blocks() {
 fn ticked_files_do_not_go_back_while_one_is_ticked_in_part() {
     let p = Project::new();
     let mut a = page(&p);
+    a.records = crate::touched::Records::at(&p.base.join("kayıt"));
     send(&mut a, Call::TickBlock(0));
     assert!(a.wish_fails(wishes::THROW).is_some());
     send(&mut a, Call::Throw(None));

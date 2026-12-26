@@ -143,6 +143,57 @@ fn a_message_takes_its_pictures_along() {
 }
 
 #[test]
+fn editing_a_sent_message_keeps_its_photos_and_leaves_the_old_draft_alone() {
+    let f = Folder::new("edit-sent");
+    let (mut a, asked) = app();
+    let old = a.current().id;
+    drop(&mut a, &[f.picture("original.png")]);
+    write(&mut a, "Bu ne?");
+    let _ = a.update(Msg::Send);
+    sent(&asked);
+    end(&mut a, Ok(()));
+    write(&mut a, "yarım");
+    drop(&mut a, &[f.picture("draft.png")]);
+
+    let _ = a.update(crate::branch::Act::From(0, true).into());
+    let tab = a.current().id;
+    assert_ne!(tab, old);
+    assert_eq!(a.current().draft.text().trim(), "Bu ne?");
+    assert_eq!(names(&a.current().pictures), ["original.png"]);
+    let texts = Window::new().texts(&a);
+    assert!(
+        texts.iter().any(|s| s == "Fotoğraf veya dosya ekle…"),
+        "{texts:?}"
+    );
+
+    // A stale picker from a different chat must not add to the edit.
+    let task = a.update(Act::Picked(old, vec![f.picture("stale.png")]).into());
+    done(&mut a, task);
+    let task = a.update(Act::Picked(tab, vec![f.picture("picker.png")]).into());
+    done(&mut a, task);
+    let pasted = paste::Found::Picture(f.picture("clipboard.png"));
+    let task = a.update(Act::Pasted(tab, Ok(pasted)).into());
+    done(&mut a, task);
+    assert_eq!(
+        names(&a.current().pictures),
+        ["original.png", "picker.png", "clipboard.png"]
+    );
+    let key = a.current().pictures[0].key;
+    let _ = a.update(Act::Remove(key).into());
+    let (worker, edited) = Handle::idle();
+    a.tab().worker = Some(worker);
+    let _ = a.update(Msg::Send);
+    let message = sent(&edited);
+    assert_eq!(message.text, "Bu ne?");
+    assert_eq!(names(&message.pictures), ["picker.png", "clipboard.png"]);
+
+    let first = a.tabs.iter().find(|t| t.id == old).unwrap();
+    assert_eq!(names(&first.docs[0].pictures), ["original.png"]);
+    assert_eq!(first.draft.text().trim(), "yarım");
+    assert_eq!(names(&first.pictures), ["draft.png"]);
+}
+
+#[test]
 fn pictures_alone_are_a_message() {
     let f = Folder::new("alone");
     let (mut a, asked) = app();
@@ -260,6 +311,89 @@ fn a_message_that_was_not_sent_says_why_and_comes_back() {
     end(&mut a, Err("Yanıt gelmedi.".into()));
     let last = a.current().docs.last().unwrap();
     assert!(last.attempt.as_ref().unwrap().refusal.is_none());
+}
+
+#[test]
+fn enter_waits_for_all_picker_and_drop_reads_then_sends_only_once() {
+    let f = Folder::new("wait-files");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "İkisine bak");
+    let first = a.update(Act::Picked(tab, vec![f.picture("first.png")]).into());
+    let last = a.update(Msg::Dropped(vec![f.picture("last.png")]));
+    let _ = a.update(Msg::Send);
+    let _ = a.update(Msg::Send);
+    assert!(asked.try_recv().is_err());
+    done(&mut a, last);
+    assert!(asked.try_recv().is_err());
+    done(&mut a, first);
+    let message = sent(&asked);
+    assert_eq!(message.text, "İkisine bak");
+    assert_eq!(names(&message.pictures), ["first.png", "last.png"]);
+    assert!(a.current().pictures.is_empty() && asked.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_read_or_changed_draft_cancels_an_early_send() {
+    let f = Folder::new("wait-failed");
+    let (mut a, asked) = app();
+    write(&mut a, "Bak");
+    let read = a.update(Msg::Dropped(vec![
+        f.0.join("missing.png"),
+        f.picture("ok.png"),
+    ]));
+    let _ = a.update(Msg::Send);
+    done(&mut a, read);
+    assert!(asked.try_recv().is_err());
+    assert!(a.current().error.contains("missing.png"));
+    assert_eq!(names(&a.current().pictures), ["ok.png"]);
+    let read = a.update(Msg::Dropped(vec![f.picture("extra.png")]));
+    let _ = a.update(Msg::Send);
+    write(&mut a, "Henüz bitmedi");
+    done(&mut a, read);
+    assert!(asked.try_recv().is_err());
+    assert_eq!(names(&a.current().pictures), ["ok.png", "extra.png"]);
+    let _ = a.update(Msg::Send);
+    assert_eq!(sent(&asked).text, "Henüz bitmedi");
+}
+
+#[test]
+fn a_background_read_never_sends_from_the_new_tab() {
+    let f = Folder::new("wait-tab");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "Bir");
+    let read = a.update(Msg::Dropped(vec![f.picture("one.png")]));
+    let _ = a.update(Msg::Send);
+    let _ = a.update(Msg::New(Connection::Claude));
+    assert_ne!(a.current().id, tab);
+    let (worker, second) = Handle::idle();
+    a.tab().worker = Some(worker);
+    write(&mut a, "İki");
+    done(&mut a, read);
+    assert!(asked.try_recv().is_err() && second.try_recv().is_err());
+    assert!(a.current().pictures.is_empty());
+    let first = a.tabs.iter().find(|t| t.id == tab).unwrap();
+    assert_eq!(names(&first.pictures), ["one.png"]);
+}
+
+#[test]
+fn the_queue_shortcut_waits_for_a_drop_too() {
+    let f = Folder::new("wait-queue");
+    let (mut a, asked) = app();
+    write(&mut a, "İlk");
+    let _ = a.update(Msg::Send);
+    sent(&asked);
+    a.tab().followups.can_steer = true;
+    write(&mut a, "Bak");
+    let read = a.update(Msg::Dropped(vec![f.picture("queue.png")]));
+    let _ = a.update(Msg::Queue(Queue::Now));
+    assert!(a.current().followups.queue.rows().is_empty());
+    done(&mut a, read);
+    let f = &a.current().followups;
+    assert!(f.direction.is_none());
+    assert_eq!(names(f.pictures(f.queue.rows()[0].id)), ["queue.png"]);
+    assert!(a.current().pictures.is_empty());
 }
 
 #[test]

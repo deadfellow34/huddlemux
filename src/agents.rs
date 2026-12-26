@@ -57,6 +57,7 @@ pub struct Agent {
     pub model: String,
     pub status: Status,
     pub background: bool,
+    /// Cumulative tokens reported for this agent. Missing is distinct from zero.
     pub tokens: Option<u64>,
     pub tools: Option<u64>,
     pub history: VecDeque<String>,
@@ -69,6 +70,18 @@ pub struct Agent {
     id: String,
 }
 impl Agent {
+    /// Snapshots may be repeated by the provider or arrive out of order.
+    /// A new run gets a fresh Agent in Roster::get.
+    fn usage(&mut self, total: Option<u64>) -> bool {
+        if total <= self.tokens {
+            return false;
+        }
+        self.tokens = total;
+        if self.status.live() {
+            self.updated = Instant::now();
+        }
+        true
+    }
     /// The name of its log, by which it can also be ended. Empty while it is not known.
     /// It never leaves this computer.
     pub fn id(&self) -> &str {
@@ -252,7 +265,7 @@ pub fn count(rows: &[Agent]) -> String {
 pub struct Roster {
     pub rows: Vec<Agent>,
     // Only validated, bounded state patches can wait for task_started.
-    pending: HashMap<String, (Status, String)>,
+    pending: HashMap<String, (Status, String, Option<u64>)>,
     ignored: Vec<(u64, String)>,
     serial: u64,
 }
@@ -417,6 +430,9 @@ impl Roster {
             v
         };
         let status = Status::parse(patch["status"].text());
+        let total = patch["usage"]["total_tokens"]
+            .number()
+            .or_else(|| v["usage"]["total_tokens"].number());
         let combined = format!("{task}:{run}");
         if !start && !ids.iter().any(|id| self.contains(id)) {
             if key(task)
@@ -424,8 +440,10 @@ impl Roster {
                 && self.pending.len() < 64
                 && let Some(state) = status
             {
-                self.pending
-                    .insert(combined, (state, public(patch["description"].text())));
+                self.pending.insert(
+                    combined,
+                    (state, public(patch["description"].text()), total),
+                );
             }
             return;
         }
@@ -439,6 +457,7 @@ impl Roster {
             return;
         };
         a.named(task);
+        a.usage(total);
         if !a.status.live() && !matches!(a.status, Status::Idle | Status::Lost) {
             return;
         }
@@ -454,7 +473,6 @@ impl Roster {
         }
         a.depth = v["spawn_depth"].number().or(a.depth);
         let u = &v["usage"];
-        a.tokens = u["total_tokens"].number().or(a.tokens);
         a.tools = u["tool_uses"].number().or(a.tools);
         a.set(
             status.unwrap_or(if kind == "task_updated" {
@@ -469,10 +487,23 @@ impl Roster {
             a.note(v["description"].text());
             a.note(v["summary"].text());
         }
-        if let Some((state, desc)) = pending {
+        if let Some((state, desc, tokens)) = pending {
+            a.usage(tokens);
             a.set(state, None);
             replace(&mut a.title, &desc)
         }
+    }
+    /// A thread's last context is not its cumulative usage. Only accept
+    /// totals from children that this connection has already seen spawned.
+    pub(crate) fn codex_usage(&mut self, root: &str, p: &Value<'_>) -> bool {
+        let id = p["threadId"].text();
+        if id == root {
+            return false;
+        }
+        let Some(i) = self.find(id) else {
+            return false;
+        };
+        self.rows[i].usage(p["tokenUsage"]["total"]["totalTokens"].number())
     }
     pub fn codex(&mut self, root: &str, p: &Value<'_>) {
         let sender = p["threadId"].text();
@@ -493,7 +524,9 @@ impl Roster {
                     };
                     a.named(id);
                     replace(&mut a.model, item["model"].text());
-                    if let Some(status) = Status::parse(item["agentsStates"][id]["status"].text())
+                    let state = &item["agentsStates"][id];
+                    a.usage(reported_total(state));
+                    if let Some(status) = Status::parse(state["status"].text())
                         && a.status.live()
                     {
                         a.set(status, None)
@@ -512,6 +545,7 @@ impl Roster {
                     a.named(id);
                     replace(&mut a.title, item["agentPath"].text());
                     replace(&mut a.model, item["model"].text());
+                    a.usage(reported_total(item));
                     if a.status.live() {
                         a.set(status, None)
                     }
@@ -525,11 +559,21 @@ impl Roster {
         if let Some(a) = self.get(&[id], "", true, "") {
             replace(&mut a.title, u["title"].text());
             a.note(u["description"].text());
+            a.usage(reported_total(u).or_else(|| reported_total(&u["state"])));
             if let Some(status) = Status::parse(u["state"]["state"].text()) {
                 a.set(status, None)
             }
         }
     }
+}
+/// Only explicit agent-level totals. Context occupancy and cached inputs
+/// are not additional tokens to add here.
+fn reported_total(v: &Value<'_>) -> Option<u64> {
+    v["tokenUsage"]["total"]["totalTokens"]
+        .number()
+        .or_else(|| v["usage"]["totalTokens"].number())
+        .or_else(|| v["usage"]["total_tokens"].number())
+        .or_else(|| v["totalTokens"].number())
 }
 pub(crate) fn replace(s: &mut String, value: &str) {
     let text = public(value);
@@ -545,11 +589,58 @@ mod tests {
         r.claude(&crate::json::parse(s.as_bytes()).unwrap())
     }
     #[test]
+    fn codex_child_totals_are_cumulative_scoped_and_survive_ssh() {
+        let mut r = Roster::default();
+        let start = br#"{"threadId":"root","item":{"type":"subAgentActivity","agentThreadId":"child","kind":"started"}}"#;
+        r.codex("root", &crate::json::parse(start).unwrap());
+        for (id, total, changed) in [
+            ("root", 32000, false),
+            ("other", 91000, false),
+            ("child", 12000, true),
+            ("child", 12000, false),
+            ("child", 8000, false),
+        ] {
+            let data = format!(
+                r#"{{"threadId":"{id}","tokenUsage":{{"total":{{"totalTokens":{total}}},"last":{{"totalTokens":800}}}}}}"#
+            );
+            assert_eq!(
+                r.codex_usage("root", &crate::json::parse(data.as_bytes()).unwrap()),
+                changed
+            );
+        }
+        assert_eq!(r.rows.len(), 1);
+        let data = r.rows[0].encode();
+        let copy = Agent::decode(&crate::json::parse(data.as_bytes()).unwrap()).unwrap();
+        assert_eq!(copy.tokens, Some(12000));
+    }
+    #[test]
+    fn acp_uses_explicit_totals_and_ignores_context_occupancy() {
+        let mut r = Roster::default();
+        for (data, expected) in [
+            (r#"{"sessionId":"a","usage":{"used":400}}"#, None),
+            (
+                r#"{"sessionId":"a","state":{"usage":{"totalTokens":0}}}"#,
+                Some(0),
+            ),
+            (
+                r#"{"sessionId":"a","usage":{"totalTokens":7500}}"#,
+                Some(7500),
+            ),
+            (
+                r#"{"sessionId":"a","state":{"state":"completed"}}"#,
+                Some(7500),
+            ),
+        ] {
+            r.acp(&crate::json::parse(data.as_bytes()).unwrap());
+            assert_eq!(r.rows[0].tokens, expected);
+        }
+    }
+    #[test]
     fn late_notification_nested_same_names_and_restarts() {
         let mut r = Roster::default();
         send(
             &mut r,
-            r#"{"type":"system","subtype":"task_notification","task_id":"1","run_id":"a1","status":"completed"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"1","run_id":"a1","status":"completed","usage":{"total_tokens":165}}"#,
         );
         for i in 0..5 {
             send(
@@ -602,6 +693,7 @@ mod tests {
         assert_eq!(count(&r.rows), "2 çalışıyor · 2 tamamlandı · 1 hata");
         assert_eq!(r.rows[4].parent, Some(3));
         assert_eq!(r.rows[4].tokens, None);
+        assert_eq!(r.rows[1].tokens, Some(165));
         assert_eq!(r.rows[2].tokens, Some(7));
         assert!(r.rows[2].background && r.rows[2].millis() >= 157000);
         send(

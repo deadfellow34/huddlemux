@@ -66,6 +66,25 @@ fn row(title: &str, status: Status) -> (String, Status) {
 use Status::*;
 
 #[test]
+fn claude_subagent_total_counts_each_call_once_including_cache() {
+    let mut member = Member::new(PathBuf::new(), 0, 1);
+    for line in [
+        r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":2}}}"#,
+        r#"{"type":"assistant","message":{"id":"b","usage":{"output_tokens":6}}}"#,
+        r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":5}}}"#,
+        r#"{"type":"assistant","message":{"id":"b","usage":{"output_tokens":6}}}"#,
+        r#"{"type":"assistant","isApiErrorMessage":true,"message":{"id":"c","usage":{"output_tokens":999}}}"#,
+        r#"{"type":"user","message":{"id":"d","usage":{"output_tokens":999}}}"#,
+    ] {
+        member.row(
+            Path::new("/project"),
+            &json::parse(line.as_bytes()).unwrap(),
+        );
+    }
+    assert_eq!(member.agent.tokens, Some(31));
+}
+
+#[test]
 fn the_agents_of_a_terminal_are_seen_while_they_work_and_after_its_turn() {
     let disk = Disk::new();
     disk.chat(&asks(60, "İki şeyi araştır"));

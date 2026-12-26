@@ -94,7 +94,16 @@ fn keys_that_something_needs_are_refused_with_the_reason() {
     use Named::*;
     let sends = "Çalışan yanıta ilet";
     used(named_press(Enter, CTRL), "Mod Enter", sends);
-    for key in [Tab, Space, Backspace, Delete, ArrowUp, Home, PageDown] {
+    // Next chat always uses Control, including on macOS where COMMAND is Cmd.
+    used(
+        named_press(Tab, Modifiers::CTRL),
+        "Ctrl Tab",
+        "Sonraki açık sohbet",
+    );
+    if cfg!(target_os = "macos") {
+        assert!(no(named_press(Tab, CTRL)).contains("kısayol olamaz"));
+    }
+    for key in [Space, Backspace, Delete, ArrowUp, Home, PageDown] {
         assert!(
             no(named_press(key, CTRL)).contains("kısayol olamaz"),
             "{key:?}"

@@ -10,6 +10,10 @@ use crate::{
 use iced::widget::text_editor::Content;
 use std::path::Path;
 
+fn project(name: &str) -> PathBuf {
+    std::env::temp_dir().join("projeler").join(name)
+}
+
 /// A new chat with Claude in the project "kargo".
 fn app() -> App {
     let (mut a, _) = App::new();
@@ -19,7 +23,7 @@ fn app() -> App {
     a.prefs.commands.clear();
     a.prefs.scope = None;
     let t = a.tab();
-    t.chat = Chat::at(Connection::Claude, "/projeler/kargo".into(), None).unwrap();
+    t.chat = Chat::at(Connection::Claude, project("kargo"), None).unwrap();
     a
 }
 fn titles(a: &App) -> Vec<String> {
@@ -57,7 +61,7 @@ fn a_way_to_begin_only_writes_into_the_message_box() {
 #[test]
 fn the_ways_fit_the_state_of_the_project() {
     let mut a = app();
-    let dir = PathBuf::from("/projeler/kargo");
+    let dir = project("kargo");
     let found = vec!["npm run dev".into(), "npm run test".into()];
     let _ = a.update(crate::tasks::Act::Found(dir.clone(), found).into());
     a.repos
@@ -90,7 +94,7 @@ fn the_ways_fit_the_state_of_the_project() {
     let rows = vec![
         row("Eski", 100, &dir),
         row("Yeni", 200, &dir),
-        row("Başka yer", 300, Path::new("/projeler/diger")),
+        row("Başka yer", 300, &project("diger")),
     ];
     a.library = std::sync::Arc::new(crate::data::Library {
         rows,
@@ -124,14 +128,14 @@ fn a_new_chat_moves_to_another_project_with_everything_in_it() {
     let _ = a.update(modes::Act::Pick(Mode::Ask).into());
     let _ = a.update(modes::Act::Plan.into());
     let id = a.current().id;
-    let _ = a.update(Msg::Project(Some("/projeler/diger".into())));
+    let _ = a.update(Msg::Project(Some(project("diger"))));
     let t = a.current();
     assert_eq!(a.tabs.len(), 1);
     assert!(
         t.id != id && t.worker.is_none(),
         "the old folder was left behind"
     );
-    assert_eq!(t.chat.cwd, Path::new("/projeler/diger"));
+    assert_eq!(t.chat.cwd, project("diger"));
     assert_eq!(t.draft.text(), "Yarım ileti");
     assert_eq!(t.chat.model.as_deref(), Some("sonnet"));
     assert_eq!(t.chat.effort.as_deref(), Some("high"));
@@ -139,27 +143,27 @@ fn a_new_chat_moves_to_another_project_with_everything_in_it() {
     // What needs trust was meant for the other folder.
     for mode in [Mode::Auto, Mode::Full] {
         a.tab().rights.mode = mode;
-        let _ = a.update(Msg::Project(Some("/projeler/kargo".into())));
+        let _ = a.update(Msg::Project(Some(project("kargo"))));
         assert_eq!(a.current().rights.mode, Mode::Provider);
     }
     // A chat that has begun stays where it is.
     a.tab().add_doc(Doc::new(true, "Soru".into()));
-    let _ = a.update(Msg::Project(Some("/projeler/diger".into())));
+    let _ = a.update(Msg::Project(Some(project("diger"))));
     assert_eq!(a.tabs.len(), 2);
-    assert_eq!(a.tabs[0].chat.cwd, Path::new("/projeler/kargo"));
+    assert_eq!(a.tabs[0].chat.cwd, project("kargo"));
 }
 
 #[test]
 fn the_name_of_the_project_opens_the_list_of_projects() {
     let mut a = app();
-    a.prefs.recent = vec!["/projeler/diger".into(), "/projeler/kargo".into()];
+    a.prefs.recent = vec![project("diger"), project("kargo")];
     let mut w = Window::new();
     w.settle_on(&mut a, "kargo");
     assert!(a.palette_open() && a.palette.level == Level::Projects);
     assert!(sees(&a, "Başka bir klasör aç…"));
     w.settle_on(&mut a, "diger");
     assert!(!a.palette_open());
-    assert_eq!(a.current().chat.cwd, Path::new("/projeler/diger"));
+    assert_eq!(a.current().chat.cwd, project("diger"));
     assert_eq!(a.tabs.len(), 1);
 }
 
@@ -190,7 +194,7 @@ fn a_chat_without_a_project_asks_for_one() {
     let mut a = app();
     a.tab().chat.cwd = PathBuf::new();
     assert!(sees(&a, "Hangi projede çalışalım?") && sees(&a, "Proje klasörü aç"));
-    a.prefs.recent = (0..6).map(|i| format!("/projeler/p{i}").into()).collect();
+    a.prefs.recent = (0..6).map(|i| project(&format!("p{i}"))).collect();
     assert_eq!(
         titles(&a),
         ["p0", "p1", free::TITLE, "Başka bir klasör aç…"]
@@ -201,7 +205,7 @@ fn a_chat_without_a_project_asks_for_one() {
         assert!(seen.contains(&title), "{title}: {seen:?}")
     }
     a.tab().draft = Content::with_text("Taslak");
-    let _ = a.update(Msg::Project(Some("/projeler/p1".into())));
+    let _ = a.update(Msg::Project(Some(project("p1"))));
     assert_eq!(a.current().draft.text(), "Taslak");
     assert!(sees(&a, "projesinde ne yapalım?"));
 }
@@ -273,14 +277,14 @@ fn a_chat_can_begin_without_a_project() {
     assert!(sees(&a, "Proje klasörü aç") && sees(&a, free::TITLE));
     assert!(sees(&a, free::NOTE));
     let place = free::dir().unwrap();
-    assert!(free::is(&place) && !free::is(Path::new("/isler/Projesiz")));
+    assert!(free::is(&place) && !free::is(&project("Projesiz")));
     let _ = a.update(Msg::Project(Some(place.clone())));
     assert!(!a.current().homeless() && a.current().chat.cwd == place);
     assert!(sees(&a, "Projesiz") && sees(&a, FREE) && !sees(&a, REST));
     assert_eq!(titles(&a)[0], "Bir konuyu açıkla");
     // It is offered once, not as a project as well.
     let (mut b, _) = App::new();
-    b.prefs.recent = vec!["/isler/kargo".into(), place];
+    b.prefs.recent = vec![project("kargo"), place];
     b.tab().chat.cwd = PathBuf::new();
     assert_eq!(titles(&b), ["kargo", free::TITLE, "Başka bir klasör aç…"]);
 }
@@ -288,7 +292,7 @@ fn a_chat_can_begin_without_a_project() {
 #[test]
 fn a_chat_without_a_project_can_go_on_in_one() {
     let (mut a, _) = App::new();
-    a.prefs.recent = vec!["/isler/kargo".into()];
+    a.prefs.recent = vec![project("kargo")];
     a.tab().chat.cwd = free::dir().unwrap();
     a.tab().title = "Bir soru".into();
     a.tab().add_doc(Doc::new(true, "Merhaba".into()));
@@ -305,12 +309,12 @@ fn a_chat_without_a_project_can_go_on_in_one() {
     assert!(sees(&a, "kargo") && sees(&a, "Başka bir klasör…"));
     let old = a.current().id;
     let _ = a.update(Msg::Escape);
-    let _ = a.update(free::Act::Carry(Some("/isler/kargo".into())).into());
+    let _ = a.update(free::Act::Carry(Some(project("kargo"))).into());
     assert!(a.current().transfer.is_some());
     let _ = a.update(Msg::Transfer(old, crate::transfer::Act::Go(true)));
     assert_ne!(a.current().id, old);
-    assert_eq!(a.current().chat.cwd, Path::new("/isler/kargo"));
+    assert_eq!(a.current().chat.cwd, project("kargo"));
     // A chat of a project is not carried anywhere.
-    let _ = a.update(free::Act::Carry(Some("/isler/web".into())).into());
+    let _ = a.update(free::Act::Carry(Some(project("web"))).into());
     assert!(a.current().transfer.is_none());
 }

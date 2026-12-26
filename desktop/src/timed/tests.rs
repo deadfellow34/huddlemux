@@ -3,6 +3,7 @@ use crate::testing::Window as Screen;
 
 #[test]
 fn an_order_is_written_down_and_goes_out_in_a_chat_of_its_own() {
+    let _profile = crate::platform::memory_profile();
     let mut a = App::new().0;
     a.tab().chat.cwd = std::env::temp_dir();
     let _ = a.update(Act::Open.into());
@@ -52,6 +53,7 @@ fn days_are_named_shortly() {
 }
 #[test]
 fn an_order_for_another_computer_begins_a_chat_there() {
+    let _profile = crate::platform::memory_profile();
     let mut a = App::new().0;
     a.far("Ofis", std::env::temp_dir());
     let _ = a.update(Act::New.into());

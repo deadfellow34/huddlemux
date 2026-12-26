@@ -132,3 +132,59 @@ fn the_page_is_found_by_what_is_on_it() {
             .all(|w| words.contains(w))
     );
 }
+
+#[test]
+fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
+    let dir = std::env::temp_dir().join(format!("huddlemux-tools-ui-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join(".git").join("info")).unwrap();
+    fs::create_dir_all(dir.join("dist")).unwrap();
+    fs::write(dir.join("dist").join("out.bin"), vec![1u8; 4096]).unwrap();
+
+    let mut a = app();
+    a.tab().chat.cwd = dir.clone();
+    let mut w = Window::of(Size::new(1366., 768.));
+
+    // 1. Rules tab + quick preset
+    let _ = a.update(Finds::Section(ToolsSection::Rules).into());
+    let texts = w.texts(&a);
+    assert!(has(&texts, "İzinli komutlar") && has(&texts, "Engelli komutlar"));
+    let _ = a.update(Finds::RulePreset(false, "rm -rf".into()).into());
+    assert!(a.tools.rules.deny.iter().any(|r| r == "rm -rf"));
+
+    // 2. Templates tab + install with .git/info/exclude
+    let _ = a.update(Finds::Section(ToolsSection::Templates).into());
+    let texts = w.texts(&a);
+    assert!(has(&texts, "AGENTS.md") && has(&texts, "Projeye kur"));
+    let task = a.update(Finds::InstallTemplate(0).into());
+    crate::testing::run(&mut a, task, |_| true);
+    assert!(dir.join("AGENTS.md").is_file());
+    let exclude = fs::read_to_string(dir.join(".git").join("info").join("exclude")).unwrap();
+    assert!(exclude.contains("AGENTS.md"));
+
+    // 3. Cleanup tab scans read-only and lists dist/
+    let task = a.update(Finds::Section(ToolsSection::Cleanup).into());
+    crate::testing::run(&mut a, task, |_| true);
+    assert!(a.tools.cleanup_items.iter().any(|c| c.name == "dist"));
+
+    // 4. Settings and /tools share searchable entries, with dialogs above Settings.
+    let _ = a.update(Finds::Section(ToolsSection::Hub).into());
+    let texts = w.texts(&a);
+    assert!(
+        has(&texts, "MCP & Beceri yöneticisi") && has(&texts, "Orkestratör zinciri & Ajan Konseyi")
+    );
+    let _ = a.update(crate::suite::Act::Open(crate::suite::DialogKind::Pipeline).into());
+    assert!(has(&w.texts(&a), "Ajan Konseyi"));
+    let _ = a.update(crate::board::Act::Open.into());
+    assert!(has(&w.texts(&a), crate::board::TITLE));
+    a.extra.card = None;
+
+    // 5. Left sidebar shows saved SSH connections directly
+    a.page = crate::app::Page::Chat;
+    a.left = true;
+    a.ssh_saved();
+    let texts = w.texts(&a);
+    assert!(has(&texts, "Uzak bilgisayarlar") && has(&texts, "Ofis"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

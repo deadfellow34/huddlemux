@@ -486,7 +486,7 @@ impl App {
                 _ => c,
             };
             let words = Page::new(ink, font, room, Place::Pair(i), d);
-            page = page.push(words.begin(first_block(n)).view(piece.content.items()))
+            page = page.push(words.begin(first_block(n)).view(piece.items(&d.raw)))
         }
         let failed = d.attempt.as_ref().is_some_and(|a| a.failure.is_some());
         page.push(failed.then(|| small("Yanıt tamamlanamadı", c.red)))

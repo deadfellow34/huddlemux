@@ -318,7 +318,8 @@ fn chats_of_a_copy_stand_with_their_project() {
 #[test]
 fn the_settings_remember_which_copy_belongs_where() {
     let mut p = crate::platform::Prefs::default();
-    let pair = |n: usize| (format!("/isler/k-{n}").into(), "/isler/k".into());
+    let base = std::env::temp_dir().join("isler");
+    let pair = |n: usize| (base.join(format!("k-{n}")), base.join("k"));
     p.copies = (0..3).map(pair).collect();
     let back = crate::platform::Prefs::parse(p.encode().as_bytes());
     assert_eq!(back.copies, p.copies);

@@ -66,6 +66,16 @@ pub(crate) fn name(tint: u8) -> &'static str {
 }
 
 impl App {
+    pub(crate) fn chat_folder(&self, key: &str) -> Option<&str> {
+        self.notes.folder(key).or_else(|| self.remote_folder(key))
+    }
+    pub(crate) fn chat_tint(&self, key: &str) -> u8 {
+        match self.notes.tint(key) {
+            0 => self.remote_tint(key),
+            tint => tint,
+        }
+    }
+
     /// Where the label of a chat is kept, wherever the chat is.
     pub(crate) fn label_key(&self, which: Which) -> Option<String> {
         let tab = which
@@ -84,16 +94,8 @@ impl App {
             }
             Act::Key(key) => {
                 self.close_popup();
-                let folder = self
-                    .notes
-                    .folder(&key)
-                    .or_else(|| self.remote_folder(&key))
-                    .unwrap_or_default()
-                    .into();
-                let tint = match self.notes.tint(&key) {
-                    0 => self.remote_tint(&key),
-                    t => t,
-                };
+                let folder = self.chat_folder(&key).unwrap_or_default().into();
+                let tint = self.chat_tint(&key);
                 self.labels = Some(Labels { folder, tint, key });
                 return operation::focus(FIELD);
             }

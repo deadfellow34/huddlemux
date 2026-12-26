@@ -849,3 +849,95 @@ fn a_command_that_the_user_opened_stays_open_and_whole() {
     let _ = a.update(Msg::Step(1, "1".into()));
     assert!(!sees(&a, "yeni satır"));
 }
+
+#[test]
+fn a_live_message_splits_an_unfinished_paragraph_in_place() {
+    let mut a = app(Connection::Codex);
+    text(&mut a, "Önce");
+    a.tab().on_way("Şimdi".into(), None);
+    a.tab().apply_output(Output::Steering(Steering::Accepted));
+    text(&mut a, "Sonra");
+    assert_eq!(
+        told(doc(&a)),
+        [
+            row(Kind::Answer, 0, "Önce"),
+            row(Kind::Word, 0, "Şimdi"),
+            row(Kind::Answer, 0, "Sonra"),
+        ]
+    );
+}
+
+#[test]
+fn a_live_message_separates_streamed_remarks() {
+    let mut a = app(Connection::Codex);
+    remark(&mut a, "Önce");
+    a.tab().on_way("Şimdi".into(), None);
+    a.tab().apply_output(Output::Steering(Steering::Accepted));
+    remark(&mut a, "Sonra");
+    assert_eq!(
+        told(doc(&a)),
+        [
+            row(Kind::Remark, 0, "Önce"),
+            row(Kind::Word, 0, "Şimdi"),
+            row(Kind::Remark, 0, "Sonra"),
+        ]
+    );
+}
+
+#[test]
+fn the_model_line_distinguishes_a_retry_from_the_internal_turn_number() {
+    let (mut a, mut w) = finished(Connection::Codex);
+    a.prefs.detail = huddlemux_core::progress::Detail::High;
+    let set = |a: &mut App, input| {
+        let t = a.tab();
+        let attempt = t.docs.last_mut().unwrap().attempt.as_mut().unwrap();
+        attempt.id = 3;
+        attempt.input = input;
+        attempt.expanded = Some(true);
+        attempt.model = "gpt-6.3-astra".into();
+    };
+    set(&mut a, 3);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "gpt-6.3-astra"), "{texts:?}");
+    assert!(!has(&texts, "deneme 3") && !has(&texts, "Yeniden denendi"));
+    set(&mut a, 1);
+    assert!(has(&w.texts(&a), "gpt-6.3-astra · Yeniden denendi"));
+}
+
+#[test]
+fn hidden_markdown_is_lazy_and_streaming_preserves_split_answers() {
+    let first = "İlk\n\n```rust\nlet n = 7;\n```";
+    let mut d = Doc::new(false, first.into());
+    assert!(d.pieces[0].content.get().is_none());
+    assert_eq!(d.said(true), first);
+    assert!(d.pieces[0].content.get().is_none());
+    assert_eq!(d.code(0).unwrap().1.trim(), "let n = 7;");
+    assert!(d.pieces[0].content.get().is_some());
+    d.word("Devam");
+    d.append("```text\nson\n```");
+    assert_eq!(d.code(first_block(2)).unwrap().1.trim(), "son");
+    assert_eq!(d.code(0).unwrap().1.trim(), "let n = 7;");
+    assert_eq!(d.said(false), "```text\nson\n```");
+    assert_eq!(d.said(true), format!("{first}\n\n```text\nson\n```"));
+    d.think("Önce", None);
+    assert!(crate::find::text_of(&d).contains("once"));
+    d.think("Yeni", None);
+    d.think("Yeni **özet**", None);
+    let updated = crate::find::text_of(&d);
+    assert!(
+        !updated.contains("once") && updated.contains("ozet"),
+        "{updated:?}"
+    );
+}
+
+#[test]
+fn shown_and_hidden_windows_paths_have_the_same_search_text() {
+    let mut d = Doc::new(false, "Bak C:".into());
+    for part in [r"\src", r"\_örnek", "\n\n```\n", r"C:\tmp\*değer*", "\n```"] {
+        let _ = crate::find::text_of(&d);
+        d.append(part);
+    }
+    let cold = Doc::new(false, d.raw.clone());
+    assert_eq!(crate::find::text_of(&d), crate::find::text_of(&cold));
+    assert_eq!(d.code(0), cold.code(0));
+}

@@ -207,7 +207,9 @@ impl App {
             Some((_, q)) if q.free => "Yukarıdan seç veya kendi yanıtını yaz…",
             Some(_) => "Yukarıdan bir seçenek seç…",
             None if self.only_read() => crate::ssh::READS,
-            None if t.busy && self.prefs.direct && t.steers() => "Çalışan yanıta iletmek için yaz…",
+            None if t.busy && self.prefs.direct && t.accepts_directions() => {
+                "Çalışan yanıta iletmek için yaz…"
+            }
             None if t.busy => "Sıraya eklemek için yaz…",
             None if t.proposed().is_some() => "Planda ne değişsin? Buraya yaz…",
             None if plans && t.rights.plan => "Neyin planlanacağını yaz…",

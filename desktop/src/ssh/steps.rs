@@ -29,7 +29,7 @@ const PAGES: usize = 12;
 
 /// How much of the steps the host is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub(super) enum Look {
+pub(crate) enum Look {
     /// None of them is shown.
     Names,
     /// Also what is behind a step, for whoever opens it.
@@ -166,10 +166,25 @@ fn row(v: &Value) -> Option<Row> {
 pub(super) struct Said<'a> {
     pub text: &'a str,
     pub at: usize,
+    /// The accepted instruction belongs between these bytes and steps.
+    pub receipt: Option<(usize, u64, String)>,
 }
 impl<'a> Said<'a> {
     pub(super) fn none() -> Self {
-        Self { text: "", at: 0 }
+        Self {
+            text: "",
+            at: 0,
+            receipt: None,
+        }
+    }
+    pub(super) fn show_receipt(&mut self, t: &mut Tab) {
+        if let Some((at, _, text)) = self.receipt.take() {
+            let before = self.until(at);
+            if !before.is_empty() {
+                t.says(before);
+            }
+            t.steered(text);
+        }
     }
     /// What of it stands before this place.
     fn until(&mut self, place: usize) -> &'a str {
@@ -204,6 +219,13 @@ impl Tab {
             return false;
         };
         for row in rows.iter().take(ENTRIES).filter_map(row) {
+            if said
+                .receipt
+                .as_ref()
+                .is_some_and(|(_, n, _)| row.number >= *n)
+            {
+                said.show_receipt(self);
+            }
             let before = said.until(row.after);
             if !before.is_empty() {
                 self.says(before)

@@ -205,3 +205,21 @@ fn an_assistant_of_this_window_is_not_taken_for_a_terminal() {
     log::look(&mut a);
     assert!(a.current().outgrown && a.current().runs_there());
 }
+
+#[test]
+fn a_late_total_stays_with_its_completed_turn() {
+    let (mut a, _asked) = app();
+    let mut row = agent(1, "Tamamlandı");
+    arrive(&mut a, 1, Output::Notice(Agents(vec![row.clone()])));
+    row.tokens = Some(981);
+    arrive(&mut a, 1, Output::Notice(Agents(vec![row])));
+    let turn = a
+        .current()
+        .docs
+        .iter()
+        .find_map(|d| d.attempt.as_ref())
+        .unwrap();
+    assert_eq!(turn.agents[0].tokens, Some(981));
+    assert_eq!(turn.agents[0].status, Status::Complete);
+    assert!(!a.current().busy);
+}

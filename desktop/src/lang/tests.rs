@@ -216,6 +216,7 @@ const SIGNS: [&str; 8] = [
 ];
 /// The texts between quotes, without what only tests read.
 fn quoted(file: &str) -> Vec<String> {
+    let file = file.replace("\r\n", "\n");
     let own = file.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
     let lines = own
         .lines()

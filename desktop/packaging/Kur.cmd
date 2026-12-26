@@ -46,7 +46,7 @@ set "RC=3"
 :result
 if not "%RC%"=="0" (
  echo Kurulum durdu. Kod %RC%. Eksik pakette Tumunu ayikla.
- echo Ilke engeli varsa Huddlemux-Setup-0.18.0-x64.exe kullan veya huddlemux-desktop.exe ac.
+ echo Ilke engeli varsa Huddlemux-Setup-0.21.0-x64.exe kullan veya huddlemux-desktop.exe ac.
  echo Tani.cmd ile salt okunur denetim yapabilirsin.
 ) else (
  echo Kurulum tamamlandi.

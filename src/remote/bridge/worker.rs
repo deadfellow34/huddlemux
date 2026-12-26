@@ -16,7 +16,7 @@ use crate::{
     mode::Mode,
     model::{Provider, safe},
     refusal,
-    stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink},
+    stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink, Steering},
     subscription::summary_told,
     takeover,
 };
@@ -75,7 +75,12 @@ impl Permit {
 }
 #[derive(Default)]
 pub(super) struct State {
-    steering: Option<crate::stream::Steering>,
+    steering: Option<Steering>,
+    /// Byte and step boundaries when the assistant accepted the latest instruction.
+    steer_position: (usize, usize),
+    /// Report an uncertain delivery before offering a retry, even if the
+    /// provider starts taking directions again before the next poll.
+    report_unknown: bool,
     serial: u64,
     direction: Option<String>,
     /// Another mode that the user picked while the answer runs.
@@ -220,10 +225,8 @@ impl Slot {
             || !s.permits.is_empty()
             || s.direction.is_some()
             || s.serial != serial
-            || !matches!(
-                s.steering,
-                Some(crate::stream::Steering::Ready | crate::stream::Steering::Accepted)
-            )
+            || s.report_unknown
+            || !matches!(s.steering, Some(Steering::Ready | Steering::Accepted))
         {
             return Err("Etkin tur yönlendirmeye açık değil.".into());
         }
@@ -246,13 +249,14 @@ impl Slot {
     }
     /// With `seen` also the steps that have changed since then, with all they hold.
     pub fn poll(&mut self, offset: usize, seen: Option<(u64, Steps)>) -> Result<String, String> {
-        let s = self.progress.lock().map_err(|_| STALE)?;
+        let mut s = self.progress.lock().map_err(|_| STALE)?;
         if let Some(chat) = &s.chat {
             self.chat = chat.clone()
         }
-        let (steps, until) = seen.map_or((String::new(), usize::MAX), |(seen, steps)| {
-            s.steps.since(seen, steps)
-        });
+        let (steps, (until, next_row)) = seen.map_or(
+            (String::new(), (usize::MAX, usize::MAX)),
+            |(seen, steps)| s.steps.since(seen, steps),
+        );
         // At the end all of the text goes: nobody asks for the rest.
         let end = match s.active {
             true => until.max(offset).min(s.text.len()),
@@ -278,13 +282,25 @@ impl Slot {
             .map(|p| format!(r#"{{"token":{},{}}}"#, quote(&p.token), ask::write(&p.ask)))
             .collect::<Vec<_>>()
             .join(",");
-        let steering = match s.steering {
-            Some(crate::stream::Steering::Ready) => "ready",
-            Some(crate::stream::Steering::Accepted) => "accepted",
-            Some(crate::stream::Steering::Unconfirmed) => "unknown",
-            None => "",
+        let steering = match (std::mem::take(&mut s.report_unknown), s.steering) {
+            (true, _) | (_, Some(Steering::Unconfirmed)) => "unknown",
+            (_, Some(Steering::Ready)) => "ready",
+            // A page may end before the text or the rows that precede the receipt.
+            (_, Some(Steering::Accepted))
+                if s.active && (end < s.steer_position.0 || next_row < s.steer_position.1) =>
+            {
+                ""
+            }
+            (_, Some(Steering::Accepted)) => "accepted",
+            (_, None) => "",
         };
         let serial = s.serial;
+        let position = if steering == "accepted" {
+            let (at, row) = s.steer_position;
+            format!(r#""steer_at":{at},"steer_row":{row},"#)
+        } else {
+            String::new()
+        };
         let changed = if s.active {
             0
         } else {
@@ -303,7 +319,7 @@ impl Slot {
             s.mark.fields() + refused + &commands::field(&s.commands)
         };
         Ok(format!(
-            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{metrics}{commands}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
             reply.encode(),
             quote(self.chat.id.as_deref().unwrap_or("")),
             quote(s.failure.as_ref().map_or("", |f| f.code)),
@@ -336,8 +352,21 @@ struct Output {
     asks: bool,
 }
 impl Sink for Output {
-    fn steering(&mut self, status: crate::stream::Steering) {
+    fn steering(&mut self, status: Steering) {
         if let Ok(mut s) = self.progress.lock() {
+            // ACP immediately opens another prompt after accepting a direction.
+            // Ready cannot replace the receipt or acknowledge a newer serial.
+            if status == Steering::Ready
+                && s.serial != 0
+                && matches!(s.steering, Some(Steering::Accepted) | None)
+            {
+                return;
+            }
+            if status == Steering::Accepted {
+                s.steps.refresh(&self.hud.progress);
+                s.steer_position = (s.text.len(), s.steps.live_message());
+            }
+            s.report_unknown |= status == Steering::Unconfirmed;
             s.steering = Some(status)
         }
     }
@@ -695,6 +724,113 @@ mod tests {
         let next = slot.poll(0, Some((told, Steps::Short))).unwrap();
         assert!(next.contains(r#""entries":[],"told":4,"left":false,"#));
         assert!(held[..6].iter().all(|w| !next.contains(w)), "{next}");
+    }
+
+    fn steering_slot() -> (Slot, Output) {
+        let provider = Provider::Acp(Profile::Antigravity);
+        let mut out = output(provider);
+        let mut slot = Slot::new(Chat::new(provider, None).unwrap());
+        slot.progress = out.progress.clone();
+        out.progress.lock().unwrap().active = true;
+        out.steering(Steering::Ready);
+        slot.steer("İlk", 0).unwrap();
+        assert_eq!(out.take_direction().as_deref(), Some("İlk"));
+        (slot, out)
+    }
+    fn check_steering(slot: &mut Slot, serial: u64, status: &str) {
+        let wire = slot.poll(0, None).unwrap();
+        let v = crate::json::parse(wire.as_bytes()).unwrap();
+        assert_eq!(v["steer_serial"].number::<u64>(), Some(serial));
+        assert_eq!(v["steering"].text(), status);
+    }
+    #[test]
+    fn a_receipt_waits_for_the_page_that_contains_its_position() {
+        for text in ["", "Önce"] {
+            let (mut slot, mut out) = steering_slot();
+            for i in 0..401 {
+                out.event(Event::Tool(Tool {
+                    id: format!("cmd{i}"),
+                    kind: "Bash".into(),
+                    ..Default::default()
+                }));
+            }
+            out.push(text);
+            out.steering(Steering::Accepted);
+            let first = slot.poll(0, Some((0, Steps::Names))).unwrap();
+            let frame = crate::json::parse(first.as_bytes()).unwrap();
+            assert!(frame["left"].yes());
+            assert_eq!(frame["steering"].text(), "");
+            let seen = frame["told"].number::<u64>().unwrap();
+            let next = slot.poll(0, Some((seen, Steps::Names))).unwrap();
+            let frame = crate::json::parse(next.as_bytes()).unwrap();
+            assert_eq!(frame["steering"].text(), "accepted");
+            assert_eq!(frame["steer_at"].number::<usize>(), Some(text.len()));
+            assert_eq!(frame["steer_row"].number::<usize>(), Some(401));
+        }
+    }
+    #[test]
+    fn summaries_and_remarks_cannot_grow_across_a_live_message() {
+        let (mut slot, mut out) = steering_slot();
+        out.event(Event::Remark("İlk".into()));
+        out.state().progress.summary_delta("a", "Önce");
+        out.steering(Steering::Accepted);
+        out.state().progress.summary_delta("b", "Sonra");
+        out.refresh();
+        out.event(Event::Remark("İkinci".into()));
+        let data = slot.poll(0, Some((0, Steps::Full))).unwrap();
+        let frame = crate::json::parse(data.as_bytes()).unwrap();
+        assert_eq!(frame["steer_row"].number::<usize>(), Some(2));
+        let pieces = frame["entries"].items();
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces[0]["remark"].text(), "İlk");
+        assert_eq!(pieces[1]["thought"].text(), "Önce");
+        assert_eq!(pieces[2]["thought"].text(), "Sonra");
+        assert_eq!(pieces[3]["remark"].text(), "İkinci");
+    }
+    #[test]
+    fn a_receipt_includes_the_byte_and_row_boundaries_of_its_message() {
+        let (mut slot, mut out) = steering_slot();
+        out.push("İlk");
+        out.event(Event::Plan(vec!["Başla".into()]));
+        out.steering(Steering::Accepted);
+        out.push("Son");
+        let data = slot.poll(0, None).unwrap();
+        let frame = crate::json::parse(data.as_bytes()).unwrap();
+        assert_eq!(frame["steer_at"].number::<usize>(), Some("İlk".len()));
+        assert_eq!(frame["steer_row"].number::<usize>(), Some(1));
+    }
+    #[test]
+    fn acp_ready_preserves_the_receipt_and_never_confirms_the_next_direction() {
+        let (mut slot, mut out) = steering_slot();
+        out.steering(Steering::Accepted);
+        out.steering(Steering::Ready);
+        check_steering(&mut slot, 1, "accepted");
+        check_steering(&mut slot, 1, "accepted");
+        assert!(slot.steer("Yinelenen", 0).is_err());
+        slot.steer("İkinci", 1).unwrap();
+        assert_eq!(out.take_direction().as_deref(), Some("İkinci"));
+        out.steering(Steering::Ready);
+        check_steering(&mut slot, 2, "");
+        assert!(slot.steer("Erken", 2).is_err());
+        out.steering(Steering::Accepted);
+        check_steering(&mut slot, 2, "accepted");
+    }
+    #[test]
+    fn unconfirmed_is_reported_before_a_retry_is_offered() {
+        let (mut slot, mut out) = steering_slot();
+        out.steering(Steering::Unconfirmed);
+        out.steering(Steering::Ready);
+        assert!(slot.steer("Erken", 1).is_err());
+        check_steering(&mut slot, 1, "unknown");
+        check_steering(&mut slot, 1, "ready");
+        slot.steer("İkinci", 1).unwrap();
+        assert_eq!(out.take_direction().as_deref(), Some("İkinci"));
+        out.steering(Steering::Unconfirmed);
+        check_steering(&mut slot, 2, "unknown");
+        check_steering(&mut slot, 2, "unknown");
+        assert!(slot.steer("Erken", 2).is_err());
+        out.steering(Steering::Ready);
+        check_steering(&mut slot, 2, "ready");
     }
 
     #[test]

@@ -1,8 +1,8 @@
-//! Asks the assistants of this computer what is left: when Ortak starts, when its user
-//! comes back to it, and while the page of the usage is open. No message is sent.
+//! External quota checks are opt-in outside Usage. During a turn the window
+//! uses the active provider's own events. No message is sent by a quota check.
 use crate::{
     app::{App, Msg, Page},
-    platform,
+    platform::{self, QuotaMode},
 };
 use huddlemux_core::{
     allowance::{self, ASKED, Card, kept},
@@ -16,8 +16,6 @@ use std::{
 
 /// An answer younger than this is not asked for again while the page is open.
 const FRESH: Duration = Duration::from_secs(5 * 60);
-/// While a turn is actively running, refresh quotas at most this often so the live gauge moves.
-const LIVE_QUOTA: Duration = Duration::from_secs(25);
 /// For the numbers below the message box.
 const AWAY: Duration = Duration::from_secs(30 * 60);
 
@@ -26,6 +24,7 @@ pub(crate) type Answer = Result<Vec<Card>, String>;
 #[derive(Default)]
 pub(crate) struct Asked {
     going: Vec<Provider>,
+    manual: bool,
     last: Option<Instant>,
     /// What was told since the start, and why the last question had no answer.
     pub cards: Vec<Card>,
@@ -68,8 +67,17 @@ pub(crate) fn keep(provider: Provider, cards: &[Card]) {
     }
 }
 impl App {
+    fn quota_host_busy(&self) -> bool {
+        let owner = self.usage_owner();
+        self.tabs
+            .iter()
+            .any(|tab| tab.busy && self.owner_of(tab) == owner)
+    }
     /// For the numbers that always show.
     pub(crate) fn ask_quotas(&mut self) -> Task<Msg> {
+        if self.prefs.quota_mode != QuotaMode::Background || self.quota_host_busy() {
+            return Task::none();
+        }
         if self.current().ssh.is_some() {
             return self.ask_far_quotas(AWAY, false);
         }
@@ -77,31 +85,28 @@ impl App {
         if self.is_far() {
             return Task::none();
         }
-        self.ask_after(AWAY)
+        self.ask_after(AWAY, false)
     }
-    /// While the page is open, or while a turn is actively running, refresh quotas.
+    /// Only Usage needs a new CLI when there is no live quota event. The user
+    /// can always request an immediate refresh from that page.
     pub(crate) fn ask_for_page(&mut self, now: bool) -> Task<Msg> {
         if self.page != Page::Usage {
-            if !now && self.current().busy {
-                return self.ask_live_quotas();
-            }
             return Task::none();
         }
-        if self.current().ssh.is_some() {
-            let age = if now { Duration::ZERO } else { FRESH };
-            return self.ask_far_quotas(age, true);
+        let remote = self.current().ssh.is_some();
+        if !now && (self.prefs.quota_mode == QuotaMode::Manual || self.quota_host_busy()) {
+            return if remote && self.usage.owner != self.usage_owner() {
+                self.measure(false)
+            } else {
+                Task::none()
+            };
         }
-        self.ask_after(if now { Duration::ZERO } else { FRESH })
-    }
-    /// Lightweight throttled quota refresh during an active turn (local + SSH).
-    pub(crate) fn ask_live_quotas(&mut self) -> Task<Msg> {
-        if self.current().ssh.is_some() {
-            return self.ask_far_quotas(LIVE_QUOTA, false);
+        let age = if now { Duration::ZERO } else { FRESH };
+        if remote {
+            self.ask_far_quotas(age, true)
+        } else {
+            self.ask_after(age, now)
         }
-        if self.is_far() {
-            return Task::none();
-        }
-        self.ask_after(LIVE_QUOTA)
     }
     /// Asks the remote host for fresh quotas when needed.
     pub(crate) fn ask_far_quotas(&mut self, age: Duration, load: bool) -> Task<Msg> {
@@ -119,7 +124,7 @@ impl App {
             Task::none()
         }
     }
-    fn ask_after(&mut self, age: Duration) -> Task<Msg> {
+    fn ask_after(&mut self, age: Duration, manual: bool) -> Task<Msg> {
         #[cfg(feature = "visual-test")]
         if !crate::visual::has_peers() {
             return Task::none();
@@ -130,21 +135,44 @@ impl App {
         }
         asked.last = Some(Instant::now());
         asked.going = ASKED.to_vec();
-        // A test answers by itself and starts nobody.
+        asked.manual = manual;
+        self.next_check()
+    }
+    /// Dispatch only one program at a time. Recheck the active page, host and
+    /// conversations on each reply before starting another provider.
+    fn next_check(&mut self) -> Task<Msg> {
+        let Some(&provider) = self.asked.going.first() else {
+            return Task::none();
+        };
+        if self.current().ssh.is_some()
+            || self.is_far()
+            || (!self.asked.manual
+                && (self.quota_host_busy()
+                    || match self.prefs.quota_mode {
+                        QuotaMode::Manual => true,
+                        QuotaMode::Usage => self.page != Page::Usage,
+                        QuotaMode::Background => false,
+                    }))
+        {
+            self.asked.going.clear();
+            self.asked.last = None;
+            return Task::none();
+        }
+        // Tests deliver their own replies.
         if cfg!(test) {
             return Task::none();
         }
         let dir = self.quota_dir();
-        Task::batch(ASKED.map(|provider| {
-            let dir = dir.clone();
-            let (tell, told) = oneshot::channel();
-            // Nobody has to wait for this thread when Ortak is closed.
-            std::thread::spawn(move || tell.send(allowance::ask(provider, &dir)));
-            Task::perform(told, move |answer| {
-                let lost = |_| Err("Soru yarıda kaldı.".into());
-                Msg::Quota(provider, answer.unwrap_or_else(lost))
-            })
-        }))
+        let (tell, told) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(allowance::ask(provider, &dir));
+        });
+        Task::perform(told, move |answer| {
+            Msg::Quota(
+                provider,
+                answer.unwrap_or_else(|_| Err("Soru yarıda kaldı.".into())),
+            )
+        })
     }
     /// The project on this computer, or the home folder.
     fn quota_dir(&self) -> PathBuf {
@@ -153,14 +181,20 @@ impl App {
         let home = || home().map_or_else(std::env::temp_dir, PathBuf::from);
         project.cloned().unwrap_or_else(home)
     }
-    pub(crate) fn quota_told(&mut self, provider: Provider, answer: Answer) {
+    pub(crate) fn quota_told(&mut self, provider: Provider, answer: Answer) -> Task<Msg> {
         let told = answer.is_ok();
         if self.usage.owner == "local" && self.usage.report.at > 0 {
             allowance::take(&mut self.usage.report.cards, provider, answer.clone())
         }
+        let expected = self.asked.going.first() == Some(&provider);
         self.asked.hear(provider, answer);
         if told {
             keep(provider, &self.asked.cards)
+        }
+        if expected {
+            self.next_check()
+        } else {
+            Task::none()
         }
     }
 }
@@ -193,10 +227,13 @@ mod tests {
         a.asked.busy()
     }
     #[test]
-    fn everybody_is_asked_when_ortak_starts_and_comes_back() {
+    fn background_probes_require_explicit_opt_in() {
         let mut a = App::new().0;
         assert!(!a.asked.busy());
         let start = || Msg::Indexed(0, Ok(Arc::new(Library::default())));
+        assert!(!asks(&mut a, start()));
+        assert!(!asks(&mut a, Msg::Window(true)));
+        a.prefs.quota_mode = QuotaMode::Background;
         assert!(asks(&mut a, start()));
         assert_eq!(a.asked.going, ASKED);
         // Not again with every look at the archive or at the window.
@@ -256,6 +293,41 @@ mod tests {
         assert!(a.usage.report.cards.iter().all(|c| c.windows.is_empty()));
         assert_eq!(a.asked.cards.len(), 1);
     }
+    #[test]
+    fn the_next_provider_is_not_started_after_leaving_usage_or_starting_a_chat() {
+        for leave in [false, true] {
+            let mut a = App::new().0;
+            assert!(asks(&mut a, Msg::Page(Page::Usage)));
+            if leave {
+                let _ = a.update(Msg::Page(Page::Chat));
+            } else {
+                a.tab().busy = true;
+            }
+            let _ = a.update(Msg::Quota(ASKED[0], told(ASKED[0])));
+            assert!(!a.asked.busy());
+            assert!(a.asked.last.is_none());
+            assert!(!a.asked.cards.is_empty());
+        }
+    }
+    #[test]
+    fn a_live_turn_does_not_spawn_an_extra_quota_cli() {
+        let mut a = App::new().0;
+        a.prefs.quota_mode = QuotaMode::Manual;
+        assert!(!asks(&mut a, Msg::Window(true)));
+        assert!(!asks(&mut a, Msg::Page(Page::Usage)));
+        assert!(asks(&mut a, Msg::QuotaRefresh));
+        for mode in [QuotaMode::Background, QuotaMode::Usage, QuotaMode::Manual] {
+            a.prefs.quota_mode = mode;
+            a.page = Page::Chat;
+            a.tab().busy = true;
+            long_ago(&mut a, 31);
+            assert!(!asks(&mut a, Msg::QuotaTime));
+            assert!(!asks(&mut a, Msg::Window(true)));
+            assert!(!asks(&mut a, Msg::Page(Page::Usage)));
+            assert!(asks(&mut a, Msg::QuotaRefresh));
+        }
+    }
+
     fn empty() -> allowance::Dashboard {
         allowance::Dashboard {
             at: time::now(),

@@ -242,8 +242,8 @@ pub const SCENES: &[Scene] = &[
     scene("show-onward-none", |app| {
         let task = card(app, Connection::Claude, 3, &[".env"]);
         let t = app.tab();
-        t.docs[0].raw = "https://kargo.example/takip neden yavaş?".into();
-        t.docs[1].raw = "https://kargo.example/takip artık hızlı.".into();
+        t.docs[0] = crate::app::Doc::new(true, "https://kargo.example/takip neden yavaş?".into());
+        t.docs[1] = crate::app::Doc::new(false, "https://kargo.example/takip artık hızlı.".into());
         app.apart.onward.as_mut().unwrap().recount();
         Task::batch([task, app.update(Msg::Latest)])
     }),

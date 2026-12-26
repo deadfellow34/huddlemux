@@ -188,7 +188,7 @@ pub(crate) static PAGES: [Leaf; 11] = [
     Leaf::tab("Kopyalar", "branch", SettingsTab::Copies)
         .words("ayar worktree çalışma ağacı klasör boyut yer sil kaldır temizle"),
     Leaf::tab("Araçlar", "tools", SettingsTab::Tools)
-        .words("ayar mcp sunucu beceri skill talimat claude.md agents.md kural kalıcı izin komut alt ajan eklenti"),
+        .words("ayar mcp sunucu beceri skill talimat claude.md agents.md gemini.md şablon kural kalıcı izin komut alt ajan eklenti bakım temizlik önbellek"),
     Leaf::page("Bağlantılar", "link", Page::Connections)
         .words("ayar sağlayıcı kurulum giriş hesap program api anahtar")
         .apart(),
@@ -250,6 +250,7 @@ impl App {
         let close = narrow.then(|| tool("close", "Ayarları kapat", Msg::SettingsDone, c));
         let head = row![
             text("Ayarlar")
+                .color(c.fg)
                 .size(18)
                 .font(weight(Weight::Semibold))
                 .width(Fill),
@@ -265,7 +266,8 @@ impl App {
             list.push(gap)
                 .push(entry(leaf.sign, leaf.title, leaf.open(), chosen, c))
         });
-        let list = scroll_beside(list, SCROLL_GAP).height(Fill);
+        let list =
+            crate::smooth::smooth(scroll_beside(list, SCROLL_GAP).height(Fill), self.moves());
         container(column![head, list].spacing(6))
             .padding(12)
             .height(Fill)
@@ -325,7 +327,7 @@ impl App {
         // goes does not send it back to its top.
         let head = column![head, error].spacing(10);
         // What has been scrolled away goes under a line, not into nothing.
-        let body = crate::fade::ruled(body, c.edge);
+        let body = crate::smooth::smooth(crate::fade::ruled(body, c.edge), self.moves());
         container(column![head, body].spacing(14))
             .padding(iced::Padding::from([16., INSET]).bottom(0))
             .height(Fill)

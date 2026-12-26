@@ -34,7 +34,8 @@ use std::collections::HashSet;
 pub struct ProState {
     // #1 Council (3-agent + referee)
     pub council_prompt: String,
-    pub council_tabs: Vec<(Connection, u64)>,
+    pub(super) council_tabs: Vec<super::automation::Run>,
+    pub council_goal: String,
     pub council_referee: Option<Connection>,
     pub council_running: bool,
     // #2 Custom Pipeline Builder
@@ -86,7 +87,7 @@ pub struct ProState {
     pub db_output: String,
     pub db_busy: bool,
     // #17 Surgical Context Pruner
-    pub prune_drop: HashSet<usize>,
+    pub prune_drop: HashSet<(u64, u64)>,
     // #19 Tags & Workspaces
     pub tags: TagStore,
     pub tags_loaded: bool,
@@ -175,7 +176,7 @@ impl App {
                     let _ = workspace_meta::save_pipelines(&self.extra.suite.pro.custom_pipes);
                 }
             }
-            Act::CustomRun(idx) => {
+            Act::CustomRun(idx) if !self.extra.suite.pipeline.running => {
                 let Some(pipe) = self.extra.suite.pro.custom_pipes.get(idx).cloned() else {
                     return Task::none();
                 };
@@ -196,10 +197,9 @@ impl App {
                     })
                     .collect();
                 self.extra.suite.pipeline.steps = steps;
-                self.extra.suite.pipeline.running = true;
-                self.extra.suite.pipeline.active_step = Some(0);
+                self.extra.suite.pipeline.preset = None;
                 self.extra.suite.pro.pipe_tab = 0;
-                return self.launch_pipeline_step(0, goal);
+                return self.launch_pipeline_step(0, goal, self.automation_project(self.current()));
             }
             Act::CouncilPrompt(s) => self.extra.suite.pro.council_prompt = s,
             Act::CouncilStart => {
@@ -207,16 +207,16 @@ impl App {
                 if goal.is_empty() {
                     return self.toast(Toast::error("Konsey için bir soru veya görev yaz."));
                 }
-                let (dir, far) = self.suite_target();
+                let target = self.automation_project(self.current());
+                self.extra.suite.pro.council_goal = goal.clone();
                 let agy = Connection::LocalAcp(Profile::Antigravity);
                 let members = [Connection::Claude, Connection::Codex, agy];
                 self.extra.suite.pro.council_tabs.clear();
                 self.extra.suite.pro.council_running = true;
                 let mut tasks = Vec::new();
                 for conn in members {
-                    if let Ok((tab, task)) = self.begins((&dir, far.as_deref()), conn, goal.clone())
-                    {
-                        self.extra.suite.pro.council_tabs.push((conn, tab));
+                    if let Ok((run, task)) = self.start_run(target.clone(), conn, goal.clone()) {
+                        self.extra.suite.pro.council_tabs.push(run);
                         tasks.push(task);
                     }
                 }
@@ -229,27 +229,34 @@ impl App {
             }
             Act::CouncilSynthesize => {
                 let mut report = format!(
-                    "Aşağıdaki görev için 3 farklı asistanın bağımsız yanıtlarını incele, çelişkileri ayıkla ve en güvenli nihai çözümü tek raporda birleştir:\n\nGörev: {}\n",
-                    self.extra.suite.pro.council_prompt.trim()
+                    "Aşağıdaki görev için asistanların bağımsız yanıtlarını incele, çelişkileri ayıkla ve en güvenli nihai çözümü tek raporda birleştir:\n\nGörev: {}\n",
+                    self.extra.suite.pro.council_goal
                 );
-                let mut count = 0;
-                for (conn, tab_id) in &self.extra.suite.pro.council_tabs {
-                    if let Some(t) = self.tabs.iter().find(|t| t.id == *tab_id)
-                        && let Some(ans) = crate::compare::answer(t)
-                        && !ans.trim().is_empty()
-                    {
-                        count += 1;
-                        report.push_str(&format!(
-                            "\n### {}\n{}\n",
-                            short_name(*conn),
-                            cut(&ans, 3000)
-                        ));
+                let Some(target) = self
+                    .extra
+                    .suite
+                    .pro
+                    .council_tabs
+                    .first()
+                    .map(|run| run.project.clone())
+                else {
+                    return self.toast(Toast::error("Henüz tamamlanmış konsey yanıtı yok."));
+                };
+                for run in &self.extra.suite.pro.council_tabs {
+                    match self.run_result(run) {
+                        Some(Ok(ans)) if !ans.trim().is_empty() => {
+                            report.push_str(&format!(
+                                "\n### {}\n{}\n",
+                                short_name(run.agent),
+                                cut(&ans, 3000)
+                            ));
+                        }
+                        _ => {
+                            return self
+                                .toast(Toast::error("Konsey yanıtları henüz tamamlanmadı."));
+                        }
                     }
                 }
-                if count == 0 {
-                    return self.toast(Toast::error("Henüz tamamlanmış konsey yanıtı yok."));
-                }
-                let (dir, far) = self.suite_target();
                 let referee = self
                     .extra
                     .suite
@@ -258,8 +265,10 @@ impl App {
                     .unwrap_or(Connection::Claude);
                 self.extra.suite.pro.council_running = false;
                 self.extra.card = None;
-                match self.begins((&dir, far.as_deref()), referee, report) {
-                    Ok((tab, task)) => return Task::batch([task, self.update(Msg::Focus(tab))]),
+                match self.start_run(target, referee, report) {
+                    Ok((run, task)) => {
+                        return Task::batch([task, self.update(Msg::Focus(run.tab))]);
+                    }
                     Err(e) => return self.toast(Toast::error(e)),
                 }
             }
@@ -579,9 +588,7 @@ impl App {
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |dir| {
                         let plan = huddlemux_core::jobs::Plan::new(&dir, &format!("!{cmd_local}"))?;
-                        let mut c = std::process::Command::new(plan.program());
-                        c.args(&plan.args()[1..]).current_dir(&dir);
-                        huddlemux_core::system::background(&mut c);
+                        let mut c = plan.command();
                         let o = c.output().map_err(|e| e.to_string())?;
                         let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
                         s.push_str(&String::from_utf8_lossy(&o.stderr));
@@ -707,19 +714,26 @@ impl App {
             }
 
             // #17 Surgical Context Pruning
-            Act::PruneToggle(idx) => {
-                if !self.extra.suite.pro.prune_drop.remove(&idx) {
-                    self.extra.suite.pro.prune_drop.insert(idx);
+            Act::PruneToggle(tab, key) if tab == self.current().id => {
+                let drop = &mut self.extra.suite.pro.prune_drop;
+                if !drop.remove(&(tab, key)) {
+                    drop.insert((tab, key));
                 }
             }
             Act::PruneFork => {
                 let mut kept = Vec::new();
-                for (i, d) in self.current().docs.iter().enumerate() {
-                    if self.extra.suite.pro.prune_drop.contains(&i) {
+                for d in &self.current().docs {
+                    if self
+                        .extra
+                        .suite
+                        .pro
+                        .prune_drop
+                        .contains(&(self.current().id, d.key))
+                    {
                         continue;
                     }
                     let who = if d.user { "Kullanıcı" } else { "Asistan" };
-                    let text = cut(&d.handed(), 1200);
+                    let text = d.handed();
                     if !text.trim().is_empty() {
                         kept.push(format!("{who}: {text}"));
                     }
@@ -732,20 +746,29 @@ impl App {
                     kept.len(),
                     kept.join("\n\n")
                 );
-                let (dir, far) = self.suite_target();
-                let conn = self.current().chat.connection;
+                if body.len() > crate::composer::MOST {
+                    return self.toast(Toast::error(
+                        "Seçim 96 KiB sınırını aşıyor. Daha az mesaj seç.",
+                    ));
+                }
+                let t = self.current();
+                let conn = t.chat.connection;
+                let target = self.automation_project(t);
+                let cwd = t.chat.cwd.clone();
                 self.extra.suite.pro.prune_drop.clear();
                 self.extra.card = None;
-                match self.begins((&dir, far.as_deref()), conn, body) {
-                    Ok((tab, task)) => {
-                        return Task::batch([
-                            task,
-                            self.update(Msg::Focus(tab)),
-                            self.toast(Toast::new("Budanmış bağlamla yeni sohbet açıldı.")),
-                        ]);
-                    }
-                    Err(e) => return self.toast(Toast::error(e)),
-                }
+                let opened = if let Some(space) = target.space {
+                    let tab = self.far_chat(&space, conn);
+                    self.update(Msg::Focus(tab))
+                } else {
+                    let chat = self.fresh_chat(conn, cwd);
+                    self.new_tab(chat, "Yeni sohbet".into())
+                };
+                self.tab().draft = iced::widget::text_editor::Content::with_text(&body);
+                return Task::batch([
+                    opened,
+                    self.toast(Toast::new("Taslak hazır. Göndermeden önce gözden geçir.")),
+                ]);
             }
 
             // #19 Tags & Workspaces
@@ -1536,17 +1559,20 @@ impl App {
 
     pub(super) fn prune_card(&self, c: Ink) -> El<'_> {
         let drop_set = &self.extra.suite.pro.prune_drop;
+        let tab = self.current().id;
         let docs = &self.current().docs;
+        let kept = |d: &crate::app::Doc| !drop_set.contains(&(tab, d.key));
         let rows = docs.iter().enumerate().map(|(i, d)| {
-            let keep = !drop_set.contains(&i);
+            let keep = kept(d);
             let who = if d.user { "Sen" } else { "Asistan" };
-            let chars = d.handed().len();
+            let text = d.handed();
+            let chars = text.chars().count();
             container(
                 row![
-                    switch(keep, Act::PruneToggle(i).into(), c),
+                    switch(keep, Act::PruneToggle(tab, d.key).into(), c),
                     column![
-                        small(format!("#{} · {who} (~{} krk)", i + 1, chars), c.muted),
-                        small(cut(&d.handed(), 86), if keep { c.fg } else { c.muted })
+                        small(format!("#{} · {who} · {chars}", i + 1), c.muted),
+                        small(cut(&text, 86), if keep { c.fg } else { c.muted })
                     ]
                     .spacing(2)
                     .width(Fill)
@@ -1559,14 +1585,14 @@ impl App {
             .style(move |_| surface(c.sunken, c.line(), 8.))
             .into()
         });
-        let kept_count = docs.len().saturating_sub(drop_set.len());
+        let kept_count = docs.iter().filter(|d| kept(d)).count();
         self.dialog(
             Dialog {
                 sign: glyph("bars", c.fg, 18.),
                 title: "Cerrahi bağlam budama (Token tasarrufu)".into(),
                 body: column![
                     small(
-                        "Gereksiz veya ağır mesajları kapatıp yalnızca seçili mesajlarla yeni hafif bir sohbet aç.",
+                        "Yalnızca yüklenen metinler ve karakter sayıları gösterilir. Seçim yeni sohbette taslak olarak açılır.",
                         c.muted
                     ),
                     docs.is_empty()
@@ -1577,7 +1603,7 @@ impl App {
                     super::back_to_hub(),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
                     press(
-                        format!("Seçili {kept_count} mesajla yeni sohbet aç"),
+                        format!("Taslak oluştur ({kept_count})"),
                         Look::Primary,
                         (kept_count > 0 && !docs.is_empty()).then(|| Act::PruneFork.into())
                     )

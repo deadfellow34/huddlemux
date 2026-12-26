@@ -10,6 +10,7 @@ use crate::{
     chat::{self, Chat},
     connection::Connection,
     json::{self, Value},
+    model::{Provider, Tokens},
     progress::{file_hint, safe_command, tool_name},
     stream::Tool,
     time,
@@ -33,6 +34,8 @@ const RUNS: usize = 8;
 const PORTION: u64 = 16 * WINDOW;
 /// More than any real chat has.
 const KNOWN: usize = 4096;
+/// A bounded set of usage snapshots per sub-agent, without any message text.
+const CALLS: usize = 2048;
 /// So long after its last change a folder may have got one more entry in the same tick.
 const SETTLED: i64 = 3;
 /// The most that the file about an agent can hold.
@@ -315,6 +318,7 @@ struct Member {
     fresh: bool,
     shown: bool,
     told: bool,
+    calls: Option<HashMap<u64, u64>>,
     agent: Agent,
 }
 impl Member {
@@ -337,6 +341,7 @@ impl Member {
             fresh: false,
             shown: false,
             told: false,
+            calls: Some(HashMap::new()),
             agent: Agent::new(number),
         }
     }
@@ -417,8 +422,41 @@ impl Member {
         }
         self.failed = row["isApiErrorMessage"].yes();
         if !user && !self.failed {
+            self.usage(row);
             self.tell(cwd, &row["message"])
         }
+    }
+    /// An assistant message can span several records. As in the ledger,
+    /// replace the old snapshot for that call instead of counting each part.
+    fn usage(&mut self, row: &Value<'_>) {
+        let message = &row["message"];
+        let Some(tokens) = Tokens::read(&message["usage"], Provider::Claude) else {
+            return;
+        };
+        let Some(calls) = self.calls.as_mut() else {
+            return;
+        };
+        let id = [
+            message["id"].text(),
+            row["requestId"].text(),
+            row["uuid"].text(),
+        ]
+        .into_iter()
+        .find(|id| !id.is_empty() && id.len() <= 512);
+        let mut total = self.agent.tokens.unwrap_or_default();
+        if let Some(id) = id {
+            let key = crate::cache::hash(id);
+            if calls.len() >= CALLS && !calls.contains_key(&key) {
+                // Never present a partial tally as the total of a very long run.
+                self.calls = None;
+                self.agent.tokens = None;
+                return;
+            }
+            if let Some(previous) = calls.insert(key, tokens.total) {
+                total = total.saturating_sub(previous);
+            }
+        }
+        self.agent.tokens = Some(total.saturating_add(tokens.total));
     }
     fn tell(&mut self, cwd: &Path, message: &Value<'_>) {
         // Claude Code names what it says itself in angle brackets.
@@ -426,17 +464,6 @@ impl Member {
         if !model.starts_with('<') {
             replace(&mut self.agent.model, model)
         }
-        let usage = &message["usage"];
-        let counts = [
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-            "output_tokens",
-        ];
-        let all = counts.iter().filter_map(|k| usage[*k].number::<u64>());
-        let all = all.fold(0, u64::saturating_add);
-        // What it has in mind now, as Claude Code itself counts it.
-        self.agent.tokens = Some(all).filter(|n| *n > 0).or(self.agent.tokens);
         for part in message["content"].items() {
             match part["type"].text() {
                 "tool_use" => {

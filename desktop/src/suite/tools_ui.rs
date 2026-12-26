@@ -32,15 +32,18 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(20);
 
 impl App {
     // --- #8 Host Health (CPU load / RAM % / Disk GB) ---
-    pub(crate) fn current_health_summary(&self) -> Option<String> {
+    pub(crate) fn current_health(&self) -> Option<&HostHealth> {
         let key = self
             .current()
             .ssh
             .as_ref()
             .map_or_else(String::new, |s| s.space.clone());
         let (h, _) = self.extra.suite.health.get(&key)?;
-        let s = h.summary();
-        (!s.is_empty()).then_some(s)
+        (!h.summary().is_empty()).then_some(h)
+    }
+
+    pub(crate) fn current_health_summary(&self) -> Option<String> {
+        self.current_health().map(HostHealth::summary)
     }
 
     pub(super) fn health_maybe_poll(&mut self) -> Task<Msg> {
@@ -307,7 +310,14 @@ impl App {
             ),
             Act::ProfileInit => {
                 let assistant = self.current().chat.connection.provider().bin().to_owned();
-                let verify = self.extra.suite.verify.command.clone();
+                let verify = self
+                    .extra
+                    .suite
+                    .verify
+                    .project
+                    .as_ref()
+                    .filter(|p| **p == self.automation_project(self.current()))
+                    .map_or_else(String::new, |_| self.extra.suite.verify.command.clone());
                 let (a2, v2) = (assistant.clone(), verify.clone());
                 self.suite_bridge(
                     json!({"op":"profile","action":"init","assistant":assistant,"verify":verify}),
@@ -343,7 +353,7 @@ impl App {
                     tasks.push(self.update(crate::composer::modes::Act::Pick(mode).into()));
                 }
                 if !p.verify.is_empty() {
-                    self.extra.suite.verify.command = p.verify;
+                    let _ = self.verify_act(Act::VerifyCmd(p.verify));
                     if p.verify_retries > 0 {
                         self.extra.suite.verify.max_retries = p.verify_retries;
                     }
@@ -365,11 +375,12 @@ impl App {
                 }
             }
             Act::ProfileLoaded(k, Ok(prof)) => {
-                if prof.present
+                if k == key
+                    && prof.present
                     && !prof.verify.is_empty()
                     && self.extra.suite.verify.command.is_empty()
                 {
-                    self.extra.suite.verify.command = prof.verify.clone();
+                    let _ = self.verify_act(Act::VerifyCmd(prof.verify.clone()));
                     if prof.verify_retries > 0 {
                         self.extra.suite.verify.max_retries = prof.verify_retries;
                     }
@@ -797,6 +808,12 @@ impl App {
 
     // --- #15 Project Decision Log ---
     pub(super) fn decisions_act(&mut self, act: Act) -> Task<Msg> {
+        let project = self.automation_project(self.current());
+        if self.extra.suite.decision_project.as_ref() != Some(&project) {
+            self.extra.suite.decision_project = Some(project.clone());
+            self.extra.suite.decisions = DecisionLog::default();
+            self.extra.suite.decision_input.clear();
+        }
         match act {
             Act::DecInput(s) => self.extra.suite.decision_input = s,
             Act::DecAuto(v) => self.extra.suite.auto_decisions = v,
@@ -810,7 +827,7 @@ impl App {
                         Ok(DecisionLog::decode(&p))
                     },
                     |dir| Ok(DecisionLog::load(&dir)),
-                    |res| Act::DecLoaded(res).into(),
+                    move |res| Act::DecLoaded(project.clone(), res).into(),
                 );
             }
             Act::DecAdd => {
@@ -829,12 +846,13 @@ impl App {
                         Ok(DecisionLog::decode(&p))
                     },
                     move |dir| {
+                        let _lock = DecisionLog::lock(&dir)?;
                         let mut log = DecisionLog::load(&dir);
                         log.add(&t2, false);
                         log.save(&dir)?;
                         Ok(log)
                     },
-                    |res| Act::DecLoaded(res).into(),
+                    move |res| Act::DecLoaded(project.clone(), res).into(),
                 );
             }
             Act::DecRemove(id) => {
@@ -847,12 +865,13 @@ impl App {
                         Ok(DecisionLog::decode(&p))
                     },
                     move |dir| {
+                        let _lock = DecisionLog::lock(&dir)?;
                         let mut log = DecisionLog::load(&dir);
                         log.remove(id);
                         log.save(&dir)?;
                         Ok(log)
                     },
-                    |res| Act::DecLoaded(res).into(),
+                    move |res| Act::DecLoaded(project.clone(), res).into(),
                 );
             }
             Act::DecInject(id) => {
@@ -869,8 +888,10 @@ impl App {
                     return crate::app::focus();
                 }
             }
-            Act::DecLoaded(Ok(log)) => self.extra.suite.decisions = log,
-            Act::DecLoaded(Err(e)) => return self.toast(Toast::error(e)),
+            Act::DecLoaded(origin, Ok(log)) if origin == project => {
+                self.extra.suite.decisions = log
+            }
+            Act::DecLoaded(_, Err(e)) => return self.toast(Toast::error(e)),
             _ => {}
         }
         Task::none()

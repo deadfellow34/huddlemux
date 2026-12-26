@@ -342,6 +342,9 @@ impl Tab {
     /// turn first seen in the middle (SSH terminal watch), never guessed.
     pub fn begin_turn(&mut self, message: Message, retry: Option<u64>, sent: Option<i64>) {
         let crew = self.crew_leaves();
+        if let Some(origin) = &mut self.origin {
+            origin.sent = true;
+        }
         let input = retry.unwrap_or(self.turn);
         if retry.is_none() {
             let mut user = Doc::from_message(chat::Message {

@@ -218,9 +218,11 @@ fn the_answer_knows_the_chat_only_when_that_was_switched_on() {
     assert!(line_.ends_with(ONLY), "{line_}");
     // The form says what goes along and what it costs.
     assert!(w.texts(&a).iter().any(|t| t == KNOWN));
-    let _ = a.update(Msg::Size(iced::Size::new(760., 520.)));
+    let size = iced::Size::new(760., 520.);
+    let _ = a.update(Msg::Size(size));
+    let mut w = Window::of(size);
     let (flip, ask) = (w.spot(&a, SWITCH), w.spot(&a, "Sor").unwrap());
-    assert!(flip.unwrap().y < ask.y && ask.y + ask.height < 520. - 18.);
+    assert!(flip.unwrap().y < ask.y && ask.y + ask.height < size.height - 18.);
     // Nobody else can know it, and it does not come back by itself.
     for other in [Act::To(Provider::Claude), Act::Api(true)] {
         let _ = a.update(Act::Knows(true).into());

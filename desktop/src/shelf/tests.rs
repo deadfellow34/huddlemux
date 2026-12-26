@@ -3,8 +3,9 @@ use crate::{app::Doc, testing};
 use iced::widget::text_editor::Edit as Typed;
 use std::{path::PathBuf, sync::Arc};
 
-fn app() -> App {
-    App::new().0
+fn app() -> (App, impl Drop) {
+    let scope = crate::platform::memory_profile();
+    (App::new().0, scope)
 }
 fn write(a: &mut App, text: &str) {
     a.tab().draft = Content::with_text(text)
@@ -39,7 +40,7 @@ fn wrong(a: &App) -> Option<&str> {
 
 #[test]
 fn a_saved_prompt_comes_into_the_box_and_is_not_sent() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     act(&mut a, Act::Open);
     assert!(a.sheet() && sees(&a, "Henüz kayıtlı istem yok."));
     keep(&mut a, "Kod inceleme", "Bu farkı incele.\nTürkçe yaz.");
@@ -67,7 +68,7 @@ fn a_saved_prompt_comes_into_the_box_and_is_not_sent() {
 }
 #[test]
 fn notes_on_lines_wait_with_their_draft() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     a.tab().along = crate::along::sample("Neden iki?");
     act(&mut a, Act::Aside);
     assert!(!a.current().laden() && sees(&a, "1 taslak"));
@@ -78,7 +79,7 @@ fn notes_on_lines_wait_with_their_draft() {
 #[test]
 fn a_draft_with_notes_is_found_in_the_file_again() {
     use crate::along::{Act as Along, Remark, typed};
-    let mut a = app();
+    let (mut a, _profile) = app();
     let id = a.current().id;
     // A pasted text came first, and one field was opened for nothing.
     assert_eq!(a.set_beside(id, &"satır\n".repeat(200)), Ok(true));
@@ -100,7 +101,7 @@ fn a_draft_with_notes_is_found_in_the_file_again() {
 }
 #[test]
 fn a_text_over_the_limit_is_never_lost() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     let long = "uzun satır\n".repeat(MOST / 11);
     assert!(long.len() > MOST);
     // It cannot be sent, but it can wait, and it comes back into an empty box.
@@ -133,7 +134,7 @@ fn a_text_over_the_limit_is_never_lost() {
 }
 #[test]
 fn a_message_that_begins_with_a_path_is_not_a_name() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     keep(&mut a, "incele", "Bunu incele.");
     act(&mut a, Act::Leave);
     for text in ["/Users/ali/not.md dosyasını oku", "/tmp/not.md"] {
@@ -150,7 +151,7 @@ fn a_message_that_begins_with_a_path_is_not_a_name() {
 }
 #[test]
 fn a_form_that_was_left_comes_back_with_its_words() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     act(&mut a, Act::Open);
     act(&mut a, Act::New(None));
     // Nothing was written, so there is nothing to tell.
@@ -174,7 +175,7 @@ fn a_form_that_was_left_comes_back_with_its_words() {
 }
 #[test]
 fn a_name_belongs_to_one_prompt() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     keep(&mut a, "test", "Bir");
     for (name, why) in [
         ("TEST", "Bu adda bir istem var."),
@@ -202,7 +203,7 @@ fn a_name_belongs_to_one_prompt() {
 }
 #[test]
 fn an_own_message_becomes_a_prompt() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     a.tab()
         .add_doc(Doc::new(true, "Testleri çalıştır ve özetle".into()));
     act(&mut a, Act::New(Some(0)));
@@ -215,7 +216,7 @@ fn an_own_message_becomes_a_prompt() {
 }
 #[test]
 fn a_draft_waits_aside_for_any_chat() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     act(&mut a, Act::Aside);
     assert!(sees(&a, "Kenarda taslak yok."));
     write(&mut a, "Yarım kalan iş");
@@ -259,7 +260,7 @@ fn a_draft_waits_aside_for_any_chat() {
 #[test]
 fn a_draft_with_a_file_waits_for_a_chat_that_takes_it() {
     use huddlemux_core::connection::Connection;
-    let mut a = app();
+    let (mut a, _profile) = app();
     let conn = a.current().chat.connection;
     write(&mut a, "Rapora bak");
     a.tab().pictures = pictures::kept(vec!["/a.png".into(), "/rapor.pdf".into()]);
@@ -286,7 +287,7 @@ fn a_draft_with_a_file_waits_for_a_chat_that_takes_it() {
 }
 #[test]
 fn old_news_from_the_file_changes_nothing() {
-    let mut a = app();
+    let (mut a, _profile) = app();
     let before = a.saved.changes;
     write(&mut a, "Yarım kalan iş");
     act(&mut a, Act::Aside);

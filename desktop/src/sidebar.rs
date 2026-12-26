@@ -458,7 +458,7 @@ impl App {
             self.new_chat(c),
             self.picked_bar(c).unwrap_or_else(|| self.scope_bar(c))
         ];
-        let below = column![line(c), foot];
+        let below = column![self.ssh_dock(c), line(c), foot];
         let clear = Padding::ZERO.right(SCROLL_LANE);
         container(column![above.padding(clear), list, below.padding(clear)])
             .padding(Padding::ZERO.left(INSET))
@@ -600,11 +600,11 @@ impl App {
         if !self.library.warning.is_empty() {
             list = list.push(container(small(&self.library.warning, c.gold)).padding(9))
         }
-        scroll(list)
+        let list = scroll(list)
             .height(Fill)
             .id("recent")
-            .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y))
-            .into()
+            .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y));
+        crate::smooth::smooth(list, self.moves())
     }
     /// Chats that were put away, folded into one line.
     fn shelf_row(&self, chats: usize, c: Ink) -> El<'_> {

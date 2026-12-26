@@ -247,16 +247,21 @@ fn a_sub_agent_of_codex_can_end_in_a_later_turn() {
             r#"{{"method":"item/completed","params":{{"threadId":"demo","turnId":"t1","item":{{"type":"subAgentActivity","agentThreadId":"c1","agentPath":"/root/ara","kind":"{kind}"}}}}}}"#
         )
     };
-    let first = [begun, &does("started"), over];
-    let next = [begun, &does("completed"), over];
+    let used = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"c1","turnId":"c1-turn","tokenUsage":{"total":{"totalTokens":321}}}}"#;
+    let final_usage = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"c1","turnId":"c1-turn","tokenUsage":{"total":{"totalTokens":456}}}}"#;
+    let first = [begun, &does("started"), used, over];
+    let next = [begun, &does("completed"), final_usage, over];
     let Some(mut stage) = Stage::new(name, Connection::Codex, &scenes(&[&first, &next])) else {
         return;
     };
     stage.send("dene").unwrap();
     assert_eq!(stage.crew(), [("c1", Status::Running)]);
     stage.crew = stage.window.hud.take().unwrap().progress.agents;
+    assert_eq!(stage.crew.rows[0].tokens, Some(321));
     stage.send("devam").unwrap();
     assert_eq!(stage.crew(), [("c1", Status::Complete)]);
+    let roster = &stage.window.hud.as_ref().unwrap().progress.agents;
+    assert_eq!(roster.rows[0].tokens, Some(456));
 }
 
 #[test]
@@ -282,4 +287,32 @@ fn a_command_of_codex_goes_on_after_its_turn_and_can_be_ended() {
     assert_eq!(part(end, &["params", "processId"]), r#""7""#);
     stage.send("devam").unwrap();
     assert_eq!(stage.starts(), 1);
+}
+
+#[test]
+fn a_claude_total_can_arrive_after_both_the_child_and_the_turn_ended() {
+    let name = "chores::a_claude_total_can_arrive_after_both_the_child_and_the_turn_ended";
+    let first = [
+        &*begun(),
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"a1","session_id":"$session"}"#,
+        r#"{"type":"system","subtype":"task_updated","patch":{"status":"completed"},"task_id":"a1","session_id":"$session"}"#,
+        &asked(),
+        r#"{"until":"go"}"#,
+        r#"{"type":"system","subtype":"task_notification","status":"completed","task_id":"a1","session_id":"$session","usage":{"total_tokens":981}}"#,
+    ];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first])) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    assert_eq!(stage.crew(), [("a1", Status::Complete)]);
+    let hud = stage.window.hud.as_mut().unwrap();
+    assert_eq!(hud.progress.agents.rows[0].tokens, None);
+    fs::write(stage.home.join("go"), "").unwrap();
+    let start = Instant::now();
+    while !stage.engine.idle(hud) {
+        assert!(start.elapsed() < LIMIT, "missing final usage");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(hud.progress.agents.rows[0].tokens, Some(981));
 }

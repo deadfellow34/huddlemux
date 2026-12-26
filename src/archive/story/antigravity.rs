@@ -189,7 +189,7 @@ mod tests {
             "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-24T20:56:10Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1200,\"cache_read_tokens\":800,\"output_tokens\":150,\"content\":\"Done!\"}\n"
         );
         std::fs::write(&file, log).unwrap();
-        let (calls, model, last) = crate::parse::antigravity_calls(&file);
+        let (calls, model, last) = crate::parse::antigravity_calls(&file).unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(model, "gemini-4-neon-high");
         assert!(last > 0);

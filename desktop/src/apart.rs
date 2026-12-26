@@ -467,15 +467,17 @@ impl App {
         let rows = self.library.rows.iter().filter(|r| r.chat.cwd == dir);
         rows.map(|r| r.last).max()
     }
+    pub(crate) fn needs_copy_before_send(&self) -> bool {
+        self.place_of(self.current()) != Place::Here && self.current().movable()
+    }
     /// The first message of a chat that gets a copy: the copy comes first, and the words
     /// stay in the box until it is there. None sends at once.
     pub(crate) fn copy_first(&mut self) -> Option<Task<Msg>> {
-        let place = self.place_of(self.current());
-        let t = self.tab();
-        if place == Place::Here || !t.movable() {
+        if !self.needs_copy_before_send() {
             return None;
         }
-        let words = t.draft.text();
+        let place = self.place_of(self.current());
+        let words = self.current().draft.text();
         Some(self.make_copy(words, place == Place::Main, place == Place::Work, None))
     }
     /// Makes a copy for the chat in view. `words` tell what it is for, and `work` says that

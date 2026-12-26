@@ -280,6 +280,59 @@ fn preview_then_full_matches_a_clean_scan() {
 }
 
 #[test]
+fn released_acp_session_recovers_its_selected_model() {
+    use huddlemux_core::{
+        chat::Chat,
+        connection::Connection,
+        engine::{Engine, Probe},
+    };
+    if std::env::var_os("ORTAK_IDLE_CHILD").is_none() {
+        let f = Fixture::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "released_acp_session_recovers_its_selected_model",
+            ])
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", f.home.display()))
+            .env("ORTAK_IDLE_CHILD", "1")
+            .current_dir(&f.project)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let wire = f.wire();
+        assert!(wire.contains("session/resume") || wire.contains("session/load"));
+        assert!(f.entries()[0].usage.is_empty());
+        return;
+    }
+    let mut chat = Chat::at(
+        Connection::LocalAcp(Profile::Antigravity),
+        std::env::current_dir().unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut out = Probe::new(&chat);
+    let mut engine = Engine::default();
+    chat.model = Some("missing".into());
+    assert!(engine.open(&mut chat, false, &mut out).is_err());
+    assert!(chat.id.is_none() && chat.remote.is_none() && engine.local.is_none());
+    chat.model = None;
+    engine.open(&mut chat, false, &mut out).unwrap();
+    assert_eq!(chat.model.as_deref(), Some("pro"));
+    engine
+        .configure(&mut chat, "model", "flash", &mut out)
+        .unwrap();
+    chat.remember_acp_options(&engine.local.as_ref().unwrap().settings);
+    drop(engine);
+    // The test server reports "pro" again at every resume.
+    let mut resumed = Engine::default();
+    resumed.open(&mut chat, false, &mut out).unwrap();
+    assert_eq!(chat.model.as_deref(), Some("flash"));
+    assert_eq!(out.0.model, "flash");
+}
+
+#[test]
 fn cancellation_during_an_approval_keeps_reported_usage_and_releases_the_session() {
     use huddlemux_core::{
         chat::Chat,

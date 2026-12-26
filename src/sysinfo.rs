@@ -187,6 +187,7 @@ mod tests {
         assert_eq!(dec, h);
         assert!(h.summary().contains("RAM %58"));
         let live = HostHealth::sample(Path::new("."));
+        assert!(live.ram_pct.is_none_or(|pct| pct <= 100));
         #[cfg(unix)]
         assert!(live.disk_free_gb.is_some());
     }

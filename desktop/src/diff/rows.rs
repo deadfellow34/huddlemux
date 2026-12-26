@@ -219,9 +219,12 @@ mod tests {
         let deep = super::tests::page(&["\t\t\t\tbir iki üç dört beş"]);
         let rows = Rows::new(&deep, 1, Some(18. * column()));
         assert!((rows.indent(&deep, 1) - 6. * column()).abs() < 0.01);
-        // The wide space of Japanese texts is a space as well.
-        let wide = super::tests::page(&["\u{3000}日本語のテキスト日本語のテキスト"]);
+        // Keep the ideographic space and force wrapping even on systems
+        // without a Japanese font, where the fallback glyphs can be narrow.
+        let wide =
+            super::tests::page(&["\u{3000}日本語のテキスト日本語のテキスト 123456789012345678901"]);
         let rows = Rows::new(&wide, 1, Some(20. * column()));
+        assert!(rows.count() > 1);
         assert!((rows.indent(&wide, 1) - span("\u{3000}")).abs() < 0.01);
     }
 

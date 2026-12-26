@@ -59,6 +59,17 @@ impl App {
                 switch(p.subagents, Set::Agents(!p.subagents).into(), c),
                 c,
             )),
+            Some(setting(
+                "Bekleme sözcükleri",
+                "Mesaj kutusunun üstünde değişir. Gerçek durumu görmek için sözcüğün üzerine gel veya Klasik’i seç.",
+                crate::kit::pick(
+                    crate::lang::waiting::Style::ALL.to_vec(),
+                    Some(p.waiting_words),
+                    |s| Set::WaitingWords(s).into(),
+                    c,
+                ),
+                c,
+            )),
         ];
         let policy = [(0, "Sıfırla"), (1, "Oturum"), (2, "Proje")]
             .map(|(n, label)| (label, p.bypass_policy == n, Set::BypassPolicy(n).into()));

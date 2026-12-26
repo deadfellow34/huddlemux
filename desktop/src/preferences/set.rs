@@ -37,6 +37,8 @@ pub enum Set {
     BypassPolicy(u8),
     QuotaWarnAt(u8),
     AutoUpdate(bool),
+    QuotaMode(crate::platform::QuotaMode),
+    IdleMinutes(u8),
     Clock(bool),
     /// One of the accent colours; 0 for the one of the theme.
     Accent(u8),
@@ -50,6 +52,7 @@ pub enum Set {
     Expand(bool),
     Collapse(bool),
     Steps(bool),
+    WaitingWords(crate::lang::waiting::Style),
     Agents(bool),
     /// Whether the summaries of this provider show.
     Thoughts(Provider, bool),
@@ -100,6 +103,8 @@ const GENERAL: &[Read] = &[
     |p| Set::LowQuota(p.warn_low),
     |p| Set::QuotaWarnAt(p.quota_warn_at),
     |p| Set::AutoUpdate(p.auto_update),
+    |p| Set::QuotaMode(p.quota_mode),
+    |p| Set::IdleMinutes(p.idle_minutes),
     |p| Set::Cap(p.cap),
     |p| Set::Awake(p.awake),
     |p| Set::Cheaper(p.cheaper),
@@ -137,6 +142,7 @@ const CHAT: &[Read] = &[
     |p| Set::Expand(p.expand),
     |p| Set::Collapse(p.collapse),
     |p| Set::Steps(p.steps),
+    |p| Set::WaitingWords(p.waiting_words),
     |p| Set::Agents(p.subagents),
 ];
 const KEYS: &[Read] = &[|p| Set::Keys(p.keys.clone())];
@@ -214,6 +220,8 @@ impl Prefs {
                 self.warn_low = self.quota_warn_at > 0;
             }
             Set::AutoUpdate(on) => self.auto_update = on,
+            Set::QuotaMode(mode) => self.quota_mode = mode,
+            Set::IdleMinutes(minutes) => self.idle_minutes = minutes,
             Set::Clock(on) => self.clock = on,
             Set::Gauges(n) => self.gauges = n.min(2),
             Set::Summary(on) => self.summary = on,
@@ -221,6 +229,7 @@ impl Prefs {
             Set::Expand(on) => self.expand = on,
             Set::Collapse(on) => self.collapse = on,
             Set::Steps(on) => self.steps = on,
+            Set::WaitingWords(style) => self.waiting_words = style,
             Set::Agents(on) => self.subagents = on,
             Set::Thoughts(provider, on) => self.set_provider(provider, on),
             Set::LowQuota(on) => {

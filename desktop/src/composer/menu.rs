@@ -393,10 +393,15 @@ impl App {
             Menu::Mode => ("mode", &t.options.mode),
             _ => ("effort", &t.options.effort),
         };
-        let load = list.items.is_empty() && (t.worker.is_none() || t.chat.remote.is_none());
-        let load = load.then(|| {
-            let msg = Msg::Start(Command::Open(t.chat.remote.is_some()));
-            Choice::new("Seçenekleri asistandan yükle", msg)
+        let cold = !t.options_ready || (t.ssh.is_none() && t.worker.is_none());
+        let load = (cold && !t.busy).then(|| {
+            let msg = Msg::Start(Command::Open(t.chat.remote.is_some() && t.docs.is_empty()));
+            let label = if list.items.is_empty() {
+                "Seçenekleri asistandan yükle"
+            } else {
+                "Seçenekleri yenile"
+            };
+            Choice::new(label, msg)
         });
         let current = t.picked(key).unwrap_or(&list.current);
         let items = list.items.iter().map(|(id, title)| {
@@ -404,7 +409,7 @@ impl App {
                 .hint(if id == title { "" } else { id })
                 .on(id == current)
         });
-        load.into_iter().chain(items).collect()
+        items.chain(load).collect()
     }
     /// The row Enter takes, unless a whole command was typed.
     pub(crate) fn chosen(&self) -> Option<Msg> {
@@ -454,6 +459,10 @@ impl App {
         let mut list = Column::new().width(Fill);
         if rows.is_empty() {
             let words = match self.menu {
+                Some(Menu::Effort) if t.busy => "Çaba seçenekleri bekleniyor…",
+                Some(Menu::Effort) if t.options_ready => {
+                    "Asistan bu model için çaba düzeyi bildirmedi."
+                }
                 Some(Menu::Mode) if t.ssh.is_some() => {
                     "İzinleri uzak bilgisayardaki ayarlar belirler."
                 }

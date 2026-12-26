@@ -14,6 +14,16 @@ use iced::{
 use std::sync::Arc;
 
 const NOW_MINUS: i64 = 3600;
+const WEB: &str = if cfg!(windows) {
+    "C:/proje/web"
+} else {
+    "/proje/web"
+};
+const API: &str = if cfg!(windows) {
+    "C:/proje/api"
+} else {
+    "/proje/api"
+};
 
 fn row(conn: Connection, title: &str, dir: &str, id: &str, hours: i64) -> Row {
     let mut chat = Chat::at(conn, dir.into(), None).unwrap();
@@ -30,25 +40,13 @@ fn row(conn: Connection, title: &str, dir: &str, id: &str, hours: i64) -> Row {
 fn app() -> App {
     let (mut a, _) = App::new();
     let _ = a.update(Msg::Size(WINDOW));
-    a.tab().chat.cwd = "/proje/web".into();
+    a.tab().chat.cwd = WEB.into();
     a.scanning = false;
     a.library = Arc::new(Library {
         rows: vec![
-            row(
-                Connection::Codex,
-                "Kargo rapor takip",
-                "/proje/web",
-                "c1",
-                5,
-            ),
-            row(Connection::Claude, "Ödeme ekranı", "/proje/web", "c2", 2),
-            row(
-                Connection::Claude,
-                "Kargo takip hatası",
-                "/proje/api",
-                "c3",
-                30,
-            ),
+            row(Connection::Codex, "Kargo rapor takip", WEB, "c1", 5),
+            row(Connection::Claude, "Ödeme ekranı", WEB, "c2", 2),
+            row(Connection::Claude, "Kargo takip hatası", API, "c3", 30),
         ],
         ..Default::default()
     });
@@ -213,7 +211,7 @@ fn what_is_run_closes_the_palette() {
     assert_eq!(a.current().title, "Ödeme ekranı");
     open(&mut a, Level::Projects, "api");
     let _ = a.update(Move::Enter.into());
-    assert_eq!(a.current().chat.cwd, std::path::Path::new("/proje/api"));
+    assert_eq!(a.current().chat.cwd, std::path::Path::new(API));
     assert!(a.current().welcome());
 }
 
@@ -319,10 +317,9 @@ fn a_new_scan_keeps_the_highlighted_row() {
     let _ = a.update(Move::Step(true).into());
     let title = chosen(&a).title.clone();
     let mut library = (*a.library).clone();
-    library.rows.insert(
-        0,
-        row(Connection::Codex, "Yeni gelen", "/proje/web", "c9", 0),
-    );
+    library
+        .rows
+        .insert(0, row(Connection::Codex, "Yeni gelen", WEB, "c9", 0));
     a.library = Arc::new(library);
     a.filter();
     assert_eq!(a.palette.items[0].title, "Yeni gelen");

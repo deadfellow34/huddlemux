@@ -115,7 +115,8 @@ pub fn prepare(text: &str, code: &str) {
         code: code.into(),
     });
     if let Ok(mut fs) = font_system().write() {
-        leave_out(fs.raw().db_mut(), ENDLESS)
+        leave_out(fs.raw().db_mut(), ENDLESS);
+        ensure_inter(fs.raw().db_mut());
     }
     RESOLVED.get_or_init(|| {
         resolve(&wish(
@@ -127,6 +128,16 @@ pub fn prepare(text: &str, code: &str) {
     });
     mono();
     drawn(Weight::Medium);
+}
+
+/// Registers bundled Inter static weights once so Inter is always selectable on every OS.
+pub(crate) fn ensure_inter(db: &mut fontdb::Database) {
+    #[cfg(feature = "inter")]
+    if !db.faces().any(|f| has_family(f, "Inter")) {
+        let _ = load_inter(db);
+    }
+    #[cfg(not(feature = "inter"))]
+    let _ = db;
 }
 
 /// From now on no letter is drawn in this family.
@@ -319,8 +330,10 @@ const INTER: [&[u8]; 4] = [
 
 #[cfg(feature = "inter")]
 fn load_inter(db: &mut fontdb::Database) -> Result<String, String> {
-    for bytes in INTER {
-        db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+    if !db.faces().any(|f| has_family(f, "Inter")) {
+        for bytes in INTER {
+            db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+        }
     }
     Ok("Inter".into())
 }

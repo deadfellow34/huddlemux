@@ -358,7 +358,7 @@ impl App {
             .height(Fill)
             .width(Fill)
             .on_scroll(|v| Msg::Scrolled(v.absolute_offset_reversed().y, v.absolute_offset().y));
-        steady::steady(list.into(), !t.follow)
+        steady::steady(crate::smooth::smooth(list, self.moves()), !t.follow)
     }
     fn answer<'a>(&'a self, i: usize, d: &'a Doc, c: Ink) -> El<'a> {
         let t = self.current();

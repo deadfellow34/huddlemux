@@ -15,7 +15,7 @@ use iced::{
 };
 use std::time::{Duration, Instant};
 
-const TIME: Duration = Duration::from_millis(160);
+const TIME: Duration = Duration::from_millis(220);
 
 /// When it was drawn first, and how much of the way is left.
 struct Way {
@@ -27,14 +27,14 @@ struct Arrives<'a> {
     from: f32,
     since: Option<Instant>,
 }
-/// Slower towards the end.
+/// Silky quartic ease-out: snappy start, feather-soft settle.
 fn left(passed: Duration) -> f32 {
     let gone = (passed.as_secs_f32() / TIME.as_secs_f32()).min(1.);
-    (1. - gone).powi(3)
+    (1. - gone).powi(4)
 }
 
 impl App {
-    fn moves(&self) -> bool {
+    pub(crate) fn moves(&self) -> bool {
         // A picture is taken of one frame.
         self.prefs.motion && !self.calm && !cfg!(feature = "visual-test")
     }
@@ -150,8 +150,8 @@ impl Widget<Msg, Theme, Renderer> for Arrives<'_> {
     ) {
         let content = self.content.as_widget();
         let tree_ = &tree.children[0];
-        // Whole pixels, or the letters would swim.
-        let way = (self.from * tree.state.downcast_ref::<Way>().left).round();
+        // Sub-pixel 0.25px quantization avoids harsh 1px stepping on HiDPI/120Hz displays.
+        let way = (self.from * tree.state.downcast_ref::<Way>().left * 4.).round() / 4.;
         if way == 0. {
             return content.draw(tree_, r, theme, style, layout, cursor, viewport);
         }
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn a_card_slows_down_and_stands_still() {
         let at = |ms| left(Duration::from_millis(ms));
-        assert_eq!((at(0), at(160), at(5000)), (1., 0., 0.));
+        assert_eq!((at(0), at(TIME.as_millis() as u64), at(5000)), (1., 0., 0.));
         assert!(at(40) - at(80) > at(80) - at(120));
     }
     #[test]

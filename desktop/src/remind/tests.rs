@@ -31,6 +31,7 @@ fn the_times_fit_the_clock_on_the_wall() {
 }
 #[test]
 fn a_message_comes_back_here_and_over_ssh() {
+    let _profile = crate::platform::memory_profile();
     for far in [false, true] {
         let mut a = App::new().0;
         if far {

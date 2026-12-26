@@ -275,6 +275,8 @@ fn combo(press: &Press) -> Option<String> {
     let mut parts = Vec::new();
     if held.command() {
         parts.push("Mod")
+    } else if held.control() {
+        parts.push("Ctrl")
     }
     if shift {
         parts.push("Shift")

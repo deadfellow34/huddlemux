@@ -36,7 +36,7 @@ fn brings(a: &App) -> Vec<&str> {
 #[test]
 fn a_branch_shows_all_that_it_adds_up_to() {
     let p = ahead();
-    let mut a = p.app();
+    let mut a = full_labels(p.app());
     open(&mut a);
     assert!(sees(&a, "henüz değil"));
     click(&mut a, "Tüm dal");
@@ -61,7 +61,7 @@ fn a_branch_shows_all_that_it_adds_up_to() {
 
     // The past tells where the branch began.
     send(&mut a, Call::Pane(Pane::Past));
-    let mut w = Window::new();
+    let mut w = Window::of(Size::new(a.width, a.height));
     let texts = w.texts(&a);
     assert_eq!(texts.iter().filter(|t| *t == "main").count(), 1);
     let name = w.spot(&a, "main").unwrap();
@@ -88,7 +88,7 @@ fn a_narrow_page_leads_to_a_file_of_the_branch_and_back() {
 #[test]
 fn the_list_is_there_only_while_the_branch_has_something_of_its_own() {
     let p = Project::new();
-    let mut a = p.app();
+    let mut a = full_labels(p.app());
     open(&mut a);
     assert!(!sees(&a, "Tüm dal"), "the main branch");
     p.git(&["switch", "-q", "-c", "iş"]);
@@ -259,7 +259,7 @@ fn a_review_is_about_the_list_that_is_open() {
     p.git(&["add", "alt/b.txt"]);
     send(&mut a, ask("--staged"));
     assert!(repo(&a).pane == Pane::Changes && sees(&a, "henüz değil"));
-    let mut a = p.app();
+    let mut a = full_labels(p.app());
     open(&mut a);
     send(&mut a, ask("--branch"));
     assert!(sees(&a, "iki buçuk") && sees(&a, "main dalından beri 2 commit"));
@@ -269,7 +269,7 @@ fn a_review_is_about_the_list_that_is_open() {
     send(&mut a, Msg::Work("/review --branch".into()));
     assert!(sees(&a, "1 sorun bulundu.") && !sees(&a, "izlemediği"));
 
-    let mut a = far::far(&p);
+    let mut a = full_labels(far::far(&p));
     send(&mut a, ask("--branch"));
     assert!(sees(&a, "iki buçuk") && sees(&a, "main dalından beri 2 commit"));
     assert!(a.current().git.selection.is_some());
@@ -278,7 +278,7 @@ fn a_review_is_about_the_list_that_is_open() {
 #[test]
 fn a_branch_of_another_computer_is_shown_as_well() {
     let p = ahead();
-    let mut a = far::far(&p);
+    let mut a = full_labels(far::far(&p));
     assert!(sees(&a, "henüz değil"));
     click(&mut a, "Tüm dal");
     assert_eq!(brings(&a), ["a.txt", "ışık/yeni dosya.txt"]);

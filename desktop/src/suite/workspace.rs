@@ -47,6 +47,20 @@ pub struct SplitState {
     pub layout: u8,
     pub slots: [u64; 4],
     pub drafts: [String; 4],
+    parked: std::collections::HashMap<(usize, u64), String>,
+}
+
+impl SplitState {
+    fn pick(&mut self, slot: usize, tab: u64) {
+        let previous = std::mem::replace(&mut self.slots[slot], tab);
+        if previous != tab {
+            let draft = std::mem::take(&mut self.drafts[slot]);
+            if !draft.is_empty() {
+                self.parked.insert((slot, previous), draft);
+            }
+            self.drafts[slot] = self.parked.remove(&(slot, tab)).unwrap_or_default();
+        }
+    }
 }
 
 pub struct TermTab {
@@ -57,6 +71,8 @@ pub struct TermTab {
 }
 
 pub struct TermState {
+    project: Option<super::automation::Project>,
+    drafts: std::collections::HashMap<(Option<String>, String), String>,
     pub tabs: Vec<TermTab>,
     pub active: usize,
     pub input: String,
@@ -69,6 +85,8 @@ pub struct TermState {
 impl Default for TermState {
     fn default() -> Self {
         Self {
+            project: None,
+            drafts: Default::default(),
             tabs: vec![TermTab {
                 title: "Terminal 1".into(),
                 buffer: String::new(),
@@ -562,13 +580,12 @@ impl App {
     // --- #5 Split-Pane (2x1 / 2x2 across local & multi-SSH hosts) ---
     pub(super) fn ensure_split_slots(&mut self) {
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        for (i, slot) in self.extra.suite.split.slots.iter_mut().enumerate() {
-            if *slot == 0 || !ids.contains(slot) {
-                *slot = ids
-                    .get(i)
-                    .copied()
-                    .or_else(|| ids.first().copied())
-                    .unwrap_or(0);
+        let split = &mut self.extra.suite.split;
+        split.parked.retain(|(_, id), _| ids.contains(id));
+        for (i, slot) in split.slots.into_iter().enumerate() {
+            if slot == 0 || !ids.contains(&slot) {
+                let tab = ids.get(i).or_else(|| ids.first()).copied().unwrap_or(0);
+                split.pick(i, tab);
             }
         }
     }
@@ -581,7 +598,7 @@ impl App {
             }
             Act::SplitPick(slot, tab_id) => {
                 if slot < 4 {
-                    self.extra.suite.split.slots[slot] = tab_id;
+                    self.extra.suite.split.pick(slot, tab_id);
                 }
             }
             Act::SplitDraft(slot, text) => {
@@ -598,15 +615,13 @@ impl App {
                 if text.is_empty() {
                     return Task::none();
                 }
-                let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
-                    return Task::none();
+                return match self.suite_send(tab_id, text) {
+                    Ok(sent) => {
+                        self.extra.suite.split.drafts[slot].clear();
+                        sent
+                    }
+                    Err(why) => self.toast(Toast::error(why)),
                 };
-                self.extra.suite.split.drafts[slot].clear();
-                let open = std::mem::replace(&mut self.active, pos);
-                self.tab().draft = iced::widget::text_editor::Content::with_text(&text);
-                let sent = self.update(Msg::Send);
-                self.active = open;
-                return sent;
             }
             _ => {}
         }
@@ -747,7 +762,40 @@ impl App {
     }
 
     // --- #6 Embedded PTY Terminal ---
+    fn tmux_session(&self, idx: usize) -> String {
+        let scope =
+            huddlemux_core::cache::hash(self.automation_project(self.current()).storage_key());
+        format!("hmux_{scope:016x}_{}", idx + 1)
+    }
+
+    pub(super) fn prepare_terminal(&mut self) {
+        let project = self.automation_project(self.current());
+        let term = &mut self.extra.suite.term;
+        if term.project.as_ref() == Some(&project) {
+            return;
+        }
+        let mut drafts = std::mem::take(&mut term.drafts);
+        if let Some(previous) = &term.project
+            && !term.input.is_empty()
+        {
+            drafts.insert(previous.storage_key(), std::mem::take(&mut term.input));
+        }
+        *term = TermState {
+            input: drafts.remove(&project.storage_key()).unwrap_or_default(),
+            project: Some(project),
+            drafts,
+            use_tmux: term.use_tmux,
+            preview_report: std::mem::take(&mut term.preview_report),
+            ..TermState::default()
+        };
+    }
+
     pub(super) fn term_act(&mut self, act: Act) -> Task<Msg> {
+        let target = self.automation_project(self.current());
+        if self.extra.suite.term.project.as_ref() != Some(&target) {
+            self.prepare_terminal();
+            return Task::none();
+        }
         match act {
             Act::TermInput(s) => self.extra.suite.term.input = s,
             Act::TermClear => {
@@ -772,24 +820,24 @@ impl App {
             Act::TermTmux(on) => self.extra.suite.term.use_tmux = on,
             Act::TermSendKey(key) => {
                 let idx = self.extra.suite.term.active;
-                let sess = format!("hmux_{}", idx + 1);
+                let sess = self.tmux_session(idx);
                 let (s2, k2) = (sess.clone(), key.clone());
                 return self.suite_bridge_v21(
                     json!({"op":"tmux","action":"key","session":sess,"key":key}),
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |_| huddlemux_core::vt::tmux_send_key(&s2, &k2),
-                    move |res| Act::TermDone(idx, res).into(),
+                    move |res| Act::TermDone(target.clone(), idx, res).into(),
                 );
             }
             Act::TermCapture => {
                 let idx = self.extra.suite.term.active;
-                let sess = format!("hmux_{}", idx + 1);
+                let sess = self.tmux_session(idx);
                 let s2 = sess.clone();
                 return self.suite_bridge_v21(
                     json!({"op":"tmux","action":"capture","session":sess}),
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |_| huddlemux_core::vt::tmux_capture(&s2),
-                    move |res| Act::TermDone(idx, res).into(),
+                    move |res| Act::TermDone(target.clone(), idx, res).into(),
                 );
             }
             Act::TermSelect(i) => {
@@ -810,13 +858,13 @@ impl App {
                     t.buffer = t.grid.render_ansi();
                 }
                 if self.extra.suite.term.use_tmux {
-                    let sess = format!("hmux_{}", idx + 1);
+                    let sess = self.tmux_session(idx);
                     let (s2, l2) = (sess.clone(), line.clone());
                     return self.suite_bridge_v21(
                         json!({"op":"tmux","action":"run","session":sess,"command":line}),
                         |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                         move |dir| huddlemux_core::vt::tmux_run(&s2, &dir, &l2),
-                        move |res| Act::TermDone(idx, res).into(),
+                        move |res| Act::TermDone(target.clone(), idx, res).into(),
                     );
                 }
                 let line_local = line.clone();
@@ -839,18 +887,16 @@ impl App {
                         }
                         let plan =
                             huddlemux_core::jobs::Plan::new(&dir, &format!("!{line_local}"))?;
-                        let mut cmd = std::process::Command::new(plan.program());
-                        cmd.args(&plan.args()[1..]).current_dir(&dir);
-                        huddlemux_core::system::background(&mut cmd);
+                        let mut cmd = plan.command();
                         let out = cmd.output().map_err(|e| e.to_string())?;
                         let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
                         s.push_str(&String::from_utf8_lossy(&out.stderr));
                         Ok(s)
                     },
-                    move |res| Act::TermDone(idx, res).into(),
+                    move |res| Act::TermDone(target.clone(), idx, res).into(),
                 );
             }
-            Act::TermDone(idx, res) => {
+            Act::TermDone(origin, idx, res) if origin == target => {
                 let tmux_mode = self.extra.suite.term.use_tmux;
                 if let Some(t) = self.extra.suite.term.tabs.get_mut(idx) {
                     t.running = false;
@@ -1181,5 +1227,42 @@ impl App {
             },
             c,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn terminal_slot_is_scoped_by_project_across_reopens() {
+        let mut a = App::new().0;
+        a.tab().chat.cwd = "/first/example".into();
+        a.prepare_terminal();
+        let _ = a.term_act(Act::TermInput("ilk komut".into()));
+        let old = a.automation_project(a.current());
+        let first = a.tmux_session(0);
+        assert_ne!(first, a.tmux_session(1));
+        a.tab().chat.cwd = "/second/example".into();
+        a.prepare_terminal();
+        assert!(a.extra.suite.term.input.is_empty());
+        let _ = a.term_act(Act::TermDone(old, 0, Ok("önceki çıktı".into())));
+        assert!(a.extra.suite.term.tabs[0].buffer.is_empty());
+        assert_ne!(first, a.tmux_session(0));
+        a.tab().chat.cwd = "/first/example".into();
+        a.prepare_terminal();
+        assert_eq!(a.extra.suite.term.input, "ilk komut");
+        assert_eq!(first, a.tmux_session(0));
+        assert!(first.len() <= 40);
+    }
+
+    #[test]
+    fn changing_split_target_preserves_the_original_draft_only_for_its_tab() {
+        let mut s = SplitState::default();
+        s.pick(0, 11);
+        s.drafts[0] = "İlk sohbet".into();
+        s.pick(0, 12);
+        assert!(s.drafts[0].is_empty());
+        s.pick(0, 11);
+        assert_eq!(s.drafts[0], "İlk sohbet");
     }
 }

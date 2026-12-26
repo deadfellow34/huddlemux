@@ -405,3 +405,56 @@ fn the_line_below_the_box_tells_what_is_left() {
     assert!(a.chat_width() < 480.);
     assert_eq!(shown(&a), ["%6 kaldı"]);
 }
+
+#[test]
+fn requesting_effort_loads_acp_options_without_sending_the_draft() {
+    use huddlemux_core::connection::{Connection, Profile};
+    let mut a = app();
+    a.tab().chat.connection = Connection::LocalAcp(Profile::Antigravity);
+    a.tab().draft = text_editor::Content::with_text("Bu taslak kalsın");
+    let (idle, asked) = Handle::idle();
+    a.tab().worker = Some(idle);
+    assert!(a.effort_level().is_some());
+    let _ = a.update(Msg::Menu(Menu::Effort));
+    assert!(matches!(
+        asked.try_recv().unwrap().cmd,
+        Command::Open(false)
+    ));
+    assert_eq!(a.menu, Some(Menu::Effort));
+    assert_eq!(a.current().draft.text().trim_end(), "Bu taslak kalsın");
+    assert!(asked.try_recv().is_err());
+    let mut options = a.current().options.clone();
+    options.effort.items = vec![("high".into(), "High".into())];
+    let turn = a.current().turn;
+    emit(
+        &mut a,
+        turn,
+        Output::Notice(huddlemux_core::stream::Event::Options(
+            Box::new(options),
+            Default::default(),
+        )),
+    );
+    end_turn(&mut a, turn);
+    assert!(a.picker().unwrap().iter().any(|r| r.id() == "high"));
+}
+
+#[test]
+fn requesting_effort_over_ssh_uses_the_remote_folder_only() {
+    use huddlemux_core::connection::{Connection, Profile};
+    let mut a = app();
+    a.far("Ofis", std::env::temp_dir());
+    a.tab().chat.connection = Connection::LocalAcp(Profile::Antigravity);
+    a.tab().chat.cwd.clear();
+    a.ssh_offers(&["agy"]);
+    assert!(a.ssh_writable());
+    let asked = a.far_hears();
+    let task = a.update(Msg::Menu(Menu::Effort));
+    let _ = crate::testing::answers(task);
+    assert_eq!(a.menu, Some(Menu::Effort));
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0]["op"], "new");
+    assert_eq!(requests[0]["provider"], "agy");
+    assert_eq!(requests[1]["op"], "load");
+    assert_eq!(requests[1]["key"], 7);
+}

@@ -250,7 +250,7 @@ impl App {
         let width = (room - 2. * AIR).min(READS);
         let mut page = Page::new(c, self.prefs.font as f32, width, Place::File, doc);
         page.wrap = self.current().wrap;
-        let parts = doc.pieces.iter().map(|p| page.view(p.content.items()));
+        let parts = doc.pieces.iter().map(|p| page.view(p.items(&doc.raw)));
         let words = Column::with_children(parts).spacing(12).max_width(READS);
         let words = container(words).center_x(Fill);
         scroll(words.padding(Padding::from([18., AIR]).bottom(2. * END)))

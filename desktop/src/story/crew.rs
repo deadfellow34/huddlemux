@@ -19,7 +19,7 @@ use iced::{
     Color,
     Length::Fill,
     Padding,
-    widget::{Column, column, container, row},
+    widget::{Column, column, container, row, tooltip},
 };
 
 /// "2 çalışıyor, 1 tamamlandı".
@@ -58,12 +58,12 @@ impl App {
         let head = pressed(head, 5., Msg::AgentList(a.id));
         let rows = a.roster_open.then(|| {
             let inset = Padding::ZERO.left(LANE + ROOM);
-            container(self.agent_rows(a, c)).padding(inset)
+            container(self.agent_rows(a, c, self.chat_width() < 480.)).padding(inset)
         });
         column![head, rows].width(Fill).spacing(1).into()
     }
     /// One row for each of them, without the line that opens the list.
-    pub(crate) fn agent_rows<'a>(&self, a: &'a Attempt, c: Ink) -> El<'a> {
+    pub(crate) fn agent_rows<'a>(&self, a: &'a Attempt, c: Ink, narrow: bool) -> El<'a> {
         let own = c.provider(a.connection.provider());
         let sheet = self.reads_aides();
         let mut list = Column::new().width(Fill).spacing(1);
@@ -71,18 +71,38 @@ impl App {
             let chosen = !sheet && a.selected == Some(agent.number);
             let tone = tone(agent.status, own, c);
             let seconds = agent.millis() / 1000;
-            let words = row![
-                container(glyph(icon(agent.status), tone, 14.)).center_x(LANE),
-                crate::fit::own(&agent.title)
-                    .size(13.)
-                    .color(c.fg)
-                    .width(Fill),
-                (agent.status != Status::Complete).then(|| small(agent.status.label(), tone)),
-                (seconds > 0).then(|| small(time::elapsed(seconds), c.muted)),
-                glyph(if chosen { "down" } else { "next" }, c.muted, 12.)
-            ]
-            .spacing(ROOM)
-            .align_y(Center);
+            let icon = container(glyph(icon(agent.status), tone, 14.)).center_x(LANE);
+            let title = crate::fit::own(&agent.title)
+                .size(13.)
+                .color(c.fg)
+                .width(Fill);
+            let arrow = glyph(if chosen { "down" } else { "next" }, c.muted, 12.);
+            let status =
+                (agent.status != Status::Complete).then(|| small(agent.status.label(), tone));
+            let elapsed = (seconds > 0).then(|| small(time::elapsed(seconds), c.muted));
+            let usage = agent.tokens.map(|n| {
+                let count = small(format!("{} token", crate::busy_line::tokens(n)), c.muted);
+                if n < 1_000 {
+                    count
+                } else {
+                    let exact = format!("{} token", huddlemux_core::hud::amount(n));
+                    crate::kit::tip(count, exact, tooltip::Position::Top)
+                }
+            });
+            // The sidebar needs the full first line for a meaningful task name.
+            let words: El<'_> = if narrow && usage.is_some() {
+                let meta = row![status, elapsed, usage]
+                    .spacing(ROOM)
+                    .align_y(Center)
+                    .wrap();
+                let body = column![title, meta].width(Fill).spacing(2);
+                row![icon, body, arrow].spacing(ROOM).align_y(Center).into()
+            } else {
+                row![icon, title, status, elapsed, usage, arrow]
+                    .spacing(ROOM)
+                    .align_y(Center)
+                    .into()
+            };
             let msg = match sheet {
                 true => Act::Open(a.id, agent.number).into(),
                 false => Msg::AgentChoice(a.id, (!chosen).then_some(agent.number)),

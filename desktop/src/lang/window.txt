@@ -3054,7 +3054,7 @@ Plan kaydedildi: {file}	Plan saved: {file}
 Plan kaydedilemedi: {e}	The plan could not be saved: {e}
 {count} ara mesaj	{count} interim messages
 model bildirilmedi	model not reported
-{}, {model}, deneme {}	{}, {model}, attempt {}
+{} · {model} · Yeniden denendi	{} · {model} · Retried
 Hata 	Error 
 Hata kodu {code}	Exit code {code}
 `{}` {} ile bitti:	`{}` ended with {}:
@@ -3393,7 +3393,7 @@ karakter	characters
 Hızlı sohbet önbelleği	Fast chat cache
 Önbelleği temizle	Clear cache
 Hızlı önbellek temizlendi.	Fast cache cleared.
-SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}	Stores the SSH chat list and recently opened chats compressed (up to 25 MB). Now: {size}
+SSH listesi ve son sayfalar bu cihazda saklanır. Sayfalar en fazla 50 sohbet ve 25 MiB tutar. Toplam {size}	SSH lists and recent pages are stored on this device. Pages are limited to 50 chats and 25 MiB. Total {size}
 {name}, {place}{health_hint}\nBilgisayarı veya projeyi değiştir	{name}, {place}{health_hint}\nChange the computer or project
 Bu bilgisayarın anlık kaynak durumu	Live resource status of this computer
 Aşağıdaki görevi uygula ve değiştirdiğin dosyaları özetle:	Implement the following task and summarise the files you changed:
@@ -3708,3 +3708,315 @@ Yedekle / Geri yükle	Backup / Restore
 SSH dosya gezginini aç	Open SSH file browser
 Son yanıtı sesli oku (TTS)	Read last answer aloud (TTS)
 tts sesli oku konuş dinle speak	tts read aloud speak listen voice
+Uzak bilgisayarlar	Remote computers
+Bu PC	This PC
+Bağlı · {}	Connected · {}
+Bağlanmak için tıkla	Click to connect
+Tüm bilgisayarları göster	Show all computers
+Bakım	Maintenance
+Araç merkezi	Tools hub
+Dosya, beceri veya MCP ara…	Search files, skills, or MCP…
+Hızlı kurallar	Quick rules
+Henüz kural eklenmedi.	No rules added yet.
+Onay sormadan çalışmasına izin verilen komut desenleri	Command patterns allowed without confirmation
+Her modda ve her asistanda otomatik reddedilen komutlar	Commands automatically blocked in every mode and assistant
+AGENTS.md · Ortak kurallar	AGENTS.md · Shared rules
+Claude Code, Codex ve Antigravity için ortak proje yönergesi	Shared project instructions for Claude Code, Codex, and Antigravity
+CLAUDE.md · Claude Code	CLAUDE.md · Claude Code
+Claude Code’un AGENTS.md kurallarını otomatik okumasını sağlar	Lets Claude Code automatically include AGENTS.md rules
+GEMINI.md · Antigravity	GEMINI.md · Antigravity
+Antigravity / Gemini için proje bağlamı ve doğrulama kuralları	Project context and verification rules for Antigravity / Gemini
+huddlemux.toml · Proje profili	huddlemux.toml · Project profile
+Varsayılan asistan, doğrulama komutu ve kancalar	Default assistant, verification command, and hooks
+Kurulu	Installed
+✓ Yalnızca bu bilgisayarda tut (.git/info/exclude)	✓ Keep local only (.git/info/exclude)
+○ Git’e dahil edilebilir (.git/info/exclude kapalı)	○ Trackable in Git (.git/info/exclude off)
+Projeye kur	Install to project
+Hazır proje talimatlarını tek tıkla mevcut projeye (yerel veya SSH) kur. İstersen .git/info/exclude ile yalnızca kendi bilgisayarında sakla.	Install ready-made project instructions to the current project (local or SSH) in one click. Optionally keep them local with .git/info/exclude.
+Uzak projeye dosya yazmak için önce yazmayı aç.	Enable write access first to write files to the remote project.
+{rel} uzak projeye kuruldu.	{rel} installed to remote project.
+{rel} projeye kuruldu.	{rel} installed to project.
+Bakım ve temizlik merkezi	Maintenance & cleanup center
+Tarama hiçbir şeyi silmez. Yalnızca senin seçip onayladığın önbellek veya derleme klasörleri temizlenir.	Scanning never deletes anything. Only cache or build folders you explicitly choose and confirm are removed.
+Yeniden tara	Rescan
+Taranıyor…	Scanning…
+Klasörler taranıyor…	Scanning folders…
+Temizlenecek büyük önbellek bulunamadı	No large caches found to clean
+Proje ve Huddlemux önbelleği temiz görünüyor.	Project and Huddlemux caches look clean.
+Onayla ve sil	Confirm & delete
+Temizle	Clean
+Huddlemux hızlı önbellek	Huddlemux fast cache
+SSH sohbet önbelleği · yeniden oluşur	SSH chat cache · rebuilt automatically
+Rust derleme	Rust build
+cargo build ile yeniden oluşur	Rebuilt by cargo build
+Node paketleri	Node packages
+npm/pnpm install ile geri gelir	Restored by npm/pnpm install
+Next.js önbellek	Next.js cache
+Derleme çıktısı	Build output
+Paketleme çıktısı	Package output
+Derleme klasörü	Build folder
+Python önbellek	Python cache
+Yeniden oluşur	Rebuilt automatically
+Test önbelleği	Test cache
+Python sanal ortam	Python virtualenv
+Paket yöneticisiyle geri gelir	Restored by package manager
+{} temizlendi ({}).	{} cleaned ({}).
+MCP sunucularını ekle/kapat, kurulu becerileri aç/kapat	Add or toggle MCP servers and installed skills
+Boru hattı (Pipeline)	Pipeline
+Çok ajanlı sıralı görev zincirleri (Plan → Kodla → İncele)	Multi-agent sequential task chains (Plan → Code → Review)
+Her yanıt sonrası test/derleme koş, kırılırsa otomatik düzelt	Run tests/build after each reply and auto-fix on failure
+Toplu Sprint	Batch Sprint
+Birden fazla görevi sıraya koyup otonom tamamlama	Queue multiple tasks for autonomous completion
+GitHub İş, PR & CI	GitHub Issues, PRs & CI
+Issue çöz, PR yorumlarını çek ve kırılan CI loglarını incele	Solve issues, pull PR comments, and inspect failing CI logs
+Yedek noktaları (Checkpoints)	Checkpoints
+Çalışma ağacı anlık görüntüsü al ve tek tıkla geri dön	Snapshot your working tree and roll back in one click
+Gömülü terminal & tmux	Embedded terminal & tmux
+Renkli VT100 ızgaralı gömülü kabuk ve kalıcı tmux oturumları	Embedded shell with colour VT100 grid and persistent tmux sessions
+SSH port tünelleri & Filo	SSH port tunnels & Fleet
+Uzak sunucu portlarını aç, sunucu sağlığını izle	Forward remote ports and monitor host health
+Dosya gezgini & Kod haritası	File explorer & Code outline
+Yerel/SSH dosyaları tara, sembol gövdesiyle token tasarrufu yap	Browse local/SSH files and save tokens with symbol bodies
+API anahtarı, özel anahtar ve .env sızıntılarını anında yakala	Catch API keys, private keys, and .env leaks immediately
+Docker / Servisler & Veritabanı	Docker / Services & Database
+Konteynerleri yönet, logları gör, salt-okunur SQL sorgula	Manage containers, view logs, and run read-only SQL queries
+Şifreli yedekleme & Profil	Encrypted backup & Profile
+Ayarları parola ile şifreleyip taşı veya huddlemux.toml düzenle	Encrypt and move settings with a password or edit huddlemux.toml
+Tüm araçlar hem yerel projelerde hem SSH bağlantılarında 0 ek token ile çalışır.	All tools run both locally and over SSH with 0 extra tokens.
+Filtreye uyan dosya bulunamadı.	No files match the filter.
+Tur #{idx} — sohbetin %{pct:.0}’i ({} token)	Turn #{idx} — {pct:.0}% of chat ({} tokens)
+Soru: “{preview}{dots}”	Prompt: “{preview}{dots}”
+Araç çağrısı: {tools} kez	Tool calls: {tools}×
+Tahmini API tutarı: {cost}	Estimated API cost: {cost}
+En çok token yiyen gereksiz turları ayıklayıp daha hafif yeni bir sohbet açar.	Trims heavy noisy turns and starts a lighter new chat.
+Sıcak noktalar: Bu sohbette en çok token tüketen mesaj turları (en ağırdan hafife sıralı).\nBir turun üstüne gelerek ayrıntısını görebilir, tıklayarak doğrudan o tura zıplayabilirsin.	Hotspots: The turns that used the most tokens in this chat (heaviest first).\nHover any turn for details, or click to jump straight to that turn.
+Ekip	Team
+Kurala ekle	Add to rules
+Son düzeltmeni AGENTS.md / CLAUDE.md / GEMINI.md kurallarına ekle	Add your last correction to AGENTS.md / CLAUDE.md / GEMINI.md
+Önbellek {}dk	Cache {}m
+Önbellek {left}sn	Cache {left}s
+Prompt önbelleği {left}sn içinde soğuyacak — şimdi gönderirsen %90’a kadar token tasarrufu sağlarsın.	Prompt cache cools in {left}s — send now to save up to 90% on input tokens.
+Prompt önbelleği sıcak ({}dk {}sn kaldı).\nBu sürede mesaj gönderirsen bağlam önbellekten okunur ve çok daha ucuz olur.	Prompt cache is warm ({}m {}s left).\nSending within this window hits the cache and costs much less.
+GitHub girişi yok	Not signed in to GitHub
+GitHub kanalı	GitHub channel
+Yerel / SSH	Local / SSH
+GitHub girişi	GitHub login
+Ekip çalışma alanı	Team workspace
+Git fetch ve mesajları yenile	Git fetch and refresh messages
+GitHub Personal Access Token (ghp_…)	GitHub Personal Access Token (ghp_…)
+Token doğrudan yerel gh CLI’a aktarılır, sohbetlere veya uzak yere gönderilmez.	Token is passed straight to local gh CLI and never sent to chats or third parties.
+Ekip kanalı yükleniyor…	Loading team channel…
+Henüz ekip mesajı yok	No team messages yet
+Aynı repoya erişen ekip arkadaşınla buradan yazışabilir ve Git özetini paylaşabilirsin.	Chat here with teammates who share access to this repo and share live Git summaries.
+Ekip arkadaşına yaz…	Message your teammate…
+Git özeti paylaş	Share Git summary
+Aktif dalını ve değişen dosya özetini ekip sohbetine gönder	Post your current branch and changed-file summary to team chat
+Ekip sohbeti	Team chat
+Son Git hareketleri	Recent Git activity
+{} yerel değişiklik	{} local changes
+Farkları aç	Open diffs
+Commit geçmişi bulunamadı.	No commit history found.
+GitHub girişi tamamlandı.	GitHub login complete.
+Sandbox & Artıklar	Sandbox & Orphans
+Kural & Hata Hafızası	Rules & Error Recall
+Paket, Hız & A/B	Deps, Speed & A/B
+Kod Nakli, Rapor & Pano	Graft, Report & Clip
+Akıllı Araçlar & Sandbox	Smart Tools & Sandbox
+0 token	0 tokens
+Sandbox adı (ör. deney-ui)	Sandbox name (e.g. exp-ui)
+Sandbox oluştur	Create Sandbox
+Sandbox (Git çalışma ağacı)	Sandbox (Git worktree)
+Ayrı bir Git dalında dene. Commit’leri, bekleyen ve yeni dosyaları ana projeye aktarmadan önce incele.	Experiment on a separate Git branch. Review commits, pending changes and new files before applying them.
+Farkı incele	Review diff
+Commit edilen {} · Bekleyen {} · Yeni {}	Committed {} · Pending {} · New {}
+Yalnızca temiz çalışma ağacı kaldırılır. Commit’ler kurtarma için dalda kalır.	Only a clean worktree can be removed. Commits stay on the branch for recovery.
+Çalışma ağacını kaldır	Remove worktree
+Kural seçili dosyalarda zaten var.	The selected files already contain this rule.
+Kuralı incele	Review rule
+Paket yöneticisi, test komutu ve çalışma dizini	Package manager, test command and working directory
+Kuralları karşılaştır	Compare rules
+Karşılaştırmak için en az iki talimat dosyası gerekiyor.	At least two instruction files are needed to compare rules.
+Açıkça belirtilen ayarlarda fark bulunamadı.	No differences found in explicit settings.
+Paket yöneticisi farkı	Package manager mismatch
+Test komutu farkı	Test command mismatch
+Çalışma dizini farkı	Working directory mismatch
+Takip edilmeyen bu dosya kalıcı olarak silinecek.	This untracked file will be permanently deleted.
+Dosyayı sil	Delete file
+Önizleme hazırlanıyor…	Preparing preview…
+Proje değişti veya yazma izni kapalı.	The project changed or write access is disabled.
+Proje veya yazma izni değişti. Yeniden incele.	Project or write access changed. Review again.
+Güvenli önizleme için uzak Huddlemux sürümünü güncelle.	Update Huddlemux on the remote computer for secure previews.
+{changed} değişiklik	{changed} changes
+Diff	Diff
+Ana projeye uygula	Apply to main project
+Artık & geçici dosya avcısı	Orphan & temp file detector
+Tara	Scan
+Takip edilmeyen artık veya boş geçici dosya bulunamadı.	No untracked leftover or empty temp files found.
+Tümü (AGENTS + CLAUDE + GEMINI)	All (AGENTS + CLAUDE + GEMINI)
+AGENTS.md (Codex/Ortak)	AGENTS.md (Codex/Shared)
+Örn: Her zaman pnpm kullan, asla unwrap yazma	e.g. Always use pnpm, never write unwrap
+Düzeltmeden Kural Çıkarıcı (CLAUDE.md / AGENTS.md / GEMINI.md)	Mistake-to-Rule Catcher (CLAUDE.md / AGENTS.md / GEMINI.md)
+Seçili dosyalara eklenecek satırları kaydetmeden önce incele.	Review the lines that will be added to the selected files before saving.
+Kuralı ekle	Add rule
+Kural eklendi: {}	Rule added: {}
+Hata metni veya kodu ara (ör. E0308, TypeError)	Search error text or code (e.g. E0308, TypeError)
+Çözüm özeti kaydet (isteğe bağlı)	Save fix summary (optional)
+Yerel Hata Parmak İzi Hafızası	Local Error Fingerprint Recall
+Daha önce çözdüğün hataları 0 tokenla anında hatırlar.	Instantly recalls fixes from past errors with 0 tokens.
+Çözümü kaydet	Save fix
+Paket & Tedarik Zinciri Diff Kalkanı	Dependency & Supply-Chain Diff Guard
+Diff tara	Scan diff
+Bağımlılık dosyalarında yeni eklenen veya riskli paket yok.	No newly added or risky packages in dependency diffs.
+Derleme & Test Hız Takibi	Build & Test Speed Tracker
+Henüz doğrulama/derleme ölçümü kaydedilmedi.	No build/verify timings recorded yet.
+Komut A (ör. cargo test --lib foo)	Command A (e.g. cargo test --lib foo)
+Komut B (ör. cargo test --lib bar)	Command B (e.g. cargo test --lib bar)
+Yerel A/B Hız & Çıktı Arenası	Local A/B Speed & Output Arena
+İki komutu aynı ortamda yarıştırır, ortalama süre (ms) ve çıktı farkını ölçer.	Benchmarks two commands side-by-side and compares average duration (ms) and output.
+Yarıştır (3 tur)	Benchmark (3 runs)
+Çıktılar aynı	Outputs match
+Çıktılar farklı	Outputs differ
+Tam dosya veya klasör yolu (yerel ya da SSH)	Full file or folder path (local or SSH)
+Çapraz Proje Kod Nakli	Cross-Repo Reference Graft
+Başka bir projedeki dosya/klasör özetini salt-okunur çekip sohbet kutusuna ekler.	Reads a compact read-only excerpt from another project and inserts it into the chat box.
+Sohbete ekle	Insert into chat
+Günlük Rapor / Changelog	Standup / Changelog
+Son 24 sa	Last 24h
+Günlük rapor panoya kopyalandı.	Standup report copied to clipboard.
+SSH Pano Işınlayıcı	SSH Clipboard Beam
+Windows panonu doğrudan uzak Mac/Linux sistem panosuna (pbcopy/xclip) gönder veya tersini çek.	Push your local clipboard straight to the remote Mac/Linux OS clipboard (pbcopy/xclip) or pull it back.
+Uzak panoya gönder	Push to remote clipboard
+Uzak panodan çek	Pull from remote clipboard
+Uzak pano bu bilgisayara çekildi.	Remote clipboard pulled to this computer.
+Pano uzak bilgisayara ışınlandı.	Clipboard beamed to remote computer.
+Önizleme: {}	Preview: {}
+Sandbox güncellendi.	Sandbox updated.
+Temizlendi.	Cleaned.
+Sandbox & Akıllı Araçlar	Sandbox & Smart Tools
+İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano (/sandbox)	Isolated Sandbox, Error Recall, Rule Catcher, Dep Guard, A/B Arena, Standup & SSH Clipboard (/sandbox)
+İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano	Isolated Sandbox, Error Recall, Rule Catcher, Dep Guard, A/B Arena, Standup & SSH Clipboard
+Geçersiz istek.	Invalid request.
+Tıklayarak bu tura git	Click to jump to this turn
+%{cache_pct:.0} önbellek	{cache_pct:.0}% cached
+Yük {}	Load {}
+RAM %{ram}	RAM {ram}%
+Disk {gb} GB boş	Disk {gb} GB free
+Disk alanı kritik (3 GB altı)	Disk space critical (under 3 GB)
+Disk alanı düşük (10 GB altı)	Disk space low (under 10 GB)
+RAM kullanımı kritik (%95 üstü)	RAM usage critical (over 95%)
+RAM kullanımı yüksek (%85 üstü)	RAM usage high (over 85%)
+Ekip sohbetini aç	Open team chat
+Deney alanlarını aç	Open sandboxes
+Akıllı araçları aç	Open smart tools
+Çalışma raporunu aç	Open work report
+Kotaları otomatik yenile	Refresh quotas automatically
+Kota sorguları arka planda asistanları kısa süreli başlatabilir. Kapalıyken Kullanım sayfasından elle yenileyebilirsin.	Quota checks may briefly start assistants in the background. Turn this off to refresh manually from Usage.
+Boştaki asistanların belleğini boşalt	Free memory used by idle assistants
+10 dakika kullanılmayan ve sürdürülebilen yerel oturumları beklemeye alır. Çalışan görevler ve açık sohbetler korunur.	Pause resumable local sessions after 10 idle minutes. Running tasks and open chats are kept.
+Seçenekleri yenile	Refresh options
+Otonom gece modu (Sprint)	Autonomous night mode (Sprint)
+Hedef proje veya yazma izni kullanılamıyor.	Target project or write permission unavailable.
+Sohbet kapandı veya hedef değişti.	Chat closed or target changed.
+Asistan adımı tamamlamadı.	The assistant did not complete this step.
+Doğrulama başarısız.	Verification failed.
+Sohbet gönderime hazır değil. Ana sohbeti kontrol et.	Chat is not ready to send. Check the main chat.
+Komutları ana sohbette çalıştır.	Run commands in the main chat.
+Olası gizli bilgi bulundu. Mesajı gözden geçir.	Potential secret found. Review the message.
+Mesaj gönderilemedi. Ana sohbeti kontrol et.	Could not send. Check the main chat.
+Proje erişimi hazır	Project access ready
+Adım başına en fazla {retries} ek deneme. Ajan çağrıları token kullanır.	Up to {retries} retries per step. Agent calls use tokens.
+Bu projenin her yanıtından sonra doğrula. Otomatik tekrarlar token kullanır.	Verify after each reply in this project. Automatic retries use tokens.
+Konsey yanıtları henüz tamamlanmadı.	Council replies are incomplete.
+Seçim 96 KiB sınırını aşıyor. Daha az mesaj seç.	Selection exceeds the 96 KiB limit. Select fewer messages.
+Taslak hazır. Göndermeden önce gözden geçir.	Draft ready. Review it before sending.
+Yalnızca yüklenen metinler ve karakter sayıları gösterilir. Seçim yeni sohbette taslak olarak açılır.	Only loaded text and character counts are shown. The selection opens as a draft in a new chat.
+Taslak oluştur ({kept_count})	Create draft ({kept_count})
+GitHub deposu bağlı değil	No GitHub repository connected
+GitHub kanalı çevrimdışı	GitHub channel offline
+Yeni GitHub Issue	New GitHub Issue
+Mesajları yenile	Refresh messages
+Salt okunur. Göndermek için SSH yazma iznini aç.	Read-only. Allow writing on this SSH connection to send messages.
+GitHub’a erişilemiyor. SSH makinesinde gh auth login ile giriş yapıp yenile.	GitHub is unavailable. Run gh auth login on the SSH host and refresh.
+GitHub’a erişilemiyor. Yerel kayıt gösteriliyor.	GitHub is unavailable. Showing local notes.
+Anahtar bu bilgisayarda GitHub CLI ile oturum açmak için kullanılır.	The token signs you in to GitHub CLI on this computer.
+Mesaj göndermek için uzak Huddlemux sürümünü güncelle.	Update Huddlemux on the remote host to send messages.
+Herkese açık GitHub Issue. Mesajları ve ekleri herkes görebilir.	Public GitHub Issue. Anyone can see messages and attachments.
+Dahili GitHub Issue. Kuruluştaki depo okuyucuları görebilir.	Internal GitHub Issue. Readers in your organization can see these comments.
+Özel GitHub Issue. Depoya okuma erişimi olan herkes görebilir.	Private GitHub Issue. Anyone with read access to the repository can see these comments.
+Bu SSH hesabının proje dosyasına kaydedilir. GitHub’a gönderilmez.	Saved in this SSH account’s project log. Nothing goes to GitHub.
+Yalnızca bu bilgisayardaki proje kaydına yazılır. GitHub’a gönderilmez.	Saved in this computer’s project log. Nothing goes to GitHub.
+Gönderim doğrulanamadı. Mesajları yenile.	Could not confirm delivery. Refresh messages.
+Ekip bilgileri okunamadı.	Could not read team information.
+Ekip mesajı en fazla 2000 karakter olabilir.	Team messages are limited to 2000 characters.
+GitHub Issue yorumu yaz…	Write a GitHub Issue comment…
+Projeye not yaz…	Write a project note…
+Önizle	Preview
+Git durumumu paylaştım	Shared my Git status
+Gönderince yeni bir GitHub Issue açılır.	Sending will open a new GitHub Issue.
+GitHub’da paylaş	Post on GitHub
+Proje notları	Project notes
+Salt okunur bağlantıda bu işlem yapılamaz.	This action requires write access.
+GitHub girişi yalnızca yerel bilgisayarda yapılabilir.	Sign in to GitHub on the local machine only.
+Göndermeden önce Huddlemux uygulamasını güncelle.	Update Huddlemux before sending.
+Kanal, hesap veya Git özeti değişti. Yenileyip yeniden kontrol et.	The channel, account or Git summary changed. Refresh and review it.
+GitHub hesabı doğrulanamadı.	Could not verify the GitHub account.
+GitHub girişi başarısız oldu. Anahtarı ve gh kurulumunu kontrol et.	Sign-in failed. Check your token and GitHub CLI installation.
+GitHub girişi tamamlandı (@{user}).	Signed in to GitHub (@{user}).
+Sohbet kapandı.	Chat closed.
+Aşağıdaki görev için asistanların bağımsız yanıtlarını incele, çelişkileri ayıkla ve en güvenli nihai çözümü tek raporda birleştir:\n\nGörev: {}\n	Review the independent answers from the assistants below, resolve conflicts, and merge the safest final solution into one report:\n\nTask: {}\n
+Araç adı veya komut ara…	Search tools or commands…
+Ajan çağrısı	Agent call
+Eşleşen araç bulunamadı.	No matching tools.
+Bu turun mesajı kesin olarak eşleştirilemedi.	Could not identify this turn’s message reliably.
+Tahmini 5 dakikalık önbellek süresi. Gerçek süre ve tasarruf sağlayıcıya göre değişir.	Estimated five-minute cache window. Actual duration and savings depend on the provider.
+Son {} / {} tur	Last {} of {} turns
+Girdinin önbellekten okunan payı · {} okuma · {} yazma	Input read from cache · {} read · {} written
+İzleme durdu	Monitoring stopped
+Yeniden deneniyor	Retrying
+İzleme kapalı	Monitoring off
+Yeni mesajlar alındı	New messages received
+Canlı izleme	Live updates
+Güncellemeler bekleniyor	Waiting for updates
+Önbellek doğrulanıyor	Checking cached messages
+Yanıt alınıyor	Receiving reply
+Çaba seçenekleri bekleniyor…	Waiting for effort options…
+Asistan bu model için çaba düzeyi bildirmedi.	The assistant reported no effort levels for this model.
+dk	min
+sn	s
+Yeni sürümde son satır sonu yok	No final newline in new version
+Eski sürümde son satır sonu yok	No final newline in old version
+Dosya sonunda satır sonu yok	No newline at end of file
+Çalışan yanıta ilet ({keys})	Steer the running answer ({keys})
+Kabul bekleniyor · {seconds} sn	Awaiting receipt · {seconds} s
+Bu tura iletilecek	Next for this turn
+Yanıt bitince gönder	Send after the turn
+Asistanın mesajı kabul etmesi bekleniyor…	Waiting for the assistant to accept the message…
+Asistan mesajı aldı. Çalışan işlem devam edebilir.	Message received. The current operation may continue.
+Elle	Manual
+Sayfada	On Usage
+Arka planda	Background
+1 dk	1 min
+5 dk	5 min
+10 dk	10 min
+Kota yenileme	Quota refresh
+“Sayfada” yalnızca Kullanım sayfasında, “Arka planda” açılışta da sorgular. Sohbetten gelen kota bilgisi her zaman gösterilir.	“On Usage” checks only on the Usage page. “Background” also checks at startup. Chat quota updates always apply.
+Bellek tasarrufu	Memory saver
+Sürdürülebilen yerel oturumları boşta kaldığında kapatır. Dinlemedeki Claude açık kalır. Sonraki mesaj birkaç saniye gecikebilir.	Stop resumable local sessions when idle. Claude stays open while listening. The next message may take a few seconds longer.
+Boştaki asistanlar	Idle assistants
+Şimdi kapat	Stop now
+Boşta ve güvenle kapatılabilecek yerel asistan yok.	No idle local assistants can be stopped safely.
+Bir yerel asistan boşta. Sohbetin ve taslağın korunur.	One local assistant is idle. Your chat and draft are kept.
+{count} yerel asistan boşta. Sohbetler ve taslaklar korunur.	{count} local assistants are idle. Chats and drafts are kept.
+Kapatılabilecek boşta asistan yok.	There are no idle assistants to stop.
+Bir asistan kapatılıyor. Sohbet açık kalacak.	Stopping one assistant. The chat will stay open.
+{count} asistan kapatılıyor. Sohbetler açık kalacak.	Stopping {count} assistants. Chats will stay open.
+Düzenlenen mesaja eklemek için bırak	Drop to add to the message being edited
+Sıradaki mesaj komuta dönüştürülemez.	A queued message cannot be changed into a command.
+Uzak sıra değişti. Eşleşmeyen mesaj ve ekleri taslağa döndü. Göndermeden önce kontrol et.	The remote queue changed. The unmatched message and its attachments are back in the draft. Check before sending.
+Dosya ekle…	Add file…
+Taslakta yer yok. Taslağı boşaltıp sohbeti yeniden açınca kalan mesaj ve ekleri kurtarabilirsin.	The draft is full. Clear it and reopen the chat to recover the remaining messages and attachments.
+Bekleme sözcükleri	Waiting words
+Mesaj kutusunun üstünde değişir. Gerçek durumu görmek için sözcüğün üzerine gel veya Klasik’i seç.	Rotates above the message box. Hover over the word or choose Classic to see the actual status.
+Karışık	Mixed
+Uydurma	Nonsense
+Klasik	Classic

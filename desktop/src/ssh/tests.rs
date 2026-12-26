@@ -3,6 +3,8 @@
 use super::*;
 use crate::{app::Menu, testing::Window};
 
+mod steer;
+
 fn app() -> App {
     let mut a = App::new().0;
     a.ssh_saved();

@@ -58,6 +58,9 @@ impl Want {
 #[derive(Default)]
 pub(super) struct Others {
     pub rows: Vec<Row>,
+    /// Index into the current snapshot. Marks may change in place between snapshots.
+    by_key: HashMap<String, usize>,
+    cache: crate::fast_cache::ChatCache,
     /// When they were told, by the clock of this computer.
     pub at: i64,
     /// The answers that were seen, or were there before anybody looked.
@@ -105,7 +108,15 @@ impl Others {
     }
     /// Takes what was told. A chat with a tab says itself what is new in it.
     fn hear(&mut self, v: &Value, open: impl Fn(&Want) -> bool) {
-        self.rows = read(v);
+        let rows = read(v);
+        if self.rows != rows {
+            self.by_key.clear();
+            for (index, row) in rows.iter().enumerate() {
+                let key = crate::notes::key_of(row.chat.conn, &row.chat.session);
+                self.by_key.entry(key).or_insert(index);
+            }
+            self.rows = rows;
+        }
         self.more = v["more"] == true;
         let first = self.at == 0;
         self.at = time::now();
@@ -287,8 +298,8 @@ impl App {
     }
     fn told(&self, key: &str) -> Option<&Row> {
         let (id, own) = key.rsplit_once('/')?;
-        let mut rows = self.ssh.chats.of.get(id)?.rows.iter();
-        rows.find(|r| crate::notes::key_of(r.chat.conn, &r.chat.session) == own)
+        let host = self.ssh.chats.of.get(id)?;
+        host.rows.get(*host.by_key.get(own)?)
     }
     /// The chat stands on top of its list. A pin on another computer is one here as well.
     pub(crate) fn pinned(&self, key: &str) -> bool {
@@ -423,12 +434,12 @@ impl App {
                 others.heard = n;
                 others.failed = answer.is_err();
                 if let Ok(v) = answer {
-                    crate::fast_cache::save_ssh_chats(id.clone(), v.clone());
                     let tabs = &self.tabs;
                     others.hear(&v, |chat| {
                         let space = format!("{id}#{}", chat.project);
                         tabs.iter().any(|t| chat.is(t, &space))
-                    })
+                    });
+                    others.cache.save(id, n, v);
                 }
                 if self.palette_open() {
                     self.look_again()

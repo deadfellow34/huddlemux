@@ -1,6 +1,6 @@
 [package]
 name = "huddlemux-desktop"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -114,13 +114,14 @@ incremental = false
 
 [profile.release]
 debug = 0
+lto = "thin"
 strip = true
 
 [features]
-default = ["web-colors"]
+default = ["web-colors", "inter"]
 # Blend glyph and colour edges in gamma space, as iced does by default.
 # Without it (`--no-default-features`) wgpu blends in linear space.
 web-colors = ["iced/web-colors"]
-# Embed Inter for the HUDDLEMUX_FONT=inter candidate. Run scripts/fetch_inter.py first.
+# Embed the bundled Inter fonts for the interface and installer.
 inter = []
 visual-test = ["dep:png"]

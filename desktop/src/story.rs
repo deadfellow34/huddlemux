@@ -7,9 +7,11 @@ use crate::{
 };
 use huddlemux_core::{agents::Agent, archive::story::Part};
 use iced::widget::markdown;
-use std::time::Instant;
+use std::{cell::OnceCell, time::Instant};
 
 mod aide;
+#[cfg(test)]
+mod bench;
 mod crew;
 mod deed;
 mod fold;
@@ -53,14 +55,49 @@ pub struct Piece {
     start: usize,
     /// Its text, unless it is a part of the answer.
     pub text: String,
-    pub content: markdown::Content,
+    /// Exclusive end in Doc::raw for an answer. All other kinds own their text.
+    end: usize,
+    /// A hidden message normally needs only its original bytes. Parse and
+    /// keep Markdown on first display, search, or code access.
+    content: OnceCell<Box<Rendered>>,
+}
+struct Rendered {
+    body: markdown::Content,
+    paths: Option<crate::paths::State>,
+}
+impl Rendered {
+    fn extend(&mut self, before: &str, more: &str) {
+        if !more.is_empty() {
+            let paths = self
+                .paths
+                .get_or_insert_with(|| crate::paths::State::after(before));
+            self.body.push_str(&paths.push(more));
+        }
+    }
 }
 impl Piece {
-    pub fn answer(content: markdown::Content) -> Self {
+    pub fn answer(end: usize) -> Self {
         Self {
-            content,
+            end,
             ..Self::new(Kind::Answer, 0, 0)
         }
+    }
+    fn source<'a>(&'a self, raw: &'a str) -> &'a str {
+        if self.kind == Kind::Answer {
+            &raw[self.start..self.end]
+        } else {
+            &self.text
+        }
+    }
+    pub(crate) fn items(&self, raw: &str) -> &[markdown::Item] {
+        self.content
+            .get_or_init(|| {
+                let source = self.source(raw);
+                let body = markdown::Content::parse(&kept("", source));
+                Box::new(Rendered { body, paths: None })
+            })
+            .body
+            .items()
     }
     fn new(kind: Kind, after: usize, start: usize) -> Self {
         Self {
@@ -68,21 +105,23 @@ impl Piece {
             after,
             start,
             text: String::new(),
-            content: markdown::Content::new(),
+            end: start,
+            content: OnceCell::new(),
         }
     }
     fn write(&mut self, more: &str) {
-        self.content.push_str(&kept(&self.text, more));
+        if let Some(rendered) = self.content.get_mut() {
+            rendered.extend(&self.text, more);
+        }
         self.text.push_str(more)
     }
     /// Takes over a newer version of the whole text.
     fn set(&mut self, text: &str) {
         if let Some(more) = text.strip_prefix(&self.text) {
-            let more = more.to_owned();
-            self.write(&more)
+            self.write(more)
         } else {
             self.text = text.to_owned();
-            self.content = markdown::Content::parse(&kept("", text))
+            self.content.take();
         }
     }
 }
@@ -118,6 +157,8 @@ impl Doc {
         let seam = match last {
             None => Some(0),
             Some(i) if self.newest(i) => None,
+            // A live user message is a hard boundary, even within a paragraph.
+            Some(i) if self.pieces[i + 1..].iter().any(|p| p.kind == Kind::Word) => Some(0),
             Some(i) => seam(&self.raw[self.pieces[i].start..], chunk),
         };
         let (old, new) = match seam {
@@ -126,15 +167,19 @@ impl Doc {
         };
         if let Some(i) = last {
             let piece = &mut self.pieces[i];
-            let more = kept(&self.raw[piece.start..], old);
-            piece.content.push_str(&more)
+            if !old.is_empty()
+                && let Some(rendered) = piece.content.get_mut()
+            {
+                rendered.extend(&self.raw[piece.start..], old);
+            }
+            piece.end += old.len();
         }
         self.raw.push_str(old);
         if !new.is_empty() {
             let start = self.raw.len();
             self.raw.push_str(new);
             let piece = self.open(Kind::Answer, start);
-            piece.content.push_str(&kept("", new))
+            piece.end += new.len();
         }
     }
     /// What a log tells next of the turn. A step that is new began at `at`.
@@ -191,7 +236,12 @@ impl Doc {
     /// More of a remark. An empty text starts the next one.
     pub fn remark(&mut self, text: &str) {
         match self.last(Kind::Remark) {
-            Some(i) if !text.is_empty() => self.pieces[i].write(text),
+            Some(i)
+                if !text.is_empty()
+                    && !self.pieces[i + 1..].iter().any(|p| p.kind == Kind::Word) =>
+            {
+                self.pieces[i].write(text)
+            }
             _ => self.open(Kind::Remark, 0).write(text),
         }
     }
@@ -252,8 +302,12 @@ impl Doc {
         let Some(piece) = last.filter(|p| p.text.is_char_boundary(from)) else {
             return false;
         };
-        let text = piece.text[..from].to_owned() + more;
-        piece.set(&text);
+        if from == piece.text.len() {
+            piece.write(more);
+        } else {
+            let text = piece.text[..from].to_owned() + more;
+            piece.set(&text);
+        }
         true
     }
     /// What the user sent into the turn while it was running.
@@ -287,13 +341,8 @@ impl Doc {
     /// What is copied: with `all` everything the assistant said in the turn,
     /// else the part that stays when the work is folded.
     pub fn said(&self, all: bool) -> String {
-        let answers = || self.pieces.iter().filter(|p| p.kind == Kind::Answer);
-        let end = |start: usize| {
-            let next = answers().map(|p| p.start).find(|&s| s > start);
-            next.unwrap_or(self.raw.len())
-        };
         let text = |p: &Piece| match p.kind {
-            Kind::Answer => self.raw[p.start..end(p.start)].trim().to_owned(),
+            Kind::Answer => p.source(&self.raw).trim().to_owned(),
             Kind::Remark if all => p.text.trim().to_owned(),
             Kind::Proposal => p.text.trim().to_owned(),
             _ => String::new(),
@@ -311,20 +360,13 @@ impl Doc {
     /// The table with this number, counted as the code is.
     pub(crate) fn table(&self, number: usize) -> Option<Vec<Vec<String>>> {
         let piece = self.pieces.get(number / BLOCKS)?;
-        let text = match piece.kind {
-            Kind::Answer => {
-                let answers = self.pieces.iter().filter(|p| p.kind == Kind::Answer);
-                let next = answers.map(|p| p.start).find(|&s| s > piece.start);
-                self.raw.get(piece.start..next.unwrap_or(self.raw.len()))?
-            }
-            _ => &piece.text,
-        };
+        let text = piece.source(&self.raw);
         crate::sheets::tables(text).into_iter().nth(number % BLOCKS)
     }
     /// The code block with this number (first_block), and its language.
     pub(crate) fn code(&self, number: usize) -> Option<(Option<&str>, &str)> {
         let piece = self.pieces.get(number / BLOCKS)?;
-        crate::prose::block(piece.content.items(), number % BLOCKS)
+        crate::prose::block(piece.items(&self.raw), number % BLOCKS)
     }
 }
 
@@ -342,6 +384,9 @@ impl Tab {
 /// the paragraph. None when no paragraph ends in it. A blank line in fenced
 /// code ends nothing.
 fn seam(open: &str, chunk: &str) -> Option<usize> {
+    if !chunk.contains('\n') && !open.ends_with('\n') {
+        return None;
+    }
     let text = [open, chunk].concat();
     let mut fence: Option<(char, usize)> = None;
     let mut at = 0;

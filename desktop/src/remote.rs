@@ -1,7 +1,7 @@
 //! Independent of the local composer and its command router. Only the wire
 //! protocol can address the remote project. No local jobs use peer-supplied paths.
 use crate::{
-    app::{App, Doc, Msg, Prepared, blocking},
+    app::{App, Doc, Msg, blocking},
     platform,
 };
 use huddlemux_core::remote::{Client, DENIED, Host, Reply, Request, Session, endpoint};
@@ -21,7 +21,26 @@ const PAUSE: Duration = Duration::from_millis(300);
 /// The fields of the form for a code.
 const ADDRESS: &str = "remote-address";
 const CODE: &str = "remote-code";
-type ResultData = Result<Arc<Mutex<(Reply, Vec<Prepared>)>>, String>;
+type PageData = Arc<Mutex<(Reply, Vec<Doc>)>>;
+type ResultData = Result<PageData, String>;
+
+/// This shared view lays out the entire page at once. Prepare its replies on
+/// the client worker, leaving plain user bubbles and folded recaps unparsed.
+fn prepare(mut reply: Reply) -> PageData {
+    let docs = std::mem::take(&mut reply.messages)
+        .into_iter()
+        .map(|message| {
+            let d = Doc::from_message(message);
+            if !d.user {
+                for p in &d.pieces {
+                    let _ = p.items(&d.raw);
+                }
+            }
+            d
+        })
+        .collect();
+    Arc::new(Mutex::new((reply, docs)))
+}
 /// A synchronous exchange on a background worker. The transport owns
 /// authentication, framing and deadlines. Session extensions stay SSH-only.
 pub(crate) trait Channel {
@@ -168,14 +187,7 @@ impl Remote {
         let seq = self.seq;
         let req = request.clone();
         blocking(
-            move || {
-                let mut r = peer.exchange(req)?;
-                let messages = std::mem::take(&mut r.messages)
-                    .into_iter()
-                    .map(Prepared::new)
-                    .collect();
-                Ok(Arc::new(Mutex::new((r, messages))))
-            },
+            move || peer.exchange(req).map(prepare),
             move |r| Msg::Peer(Ui::Arrived(seq, request.clone(), r)),
         )
     }
@@ -195,10 +207,9 @@ impl Remote {
             }
             return Task::none();
         };
-        let (reply, messages) = std::mem::take(&mut *data.lock().expect("reply"));
+        let (reply, mut docs) = std::mem::take(&mut *data.lock().expect("reply"));
         self.notice = reply.notice;
         self.writable = reply.writable;
-        let mut docs: Vec<_> = messages.into_iter().map(Doc::from_prepared).collect();
         match req {
             Request::List(_) => {
                 self.online = true;
@@ -427,7 +438,7 @@ mod tests {
             )));
     }
     fn data(reply: Reply) -> ResultData {
-        Ok(Arc::new(Mutex::new((reply, vec![]))))
+        Ok(prepare(reply))
     }
     #[test]
     fn the_list_is_asked_for_after_the_last_key() {

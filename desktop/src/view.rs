@@ -189,7 +189,9 @@ impl App {
         let probe = self.graphics.backend.is_none();
         let mut layers = stack![crate::layer::background(base.into(), modal, probe)];
         if self.settings_open() {
-            return layers.push(self.settings_shell(c)).into();
+            // Tool dialogs share the settings launcher and must be the top layer.
+            let settings = layers.push(self.settings_shell(c));
+            return settings.push(self.extra_window(c)).into();
         }
         if tab.approval.is_some() && tab.pending.is_empty() {
             return layers.push(self.approval(c)).into();

@@ -16,6 +16,7 @@ mod figures;
 mod table;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waiting;
 
 use table::Table;
 
@@ -75,6 +76,9 @@ thread_local! {
 
 /// From now on the window speaks this one.
 pub fn choose(language: Language) {
+    if CHOSEN.get() == Some(language) {
+        return;
+    }
     CHOSEN.set(Some(language));
     if !cfg!(test) {
         huddlemux_core::lang::choose(language == Language::English)

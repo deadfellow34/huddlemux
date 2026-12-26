@@ -13,48 +13,48 @@ use iced::{
 };
 use std::sync::OnceLock;
 
-/// Faces for text, the ones that come with Windows first.
+/// Faces for text: bundled crisp Inter first, then best modern Windows/macOS/Linux faces.
 const TEXT: &[&str] = &[
+    "Inter",
     "Segoe UI Variable Text",
     "Segoe UI",
     "Bahnschrift",
     "Calibri",
+    "Roboto",
+    "IBM Plex Sans",
+    "Helvetica Neue",
+    "Avenir Next",
+    "Open Sans",
+    "Noto Sans",
+    "Source Sans 3",
+    "Atkinson Hyperlegible",
     "Candara",
     "Verdana",
     "Tahoma",
     "Trebuchet MS",
     "Arial",
     "Georgia",
-    "Helvetica Neue",
-    "Avenir Next",
-    "Inter",
-    "Roboto",
-    "Open Sans",
-    "Noto Sans",
-    "IBM Plex Sans",
-    "Source Sans 3",
-    "Atkinson Hyperlegible",
     "Ubuntu",
     "DejaVu Sans",
 ];
-/// Faces in which all letters are as wide as each other.
+/// Faces in which all letters are as wide as each other: crispest coding faces first.
 const CODE: &[&str] = &[
-    "Consolas",
-    "Cascadia Mono",
-    "Cascadia Code",
-    "Courier New",
-    "Lucida Console",
-    "Menlo",
-    "Monaco",
     "JetBrains Mono",
+    "Cascadia Code",
+    "Cascadia Mono",
     "Fira Code",
-    "Fira Mono",
-    "Source Code Pro",
+    "Consolas",
+    "Menlo",
     "IBM Plex Mono",
+    "Source Code Pro",
+    "Fira Mono",
+    "Monaco",
     "Ubuntu Mono",
     "Noto Sans Mono",
     "DejaVu Sans Mono",
     "Hack",
+    "Courier New",
+    "Lucida Console",
 ];
 /// What Turkish has besides the letters of every face.
 const LETTERS: &str = "çğıöşüÇĞİÖŞÜ";
@@ -67,10 +67,13 @@ pub struct Offer {
 pub fn offer() -> &'static Offer {
     static OFFER: OnceLock<Offer> = OnceLock::new();
     OFFER.get_or_init(|| match font_system().write() {
-        Ok(mut fs) => Offer {
-            text: usable(fs.raw().db(), TEXT),
-            code: usable(fs.raw().db(), CODE),
-        },
+        Ok(mut fs) => {
+            super::ensure_inter(fs.raw().db_mut());
+            Offer {
+                text: usable(fs.raw().db(), TEXT),
+                code: usable(fs.raw().db(), CODE),
+            }
+        }
         Err(_) => Offer {
             text: Vec::new(),
             code: Vec::new(),

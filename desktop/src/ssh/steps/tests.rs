@@ -226,6 +226,7 @@ fn what_was_read_before_is_read_again_when_more_is_to_be_seen() {
     host.says(news("runs", &[said(true, "Süren")]));
     pulse(&mut a);
     host.asked();
+    a.tab().ssh.as_mut().unwrap().cached_stamp = "123:456".into();
     // The user reads the second answer, and a terminal works on the chat.
     a.tab().viewport = 10.;
     let _ = a.tab().stand_at(3);
@@ -251,7 +252,14 @@ fn what_was_read_before_is_read_again_when_more_is_to_be_seen() {
     ));
     host.says(earlier(&[turn(1, "uzun"), turn(2, "uzun")].concat(), ""));
     pulse(&mut a);
-    assert_eq!(asks(&host, "read"), ["full", "full"]);
+    let requests = host.asked();
+    let reads: Vec<_> = requests.iter().filter(|v| v["op"] == "read").collect();
+    assert_eq!(reads.len(), 2);
+    assert!(
+        reads
+            .iter()
+            .all(|req| req["steps"] == "full" && req.get("stamp").is_none())
+    );
     let t = a.current();
     assert_eq!(t.docs.len(), 8);
     assert!([1, 3, 5, 7].iter().all(|&i| steps(&a, i)[0].1 == "uzun"));

@@ -189,7 +189,7 @@ impl App {
         let cache_row = setting(
             "Hızlı sohbet önbelleği",
             format!(
-                "SSH sohbet listesi ve son açılan sohbetler sıkıştırılmış saklanır (en fazla 25 MB). Şu an: {size}"
+                "SSH listesi ve son sayfalar bu cihazda saklanır. Sayfalar en fazla 50 sohbet ve 25 MiB tutar. Toplam {size}"
             ),
             row![backup, clear].spacing(8),
             c,

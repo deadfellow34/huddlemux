@@ -12,6 +12,16 @@ use std::{
     env,
     path::{MAIN_SEPARATOR, Path, PathBuf},
 };
+/// When external quota checks may start a provider process. Native quota
+/// events from an existing conversation are always used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuotaMode {
+    Manual,
+    #[default]
+    Usage,
+    Background,
+}
+
 #[derive(Clone, Debug)]
 pub struct Prefs {
     /// The panel stands beside the chat, until somebody closes it.
@@ -33,6 +43,7 @@ pub struct Prefs {
     pub steps: bool,
     /// Message clocks, day headings and turn lengths in the chat.
     pub clock: bool,
+    pub waiting_words: crate::lang::waiting::Style,
     pub detail: Detail,
     pub dir: PathBuf,
     pub theme: u8,
@@ -56,6 +67,9 @@ pub struct Prefs {
     pub quota_warn_at: u8,
     /// Check for new Huddlemux releases automatically on startup.
     pub auto_update: bool,
+    pub quota_mode: QuotaMode,
+    /// Zero keeps the worker until the user releases it or closes the tab.
+    pub idle_minutes: u8,
     pub left: f32,
     pub right: f32,
     /// Width of the panel when it shows lines; 0 until somebody draws it.
@@ -79,6 +93,8 @@ pub struct Prefs {
     pub folded: Vec<PathBuf>,
     /// Folders of the user that are closed there.
     pub closed: Vec<String>,
+    /// Collapsed sections in the right details sidebar (e.g. "hotspots", "tools").
+    pub details_folded: Vec<String>,
     /// The id of the editor that opens projects; empty for the first one.
     pub editor: String,
     /// What reaches the notifications of the system.
@@ -137,6 +153,7 @@ impl Default for Prefs {
             collapse: true,
             steps: true,
             clock: true,
+            waiting_words: Default::default(),
             motion: true,
             awake: true,
             enter: true,
@@ -158,6 +175,8 @@ impl Default for Prefs {
             bypass_policy: 0,
             quota_warn_at: 85,
             auto_update: true,
+            quota_mode: QuotaMode::Usage,
+            idle_minutes: 1,
             left: 256.,
             right: 340.,
             beside: 0.,
@@ -172,6 +191,7 @@ impl Default for Prefs {
             accent: 0,
             folded: Vec::new(),
             closed: Vec::new(),
+            details_folded: Vec::new(),
             editor: String::new(),
             alerts: Level::default(),
             resume: true,
@@ -184,9 +204,31 @@ impl Default for Prefs {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    static IN_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep UI fixtures independent even if the runner supplies a shared writable home.
+/// File tests call store_in directly with their own directories.
+#[cfg(test)]
+pub(crate) fn memory_profile() -> impl Drop {
+    struct Scope(bool);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            IN_MEMORY.set(self.0);
+        }
+    }
+    Scope(IN_MEMORY.replace(true))
+}
+
 /// Whether this run may write into the home folder of Ortak. A test would write
 /// over the settings of whoever runs it, unless it was given a home of its own.
 pub fn keeps() -> bool {
+    #[cfg(test)]
+    if IN_MEMORY.get() {
+        return false;
+    }
     !cfg!(test)
         || std::env::var_os("HUDDLEMUX_HOME").is_some()
         || std::env::var_os("ORTAK_HOME").is_some()
@@ -235,6 +277,21 @@ impl Prefs {
                 85
             };
             p.warn_low = p.quota_warn_at > 0;
+            p.quota_mode = if v["auto_quota"].exists() && !v["auto_quota"].yes() {
+                QuotaMode::Manual
+            } else if v["background_quota"].yes() {
+                QuotaMode::Background
+            } else {
+                QuotaMode::Usage
+            };
+            p.idle_minutes = if v["release_idle"].exists() && !v["release_idle"].yes() {
+                0
+            } else {
+                v["idle_minutes"]
+                    .number::<u8>()
+                    .filter(|n| matches!(n, 0 | 1 | 5 | 10))
+                    .unwrap_or(1)
+            };
             p.auto_update = !v["auto_update"].exists() || v["auto_update"].yes();
             p.cap = crate::cap::Cap::read(&v["cap"]);
             p.subagents = !v["subagents"].exists() || v["subagents"].yes();
@@ -251,6 +308,7 @@ impl Prefs {
             p.collapse = !v["collapse"].exists() || v["collapse"].yes();
             p.steps = !v["steps"].exists() || v["steps"].yes();
             p.clock = !v["clock"].exists() || v["clock"].yes();
+            p.waiting_words = crate::lang::waiting::Style::read(v["waiting_words"].text());
             p.motion = !v["motion"].exists() || v["motion"].yes();
             p.awake = !v["awake"].exists() || v["awake"].yes();
             p.language = crate::lang::Language::read(v["language"].text());
@@ -361,6 +419,8 @@ impl Prefs {
                 .collect();
             let closed = v["closed"].items().iter().take(FOLDED);
             p.closed = closed.map(|v| v.text().into()).collect();
+            let details_folded = v["details_folded"].items().iter().take(32);
+            p.details_folded = details_folded.map(|v| v.text().into()).collect();
             p.editor = v["editor"].text().into();
             p.alerts = v["alerts"]
                 .number::<u8>()
@@ -400,7 +460,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -415,6 +475,10 @@ impl Prefs {
             self.bypass_policy,
             self.quota_warn_at,
             self.auto_update,
+            self.quota_mode != QuotaMode::Manual,
+            self.quota_mode == QuotaMode::Background,
+            self.idle_minutes != 0,
+            self.idle_minutes,
             self.left,
             self.right,
             self.beside,
@@ -437,6 +501,7 @@ impl Prefs {
             self.collapse,
             self.steps,
             self.clock,
+            quote(self.waiting_words.key()),
             self.motion,
             self.awake,
             self.enter,
@@ -462,6 +527,11 @@ impl Prefs {
                 .collect::<Vec<_>>()
                 .join(","),
             self.closed
+                .iter()
+                .map(|name| quote(name))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.details_folded
                 .iter()
                 .map(|name| quote(name))
                 .collect::<Vec<_>>()
@@ -826,6 +896,23 @@ fn under(path: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_preferences_keep_opt_out_and_round_trip() {
+        let fresh = Prefs::parse(b"{}");
+        assert_eq!(fresh.quota_mode, QuotaMode::Usage);
+        assert_eq!(fresh.idle_minutes, 1);
+        let mut prefs = Prefs::parse(br#"{"auto_quota":false,"release_idle":false}"#);
+        assert_eq!(prefs.quota_mode, QuotaMode::Manual);
+        assert_eq!(prefs.idle_minutes, 0);
+        for minutes in [0, 1, 5, 10] {
+            for mode in [QuotaMode::Manual, QuotaMode::Usage, QuotaMode::Background] {
+                prefs.idle_minutes = minutes;
+                prefs.quota_mode = mode;
+                let again = Prefs::parse(prefs.encode().as_bytes());
+                assert_eq!((again.quota_mode, again.idle_minutes), (mode, minutes));
+            }
+        }
+    }
     /// desktop.json as Ortak 0.9.2 writes it: no "clock".
     const OLD: &str = r#"{"project":"/proje","theme":2,"font":17,"left":256,"right":340,"bottom":214,"pins":["a"],"summary":true,"subagents":false,"warn_low":true,"gauges":1,"hidden_summaries":["claude"],"drawer":true,"expand":true,"collapse":false,"steps":true,"detail":"high","recent":["/proje"]}"#;
     #[test]
@@ -856,6 +943,17 @@ mod tests {
             assert!(!web_address(bad), "{bad}")
         }
     }
+    #[test]
+    fn waiting_word_preferences_round_trip() {
+        use crate::lang::waiting::Style;
+        let mut p = Prefs::parse(b"{}");
+        assert_eq!(p.waiting_words, Style::Mixed);
+        for style in Style::ALL {
+            p.waiting_words = style;
+            assert_eq!(Prefs::parse(p.encode().as_bytes()).waiting_words, style);
+        }
+    }
+
     #[test]
     fn old_desktop_json_keeps_clock_on() {
         let old = Prefs::parse(OLD.as_bytes());

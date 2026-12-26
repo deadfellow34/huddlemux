@@ -242,7 +242,12 @@ fn a_file_is_not_taken_for_another_one_of_the_same_name() {
     send(&mut a, Act::Look);
     let named = |path: &str| a.changed_file(path);
     assert_eq!(named("paket.json").as_deref(), Some("arayuz/paket.json"));
-    let root = p.dir.join("paket.json").display().to_string();
+    // Git can expand the Windows temporary directory's short name.
+    let top = p.git(&["rev-parse", "--show-toplevel"]);
+    let root = std::path::Path::new(&top)
+        .join("paket.json")
+        .display()
+        .to_string();
     assert_eq!(named(&root).as_deref(), Some("paket.json"));
 }
 #[test]

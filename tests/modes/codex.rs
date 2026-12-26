@@ -19,6 +19,41 @@ fn settings(stage: &Stage) -> Vec<[String; 3]> {
 }
 
 #[test]
+fn codex_accepts_two_directions_while_one_command_runs() {
+    let name = "codex::codex_accepts_two_directions_while_one_command_runs";
+    let answers = r#"{"initialize":[{"capabilities":{"methods":["turn/steer"]}}],"turn/steer":[{"turnId":"t1"}]}"#;
+    // The command stays silent until both requests reach the same turn.
+    let scene = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},
+        {"method":"item/started","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"build","command":"make","status":"inProgress"}}},
+        {"wait":"turn/steer"},{"wait":"turn/steer"},
+        {"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"build","command":"make","status":"completed","exitCode":0}}},
+        {"method":"item/agentMessage/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"a","delta":"Bitti"}},
+        {"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, answers, scene)) else {
+        return;
+    };
+    stage.window.directions = vec![("build", "Önce test et"), ("|", "Sonra özetle")];
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.told, ["Ready", "Accepted", "Accepted"]);
+    assert_eq!(stage.window.accepted_during, ["build", "build"]);
+    assert_eq!(stage.window.text, "||Bitti");
+    assert_eq!(stage.wire(r#""turn/start""#).len(), 1);
+    assert!(stage.wire("turn/interrupt").is_empty());
+    let requests = stage.wire(r#""turn/steer""#);
+    assert_eq!(requests.len(), 2);
+    assert_ne!(part(&requests[0], &["id"]), part(&requests[1], &["id"]));
+    for (line, text) in requests.iter().zip(["Önce test et", "Sonra özetle"]) {
+        let request = json::parse(line.as_bytes()).unwrap();
+        let params = &request["params"];
+        assert_eq!(params["threadId"].text(), "demo");
+        assert_eq!(params["expectedTurnId"].text(), "t1");
+        let input = params["input"].items();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["text"].text(), text);
+    }
+}
+
+#[test]
 fn a_mode_is_said_with_every_message_and_taken_back() {
     let name = "codex::a_mode_is_said_with_every_message_and_taken_back";
     let play = play(THREAD, "{}", DONE);

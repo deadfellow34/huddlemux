@@ -15,6 +15,13 @@ use std::{
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AcpChoice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Chat {
     pub last_diff: Option<std::sync::Arc<crate::git::opinion::Proof>>,
@@ -23,7 +30,7 @@ pub struct Chat {
     pub id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub(crate) acp_choice: (Option<String>, Option<String>),
+    pub(crate) acp_choice: AcpChoice,
     pub thinking: crate::progress::Detail,
     pub stats: Stats,
     pub context: Option<u64>,
@@ -184,12 +191,25 @@ impl Chat {
             persona: None,
         })
     }
+    /// The provider may resume a session with its defaults. Reapply only
+    /// choices that were actually offered in this session.
+    pub fn remember_acp_options(&mut self, settings: &crate::stream::Settings) {
+        let current = |list: &crate::stream::OptionList| {
+            list.items
+                .iter()
+                .find(|(id, _)| !id.is_empty() && *id == list.current)
+                .map(|(id, _)| id.clone())
+        };
+        self.acp_choice = AcpChoice {
+            model: current(&settings.model),
+            effort: current(&settings.effort),
+            mode: current(&settings.mode),
+        };
+    }
     pub fn select(&mut self, model: Option<String>, effort: Option<String>) -> Result<(), String> {
         if self.connection.profile().is_some() {
-            self.acp_choice = (
-                model.clone().filter(|m| m != "auto"),
-                effort.clone().filter(|m| m != "auto"),
-            );
+            self.acp_choice.model = model.clone().filter(|m| m != "auto");
+            self.acp_choice.effort = effort.clone().filter(|m| m != "auto");
         }
         if let Some(m) = model {
             validate(&m)?;

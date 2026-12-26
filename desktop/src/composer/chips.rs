@@ -211,7 +211,12 @@ impl App {
         }
         needs[4] = arrows * (APART + ARROW);
         let rest = 2. * super::BESIDE + PLUS + ANSWERS + 2. * BETWEEN;
-        share(width - rest - taken, needs)
+        let live = if self.live_button() {
+            super::ROUND + 6.
+        } else {
+            0.
+        };
+        share(width - rest - taken - live, needs)
     }
     /// Who answers and how hard it thinks.
     fn chips(&self, words: Words, c: Ink) -> Vec<El<'_>> {
@@ -298,7 +303,7 @@ impl App {
         let list = &t.options.effort;
         if t.chat.connection.profile().is_some() {
             let level = t.picked("effort").unwrap_or(&list.current);
-            return (!list.items.is_empty()).then(|| level.to_owned());
+            return (!list.items.is_empty() || !t.options_ready).then(|| level.to_owned());
         }
         if t.ssh.is_some() {
             let chat = t.next_chat();
@@ -370,10 +375,26 @@ impl App {
         };
         self.ending(sign, hint, send, c)
     }
-    /// Stop, then the button for what stands in the box.
+    fn live_button(&self) -> bool {
+        !self.prefs.direct && self.chat_width() >= 580. && self.current().steers_draft()
+    }
+    /// Keep Stop and Send in place when the live shortcut appears.
     fn ending(&self, sign: &str, hint: String, go: Option<Msg>, c: Ink) -> El<'_> {
+        let live = (sign == "queue" && go.is_some() && self.live_button()).then(|| {
+            let keys = self.prefs.other_keys();
+            let t = self.current();
+            let action = Msg::Queue(crate::follow::Action::SteerHere(t.id, t.turn));
+            tip(
+                round("push", false, Some(action), c),
+                format!("Çalışan yanıta ilet ({keys})"),
+                tooltip::Position::Top,
+            )
+        });
         let send = tip(round(sign, true, go, c), hint, tooltip::Position::Top);
-        row![self.stop(c), send].spacing(6).align_y(Center).into()
+        row![live, self.stop(c), send]
+            .spacing(6)
+            .align_y(Center)
+            .into()
     }
     fn stop(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();

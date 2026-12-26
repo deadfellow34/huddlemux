@@ -12,6 +12,37 @@ use iced::widget::column;
 
 impl App {
     pub(super) fn general_settings(&self, c: Ink) -> El<'_> {
+        use crate::platform::QuotaMode;
+        let quota_modes = [
+            (QuotaMode::Manual, "Elle"),
+            (QuotaMode::Usage, "Sayfada"),
+            (QuotaMode::Background, "Arka planda"),
+        ]
+        .map(|(mode, label)| {
+            (
+                label,
+                self.prefs.quota_mode == mode,
+                Set::QuotaMode(mode).into(),
+            )
+        });
+        let idle =
+            [(1, "1 dk"), (5, "5 dk"), (10, "10 dk"), (0, "Kapalı")].map(|(minutes, label)| {
+                (
+                    label,
+                    self.prefs.idle_minutes == minutes,
+                    Set::IdleMinutes(minutes).into(),
+                )
+            });
+        let count = self
+            .tabs
+            .iter()
+            .filter(|t| t.releasable(std::time::Duration::ZERO))
+            .count();
+        let free = match count {
+            0 => "Boşta ve güvenle kapatılabilecek yerel asistan yok.".to_owned(),
+            1 => "Bir yerel asistan boşta. Sohbetin ve taslağın korunur.".to_owned(),
+            _ => format!("{count} yerel asistan boşta. Sohbetler ve taslaklar korunur."),
+        };
         let warn = self.prefs.quota_warn_at;
         let levels = [(0, "Kapalı"), (75, "%75"), (85, "%85"), (90, "%90")]
             .map(|(n, label)| (label, warn == n, Set::QuotaWarnAt(n).into()));
@@ -69,7 +100,27 @@ impl App {
                 c
             ),
             self.cap_settings(c),
-            crate::awake::offered().then(|| group("Bilgisayar", [Some(self.awake_setting(c))], c)),
+            group("Bilgisayar", [
+                Some(setting(
+                    "Kota yenileme",
+                    "“Sayfada” yalnızca Kullanım sayfasında, “Arka planda” açılışta da sorgular. Sohbetten gelen kota bilgisi her zaman gösterilir.",
+                    kit::segmented(quota_modes, c),
+                    c,
+                )),
+                Some(setting(
+                    "Bellek tasarrufu",
+                    "Sürdürülebilen yerel oturumları boşta kaldığında kapatır. Dinlemedeki Claude açık kalır. Sonraki mesaj birkaç saniye gecikebilir.",
+                    kit::segmented(idle, c),
+                    c,
+                )),
+                Some(setting(
+                    "Boştaki asistanlar",
+                    free,
+                    kit::press("Şimdi kapat", kit::Look::Outline, (count > 0).then_some(crate::app::Msg::ReleaseIdle)),
+                    c,
+                )),
+                crate::awake::offered().then(|| self.awake_setting(c)),
+            ], c),
             group("Proje", rows, c)
         ]
         .spacing(22)
