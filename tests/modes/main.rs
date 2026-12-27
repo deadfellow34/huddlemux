@@ -10,6 +10,7 @@ use huddlemux_core::{
     hud::Hud,
     json::{self, Value},
     mode::Mode,
+    picture::Picture,
     stream::{Answer, Ask, Event, Sink, Steering},
 };
 use std::{
@@ -66,6 +67,8 @@ struct Window {
     picks: Vec<(&'static str, Mode)>,
     /// Send when this text was written or the tool with this ID is running.
     directions: Vec<(&'static str, &'static str)>,
+    /// Files attached to the next direction.
+    pictures: Vec<Picture>,
     /// IDs of tools still running at each acknowledgement.
     accepted_during: Vec<String>,
     /// Shows questions and plans, and says yes to a card for the whole session.
@@ -134,6 +137,10 @@ impl Sink for Window {
                 .contains_key(next.0);
         due.then(|| self.directions.remove(0).1.into())
     }
+    fn take_direction_with_pictures(&mut self) -> Option<(String, Vec<Picture>)> {
+        let text = self.take_direction()?;
+        Some((text, std::mem::take(&mut self.pictures)))
+    }
     fn take_end(&mut self) -> Option<String> {
         let next = self.ends.first()?;
         let due = self.text.contains(next.0);
@@ -201,6 +208,7 @@ impl Stage {
             stop_full: self.window.stop_full.take(),
             picks: std::mem::take(&mut self.window.picks),
             directions: std::mem::take(&mut self.window.directions),
+            pictures: std::mem::take(&mut self.window.pictures),
             ends: std::mem::take(&mut self.window.ends),
             asks: self.window.asks,
             ..Default::default()

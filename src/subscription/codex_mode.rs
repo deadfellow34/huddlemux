@@ -124,6 +124,10 @@ struct Turn {
 #[derive(Default)]
 pub(super) struct Modes {
     own: Option<Own>,
+    /// A fresh HUD is built for each message. Codex reports this only when
+    /// the thread opens, so keep it for subsequent turns of that model.
+    reported_effort: String,
+    reported_model: String,
     /// Every turn has to say its settings.
     used: bool,
     /// The thread has, or may have, others than the user's own.
@@ -153,6 +157,8 @@ impl Modes {
         Self {
             used,
             own,
+            reported_effort: super::clean(reply["reasoningEffort"].text()),
+            reported_model: super::clean(reply["model"].text()),
             away: left,
             planned: left && reply["collaborationMode"]["mode"].text() == "plan",
             watch: past.watch,
@@ -406,6 +412,12 @@ impl super::Backend {
             self.modes.folders = Some(folders(&v["result"]["config"]))
         }
         let (model, effort) = (self.model.as_deref(), self.effort.as_deref());
+        if effort.is_none()
+            && model.is_none_or(|id| id == self.modes.reported_model)
+            && !self.modes.reported_effort.is_empty()
+        {
+            out.state().effort.clone_from(&self.modes.reported_effort);
+        }
         self.modes.next(mode, plan, model, effort);
         Ok(super::Ready::Yes)
     }

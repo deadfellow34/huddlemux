@@ -545,8 +545,7 @@ fn a_shared_chat_never_carries_the_details_of_a_step() {
     }
 }
 
-/// The list at the computer shows such a chat without a tick, so a press
-/// gives it to every device. It must not take it away from the one that began it.
+/// Promotion requires a matching device list and an explicit confirmation.
 #[test]
 fn a_chat_that_a_phone_began_can_be_shared_with_all() {
     let (hub, _, tab) = room(Connection::OpenAI);
@@ -559,8 +558,14 @@ fn a_chat_that_a_phone_began_can_be_shared_with_all() {
     };
     let prefs = Prefs::default();
     hub.toggle(&own, &prefs).unwrap();
-    hub.0.lock().unwrap().slots.last_mut().unwrap().owner = Some("telefon".into());
-    hub.toggle(&own, &prefs).unwrap();
+    let _ = pair(&hub, Rights::default());
+    let ids = hub.0.lock().unwrap().audience();
+    hub.0.lock().unwrap().slots.last_mut().unwrap().owner = Some(ids[0].clone());
+    assert!(hub.toggle(&own, &prefs).is_err());
+    let _ = pair(&hub, Rights::default());
+    assert!(hub.widen(own.id, &ids[0], &ids).is_err());
+    let current = hub.0.lock().unwrap().audience();
+    hub.widen(own.id, &ids[0], &current).unwrap();
     assert_eq!(slot(&hub), Some(None));
     // The next press takes it back, as for any other chat.
     hub.toggle(&own, &prefs).unwrap();
@@ -739,4 +744,33 @@ fn a_chat_that_a_device_looks_at_is_counted_although_it_is_not_in_view() {
     let _ = a.ledger_follows();
     a.tabs[1].turns_page(false);
     assert!(!a.tabs[1].book_asked(), "asked for already");
+}
+
+#[test]
+fn session_countdown_respects_both_idle_and_host_deadlines() {
+    let (hub, _, _) = room(Connection::OpenAI);
+    let (token, csrf) = pair(&hub, Rights::default());
+    hub.deadline(Instant::now() + Duration::from_secs(180));
+    hub.0.lock().unwrap().devices.get_mut(&token).unwrap().last -= IDLE - Duration::from_secs(60);
+    let remaining = |page| {
+        let Page::Json(body, None) = page else {
+            panic!()
+        };
+        serde_json::from_str::<Value>(&body).unwrap()["expires_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(remaining(call(&hub, "state", &token, "", Value::Null)) <= 60_000);
+    assert!((120_000..=180_000).contains(&remaining(call(
+        &hub,
+        "activity",
+        &token,
+        &csrf,
+        json!({})
+    ))));
+    hub.deadline(Instant::now());
+    assert!(matches!(
+        call(&hub, "state", &token, "", Value::Null),
+        Page::Denied
+    ));
 }

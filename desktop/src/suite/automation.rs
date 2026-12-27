@@ -13,6 +13,7 @@ use crate::{
     worker::{Command, Message},
 };
 pub use flow::Flow;
+pub(super) use flow::MAX_ROWS;
 use huddlemux_core::connection::{Connection, Profile};
 use iced::{
     Alignment::Center,
@@ -25,7 +26,7 @@ use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 
 /// Bind an automation to the original host, project and SSH connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Project {
     pub(super) dir: String,
     pub(super) space: Option<String>,
@@ -171,6 +172,9 @@ pub struct VerifyState {
     pub command: String,
     pub max_retries: Option<u8>,
     pub(super) project: Option<Project>,
+    /// The project above authorizes the command. Its last run may have
+    /// verified a different working directory belonging to an isolated step.
+    tested: Option<Project>,
     /// A retry consumes only the budget of its own tab and next turn.
     attempts: HashMap<u64, (u64, u8)>,
     queue: VecDeque<Run>,
@@ -180,11 +184,79 @@ pub struct VerifyState {
     pub last_ok: Option<bool>,
     evidence: flow::Evidence,
     ignore: Option<Run>,
+    cancel: Option<std::sync::mpsc::Sender<()>>,
     pub last_output: String,
+}
+
+impl VerifyState {
+    fn clear_result(&mut self) {
+        self.tested = None;
+        self.last_ok = None;
+        self.last_output.clear();
+        self.evidence = flow::Evidence::default();
+    }
+
+    fn result_for(&self, project: &Project) -> Option<&Project> {
+        self.tested.as_ref().filter(|tested| {
+            self.active.is_none()
+                && self.last_ok.is_some()
+                && (self.project.as_ref() == Some(project) || *tested == project)
+        })
+    }
+
+    fn stop_active(&mut self) {
+        if let Some(run) = &self.active {
+            self.ignore = Some(run.clone());
+            self.failed.insert(run.tab, run.turn);
+            self.attempts.remove(&run.tab);
+            self.cancel.take();
+        }
+    }
+}
+
+fn local_check(
+    dir: &std::path::Path,
+    command: &str,
+    stop: std::sync::mpsc::Receiver<()>,
+    timeout: std::time::Duration,
+) -> Result<(bool, i32, String), String> {
+    use huddlemux_core::jobs::{Jobs, Plan};
+    use std::{sync::mpsc, time::Duration};
+    const STOPPED: &str = "Doğrulama durduruldu.";
+    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Err(STOPPED.into());
+    }
+    let mut jobs = Jobs::default();
+    jobs.run(Plan::new(dir, &format!("!{command}"))?)?;
+    let job = jobs.jobs.last_mut().ok_or(STOPPED)?;
+    loop {
+        if let Some(status) = job.poll_status()? {
+            let text = job.text();
+            let start = text.char_indices().rev().nth(5999).map_or(0, |(i, _)| i);
+            return Ok((
+                status.success(),
+                status.code().unwrap_or(-1),
+                text[start..].into(),
+            ));
+        }
+        // Drop reaps the entire process group before the queue is released.
+        if job.started.elapsed() >= timeout {
+            return Err("Doğrulama zaman aşımına uğradı.".into());
+        }
+        if !matches!(
+            stop.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Err(STOPPED.into());
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct SprintState {
+    read_id: u64,
+    loading: bool,
+    preview: Option<(Project, Vec<(u64, String)>)>,
     pub running: bool,
     stopping: bool,
     pub queue: Vec<(u64, String)>,
@@ -377,12 +449,11 @@ impl App {
                 if goal.is_empty() {
                     return self.toast(Toast::error("Önce zincir için bir görev yaz."));
                 }
-                for step in &mut self.extra.suite.pipeline.steps {
-                    step.done = false;
-                    step.failed = false;
-                    step.tab = None;
-                }
-                return self.start_graph(0, self.automation_project(self.current()));
+                return self.start_graph(
+                    0,
+                    self.automation_project(self.current()),
+                    flow::Start::Fresh,
+                );
             }
             _ => {}
         }
@@ -545,23 +616,35 @@ impl App {
             );
         }
         if pro.pipe_tab == 2 {
-            let member_rows = pro.council_tabs.iter().map(|run| {
-                let st = match self.run_result(run) {
-                    None => "Çalışıyor…",
-                    Some(Err(_)) => "Hata",
-                    Some(Ok(_)) => "Hazır",
-                };
-                let tone = match st {
-                    "Hazır" => c.success,
-                    "Hata" => c.red,
-                    _ => c.copper,
+            let busy = self.council_busy();
+            let id = pro.council_id;
+            let ready = pro
+                .council_tabs
+                .iter()
+                .filter(|m| matches!(self.council_result(m), Some(Ok(_))))
+                .count();
+            let partial = ready < pro.council_tabs.len();
+            let member_rows = pro.council_tabs.iter().enumerate().map(|(i, m)| {
+                let (st, tone, retry) = match self.council_result(m) {
+                    None => (crate::lang::say("Çalışıyor…").into_owned(), c.copper, false),
+                    Some(Err(why)) => (cut(&why, 55), c.red, true),
+                    Some(Ok(_)) => (crate::lang::say("Hazır").into_owned(), c.success, false),
                 };
                 container(
                     row![
                         lamp(tone),
-                        small(format!("{} · {st}", short_name(run.agent)), c.fg),
+                        small(format!("{} · {st}", short_name(m.agent)), c.fg),
                         space().width(Fill),
-                        press_small("Sohbete git", Look::Outline, Some(Msg::Focus(run.tab)))
+                        retry.then(|| press_small(
+                            "Yeniden dene",
+                            Look::Outline,
+                            (!busy).then(|| Act::CouncilRetry(id, i).into())
+                        )),
+                        m.run.as_ref().ok().map(|run| press_small(
+                            "Sohbete git",
+                            Look::Outline,
+                            Some(Msg::Focus(run.tab))
+                        ))
                     ]
                     .spacing(8)
                     .align_y(Center),
@@ -584,22 +667,26 @@ impl App {
                         field("Konseye sorulacak soru veya karar…", &pro.council_prompt)
                             .on_input(|s| Act::CouncilPrompt(s).into())
                             .on_submit(Act::CouncilStart.into()),
+                        (id > 0).then(|| small(format!("#{id} · {}", cut(&pro.council_goal, 80)), c.fg)),
                         Column::with_children(member_rows).spacing(6),
                     ],
                     bar: row![
                         super::back_to_hub(),
                         press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                        (!pro.council_tabs.is_empty()).then(|| press(
-                            "Hakem sentezi oluştur",
+                        (ready > 0 && !busy).then(|| press(
+                            if partial { "Eksik görüşlerle özetle" } else { "Hakem sentezi oluştur" },
                             Look::Outline,
-                            Some(Act::CouncilSynthesize.into())
+                            Some(Act::CouncilSynthesize(id, partial).into())
                         )),
-                        press(
-                            "Konseyi başlat",
-                            Look::Primary,
-                            (!pro.council_prompt.trim().is_empty())
-                                .then(|| Act::CouncilStart.into())
-                        )
+                        if busy {
+                            press("Tümünü durdur", Look::Danger, Some(Act::CouncilStop(id).into()))
+                        } else {
+                            press(
+                                "Konseyi başlat",
+                                Look::Primary,
+                                (!pro.council_prompt.trim().is_empty()).then(|| Act::CouncilStart.into())
+                            )
+                        }
                     ],
                     width: 680.,
                     leave: extra::Act::Leave.into(),
@@ -674,8 +761,7 @@ impl App {
         v.project = Some(project);
         v.command = command.trim().to_owned();
         v.attempts.clear();
-        v.last_ok = None;
-        v.last_output.clear();
+        v.clear_result();
         v.enabled = true;
     }
 
@@ -692,8 +778,7 @@ impl App {
                 v.project = Some(project);
                 v.command = s;
                 v.attempts.clear();
-                v.last_ok = None;
-                v.last_output.clear();
+                v.clear_result();
             }
             Act::VerifyRetries(n) if v.active.is_none() => v.max_retries = Some(n.min(5)),
             Act::VerifyToggle(on) => {
@@ -703,19 +788,20 @@ impl App {
                 if on {
                     if v.project.as_ref() != Some(&project) {
                         v.command.clear();
-                        v.last_ok = None;
-                        v.last_output.clear();
+                        v.clear_result();
                     }
                     v.project = Some(project);
                 }
                 v.enabled = on;
                 v.attempts.clear();
                 if !on {
+                    v.stop_active();
                     for run in v.queue.drain(..) {
                         v.failed.insert(run.tab, run.turn);
                     }
                 }
             }
+            Act::VerifyStop if v.project.as_ref() == Some(&project) => v.stop_active(),
             Act::VerifyRunNow => {
                 if v.active.is_none()
                     && !v.command.trim().is_empty()
@@ -730,8 +816,9 @@ impl App {
                 let Some(check) = v.active.take() else {
                     return Task::none();
                 };
+                v.cancel.take();
                 if v.ignore.take().as_ref() == Some(&check) {
-                    v.last_ok = None;
+                    v.clear_result();
                     return self.start_next_check();
                 }
                 let retries = v
@@ -763,6 +850,7 @@ impl App {
             .remove(&run.tab)
             .filter(|(turn, _)| *turn == run.turn)
             .map_or(0, |(_, n)| n);
+        v.tested = Some(run.project.clone());
         v.last_ok = Some(false);
         v.failed.insert(run.tab, run.turn);
         let (ok, code, out) = match res {
@@ -776,10 +864,24 @@ impl App {
         if ok {
             v.last_ok = Some(true);
             v.failed.remove(&run.tab);
-            return self.toast(Toast::new("Otomatik doğrulama geçti."));
+            let message = crate::lang::say("Otomatik doğrulama geçti.");
+            let success = if v.project.as_ref() != Some(&run.project) {
+                format!("{message} · {}", cut(&run.project.dir, 90))
+            } else {
+                message.into_owned()
+            };
+            return self.toast(Toast::new(success));
         }
         let max = v.max_retries.unwrap_or(1).min(5);
-        if !v.enabled || v.project.as_ref() != Some(&run.project) || attempts >= max {
+        if !v.enabled
+            || !self
+                .extra
+                .suite
+                .pipeline
+                .flow
+                .verifies(&run, v.project.as_ref())
+            || attempts >= max
+        {
             return self.toast(Toast::error(format!("Doğrulama başarısız (çıkış {code}).")));
         }
         let attempt = attempts + 1;
@@ -802,7 +904,14 @@ impl App {
             .flow
             .live_runs()
             .chain(suite.sprint.current.iter_mut().map(|(_, _, run)| run))
-            .chain(suite.pro.council_tabs.iter_mut());
+            .chain(
+                suite
+                    .pro
+                    .council_tabs
+                    .iter_mut()
+                    .filter_map(|m| m.run.as_mut().ok()),
+            )
+            .chain(suite.pro.council_summary.iter_mut());
         for tracked in watched.filter(|tracked| **tracked == run) {
             tracked.turn = next;
         }
@@ -830,7 +939,7 @@ impl App {
         let v = &mut self.extra.suite.verify;
         let cmd_line = v.command.trim().to_owned();
         v.active = Some(run);
-        v.evidence = flow::Evidence::default();
+        v.clear_result();
         v.sequence += 1;
         let sequence = v.sequence;
         if !allowed {
@@ -842,6 +951,8 @@ impl App {
                 .into(),
             );
         }
+        let (cancel, stop) = std::sync::mpsc::channel();
+        v.cancel = tab.ssh.is_none().then_some(cancel);
         let cmd_local = cmd_line.clone();
         self.suite_bridge_for(
             tab,
@@ -856,38 +967,10 @@ impl App {
             },
             move |dir| {
                 let before = flow::stamp(&dir);
-                let plan = huddlemux_core::jobs::Plan::new(&dir, &format!("!{cmd_local}"))?;
-                let mut child = plan.command();
-                child
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let out = child
-                    .output()
-                    .map_err(|e| format!("Doğrulama komutu çalıştırılamadı: {e}"))?;
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let err = String::from_utf8_lossy(&out.stderr);
-                if !err.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&err);
-                }
-                let tail: String = text
-                    .chars()
-                    .rev()
-                    .take(6000)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
+                let (ok, code, tail) =
+                    local_check(&dir, &cmd_local, stop, std::time::Duration::from_secs(900))?;
                 let stamp = before.map(|before| (before, flow::stamp(&dir)));
-                Ok((
-                    out.status.success(),
-                    out.status.code().unwrap_or(-1),
-                    tail,
-                    stamp,
-                ))
+                Ok((ok, code, tail, stamp))
             },
             move |res| Act::Flow(Flow::Checked(sequence, res)).into(),
         )
@@ -910,10 +993,21 @@ impl App {
             )
         });
         let running = v.active.is_some();
-        let here = v.project.as_ref() == Some(&self.automation_project(self.current()));
+        let project = self.automation_project(self.current());
+        let here = v.project.as_ref() == Some(&project);
+        let tested = v.result_for(&project);
+        let target = v
+            .active
+            .as_ref()
+            .map(|run| &run.project)
+            .filter(|target| here || *target == &project)
+            .or(tested);
         let enabled = v.enabled && here;
         let command = if here { v.command.as_str() } else { "" };
-        let status = match (running, v.last_ok.filter(|_| here)) {
+        let status = match (
+            running && target.is_some(),
+            v.last_ok.filter(|_| tested == Some(&project)),
+        ) {
             (true, _) => Some(notice("info", c.copper, "Doğrulama çalışıyor…", c)),
             (false, Some(true)) if v.evidence.before != v.evidence.current => None,
             (false, Some(true)) => Some(notice("check", c.success, "Son doğrulama geçti.", c)),
@@ -948,12 +1042,14 @@ impl App {
                         segmented(retries, c)
                     ]
                     .align_y(Center),
+                    target.map(|target|small(format!("{} · {}",crate::lang::pick("Doğrulama klasörü","Verification folder"),target.dir),c.fg)),
                     status,
-                    (here && v.last_ok.is_some()).then(|| self.evidence_view(c))
+                    tested.is_some().then(|| self.evidence_view(c))
                 ],
                 bar: row![
                     super::back_to_hub(),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
+                    (here && v.cancel.is_some()).then(|| press("Durdur", Look::Danger, Some(Act::VerifyStop.into()))),
                     press(
                         "Şimdi dene",
                         Look::Primary,
@@ -969,10 +1065,26 @@ impl App {
     }
 
     // --- #3 Autonomous Sprint / Night Runner ---
+    pub(super) fn refresh_sprint(&mut self, start: bool) -> Task<Msg> {
+        let project = self.automation_project(self.current());
+        let sp = &mut self.extra.suite.sprint;
+        if sp.running || (start && sp.loading) {
+            return Task::none();
+        }
+        sp.read_id += 1;
+        sp.loading = true;
+        let id = sp.read_id;
+        self.read_sprint_board(move |result| {
+            Act::SprintRead(id, project.clone(), start, result).into()
+        })
+    }
+
     pub(super) fn sprint_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::SprintStop => {
                 let sp = &mut self.extra.suite.sprint;
+                sp.read_id += 1;
+                sp.loading = false;
                 sp.queue.clear();
                 if let Some((_, _, run)) = sp.current.clone() {
                     sp.stopping = true;
@@ -981,8 +1093,36 @@ impl App {
                 sp.running = false;
                 Task::none()
             }
-            Act::SprintStart if !self.extra.suite.sprint.running => {
+            Act::SprintStart => self.refresh_sprint(true),
+            Act::SprintRead(id, project, start, result)
+                if id == self.extra.suite.sprint.read_id && self.extra.suite.sprint.loading =>
+            {
+                self.extra.suite.sprint.loading = false;
+                if self.automation_project(self.current()) != project
+                    || !matches!(
+                        self.extra.card,
+                        Some(extra::Card::Suite(DialogKind::Sprint))
+                    )
+                {
+                    return Task::none();
+                }
+                let Ok(board) = result else {
+                    self.extra.suite.sprint.preview = None;
+                    return self.board_act(crate::board::Act::Read(result));
+                };
+                let _ = self.board_act(crate::board::Act::Read(Ok(board)));
                 let todo = self.board_todo_items();
+                let preview = (project, todo.clone());
+                let changed = self.extra.suite.sprint.preview.as_ref() != Some(&preview);
+                self.extra.suite.sprint.preview = Some(preview);
+                if !start {
+                    return Task::none();
+                }
+                if changed {
+                    return self.toast(Toast::error(
+                        "Görevler değişti. Listeyi kontrol edip yeniden başlat.",
+                    ));
+                }
                 if todo.is_empty() {
                     return self.toast(Toast::error(
                         "İş panosunda “Yapılacak” görev yok. Önce İş panosuna görev ekle.",
@@ -1072,8 +1212,17 @@ impl App {
 
     pub(super) fn sprint_card(&self, c: Ink) -> El<'_> {
         let sp = &self.extra.suite.sprint;
-        let todo_count = self.board_todo_items().len();
-        let status = if sp.stopping {
+        let preview = sp
+            .preview
+            .as_ref()
+            .filter(|(p, _)| *p == self.automation_project(self.current()));
+        let todos = preview
+            .map(|(_, items)| items.as_slice())
+            .unwrap_or_default();
+        let todo_count = todos.len();
+        let status = if sp.loading {
+            crate::lang::say("Yükleniyor…").into_owned()
+        } else if sp.stopping {
             crate::app::STOPPING.to_owned()
         } else if let Some((_, title, _)) = &sp.current {
             format!("Şu an çalışıyor: {}", cut(title, 60))
@@ -1110,7 +1259,7 @@ impl App {
             press(
                 "Gece modunu başlat",
                 Look::Primary,
-                (todo_count > 0).then(|| Act::SprintStart.into()),
+                (todo_count > 0 && !sp.loading).then(|| Act::SprintStart.into()),
             )
         };
         self.dialog(
@@ -1123,6 +1272,8 @@ impl App {
                         c.muted
                     ),
                     small(status, c.fg),
+                    (!sp.running && !sp.loading).then(|| press_small("Yenile", Look::Outline, Some(Act::Open(DialogKind::Sprint).into()))),
+                    (!sp.running).then(|| Column::with_children(todos.iter().map(|(_, title)| small(cut(title, 90), c.muted))).spacing(4)),
                     Column::with_children(report_rows).spacing(6)
                 ],
                 bar: row![
@@ -1244,7 +1395,12 @@ impl App {
             if ok
                 && self.extra.suite.verify.enabled
                 && !self.extra.suite.verify.command.trim().is_empty()
-                && self.extra.suite.verify.project.as_ref() == Some(&run.project)
+                && self
+                    .extra
+                    .suite
+                    .pipeline
+                    .flow
+                    .verifies(&run, self.extra.suite.verify.project.as_ref())
             {
                 self.extra.suite.verify.queue.push_back(run);
             }
@@ -1321,6 +1477,18 @@ mod tests {
     pub(super) fn app() -> App {
         let mut app = App::new().0;
         app.tab().chat.cwd = std::env::temp_dir();
+        let dir = app.current().chat.cwd.clone();
+        app.diagnostics = crate::probes::Probes::sample(&dir, 500);
+        let agy = Connection::LocalAcp(Profile::Antigravity);
+        let _ = app.probe(agy, crate::probes::Probe::Check);
+        let mut row = app.diagnostics.row(agy, &dir).unwrap().clone();
+        row.ticket.id = 1;
+        row.ticket.action = crate::probes::Probe::Check;
+        row.status = Ok(Some(crate::probes::Found {
+            version: "1".into(),
+            words: "ok".into(),
+        }));
+        assert!(app.accept_probe(std::sync::Arc::new(row)));
         app
     }
 
@@ -1334,6 +1502,115 @@ mod tests {
         let _ = a.suite_act(Act::PipeStart);
         assert!(a.extra.suite.pipeline.running);
         assert!(a.tabs.last().unwrap().busy);
+    }
+
+    #[test]
+    fn sprint_reads_on_open_and_rechecks_the_same_project_before_running() {
+        let mut a = app();
+        let project = a.automation_project(a.current());
+        let _ = a.suite_act(Act::Open(DialogKind::Sprint));
+        assert!(a.extra.suite.sprint.loading);
+        let dir = a.home_of(&a.current().chat.cwd).to_owned();
+        let entry = |id| json!({"id":id,"text":"task","state":0,"space":"","dir":dir});
+        let _ = a.suite_act(Act::SprintRead(
+            1,
+            project.clone(),
+            false,
+            Ok((vec![entry(1)], vec![])),
+        ));
+        assert_eq!(a.board_todo_items().len(), 1);
+        let _ = a.suite_act(Act::SprintStart);
+        let _ = a.suite_act(Act::SprintRead(
+            2,
+            project.clone(),
+            true,
+            Ok((vec![entry(2)], vec![])),
+        ));
+        assert_eq!(a.tabs.len(), 1);
+        let _ = a.suite_act(Act::SprintStart);
+        a.tab().chat.cwd = std::env::current_dir().unwrap();
+        let _ = a.suite_act(Act::SprintRead(
+            3,
+            project,
+            true,
+            Ok((vec![entry(2)], vec![])),
+        ));
+        assert!(!a.extra.suite.sprint.running);
+    }
+
+    #[test]
+    fn council_deduplicates_launch_and_requires_explicit_partial_synthesis() {
+        let mut a = app();
+        let _ = a.suite_act(Act::CouncilPrompt("test".into()));
+        let _ = a.suite_act(Act::CouncilStart);
+        let _ = a.suite_act(Act::CouncilStart);
+        assert_eq!(a.extra.suite.pro.council_id, 1);
+        assert_eq!(a.tabs.len(), 4);
+        finish(&mut a.tabs[1], Ok(()));
+        finish(&mut a.tabs[2], Ok(()));
+        finish(&mut a.tabs[3], Err("failed".into()));
+        let _ = a.suite_act(Act::CouncilSynthesize(1, false));
+        assert_eq!(a.tabs.len(), 4);
+        let _ = a.suite_act(Act::CouncilRetry(1, 0));
+        assert_eq!(a.tabs.len(), 4);
+        let _ = a.suite_act(Act::CouncilRetry(1, 2));
+        assert_eq!(a.tabs.len(), 5);
+        finish(&mut a.tabs[4], Err("failed".into()));
+        let _ = a.suite_act(Act::CouncilSynthesize(1, true));
+        assert_eq!(a.tabs.len(), 6);
+        assert!(a.tabs[5].docs[0].raw.contains("Yanıt eksik."));
+        let _ = a.suite_act(Act::CouncilStop(0));
+        assert!(!a.tabs[5].cancelled);
+        let _ = a.suite_act(Act::CouncilStop(1));
+        assert!(a.tabs[5].cancelled);
+    }
+
+    #[test]
+    fn stopped_verification_cannot_schedule_a_retry() {
+        let mut a = app();
+        a.enable_verify("echo test");
+        pipeline(&mut a);
+        finish(&mut a.tabs[1], Ok(()));
+        let _ = a.suite_follows();
+        let _ = a.suite_act(Act::VerifyStop);
+        assert!(a.extra.suite.verify.cancel.is_none());
+        let _ = a.suite_act(Act::VerifyDone(1, Ok((false, 1, "late".into()))));
+        let _ = a.suite_follows();
+        assert!(!a.verifying());
+        assert_eq!(a.tabs[1].turn, 1);
+        assert!(!a.extra.suite.pipeline.running);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_verification_bounds_output_and_stops_an_endless_command() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_, code, out) = local_check(
+            &dir,
+            "printf '%200000sTAIL' x; exit 37",
+            rx,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(code, 37);
+        assert!(out.ends_with("TAIL") && out.len() <= 6000);
+        drop(tx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(tx);
+        });
+        assert!(local_check(&dir, "sleep 30 & wait", rx, Duration::from_secs(15)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        assert!(
+            local_check(&dir, "sleep 30", rx, Duration::ZERO)
+                .unwrap_err()
+                .contains("zaman")
+        );
     }
 
     #[test]

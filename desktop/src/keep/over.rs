@@ -125,6 +125,7 @@ impl Entry {
             space: None,
             model: chat.model.clone(),
             effort: chat.effort.clone(),
+            agent_limit: None,
             title: row.title.clone(),
             named: false,
             words: Words::default(),

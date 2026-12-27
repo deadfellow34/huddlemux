@@ -111,16 +111,26 @@ impl Direction {
         if !pipe.offers.steer || turn.is_empty() || self.waiting.is_some() || thread.is_empty() {
             return Ok(());
         }
-        let Some(text) = sink.take_direction() else {
+        let Some((text, pictures)) = sink.take_direction_with_pictures() else {
             return Ok(());
         };
-        if crate::queue::validate(&text).is_err() {
+        // A file may have changed in the queue. Leave the entire instruction
+        // with the sender and keep the running turn alive if it cannot go.
+        let input = crate::queue::validate(&text)
+            .and_then(|()| picture::again(&pictures))
+            .and_then(|pictures| picture::codex(&text, &pictures));
+        let Ok(input) = input else {
             sink.steering(Steering::Unconfirmed);
             return Ok(());
-        }
+        };
         self.serial += 1;
         let id = format!("huddlemux-steer-{}-{}", turn, self.serial);
-        pipe.send(&format!(r#"{{"method":"turn/steer","id":{},"params":{{"threadId":{},"expectedTurnId":{},"input":[{{"type":"text","text":{},"text_elements":[]}}]}}}}"#,quote(&id),quote(thread),quote(turn),quote(&text)))?;
+        pipe.send(&format!(
+            r#"{{"method":"turn/steer","id":{},"params":{{"threadId":{},"expectedTurnId":{},"input":{input}}}}}"#,
+            quote(&id),
+            quote(thread),
+            quote(turn)
+        ))?;
         self.waiting = Some(id);
         Ok(())
     }
@@ -171,6 +181,13 @@ impl Pipe {
     ) -> Result<Self, String> {
         let mut cmd = spec.command(&chat.cwd)?;
         let provider = chat.connection.provider();
+        if !check
+            && !chat.background
+            && chat.connection == crate::connection::Connection::Codex
+            && let Some(window) = chat.requested_window
+        {
+            cmd.arg("-c").arg(format!("model_context_window={window}"));
+        }
         if !check
             && !chat.background
             && let Some(limit) = chat.subagent_limit
@@ -674,6 +691,8 @@ pub struct Backend {
     provider: Provider,
     cwd: std::path::PathBuf,
     turn: u32,
+    requested_window: Option<u64>,
+    subagent_limit: Option<std::num::NonZeroU8>,
     effort: Option<String>,
     model: Option<String>,
     plan: claude_plan::Plan,
@@ -757,6 +776,8 @@ impl Backend {
             cwd: chat.cwd.clone(),
             reported_diff: String::new(),
             turn: 3,
+            requested_window: chat.requested_window,
+            subagent_limit: chat.subagent_limit,
             effort: chat.effort.clone(),
             model: chat.model.clone(),
             plan: Default::default(),
@@ -819,6 +840,13 @@ impl Backend {
     }
     /// Whether the connection can go on with the model and the effort of the chat.
     pub fn reconfigure(&mut self, chat: &Chat) -> bool {
+        // Both CLIs read their concurrency limit at startup. Resume this same
+        // session with the new setting before sending the next message.
+        if self.subagent_limit != chat.subagent_limit
+            || self.requested_window != chat.requested_window
+        {
+            return false;
+        }
         if chat.effort == self.effort && chat.model == self.model {
             return true;
         }
@@ -1510,6 +1538,7 @@ impl Backend {
                         streamed = true
                     }
                 }
+                "result" if self.mail.superseded(&v) => continue,
                 "result" if self.mail.other(&v) => {
                     streamed = false;
                     pieces.split()

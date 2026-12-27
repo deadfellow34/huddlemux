@@ -278,9 +278,16 @@ impl crate::platform::Prefs {
     pub fn paint(&self, dark: bool) -> Paint {
         self.paint[usize::from(!dark)]
     }
+    pub fn accent_for(&self, dark: bool) -> u8 {
+        if dark {
+            self.accent
+        } else {
+            self.day_accent.unwrap_or(self.accent)
+        }
+    }
     /// The colours of one half, as they are chosen.
     pub fn ink(&self, dark: bool) -> Ink {
-        let base = Ink::palette(self.half(dark), dark).accent(self.accent);
+        let base = Ink::palette(self.half(dark), dark).accent(self.accent_for(dark));
         base.painted(self.paint(dark))
     }
 }
@@ -315,7 +322,10 @@ impl App {
         const ALL: usize = THEMES.len() * ACCENTS.len();
         static MADE: [OnceLock<Theme>; ALL] = [const { OnceLock::new() }; ALL];
         let dark = self.prefs.dark(self.system_dark);
-        let (id, accent) = (self.prefs.half(dark) as usize, self.prefs.accent as usize);
+        let (id, accent) = (
+            self.prefs.half(dark) as usize,
+            self.prefs.accent_for(dark) as usize,
+        );
         if self.prefs.paint(dark).plain() {
             let make = || made(THEMES[id], self.ink());
             let place = id * ACCENTS.len() + accent;

@@ -126,13 +126,35 @@ fn chosen_chats_are_put_away_together_and_come_back_together() {
     let _ = a.update(Act::Chosen(What::PutAway).into());
     assert_eq!((all(&a), a.picked.none()), (1, true));
     assert_eq!(a.rows.last(), Some(&ArchiveRow::Shelf(3)));
-    let _ = a.update(Act::BringAllBack(Arc::new(keys[1..].to_vec())).into());
+    Window::new().click(&mut a, "Geri al");
     assert_eq!(all(&a), 4);
     // What works stays where it is.
     a.tab().busy = true;
     let _ = a.update(Act::Pick(keys[0].clone(), false).into());
     let _ = a.update(Act::Chosen(What::PutAway).into());
     assert!(!a.notes.away(&keys[0], 0) && all(&a) == 4);
+}
+
+#[test]
+fn undo_restores_the_two_existing_archive_dates_among_five() {
+    let mut a = app(&[
+        CHATS[0],
+        CHATS[1],
+        CHATS[2],
+        CHATS[3],
+        ("e", "rapor", 3),
+        ("f", "rapor", 2),
+    ]);
+    let keys: Vec<_> = a.library.rows[1..].iter().map(|r| r.key.clone()).collect();
+    let now = time::now();
+    a.notes.put_away(&keys[0], Some(now - 5));
+    a.notes.put_away(&keys[3], Some(now - 10));
+    let before = a.notes.clone();
+    let _ = a.put_all_away(keys);
+    assert_eq!(a.rows.last(), Some(&ArchiveRow::Shelf(5)));
+    Window::new().click(&mut a, "Geri al");
+    assert_eq!(a.notes, before);
+    assert_eq!(a.rows.last(), Some(&ArchiveRow::Shelf(2)));
 }
 
 #[test]
@@ -259,4 +281,41 @@ fn a_row_under_the_pointer_has_buttons_for_the_pin_and_the_archive() {
     let told = presses(&a, "Sohbet a");
     assert!(told.iter().any(|m| matches!(m, Act::Pin(_))));
     assert!(!told.iter().any(|m| matches!(m, Act::PutAway(_))));
+}
+
+#[test]
+fn session_index_preserves_first_match_across_fifty_thousand_records() {
+    let mut a = app(&CHATS);
+    let base = a.library.rows[0].clone();
+    let mut rows = Vec::new();
+    for i in 0..50_000 {
+        let mut row = base.clone();
+        row.chat.id = Some(i.to_string());
+        rows.push(row);
+    }
+    a.library = Arc::new(Library {
+        rows,
+        ..Default::default()
+    });
+    for i in 0..100 {
+        let chat = a.library.rows[49_999 - i].chat.clone();
+        if i == 0 {
+            a.tab().chat = chat;
+        } else {
+            a.tabs.push(Tab::new(i as u64 + 1, chat, i.to_string()));
+        }
+    }
+    let mut comparisons = 0;
+    let expected: Vec<_> = a
+        .tabs
+        .iter()
+        .map(|t| {
+            a.library.rows.iter().position(|r| {
+                comparisons += 1;
+                t.matches(&r.chat)
+            })
+        })
+        .collect();
+    assert_eq!(a.tab_records(), expected);
+    assert!(comparisons > 4_900_000);
 }

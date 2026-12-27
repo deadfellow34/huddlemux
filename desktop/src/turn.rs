@@ -13,6 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+mod rate;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
@@ -29,6 +30,8 @@ pub enum Phase {
 pub struct Attempt {
     pub input: u64,
     pub id: u64,
+    /// Reconstructed from a log, possibly without the original attachments.
+    pub observed: bool,
     pub connection: Connection,
     pub model: String,
     pub start: Instant,
@@ -45,6 +48,7 @@ pub struct Attempt {
     pub thinking: bool,
     pub plan: Vec<String>,
     pub agents: Vec<huddlemux_core::agents::Agent>,
+    pub(crate) rates: rate::Rates,
     pub selected: Option<u64>,
     pub roster_open: bool,
     pub steps: Vec<Step>,
@@ -100,6 +104,8 @@ pub struct Step {
     pub output: String,
     pub reason: String,
     pub files: Vec<File>,
+    pub(crate) file_state: u64,
+    pub(crate) diff_lines: std::collections::HashMap<String, u32>,
     /// Bytes of the patch that `files` was read from.
     patch: usize,
 }
@@ -119,6 +125,8 @@ impl Step {
             output: String::new(),
             reason: String::new(),
             files: Vec::new(),
+            file_state: 0,
+            diff_lines: Default::default(),
             patch: 0,
         }
     }
@@ -148,6 +156,7 @@ impl Attempt {
         Attempt {
             input,
             id,
+            observed: id >= PAST,
             connection,
             model,
             start: Instant::now(),
@@ -161,6 +170,7 @@ impl Attempt {
             plan: vec![],
             steps: vec![],
             agents: vec![],
+            rates: Default::default(),
             selected: None,
             roster_open: false,
             failure: None,
@@ -178,6 +188,7 @@ impl Attempt {
         }
     }
     pub fn snapshot(&mut self, h: &Snapshot) {
+        self.rates.record(None, Instant::now(), h.stats.tokens);
         if !h.summary.is_empty() {
             self.summary.clone_from(&h.summary);
         }
@@ -354,6 +365,11 @@ impl Tab {
                 ..Default::default()
             });
             user.input = Some(input);
+            user.continued = self.spent.is_some()
+                || self
+                    .continuation
+                    .as_ref()
+                    .is_some_and(|p| p.through == self.docs.len());
             user.came = sent.map(|_| std::time::Instant::now());
             user.hold(message.pictures);
             self.add_doc(user);
@@ -427,7 +443,15 @@ impl Tab {
         let refused = f.kind == Kind::Model && self.state.model == a.model;
         let ended = a.id == id && a.end.is_some() && a.remaining() == 0;
         let still = !self.busy && !self.loading && self.making.is_none();
-        ended && !refused && still && !self.waiting() && self.asked_by(a.input)
+        // Archives can contain placeholders for missing pictures or only a page
+        // of the original message. Let the user review those in the editor first.
+        ended
+            && !a.observed
+            && !refused
+            && still
+            && !self.waiting()
+            && !self.runs_there()
+            && self.asked_by(a.input)
     }
     /// The message of the user that a turn answers. An assistant can also begin by itself.
     pub fn asked_by(&self, input: u64) -> bool {

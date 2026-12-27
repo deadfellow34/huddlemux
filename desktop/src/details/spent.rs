@@ -124,12 +124,24 @@ impl App {
         let t = self.current();
         let told = t.book.told.as_deref();
         let stats = told.map_or(&t.state.stats, |told| &told.stats);
-        if stats.tokens.total == 0 {
+        let partial = told.is_some_and(|ledger| ledger.partial_coverage);
+        let warning = || {
+            small(
+                crate::lang::pick(
+                    "Bazı alt ajan kayıtları taranamadı. Kullanım eksik olabilir.",
+                    "Some subagent logs could not be scanned. Usage may be incomplete.",
+                ),
+                c.gold,
+            )
+        };
+        if stats.tokens.total == 0 && !partial {
             return self.spent_behind(c);
         }
         let folded = self.detail_folded("spent");
         let reads = told.is_some_and(|told| !told.whole);
-        let beside = if reads {
+        let beside = if partial {
+            Some(small(crate::lang::pick("Kısmi", "Partial"), c.gold))
+        } else if reads {
             Some(small("Hesaplanıyor…", c.muted))
         } else if folded {
             Some(small(
@@ -141,6 +153,9 @@ impl App {
         };
         if folded {
             return self.details_section("spent", "Bu sohbette harcanan", beside, space(), c);
+        }
+        if stats.tokens.total == 0 {
+            return self.details_section("spent", "Bu sohbette harcanan", beside, warning(), c);
         }
         let parts = split(stats);
         let cache_n = stats.tokens.read;
@@ -200,6 +215,12 @@ impl App {
         }
         if let Some(told) = told {
             if told.agents > 0 {
+                let main = stats.tokens.total.saturating_sub(stats.sub);
+                extra_facts.push(fact(
+                    "Ana ajan",
+                    words(format!("{} token", many(main)), c),
+                    c,
+                ));
                 let share = format!("{} ajan, {} token", told.agents, many(stats.sub));
                 extra_facts.push(fact("Alt ajanlar", words(share, c), c))
             }
@@ -211,7 +232,8 @@ impl App {
                 extra_facts.push(fact("Çalışma", time, c))
             }
         }
-        let mut body = column![headline, strip].spacing(8);
+        let chart = t.open_attempt().and_then(|turn| turn.rates.chart(None, c));
+        let mut body = column![headline, strip, partial.then(warning), chart].spacing(8);
         if !extra_facts.is_empty() {
             body = body
                 .push(line(c))
@@ -405,6 +427,24 @@ impl App {
 mod tests {
     use super::*;
     use huddlemux_core::model::Tokens;
+
+    #[test]
+    fn incomplete_coverage_is_visible_even_with_no_tokens() {
+        let mut a = App::new().0;
+        let mut w = crate::testing::Window::of(crate::testing::WINDOW);
+        for total in [0, 20] {
+            let mut ledger = huddlemux_core::archive::ledger::Ledger {
+                whole: true,
+                partial_coverage: true,
+                ..Default::default()
+            };
+            ledger.stats.tokens.total = total;
+            a.tab().book.told = Some(Box::new(ledger));
+            let words = w.read(a.spent_part(a.ink()).unwrap());
+            assert!(words.iter().any(|s| s == "Kısmi"));
+            assert!(words.iter().any(|s| s.contains("eksik olabilir")));
+        }
+    }
 
     #[test]
     fn cache_label_preserves_partial_hits_at_both_ends() {

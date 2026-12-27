@@ -321,18 +321,44 @@ impl Tab {
 }
 
 impl App {
+    /// One lookup per archive record. Index only the small set of open sessions,
+    /// preserving the first match when providers return duplicate records.
+    pub(crate) fn tab_records(&self) -> Vec<Option<usize>> {
+        fn identity(
+            chat: &huddlemux_core::chat::Chat,
+        ) -> Option<(huddlemux_core::connection::Connection, &Path, &str)> {
+            Some((chat.connection, &chat.cwd, chat.id.as_deref()?))
+        }
+        let mut wanted: HashMap<_, Option<usize>> = self
+            .tabs
+            .iter()
+            .filter_map(|t| Some((identity(&t.chat)?, None)))
+            .collect();
+        let mut remaining = wanted.len();
+        for (i, row) in self.library.rows.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(slot) = identity(&row.chat).and_then(|id| wanted.get_mut(&id))
+                && slot.is_none()
+            {
+                *slot = Some(i);
+                remaining -= 1;
+            }
+        }
+        self.tabs
+            .iter()
+            .map(|tab| identity(&tab.chat).and_then(|id| wanted[&id]))
+            .collect()
+    }
+
     /// Rebuilds the list after a scan, a change of state or a new filter.
     pub(crate) fn arrange(&mut self) {
         let now = time::now();
         let current = self.current().id;
         let mut taken = vec![false; self.library.rows.len()];
         let (mut chats, mut who) = (Vec::new(), Vec::new());
-        for t in &self.tabs {
-            let record = t
-                .chat
-                .id
-                .as_ref()
-                .and_then(|_| self.library.rows.iter().position(|r| t.matches(&r.chat)));
+        for (t, record) in self.tabs.iter().zip(self.tab_records()) {
             if let Some(i) = record {
                 taken[i] = true;
             }
@@ -508,7 +534,14 @@ impl App {
         let clear = Padding::ZERO.right(SCROLL_LANE);
         container(column![above.padding(clear), list, below.padding(clear)])
             .padding(Padding::ZERO.left(INSET))
-            .width(self.prefs.left - if self.width >= 990. { 4. } else { 0. })
+            .width(
+                self.prefs.left
+                    - if self.width >= 990. {
+                        crate::panel::HANDLE
+                    } else {
+                        0.
+                    },
+            )
             .height(Fill)
             .style(move |_| surface(c.panel, Color::TRANSPARENT, 0.))
             .into()
@@ -820,6 +853,7 @@ impl App {
         };
         let at_work = tab.is_some_and(|t| t.busy || t.waiting());
         let mark = key.or_else(|| self.far_key(tab?));
+        let route = self.handoff_label(tab, mark.as_deref(), chat.connection);
         Some(Line {
             pin: mark
                 .clone()
@@ -832,7 +866,13 @@ impl App {
                 }),
             provider: chat.connection.provider(),
             title,
-            place: if listed && apart {
+            place: if let Some(route) = route {
+                if listed {
+                    route
+                } else {
+                    format!("{route} · {project}")
+                }
+            } else if listed && apart {
                 self.copy_name(&chat.cwd)
             } else if listed {
                 short_name(chat.connection).into()
@@ -1091,6 +1131,15 @@ impl App {
                 c,
             ))
         }
+        if !self.is_far() {
+            items = items.push(entry(
+                "search",
+                "Tüm projelerde filtrele…",
+                crate::palette::Move::Open(crate::palette::Level::Filter, String::new()).into(),
+                false,
+                c,
+            ));
+        }
         let here = self.known_projects().into_iter().filter(|_| !self.is_far());
         for (dir, chats, _) in here.take(PROJECTS) {
             items = items.push(tip(
@@ -1124,7 +1173,9 @@ impl App {
             items = items.push(line(c)).push(self.computers(c))
         }
         let top = LIST_TOP + self.place_height();
-        let body = scroll(items).height(iced::Length::Shrink);
+        let body = scroll(items)
+            .id(crate::navigation::MENU_LIST)
+            .height(iced::Length::Shrink);
         container(card(
             container(body).max_height((self.height - top - 28.).max(ROW)),
             300.,

@@ -3,9 +3,10 @@
 //! chat and for each of its turns. Logs only grow, so each look goes on where the last one
 //! ended.
 use super::{
+    crew::Rollouts,
     deeds::{crew, log_of},
     lines,
-    story::injected,
+    story::{first, injected},
 };
 use crate::{
     chat::{self, Chat},
@@ -59,6 +60,9 @@ pub struct Ledger {
     /// Earlier entries omitted when a remote response is bounded.
     pub skipped_turns: usize,
     pub turns: Vec<Turn>,
+    /// The discovery budget omitted possible child logs. Unlike an unfinished
+    /// read, a hard limit should not cause the client to poll again immediately.
+    pub partial_coverage: bool,
     /// The logs were read to their ends.
     pub whole: bool,
 }
@@ -73,60 +77,102 @@ impl Ledger {
 pub struct Ledgers(Vec<Known>);
 struct Known {
     log: PathBuf,
+    session: Option<String>,
     logs: HashMap<PathBuf, Log>,
+    rollouts: Option<Rollouts>,
+    children: HashMap<String, PathBuf>,
+}
+fn session_id(chat: &Chat) -> Option<&str> {
+    if chat.connection.profile() == Some(crate::connection::Profile::Antigravity) {
+        chat.remote.as_deref().or(chat.id.as_deref())
+    } else {
+        chat.id
+            .as_deref()
+            .filter(|_| chat.connection.subscription())
+    }
 }
 impl Ledgers {
     /// None for a chat that has not begun, or that no assistant keeps a log of. It stops after
     /// about so much time, and the next look goes on from there.
     pub fn look(&mut self, chat: &Chat, time: Duration) -> Option<Ledger> {
-        let agy = chat.connection
-            == crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity);
-        let id = if agy {
-            chat.remote.as_deref().or(chat.id.as_deref())?
-        } else {
-            chat.id
-                .as_deref()
-                .filter(|_| chat.connection.subscription())?
-        };
-        let mut known = self.0.iter().map(|known| &known.log);
-        let known = known.find(|log| log.to_string_lossy().contains(id) && log.is_file());
-        let log = known.cloned().or_else(|| log_of(chat))?;
+        let id = session_id(chat)?;
+        let provider = chat.connection.provider();
+        let known = self.0.iter().find(|entry| {
+            entry.session.as_deref() == Some(id)
+                && entry
+                    .logs
+                    .get(&entry.log)
+                    .is_some_and(|main| main.provider == provider)
+                && entry.log.is_file()
+        });
+        let log = known
+            .map(|entry| entry.log.clone())
+            .or_else(|| log_of(chat))?;
         self.read(&log, chat, time).ok()
     }
     pub fn read(&mut self, log: &Path, chat: &Chat, time: Duration) -> io::Result<Ledger> {
         let over = Instant::now() + time;
-        let known = self.0.iter().position(|known| known.log == log);
+        let known = self
+            .0
+            .iter()
+            .position(|known| known.log == log && known.session.as_deref() == session_id(chat));
         let known = known.map(|at| self.0.remove(at));
         if self.0.len() >= CHATS {
             self.0.remove(0);
         }
         self.0.push(known.unwrap_or_else(|| Known {
             log: log.to_owned(),
+            session: session_id(chat).map(str::to_owned),
             logs: HashMap::new(),
+            rollouts: None,
+            children: HashMap::new(),
         }));
-        let logs = &mut self.0.last_mut().expect("it was just added").logs;
+        let Known {
+            logs,
+            rollouts,
+            children,
+            ..
+        } = self.0.last_mut().expect("it was just added");
         let provider = chat.connection.provider();
-        let mut whole = logs
+        let main = logs
             .entry(log.to_owned())
-            .or_insert_with(|| Log::new(log, provider, false))
-            .read(log, over)?;
-        if provider == Provider::Claude {
-            for path in crew(&log.with_extension("").join("subagents")) {
-                whole &= Instant::now() < over;
-                if !whole {
-                    break;
-                }
-                let fresh = || Log::new(&path, provider, true);
-                let known = logs.entry(path.clone()).or_insert_with(fresh);
-                // One of a sub-agent can go away.
-                whole &= known.read(&path, over).unwrap_or(true)
+            .or_insert_with(|| Log::new(log, provider, false));
+        let mut whole = main.read(log, over)?;
+        if whole && provider == Provider::Codex {
+            if rollouts.is_none() {
+                let head = first(&mut File::open(log)?)?;
+                *rollouts = Rollouts::new(log, chat, &head);
+            }
+            if let Some(scanner) = rollouts {
+                whole &= scanner.accounting(&main.activity_days, over, children);
             }
         }
-        Ok(sum(&logs[log], logs, whole))
+        let claude = if provider == Provider::Claude {
+            crew(&log.with_extension("").join("subagents"))
+        } else {
+            Vec::new()
+        };
+        for path in claude.iter().chain(children.values()) {
+            if Instant::now() >= over {
+                whole = false;
+                break;
+            }
+            // Child logs can disappear, or be replaced by a link after discovery.
+            if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let known = logs
+                .entry(path.clone())
+                .or_insert_with(|| Log::new(path, provider, true));
+            whole &= known.read(path, over).unwrap_or(true);
+        }
+        let partial = rollouts.as_ref().is_some_and(|scanner| scanner.truncated)
+            || logs[log].activity_days.len() == super::crew::KNOWN;
+        Ok(sum(&logs[log], logs, whole, partial))
     }
 }
 /// Adds up what is known. `main` is the log of the chat itself, which is among `logs`.
-fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool) -> Ledger {
+fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: bool) -> Ledger {
     let mut turns: Vec<Turn> = main.starts.iter().map(|&at| Turn::of(at)).collect();
     let mut stats = Stats::default();
     let mut tools: HashMap<&str, u64> = HashMap::new();
@@ -138,11 +184,9 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool) -> Ledger {
                 continue;
             }
             let turn = turn_at(&mut turns, call.at).map(|turn| &mut turn.stats);
+            let cost = crate::hud::estimate(&call.model, call.tokens);
             for stats in std::iter::once(&mut stats).chain(turn) {
-                stats.record(&call.model, call.tokens);
-                if log.sub {
-                    stats.sub = stats.sub.saturating_add(call.tokens.total)
-                }
+                stats.add(call.tokens, cost, log.sub);
             }
         }
         for &(at, name) in &log.used {
@@ -161,6 +205,7 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool) -> Ledger {
         seconds: main.busy,
         skipped_turns: 0,
         turns,
+        partial_coverage,
         whole,
     }
 }
@@ -189,6 +234,8 @@ struct Log {
     used: Vec<(i64, usize)>,
     /// When the user asked something.
     starts: Vec<i64>,
+    /// Local dates with parent activity, including turns that run for days.
+    activity_days: Vec<i64>,
     /// The time of the last record, and whether the assistant waits for the user since.
     last: Option<i64>,
     waits: bool,
@@ -207,6 +254,7 @@ impl Log {
             names: Vec::new(),
             used: Vec::new(),
             starts: Vec::new(),
+            activity_days: Vec::new(),
             last: None,
             waits: false,
             busy: 0,
@@ -263,14 +311,20 @@ impl Log {
             return;
         }
         let row = (line.len() <= RECORD).then(|| json::parse(line.as_bytes()));
-        if let Some(row) = row.flatten()
-            && let Some(at) = chat::logged(&row)
-        {
-            self.row(&row, at)
+        if let Some(row) = row.flatten() {
+            if let Some(at) = chat::logged(&row) {
+                self.row(&row, at);
+            } else if self.provider == Provider::Codex {
+                // Headers can be untimed. Preserve thread ownership and fork
+                // boundaries without inventing turn times or working hours.
+                self.calls.row(&row, 0);
+            }
         }
     }
     fn row(&mut self, row: &Value<'_>, at: i64) {
-        self.calls.row(row, at);
+        if !self.calls.row(row, at) {
+            return;
+        }
         let codex = self.provider == Provider::Codex;
         let agy = self.provider == Provider::Acp(crate::connection::Profile::Antigravity);
         let kind = row["type"].text();
@@ -325,6 +379,15 @@ impl Log {
     }
     /// The time of a record. `works` is off when nobody was at work before it.
     fn passes(&mut self, at: i64, works: bool) {
+        if self.provider == Provider::Codex
+            && !self.sub
+            && self.activity_days.len() < super::crew::KNOWN
+        {
+            let date = crate::time::day(at);
+            if self.activity_days.last() != Some(&date) {
+                self.activity_days.push(date);
+            }
+        }
         let waited = std::mem::take(&mut self.waits);
         let since = self.last.map_or(0, |last| at.saturating_sub(last));
         if works && !waited {

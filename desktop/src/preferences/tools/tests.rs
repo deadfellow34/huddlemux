@@ -137,7 +137,14 @@ fn the_page_is_found_by_what_is_on_it() {
 fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
     let dir = std::env::temp_dir().join(format!("huddlemux-tools-ui-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join(".git").join("info")).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::create_dir_all(dir.join("dist")).unwrap();
     fs::write(dir.join("dist").join("out.bin"), vec![1u8; 4096]).unwrap();
 
@@ -187,4 +194,85 @@ fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
     assert!(has(&texts, "Uzak bilgisayarlar") && has(&texts, "Ofis"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_switch_rejects_old_scan_and_hidden_filter() {
+    let mut a = app();
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("dist")).unwrap();
+    let output = dir.path().join("dist/test");
+    fs::write(&output, b"keep").unwrap();
+    a.tab().chat.cwd = dir.path().into();
+    let _ = a.update(Finds::ScanCleanup.into());
+    let old = a.tools.scan;
+    let items = scan_cleanup(a.tools_project());
+    let _ = a.update(Finds::FilterKind(Some(Kind::Skills)).into());
+    a.tab().chat.cwd = dir.path().join("other");
+    let _ = a.update(Finds::Read.into());
+    let _ = a.update(Finds::CleanupScanned(old, items).into());
+    assert!(a.tools.cleanup_items.is_empty() && a.tools.kind_filter.is_none());
+    assert!(output.exists());
+}
+
+#[test]
+fn existing_instructions_require_choice_and_undo_checks_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("AGENTS.md");
+    fs::write(&path, "existing").unwrap();
+    let preview = || template::Edit::preview(dir.path().into(), 0).unwrap();
+    let edit = preview();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
+    assert!(edit.diff().contains("- existing\n+ # AGENTS.md"));
+    let edit = edit.apply(true, false).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("existing\n\n# AGENTS")
+    );
+    edit.undo().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
+    let edit = preview();
+    fs::write(&path, "changed").unwrap();
+    assert!(edit.apply(false, false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
+}
+
+#[test]
+fn local_templates_refuse_tracked_files_and_failed_exclusions() {
+    let root = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        )
+    };
+    git(&["init"]);
+    let path = root.path().join("AGENTS.md");
+    fs::write(&path, "tracked").unwrap();
+    git(&["add", "AGENTS.md"]);
+    let preview = |index| template::Edit::preview(root.path().into(), index).unwrap();
+    assert!(preview(0).apply(false, true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "tracked");
+    fs::write(root.path().join(".gitignore"), "!CLAUDE.md\n").unwrap();
+    assert!(preview(1).apply(false, true).is_err());
+    assert!(!root.path().join("CLAUDE.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_never_follows_a_replaced_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("target")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("desktop")).unwrap();
+    assert!(!valid_artifact(
+        root.path(),
+        &root.path().join("desktop/target")
+    ));
 }

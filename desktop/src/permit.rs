@@ -25,6 +25,7 @@ use iced::{
 mod local;
 mod question;
 mod reply;
+pub(crate) mod suggestions;
 mod wish;
 pub(crate) use local::shell_sign;
 pub use reply::{Act, Key, Reply};

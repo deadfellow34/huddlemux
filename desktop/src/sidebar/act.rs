@@ -44,7 +44,7 @@ pub enum Act {
     /// Chooses the chat with this key, or all up to it.
     Pick(String, bool),
     Chosen(What),
-    BringAllBack(Arc<Vec<String>>),
+    BringAllBack(Arc<Vec<(String, Option<i64>)>>),
     /// Puts away what nobody has used for a month.
     PutOldAway,
     Shelf,
@@ -317,7 +317,7 @@ impl App {
     }
     /// Scrolls the list so that a chat is on screen. Rows outside do not
     /// exist as widgets, so a field there could not take the focus.
-    fn show_row(&mut self, which: Which) -> Task<Msg> {
+    pub(super) fn show_row(&mut self, which: Which) -> Task<Msg> {
         // Its row was pressed, so it is in view.
         if self.is_far() {
             return Task::none();
@@ -399,6 +399,9 @@ impl App {
             };
             if let Some(key) = key {
                 self.notes.rename(&key, &t.title);
+                if let Some(previous) = t.continuation.as_ref().and_then(|p| p.source.as_deref()) {
+                    self.notes.link(&key, previous);
+                }
                 t.named = false;
                 changed = true;
             }

@@ -89,6 +89,9 @@ pub(crate) struct Start {
     pub instead: bool,
 }
 impl Start {
+    pub(crate) fn attachments(&self) -> usize {
+        self.pictures.len()
+    }
     /// Bytes that wait in the message box.
     pub fn written(&self) -> usize {
         self.text.len()

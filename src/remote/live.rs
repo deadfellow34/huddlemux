@@ -456,8 +456,17 @@ mod channel {
         Ok(())
     }
     fn snapshot(stream: &mut UnixStream, state: &Weak<Mutex<Turns>>) -> Option<()> {
+        // A burst of clients may have disconnected while waiting in accept().
+        // Send the opening byte first so those clients never lock the turn
+        // or serialize a large transcript. The snapshot on the wire is unchanged.
+        send(stream, b"{", Instant::now() + PATIENCE)?;
+        // Release both the lock and the publisher state before waiting on the reader.
         let payload = hold(&*state.upgrade()?).now.encode();
-        send(stream, payload.as_bytes(), Instant::now() + PATIENCE)
+        send(
+            stream,
+            payload.strip_prefix('{')?.as_bytes(),
+            Instant::now() + PATIENCE,
+        )
     }
     fn steps(stream: &mut UnixStream, state: &Weak<Mutex<Turns>>) -> Option<()> {
         let until = Instant::now() + PATIENCE;

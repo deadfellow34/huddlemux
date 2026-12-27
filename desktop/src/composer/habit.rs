@@ -83,14 +83,11 @@ impl Tab {
     pub(crate) fn steers(&self) -> bool {
         self.accepts_directions() && self.followups.direction.is_none()
     }
-    /// The same for what stands in the box. Pictures go with a message of their own, and
-    /// a command does as well.
+    /// Match the live button to what the provider can accept for this turn.
     pub(crate) fn steers_draft(&self) -> bool {
-        let text = self.draft.text();
         self.accepts_directions()
-            && self.pictures.is_empty()
-            && !text.trim_start().starts_with('/')
-            && super::commands::shell(&text).is_none()
+            && self.followups.steers_files(&self.pictures)
+            && crate::follow::State::ordinary(&self.draft.text())
     }
 }
 impl App {
@@ -141,7 +138,7 @@ impl App {
         let other = p.other_keys();
         let goes = if p.direct {
             format!(
-                "{other} sıraya ekler. Görselli mesajlar ve bunu alamayan asistana yazdıkların da sıraya girer."
+                "{other} sıraya ekler. Asistanın çalışan turda alamadığı mesajlar da sıraya girer."
             )
         } else {
             format!("Yanıt bitince gider. {other} onu çalışan yanıta iletir.")

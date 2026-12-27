@@ -35,6 +35,22 @@ fn picks(rows: &[[&str; 3]]) -> Vec<[String; 3]> {
 }
 
 #[test]
+fn a_changed_subagent_limit_resumes_the_same_chat_once() {
+    let name = "live::a_changed_subagent_limit_resumes_the_same_chat_once";
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {
+        return;
+    };
+    stage.send("bir").unwrap();
+    let id = stage.chat.id.clone().unwrap();
+    for (limit, starts) in [(5, 2), (5, 2), (20, 3), (0, 4)] {
+        stage.chat.subagent_limit = std::num::NonZeroU8::new(limit);
+        stage.send("dene").unwrap();
+        assert_eq!(stage.chat.id.as_ref(), Some(&id));
+        assert_eq!(stage.starts(), starts);
+    }
+}
+
+#[test]
 fn another_model_or_effort_needs_no_new_process() {
     let name = "live::another_model_or_effort_needs_no_new_process";
     let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {

@@ -176,6 +176,7 @@ pub enum Call {
     Stamped(PathBuf, u64, u64),
     /// Commits what is ticked.
     Save,
+    Reviewed(String),
     Fetch,
     Pull,
     /// Prepares a push, which then waits for a yes.
@@ -224,7 +225,14 @@ pub enum Call {
     /// The same, to pick one that comes into the open one.
     Merge,
     Listed(PathBuf, Result<Vec<Branch>, String>),
-    Past(PathBuf, u32, Result<Vec<Entry>, String>),
+    Filter(usize, String),
+    SearchPast,
+    Past(
+        PathBuf,
+        u32,
+        huddlemux_core::git::log::Filter,
+        Result<Vec<Entry>, String>,
+    ),
     Older,
     Told(PathBuf, u64, Step),
     Ended(PathBuf, u64, Result<Done, Failure>),
@@ -443,7 +451,36 @@ impl App {
                 return Task::none();
             }
             Call::Read(dir, side, result) => return self.sheet_came(&dir, side, result),
-            Call::Past(dir, skip, result) => return self.past_came(&dir, skip, result),
+            Call::Past(dir, skip, filters, result) => {
+                if self
+                    .repos
+                    .get(&dir)
+                    .is_some_and(|r| r.applied_filters == filters)
+                {
+                    return self.past_came(&dir, skip, result);
+                }
+                return Task::none();
+            }
+            Call::Filter(i, value) => {
+                if let Some(f) = self.shown_mut().and_then(|r| r.filters.get_mut(i)) {
+                    *f = value;
+                }
+                return Task::none();
+            }
+            Call::SearchPast => {
+                let Some(repo) = self.shown_mut() else {
+                    return Task::none();
+                };
+                repo.applied_filters = repo.filters.clone();
+                repo.past.clear();
+                repo.turn(Side::Nothing);
+                repo.offset = 0.;
+                let task = match self.git_folder() {
+                    Some(dir) => self.read_past(dir, 0),
+                    None => self.far_look(),
+                };
+                return Task::batch([self.list_top(), task]);
+            }
             Call::Whole(dir, asked, whole) => return self.whole_came(&dir, &asked, whole),
             Call::Since(dir, asked, base, result) => {
                 return self.since_came(&dir, (&asked, &base), result);
@@ -586,11 +623,17 @@ impl App {
             Call::Save if self.prefs.checks && !std::mem::take(&mut self.extra.checked) => {
                 return self.before_here(dir);
             }
-            Call::Save => {
+            Call::Save | Call::Reviewed(_) => {
+                let review = if let Call::Reviewed(patch) = call {
+                    Some(patch)
+                } else {
+                    None
+                };
                 if repo.hindrance().is_none() {
                     // The message is there, and soon there is nothing left to write about.
                     repo.desk.stop();
                     let errand = Errand::Commit {
+                        review,
                         message: repo.message.text(),
                         paths: repo.chosen().map(|c| c.path.clone()).collect(),
                         parts: repo.parts(),

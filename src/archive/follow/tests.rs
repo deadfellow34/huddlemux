@@ -157,6 +157,46 @@ fn a_growing_log_of_codex_shows_steps_and_hides_raw_calls() {
 }
 
 #[test]
+fn a_fast_codex_abort_is_delivered_once_even_if_the_next_turn_has_started() {
+    let log = Log::new("");
+    let mut follow = log.follow(Connection::Codex);
+    let question = event(2, STARTED) + &event(2, r#"{"type":"user_message","message":"Devam"}"#);
+    let abort = event(1, r#"{"type":"turn_aborted","reason":"interrupted"}"#);
+
+    log.add(&format!("{question}{abort}"));
+    let (state, fresh) = next(&mut follow).unwrap();
+    assert_eq!(state, State::Stopped);
+    assert_eq!(fresh, ["soru Devam", "durduruldu"]);
+    log.add(&abort);
+    assert_eq!(next(&mut follow), None);
+
+    log.add(&format!("{question}{abort}{question}"));
+    let (state, fresh) = next(&mut follow).unwrap();
+    assert_eq!(state, State::Runs);
+    assert_eq!(fresh, ["soru Devam", "durduruldu", "soru Devam"]);
+    log.add(&abort);
+    let (state, fresh) = next(&mut follow).unwrap();
+    assert_eq!(state, State::Stopped);
+    assert_eq!(fresh, ["durduruldu"]);
+    assert_eq!(next(&mut follow), None);
+}
+
+#[test]
+fn a_late_stop_cannot_end_the_next_codex_turn() {
+    let log = Log::new("");
+    let mut follow = log.follow(Connection::Codex);
+    log.add(
+        &(event(2, r#"{"type":"task_started","turn_id":"new"}"#)
+            + &event(2, r#"{"type":"user_message","message":"Devam"}"#)),
+    );
+    assert_eq!(next(&mut follow).unwrap().0, State::Runs);
+    log.add(&event(1, r#"{"type":"turn_aborted","turn_id":"old"}"#));
+    assert_eq!(next(&mut follow), None);
+    log.add(&event(0, r#"{"type":"task_complete","turn_id":"new"}"#));
+    assert_eq!(next(&mut follow).unwrap().0, State::Done);
+}
+
+#[test]
 fn a_line_waits_until_it_is_whole() {
     let log = Log::new(&asks(5, "Bir"));
     let mut follow = log.follow(Connection::Claude);

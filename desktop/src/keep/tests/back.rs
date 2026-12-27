@@ -526,6 +526,25 @@ fn an_answer_is_not_given_back_as_a_draft() {
     assert!(a.keep.shelf.is_empty());
 }
 #[test]
+fn a_remote_agent_limit_returns_to_its_session_without_a_draft() {
+    let home = Home::new("far-limit");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("uzak".into());
+    a.tab().agent_limit = std::num::NonZeroU8::new(17);
+    let mut a = again(a, &home);
+    for id in ["baska", "uzak"] {
+        a.far("Ofis", "/srv/proje".into());
+        a.tab().chat.id = Some(id.into());
+        look(&mut a);
+        assert_eq!(
+            a.current().agent_limit.map(|n| n.get()),
+            (id == "uzak").then_some(17)
+        );
+    }
+}
+
+#[test]
 fn chats_of_other_computers_wait_until_they_are_opened_again() {
     let home = Home::new("far");
     let mut a = start(&home);
@@ -825,4 +844,275 @@ fn a_tab_with_more_words_than_the_file_takes_comes_back() {
     assert!(waiting(a.current()).last() == long.last().map(String::as_str).as_ref());
     assert!(a.current().error.contains("bir kısmı saklanamadı"));
     assert!(texts(&a).contains(&"kargo taslağı".to_owned()));
+}
+
+#[test]
+fn a_claimed_ssh_rows_files_survive_restart_but_an_accepted_row_stays_gone() {
+    use crate::ssh::{Op, message};
+    use serde_json::json;
+    for result in ["interrupted", "ours", "other", "unproven", "still running"] {
+        let home = Home::new("ssh-claim");
+        let file = home.0.join("waiting.png");
+        let mut a = start(&home);
+        let open = |a: &mut App| {
+            a.far("Ofis", "/srv/site".into());
+            let t = a.tab();
+            t.chat.id = Some("s1".into());
+            t.ssh.as_mut().unwrap().key = 7;
+            look(a);
+        };
+        open(&mut a);
+        a.ssh
+            .links
+            .values_mut()
+            .next()
+            .unwrap()
+            .features
+            .push("delivery-v1".into());
+        queue(&mut a, &["waiting"]);
+        a.tab()
+            .followups
+            .insert_pictures(1, pictures::kept(vec![file.clone()]));
+        a.tab().ssh.as_mut().unwrap().files.push("a".repeat(24));
+        let _ = a.dequeue();
+        let snapshot = words(a.current(), None);
+        assert!(snapshot.text.is_empty() && snapshot.queue.is_empty());
+        assert_eq!(snapshot.remote.len(), 1);
+        assert_eq!(
+            snapshot.remote[0].message.pictures,
+            std::slice::from_ref(&file)
+        );
+        let ticket = &snapshot.remote[0].delivery;
+        assert_eq!(ticket.len(), 32);
+        let mut a = again(a, &home);
+        open(&mut a);
+        let t = a.current();
+        let space = t.ssh.as_ref().unwrap().space.clone();
+        let mut state = json!({"version":"v2","serial":1,"paused":false,"accepted":[1],"rows":[]});
+        match result {
+            "interrupted" | "still running" => {
+                state = json!({"version":"v2","serial":1,"paused":true,
+                    "rows":[{"id":1,"turn":1,"text":"waiting"}]});
+                if result == "interrupted" {
+                    state["uncertain"] = json!(1);
+                } else {
+                    state["claimed"] = json!(ticket);
+                }
+            }
+            "ours" => state["accepted_deliveries"] = json!({"1":ticket}),
+            "other" => state["accepted_deliveries"] = json!({"1":"f".repeat(32)}),
+            _ => {}
+        }
+        let read = json!({"unchanged":true,"queue":state});
+        let reply = Ui::Result(0, space, t.id, t.turn, Op::Read(false), Ok((1, read)));
+        let _ = a.update(message(reply));
+        let t = a.current();
+        if matches!(result, "other" | "unproven") {
+            assert_eq!(t.draft.text(), "waiting");
+            assert_eq!(pictures::paths(&t.pictures), [file]);
+            assert!(t.followups.queue.rows().is_empty());
+            continue;
+        }
+        assert!(t.draft.is_empty() && t.pictures.is_empty());
+        assert_eq!(
+            t.followups.queue.rows().len(),
+            usize::from(result != "ours")
+        );
+        if result == "still running" {
+            assert_eq!(&words(t, None).remote[0].delivery, ticket);
+        }
+        if result != "ours" {
+            assert!(t.followups.queue.paused && !t.followups.ready);
+            assert_eq!(pictures::paths(t.followups.pictures(1)), [file]);
+        }
+    }
+}
+
+#[test]
+fn staged_handoff_survives_restart_on_the_same_host_and_assistant_only() {
+    let home = Home::new("staged-handoff");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    queue(&mut a, &["last", "first"]);
+    let image = home.0.join("still-here.png");
+    let f = &mut a.tab().followups;
+    f.queue.earlier(2);
+    f.insert_pictures(2, pictures::kept(vec![image.clone()]));
+    f.staged = true;
+    let mut a = again(a, &home);
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.connection = Connection::Codex;
+    look(&mut a);
+    assert!(waiting(a.current()).is_empty());
+    a.far("Ofis", "/srv/proje".into());
+    look(&mut a);
+    let t = a.current();
+    assert_eq!(waiting(t), ["first", "last"]);
+    assert!(t.followups.staged && t.followups.queue.paused && !t.followups.ready);
+    assert_eq!(pictures::paths(t.followups.pictures(2)), [image]);
+    assert!(t.followups.pictures(1).is_empty());
+}
+
+#[test]
+fn ssh_handoff_checkpoints_the_source_before_the_host_can_detach_it() {
+    for restart in [true, false] {
+        for move_all in [true, false] {
+            recover_handoff(restart, move_all);
+        }
+    }
+}
+
+fn recover_handoff(restart: bool, move_all: bool) {
+    use crate::{
+        follow::Action,
+        ssh::{Op, message},
+        transfer::Act,
+    };
+    use serde_json::json;
+    let home = Home::new("handoff-checkpoint");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    a.ssh_offers(&["claude", "codex"]);
+    let t = a.tab();
+    t.chat.id = Some("source".into());
+    let s = t.ssh.as_mut().unwrap();
+    s.key = 7;
+    s.queue_version = "before".into();
+    queue(&mut a, &["waiting 1", "waiting 2"]);
+    let image = home.0.join("waiting.png");
+    a.tab()
+        .followups
+        .insert_pictures(1, pictures::kept(vec![image.clone()]));
+    let file = home.0.join("desktop-keep.json");
+    let heard = a.far_tells_back(move |v| {
+        let data = std::fs::read(&file).unwrap();
+        let (saved, _) = Kept::decode(&data).unwrap();
+        let source = saved
+            .chats
+            .iter()
+            .find(|e| e.id.as_deref() == Some("source"))
+            .unwrap();
+        assert!(source.words.staged);
+        assert_eq!(source.words.remote.len(), 2);
+        assert_eq!(source.words.remote[1].message.text, "waiting 2");
+        assert_eq!(v["change"], "handoff");
+        serde_json::json!({"serial":2,"rows":[],"version":"after"})
+    });
+    let id = a.current().id;
+    let _ = a.update(Msg::Transfer(id, Act::Continue(Connection::Codex)));
+    let task = a.update(Msg::Transfer(id, Act::MoveQueue));
+    // The host committed. The UI never got its acknowledgement.
+    let replies = crate::testing::answers(task);
+    assert!(replies.iter().any(|m| matches!(m, Msg::Ssh(event) if matches!(event.as_ref(), Ui::Result(_,_,_,_,Op::Queue,Ok(_))))));
+    assert_eq!(heard.lock().unwrap().len(), 1);
+    if restart {
+        drop(a);
+        a = start(&home);
+        a.far("Ofis", "/srv/proje".into());
+        a.ssh_offers(&["claude", "codex"]);
+        a.tab().chat.id = Some("source".into());
+        a.tab().ssh.as_mut().unwrap().key = 7;
+        look(&mut a);
+    } else {
+        let profile = a.ssh_link().unwrap().profile.id();
+        let _ = a.update(message(Ui::Disconnect(profile)));
+        assert!(a.current().ssh.as_ref().unwrap().lost);
+        a.tab().ssh.as_mut().unwrap().lost = false;
+    }
+    let heard = a.far_hears();
+    assert_eq!(waiting(a.current()), ["waiting 1", "waiting 2"]);
+    assert!(a.current().followups.queue.paused && !a.current().followups.ready);
+    assert!(!a.current().detached_queue());
+    // Before the fresh read neither the source nor a new assistant can
+    // send the locally staged head.
+    let id = a.current().id;
+    let _ = a.update(Msg::Queue(Action::DraftHead(id, 1)));
+    assert!(a.current().draft.is_empty());
+    let t = a.current();
+    let space = t.ssh.as_ref().unwrap().space.clone();
+    let state = json!({"serial":2,"version":"after","accepted":[],"rows":[]});
+    let read = json!({"unchanged":true,"queue":state});
+    let _ = a.update(message(Ui::Result(
+        0,
+        space,
+        id,
+        t.turn,
+        Op::Read(false),
+        Ok((1, read)),
+    )));
+    assert!(a.current().detached_queue(), "{}", a.current().error);
+    if move_all {
+        let _ = a.update(Msg::Transfer(id, Act::Continue(Connection::Codex)));
+        let task = a.update(Msg::Transfer(id, Act::MoveQueue));
+        let _ = crate::testing::answers(task);
+        let t = a.current();
+        assert_eq!(t.chat.connection, Connection::Codex, "{}", t.error);
+        assert!(t.chat.id.is_none() && t.draft.is_empty());
+        assert_eq!(waiting(t), ["waiting 1", "waiting 2"]);
+        assert_eq!(pictures::paths(t.followups.pictures(1)), [image]);
+    } else {
+        let _ = a.update(Msg::Queue(Action::DraftHead(id, 1)));
+        let _ = a.update(Msg::Queue(Action::DraftHead(id, 1)));
+        let t = a.current();
+        assert_eq!(t.draft.text(), "waiting 1");
+        assert_eq!(pictures::paths(&t.pictures), [image]);
+        assert_eq!(waiting(t), ["waiting 2"]);
+    }
+    assert!(a.current().followups.queue.paused && !a.current().followups.ready);
+    let heard = heard.lock().unwrap();
+    assert!(
+        heard
+            .iter()
+            .all(|r| r["op"] != "send" && r["op"] != "queue")
+    );
+}
+
+#[test]
+fn ssh_handoff_rejects_an_unrecoverable_or_superseded_checkpoint() {
+    let home = Home::new("handoff-blocked");
+    let mut a = start(&home);
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("source".into());
+    queue(&mut a, &["waiting"]);
+    a.tab().followups.staged = true;
+    // Relative paths cannot be restored safely on the next launch.
+    a.tab()
+        .followups
+        .insert_pictures(1, pictures::kept(vec!["relative.png".into()]));
+    assert!(a.queue_checkpoint()().is_err());
+    a.tab().followups.insert_pictures(1, Vec::new());
+    let save = a.queue_checkpoint();
+    // The user disabled saving before the pending write ran.
+    a.prefs.resume = false;
+    let task = a.keep_switched();
+    run(&mut a, task, |msg| matches!(msg, Msg::Keep(_)));
+    assert!(save().is_err());
+    assert!(file(&home).is_empty());
+    assert_eq!(waiting(a.current()), ["waiting"]);
+}
+
+#[test]
+fn queued_selection_survives_restart_and_rejects_replacement() {
+    let home = Home::new("selection-version");
+    let mut app = start(&home);
+    open(&mut app, Connection::Claude, "");
+    let path = picture(&mut app, &home);
+    let message = app.current().written();
+    app.tab().followups.admit(message, 1).unwrap();
+    app.tab().pictures.clear();
+    let app = again(app, &home);
+    let tab = app
+        .tabs
+        .iter()
+        .find(|t| !t.followups.queue.rows().is_empty())
+        .unwrap();
+    let id = tab.followups.queue.rows()[0].id;
+    let shot = &tab.followups.pictures(id)[0];
+    shot.verify_selection().unwrap();
+    std::fs::write(path, b"replacement").unwrap();
+    let reason = shot.verify_selection().unwrap_err();
+    assert!(
+        reason.contains("ekran.png") && reason.contains("değişti"),
+        "{reason}"
+    );
 }

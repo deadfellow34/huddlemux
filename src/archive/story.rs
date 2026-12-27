@@ -24,6 +24,7 @@ mod antigravity;
 mod claude;
 mod codex;
 pub(super) use claude::injected;
+pub(super) use codex::tool_kind;
 
 /// A step whose result has not been read yet.
 const RUNNING: &str = "Çalışıyor";
@@ -32,6 +33,8 @@ const RUNNING: &str = "Çalışıyor";
 pub enum Part {
     /// A message, in parts of at most 96 KiB.
     Text(String),
+    /// The provider explicitly aborted this turn, even if it never emitted a step.
+    Stopped,
     /// A short note between the steps, not the answer.
     Remark(String),
     /// What the provider itself keeps as a readable summary of its thinking.
@@ -251,6 +254,14 @@ impl Reader {
     fn read(&mut self, bytes: &[u8]) {
         rows(bytes).for_each(|row| self.row(row))
     }
+    pub(super) fn matches_turn(&self, row: &Value<'_>) -> bool {
+        self.codex.matches_turn(row["payload"]["turn_id"].text())
+    }
+    pub(super) fn assignment(&mut self, text: &str, at: Option<i64>) {
+        if self.draft.say(true, text, at) {
+            self.codex.asked = true;
+        }
+    }
     pub(super) fn row(&mut self, row: Value<'_>) {
         let connection = self.connection;
         let first = self.draft.entries.len();
@@ -278,7 +289,12 @@ impl Reader {
         let count = match pictures {
             Pictured::No => None,
             Pictured::Alone(words) => {
-                draft.say(true, &words, at);
+                if draft.say(true, &words, at)
+                    && !connection.api()
+                    && connection.provider() == Provider::Codex
+                {
+                    self.codex.asked = true;
+                }
                 Some(0)
             }
             Pictured::Beside(count) => Some(count),

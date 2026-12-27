@@ -259,6 +259,32 @@ impl App {
                     Part::Piece(n) => self.piece(i, d, n, a, c),
                 })
         }
+        if live {
+            page = page.push(self.repetition(a, c));
+        }
+        if live
+            && self.current().response == Some(i)
+            && let Some(direction) = self.current().followups.direction.as_deref()
+        {
+            let preview: String = direction
+                .split_whitespace()
+                .take(12)
+                .map(|word| word.chars().take(80).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" ");
+            page = page.push(
+                row![
+                    glyph("push", c.gold, 14.),
+                    small("Kabul bekleniyor", c.gold),
+                    crate::fit::raw(preview)
+                        .size(13.)
+                        .color(c.muted)
+                        .width(Fill),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            );
+        }
         if open && folds && p.detail >= Detail::High {
             let model = if a.model.is_empty() {
                 "model bildirilmedi"
@@ -353,9 +379,19 @@ impl App {
                 let marks = self.sought(i, n).map(|s| s.marks(&piece.text));
                 let marks = marks.unwrap_or_default();
                 let words = tint::words(&piece.text, self.prefs.font as f32, tone, &marks, c);
-                container(bubble(words, self.chat_width(), c))
-                    .align_right(Fill)
-                    .into()
+                let images = crate::pictures::line(&piece.pictures, c);
+                container(bubble(
+                    column![
+                        small("Canlı talimat · sağlayıcı kabul etti", c.muted),
+                        images,
+                        words
+                    ]
+                    .spacing(5),
+                    self.chat_width(),
+                    c,
+                ))
+                .align_right(Fill)
+                .into()
             }
             Kind::Reply => {
                 let marks = self.sought(i, n).map(|s| s.marks(&piece.text));

@@ -20,12 +20,32 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
             && tab.chat.id.as_ref().is_some_and(|id| r["session"] == *id)
     });
     let same_space = old.space == space;
+    if let Some((entry, pictures)) = old.cancel_bringing() {
+        tab.followups.put_back(entry, pictures);
+    }
+    let previous_agents = if same_space {
+        tab.docs
+            .iter()
+            .rev()
+            .filter_map(|d| d.attempt.as_ref())
+            .find(|a| !a.agents.is_empty())
+            .map(|a| a.agents.clone())
+            .unwrap_or_else(|| std::mem::take(&mut old.previous_agents))
+    } else {
+        vec![]
+    };
     *old = Target {
+        // A delayed click on a question from before the outage must not
+        // answer a new card for the same tab and turn.
+        serial: old.serial,
+        previous_agents,
         key: row.map_or(0, |row| number(row, "key")),
         space: space.into(),
         terminal: row.map_or_else(String::new, |row| get(row, "terminal")),
         uncertain: old.uncertain,
-        unsure: !old.delivery.tracked() && (old.unsure || old.starting),
+        unsure: !old.delivery.tracked()
+            && old.delivery.claimed.is_none()
+            && (old.unsure || old.starting),
         delivery: if same_space {
             old.delivery.rejoin()
         } else {
@@ -35,6 +55,21 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
     };
     // The queue there is read again. What is being written anew for it is only here.
     match row {
+        _ if tab.followups.staged => {
+            tab.followups.halt();
+            tab.followups.ready = false;
+            tab.followups.pending = None;
+        }
+        // A session can temporarily be absent from the remote list. Keep
+        // the file snapshot until the host can confirm the matching rows.
+        None if same_space && tab.chat.id.is_some() => {
+            // Without a matching session there is no remote editor to resume.
+            // Save the original row separately in case it reappears later.
+            if let Some(edit) = tab.followups.take_edit() {
+                tab.comes_back(edit);
+            }
+            tab.followups.rejoin(true);
+        }
         Some(_) => tab.followups.rejoin(same_space),
         None => {
             if let Some(edit) = tab.followups.take_edit() {
@@ -110,7 +145,7 @@ impl App {
             }
         }
         self.ssh.take(list);
-        self.preload_cached_chats();
+        tasks.push(self.preload_cached_chats());
         // The new address may have been taken until now.
         tasks.push(self.ssh_moved());
         Task::batch(tasks)
@@ -368,7 +403,14 @@ mod tests {
         let arrived = [&before[..], &[told(true, "Uzun\nsoru\n\na.png")]].concat();
         for (there, then, back) in [
             (before.to_vec(), Then::Nothing, 1),
-            (arrived.clone(), Then::Nothing, 0),
+            // An exact match confirms a legacy text delivery. A trailing
+            // filename may belong to another message with the same prefix.
+            (
+                [&before[..], &[told(true, "Uzun\nsoru")]].concat(),
+                Then::Nothing,
+                0,
+            ),
+            (arrived.clone(), Then::Nothing, 1),
             // It never left the queue over there.
             (before.to_vec(), Then::Queued, 0),
             // It was refused before, and is in the history from that time.

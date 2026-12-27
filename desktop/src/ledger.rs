@@ -93,19 +93,35 @@ fn join(sum: &mut Stats, more: &Stats) {
     sum.usd += more.usd;
     sum.unpriced |= more.unpriced
 }
+/// Find the first closest entry, including when several turns share a timestamp.
+/// Clock changes can leave the log out of order.
+fn nearest_turn(turns: &[Turn], sorted: bool, at: i64) -> Option<usize> {
+    if !sorted {
+        return (0..turns.len()).min_by_key(|&i| turns[i].at.abs_diff(at));
+    }
+    let right = turns.partition_point(|turn| turn.at < at);
+    if let Some(left) = right.checked_sub(1) {
+        let before = turns[left].at;
+        if turns
+            .get(right)
+            .is_none_or(|later| before.abs_diff(at) <= later.at.abs_diff(at))
+        {
+            return Some(turns[..right].partition_point(|turn| turn.at < before));
+        }
+    }
+    (right < turns.len()).then_some(right)
+}
+
 /// Gives each answer what was used between its question and the next one. It stands at the
 /// last message of the answer.
 pub(crate) fn share(docs: &mut [Doc], turns: &[Turn], live: bool) {
     let asked: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].asked()).collect();
+    let sorted = turns.is_sorted_by_key(|t| t.at);
     let place = |i: usize| {
         let at = docs[i].at?;
-        let near = |most: i64| {
-            let all = turns.iter().enumerate();
-            let near = all.filter(|(_, turn)| (turn.at - at).abs() <= most);
-            near.min_by_key(|(_, turn)| (turn.at - at).abs())
-        };
-        let sent = || near(SENT).filter(|_| docs[i].sent_here());
-        near(NEAR).or_else(sent).map(|(turn, _)| turn)
+        let candidate = nearest_turn(turns, sorted, at)?;
+        let limit = if docs[i].sent_here() { SENT } else { NEAR };
+        (turns[candidate].at.abs_diff(at) <= limit as u64).then_some(candidate)
     };
     let places: Vec<_> = asked.iter().map(|&i| place(i)).collect();
     docs.iter_mut().for_each(|doc| doc.spent = None);
@@ -354,6 +370,7 @@ impl App {
                 agents: 26,
                 seconds: 140_137,
                 skipped_turns: 0,
+                partial_coverage: false,
                 turns: Vec::new(),
                 whole: true,
             })),

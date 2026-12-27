@@ -65,6 +65,38 @@ fn one(lines: &[String]) -> Tool {
 }
 
 #[test]
+fn interrupted_turns_are_preserved_even_without_output_or_steps() {
+    let start = || event(r#"{"type":"task_started","turn_id":"a"}"#);
+    let stop = || event(r#"{"type":"turn_aborted","turn_id":"a","reason":"interrupted"}"#);
+    let log = read(&[
+        start(),
+        item(r#"{"type":"UserMessage","content":[{"text":"devam"}]}"#),
+        stop(),
+        stop(),
+        event(r#"{"type":"task_started","turn_id":"b"}"#),
+        asks("devam"),
+        stop(),
+        says("bitti"),
+        event(r#"{"type":"task_complete","turn_id":"b"}"#),
+        event(r#"{"type":"turn_aborted","turn_id":"b"}"#),
+        start(),
+        stop(),
+    ]);
+    assert_eq!(
+        told(&log),
+        ["soru devam", "durduruldu", "soru devam", "yanıt bitti"]
+    );
+    assert_eq!(log[1].at, log[0].at);
+    assert!(!log[1].user);
+    let partial = read(&[
+        asks("bir"),
+        says("iki"),
+        event(r#"{"type":"turn_aborted"}"#),
+    ]);
+    assert_eq!(told(&partial), ["soru bir", "yanıt iki", "durduruldu"]);
+}
+
+#[test]
 fn a_turn_of_finished_items_comes_back_in_order() {
     let log = read(&[
         item(

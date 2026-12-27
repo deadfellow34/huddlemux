@@ -1,7 +1,7 @@
 //! The sub-agents of a turn: how they are doing, and behind each row what the
 //! provider reported about it.
 use super::step::{LANE, ROOM, SIDE, pressed};
-use crate::lang::text;
+use crate::lang::{say, text};
 use crate::{
     aide::Act,
     app::{App, Msg},
@@ -31,6 +31,14 @@ fn states(rows: &[Agent]) -> String {
     let told = told.map(|s| format!("{} {}", count(s), s.label().to_lowercase()));
     told.collect::<Vec<_>>().join(", ")
 }
+pub(super) fn state(agent: &Agent) -> &'static str {
+    match agent.status {
+        Status::Waiting if agent.permission_wait => "İzin bekliyor",
+        Status::Waiting => "Bekleme nedeni bildirilmedi",
+        status => status.label(),
+    }
+}
+
 pub(super) fn icon(status: Status) -> &'static str {
     match status {
         Status::Running => "dot",
@@ -39,6 +47,76 @@ pub(super) fn icon(status: Status) -> &'static str {
         Status::Waiting | Status::Idle => "circle",
         Status::Stopped => "stop",
     }
+}
+
+/// The parent chat can use different settings from every member of its crew.
+pub(super) fn settings(agent: &Agent) -> Option<String> {
+    let model = crate::titles::model(&agent.model);
+    let level = &agent.effort;
+    if model.is_empty() && level.is_empty() {
+        return None;
+    }
+    let model = if model.is_empty() {
+        "Model —"
+    } else {
+        &model
+    };
+    let effort = if level.is_empty() {
+        say("Çaba —").into_owned()
+    } else {
+        say(&crate::composer::effort_name(level)).into_owned()
+    };
+    let requested = say("istenen");
+    Some(match (agent.model_requested, agent.effort_requested) {
+        (true, true) => format!("{} {model} · {effort}", say("İstenen")),
+        (true, false) => format!("{model} ({requested}) · {effort}"),
+        (false, true) => format!("{model} · {effort} ({requested})"),
+        (false, false) => format!("{model} · {effort}"),
+    })
+}
+
+pub(super) fn settings_line(agent: &Agent, c: Ink) -> Option<El<'static>> {
+    settings(agent).map(|words| {
+        crate::fit::own(words)
+            .size(11.5)
+            .width(Fill)
+            .color(c.muted)
+            .into()
+    })
+}
+
+fn exact(n: u64) -> String {
+    let count = huddlemux_core::hud::amount(n);
+    if crate::lang::english() {
+        count.replace('.', ",")
+    } else {
+        count
+    }
+}
+
+/// Three disjoint counts, in the same order as the chat's usage card.
+pub(super) fn token_parts(agent: &Agent) -> Option<[String; 3]> {
+    let usage = agent.breakdown.filter(|t| Some(t.total) == agent.tokens)?;
+    Some([
+        format!(
+            "{} {}",
+            say("Önbellek dışı girdi"),
+            exact(usage.input - usage.read)
+        ),
+        format!("{} {}", say("Önbellekten okunan"), exact(usage.read)),
+        format!("{} {}", say("Çıktı"), exact(usage.output)),
+    ])
+}
+
+fn usage_hint(agent: &Agent, total: u64) -> String {
+    let mut lines = vec![format!("{} {}", say("Toplam işlenen token"), exact(total))];
+    if let Some(parts) = token_parts(agent) {
+        lines.extend(parts);
+        lines.push(say("Önbellek toplamın içindedir.").into_owned());
+    } else {
+        lines.push(say("Girdi ve çıktı dağılımı bildirilmedi.").into_owned());
+    }
+    lines.join("\n")
 }
 
 impl App {
@@ -76,29 +154,33 @@ impl App {
                 .size(13.)
                 .color(c.fg)
                 .width(Fill);
+            let warning = a
+                .rates
+                .warning(Some(agent.number))
+                .map(|s| small(s, c.gold));
+            let name = column![title, settings_line(agent, c), warning]
+                .width(Fill)
+                .spacing(1);
             let arrow = glyph(if chosen { "down" } else { "next" }, c.muted, 12.);
-            let status =
-                (agent.status != Status::Complete).then(|| small(agent.status.label(), tone));
+            let status = (agent.status != Status::Complete).then(|| small(state(agent), tone));
             let elapsed = (seconds > 0).then(|| small(time::elapsed(seconds), c.muted));
             let usage = agent.tokens.map(|n| {
                 let count = small(format!("{} token", crate::busy_line::tokens(n)), c.muted);
-                if n < 1_000 {
-                    count
-                } else {
-                    let exact = format!("{} token", huddlemux_core::hud::amount(n));
-                    crate::kit::tip(count, exact, tooltip::Position::Top)
-                }
+                let hint = text(usage_hint(agent, n)).size(12);
+                let chart = a.rates.chart(Some(agent.number), c);
+                let card = column![hint, chart].spacing(5).width(310);
+                crate::kit::tip_card(count, card, tooltip::Position::Top)
             });
             // The sidebar needs the full first line for a meaningful task name.
-            let words: El<'_> = if narrow && usage.is_some() {
+            let words: El<'_> = if narrow {
                 let meta = row![status, elapsed, usage]
                     .spacing(ROOM)
                     .align_y(Center)
                     .wrap();
-                let body = column![title, meta].width(Fill).spacing(2);
+                let body = column![name, meta].width(Fill).spacing(2);
                 row![icon, body, arrow].spacing(ROOM).align_y(Center).into()
             } else {
-                row![icon, title, status, elapsed, usage, arrow]
+                row![icon, name, status, elapsed, usage, arrow]
                     .spacing(ROOM)
                     .align_y(Center)
                     .into()
@@ -131,8 +213,8 @@ pub(super) fn facts(agent: &Agent) -> Vec<String> {
     if let Some(parent) = agent.parent {
         facts.push(format!("üst ajan {parent}"))
     }
-    if !agent.model.is_empty() {
-        facts.push(crate::titles::model(&agent.model))
+    if let Some(profile) = settings(agent) {
+        facts.push(profile)
     }
     if let Some(n) = agent.tools {
         facts.push(format!("{n} araç"))

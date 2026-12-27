@@ -47,7 +47,7 @@ impl Tab {
     }
     /// The effort the next message runs with; `model` is that message's model.
     pub(crate) fn effort(&self, model: &Choice) -> String {
-        if self.picks.is_empty() {
+        if self.picks.is_empty() && !matches!(self.state.effort.as_str(), "" | "auto") {
             self.state.effort.clone()
         } else {
             model.default.clone()

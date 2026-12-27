@@ -1,7 +1,7 @@
 //! One engine and one revision at a time per SSH conversation. The ordinary
 //! HTTPS sink remains deny-only. This sink is reachable only over stdio.
 use super::{
-    BAD, Reply, Root, STALE, ask, branch, commands,
+    BAD, QUEUE_STEER, Reply, Root, STALE, STEER_IMAGES, ask, branch, commands,
     delivery::{Ticket, Tracker},
     files,
     follow::Watched,
@@ -10,13 +10,15 @@ use super::{
 };
 use crate::{
     chat::{Chat, Message},
+    connection::Connection,
     engine::Engine,
     failure::{Failure, Kind},
     fork,
     hud::Hud,
-    json::quote,
+    json::{Value, quote},
     mode::Mode,
     model::{Provider, safe},
+    picture::{self, Picture},
     refusal,
     stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink, Steering},
     subscription::summary_told,
@@ -80,6 +82,10 @@ impl Permit {
 pub(super) struct State {
     delivery: Option<Tracker>,
     direction_delivery: Option<Tracker>,
+    // The tracker is consumed on acceptance. Retain the ID for every poll of this serial.
+    steer_delivery_id: Option<String>,
+    /// Echo the compare-and-swap pair when a poll crosses the command reply.
+    steer_versions: String,
     steering: Option<Steering>,
     /// Byte and step boundaries when the assistant accepted the latest instruction.
     steer_position: (usize, usize),
@@ -87,7 +93,7 @@ pub(super) struct State {
     /// provider starts taking directions again before the next poll.
     report_unknown: bool,
     serial: u64,
-    direction: Option<String>,
+    direction: Option<(String, Vec<Picture>)>,
     /// Another mode that the user picked while the answer runs.
     picked: Option<Mode>,
     /// The mode in force, as the assistant has told it. None inside: one without a name here.
@@ -247,15 +253,72 @@ impl Slot {
     }
     #[cfg(test)]
     pub fn steer(&mut self, text: &str, serial: u64) -> Result<String, String> {
-        self.steer_tracked(text, serial, None)
+        self.steer_tracked(text, Vec::new(), serial, None, None)
     }
-    pub fn steer_tracked(
+    /// SSH resolves connection-local upload IDs. Only the private owner socket
+    /// receives resolved paths, which the owner checks again before delivery.
+    pub(super) fn steer_request(
+        &mut self,
+        root: &Root,
+        v: &Value<'_>,
+        forwarded: &mut bool,
+        resolve: impl FnOnce(&Value<'_>, &str) -> Result<Vec<PathBuf>, String>,
+    ) -> Result<String, String> {
+        *forwarded = false;
+        let text = v["text"].text();
+        crate::queue::validate(text)?;
+        let serial = v["serial"].number().ok_or(BAD)?;
+        let queued = v["op"].text() == QUEUE_STEER;
+        if queued
+            && (v["revision"].number() != Some(self.revision)
+                || v["project"].text() != root.id
+                || !v["delivery_id"].exists())
+            || !queued && v["entry"].exists()
+        {
+            return Err(STALE.into());
+        }
+        if v["delivery_id"].exists() && !super::delivery::valid(v["delivery_id"].text()) {
+            return Err(BAD.into());
+        }
+        let ids = &v["files"];
+        let pictures = match v["op"].text() {
+            "steer" | QUEUE_STEER
+                if !ids.exists() || matches!(ids, Value::Array(a) if a.is_empty()) =>
+            {
+                Vec::new()
+            }
+            STEER_IMAGES | QUEUE_STEER
+                if self.chat.connection == Connection::Codex
+                    && (1..=files::MOST).contains(&ids.items().len()) =>
+            {
+                let paths = resolve(ids, text)?;
+                if paths.len() != ids.items().len() {
+                    return Err(BAD.into());
+                }
+                let pictures = paths
+                    .iter()
+                    .map(|p| Picture::open(p))
+                    .collect::<Result<Vec<_>, _>>()?;
+                picture::fit(&pictures)?;
+                pictures
+            }
+            _ => return Err(BAD.into()),
+        };
+        #[cfg(unix)]
+        if self.detached.is_some() {
+            return super::persistent::steer(self, v, &pictures, forwarded);
+        }
+        let ticket = Ticket::reserve(root, &self.chat, self.revision, v)?;
+        self.steer_tracked(text, pictures, serial, ticket, queued.then_some((root, v)))
+    }
+    fn steer_tracked(
         &mut self,
         text: &str,
+        pictures: Vec<Picture>,
         serial: u64,
         ticket: Option<Ticket>,
+        claim: Option<(&Root, &Value<'_>)>,
     ) -> Result<String, String> {
-        crate::queue::validate(text)?;
         let mut s = self.progress.lock().map_err(|_| STALE)?;
         if !s.active
             || s.cancelled
@@ -268,11 +331,36 @@ impl Slot {
             return Err("Etkin tur yönlendirmeye açık değil.".into());
         }
         let info = ticket.as_ref().map(Ticket::fields);
+        let delivery_id = ticket.as_ref().map(|t| t.id.clone());
+        // Reserve under the active turn's mutex. Nothing reaches the provider
+        // before the exact version, session, row and receipt are durable.
+        let versions = if let Some((root, v)) = claim {
+            let snapshot = super::queue::transact(
+                root,
+                &self.chat,
+                Some(v),
+                Some((text, ticket.as_ref().ok_or(BAD)?)),
+            )?;
+            let state = crate::json::parse(snapshot.as_bytes()).ok_or(BAD)?;
+            format!(
+                r#","queue_from":{},"queue_version":{}"#,
+                v["version"].encode(),
+                state["version"].encode()
+            )
+        } else {
+            String::new()
+        };
         s.direction_delivery = ticket.map(Tracker::begin).transpose()?;
+        s.steer_versions = versions;
+        s.steer_delivery_id = delivery_id;
         s.serial += 1;
         s.steering = None;
-        s.direction = Some(text.to_string());
-        Ok(format!("{{{}}}", info.unwrap_or_default()))
+        s.direction = Some((text.to_string(), pictures));
+        Ok(format!(
+            "{{{}{}}}",
+            info.unwrap_or_default(),
+            s.steer_versions
+        ))
     }
     /// What the client says does not count before it fits what it was asked.
     pub fn answer(&mut self, token: &str, answer: Answer) -> Result<String, String> {
@@ -291,6 +379,17 @@ impl Slot {
         let mut s = self.progress.lock().map_err(|_| STALE)?;
         if let Some(chat) = &s.chat {
             self.chat = chat.clone()
+        }
+        // Claude can announce the session while the first turn is still
+        // waiting on a tool. The queue and the persistent worker's receipt
+        // must already agree on that identity before the full chat arrives.
+        // Ordinary clients keep their existing end-of-turn handoff.
+        if s.active
+            && self.chat.id.is_none()
+            && s.delivery.as_ref().is_some_and(Tracker::persistent)
+            && let Some(id) = s.session.as_deref().filter(|id| crate::model::safe_id(id))
+        {
+            self.chat.id = Some(id.to_owned());
         }
         let (steps, (until, next_row)) = seen.map_or(
             (String::new(), (usize::MAX, usize::MAX)),
@@ -336,7 +435,14 @@ impl Slot {
         let serial = s.serial;
         let position = if steering == "accepted" {
             let (at, row) = s.steer_position;
-            format!(r#""steer_at":{at},"steer_row":{row},"#)
+            let delivery = s
+                .steer_delivery_id
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), quote);
+            format!(
+                r#""steer_at":{at},"steer_row":{row},"steer_delivery_id":{delivery}{},"#,
+                s.steer_versions
+            )
         } else {
             String::new()
         };
@@ -391,6 +497,16 @@ struct Output {
     /// The client can show questions and plans, and send more than yes or no.
     asks: bool,
 }
+impl Output {
+    fn direction(&self, with_pictures: bool) -> Option<(String, Vec<Picture>)> {
+        let mut s = self.progress.lock().ok()?;
+        if s.cancelled || !s.permits.is_empty() {
+            return None;
+        }
+        s.direction
+            .take_if(|(_, pictures)| with_pictures || pictures.is_empty())
+    }
+}
 impl Sink for Output {
     fn steering(&mut self, status: Steering) {
         if let Ok(mut s) = self.progress.lock() {
@@ -422,11 +538,10 @@ impl Sink for Output {
         self.progress.lock().ok()?.picked.take()
     }
     fn take_direction(&mut self) -> Option<String> {
-        let mut s = self.progress.lock().ok()?;
-        if s.cancelled || !s.permits.is_empty() {
-            return None;
-        }
-        s.direction.take()
+        self.direction(false).map(|(text, _)| text)
+    }
+    fn take_direction_with_pictures(&mut self) -> Option<(String, Vec<Picture>)> {
+        self.direction(true)
     }
     fn state(&mut self) -> &mut Hud {
         &mut self.hud
@@ -700,7 +815,9 @@ fn run(rx: mpsc::Receiver<Job>) {
         if let Some(receipt) = s.direction_delivery.take() {
             receipt.finish("interrupted", "unknown", chat.id.as_deref());
         }
-        if let Some(receipt) = s.delivery.take() {
+        // Publish the main result immediately, but keep the ticket lock while agents run.
+        let watching = s.delivery.take();
+        if let Some(receipt) = &watching {
             let (outcome, delivery) = if s.cancelled {
                 ("cancelled", "unknown")
             } else if s.failure.is_some() {
@@ -732,7 +849,12 @@ fn run(rx: mpsc::Receiver<Job>) {
             if !rx_is_idle(&rx, &mut next) {
                 break;
             }
-            if sink.start.elapsed() > Duration::from_secs(300) {
+            if sink.cancelled()
+                || !watching
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.persistent())
+                    && sink.start.elapsed() > Duration::from_secs(300)
+            {
                 sink.hud.progress.agents.disconnected();
                 sink.agents();
                 break;
@@ -747,6 +869,12 @@ fn run(rx: mpsc::Receiver<Job>) {
 
 #[cfg(test)]
 mod permits;
+#[cfg(test)]
+pub(super) fn ready(provider: Provider) -> (Slot, impl Sink) {
+    let (slot, mut out) = permits::turn(provider, true);
+    out.steering(Steering::Ready);
+    (slot, out)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +904,16 @@ mod tests {
             ..Default::default()
         }));
         out.progress.lock().unwrap().metrics.fields()
+    }
+
+    #[test]
+    fn an_ordinary_turn_keeps_the_session_private_until_the_full_snapshot() {
+        let (mut slot, mut out) = ready(Provider::Claude);
+        out.event(Event::Session("first-session".into()));
+        let text = slot.poll(0, None).unwrap();
+        let data = crate::json::parse(text.as_bytes()).unwrap();
+        assert_eq!(data["session"].text(), "");
+        assert!(slot.chat.id.is_none());
     }
 
     #[test]
@@ -834,13 +972,8 @@ mod tests {
         assert!(held[..6].iter().all(|w| !next.contains(w)), "{next}");
     }
 
-    fn steering_slot() -> (Slot, Output) {
-        let provider = Provider::Acp(Profile::Antigravity);
-        let mut out = output(provider);
-        let mut slot = Slot::new(Chat::new(provider, None).unwrap());
-        slot.progress = out.progress.clone();
-        out.progress.lock().unwrap().active = true;
-        out.steering(Steering::Ready);
+    fn steering_slot() -> (Slot, impl Sink) {
+        let (mut slot, mut out) = ready(Provider::Acp(Profile::Antigravity));
         slot.steer("İlk", 0).unwrap();
         assert_eq!(out.take_direction().as_deref(), Some("İlk"));
         (slot, out)
@@ -850,6 +983,54 @@ mod tests {
         let v = crate::json::parse(wire.as_bytes()).unwrap();
         assert_eq!(v["steer_serial"].number::<u64>(), Some(serial));
         assert_eq!(v["steering"].text(), status);
+    }
+    #[test]
+    fn a_steering_receipt_identifies_its_delivery_until_the_next_instruction() {
+        let (mut slot, mut out) = ready(Provider::Codex);
+        let path = std::env::temp_dir().join(random_code().unwrap());
+        std::fs::create_dir(&path).unwrap();
+        let ticket = Ticket {
+            id: "a".repeat(32),
+            path: path.clone(),
+            persistent: false,
+            provider: "codex".into(),
+            revision: 1,
+            session: "s1".into(),
+        };
+        let shot = path.join("shot");
+        std::fs::write(&shot, b"GIF89a").unwrap();
+        let pictures = vec![Picture::open(&shot).unwrap()];
+        let reply = slot
+            .steer_tracked("First", pictures.clone(), 0, Some(ticket), None)
+            .unwrap();
+        assert_eq!(
+            crate::json::parse(reply.as_bytes()).unwrap()["delivery"].text(),
+            "received"
+        );
+        assert_eq!(
+            out.take_direction_with_pictures(),
+            Some(("First".into(), pictures))
+        );
+        out.steering(Steering::Accepted);
+        let status = std::fs::read(path.join("status")).unwrap();
+        assert_eq!(
+            crate::json::parse(&status).unwrap()["delivery"].text(),
+            "accepted"
+        );
+        for _ in 0..2 {
+            let wire = slot.poll(0, None).unwrap();
+            let v = crate::json::parse(wire.as_bytes()).unwrap();
+            assert_eq!(v["steer_delivery_id"].text(), "a".repeat(32));
+        }
+        slot.steer("Second", 1).unwrap();
+        assert_eq!(out.take_direction().as_deref(), Some("Second"));
+        out.steering(Steering::Accepted);
+        assert!(
+            slot.poll(0, None)
+                .unwrap()
+                .contains(r#""steer_delivery_id":null"#)
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn a_receipt_waits_for_the_page_that_contains_its_position() {

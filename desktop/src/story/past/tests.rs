@@ -40,6 +40,148 @@ fn result(at: &str, id: &str, output: &str) -> String {
     )
 }
 
+fn carried(request: &str) -> String {
+    let before = [(true, "İlk soru\n@rapor"), (false, "Önceki yanıt")];
+    let plan = handoff::Transfer::preview(
+        Connection::Codex,
+        String::new(),
+        None,
+        request.len(),
+        before.len(),
+        |i| before[i],
+    );
+    format!("{}{request}", plan.prefix)
+}
+
+#[test]
+fn a_reopened_handoff_keeps_the_turn_and_pictures_on_the_real_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("eski.png");
+    image::RgbImage::new(2, 2).save(&image).unwrap();
+    let text = carried("Şimdi\ndevam");
+    let row = serde_json::json!({
+        "timestamp": "2026-12-20T07:00:00Z", "type": "event_msg",
+        "payload": {"type":"user_message", "message":text, "turn_id":"new-1",
+                    "local_images":[image, dir.path().join("missing.png")]}
+    });
+    let log = Log::new(
+        "handoff",
+        &[
+            row.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Kısmi"}}"#.into(),
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#.into(),
+        ],
+    );
+    let chat = Chat::new(Provider::Codex, None).unwrap();
+    let (docs, _) = read(&log.0, &chat, None).unwrap();
+    let spoken = docs.iter().map(|d| (d.user, d.raw.as_str()));
+    assert_eq!(
+        spoken.collect::<Vec<_>>(),
+        [
+            (true, "İlk soru\n@rapor"),
+            (false, "Önceki yanıt"),
+            (true, "Şimdi\ndevam"),
+            (false, "Kısmi")
+        ]
+    );
+    for quote in &docs[..2] {
+        assert!(quote.input.is_none() && quote.attempt.is_none());
+        assert!(quote.mark.is_none() && quote.at.is_none() && !quote.continued);
+        assert!(quote.pictures.is_empty() && quote.unseen == 0);
+    }
+    let question = &docs[2];
+    assert!(question.continued);
+    assert_eq!(
+        question.at,
+        huddlemux_core::time::parse("2026-12-20T07:00:00Z")
+    );
+    assert_eq!(question.mark.as_ref().unwrap().at.as_deref(), Some("new-1"));
+    assert_eq!((question.pictures.len(), question.unseen), (1, 1));
+    assert_eq!(question.pictures[0].file.path, image);
+    let attempt = docs[3].attempt.as_ref().unwrap();
+    assert_eq!(question.input, Some(attempt.input));
+    assert_eq!(attempt.status, Phase::Stopped);
+}
+
+#[test]
+fn only_the_first_handoff_adds_history_and_only_user_messages_are_unpacked() {
+    let message = |user, text| Message {
+        user,
+        text,
+        ..Default::default()
+    };
+    let incomplete = carried("");
+    let echoed = carried("Oldu");
+    let docs = messages(vec![
+        message(true, carried("Devam")),
+        message(false, echoed.clone()),
+        message(true, carried("Yeniden")),
+        message(true, incomplete.clone()),
+    ]);
+    assert_eq!(docs.len(), 6);
+    assert!(docs[2].continued && !docs[4].continued);
+    assert_eq!(docs[3].raw, echoed);
+    assert_eq!(docs[4].raw, "Yeniden");
+    assert_eq!(docs[5].raw, incomplete);
+    let mut next = messages(vec![message(true, carried("Next"))]);
+    reconcile(&docs, &mut next);
+    assert_eq!(next.len(), 1);
+    assert!(!next[0].continued && next[0].raw == "Next");
+    let pasted = carried("Pasted");
+    let ordinary = messages(vec![
+        message(true, "Earlier".into()),
+        message(true, pasted.clone()),
+    ]);
+    assert_eq!(ordinary[1].raw, pasted);
+}
+
+#[test]
+fn acp_replay_can_split_a_handoff_and_its_request_between_chunks() {
+    let (mut app, _) = App::new();
+    let t = app.tab();
+    let text = carried("Şimdi");
+    let split = text.find("rapor").unwrap();
+    t.replay(true, &text[..split]);
+    t.replay(true, &text[split..]);
+    t.replay(true, " devam");
+    t.replay(false, "Tamam");
+    assert_eq!(t.docs.len(), 4);
+    assert_eq!(t.docs[0].raw, "İlk soru\n@rapor");
+    assert_eq!(t.docs[1].raw, "Önceki yanıt");
+    assert!(t.docs[2].continued && t.docs[2].raw == "Şimdi devam");
+    assert_eq!(t.docs[3].raw, "Tamam");
+}
+
+#[test]
+fn an_aborted_codex_turn_keeps_its_partial_answer_and_cannot_retry_missing_pictures() {
+    let log = Log::new(
+        "stopped",
+        &[
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"devam"}}"#.into(),
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"kısmi"}}"#.into(),
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
+                .into(),
+        ],
+    );
+    let chat = Chat::new(Provider::Codex, None).unwrap();
+    let (docs, _) = read(&log.0, &chat, None).unwrap();
+    assert_eq!(docs.len(), 2);
+    let (mut app, _) = App::new();
+    let t = app.tab();
+    t.docs = docs;
+    let a = t.docs[1].attempt.as_ref().unwrap();
+    assert!(a.status == Phase::Stopped && a.end.is_some());
+    assert_eq!(t.docs[1].raw, "kısmi");
+    let id = a.id;
+    let input = a.input;
+    assert!(t.retry(id).is_none());
+    t.docs[0].unseen = 1;
+    assert!(t.retry(id).is_none());
+    let _ = app.update(crate::app::Msg::EditAgain(input));
+    assert_eq!(app.current().draft.text().trim(), "devam");
+    assert!(!app.current().busy);
+}
+
 #[test]
 fn a_closed_chat_shows_the_steps_of_its_turns() {
     let log = Log::new(

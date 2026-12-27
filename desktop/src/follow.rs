@@ -5,6 +5,7 @@ use crate::{
     app::{App, Msg, Page, Tab, focus},
     composer::{Later, Line},
     pictures::{self, Shot, paste::Found},
+    suite::SendRoute,
     worker::{Command, Message},
 };
 use iced::{
@@ -22,29 +23,45 @@ use std::{
 };
 #[cfg(test)]
 mod tests;
+pub(crate) const MISSING_FILES: &str =
+    "Sıradaki mesajın ekleri eksik. Düzenleyip yeniden ekle veya yalnızca metni kaydet.";
+
 #[derive(Default)]
 pub struct State {
     pub show: bool,
+    /// This SSH queue lives in the local draft until the new session confirms
+    /// a complete, paused import.
+    pub(crate) staged: bool,
     pub queue: huddlemux_core::queue::Queue,
     /// What goes with the messages that wait, by their number.
     pictures: HashMap<u64, Vec<Shot>>,
-    /// The host stores only text. Check it against this snapshot before
+    /// The host stores text and the attachment count. Check them before
     /// reattaching local files after a reconnect.
     reconnecting: Option<huddlemux_core::queue::Queue>,
     /// The host may have applied this edit before its acknowledgement was lost.
-    unconfirmed_edit: Option<(u64, Message)>,
+    unconfirmed_edit: Option<(u64, Message, u64)>,
     /// An explicit removal must not be undone when the reply is lost.
     pub(crate) removing: Option<u64>,
     /// Attached files for a remote queue addition that is still in flight.
     pub(crate) pending_pictures: Vec<Shot>,
     pub ready: bool,
+    /// The exact turn and queue head explicitly selected for a restart.
+    /// Never persisted or carried through a reconnect.
+    pub(crate) interrupt: Option<(u64, u64)>,
+    /// On SSH a draft must first become a confirmed queue entry.
+    pub(crate) interrupt_add: bool,
     /// What goes out after an answer about Git.
     pub(crate) later: Option<Later>,
     pub can_steer: bool,
+    /// The current Codex turn and its transport both accept native images.
+    pub(crate) can_steer_images: bool,
+    pub(crate) live_upload: Option<crate::ssh::files::LiveUpload>,
     /// On its way into the answer, until the assistant has read it.
     pub direction: Option<String>,
     /// Explicit live requests, in click order, distinct from normal follow-ups.
     live: Vec<u64>,
+    // Only a request made *after* pausing can bypass the pause.
+    paused_live: Vec<u64>,
     pub(crate) sent_at: Option<Instant>,
     pub(crate) accepted_at: Option<Instant>,
     /// The waiting message that it was. Without one it came from the box.
@@ -64,14 +81,19 @@ pub struct State {
     pub(crate) edit_pictures: Vec<Shot>,
     /// Tied to this edit, even if the same row is closed and reopened mid-read.
     pub(crate) reading: Vec<u64>,
+    read_sources: HashMap<u64, Attachment>,
+    pub(crate) retry_read: Option<Attachment>,
     /// The queue ran before an edit held it, and goes on after it.
     pub(crate) held: bool,
 }
 impl State {
     /// Nothing is sent until the user says so.
     pub(crate) fn halt(&mut self) {
+        self.interrupt = None;
+        self.interrupt_add = false;
         self.halted_pending = self.pending.is_some();
         self.live.clear();
+        self.paused_live.clear();
         self.queue.pause();
         self.held = false
     }
@@ -87,14 +109,26 @@ impl State {
                 .iter()
                 .any(|e| e.id == id && self.goes_in(e))
         {
+            if self.queue.paused {
+                self.paused_live.push(id);
+            }
             self.live.push(id);
         }
     }
     pub(crate) fn unmark(&mut self, id: u64) {
+        self.paused_live.retain(|i| *i != id);
         self.live.retain(|i| *i != id)
     }
     pub(crate) fn next_steer(&self) -> Option<u64> {
-        if self.queue.paused || self.editing.is_some() {
+        // Pausing automatic follow-ups still allows explicit live requests.
+        // A stop issued after the request clears these IDs in halt().
+        if self.editing.is_some()
+            || self.queue.paused
+                && !self
+                    .live
+                    .first()
+                    .is_some_and(|id| self.paused_live.contains(id))
+        {
             return None;
         }
         self.live.iter().copied().find(|id| {
@@ -107,6 +141,8 @@ impl State {
     /// Do not replay instructions meant for this turn in another one.
     pub(crate) fn finish_steering(&mut self) {
         self.can_steer = false;
+        self.can_steer_images = false;
+        self.live_upload = None;
         self.accepted_at = None;
         if !self.live.is_empty() {
             self.halt();
@@ -117,13 +153,16 @@ impl State {
         self.from
     }
     /// The assistant has read the direction, so it waits no longer.
-    pub(crate) fn taken(&mut self) {
+    pub(crate) fn taken(&mut self) -> Vec<Shot> {
+        self.live_upload = None;
         self.accepted_at = Some(Instant::now());
         self.sent_at = None;
         self.load = None;
         if let Some(id) = self.from.take() {
-            self.queue.remove(id)
+            self.queue.remove(id);
+            return self.pictures.remove(&id).unwrap_or_default();
         }
+        Vec::new()
     }
     /// The words from the box that are on their way into the answer.
     pub(crate) fn sent(&self) -> Option<&str> {
@@ -165,21 +204,46 @@ impl State {
         let shots = std::mem::take(&mut self.edit_pictures);
         self.insert_pictures(id, shots);
     }
-    pub(crate) fn submitting_edit(&mut self, id: u64, text: &str) {
+    pub(crate) fn submitting_edit(&mut self, id: u64, text: &str, revision: u64) {
         self.unconfirmed_edit = Some((
             id,
             Message {
                 text: text.to_owned(),
                 pictures: self.edit_pictures.clone(),
             },
+            revision,
         ));
     }
-    /// Whether a waiting message can go into an answer: it is no command and has
-    /// no pictures.
+    /// Sending a new turn may include files even when live steering cannot.
+    pub(crate) fn ordinary(text: &str) -> bool {
+        (!text.trim_start().starts_with('/') || huddlemux_core::queue::path_message(text))
+            && crate::composer::commands::shell(text).is_none()
+    }
+    pub(crate) fn steers_files(&self, files: &[Shot]) -> bool {
+        files.is_empty()
+            || self.can_steer_images
+                && files
+                    .iter()
+                    .all(|s| s.file.known() || pictures::named(&s.file.path))
+    }
     pub(crate) fn goes_in(&self, entry: &huddlemux_core::queue::Entry) -> bool {
-        self.pictures(entry.id).is_empty()
-            && !entry.text.trim_start().starts_with('/')
-            && crate::composer::commands::shell(&entry.text).is_none()
+        !self.missing_files(entry)
+            && Self::ordinary(&entry.text)
+            && self.steers_files(self.pictures(entry.id))
+    }
+    pub(crate) fn missing_files(&self, entry: &huddlemux_core::queue::Entry) -> bool {
+        !self.staged
+            && entry
+                .expected_files
+                .is_some_and(|n| n != self.pictures(entry.id).len())
+    }
+    pub(crate) fn edit_missing(&self) -> Option<u64> {
+        let (id, _) = self.editing.as_ref()?;
+        self.queue
+            .rows()
+            .iter()
+            .find(|r| r.id == *id && self.missing_files(r))
+            .map(|r| r.id)
     }
     /// The pictures of all of them.
     pub(crate) fn shots(&self) -> impl Iterator<Item = &Shot> {
@@ -221,9 +285,16 @@ impl State {
         self.leave(false);
         (!text.trim().is_empty()).then_some(Message { text, pictures })
     }
+    /// A rejected write cannot be confirmed later by a coincidental text match.
+    /// The editor and its staged files still belong to the user.
+    pub(crate) fn rejected_write(&mut self) {
+        self.unconfirmed_edit = None;
+        self.removing = None;
+    }
     pub(crate) fn reconcile(
         &mut self,
         remote: &huddlemux_core::queue::Queue,
+        recover_text: impl Fn(u64) -> bool,
     ) -> Vec<(Option<huddlemux_core::queue::Entry>, Message)> {
         let previous = self.reconnecting.take();
         let old = previous.as_ref().unwrap_or(&self.queue);
@@ -232,11 +303,26 @@ impl State {
             let now = remote.rows().iter().find(|e| e.id == id);
             before.zip(now).filter(|(a, b)| a.turn == b.turn)
         };
-        let same = |id| pair(id).is_some_and(|(a, b)| a.text == b.text);
+        let same = |id| {
+            pair(id).is_some_and(|(a, b)| {
+                a.text == b.text
+                    && a.file_revision == b.file_revision
+                    && b.expected_files
+                        .is_none_or(|n| a.expected_files.is_none_or(|old| n == old))
+            })
+        };
         let confirmed = self
             .unconfirmed_edit
             .take()
-            .filter(|(id, submitted)| pair(*id).is_some_and(|(_, now)| now.text == submitted.text));
+            .filter(|(id, submitted, revision)| {
+                pair(*id).is_some_and(|(_, now)| {
+                    now.text == submitted.text
+                        && *revision == now.file_revision
+                        && now
+                            .expected_files
+                            .is_none_or(|n| n == submitted.pictures.len())
+                })
+            });
         let removing = self.removing.take();
         let mut recovered = Vec::new();
         for row in old.rows() {
@@ -245,21 +331,22 @@ impl State {
             }
             // Host-only changes cannot carry our files to a different message.
             // An open edit below already has the user's latest set of files.
-            if let Some(pictures) = self.pictures.remove(&row.id)
+            let pictures = self.pictures.remove(&row.id);
+            if (pictures.is_some() || recover_text(row.id))
                 && self.editing.as_ref().is_none_or(|(id, _)| *id != row.id)
-                && confirmed.as_ref().is_none_or(|(id, _)| *id != row.id)
+                && confirmed.as_ref().is_none_or(|(id, _, _)| *id != row.id)
                 && (removing != Some(row.id) || remote.rows().iter().any(|e| e.id == row.id))
             {
                 recovered.push((
                     Some(row.clone()),
                     Message {
                         text: row.text.clone(),
-                        pictures,
+                        pictures: pictures.unwrap_or_default(),
                     },
                 ));
             }
         }
-        if let Some((id, submitted)) = confirmed {
+        if let Some((id, submitted, _)) = confirmed {
             // Changes made after the disconnect still belong in the editor.
             if self
                 .edit_text()
@@ -310,6 +397,8 @@ impl State {
         self.unconfirmed_edit = None;
         self.edit_pictures.clear();
         self.reading.clear();
+        self.read_sources.clear();
+        self.retry_read = None;
         if std::mem::take(&mut self.held) {
             self.queue.paused = false;
             self.ready = !busy
@@ -355,7 +444,7 @@ impl Attachment {
                 }
             }
         };
-        tokio::task::spawn_blocking(move || {
+        let job = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
             let mut mentions = String::new();
             for path in paths {
@@ -375,13 +464,21 @@ impl Attachment {
             }
             let files = pictures::open_files(files, dir.is_none());
             Ok(Some(Opened::Files { files, mentions }))
-        })
-        .await
-        .map_err(|_| "Dosyalar okunamadı.")?
+        });
+        tokio::time::timeout(Duration::from_secs(15), job)
+            .await
+            .map_err(|_| "Dosya okuma zaman aşımına uğradı.")?
+            .map_err(|_| "Dosyalar okunamadı.")?
     }
 }
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Internal ownership markers. Only the handoff form starts these writes.
+    Handoff,
+    Import,
+    /// Prepare the first message without starting an assistant or a session.
+    DraftHead(u64, u64),
+    Resolve(u64, u64, String, bool),
     Show,
     Add,
     /// A second live instruction waits for the previous receipt.
@@ -392,6 +489,8 @@ pub enum Action {
     Steer,
     /// A button in this particular turn, never a request to start another one.
     SteerHere(u64, u64),
+    /// Stop this answer, then send the queue head (or first enqueue the draft).
+    Interrupt(u64, u64, Option<u64>),
     /// A waiting message goes into the running turn.
     Into(u64),
     /// Leave a staged direction in the ordinary queue.
@@ -399,16 +498,63 @@ pub enum Action {
     Toggle,
     Earlier(u64),
     Later(u64),
+    End(u64),
     Remove(u64),
     Edit(u64),
     Text(text_editor::Action),
     Attach(Attachment),
+    CancelRead(u64),
     Opened(u64, Result<Opened, String>),
     RemovePicture(usize),
     Save,
+    /// Explicitly discard an attachment expectation on this version only.
+    SaveText(u64, u64, String),
     Leave,
 }
 impl Tab {
+    pub(crate) fn has_ssh_agent_limit(&self, prefs: &crate::platform::Prefs) -> bool {
+        self.agent_limit.is_some() || prefs.agent_limits.get(self.chat.connection, true).is_some()
+    }
+    pub(crate) fn interrupt_session(&self) -> Option<&str> {
+        self.chat.id.as_deref().or_else(|| {
+            self.aides
+                .named
+                .as_ref()
+                .filter(|(turn, _)| *turn == self.turn)
+                .map(|(_, id)| id.as_str())
+        })
+    }
+    pub(crate) fn can_interrupt(&self) -> bool {
+        let f = &self.followups;
+        self.busy
+            && !self.cancelled
+            && self.response.is_some()
+            && !self.waiting()
+            && !self.loading
+            && !self.makes()
+            && !self.brings()
+            && !self.runs_there()
+            && self.transfer.is_none()
+            && self.carry.is_none()
+            && self.picks.is_empty()
+            && f.direction.is_none()
+            && f.live.is_empty()
+            && f.pending.is_none()
+            && f.editing.is_none()
+            && !f.queue.paused
+            && f.interrupt.is_none()
+            && self.interrupt_session().is_some()
+    }
+    pub(crate) fn interrupt_head(&mut self) {
+        let Some(row) = self.followups.queue.rows().first() else {
+            return;
+        };
+        self.followups.interrupt = Some((self.turn, row.id));
+        self.followups.ready = false;
+        self.cancelled = true;
+        self.notice = crate::app::STOPPING.into();
+    }
+
     pub(crate) fn send_next_direction(&mut self) {
         if self.ssh.is_none()
             && self.steers()
@@ -437,8 +583,24 @@ impl Tab {
             self.error = e;
             return;
         }
+        if let Some(id) = from
+            && let Err(why) = self
+                .followups
+                .pictures(id)
+                .iter()
+                .try_for_each(Shot::verify_selection)
+        {
+            self.followups.halt();
+            self.error = why;
+            return;
+        }
         let worker = self.worker.as_ref();
-        if worker.is_some_and(|w| w.steer(self.turn, text.clone())) {
+        let pictures = from
+            .into_iter()
+            .flat_map(|id| self.followups.pictures(id))
+            .map(|shot| shot.file.clone())
+            .collect();
+        if worker.is_some_and(|w| w.steer(self.turn, text.clone(), pictures)) {
             self.on_way(text, from)
         } else {
             if from.is_some() {
@@ -473,6 +635,7 @@ impl Tab {
             .typed()
             .map(|(text, along)| (text.to_owned(), along));
         self.followups.direction.take()?;
+        self.followups.live_upload = None;
         self.followups.sent_at = None;
         self.followups.load = None;
         self.followups.halt();
@@ -530,7 +693,10 @@ impl App {
         }
         let key = NEXT.fetch_add(1, Ordering::Relaxed);
         // Iced can deliver one event per file in a single drop.
-        self.tab().followups.reading.push(key);
+        let f = &mut self.tab().followups;
+        f.retry_read = None;
+        f.read_sources.insert(key, source.clone());
+        f.reading.push(key);
         Task::perform(source.read(dir, blind, self.no_files()), |r| r).then(move |r| match r {
             Ok(None) => iced::clipboard::read()
                 .map(move |text| Msg::Queue(Action::Opened(key, Ok(Opened::Text(text))))),
@@ -549,6 +715,7 @@ impl App {
         };
         let f = &mut t.followups;
         f.reading.retain(|k| *k != key);
+        let source = f.read_sources.remove(&key);
         let Some((_, draft)) = &mut f.editing else {
             return Task::none();
         };
@@ -575,6 +742,7 @@ impl App {
                 ((!mentions.is_empty()).then_some(mentions), files)
             }
             Err(reason) => {
+                f.retry_read = source;
                 t.error = reason;
                 return Task::batch(tasks);
             }
@@ -589,15 +757,196 @@ impl App {
                 .and_then(|file| pictures::admit(&mut f.edit_pictures, id, file, t.ssh.is_some()))
             {
                 Ok(task) => tasks.push(task),
-                Err(reason) => t.error = reason,
+                Err(reason) => {
+                    f.retry_read.clone_from(&source);
+                    t.error = reason;
+                }
             }
         }
         Task::batch(tasks)
     }
-    pub fn queue_action(&mut self, action: Action) -> Task<Msg> {
+    pub(crate) fn offers_interrupt(&self) -> bool {
         let t = self.current();
+        t.can_interrupt()
+            && match &t.ssh {
+                None => t.worker.is_some(),
+                Some(s) => {
+                    !s.starting
+                        && !s.uncertain
+                        && !s.asks()
+                        && s.key != 0
+                        && self.ssh_writable()
+                        && self.no_copy_there().is_none()
+                        && self.ssh_link().is_some_and(|l| {
+                            l.queue
+                                && (!t.has_ssh_agent_limit(&self.prefs)
+                                    || l.knows(huddlemux_core::remote::bridge::SUBAGENT_LIMIT))
+                        })
+                }
+            }
+    }
+    fn interrupt_send(&mut self, tab: u64, turn: u64, id: Option<u64>) -> Task<Msg> {
+        let t = self.current();
+        let head = t.followups.queue.rows().first();
+        if self.page != Page::Chat
+            || (t.id, t.turn) != (tab, turn)
+            || !self.offers_interrupt()
+            || head.map(|e| e.id) != id
+        {
+            return Task::none();
+        }
+        let (text, files) = if let Some(row) = head {
+            if t.followups.missing_files(row) || !State::ordinary(&row.text) {
+                return Task::none();
+            }
+            (row.text.clone(), t.followups.pictures(row.id))
+        } else {
+            if !self.writes() || self.drafted() != Line::Message {
+                return Task::none();
+            }
+            (t.written().text, t.pictures.as_slice())
+        };
+        // Do not stop useful work for a message we already know cannot go.
+        if !files.is_empty() {
+            if let Some(why) = self.no_pictures() {
+                self.tab().error = why;
+                return Task::none();
+            }
+            let checked = files
+                .iter()
+                .map(|s| {
+                    s.verify_selection()?;
+                    if t.ssh.is_some() {
+                        crate::ssh::files::open(&s.file.path)
+                    } else {
+                        huddlemux_core::picture::Picture::open(&s.file.path)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>();
+            if let Err(why) = checked.and_then(|p| huddlemux_core::picture::fit(&p)) {
+                self.tab().error = why;
+                return Task::none();
+            }
+        }
+        if let Err(why) = huddlemux_core::queue::validate(&text) {
+            self.tab().error = why;
+            return Task::none();
+        }
+        if self.suite_check_secrets(SendRoute::Interrupt(id)) {
+            return Task::none();
+        }
+        if id.is_none() {
+            let add = self.queue_checked(Action::Add, true);
+            let t = self.tab();
+            if t.ssh.is_some() {
+                t.followups.interrupt_add = matches!(t.followups.pending, Some(Action::Add));
+                return add;
+            }
+            if t.followups.queue.rows().is_empty() {
+                return add;
+            }
+        }
+        let t = self.tab();
+        t.interrupt_head();
+        if t.ssh.is_some() {
+            return self.ssh_interrupt(tab);
+        }
+        if let Some(worker) = &t.worker {
+            worker.cancel();
+        }
+        Task::none()
+    }
+    pub fn queue_action(&mut self, action: Action) -> Task<Msg> {
+        self.queue_checked(action, false)
+    }
+    fn queue_checked(&mut self, action: Action, interrupt_checked: bool) -> Task<Msg> {
+        // A read belongs to its edit, even when a different tab is locked.
+        if let Action::Opened(key, result) = action {
+            return self.queue_opened(key, result);
+        }
+        let t = self.current();
+        if t.transfer.is_some()
+            || matches!(action, Action::Handoff | Action::Import)
+            || matches!(t.followups.pending, Some(Action::Handoff | Action::Import))
+        {
+            return Task::none();
+        }
+        if self.pastes()
+            && matches!(
+                action,
+                Action::Interrupt(_, _, None)
+                    | Action::SteerHere(..)
+                    | Action::Steer
+                    | Action::Now
+                    | Action::AddLive
+            )
+        {
+            return Task::none();
+        }
+        // During a queued upload the host still has the head. Replacing the
+        // local queue before its claim completes would restore it twice.
+        if (t.uploading_head() || t.ssh.as_ref().is_some_and(|s| s.delivery.observing_claim()))
+            && !matches!(action, Action::Show)
+        {
+            return Task::none();
+        }
         let action = match action {
-            Action::Opened(key, result) => return self.queue_opened(key, result),
+            Action::Resolve(..) => return self.ssh_follow(action),
+            Action::SaveText(tab, id, version)
+                if tab == t.id
+                    && t.followups.edit_missing() == Some(id)
+                    && t.followups.edit_pictures.is_empty()
+                    && t.ssh.as_ref().is_some_and(|s| s.queue_version == version) =>
+            {
+                Action::Save
+            }
+            Action::SaveText(..) => return Task::none(),
+            Action::Save
+                if t.followups.edit_missing().is_some() && t.followups.edit_pictures.is_empty() =>
+            {
+                self.tab().error = MISSING_FILES.into();
+                return Task::none();
+            }
+            Action::DraftHead(tab, id) => {
+                let f = &t.followups;
+                if t.id != tab
+                    || self.page != Page::Chat
+                    || self.pastes()
+                    || t.occupied()
+                    || t.brings()
+                    || t.along.reads()
+                    || f.editing.is_some()
+                    || !f.queue.paused
+                    || f.queue.rows().first().is_none_or(|row| row.id != id)
+                    || !(t.detached_queue() || t.ssh.is_none() && t.carry.is_some())
+                {
+                    return Task::none();
+                }
+                if !t.draft.text().trim().is_empty() || t.laden() {
+                    self.tab().error =
+                        "Önce taslağını gönder veya temizle. Sıra duraklatıldı.".into();
+                    return Task::none();
+                }
+                let t = self.tab();
+                let f = &mut t.followups;
+                let text = f.queue.rows()[0].text.clone();
+                f.queue.remove(id);
+                if f.queue.rows().is_empty() {
+                    f.staged = false;
+                    f.show = false;
+                }
+                t.pictures = f.pictures.remove(&id).unwrap_or_default();
+                t.take_back(&text);
+                return focus();
+            }
+            Action::Interrupt(tab, turn, id) => return self.interrupt_send(tab, turn, id),
+            Action::Toggle if t.followups.interrupt.is_some() => {
+                self.tab().followups.halt();
+                return Task::none();
+            }
+            _ if t.followups.interrupt.is_some() && !matches!(action, Action::Show) => {
+                return Task::none();
+            }
             Action::SteerHere(id, turn) if (id, turn) == (t.id, t.turn) => Action::Steer,
             Action::SteerHere(..) => return Task::none(),
             other => other,
@@ -623,6 +972,14 @@ impl App {
             return Task::none();
         }
         match action {
+            Action::CancelRead(key) => {
+                if f.reading.contains(&key) {
+                    let f = &mut self.tab().followups;
+                    f.retry_read = f.read_sources.remove(&key);
+                    f.reading.retain(|id| *id != key);
+                }
+                return operation::focus(crate::composer::queue::EDITOR);
+            }
             Action::Attach(source) => return self.queue_attach(source),
             Action::RemovePicture(index) => {
                 if f.editing.is_some() && index < f.edit_pictures.len() {
@@ -651,21 +1008,74 @@ impl App {
             }
             _ => (),
         }
-        // What begins with "/" is looked at first, and never goes into a turn.
         let text = t.draft.text();
-        let slash =
-            text.trim_start().starts_with('/') || crate::composer::commands::shell(&text).is_some();
+        let slash = !State::ordinary(&text);
         let action = match action {
             Action::Now if !t.busy || slash => return self.update(Msg::Send),
-            // Pictures go with a message of its own.
             Action::Now if !self.prefs.direct && t.steers_draft() => Action::Steer,
             Action::Now => Action::Add,
             other => other,
         };
-        let waiting = t.followups.direction.is_some() || !t.followups.live.is_empty();
+        if f.staged {
+            match action {
+                Action::Toggle
+                    if t.chat.id.is_some()
+                        && !t.detached_queue()
+                        && !t.busy
+                        && !t.loading
+                        && self.ssh_writable()
+                        && self.ssh_link().is_some_and(|l| {
+                            l.queue
+                                && l.knows(crate::transfer::QUEUE_HANDOFF)
+                                && (f.shots().next().is_none()
+                                    || l.knows(huddlemux_core::remote::bridge::QUEUE_FILES))
+                        }) =>
+                {
+                    let id = t.id;
+                    let req = self.tab().import_queue();
+                    return self.ssh_request(id, crate::ssh::Op::Queue, req);
+                }
+                Action::Toggle
+                | Action::Into(_)
+                | Action::AddLive
+                | Action::Add
+                | Action::Steer => {
+                    self.tab().error = "Aktarılan sıra ilk yanıttan sonra uzak sohbete kaydedilir. Mesajın gönderilmedi.".into();
+                    return Task::none();
+                }
+                Action::Save => {
+                    if let Some((_, text)) = f.edit_text()
+                        && let Err(why) = huddlemux_core::queue::validate(&text)
+                    {
+                        self.tab().error = why;
+                        return Task::none();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let route = match action {
+            Action::Add if !interrupt_checked => Some(SendRoute::Add),
+            Action::AddLive => Some(SendRoute::Live),
+            Action::Steer => Some(SendRoute::Steer),
+            Action::Into(id) => Some(SendRoute::Into(id)),
+            Action::Save => f.editing.as_ref().map(|(id, _)| SendRoute::Edit(*id)),
+            _ => None,
+        };
+        if route.is_some_and(|route| self.suite_check_secrets(route)) {
+            return Task::none();
+        }
+        if matches!(action, Action::Toggle) {
+            self.tab().followups.paused_live.clear();
+        }
+        let t = self.current();
+        let f = &t.followups;
+        let waiting = f.direction.is_some() || !f.live.is_empty();
         let action = match action {
             Action::Steer | Action::AddLive if !t.steers_draft() => return Task::none(),
-            Action::Steer if waiting => Action::AddLive,
+            // Stage pictures with a row ID before handing them off. Until the
+            // provider acknowledges that exact row the files remain recoverable.
+            Action::Steer if waiting || !t.pictures.is_empty() => Action::AddLive,
             Action::Keep(id) => {
                 self.tab().followups.unmark(id);
                 return Task::none();
@@ -676,13 +1086,17 @@ impl App {
             }
             other => other,
         };
-        let here = matches!(
-            action,
-            Action::Show | Action::Edit(_) | Action::Text(_) | Action::Leave
-        );
+        let here = f.staged
+            || matches!(
+                action,
+                Action::Show | Action::Edit(_) | Action::Text(_) | Action::Leave
+            );
         let closes = matches!(action, Action::Save | Action::Leave);
-        if let Action::Remove(id) | Action::Edit(id) | Action::Earlier(id) | Action::Later(id) =
-            action
+        if let Action::Remove(id)
+        | Action::Edit(id)
+        | Action::Earlier(id)
+        | Action::Later(id)
+        | Action::End(id) = action
             && t.followups.goes(id)
         {
             return Task::none();
@@ -732,10 +1146,14 @@ impl App {
             }
             Action::Earlier(id) => f.queue.earlier(id),
             Action::Later(id) => f.queue.later(id),
+            Action::End(id) => f.queue.to_end(id),
             Action::Remove(id) => {
                 f.unmark(id);
                 f.queue.remove(id);
                 f.pictures.remove(&id);
+                if f.queue.rows().is_empty() {
+                    f.staged = false;
+                }
             }
             Action::Edit(id) => {
                 if let Some(e) = f.queue.rows().iter().find(|e| e.id == id).cloned() {
@@ -776,7 +1194,13 @@ impl App {
     pub fn dequeue(&mut self) -> Task<Msg> {
         let t = self.tab();
         t.followups.ready = false;
-        if t.busy || t.brings() || t.followups.queue.rows().is_empty() {
+        let restart = t.followups.interrupt.take();
+        let front = t.followups.queue.rows().first().map(|e| (t.turn, e.id));
+        if restart.is_some() && restart != front {
+            t.followups.halt();
+            return Task::none();
+        }
+        if t.busy || t.brings() || t.followups.staged || t.followups.queue.rows().is_empty() {
             return Task::none();
         }
         if t.runs_there() {
@@ -788,7 +1212,7 @@ impl App {
             || t.loading
             || t.transfer.is_some()
             || t.carry.is_some()
-            || t.cancelled
+            || t.cancelled && restart.is_none()
             || t.followups.editing.is_some()
         {
             // An open edit lets the queue go on when it closes.
@@ -797,11 +1221,42 @@ impl App {
             t.followups.held = held;
             return Task::none();
         }
+        if t.ssh.is_some()
+            && t.followups
+                .queue
+                .rows()
+                .first()
+                .is_some_and(|r| t.followups.missing_files(r))
+        {
+            t.followups.halt();
+            t.followups.show = true;
+            t.error = MISSING_FILES.into();
+            return Task::none();
+        }
+        if t.ssh.is_none()
+            && !t.followups.queue.paused
+            && let Some(head) = t.followups.queue.rows().first()
+            && let Err(why) = t
+                .followups
+                .pictures(head.id)
+                .iter()
+                .try_for_each(Shot::verify_selection)
+        {
+            t.followups.halt();
+            t.followups.show = true;
+            t.error = why;
+            return Task::none();
+        }
         let Some(entry) = t.followups.queue.next_after(true) else {
             return Task::none();
         };
+        if restart.is_some() {
+            // The stopped turn is complete. The new upload is independently
+            // cancellable and may be resumed if the connection fails.
+            t.cancelled = false;
+        }
         if let Some(s) = &mut t.ssh {
-            s.claim = Some(entry.id);
+            s.claim = Some(entry.clone());
         }
         let draft = std::mem::take(&mut t.draft);
         let turn = t.turn;

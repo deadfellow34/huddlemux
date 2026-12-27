@@ -195,6 +195,58 @@ fn neon_steps_repeat_across_sessions_but_not_within_one_session() {
 }
 
 #[test]
+fn a_call_has_the_same_price_in_every_usage_total() {
+    let now = 1_797_752_520;
+    let model = "gpt-6.2-astra";
+    let tokens = Tokens {
+        input: 300_000,
+        read: 1_000,
+        output: 200,
+        total: 300_200,
+        ..Default::default()
+    };
+    let call = |at, model: &str| crate::model::Call {
+        at,
+        model: model.into(),
+        key: None,
+        tokens,
+    };
+    let mut main = Log::empty(Provider::Codex);
+    main.id = "main".into();
+    main.calls.push(call(now - 40 * time::DAY, model));
+    main.calls.push(call(now, ""));
+    let mut agent = Log::empty(Provider::Codex);
+    agent.parent = Some(main.id.clone());
+    agent.calls.push(call(now, model));
+    let index = Index::of(vec![main, agent]);
+    let filter = Filter {
+        all: true,
+        ..Default::default()
+    };
+    let report = index.snapshot(&filter, 7, now);
+    let session = &report.sessions[0];
+    let cost = crate::hud::estimate(model, tokens).unwrap();
+    for stats in [
+        session.period,
+        report.total,
+        report.by_provider[&Provider::Codex],
+        report.subscription,
+        report.daily[&(time::since(now, 1), Provider::Codex)],
+    ] {
+        assert_eq!((stats.count, stats.usd, stats.unpriced), (2, cost, true));
+    }
+    let priced = report.by_model[&(Provider::Codex, model)];
+    assert_eq!(
+        (priced.usd, priced.unpriced, priced.sub),
+        (cost, false, tokens.total)
+    );
+    assert!(report.by_model[&(Provider::Codex, "bilinmiyor")].unpriced);
+    assert_eq!(session.usage.usd, 2. * cost);
+    assert_eq!(session.usage.sub, tokens.total);
+    assert_eq!(report.total.sub, tokens.total);
+}
+
+#[test]
 fn codex_names_follow_replacements_truncation_and_removal() {
     let root = env::temp_dir().join(format!("hmux-names-{}", cache::hash(SystemTime::now())));
     let mut idx = index(&root);
@@ -328,5 +380,183 @@ fn a_codex_child_is_indexed_but_never_polled_as_a_listed_chat() {
     assert_eq!(index.data[&path].1.parent.as_deref(), Some("main"));
     assert!(index.written_to().is_empty());
     assert!(!index.ends.contains_key(&path));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[ignore = "offline idle activity benchmark"]
+fn bench_idle_with_subagents() {
+    let home = env::temp_dir().join(format!("huddlemux-idle-{}", cache::hash(SystemTime::now())));
+    for n in 0..30 {
+        let project = home.join(format!("claude/projects/p-{n}"));
+        let children = project.join("a/subagents");
+        fs::create_dir_all(&children).unwrap();
+        fs::write(project.join("a.jsonl"), "{}\n").unwrap();
+        for j in 0..20 {
+            fs::write(children.join(format!("child-{j}.jsonl")), "{}\n").unwrap();
+        }
+    }
+    let mut idx = index(&home);
+    assert_eq!(idx.logs().0.len(), 630);
+    idx.pulse();
+    let mut samples = Vec::new();
+    for _ in 0..31 {
+        let start = std::time::Instant::now();
+        let pulse = idx.pulse();
+        samples.push(start.elapsed().as_micros());
+        assert!(pulse.grown.is_none());
+    }
+    samples.sort_unstable();
+    println!("30 projects, 600 child logs median_us={}", samples[15]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn activity_walk_skips_only_logs_with_a_parent() {
+    let home = env::temp_dir().join(format!("huddlemux-walk-{}", cache::hash(SystemTime::now())));
+    let paths = [
+        "claude/projects/project/s.jsonl",
+        "claude/projects/project/s/subagents/one.jsonl",
+        "claude/projects/project/s/subagents/deeper/two.jsonl",
+        "claude/projects/another/task.jsonl",
+        "codex/sessions/2026/12/27/session.jsonl",
+    ];
+    for path in paths {
+        let file = home.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "{}\n").unwrap();
+    }
+    let idx = index(&home);
+    let all = idx.logs().0;
+    assert_eq!(all.len(), 5);
+    let parents = |logs: Vec<FileInfo>| {
+        let mut names: Vec<_> = logs
+            .into_iter()
+            .filter(|f| f.parent.is_none())
+            .map(|f| f.path)
+            .collect();
+        names.sort();
+        names
+    };
+    let (active, errors) = idx.logs_with_children::<false>();
+    assert_eq!((active.len(), errors), (3, 0));
+    assert_eq!(parents(active), parents(all));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn codex_chat_ledger_matches_index_including_separate_child_records() {
+    let home = env::temp_dir().join(format!("hmux-count-{}", cache::hash(SystemTime::now())));
+    let sessions = home.join("codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let log = sessions.join("rollout-root.jsonl");
+    fs::write(&log,r#"{"timestamp":"2026-12-20T10:01:00Z","type":"session_meta","payload":{"id":"root","cwd":"/tmp/demo","source":"cli"}}
+{"timestamp":"2026-12-20T10:01:01Z","type":"event_msg","payload":{"type":"user_message","message":"probe"}}
+{"timestamp":"2026-12-20T10:01:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90,"cached_input_tokens":30,"output_tokens":10,"total_tokens":100}}}}
+"#).unwrap();
+    let child = sessions.join("rollout-child.jsonl");
+    fs::write(&child,r#"{"timestamp":"2026-12-20T10:01:03Z","type":"session_meta","payload":{"id":"child","session_id":"root","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}},"cwd":"/tmp/demo"}}
+{"timestamp":"2026-12-20T10:01:04Z","type":"token_usage_record","payload":{"thread_id":"child","response_id":"call","model":"helper","usage":{"input_tokens":30,"output_tokens":10}}}
+"#).unwrap();
+    let mut idx = index(&home);
+    let mut chat = crate::chat::Chat::new(Provider::Codex, None).unwrap();
+    chat.id = Some("root".into());
+    let mut ledgers = crate::archive::ledger::Ledgers::default();
+    // Read the same data twice, then append one duplicate and one new record.
+    for expected in [140, 140, 180] {
+        if expected == 180 {
+            let mut append = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&child)
+                .unwrap();
+            for id in ["call", "later"] {
+                writeln!(append, r#"{{"timestamp":"2026-12-20T10:01:05Z","type":"token_usage_record","payload":{{"thread_id":"child","response_id":"{id}","model":"helper","usage":{{"input_tokens":30,"output_tokens":10}}}}}}"#).unwrap();
+            }
+        }
+        // Read complete logs without touching the user's on-disk index.
+        for file in idx.logs().0 {
+            let log = parse::read(&file.path, file.provider, 0, None, None, false).unwrap();
+            idx.data.insert(file.path, (file.stamp, log));
+        }
+        let report = idx.snapshot(
+            &Filter {
+                all: true,
+                ..Default::default()
+            },
+            30,
+            1798200000,
+        );
+        let ledger = ledgers
+            .read(&log, &chat, std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(ledger.whole);
+        assert_eq!(report.sessions[0].usage.tokens.total, expected);
+        assert_eq!(ledger.stats, report.sessions[0].usage);
+        assert_eq!(ledger.stats.tokens.read, 30);
+        assert_eq!(ledger.stats.sub, expected - 100);
+        assert_eq!(ledger.agents, 1);
+        assert_eq!(ledger.turns[0].stats, ledger.stats);
+        let wire = crate::remote::bridge::ledger::encode(&ledger);
+        let decoded = crate::remote::bridge::ledger::decode(&json::parse(wire.as_bytes()).unwrap());
+        assert_eq!(decoded, Some(ledger));
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn codex_descendants_without_session_ids_follow_parent_links_in_both_views() {
+    let home = env::temp_dir().join(format!("hmux-tree-{}", cache::hash(SystemTime::now())));
+    let sessions = home.join("codex/sessions/2022/01/01");
+    fs::create_dir_all(&sessions).unwrap();
+    let root = sessions.join("rollout-root.jsonl");
+    fs::write(&root,concat!(
+        r#"{"timestamp":"2022-01-01T10:00:00Z","type":"session_meta","payload":{"id":"root","cwd":"/tmp/demo","source":"cli"}}"#,"\n",
+        r#"{"timestamp":"2022-01-01T10:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"probe"}}"#,"\n"
+    )).unwrap();
+    let add = |id: &str, parent: &str, when: &str| {
+        fs::write(sessions.join(format!("rollout-{id}.jsonl")),format!(
+            r#"{{"type":"session_meta","payload":{{"id":"{id}","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent}"}}}}}}}}}}
+{{"timestamp":"2022-01-01T10:01:{when}Z","type":"token_usage_record","payload":{{"thread_id":"{id}","response_id":"response-{id}","usage":{{"input_tokens":10}}}}}}
+"#)).unwrap();
+    };
+    add("z", "b", "05");
+    add("b", "a", "04");
+    add("cycle-x", "cycle-y", "06");
+    add("cycle-y", "cycle-x", "07");
+    let mut chat = crate::chat::Chat::new(Provider::Codex, None).unwrap();
+    chat.id = Some("root".into());
+    let mut ledgers = crate::archive::ledger::Ledgers::default();
+    for expected in [0, 3, 3] {
+        if expected > 0 && !sessions.join("rollout-a.jsonl").exists() {
+            // The parent arrives after its descendants. The latter are newer
+            // and therefore sorted first in both the index and ledger scan.
+            add("a", "root", "03");
+        }
+        let mut idx = index(&home);
+        for file in idx.logs().0 {
+            let log = parse::read(&file.path, file.provider, 0, None, None, false).unwrap();
+            idx.data.insert(file.path, (file.stamp, log));
+        }
+        let report = idx.snapshot(
+            &Filter {
+                all: true,
+                ..Default::default()
+            },
+            0,
+            1798200000,
+        );
+        let ledger = ledgers
+            .read(&root, &chat, std::time::Duration::from_secs(2))
+            .unwrap();
+        let session = &report.sessions[0];
+        assert_eq!(
+            (ledger.agents, session.agents),
+            (expected, expected as usize)
+        );
+        assert_eq!(ledger.stats, session.usage);
+        assert_eq!(ledger.stats.sub, expected * 10);
+        assert_eq!(ledger.stats.tokens.total, expected * 10);
+        assert!(ledger.whole);
+    }
     fs::remove_dir_all(home).unwrap();
 }

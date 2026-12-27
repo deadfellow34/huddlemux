@@ -120,7 +120,10 @@ fn an_older_failure_only_says_what_it_was() {
     assert_eq!((count(words), count("Bağlantıları aç")), (1, 0));
     assert!(!all.iter().any(|t| t.contains("Bağlantılar’da")));
     // A turn the user stopped is no failure, but it can be sent again.
-    assert_eq!((count("Durduruldu"), count("Yeniden dene")), (1, 1));
+    assert_eq!(
+        (count("Yanıt gelmeden durduruldu."), count("Yeniden dene")),
+        (1, 1)
+    );
 }
 
 #[test]

@@ -189,6 +189,7 @@ pub fn clean(s: &str) -> String {
         .join(" ")
 }
 pub fn title(s: &str) -> String {
+    let s = crate::handoff::new_message(s);
     let s = crate::handoff::own(s);
     clean(&s.chars().take(240).collect::<String>())
 }

@@ -183,7 +183,17 @@ impl Workspace {
         if v["state"].yes() {
             let past = v["line"].text() == "/git log";
             let past = past.then(|| v["skip"].number().unwrap_or_default());
-            self.work.view(&dir, &mut result, past);
+            if past.is_some()
+                && v["filters"].items().len() == 5
+                && let ResultView::Git(git) = &mut result
+            {
+                let filters = std::array::from_fn(|i| v["filters"].items()[i].text().to_owned());
+                git.view = Some(Box::new(crate::git::wire::View::filtered(
+                    &dir, past, &filters,
+                )?));
+            } else {
+                self.work.view(&dir, &mut result, past);
+            }
             if let Some(chat) = own {
                 self.work.mine(chat, &mut result)
             }

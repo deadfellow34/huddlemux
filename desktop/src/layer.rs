@@ -16,7 +16,7 @@ use iced::{
 use std::any::Any;
 
 #[derive(Default)]
-struct Focus(bool);
+struct Focus(bool, Option<usize>);
 impl Focusable for Focus {
     fn is_focused(&self) -> bool {
         self.0
@@ -25,7 +25,7 @@ impl Focusable for Focus {
         self.0 = true
     }
     fn unfocus(&mut self) {
-        self.0 = false
+        *self = Self::default();
     }
 }
 
@@ -73,6 +73,7 @@ struct Scope<'a> {
     content: El<'a>,
     blocked: bool,
     action: Option<Msg>,
+    choice: Option<Choice<'a>>,
     anchor: Option<(u64, Rectangle)>,
     /// Report which renderer draws (graphics::Backend) on the next redraw.
     probe: bool,
@@ -86,6 +87,7 @@ pub fn background(content: El<'_>, blocked: bool, probe: bool) -> El<'_> {
         content,
         blocked,
         action: None,
+        choice: None,
         anchor: None,
         probe,
         root: false,
@@ -98,6 +100,7 @@ pub fn root(content: El<'_>) -> El<'_> {
         content,
         blocked: false,
         action: None,
+        choice: None,
         anchor: None,
         probe: false,
         root: true,
@@ -128,17 +131,49 @@ pub fn focusable(content: El<'_>, action: Msg) -> El<'_> {
         content,
         blocked: false,
         action: Some(action),
+        choice: None,
         anchor: None,
         probe: false,
         root: false,
     })
 }
 
+struct Choice<'a> {
+    labels: Vec<String>,
+    selected: Option<usize>,
+    apply: Box<dyn Fn(usize) -> Msg + 'a>,
+}
+/// The native list handles the pointer. Keys preview a value in the same field,
+/// without applying a change of language, font or theme until Enter.
+pub fn choice<'a>(
+    content: El<'a>,
+    labels: Vec<String>,
+    selected: Option<usize>,
+    apply: impl Fn(usize) -> Msg + 'a,
+) -> El<'a> {
+    if labels.is_empty() {
+        return content;
+    }
+    El::new(Scope {
+        content,
+        blocked: false,
+        action: None,
+        choice: Some(Choice {
+            labels,
+            selected,
+            apply: Box::new(apply),
+        }),
+        anchor: None,
+        probe: false,
+        root: false,
+    })
+}
 pub fn anchor(content: El<'_>, id: u64, bounds: Rectangle) -> El<'_> {
     El::new(Scope {
         content,
         blocked: false,
         action: None,
+        choice: None,
         anchor: Some((id, bounds)),
         probe: false,
         root: false,
@@ -188,19 +223,54 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
             },
             viewport,
         );
-        if self.action.is_some() && tree.state.downcast_ref::<Focus>().0 {
-            use iced::advanced::Renderer as _;
-            r.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: iced::Border::default()
-                        .rounded(8)
-                        .width(1.5)
-                        .color(theme.palette().primary),
-                    ..Default::default()
-                },
-                iced::Color::TRANSPARENT,
-            );
+        let focus = tree.state.downcast_ref::<Focus>();
+        if (self.action.is_some() || self.choice.is_some()) && focus.0 {
+            use iced::advanced::{
+                Renderer as _,
+                text::{self, Renderer as _},
+            };
+            let c = crate::theme::colors(theme);
+            let bounds = layout.bounds();
+            if let Some(choice) = &self.choice
+                && let Some(label) = focus.1.and_then(|i| choice.labels.get(i))
+            {
+                let inner = bounds.shrink(3);
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: inner,
+                        border: iced::Border::default().rounded(6),
+                        ..Default::default()
+                    },
+                    c.active,
+                );
+                let words = text::Text {
+                    content: label.clone(),
+                    bounds: inner.size(),
+                    size: iced::Pixels(13.),
+                    line_height: text::LineHeight::default(),
+                    font: r.default_font(),
+                    align_x: text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                };
+                if let Some(clip) = inner.intersection(viewport) {
+                    r.fill_text(words, inner.center(), c.fg, clip);
+                }
+            }
+            for (gap, color) in [(2., c.bg), (4., c.fg)] {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: bounds.expand(gap),
+                        border: iced::Border::default()
+                            .rounded(8. + gap)
+                            .width(2.)
+                            .color(color),
+                        ..Default::default()
+                    },
+                    iced::Color::TRANSPARENT,
+                );
+            }
         }
     }
     fn operate(
@@ -223,7 +293,7 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
                 return;
             }
         }
-        if self.action.is_some() {
+        if self.action.is_some() || self.choice.is_some() {
             op.focusable(None, layout.bounds(), tree.state.downcast_mut::<Focus>());
         }
         self.content
@@ -285,7 +355,44 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
         }
         let focus = tree.state.downcast_mut::<Focus>();
         if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
-            focus.0 = false
+            focus.unfocus();
+        }
+        if focus.0
+            && let Some(choice) = &self.choice
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                modifiers,
+                repeat,
+                ..
+            }) = event
+            && modifiers.is_empty()
+        {
+            let len = choice.labels.len();
+            let at = focus.1.filter(|i| *i < len).or(choice.selected);
+            match key {
+                Named::ArrowDown | Named::ArrowRight => {
+                    focus.1 = Some(at.map_or(0, |i| (i + 1) % len))
+                }
+                Named::ArrowUp | Named::ArrowLeft => {
+                    focus.1 = Some(at.map_or(len - 1, |i| (i + len - 1) % len))
+                }
+                Named::Home => focus.1 = Some(0),
+                Named::End => focus.1 = Some(len - 1),
+                Named::Escape if focus.1.is_some() => focus.1 = None,
+                Named::Enter | Named::Space => {
+                    if !*repeat {
+                        if let Some(i) = focus.1.take().filter(|i| *i < len) {
+                            shell.publish((choice.apply)(i));
+                        } else {
+                            focus.1 = Some(at.unwrap_or(0));
+                        }
+                    }
+                }
+                _ => return,
+            }
+            shell.request_redraw();
+            shell.capture_event();
+            return;
         }
         if focus.0
             && let Some(action) = &self.action
@@ -348,6 +455,7 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
 /// highlighted row. Without a message it only passes everything on.
 pub fn pointed(content: El<'_>, onto: Option<Msg>) -> El<'_> {
     El::new(Aware {
+        watch: None,
         content,
         onto,
         keys: None,
@@ -358,6 +466,7 @@ pub fn pointed(content: El<'_>, onto: Option<Msg>) -> El<'_> {
 /// pointer stays in view.
 pub fn held(content: El<'_>, on: bool) -> El<'_> {
     El::new(Aware {
+        watch: None,
         content,
         onto: None,
         keys: None,
@@ -368,6 +477,7 @@ type Keys = fn(&Key, keyboard::Modifiers) -> Option<Msg>;
 /// Takes some keys before the field that has the focus does.
 pub fn keyed(field: El<'_>, keys: Keys) -> El<'_> {
     El::new(Aware {
+        watch: None,
         content: field,
         onto: None,
         keys: Some(keys),
@@ -384,7 +494,17 @@ impl Operation for Focused {
         self.0 |= state.is_focused()
     }
 }
+pub fn watch_toast(content: El<'_>, focused: bool) -> El<'_> {
+    El::new(Aware {
+        content,
+        watch: Some(focused),
+        onto: None,
+        keys: None,
+        held: false,
+    })
+}
 struct Aware<'a> {
+    watch: Option<bool>,
     content: El<'a>,
     onto: Option<Msg>,
     keys: Option<Keys>,
@@ -455,6 +575,18 @@ impl Widget<Msg, Theme, Renderer> for Aware<'_> {
             shell.publish(onto)
         }
         let content = self.content.as_widget_mut();
+        if let Some(before) = self.watch
+            && matches!(
+                event,
+                Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
+            let mut focused = Focused(false);
+            content.operate(tree, layout, r, &mut focused);
+            if focused.0 != before {
+                shell.publish(Msg::ToastFocus(focused.0));
+            }
+        }
         if let Some(keys) = self.keys
             && let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
             && let Some(msg) = keys(key, *modifiers)

@@ -86,7 +86,12 @@ impl App {
                 .padding([3, 9])
                 .style(move |_| surface(c.active, Color::TRANSPARENT, 7.))
         });
-        let field = bare_field(p.level.ask(), &p.typed)
+        let hint = if p.level == Level::Chats {
+            self.chat_search_hint()
+        } else {
+            p.level.ask()
+        };
+        let field = bare_field(hint, &p.typed)
             .id(FIELD)
             .size(16)
             .on_input(|s| Move::Typed(s).into())
@@ -193,6 +198,8 @@ impl App {
             .padding([0, 14]);
         if self.palette.hunting() && !p.items.is_empty() {
             foot = foot.push(small("Mesajlar aranıyor…", c.muted))
+        } else if let Some(scope) = self.hunt_scope() {
+            foot = foot.push(small(scope, c.muted))
         } else if p.rest > 0 {
             foot = foot.push(small(format!("{} sonuç daha var", p.rest), c.muted))
         } else if p.level == Level::All && p.typed.is_empty() {

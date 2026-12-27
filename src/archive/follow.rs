@@ -27,7 +27,7 @@ pub const SILENCE: i64 = 30 * 60;
 pub enum State {
     Runs,
     Done,
-    /// The user stopped it.
+    /// The provider recorded an interruption.
     Stopped,
     /// Nobody has written its end.
     Lost,
@@ -87,8 +87,8 @@ impl Follow {
         let mut log = Archive::new(path, chat, "")?;
         let found = Found::look(&mut log)?;
         let head = head(&mut log)?;
-        let crew = Crew::beside(path, chat);
-        let begun = crew.as_ref().and_then(Crew::heard).is_some();
+        let crew = Crew::beside(path, chat, &head);
+        let begun = crew.as_ref().is_some_and(Crew::needs_start);
         let mut follow = Self {
             path: path.to_owned(),
             chat: chat.clone(),
@@ -179,6 +179,9 @@ impl Follow {
     }
     fn row(&mut self, row: Value<'_>, fresh: &mut Vec<Entry>) {
         let sign = sign(&row, self.chat.connection.provider());
+        if matches!(sign, Some(Sign::Ends(_))) && !self.reader.matches_turn(&row) {
+            return;
+        }
         self.deaf &= !matches!(sign, Some(Sign::Begins | Sign::Command));
         if self.deaf {
             return;
@@ -202,8 +205,14 @@ impl Follow {
                 self.state = State::Runs
             }
             Some(Sign::Goes) => self.state = State::Runs,
-            // Its words are not from the user.
-            Some(Sign::Ends(State::Stopped)) => return self.state = State::Stopped,
+            // Claude's synthetic stop text is not a user message. Codex carries a
+            // separate abort event that must survive a later turn in this poll.
+            Some(Sign::Ends(State::Stopped))
+                if self.chat.connection.provider() != Provider::Codex =>
+            {
+                self.state = State::Stopped;
+                return;
+            }
             Some(Sign::Ends(state)) => self.state = state,
             Some(Sign::Command) | None => {}
         }
@@ -426,7 +435,7 @@ fn antigravity(row: &Value<'_>) -> Option<Sign> {
         _ => None,
     }
 }
-fn codex(row: &Value<'_>) -> Option<Sign> {
+pub(super) fn codex(row: &Value<'_>) -> Option<Sign> {
     if row["type"].text() != "event_msg" {
         return None;
     }

@@ -87,6 +87,24 @@ fn the_line_never_needs_more_than_the_box_has() {
     }
 }
 #[test]
+fn simple_mode_keeps_permissions_and_effort_selection_available() {
+    let mut a = app(Connection::Claude);
+    a.width = 1100.;
+    a.tab().chat.model = Some("claude-opus-5-6".into());
+    a.tab().chat.effort = Some("xhigh".into());
+    let count = |a: &App| a.chips(a.worded(), a.ink()).len();
+    let all = count(&a);
+    assert!(a.chip_effort().is_some());
+    let _ = a.slash("/simple");
+    assert_eq!(a.chip_effort(), None);
+    assert!(a.mode_shown().is_some());
+    assert!(count(&a) < all);
+    assert!(a.effort_level().is_some());
+    let _ = a.slash("/expert");
+    assert_eq!(count(&a), all);
+}
+
+#[test]
 fn a_small_window_still_names_the_mode_and_the_effort() {
     let mut a = app(Connection::Claude);
     a.tab().chat.model = Some("claude-opus-5-6".into());
@@ -153,6 +171,7 @@ fn live_shortcut_and_stop_fit_together_at_typical_chat_widths() {
     t.draft = iced::widget::text_editor::Content::with_text("Şunu da kontrol et");
     for width in [608., 720., 940., 1320.] {
         a.width = width;
+        a.tab().agent_limit = std::num::NonZeroU8::new(255);
         let needs = taken(&a, &r);
         let has = a.chat_width() - 2. * super::super::BESIDE;
         assert!(needs <= has, "{width}: {needs} of {has}");

@@ -11,7 +11,7 @@ struct Room {
     shown: Receiver<Wire>,
     answers: Option<mpsc::SyncSender<(u64, u64, Answer)>>,
     decisions: mpsc::Receiver<(u64, u64, Answer)>,
-    directions: mpsc::Receiver<(u64, String)>,
+    directions: mpsc::Receiver<Direction>,
     cancel: AtomicBool,
     picked: Picked,
     ends: Ends,
@@ -181,6 +181,31 @@ fn an_answer_that_finds_no_room_is_not_taken() {
     assert!(handle.answer(&request, Answer::Session));
     assert!(!handle.answer(&request, Answer::Allow));
     assert_eq!(waiting.try_recv(), Ok((TURN, 1, Answer::Session)));
+}
+
+#[test]
+fn pictures_stay_with_their_direction_and_only_reach_the_right_turn() {
+    let mut room = Room::new();
+    let mut handle = Handle::idle().0;
+    (handle.directions, room.directions) = mpsc::sync_channel(2);
+    let pictures = vec![Picture::kept("ekran.png".into())];
+    assert!(handle.steer(TURN - 1, "Önceki".into(), pictures.clone()));
+    assert!(handle.steer(TURN, "Now".into(), pictures.clone()));
+    let mut gui = room.gui();
+    assert_eq!(
+        gui.take_direction_with_pictures(),
+        Some(("Now".into(), pictures.clone()))
+    );
+    assert_eq!(gui.take_direction_with_pictures(), None);
+    // A text-only provider must never accept a caption by itself.
+    assert!(handle.steer(TURN, "Ekrana bak".into(), pictures));
+    assert_eq!(gui.take_direction(), None);
+    assert!(matches!(
+        room.outputs()[..],
+        [Output::Steering(Steering::Unconfirmed)]
+    ));
+    assert!(handle.steer(TURN, "Devam".into(), vec![]));
+    assert_eq!(room.gui().take_direction().as_deref(), Some("Devam"));
 }
 
 #[test]

@@ -12,8 +12,8 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
@@ -28,17 +28,125 @@ const VERSION_ERR: &str =
 pub type Cancel = Arc<AtomicBool>;
 pub struct Pipe {
     stop: Cancel,
-    queue: mpsc::SyncSender<Job>,
-    /// Last measured round-trip time in milliseconds (`u32::MAX` = not measured yet).
-    latency_ms: AtomicU32,
+    queue: Arc<Dispatcher>,
+}
+
+pub(super) const FULL: &str = "SSH istek sırası dolu. Birazdan yeniden dene.";
+type Reply = Result<Value, String>;
+struct Job {
+    request: Value,
+    since: Instant,
+    listeners: Vec<mpsc::SyncSender<Reply>>,
+}
+impl Job {
+    fn urgent(&self) -> bool {
+        matches!(
+            self.request["op"].as_str(),
+            Some("cancel" | "answer" | "grant")
+        )
+    }
+    fn complete(self, result: Reply) {
+        let mut listeners = self.listeners.into_iter();
+        if let Some(first) = listeners.next() {
+            for tx in listeners {
+                let _ = tx.send(result.clone());
+            }
+            let _ = first.send(result);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Dispatcher {
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+    #[cfg(test)]
+    waiting: Option<mpsc::Sender<()>>,
+    sample: Mutex<Option<(u32, u32, i64)>>,
+}
+impl Dispatcher {
+    fn submit(
+        &self,
+        request: Value,
+        tx: mpsc::SyncSender<Reply>,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut jobs = self.jobs.lock().map_err(|_| LOST)?;
+        if matches!(
+            request["op"].as_str(),
+            Some("poll" | "list" | "runs" | "receipt")
+        ) && let Some(job) = jobs.last_mut().filter(|j| j.request == request)
+            && job.listeners.len() < 16
+        {
+            job.listeners.push(tx);
+            return Ok(());
+        }
+        let job = Job {
+            request,
+            since: Instant::now(),
+            listeners: vec![tx],
+        };
+        // Controls have already dismissed their UI. A verification poll collects
+        // a running job and releases its server slot. Wait for local admission
+        // in both cases, without replaying a request that went over the wire.
+        let capacity = if job.urgent() { 16 } else { 12 };
+        if jobs.len() >= capacity && !job.urgent() && job.request["op"] != "verify_poll" {
+            return Err(FULL.into());
+        }
+        while jobs.len() >= capacity && !stop.load(Ordering::Acquire) {
+            #[cfg(test)]
+            if let Some(tx) = &self.waiting {
+                let _ = tx.send(());
+            }
+            jobs = self
+                .ready
+                .wait_timeout(jobs, Duration::from_millis(100))
+                .map_err(|_| LOST)?
+                .0;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(LOST.into());
+        }
+        jobs.push(job);
+        self.ready.notify_all();
+        Ok(())
+    }
+    fn next(&self, stop: &AtomicBool) -> Option<Job> {
+        let mut jobs = self.jobs.lock().ok()?;
+        while !stop.load(Ordering::Acquire) {
+            if !jobs.is_empty() {
+                let index = jobs.iter().position(Job::urgent).unwrap_or(0);
+                let job = jobs.remove(index);
+                self.ready.notify_all();
+                return Some(job);
+            }
+            jobs = self
+                .ready
+                .wait_timeout(jobs, Duration::from_secs(1))
+                .ok()?
+                .0;
+        }
+        None
+    }
+    fn measured(&self, job: &Job, sent: Instant) {
+        let ms = |d: Duration| d.as_millis().min(u32::MAX as u128) as u32;
+        if let Ok(mut sample) = self.sample.lock() {
+            *sample = Some((
+                ms(sent.duration_since(job.since)),
+                ms(sent.elapsed()),
+                huddlemux_core::time::now(),
+            ));
+        }
+    }
 }
 impl Pipe {
     pub fn latency_ms(&self) -> Option<u32> {
-        let v = self.latency_ms.load(Ordering::Relaxed);
-        (v != u32::MAX).then_some(v)
+        self.timing().map(|(q, r, _)| q.saturating_add(r))
+    }
+    pub(crate) fn timing(&self) -> Option<(u32, u32, i64)> {
+        *self.queue.sample.lock().ok()?
     }
 }
-type Job = (Value, mpsc::SyncSender<Result<Value, String>>);
 impl Drop for Pipe {
     fn drop(&mut self) {
         self.close()
@@ -400,23 +508,32 @@ impl Pipe {
             quit.store(true, Ordering::Release);
             let _ = tell.send(Fault::of(code, &said.join().unwrap_or_default()));
         });
-        let (queue, rx) = mpsc::sync_channel::<Job>(12);
+        let queue = Arc::new(Dispatcher::default());
+        let rx = queue.clone();
         let quit = stop.clone();
         thread::spawn(move || {
             let mut nonce = String::new();
-            for (n, (mut request, answer)) in rx.into_iter().enumerate() {
+            let mut id = 1_u64;
+            while let Some(mut job) = rx.next(&quit) {
+                let mut request = job.request.take();
                 if quit.load(Ordering::Acquire) {
                     break;
                 }
-                let id = n + 1;
+                request["id"] = json!(id);
+                request["v"] = json!(VERSION);
+                request["server"] = json!(nonce);
+                let Ok(wire) = serde_json::to_vec(&request) else {
+                    job.complete(Err(LOST.into()));
+                    break;
+                };
+                // Nothing went over the wire. Other chats may still be running
+                // on this connection and the next request can use the same id.
+                if wire.len() >= MAX_REQUEST {
+                    job.complete(Err("SSH isteği boyut sınırını aştı.".into()));
+                    continue;
+                }
+                let sent = Instant::now();
                 let response = (|| {
-                    request["id"] = json!(id);
-                    request["v"] = json!(VERSION);
-                    request["server"] = json!(nonce);
-                    let wire = serde_json::to_vec(&request).map_err(|_| LOST)?;
-                    if wire.len() >= MAX_REQUEST {
-                        return Err("SSH isteği boyut sınırını aştı.");
-                    }
                     stdin
                         .write_all(&wire)
                         .and_then(|_| stdin.write_all(b"\n"))
@@ -441,11 +558,13 @@ impl Pipe {
                     }
                     Ok(v.take())
                 })();
+                rx.measured(&job, sent);
                 let failed = response.is_err();
-                let _ = answer.send(response.map_err(String::from));
+                job.complete(response.map_err(String::from));
                 if failed {
                     break;
                 }
+                id += 1;
             }
             // How the command ends tells what went wrong, so it may end by itself.
             drop(stdin);
@@ -455,11 +574,7 @@ impl Pipe {
             }
             quit.store(true, Ordering::Release);
         });
-        let peer = Arc::new(Self {
-            stop,
-            queue,
-            latency_ms: AtomicU32::new(u32::MAX),
-        });
+        let peer = Arc::new(Self { stop, queue });
         let hello = match peer.exchange(super::ask::hello()) {
             Ok((_, hello)) => hello,
             Err(reason) if reason != LOST && !outdated(&reason) => return Err(reason.into()),
@@ -484,7 +599,8 @@ impl Pipe {
         Ok((peer, hello))
     }
     pub fn close(&self) {
-        self.stop.store(true, Ordering::Release)
+        self.stop.store(true, Ordering::Release);
+        self.queue.ready.notify_all();
     }
     pub fn closed(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -496,22 +612,24 @@ impl Pipe {
     pub(super) fn to(
         mut answer: impl FnMut(Value) -> Result<Value, String> + Send + 'static,
     ) -> Arc<Self> {
-        let (queue, jobs) = mpsc::sync_channel::<Job>(12);
+        let queue = Arc::new(Dispatcher::default());
+        let jobs = queue.clone();
+        let stop = Cancel::default();
+        let quit = stop.clone();
         thread::spawn(move || {
-            for (n, (request, reply)) in jobs.into_iter().enumerate() {
-                let reply_with = match answer(request) {
+            let mut n = 0u64;
+            while let Some(mut job) = jobs.next(&quit) {
+                let sent = Instant::now();
+                let reply_with = match answer(job.request.take()) {
                     Ok(data) => json!({"seq":n + 1,"data":data}),
                     Err(e) => json!({"seq":n + 1,"error":e}),
                 };
-                let _ = reply.send(Ok(reply_with));
+                n += 1;
+                jobs.measured(&job, sent);
+                job.complete(Ok(reply_with));
             }
         });
-        let stop = Cancel::default();
-        Arc::new(Self {
-            stop,
-            queue,
-            latency_ms: AtomicU32::new(u32::MAX),
-        })
+        Arc::new(Self { stop, queue })
     }
 }
 impl Channel for Pipe {
@@ -554,15 +672,14 @@ impl Pipe {
     fn round_trip(&self, req: Value) -> Result<(u64, Value), String> {
         debug_assert!(OURS.iter().all(|key| req[key].is_null()), "{req}");
         let (tx, rx) = mpsc::sync_channel(1);
-        self.queue
-            .try_send((req, tx))
-            .map_err(|_| "SSH istek sırası dolu veya bağlantı kapandı.")?;
+        if self.closed() {
+            return Err(LOST.into());
+        }
+        self.queue.submit(req, tx, &self.stop)?;
         let start = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(res) => {
-                    let ms = start.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32;
-                    self.latency_ms.store(ms, Ordering::Relaxed);
                     let mut reply = res?;
                     if let Some(e) = reply["error"].as_str() {
                         return Err(huddlemux_core::model::clean(e));
@@ -585,6 +702,56 @@ impl Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_reads_share_a_slot_and_controls_have_reserved_capacity() {
+        let queue = Dispatcher::default();
+        let stop = AtomicBool::new(false);
+        let submit = |v| queue.submit(v, mpsc::sync_channel(1).0, &stop);
+        for i in 0..12 {
+            for _ in 0..2 {
+                submit(json!({"op":"poll","key":i})).unwrap();
+            }
+        }
+        assert_eq!(submit(json!({"op":"list"})).unwrap_err(), FULL);
+        submit(json!({"op":"cancel"})).unwrap();
+        submit(json!({"op":"answer"})).unwrap();
+        submit(json!({"op":"grant","write":false})).unwrap();
+        for op in ["cancel", "answer", "grant", "poll"] {
+            assert_eq!(queue.next(&stop).unwrap().request["op"], op);
+        }
+    }
+
+    #[test]
+    fn saturated_controls_and_verification_polls_wait_for_admission_and_stop_on_disconnect() {
+        for op in ["cancel", "answer", "grant", "verify_poll"] {
+            let limit = if op == "verify_poll" { 12 } else { 16 };
+            let (tx, blocked) = mpsc::channel();
+            let queue = Dispatcher {
+                waiting: Some(tx),
+                ..Dispatcher::default()
+            };
+            let stop = AtomicBool::new(false);
+            let submit = |v| queue.submit(v, mpsc::sync_channel(1).0, &stop);
+            for key in 0..limit {
+                let filler = if key < 12 { "poll" } else { "answer" };
+                submit(json!({"op":filler,"key":key})).unwrap();
+            }
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| submit(json!({"op":op,"token":"waiting"})));
+                let entered = blocked.recv_timeout(Duration::from_secs(5));
+                queue.next(&stop).unwrap();
+                entered.expect("must block on admission before a slot opens");
+                waiting.join().unwrap().unwrap();
+            });
+            let jobs = queue.jobs.lock().unwrap();
+            assert_eq!(jobs.len(), limit);
+            assert_eq!(jobs.last().unwrap().request["token"], "waiting");
+            drop(jobs);
+            stop.store(true, Ordering::Release);
+            assert_eq!(submit(json!({"op":op})).unwrap_err(), LOST);
+        }
+    }
+
     #[test]
     fn a_long_check_does_not_hold_the_ssh_channel() {
         let mut polls = 0;
@@ -746,6 +913,34 @@ mod tests {
             })
         };
         cmd
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_local_size_error_keeps_other_turns_on_the_same_channel_alive() {
+        let hello = json!({"v":VERSION,"seq":1,"id":1,"key":0,"server":"s".repeat(24),
+            "data":{"features":["list","read","send","poll","cancel"],
+                "scope":"read","version":"0.22.0"}});
+        let poll = json!({"v":VERSION,"seq":2,"id":2,"key":7,"server":"s".repeat(24),
+            "data":{"active":true}});
+        // The rejected request never reaches the server. A subsequent malformed
+        // reply still ends the channel.
+        let line = format!(
+            "read a; echo '{hello}'; read b; echo '{poll}'; read c; echo bad; cat >/dev/null"
+        );
+        let cmd = shell("/bin/sh", "/".as_ref(), &line);
+        let (pipe, _) = Pipe::over(cmd, Cancel::default()).unwrap();
+        let large = json!({"op":"send","key":1,"text":"x".repeat(MAX_REQUEST)});
+        assert_eq!(
+            pipe.exchange(large).unwrap_err(),
+            "SSH isteği boyut sınırını aştı."
+        );
+        let ask = json!({"op":"poll","key":7});
+        assert_eq!(
+            pipe.exchange(ask.clone()).unwrap(),
+            (2, json!({"active":true}))
+        );
+        assert_eq!(pipe.exchange(ask.clone()).unwrap_err(), VERSION_ERR);
+        assert!(pipe.exchange(ask).is_err());
     }
     #[cfg(unix)]
     #[test]

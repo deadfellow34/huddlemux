@@ -27,6 +27,7 @@ pub struct State {
     tag: String,
     confirm: String,
     passed: usize,
+    resume: bool,
     result: String,
     error: String,
 }
@@ -48,7 +49,7 @@ pub enum Action {
     Check,
     Publish(String),
     Loaded(u64, Result<Box<Plan>, String>),
-    Checked(u64, Result<(usize, String), String>),
+    Checked(u64, Result<(usize, String, bool), String>),
 }
 fn msg(a: Action) -> Msg {
     Act::Release(a).into()
@@ -72,7 +73,7 @@ fn repo(url: &str) -> Option<String> {
     };
     (valid(owner) && valid(project)).then(|| name.to_owned())
 }
-fn version(tag: &str) -> Option<[u32; 3]> {
+pub(super) fn version(tag: &str) -> Option<[u32; 3]> {
     let mut fields = tag.strip_prefix('v').unwrap_or(tag).split('.');
     let mut v = [0; 3];
     for n in &mut v {
@@ -229,16 +230,137 @@ fn plan(dir: &Path) -> Result<Box<Plan>, String> {
 }
 fn checks(v: &Value, head: &str) -> Result<usize, String> {
     let runs = v["check_runs"].as_array().ok_or(FAILED)?;
-    if runs.is_empty()
+    // Push and manual CI run mutually exclusive jobs. Never let an unrelated
+    // success stand in for the required quick job or the complete matrix.
+    let success = |name: &str| {
+        runs.iter()
+            .any(|r| r["name"] == name && r["conclusion"] == "success")
+    };
+    let quick = success("quick");
+    let matrix = [
+        "cli (ubuntu-latest)",
+        "cli (macos-15)",
+        "desktop (ubuntu-latest)",
+        "desktop (macos-15)",
+        "desktop (windows-latest)",
+    ];
+    let full = matrix.iter().all(|name| success(name));
+    let valid = |r: &Value| {
+        let name = r["name"].as_str().unwrap_or_default();
+        let optional = (quick && (matches!(name, "cli" | "desktop") || matrix.contains(&name)))
+            || (full && name == "quick");
+        r["head_sha"] == head
+            && r["status"] == "completed"
+            && (r["conclusion"] == "success" || optional && r["conclusion"] == "skipped")
+    };
+    if !(quick || full)
         || v["total_count"].as_u64() != Some(runs.len() as u64)
-        || runs.iter().any(|r| {
-            r["head_sha"] != head || r["status"] != "completed" || r["conclusion"] != "success"
-        })
+        || !runs.iter().all(valid)
     {
-        return Err("Eksik, bekleyen veya başarısız GitHub denetimleri var.".into());
+        let mut details = String::from("Eksik, bekleyen veya başarısız GitHub denetimleri var.");
+        if !quick && !full {
+            details.push_str(" quick / cli + desktop");
+        }
+        for run in runs.iter().filter(|r| !valid(r)) {
+            let name = clean(run["name"].as_str().unwrap_or("?"));
+            let state = run["conclusion"]
+                .as_str()
+                .or_else(|| run["status"].as_str())
+                .unwrap_or("?");
+            let url = run["html_url"]
+                .as_str()
+                .filter(|s| s.starts_with("https://github.com/"))
+                .unwrap_or_default();
+            details.push_str(&format!("\n{name} · {} · {}", clean(state), clean(url)));
+        }
+        return Err(details);
     }
     Ok(runs.len())
 }
+fn all_checks(
+    base: &str,
+    head: &str,
+    api: impl Fn(&[&str]) -> Result<Value, String>,
+) -> Result<usize, String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    let mut expected = None;
+    for page in 1..=100 {
+        let v = api(&[&format!(
+            "{base}/commits/{head}/check-runs?per_page=100&page={page}"
+        )])?;
+        let count = v["total_count"].as_u64().ok_or(FAILED)?;
+        if *expected.get_or_insert(count) != count {
+            return Err(FAILED.into());
+        }
+        let runs = v["check_runs"].as_array().ok_or(FAILED)?;
+        for r in runs {
+            if !ids.insert(r["id"].as_u64().ok_or(FAILED)?) {
+                return Err(FAILED.into());
+            }
+            rows.push(r.clone());
+        }
+        if rows.len() as u64 >= count || runs.len() != 100 {
+            return checks(
+                &serde_json::json!({"total_count":count,"check_runs":rows}),
+                head,
+            );
+        }
+    }
+    Err(FAILED.into())
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    New,
+    Resume,
+    Published(String),
+}
+
+fn target(
+    base: &str,
+    tag: &str,
+    head: &str,
+    api: impl Fn(&[&str]) -> Result<Value, String>,
+) -> Result<Target, String> {
+    let exact = format!("refs/tags/{tag}");
+    let refs = api(&[&format!("{base}/git/matching-refs/tags/{tag}")])?;
+    let refs = refs
+        .as_array()
+        .filter(|rows| rows.len() < 30)
+        .ok_or(FAILED)?;
+    let mut exists = false;
+    for r in refs {
+        if r["ref"].as_str().ok_or(FAILED)? == exact {
+            if exists || r["object"]["type"] != "commit" || r["object"]["sha"] != head {
+                return Err(MOVED.into());
+            }
+            exists = true;
+        }
+    }
+    // A failed GET by tag is ambiguous. Only an exhausted list proves absence.
+    for page in 1..=100 {
+        let releases = api(&[&format!("{base}/releases?per_page=100&page={page}")])?;
+        let rows = releases.as_array().ok_or(FAILED)?;
+        for r in rows {
+            if r["tag_name"].as_str().ok_or(FAILED)? == tag {
+                if !exists || r["draft"] != false {
+                    return Err(MOVED.into());
+                }
+                let url = r["html_url"]
+                    .as_str()
+                    .filter(|s| s.starts_with("https://github.com/"))
+                    .ok_or(FAILED)?;
+                return Ok(Target::Published(clean(url)));
+            }
+        }
+        if rows.len() < 100 {
+            return Ok(if exists { Target::Resume } else { Target::New });
+        }
+    }
+    Err(FAILED.into())
+}
+
 // Creation must fail if another publisher won the race. Never update or delete
 // a ref, even after a timeout. Re-read it immediately before creating the release.
 fn reserve(
@@ -279,7 +401,12 @@ impl Plan {
             && tag.starts_with('v')
             && version(tag).is_some_and(|n| n > version(&self.last).unwrap_or_default())
     }
-    fn request(&self, dir: &Path, tag: &str, publish: bool) -> Result<(usize, String), String> {
+    fn request(
+        &self,
+        dir: &Path,
+        tag: &str,
+        publish: Option<bool>,
+    ) -> Result<(usize, String, bool), String> {
         if !self.valid(tag) || *plan(dir)? != *self {
             return Err(MOVED.into());
         }
@@ -293,30 +420,29 @@ impl Plan {
         if api(&[&base])?["full_name"] != self.repo {
             return Err(MOVED.into());
         }
-        let checks = checks(
-            &api(&[&format!(
-                "{base}/commits/{}/check-runs?per_page=100",
-                self.head
-            )])?,
-            &self.head,
-        )?;
-        let refs = api(&[&format!("{base}/git/matching-refs/tags/{tag}")])?;
-        let exact = format!("refs/tags/{tag}");
-        if !refs.as_array().is_some_and(|rows| {
-            rows.len() < 30
-                && rows
-                    .iter()
-                    .all(|r| r["ref"].as_str().is_some_and(|s| s != exact))
-        }) {
-            return Err("Etiket kullanımda. Başka bir sürüm seç.".into());
+        let state = target(&base, tag, &self.head, api)?;
+        if let Target::Published(url) = state {
+            return Ok((0, url, false));
         }
-        if !publish {
-            return Ok((checks, String::new()));
-        }
-        if *plan(dir)? != *self {
+        let resume = state == Target::Resume;
+        let checks = all_checks(&base, &self.head, api)?;
+        let Some(expected) = publish else {
+            return Ok((checks, String::new(), resume));
+        };
+        if expected != resume || *plan(dir)? != *self {
             return Err(MOVED.into());
         }
-        reserve(&base, tag, &self.head, api)?;
+        if resume {
+            let v = api(&[&format!("{base}/git/ref/tags/{tag}")])?;
+            if v["ref"] != format!("refs/tags/{tag}")
+                || v["object"]["type"] != "commit"
+                || v["object"]["sha"] != self.head
+            {
+                return Err(MOVED.into());
+            }
+        } else {
+            reserve(&base, tag, &self.head, api)?;
+        }
         // Raw fields are passed as arguments, never through a shell or template.
         let out = api(&[
             &format!("{base}/releases"),
@@ -333,7 +459,7 @@ impl Plan {
         ])
         .map_err(|_| "Yayın sonucu belirsiz. Tekrar denemeden önce GitHub’ı kontrol et.")?;
         let url = out["html_url"].as_str().ok_or(FAILED)?;
-        Ok((checks, clean(url)))
+        Ok((checks, clean(url), false))
     }
 }
 
@@ -357,7 +483,8 @@ impl App {
             Action::Checked(n, out) if n == s.epoch => {
                 s.busy = false;
                 match out {
-                    Ok((count, result)) => {
+                    Ok((count, result, resume)) => {
+                        s.resume = resume;
                         s.passed = count;
                         s.result = result
                     }
@@ -395,9 +522,9 @@ impl App {
                     {
                         return Task::none();
                     }
-                    true
+                    Some(s.resume)
                 } else {
-                    false
+                    None
                 };
                 s.busy = true;
                 s.error.clear();
@@ -437,7 +564,11 @@ impl App {
                 .push(small("Yayın notları · En son 64 commit başlığı", c.muted))
                 .push(iced::widget::text(p.notes.as_str()).size(13).color(c.fg));
             if !s.result.is_empty() {
-                body = body.push(small(&s.result, c.success))
+                body = body.push(press(
+                    &s.result,
+                    Look::Plain,
+                    Some(Msg::OpenLink(s.result.clone())),
+                ))
             } else if !p.ready {
                 body = body.push(small(BLOCKED, c.gold))
             } else if !p.valid(&s.tag) {
@@ -451,18 +582,34 @@ impl App {
             } else {
                 let token = p.phrase(&s.tag);
                 body=body.push(small(format!("GitHub · {} ✓",s.passed),c.success))
-                    .push(small("Onay, GitHub’da etiket oluşturur ve ardından sürümü yayımlar. Yayın başarısız olursa etiket korunur. Onay için aşağıdaki metni gir.",c.gold))
+                    .push(small(if s.resume {
+                        "Etiket aynı commit üzerinde. Etiketi değiştirmeden eksik yayını sürdürmek için onay metnini gir."
+                    } else {
+                        "Onay, GitHub’da etiket oluşturur ve ardından sürümü yayımlar. Yayın başarısız olursa etiket korunur. Onay için aşağıdaki metni gir."
+                    },c.gold))
                     .push(iced::widget::text(token.clone()).size(13))
                     .push(press("Onay metnini kopyala",Look::Plain,Some(msg(Action::Copy(token.clone())))))
                     .push(field("owner/repo vX.Y.Z SHA",&s.confirm).on_input(|s|msg(Action::Confirm(s))))
-                    .push(press("GitHub’da yayımla",Look::Danger,(self.may_work()&&!s.busy&&s.confirm==token).then(||msg(Action::Publish(token)))));
+                    .push(press(if s.resume {"Yayını sürdür"} else {"GitHub’da yayımla"},Look::Danger,(self.may_work()&&!s.busy&&s.confirm==token).then(||msg(Action::Publish(token)))));
             }
         }
         if s.busy {
             body = body.push(small("Bekleniyor…", c.muted))
         }
         if !s.error.is_empty() {
-            body = body.push(small(&s.error, c.red))
+            for line in s.error.lines() {
+                if let Some((name, url)) = line.rsplit_once(" · ")
+                    && url.starts_with("https://github.com/")
+                {
+                    body = body.push(press(
+                        name,
+                        Look::Plain,
+                        Some(Msg::OpenLink(url.to_owned())),
+                    ));
+                } else {
+                    body = body.push(small(line, c.red));
+                }
+            }
         }
         self.dialog(
             Dialog {
@@ -490,6 +637,51 @@ impl App {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn the_101st_check_blocks_publication() {
+        let err = all_checks("repos/a/b", "abc", |args| {
+            assert_eq!(args.len(), 1);
+            let rows: Vec<_> = if args[0].ends_with("page=1") {
+                (0..100).map(|id| json!({"id":id,"head_sha":"abc","status":"completed","conclusion":"success"})).collect()
+            } else {
+                vec![json!({"id":100,"head_sha":"abc","name":"broken","status":"completed","conclusion":"failure","html_url":"https://github.com/a/b/checks/100"})]
+            };
+            Ok(json!({"total_count":101,"check_runs":rows}))
+        }).unwrap_err();
+        assert!(err.contains("broken") && err.contains("checks/100"));
+    }
+
+    #[test]
+    fn resume_only_the_same_missing_release() {
+        for (sha, released, expected) in [
+            ("abc", false, Ok(Target::Resume)),
+            ("def", false, Err(MOVED.into())),
+            (
+                "abc",
+                true,
+                Ok(Target::Published(
+                    "https://github.com/a/b/releases/tag/v1".into(),
+                )),
+            ),
+        ] {
+            assert_eq!(
+                target("repos/a/b", "v1", "abc", |args| {
+                    assert_eq!(args.len(), 1);
+                    if args[0].contains("matching-refs") {
+                        Ok(json!([{"ref":"refs/tags/v1","object":{"type":"commit","sha":sha}}]))
+                    } else if released {
+                        Ok(
+                            json!([{"tag_name":"v1","draft":false,"html_url":"https://github.com/a/b/releases/tag/v1"}]),
+                        )
+                    } else {
+                        Ok(json!([]))
+                    }
+                }),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn version_and_target_are_strict() {
         assert_eq!(next("v2.12.9"), "v2.12.10");
@@ -538,8 +730,19 @@ mod tests {
         }
     }
     #[test]
+    fn only_the_inactive_ci_branch_can_skip() {
+        let mut v = json!({"total_count":2,"check_runs":[
+            {"name":"quick","head_sha":"abc","status":"completed","conclusion":"success"},
+            {"name":"cli","head_sha":"abc","status":"completed","conclusion":"skipped"}]});
+        assert!(checks(&v, "abc").is_ok());
+        v["check_runs"][1]["name"] = json!("required");
+        assert!(checks(&v, "abc").is_err());
+        v["check_runs"][0]["conclusion"] = json!("skipped");
+        assert!(checks(&v, "abc").is_err());
+    }
+    #[test]
     fn partial_or_stale_checks_never_pass() {
-        let mut v = json!({"total_count":1,"check_runs":[{"head_sha":"abcd","status":"completed","conclusion":"success"}]});
+        let mut v = json!({"total_count":1,"check_runs":[{"name":"quick","head_sha":"abcd","status":"completed","conclusion":"success"}]});
         assert_eq!(checks(&v, "abcd"), Ok(1));
         assert!(checks(&v, "other").is_err());
         v["total_count"] = json!(2);

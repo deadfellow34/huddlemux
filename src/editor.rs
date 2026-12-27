@@ -1244,10 +1244,11 @@ mod tests {
         let told = |saved, queued: &str, draft: &str| (saved, queued.into(), draft.into());
         assert_eq!(end(" söz"), told(true, "eski söz", "taslak"));
         assert_eq!(end("\u{15}"), told(false, "eski", "taslak"));
-        // The queue takes no commands, so this one waits in the box.
+        // A path is ordinary text. A real command stays in the draft.
+        assert_eq!(end("\u{15}/yol/a.txt"), told(true, "/yol/a.txt", "taslak"));
         assert_eq!(
-            end("\u{15}/yol/a.txt"),
-            told(false, "eski", "taslak\n/yol/a.txt")
+            end("\u{15}/compact"),
+            told(false, "eski", "taslak\n/compact")
         );
         assert_eq!(end(" söz\u{10}"), told(false, "eski", "taslak"));
         assert_eq!(end(" söz\r"), told(false, "eski söz", "taslak"));

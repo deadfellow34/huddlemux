@@ -35,8 +35,6 @@ mod tests;
 const WIDTH: f32 = 640.;
 /// The end of a share is near from here on, in seconds.
 const SOON: u64 = 900;
-/// In place of the name of a device: the one that is let in next.
-const NEXT: &str = "";
 /// Side of a square of the code. Phones read it from an arm's length.
 const DOT: f32 = 4.;
 
@@ -219,7 +217,7 @@ impl App {
     fn share_choice(&self, login: &str, url: &str, c: Ink) -> (El<'_>, El<'_>) {
         let ui = &self.remote.live;
         let about = "Yalnızca seçtiklerin açılır, sonradan açtığın sohbetler eklenmez. İçlerinde özel bilgi olabilir. Paylaşım en çok 8 saat sürer.";
-        let list = self.share_chats(|id| (ui.selected.contains(&id), Some(Toggle(id))), c);
+        let list = self.share_chats(|id| (ui.selected.contains(&id), Some(Toggle(id)), None), c);
         let go = (!ui.selected.is_empty()).then(|| msg(Start));
         let count = match ui.selected.len() {
             0 => "Henüz sohbet seçilmedi".to_owned(),
@@ -242,9 +240,13 @@ impl App {
     }
     /// Every chat that can be shared, with a tick for the ones that are. `state` tells
     /// this of a chat, and what a press on it does.
-    fn share_chats(&self, state: impl Fn(u64) -> (bool, Option<Control>), c: Ink) -> El<'_> {
+    fn share_chats(
+        &self,
+        state: impl Fn(u64) -> (bool, Option<Control>, Option<String>),
+        c: Ink,
+    ) -> El<'_> {
         let rows = self.tabs.iter().filter(|t| shareable(t)).map(|t| {
-            let (on, press) = state(t.id);
+            let (on, press, scope) = state(t.id);
             let name = fit::own(&t.title).size(14.).color(c.fg).width(Fill);
             let place = fit::own(self.project_name(t))
                 .size(12.)
@@ -253,7 +255,9 @@ impl App {
             let face = row![
                 tick(on.then_some("check"), false, c),
                 kit::mark(t.chat.connection.provider(), 18., c),
-                column![name, place].spacing(2).width(Fill)
+                column![name, place, scope.map(|v| small(v, c.muted))]
+                    .spacing(2)
+                    .width(Fill)
             ];
             let press = press.map(msg);
             let face = button(face.spacing(12).align_y(Center))
@@ -324,31 +328,30 @@ impl App {
                 .font(weight(Weight::Semibold))
                 .color(c.fg);
             let more = format!("{}, {} geçerli", p.kind, time::elapsed(left));
-            row![
-                column![digits, small(more, c.muted)].spacing(2).width(Fill),
-                act("Reddet", Look::Outline, Decide(p.id.clone(), false)),
-                act("Eşleştir", Look::Primary, Decide(p.id.clone(), true))
+            let open = self.remote.live.device.as_deref() == Some(&p.id);
+            let told = fold(says(p.proposed), open, msg(Device(p.id.clone())), c);
+            let rights = open.then(|| choices(p.proposed, |r| Grant(p.id.clone(), r), c));
+            column![
+                row![
+                    column![digits, small(more, c.muted)].spacing(2).width(Fill),
+                    act("Reddet", Look::Outline, Decide(p.id.clone(), false)),
+                    act("Eşleştir", Look::Primary, Decide(p.id.clone(), true))
+                ]
+                .spacing(8)
+                .align_y(Center),
+                told,
+                rights
             ]
-            .spacing(8)
-            .align_y(Center)
+            .spacing(6)
             .into()
         });
         let words = "Telefonundaki sayı bununla aynıysa eşleştir. Beklemediğin bir istekse reddet.";
-        // What it may do is said before the button that lets it in.
-        let ui = &self.remote.live;
-        let open = ui.device.as_deref() == Some(NEXT);
-        let told = fold(says(ui.rights), open, msg(Device(NEXT.into())), c);
-        let rights = open.then(|| {
-            let all = choices(ui.rights, Grant, c);
-            container(all).padding(Padding::ZERO.left(4).top(4).bottom(4))
-        });
         let body = column![
             row![
                 glyph("shield", c.gold, 18.),
                 title("Bir cihaz eşleşmek istiyor", words, c)
             ]
             .spacing(10),
-            column![told, rights].spacing(6),
             column(rows).spacing(12)
         ]
         .spacing(14);
@@ -378,8 +381,45 @@ impl App {
         let last = s.shared().count() == 1;
         let state = |id| {
             let on = s.shared().any(|shared| shared == id);
-            (on, (!(on && last)).then_some(Share(id)))
+            if let Some(slot) = s.slots.iter().find(|p| p.tab == id && p.owner.is_some()) {
+                return (false, Some(Review(id)), Some(scope(s, slot)));
+            }
+            (
+                on,
+                (!(on && last)).then_some(Share(id)),
+                on.then(|| all_devices(s)),
+            )
         };
+        let review = s
+            .slots
+            .iter()
+            .find(|p| Some(p.tab) == self.remote.live.review && p.owner.is_some())
+            .map(|p| {
+                let mut devices: Vec<_> = s.devices.values().collect();
+                devices.sort_by_key(|d| d.at);
+                let mut list = column![
+                    small(p.title.clone(), c.fg),
+                    small(
+                        "Bu sohbeti listedeki ve daha sonra eşleşecek tüm cihazlar görebilir.",
+                        c.gold
+                    )
+                ]
+                .spacing(6);
+                for device in devices {
+                    list = list.push(small(device_label(device), c.muted));
+                }
+                list.push(
+                    row![
+                        act("Vazgeç", Look::Outline, Review(p.tab)),
+                        act(
+                            "Tümüyle paylaş",
+                            Look::Primary,
+                            Widen(p.tab, p.owner.clone().unwrap(), s.audience())
+                        )
+                    ]
+                    .spacing(6),
+                )
+            });
         let words = if last {
             "En az bir sohbet paylaşılır. Hepsini kapatmak için paylaşımı durdur."
         } else {
@@ -388,6 +428,7 @@ impl App {
         column![
             head.align_y(Center),
             self.share_chats(state, c),
+            review,
             small(words, c.muted)
         ]
         .spacing(8)
@@ -443,7 +484,33 @@ impl App {
         column![head.align_y(Center), list].spacing(8).into()
     }
 }
-/// The chats that every device sees.
+fn device_label(d: &super::Device) -> String {
+    let came = time::now() - d.at.elapsed().as_secs() as i64;
+    format!("{} · {}", d.kind, time::clock(came))
+}
+fn all_devices(s: &State) -> String {
+    if crate::lang::english() {
+        format!("All paired devices ({})", s.devices.len())
+    } else {
+        format!("Tümü · {} cihaz", s.devices.len())
+    }
+}
+fn scope(s: &State, slot: &Slot) -> String {
+    let Some(owner) = &slot.owner else {
+        return all_devices(s);
+    };
+    let device = s
+        .devices
+        .values()
+        .find(|d| &d.id == owner)
+        .map(device_label)
+        .unwrap_or_default();
+    if crate::lang::english() {
+        format!("Only this phone · {device}")
+    } else {
+        format!("Yalnız bu telefon · {device}")
+    }
+}
 fn chats<'a>(s: &State, c: Ink) -> El<'a> {
     let rows = s.slots.iter().map(|p| {
         let name = fit::own(p.title.clone()).size(14.).color(c.fg).width(Fill);
@@ -454,7 +521,9 @@ fn chats<'a>(s: &State, c: Ink) -> El<'a> {
         let api = p.connection.api().then(|| badge("API", c.gold));
         row![
             kit::mark(p.connection.provider(), 18., c),
-            column![name, place].spacing(2).width(Fill),
+            column![name, place, small(scope(s, p), c.muted)]
+                .spacing(2)
+                .width(Fill),
             api
         ]
         .spacing(12)

@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     app::{App, Doc},
-    ssh::chats::Want,
     testing::Window,
 };
 
@@ -172,13 +171,46 @@ fn an_older_host_keeps_its_own_order() {
 #[test]
 fn folders_of_the_same_name_are_told_apart() {
     let dirs = ["/ev/bir/web", r"C:\Isler\web", "/ev/notlar", "/web"];
-    let mut all = Vec::new();
+    let mut projects = Projects::default();
     for dir in dirs {
-        shelf(&mut all, dir, dir);
+        projects.shelf(dir, dir);
     }
-    name(&mut all);
+    projects.shelf("/ev/notlar", "/elsewhere/notlar");
+    let all = projects.sorted();
     let names: Vec<_> = all.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["web · bir", "web · Isler", "notlar", "web"]);
+    assert_eq!(all[2].dir, "/ev/notlar");
+}
+#[test]
+fn matching_session_ids_on_different_providers_keep_separate_rows_and_tabs() {
+    let mut a = app();
+    lists(&mut a, &[(1, "same")]);
+    let _ = a.ssh_event(Ui::Open(1));
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let mut codex = listed(2, "same", "Codex");
+    codex["provider"] = json!("codex");
+    a.ssh.links.get_mut(&space).unwrap().rows.push(codex);
+    let chats = a.ssh_chats();
+    assert!(chats[0].current);
+    assert_eq!(chats[1].conn, Connection::Codex);
+    assert!(chats[1].tab.is_none());
+
+    let mut rows = told(&[("proje", "same", NOW), ("proje", "same", 2 * NOW)]);
+    rows["rows"][0]["runs"] = json!(true);
+    rows["rows"][1]["provider"] = json!("codex");
+    a.far_tells(host(), Some(rows));
+    let check = |a: &App| {
+        let chats = a.ssh_chats();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats[0].conn, Connection::Claude);
+        assert!(chats[0].current && chats[0].runs);
+        assert_eq!(chats[1].conn, Connection::Codex);
+        assert!(!chats[1].runs && chats[1].tab.is_none());
+    };
+    check(&a);
+    // Codex is still in the host's history when only Claude is listed locally.
+    a.ssh.links.get_mut(&space).unwrap().rows.truncate(1);
+    check(&a);
 }
 #[test]
 fn the_list_is_asked_for_again_while_nothing_else_is() {
@@ -508,6 +540,44 @@ fn remote_marks_follow_the_first_matching_session_after_a_refresh() {
     assert_eq!(a.chat_folder(&key), Some("New folder"));
     a.far_tells(host(), Some(told(&[("not", "p2", NOW)])));
     assert_eq!(a.chat_folder(&key), None);
+}
+
+#[test]
+#[ignore = "offline SSH sidebar cold rebuild benchmark"]
+fn rebuilding_a_thousand_remote_chats() {
+    let mut a = app();
+    let project = |i| {
+        if i == 0 {
+            "proje".into()
+        } else {
+            format!("project-{i}")
+        }
+    };
+    let projects = (0..250)
+        .map(|i| json!({"id":project(i), "dir":format!("/srv/{i}/repo-{}",i % 50)}))
+        .collect::<Vec<_>>();
+    let rows = (0..1000)
+        .map(|i| {
+            json!({"project":project(i % 250),"provider":"claude","session":format!("session-{i}"),
+                "title":format!("Chat {i}"),"last":1_700_000_000 - i})
+        })
+        .collect::<Vec<_>>();
+    a.far_tells(host(), Some(json!({"projects":projects,"rows":rows})));
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        a.ssh.shelf_cache.borrow_mut().take();
+        let start = Instant::now();
+        let shelves = a.shelves();
+        times.push(start.elapsed().as_micros());
+        assert_eq!(shelves.len(), 250);
+        assert!(shelves.iter().all(|s| s.chats.len() == 4));
+        assert_eq!(shelves[1].name, "repo-1 · 1");
+    }
+    times.sort_unstable();
+    println!(
+        "SSH 1000 chats, 250 projects, 15 cold rebuilds: median={}us max={}us",
+        times[7], times[14]
+    );
 }
 
 #[test]

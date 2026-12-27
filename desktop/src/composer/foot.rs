@@ -111,13 +111,10 @@ impl App {
             ("info", t.notice.clone())
         } else if let Some(words) = t.brings_words() {
             ("up", words)
-        } else if t.busy && t.ssh.is_some() && !t.pictures.is_empty() {
-            let words = "Dosyalı mesaj sıraya giremez, yanıt bitince gönder";
-            ("info", words.into())
-        } else if t.busy && f.can_steer && self.writes() && !t.pictures.is_empty() {
+        } else if t.busy && self.writes() && !t.pictures.is_empty() && !t.steers_draft() {
             (
-                "",
-                "Görselli mesaj sıraya eklenir, yanıt bitince gider".into(),
+                "info",
+                "Bu tur ek kabul etmiyor. Mesaj ekleriyle sıraya girer.".into(),
             )
         } else if t.busy && f.can_steer && self.writes() {
             ("", self.sending())

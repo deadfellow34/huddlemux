@@ -160,6 +160,10 @@ pub trait Sink {
     fn take_direction(&mut self) -> Option<String> {
         None
     }
+    /// One complete instruction for a provider that can take pictures mid-turn.
+    fn take_direction_with_pictures(&mut self) -> Option<(String, Vec<crate::picture::Picture>)> {
+        self.take_direction().map(|text| (text, Vec::new()))
+    }
     /// A mode the user picked, handed over once. Claude Code can change it while a
     /// turn runs. For everybody else it counts from the next message, with the chat.
     fn take_mode(&mut self) -> Option<Mode> {

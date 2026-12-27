@@ -45,7 +45,7 @@ fn measure(path: &Path, item: &fs::DirEntry, provider: Provider) -> io::Result<f
     }
     Ok(listed)
 }
-fn discover(
+fn discover<const CHILDREN: bool>(
     dir: &Path,
     base: &Path,
     provider: Provider,
@@ -75,7 +75,16 @@ fn discover(
             if provider == Provider::Claude && depth == 2 && item.file_name() != "subagents" {
                 continue;
             }
-            discover(&path, base, provider, depth + 1, files, errors);
+            // Activity polling excludes child logs. A Claude session directory
+            // only contributes children when its name can supply a parent id.
+            if !CHILDREN
+                && provider == Provider::Claude
+                && depth == 1
+                && path.file_name().and_then(|s| s.to_str()).is_some()
+            {
+                continue;
+            }
+            discover::<CHILDREN>(&path, base, provider, depth + 1, files, errors);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
             let parent = if provider == Provider::Claude {
                 match depth {
@@ -280,7 +289,7 @@ impl Index {
         }
         let mut files = Vec::new();
         let mut errors = 0;
-        discover(&base, &base, provider, 0, &mut files, &mut errors);
+        discover::<true>(&base, &base, provider, 0, &mut files, &mut errors);
         let suffix = format!("-{id}");
         let named = |f: &FileInfo| {
             f.path
@@ -319,8 +328,7 @@ impl Index {
     /// What is new since the last look. Sub-agents have no place in the list, so
     /// what they write does not count.
     pub fn pulse(&mut self) -> Pulse {
-        let mut files = self.logs().0;
-        files.retain(|f| f.parent.is_none());
+        let files = self.logs_with_children::<false>().0;
         let (lively, new) = self.recent(&files);
         Pulse {
             lively: new.then_some(lively),
@@ -329,7 +337,7 @@ impl Index {
     }
     /// The listed chats that were written to in the last half hour.
     pub fn written_to(&mut self) -> Vec<Lively> {
-        self.recent(&self.logs().0).0
+        self.recent(&self.logs_with_children::<false>().0).0
     }
     /// Scan and report activity from the same filesystem snapshot. A later
     /// pulse still walks the tree independently to discover external writes.
@@ -458,12 +466,15 @@ impl Index {
     }
     /// Every log of Codex and Claude Code, and how many folders could not be read.
     fn logs(&self) -> (Vec<FileInfo>, usize) {
+        self.logs_with_children::<true>()
+    }
+    fn logs_with_children<const CHILDREN: bool>(&self) -> (Vec<FileInfo>, usize) {
         let (mut files, mut errors) = (Vec::new(), 0);
         for (base, p) in [
             (self.codex.join("sessions"), Provider::Codex),
             (self.claude.join("projects"), Provider::Claude),
         ] {
-            discover(&base, &base, p, 0, &mut files, &mut errors);
+            discover::<CHILDREN>(&base, &base, p, 0, &mut files, &mut errors);
         }
         (files, errors)
     }
@@ -584,7 +595,7 @@ impl Index {
         }
         let mut native = Vec::new();
         let base = self.own.join("sessions");
-        discover(
+        discover::<true>(
             &base,
             &base,
             Provider::Codex,
@@ -621,6 +632,7 @@ impl Index {
             .collect();
         // A parent transcript takes precedence over history copied into a subagent.
         logs.sort_unstable_by_key(|l| (l.parent.is_some(), std::cmp::Reverse(l.last), &l.id));
+        let owners = codex_owners(&logs);
         let mut result = Report {
             errors: self.errors,
             claude: self.claude_limits.as_ref(),
@@ -648,7 +660,12 @@ impl Index {
             {
                 continue;
             }
-            let parent = log.parent.as_deref().unwrap_or(&log.id);
+            let parent =
+                if log.connection == crate::connection::Connection::Codex && log.parent.is_some() {
+                    owners.get(log.id.as_str()).copied().unwrap_or("")
+                } else {
+                    log.parent.as_deref().unwrap_or(&log.id)
+                };
             if log.parent.is_none() && !roots.contains_key(&(log.connection, parent)) {
                 let label = if p == Provider::Codex && !log.connection.api() {
                     self.titles.get(parent).unwrap_or(&log.title)
@@ -714,48 +731,46 @@ impl Index {
                 {
                     continue;
                 }
-                if let Some(s) = &mut session {
-                    s.usage.record(&call.model, call.tokens);
-                    if log.parent.is_some() {
-                        s.usage.sub = s.usage.sub.saturating_add(call.tokens.total);
-                    }
-                } else if !query.is_empty() || !filter.all {
+                if session.is_none() && (!query.is_empty() || !filter.all) {
                     continue;
+                }
+                // A call contributes to several totals at the same price.
+                let cost = crate::hud::estimate(&call.model, call.tokens);
+                if let Some(s) = &mut session {
+                    s.usage.add(call.tokens, cost, log.parent.is_some());
                 }
                 if call.at < since || call.at > now + 60 {
                     continue;
                 }
                 if let Some(s) = &mut session {
-                    s.period.record(&call.model, call.tokens)
+                    s.period.add(call.tokens, cost, false)
                 }
                 let model = if call.model.is_empty() {
                     "bilinmiyor"
                 } else {
                     &call.model
                 };
-                if log.connection.api() {
-                    result.api.record(model, call.tokens);
+                let channel = if log.connection.api() {
+                    &mut result.api
                 } else if log.connection.subscription() {
-                    result.subscription.record(model, call.tokens)
+                    &mut result.subscription
                 } else {
-                    result.local.record(model, call.tokens)
-                }
+                    &mut result.local
+                };
+                channel.add(call.tokens, cost, false);
                 if call.at >= month {
                     result
                         .daily
                         .entry((time::since(call.at, 1), p))
                         .or_default()
-                        .record(model, call.tokens);
+                        .add(call.tokens, cost, false);
                 }
                 for stats in [
                     result.by_model.entry((p, model)).or_default(),
                     result.by_provider.entry(p).or_default(),
                     &mut result.total,
                 ] {
-                    stats.record(model, call.tokens);
-                    if log.parent.is_some() {
-                        stats.sub = stats.sub.saturating_add(call.tokens.total);
-                    }
+                    stats.add(call.tokens, cost, log.parent.is_some());
                 }
             }
         }
@@ -775,6 +790,45 @@ impl Index {
         });
         result
     }
+}
+
+/// Some Codex versions only record the immediate parent. Walk outward from
+/// known roots once, so event order and depth don't affect attribution and
+/// orphaned cycles cannot consume unbounded work or join a conversation.
+fn codex_owners<'a>(logs: &[&'a Log]) -> HashMap<&'a str, &'a str> {
+    let codex = logs
+        .iter()
+        .copied()
+        .filter(|l| l.connection == crate::connection::Connection::Codex);
+    let mut children = HashMap::<&str, Vec<&str>>::new();
+    for log in codex.clone() {
+        if let Some(parent) = log.parent.as_deref().filter(|p| crate::model::safe_id(p)) {
+            children.entry(parent).or_default().push(&log.id);
+        }
+    }
+    let mut owners = HashMap::new();
+    let mut pending = Vec::new();
+    for log in codex.filter(|log| log.parent.is_none()) {
+        if children.is_empty() {
+            break;
+        }
+        let root = log.id.as_str();
+        pending.push(root);
+        while let Some(parent) = pending.pop() {
+            let Some(ids) = children.remove(parent) else {
+                continue;
+            };
+            for id in ids {
+                if id != root
+                    && let std::collections::hash_map::Entry::Vacant(slot) = owners.entry(id)
+                {
+                    slot.insert(root);
+                    pending.push(id);
+                }
+            }
+        }
+    }
+    owners
 }
 
 fn fold(s: &str) -> String {
@@ -884,16 +938,16 @@ pub struct Stats {
 }
 impl Stats {
     pub fn record(&mut self, model: &str, t: Tokens) {
-        self.add(t, false);
-        if let Some(cost) = crate::hud::estimate(model, t) {
+        self.add(t, crate::hud::estimate(model, t), false);
+    }
+    pub(crate) fn add(&mut self, t: Tokens, cost: Option<f64>, sub: bool) {
+        self.count += 1;
+        self.tokens += t;
+        if let Some(cost) = cost {
             self.usd += cost
         } else {
             self.unpriced = true
         }
-    }
-    fn add(&mut self, t: Tokens, sub: bool) {
-        self.count += 1;
-        self.tokens += t;
         if sub {
             self.sub = self.sub.saturating_add(t.total);
         }

@@ -54,8 +54,17 @@ impl App {
     /// Chats that have something to say, in a project that is folded in the list.
     fn folded_calls(&self) -> impl Iterator<Item = ArchiveRow> + '_ {
         let grouped = self.prefs.grouped && self.prefs.scope.is_none();
+        let folded = |key: &str| {
+            self.notes
+                .folder(key)
+                .is_some_and(|folder| self.prefs.closed.iter().any(|name| name == folder))
+        };
         let closed = self.library.rows.iter().enumerate();
-        let closed = closed.filter(move |(_, r)| grouped && self.notes.later(&r.key));
+        let closed = closed.filter(move |(_, r)| {
+            (grouped || !self.prefs.closed.is_empty() && folded(&r.key))
+                && self.in_scope(&r.chat.cwd, false)
+                && self.notes.later(&r.key)
+        });
         let closed = closed.filter(|(i, r)| {
             let is = |row: &ArchiveRow| matches!(row, ArchiveRow::Session(n) if n == i);
             let open = self.tabs.iter().any(|t| t.matches(&r.chat));
@@ -67,8 +76,14 @@ impl App {
             self.rows.iter().any(is)
         };
         let tabs = self.tabs.iter().enumerate();
-        let tabs = tabs.filter(move |(i, t)| grouped && *i != self.active && t.ssh.is_none());
-        let tabs = tabs.filter(move |(_, t)| t.calls() && !named(t.id));
+        let tabs = tabs.filter(move |(i, t)| *i != self.active && t.ssh.is_none());
+        let tabs = tabs.filter(move |(_, t)| {
+            let key = crate::notes::key(&t.chat);
+            (grouped || key.as_deref().is_some_and(folded))
+                && self.in_scope(&t.chat.cwd, false)
+                && (t.calls() || key.as_deref().is_some_and(|k| self.notes.later(k)))
+                && !named(t.id)
+        });
         tabs.map(|(_, t)| ArchiveRow::Open(t.id, None))
             .chain(closed)
     }
@@ -90,14 +105,39 @@ impl App {
         }
     }
     pub(crate) fn go_to_call(&mut self) -> Task<Msg> {
-        match self.next_call() {
+        let open = match self.next_call() {
             Some(ArchiveRow::Open(id, _)) => self.update(Msg::Focus(id)),
             Some(ArchiveRow::Session(row)) => {
                 let home = self.come_home();
                 Task::batch([home, self.update(Msg::Open(row))])
             }
-            _ => self.toast(Toast::new("Bekleyen veya okunmamış başka sohbet yok.")),
+            _ => return self.toast(Toast::new("Bekleyen veya okunmamış başka sohbet yok.")),
+        };
+        let key = self.key_of(self.this_chat());
+        let folder = key.as_deref().and_then(|key| self.notes.folder(key));
+        let old = (self.prefs.closed.len(), self.prefs.folded.len());
+        self.prefs
+            .closed
+            .retain(|name| Some(name.as_str()) != folder);
+        if self.prefs.grouped && self.prefs.scope.is_none() && folder.is_none() {
+            let home = self.home_of(&self.current().chat.cwd).to_owned();
+            self.prefs.folded.retain(|dir| *dir != home);
+            if !self.whole.contains(&home)
+                && !self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, ArchiveRow::Open(id, _) if *id == self.current().id))
+            {
+                self.whole.push(home);
+            }
         }
+        self.arrange();
+        let save = if old != (self.prefs.closed.len(), self.prefs.folded.len()) {
+            self.save()
+        } else {
+            Task::none()
+        };
+        Task::batch([open, save, self.show_row(self.this_chat())])
     }
 }
 
@@ -186,6 +226,25 @@ mod tests {
         assert_eq!(a.current().id, calls[0]);
         let _ = go(&mut a);
         assert_eq!(a.current().id, calls[1]);
+    }
+    #[test]
+    fn time_order_reaches_a_manual_mark_in_a_closed_folder() {
+        let mut a = app();
+        a.prefs.grouped = false;
+        a.tabs[2].chat.id = Some("manual".into());
+        let key = crate::notes::key(&a.tabs[2].chat).unwrap();
+        a.notes.file(&key, "Sonra", 5);
+        a.notes.mark(&key, true);
+        a.prefs.closed = vec!["Sonra".into()];
+        a.filter();
+        assert_eq!(go(&mut a), "Üç");
+        assert!(a.prefs.closed.is_empty());
+        assert!(
+            a.rows
+                .iter()
+                .any(|r| matches!(r, ArchiveRow::Open(id, _) if *id == a.current().id))
+        );
+        assert!(a.no_call());
     }
     #[test]
     fn a_chat_in_a_folded_project_is_reached() {

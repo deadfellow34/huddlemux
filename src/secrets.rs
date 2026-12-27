@@ -41,7 +41,7 @@ pub fn scan(text: &str) -> Vec<Finding> {
             let ku = k.trim().to_ascii_uppercase();
             let val = v.trim().trim_matches(|c| matches!(c, '"' | '\''));
             if val.len() >= 14
-                && !val.contains("<REDACTED>")
+                && val != "<REDACTED>"
                 && !val.starts_with('$')
                 && (ku.ends_with("_API_KEY")
                     || ku.ends_with("_SECRET")
@@ -92,12 +92,13 @@ pub fn redact(text: &str) -> String {
             let ku = k.trim().to_ascii_uppercase();
             let val = v.trim().trim_matches(|c| matches!(c, '"' | '\''));
             if val.len() >= 14
-                && !val.contains("<REDACTED>")
+                && val != "<REDACTED>"
                 && !val.starts_with('$')
                 && (ku.ends_with("_API_KEY")
                     || ku.ends_with("_SECRET")
                     || ku.ends_with("_TOKEN")
-                    || ku.ends_with("_PASSWORD"))
+                    || ku.ends_with("_PASSWORD")
+                    || ku == "DATABASE_URL")
             {
                 out_line = format!("{}={}", k.trim_end(), "<REDACTED>");
             }
@@ -219,6 +220,14 @@ mod tests {
         assert!(safe.contains("normal text line"));
     }
 
+    #[test]
+    fn partial_mask_never_hides_an_unmasked_environment_secret() {
+        let mixed = "DB_PASSWORD=long-password-value ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        let safe = redact(mixed);
+        assert_eq!(safe, "DB_PASSWORD=<REDACTED>");
+        assert!(scan(&safe).is_empty());
+        assert!(!scan("DB_PASSWORD=long-password-value <REDACTED>").is_empty());
+    }
     #[test]
     fn clean_text_produces_zero_findings() {
         assert!(scan("cargo test --locked --offline\nfn main() { println!(\"ok\"); }").is_empty());

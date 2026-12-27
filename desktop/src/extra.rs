@@ -40,6 +40,7 @@ pub struct Extra {
     pub shells: crate::shells::Known,
     pub typed: crate::preferences::Typed,
     pub picker: crate::preferences::Picker,
+    pub color_target: Option<bool>,
     /// Full-access (bypass) remembered for the current window session (policy = 1).
     pub bypass_session: bool,
     /// Project keys where full-access (bypass) is remembered (policy = 2).

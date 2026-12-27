@@ -73,6 +73,7 @@ impl App {
         let shown = t.aides.open.as_ref()?.turn;
         let (there, tells) = (t.shows_crew(shown), t.tells_aides(shown));
         let sheet = t.aides.open.as_mut()?;
+        let task = sheet.assignment().is_none() && !sheet.recorded_assignment();
         if !tells && sheet.source == Source::Waits {
             sheet.source = Source::None(EARLIER)
         }
@@ -85,7 +86,7 @@ impl App {
             return None;
         }
         (far.waits, far.at) = (Some(turn), Some(Instant::now()));
-        let ask = json!({"op":FEATURE,"agent":sheet.row.number,"there":there,"first":!far.begun});
+        let ask = json!({"op":FEATURE,"agent":sheet.row.number,"there":there,"first":!far.begun,"task":task});
         Some((id, Op::Aide(sheet.serial()), ask))
     }
     pub(super) fn aide_told(&mut self, id: u64, serial: u64, answer: Result<Value, String>) {
@@ -104,13 +105,27 @@ impl App {
             sheet.hear(&Seen::Nothing, &t.chat);
             return;
         };
+        // Older hosts can omit the row. If present, it must identify this
+        // sheet before either an instruction or a page of steps is accepted.
+        let number = &v["agent"]["number"];
+        if !number.is_null() && number.as_u64() != Some(sheet.row.number) {
+            return;
+        }
         if v["anew"] == true {
             (far.begun, far.anew, far.at) = (false, true, None);
+            sheet.remote_task = None;
+            sheet.task_open = false;
             return;
         }
         if late {
             far.at = None;
             return;
+        }
+        if sheet.remote_task.is_none()
+            && v["agent"]["number"].as_u64() == Some(sheet.row.number)
+            && let Some(text) = v["task"].as_str()
+        {
+            sheet.remote_task = huddlemux_core::agents::assignment_text(text);
         }
         far.begun = v["none"] != true;
         let news = seen(&v, far.begun && std::mem::take(&mut far.anew));

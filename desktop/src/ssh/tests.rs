@@ -5,6 +5,26 @@ use crate::{app::Menu, testing::Window};
 
 mod steer;
 
+#[test]
+fn automatic_selection_failure_releases_the_connection_and_keeps_backoff() {
+    for (reply, tries) in [(Err("offline".into()), 1), (Ok(json!({})), 3)] {
+        let mut a = app();
+        a.page = Page::Remote;
+        a.ssh.testing = true;
+        a.ssh.automatic = true;
+        let generation = a.ssh.generation;
+        let id = a.ssh.form.id();
+        a.ssh
+            .auto_retries
+            .insert(id.clone(), (1, std::time::Instant::now()));
+        send(&mut a, Ui::Selected(generation, "project".into(), reply));
+        assert!(a.page == Page::Chat);
+        assert!(!a.ssh.automatic && a.ssh.candidate.is_none() && !a.ssh.testing);
+        assert_eq!(a.ssh.auto_retries[&id].0, tries);
+        assert_eq!(a.ssh.retry_errors.contains_key(&id), tries == 3);
+    }
+}
+
 fn app() -> App {
     let mut a = App::new().0;
     a.ssh_saved();
@@ -416,6 +436,38 @@ fn an_older_host_takes_ultracode_only_in_place_of_a_level() {
     }
 }
 #[test]
+fn automatic_effort_uses_the_remote_model_and_then_the_actual_turn() {
+    let mut a = app();
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.connection = Connection::Codex;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh.links.get_mut(&space).unwrap().providers = json!([{
+        "bin":"codex","installed":true,"default":"gpt-6.3-astra","default_effort":"medium",
+        "models":[{"name":"gpt-6.3-astra","levels":"low medium high","default_effort":"medium"},
+                  {"name":"gpt-6.2-sol","levels":"low high","default_effort":"low"}]
+    }]);
+    let _ = a.update(Msg::Menu(Menu::Effort));
+    assert_eq!(a.effort_level().as_deref(), Some("medium"));
+    assert_eq!(a.picker().unwrap()[0].hint, "Şu an orta");
+    a.tab().state.effort = "high".into();
+    let rows = a.picker().unwrap();
+    assert!(rows[0].on && !rows[3].on);
+    assert_eq!(rows[0].hint, "Şu an yüksek");
+    assert_eq!(a.effort_level().as_deref(), Some("high"));
+    let _ = a.update(Msg::Pick("model".into(), "gpt-6.2-sol".into()));
+    assert_eq!(a.effort_level().as_deref(), Some("low"));
+    let _ = a.update(Msg::Pick("effort".into(), "high".into()));
+    let _ = a.update(Msg::Menu(Menu::Effort));
+    assert_eq!(a.picker().unwrap()[0].hint, "Düşük");
+    assert_eq!(a.effort_level().as_deref(), Some("high"));
+    // An older host offers choices without reporting a default.
+    a.ssh.links.get_mut(&space).unwrap().providers[0]["models"][1]["default_effort"] = Value::Null;
+    let _ = a.update(Msg::Pick("effort".into(), "auto".into()));
+    let _ = a.update(Msg::Menu(Menu::Effort));
+    assert_eq!(a.picker().unwrap()[0].hint, "Düzey bildirilmedi");
+}
+
+#[test]
 fn the_models_of_another_computer_have_the_names_people_use() {
     let rows = |provider: Connection, own: Value, menu| {
         let mut a = App::new().0;
@@ -485,7 +537,10 @@ fn a_far_chat_tells_how_it_stands_and_what_helps() {
     let released = all(&mut a, |s, _| s.released = true);
     assert!(has(&released, "Burada devam et"));
     let lost = all(&mut a, |s, _| s.lost = true);
-    assert!(has(&lost, "Ofis bağlantısı kesildi") && has(&lost, "Yeniden bağlan"));
+    assert!(
+        has(&lost, "Ofis bağlantısı kesildi") && has(&lost, "Yeniden bağlan"),
+        "{lost:?}"
+    );
 }
 #[test]
 fn a_host_tells_that_a_review_can_have_a_subject() {

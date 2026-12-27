@@ -157,6 +157,70 @@ fn pictures_go_as_pictures_and_others_by_their_path() {
 }
 
 #[test]
+fn only_complete_image_uploads_can_steer_codex() {
+    use super::super::{
+        Root, STEER_IMAGES,
+        worker::{Slot, ready},
+    };
+    use crate::{model::Provider, stream::Steering};
+    let f = Folder::new("steer");
+    let root = Root {
+        id: random_code().unwrap(),
+        dir: f.0.clone(),
+    };
+    let mut files = f.files();
+    let image = bring(&mut files, "shot.png", b"GIF89a");
+    let stale = bring(&mut files, "stale.png", b"GIF89a");
+    let unused = f.0.join(FOLDER).join(&stale).join("stale.png");
+    let fake = bring(&mut files, "fake.png", b"text");
+    let rejected = f.0.join(FOLDER).join(&fake).join("fake.png");
+    let half = begin(&mut files, "half.gif", 10).unwrap();
+    add(&mut files, &half, 0, b"GIF89a").unwrap();
+    let path = f.0.join(FOLDER).join(&image).join("shot.png");
+    let (image, fake, half) = (quote(&image), quote(&fake), quote(&half));
+    let mut steer = |slot: &mut Slot, op: &str, ids: &str| {
+        let request = format!(r#"{{"op":"{op}","files":{ids},"serial":0,"text":"Bak"}}"#);
+        files.steer(slot, &root, &parse(request.as_bytes()).unwrap())
+    };
+    let ids = format!("[{image}]");
+    let (mut slot, mut out) = ready(Provider::Codex);
+    for wrong in [
+        "[]",
+        "null",
+        "[42]",
+        &image,
+        &format!("[{half}]"),
+        &format!("[{image},{fake}]"),
+        &format!("[{}]", quote(path.to_str().unwrap())),
+    ] {
+        assert!(steer(&mut slot, STEER_IMAGES, wrong).is_err(), "{wrong}");
+    }
+    assert!(steer(&mut slot, "steer", &ids).is_err());
+    assert!(steer(&mut ready(Provider::Claude).0, STEER_IMAGES, &ids).is_err());
+    // Refusals leave the first serial available.
+    steer(&mut slot, STEER_IMAGES, &ids).unwrap();
+    assert!(out.take_direction().is_none());
+    assert_eq!(
+        out.take_direction_with_pictures(),
+        Some(("Bak".into(), vec![Picture::open(&path).unwrap()]))
+    );
+    assert!(out.take_direction_with_pictures().is_none());
+    out.steering(Steering::Accepted);
+    assert!(steer(&mut slot, STEER_IMAGES, &ids).is_err());
+    // The image is complete, but this serial has already been consumed.
+    assert!(steer(&mut slot, STEER_IMAGES, &format!("[{image},\"{stale}\"]")).is_err());
+    drop(files);
+    assert!(!rejected.exists());
+    assert!(!unused.exists());
+    assert!(path.exists());
+    let poll = slot.poll(0, None).unwrap();
+    assert_eq!(
+        parse(poll.as_bytes()).unwrap()["steer_serial"].number(),
+        Some(1)
+    );
+}
+
+#[test]
 fn nothing_stays_that_nobody_needs() {
     let f = Folder::new("sweep");
     let dir = f.0.join(FOLDER);

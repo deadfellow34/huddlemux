@@ -23,7 +23,7 @@ pub(super) fn take<'v>(from: &mut Value<'v>, key: &str) -> Value<'v> {
 }
 
 /// The live name of what a record is about, and whether it tells the end.
-pub(super) fn kind(p: &Value<'_>) -> Option<(&'static str, bool)> {
+pub(in crate::archive) fn kind(p: &Value<'_>) -> Option<(&'static str, bool)> {
     Some(match p["type"].text() {
         "exec_command_begin" => ("commandExecution", false),
         "exec_command_end" | "CommandExecution" => ("commandExecution", true),

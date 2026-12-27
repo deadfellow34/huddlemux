@@ -26,7 +26,14 @@ use std::time::Duration;
 
 /// Width of a scroller and its margin on both sides.
 const SCROLLER: f32 = 6.;
-const SCROLLER_MARGIN: f32 = 2.;
+const SCROLLER_MARGIN: f32 = 5.;
+thread_local! {
+    static BOLD_SCROLLBARS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn bold_scrollbars(enabled: bool) {
+    BOLD_SCROLLBARS.set(enabled);
+}
 /// The lane a scrollbar covers. Lists whose rows reach the right edge keep
 /// this much padding there.
 pub const SCROLL_LANE: f32 = SCROLLER + 2. * SCROLLER_MARGIN;
@@ -133,14 +140,21 @@ where
     T: ToString + PartialEq + Clone + 'a,
 {
     let all: Vec<_> = all.into_iter().map(Said).collect();
-    let list = pick_list(all, chosen.map(Said), move |Said(one)| on(one))
+    let selected = chosen
+        .as_ref()
+        .and_then(|v| all.iter().position(|item| &item.0 == v));
+    let labels = all.iter().map(ToString::to_string).collect();
+    let on = std::rc::Rc::new(on);
+    let click = on.clone();
+    let list = pick_list(all.clone(), chosen.map(Said), move |Said(one)| click(one))
         .handle(pick_list::Handle::None)
         .text_size(13)
         .padding(Padding::from([7, 10]).right(32))
         .style(pick_style)
         .menu_style(menu_style);
     let arrow = container(glyph("down", c.muted, 14.)).padding(Padding::ZERO.right(10));
-    stack![list, container(arrow).align_right(Fill).center_y(Fill)].into()
+    let face = stack![list, container(arrow).align_right(Fill).center_y(Fill)];
+    crate::layer::choice(face.into(), labels, selected, move |i| on(all[i].0.clone()))
 }
 fn pick_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let c = colors(theme);
@@ -169,10 +183,11 @@ fn menu_style(theme: &Theme) -> menu::Style {
 }
 
 fn thin() -> Scrollbar {
+    let width = if BOLD_SCROLLBARS.get() { 10. } else { SCROLLER };
     Scrollbar::new()
-        .width(SCROLLER)
-        .scroller_width(SCROLLER)
-        .margin(SCROLLER_MARGIN)
+        .width(SCROLL_LANE)
+        .scroller_width(width)
+        .margin(0)
 }
 /// A vertical list with a thin scroller over its right edge.
 pub fn scroll<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
@@ -261,6 +276,7 @@ fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style 
     // Faint until the pointer is over the list, so it still tells that there
     // is more without drawing the eye.
     let rest = match status {
+        _ if BOLD_SCROLLBARS.get() => 1.,
         scrollable::Status::Active { .. } => 0.22,
         _ => 0.5,
     };
@@ -268,7 +284,12 @@ fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style 
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: c.strong.scale_alpha(if hot { 1. } else { rest }).into(),
+            background: if hot {
+                c.fg
+            } else {
+                c.strong.scale_alpha(rest)
+            }
+            .into(),
             border: Border::default().rounded(SCROLLER / 2.),
         },
     };
@@ -334,7 +355,11 @@ fn look_style(look: Look, theme: &Theme, status: button::Status) -> button::Styl
         Look::Plain if off => (Color::TRANSPARENT, c.muted, Color::TRANSPARENT),
         _ if off => (Color::TRANSPARENT, c.muted, c.edge),
         Look::Primary => {
-            let fill = c.send.scale_alpha(if hot { 0.86 } else { 1. });
+            let fill = c.send.scale_alpha(match status {
+                button::Status::Hovered => 0.90,
+                button::Status::Pressed => 0.76,
+                _ => 1.,
+            });
             // As large as the outlined button beside it.
             (fill, c.bg, fill)
         }
@@ -713,7 +738,7 @@ pub fn copied<'a>(line: impl Into<String>, hint: &'a str, wide: bool, c: Ink) ->
     let words = if wide { words.width(Fill) } else { words };
     let msg = Msg::CopyText(line);
     let face = button(glyph("copy", c.muted, 14.))
-        .padding(4)
+        .padding(9)
         .on_press(msg.clone())
         .style(|theme, status| crate::theme::control(theme, status, false));
     let copy = tip(focusable(face.into(), msg), hint, tooltip::Position::Top);

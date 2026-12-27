@@ -111,6 +111,191 @@ fn a_thread_of_codex_leaves_out_what_the_chat_had_said_before() {
     assert_eq!(thread(&dir.0.join("sessions"), "0199-b", 0), None);
 }
 #[test]
+fn codex_uses_plain_instructions_only_from_the_child_and_only_once() {
+    let dir = Dir::new("assignment");
+    let head = r#"{"history_mode":"paginated","subagent_history_start_ordinal":4}"#;
+    let instruction = |n, text| {
+        codex(
+            n,
+            "response_item",
+            &format!(
+                r#"{{"type":"agent_message","content":[{{"type":"input_text","text":"{text}"}}]}}"#
+            ),
+        )
+    };
+    let log = codex(0, "session_meta", head)
+        + &instruction(1, "inherited")
+        + &codex(4, "event_msg", r#"{"type":"task_started"}"#)
+        + &instruction(5, "Check CPU usage")
+        + &codex(
+            6,
+            "event_msg",
+            r#"{"type":"user_message","message":"Check CPU usage"}"#,
+        )
+        + &codex(
+            7,
+            "response_item",
+            r#"{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"hidden"}]}"#,
+        )
+        + &codex(8, "event_msg", &said("final_answer", "done"));
+    let path = dir.write("plain.jsonl", &log);
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Check CPU usage", "yanıt done"]);
+    assert!(!aide.sealed());
+    let path = dir.write("plain-only.jsonl", &instruction(1, "Check the new layout"));
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Check the new layout"]);
+    assert_eq!(news(&mut aide), ["aynı"]);
+}
+
+#[test]
+fn a_mixed_envelope_is_not_a_task_and_reports_availability_before_a_step() {
+    let dir = Dir::new("envelope");
+    let packet = r#"{"type":"agent_message","content":[{"type":"input_text","text":"metadata"},{"type":"encrypted_content","encrypted_content":"hidden"}]}"#;
+    let path = dir.write("agent.jsonl", &codex(1, "response_item", packet));
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert!(matches!(aide.read().unwrap(), Look::News(entries) if entries.is_empty()));
+    assert!(aide.sealed());
+    assert_eq!(news(&mut aide), ["aynı"]);
+    add(
+        &path,
+        &codex(2, "event_msg", &said("final_answer", "Visible")),
+    );
+    assert_eq!(news(&mut aide), ["yanıt Visible"]);
+}
+
+#[test]
+fn a_user_message_placeholder_does_not_cover_a_readable_assignment() {
+    let dir = Dir::new("placeholder");
+    let log = codex(
+        0,
+        "event_msg",
+        r#"{"type":"user_message","message":"[encrypted]"}"#,
+    ) + &codex(
+        1,
+        "event_msg",
+        r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"[redacted]"}]}}"#,
+    ) + &codex(2, "event_msg", &said("final_answer", "Done"));
+    let path = dir.write("agent.jsonl", &log);
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["yanıt Done"]);
+    assert!(aide.sealed());
+}
+
+#[test]
+fn a_mixed_user_event_and_its_hidden_echo_do_not_expose_routing_text() {
+    let dir = Dir::new("mixed-event");
+    let log = codex(
+        1,
+        "event_msg",
+        r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"route only"},{"type":"encrypted_content","encrypted_content":"hidden"}]}}"#,
+    ) + &codex(
+        2,
+        "event_msg",
+        r#"{"type":"user_message","message":"enc:echo"}"#,
+    ) + &codex(
+        3,
+        "event_msg",
+        r#"{"type":"user_message","message":"Base64: add padding tests"}"#,
+    );
+    let path = dir.write("agent.jsonl", &log);
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Base64: add padding tests"]);
+    assert!(aide.sealed());
+}
+
+#[test]
+fn a_long_follow_up_message_is_not_subject_to_the_assignment_limit() {
+    let dir = Dir::new("long-follow-up");
+    let user = |n, text: &str| {
+        codex(
+            n,
+            "event_msg",
+            &format!(r#"{{"type":"user_message","message":"{text}"}}"#),
+        )
+    };
+    let follow_up = "More context ".repeat(2700) + "End of context";
+    assert!(follow_up.len() > MAX_ASSIGNMENT);
+    let log = user(1, "Inspect the UI")
+        + &codex(2, "event_msg", &said("final_answer", "Done"))
+        + &user(3, "[encrypted]")
+        + &user(4, &follow_up);
+    let path = dir.write("agent.jsonl", &log);
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    let rows = news(&mut aide);
+    assert_eq!(rows[..2], ["soru Inspect the UI", "yanıt Done"]);
+    assert!(!rows.iter().any(|s| s.contains("[encrypted]")));
+    assert!(rows.last().unwrap().ends_with("End of context"));
+}
+
+#[test]
+fn an_assignment_past_the_prefix_limit_does_not_promote_a_later_direction() {
+    let dir = Dir::new("cut-before-assignment");
+    let path = dir.write("agent.jsonl", &codex(0, "session_meta", "{}"));
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // The next row starts inside the scan, but its newline is beyond it.
+    file.set_len(END - 4).unwrap();
+    add(
+        &path,
+        &format!(
+            "\n{}",
+            codex(
+                1,
+                "event_msg",
+                r#"{"type":"user_message","message":"Beyond limit"}"#
+            )
+        ),
+    );
+    file.set_len(WHOLE + 1).unwrap();
+    add(
+        &path,
+        &format!(
+            "\n{}",
+            codex(
+                2,
+                "event_msg",
+                r#"{"type":"user_message","message":"Later direction"}"#
+            )
+        ),
+    );
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Later direction"]);
+    assert!(aide.cut() && aide.sealed());
+}
+
+#[test]
+fn a_long_codex_log_keeps_the_child_question_at_the_top() {
+    let dir = Dir::new("long-codex");
+    let head = r#"{"history_mode":"paginated","subagent_history_start_ordinal":2}"#;
+    let prefix = codex(
+        1,
+        "event_msg",
+        r#"{"type":"user_message","message":"Parent"}"#,
+    );
+    let log = codex(0, "session_meta", head)
+        + &prefix.repeat(2 * WINDOW as usize / prefix.len())
+        + &codex(
+            2,
+            "event_msg",
+            r#"{"type":"user_message","message":"Task"}"#,
+        );
+    let path = dir.write("agent.jsonl", &log);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(WHOLE + 1)
+        .unwrap();
+    add(
+        &path,
+        &format!("\n{}", codex(3, "event_msg", &said("final_answer", "Done"))),
+    );
+    let mut aide = Aide::open(&path, &chat(Connection::Codex)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Task", "yanıt Done"]);
+    assert!(aide.cut());
+}
+
+#[test]
 fn of_a_very_long_log_the_task_and_the_end_are_read() {
     let dir = Dir::new("long");
     let mut log = asks(9, "Görev");

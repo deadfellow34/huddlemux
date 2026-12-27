@@ -108,6 +108,7 @@ pub(in crate::remote) fn encode(entry: &Entry, steps: Option<Steps>) -> String {
 fn body(part: &Part, room: Option<(usize, usize)>) -> (&'static str, String) {
     match part {
         Part::Text(text) => ("text", quote(text)),
+        Part::Stopped => ("stopped", "true".into()),
         Part::Remark(text) => ("remark", quote(text)),
         Part::Thought(text) => ("thought", quote(text)),
         Part::Plan(rows) => {

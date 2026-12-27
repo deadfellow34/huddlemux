@@ -2,13 +2,67 @@
 //! authenticated provider connection and root turn. Never a process handle.
 use crate::{
     json::{Value, quote},
-    model::{clean, safe_id},
+    model::{Tokens, clean, safe, safe_id},
 };
 use std::{
     collections::{HashMap, VecDeque},
+    fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 pub const MAX: usize = 64;
+pub(crate) const MAX_ASSIGNMENT: usize = 32 * 1024;
+
+/// Keep the task out of shared roster data and diagnostics. The local detail
+/// sheet and an explicit SSH request for that sheet can read it.
+#[derive(Clone)]
+struct Assignment(Arc<str>);
+
+impl fmt::Debug for Assignment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<assignment>")
+    }
+}
+
+/// Accept only a bounded, readable provider field. Some versions put an
+/// opaque envelope in the very same string field as an ordinary prompt.
+pub fn assignment_text(text: &str) -> Option<String> {
+    if text.len() > MAX_ASSIGNMENT {
+        return None;
+    }
+    let text = safe(text.trim());
+    let lower = text.to_ascii_lowercase();
+    let opaque = text.len() >= 64
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/_=-".contains(c));
+    if text.trim().is_empty()
+        || placeholder(&text)
+        || lower.contains("\"encrypted_content\"")
+        || lower.contains("\"encryptedcontent\"")
+        || opaque
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Later user messages are normal transcript entries with their own size limits.
+pub(crate) fn placeholder(text: &str) -> bool {
+    let text = text.trim();
+    ["[encrypted]", "[redacted]", "<encrypted>", "<redacted>"]
+        .iter()
+        .any(|p| text.eq_ignore_ascii_case(p))
+        || text.split_once(':').is_some_and(|(prefix, value)| {
+            ["encrypted", "enc", "base64"]
+                .iter()
+                .any(|p| prefix.eq_ignore_ascii_case(p))
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/_=-:.".contains(&b))
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Status {
     #[default]
@@ -38,7 +92,12 @@ impl Status {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "running" | "started" | "interacted" => Self::Running,
-            "pendingInit" | "pending" | "requires_action" => Self::Waiting,
+            "pendingInit"
+            | "pending"
+            | "requires_action"
+            | "waiting_for_permission"
+            | "waiting_for_approval"
+            | "permission_required" => Self::Waiting,
             "idle" => Self::Idle,
             "failed" | "errored" => Self::Failed,
             "completed" => Self::Complete,
@@ -55,10 +114,18 @@ pub struct Agent {
     pub role: String,
     pub title: String,
     pub model: String,
+    /// The child's own setting, never inferred from the parent.
+    pub effort: String,
+    /// Spawn parameters are requests. Activity events report the actual values.
+    pub model_requested: bool,
+    pub effort_requested: bool,
     pub status: Status,
+    pub permission_wait: bool,
     pub background: bool,
     /// Cumulative tokens reported for this agent. Missing is distinct from zero.
     pub tokens: Option<u64>,
+    /// A matching cumulative snapshot. Cached input is part of input.
+    pub breakdown: Option<Tokens>,
     pub tools: Option<u64>,
     pub history: VecDeque<String>,
     pub updated: Instant,
@@ -68,8 +135,22 @@ pub struct Agent {
     run: String,
     aliases: Vec<String>,
     id: String,
+    assignment: Option<Assignment>,
 }
 impl Agent {
+    /// Only for this agent's expanded detail view.
+    pub fn assignment(&self) -> Option<&str> {
+        self.assignment.as_ref().map(|task| task.0.as_ref())
+    }
+    fn assigned(&mut self, item: &Value<'_>) {
+        if self.assignment.is_some() || self.id.is_empty() {
+            return;
+        }
+        let text = ["prompt", "task"]
+            .into_iter()
+            .find_map(|field| assignment_text(item[field].text()));
+        self.assignment = text.map(|text| Assignment(text.into()));
+    }
     /// Snapshots may be repeated by the provider or arrive out of order.
     /// A new run gets a fresh Agent in Roster::get.
     fn usage(&mut self, total: Option<u64>) -> bool {
@@ -77,10 +158,48 @@ impl Agent {
             return false;
         }
         self.tokens = total;
+        self.breakdown = None;
         if self.status.live() {
             self.updated = Instant::now();
         }
         true
+    }
+    pub(crate) fn settings(&mut self, v: &Value<'_>) {
+        self.apply_settings(v, false);
+    }
+    fn apply_settings(&mut self, v: &Value<'_>, requested: bool) {
+        let update = |name: &mut String, provisional: &mut bool, value: &str| {
+            if requested && !name.is_empty() {
+                return;
+            }
+            let value = public(value);
+            if !value.is_empty() {
+                *name = value;
+                *provisional = requested;
+            }
+        };
+        update(
+            &mut self.model,
+            &mut self.model_requested,
+            v["model"].text(),
+        );
+        update(
+            &mut self.effort,
+            &mut self.effort_requested,
+            effort_level(v),
+        );
+    }
+    fn codex_snapshot(&mut self, v: &Value<'_>) -> bool {
+        let changed = self.usage(reported_total(v));
+        let total = &v["tokenUsage"]["total"];
+        if self.breakdown.is_none()
+            && let Some(parts) = breakdown(total, total["totalTokens"].number())
+            && Some(parts.total) == self.tokens
+        {
+            self.breakdown = Some(parts);
+            return true;
+        }
+        changed
     }
     /// The name of its log, by which it can also be ended. Empty while it is not known.
     /// It never leaves this computer.
@@ -110,6 +229,29 @@ impl Agent {
         self.since = now;
         self.updated = now;
         self.status = status;
+        self.permission_wait = false;
+    }
+    fn wait_reason(&mut self, state: &Value<'_>) {
+        self.permission_wait = self.status == Status::Waiting
+            && [
+                "status",
+                "kind",
+                "state",
+                "waiting_reason",
+                "waitingReason",
+                "reason",
+            ]
+            .iter()
+            .any(|field| {
+                matches!(
+                    state[*field].text(),
+                    "waiting_for_permission"
+                        | "waiting_for_approval"
+                        | "permission_required"
+                        | "permission"
+                        | "approval"
+                )
+            });
     }
     pub(crate) fn note(&mut self, text: &str) {
         let text = public(text);
@@ -129,9 +271,14 @@ impl Agent {
             role: "Ajan".into(),
             title: format!("Alt ajan {n}"),
             model: String::new(),
+            effort: String::new(),
+            model_requested: false,
+            effort_requested: false,
             status: Status::Waiting,
+            permission_wait: false,
             background: false,
             tokens: None,
+            breakdown: None,
             tools: None,
             history: VecDeque::new(),
             updated: now,
@@ -141,6 +288,7 @@ impl Agent {
             run: String::new(),
             aliases: vec![],
             id: String::new(),
+            assignment: None,
         }
     }
     pub fn encode(&self) -> String {
@@ -151,17 +299,31 @@ impl Agent {
             .collect::<Vec<_>>()
             .join(",");
         let opt = |n: Option<u64>| n.map_or("null".into(), |n| n.to_string());
+        let usage = self
+            .breakdown
+            .filter(|t| Some(t.total) == self.tokens)
+            .map(|t| {
+                format!(
+                    r#""inputTokens":{},"cachedInputTokens":{},"outputTokens":{},"#,
+                    t.input, t.read, t.output
+                )
+            })
+            .unwrap_or_default();
         // Only of one that got lost it is said when it was last heard.
         let quiet = match self.status {
+            Status::Waiting if self.permission_wait => r#""permission_wait":true,"#.into(),
             Status::Lost => format!(r#""quiet":{},"#, self.updated.elapsed().as_secs()),
             _ => String::new(),
         };
         format!(
-            r#"{{{quiet}"number":{},"parent":{},"role":{},"model":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
+            r#"{{{quiet}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
             self.number,
             opt(self.parent),
             quote(&self.role),
             quote(&self.model),
+            quote(&self.effort),
+            self.model_requested,
+            self.effort_requested,
             quote(&self.title),
             quote(self.status.label()),
             self.background,
@@ -176,12 +338,16 @@ impl Agent {
         a.parent = v["parent"].number();
         a.role = public(v["role"].text());
         a.title = public(v["title"].text());
-        a.model = public(v["model"].text());
+        a.settings(v);
+        a.model_requested = !a.model.is_empty() && v["model_requested"].yes();
+        a.effort_requested = !a.effort.is_empty() && v["effort_requested"].yes();
         a.status = [Running, Waiting, Failed, Complete, Stopped, Lost, Idle]
             .into_iter()
             .find(|x| x.label() == v["status"].text())?;
+        a.permission_wait = a.status == Waiting && v["permission_wait"].yes();
         a.background = v["background"].yes();
         a.tokens = v["tokens"].number();
+        a.breakdown = breakdown(v, a.tokens);
         a.tools = v["tools"].number();
         a.base = v["ms"].number()?;
         let quiet = v["quiet"].number().map(Duration::from_secs);
@@ -261,11 +427,28 @@ pub fn count(rows: &[Agent]) -> String {
         .collect::<Vec<_>>()
         .join(" · ")
 }
+fn effort_level<'a>(v: &'a Value<'_>) -> &'a str {
+    ["reasoningEffort", "reasoning_effort", "effort"]
+        .into_iter()
+        .map(|key| v[key].text().trim())
+        .find(|s| !s.is_empty() && s.len() <= 64)
+        .unwrap_or_default()
+}
+
+#[derive(Default, Clone, Debug)]
+struct Pending {
+    status: Option<Status>,
+    description: String,
+    tokens: Option<u64>,
+    model: String,
+    effort: String,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Roster {
     pub rows: Vec<Agent>,
     // Only validated, bounded state patches can wait for task_started.
-    pending: HashMap<String, (Status, String, Option<u64>)>,
+    pending: HashMap<String, Pending>,
     ignored: Vec<(u64, String)>,
     serial: u64,
 }
@@ -397,7 +580,7 @@ impl Roster {
                 if let Some(a) = self.get(&[part["id"].text()], "", true, parent) {
                     replace(&mut a.title, input["description"].text());
                     replace(&mut a.role, input["subagent_type"].text());
-                    replace(&mut a.model, input["model"].text());
+                    a.apply_settings(input, true);
                     a.background |= input["run_in_background"].yes();
                 }
             }
@@ -437,13 +620,19 @@ impl Roster {
         if !start && !ids.iter().any(|id| self.contains(id)) {
             if key(task)
                 && run.len() <= 256
-                && self.pending.len() < 64
-                && let Some(state) = status
+                && (self.pending.len() < MAX || self.pending.contains_key(&combined))
+                && (status.is_some() || kind == "task_updated")
             {
-                self.pending.insert(
-                    combined,
-                    (state, public(patch["description"].text()), total),
-                );
+                let pending = self.pending.entry(combined).or_default();
+                pending.status = status.or(pending.status);
+                pending.tokens = total.max(pending.tokens);
+                replace(&mut pending.description, patch["description"].text());
+                replace(&mut pending.model, v["model"].text());
+                replace(&mut pending.effort, effort_level(v));
+                if kind == "task_updated" {
+                    replace(&mut pending.model, patch["model"].text());
+                    replace(&mut pending.effort, effort_level(patch));
+                }
             }
             return;
         }
@@ -457,6 +646,10 @@ impl Roster {
             return;
         };
         a.named(task);
+        a.settings(v);
+        if kind == "task_updated" {
+            a.settings(patch);
+        }
         a.usage(total);
         if !a.status.live() && !matches!(a.status, Status::Idle | Status::Lost) {
             return;
@@ -474,6 +667,7 @@ impl Roster {
         a.depth = v["spawn_depth"].number().or(a.depth);
         let u = &v["usage"];
         a.tools = u["tool_uses"].number().or(a.tools);
+        let permission_wait = a.permission_wait;
         a.set(
             status.unwrap_or(if kind == "task_updated" {
                 a.status
@@ -482,15 +676,29 @@ impl Roster {
             }),
             u["duration_ms"].number(),
         );
+        a.wait_reason(patch);
+        if kind == "task_updated" && status.is_none() && permission_wait {
+            a.permission_wait = true;
+        }
         if kind == "task_progress" {
             a.note(v["last_tool_name"].text());
             a.note(v["description"].text());
             a.note(v["summary"].text());
         }
-        if let Some((state, desc, tokens)) = pending {
-            a.usage(tokens);
-            a.set(state, None);
-            replace(&mut a.title, &desc)
+        if let Some(pending) = pending {
+            a.usage(pending.tokens);
+            if let Some(state) = pending.status {
+                a.set(state, None);
+            }
+            if !pending.model.is_empty() {
+                a.model = pending.model;
+                a.model_requested = false;
+            }
+            if !pending.effort.is_empty() {
+                a.effort = pending.effort;
+                a.effort_requested = false;
+            }
+            replace(&mut a.title, &pending.description)
         }
     }
     /// A thread's last context is not its cumulative usage. Only accept
@@ -503,7 +711,31 @@ impl Roster {
         let Some(i) = self.find(id) else {
             return false;
         };
-        self.rows[i].usage(p["tokenUsage"]["total"]["totalTokens"].number())
+        self.rows[i].codex_snapshot(p)
+    }
+    /// Messages from a sibling may update status, but cannot change the
+    /// original parent or supply an assignment on its behalf.
+    fn codex_child(
+        &mut self,
+        sender: &str,
+        id: &str,
+        start: bool,
+        task: Option<&Value<'_>>,
+    ) -> Option<&mut Agent> {
+        let parent = self.find(sender).map(|p| self.rows[p].number);
+        let child = match self.find(id) {
+            Some(i) => &mut self.rows[i],
+            None => self.get(&[id], "", start, sender)?,
+        };
+        child.named(id);
+        if let Some(item) = task
+            && child.parent == parent
+            && safe_id(sender)
+            && safe_id(id)
+        {
+            child.assigned(item);
+        }
+        Some(child)
     }
     pub fn codex(&mut self, root: &str, p: &Value<'_>) {
         let sender = p["threadId"].text();
@@ -514,22 +746,27 @@ impl Roster {
         match item["type"].text() {
             "collabAgentToolCall" if item["senderThreadId"].text() == sender => {
                 let spawn = item["tool"].text() == "spawnAgent";
-                for receiver in item["receiverThreadIds"].items().iter().take(MAX) {
+                let receivers = item["receiverThreadIds"].items();
+                for receiver in receivers.iter().take(MAX) {
                     let id = receiver.text();
                     if id == root || id == sender || !key(id) {
                         continue;
                     }
-                    let Some(a) = self.get(&[id], "", spawn, sender) else {
+                    let task = (spawn && receivers.len() == 1).then_some(item);
+                    let Some(a) = self.codex_child(sender, id, spawn, task) else {
                         continue;
                     };
-                    a.named(id);
-                    replace(&mut a.model, item["model"].text());
+                    if spawn {
+                        a.apply_settings(item, true);
+                    }
                     let state = &item["agentsStates"][id];
-                    a.usage(reported_total(state));
+                    a.settings(state);
+                    a.codex_snapshot(state);
                     if let Some(status) = Status::parse(state["status"].text())
                         && a.status.live()
                     {
-                        a.set(status, None)
+                        a.set(status, None);
+                        a.wait_reason(state)
                     }
                 }
             }
@@ -541,13 +778,17 @@ impl Roster {
                 let Some(status) = Status::parse(item["kind"].text()) else {
                     return;
                 };
-                if let Some(a) = self.get(&[id], "", item["kind"].text() == "started", sender) {
-                    a.named(id);
+                let started = item["kind"].text() == "started";
+                let own =
+                    !item["senderThreadId"].exists() || item["senderThreadId"].text() == sender;
+                let task = (started && own).then_some(item);
+                if let Some(a) = self.codex_child(sender, id, started, task) {
                     replace(&mut a.title, item["agentPath"].text());
-                    replace(&mut a.model, item["model"].text());
-                    a.usage(reported_total(item));
+                    a.settings(item);
+                    a.codex_snapshot(item);
                     if a.status.live() {
-                        a.set(status, None)
+                        a.set(status, None);
+                        a.wait_reason(item)
                     }
                 }
             }
@@ -558,13 +799,31 @@ impl Roster {
         let id = u["sessionId"].text();
         if let Some(a) = self.get(&[id], "", true, "") {
             replace(&mut a.title, u["title"].text());
+            a.settings(u);
+            a.settings(&u["state"]);
             a.note(u["description"].text());
             a.usage(reported_total(u).or_else(|| reported_total(&u["state"])));
             if let Some(status) = Status::parse(u["state"]["state"].text()) {
-                a.set(status, None)
+                a.set(status, None);
+                a.wait_reason(&u["state"])
             }
         }
     }
+}
+/// Do not present absent or inconsistent fields as zeroes. Reasoning is
+/// already included in output, just as cached input is included in input.
+fn breakdown(v: &Value<'_>, total: Option<u64>) -> Option<Tokens> {
+    let total = total?;
+    let input = v["inputTokens"].number::<u64>()?;
+    let read = v["cachedInputTokens"].number::<u64>()?;
+    let output = v["outputTokens"].number::<u64>()?;
+    (read <= input && input.checked_add(output) == Some(total)).then_some(Tokens {
+        input,
+        read,
+        output,
+        total,
+        ..Tokens::default()
+    })
 }
 /// Only explicit agent-level totals. Context occupancy and cached inputs
 /// are not additional tokens to add here.
@@ -587,6 +846,143 @@ mod tests {
     use super::*;
     fn send(r: &mut Roster, s: &str) {
         r.claude(&crate::json::parse(s.as_bytes()).unwrap())
+    }
+    #[test]
+    fn assignment_text_ignores_opaque_and_oversized_values() {
+        for text in [
+            "",
+            "  ",
+            "[encrypted]",
+            "base64:AAAA",
+            r#"{"encryptedContent":"AAA"}"#,
+            "enc:v1:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            assert!(assignment_text(text).is_none());
+        }
+        assert!(assignment_text(&"ok ".repeat(12_000)).is_none());
+        assert!(assignment_text(&"A".repeat(96)).is_none());
+        for words in ["Base64: düzelt", "Base64: review", "enc:çalıştır"] {
+            assert_eq!(assignment_text(words).as_deref(), Some(words));
+        }
+        let path = "Update /workspace/src/dashboard/very_long_component_name_for_dashboard_refresh_view/index.rs";
+        assert_eq!(assignment_text(path).as_deref(), Some(path));
+        assert_eq!(
+            assignment_text("  Birinci adım\nİkinci \u{202e}adım  ").as_deref(),
+            Some("Birinci adım\nİkinci adım")
+        );
+    }
+    #[test]
+    fn assignments_are_private_to_the_explicit_spawn_target() {
+        let mut roster = Roster::default();
+        let spawn = |r: &mut Roster, sender: &str, tool: &str, recipients: &str, task: &str| {
+            let data = format!(
+                r#"{{"threadId":"root","item":{{"type":"collabAgentToolCall","senderThreadId":"{sender}","tool":"{tool}","receiverThreadIds":{recipients},"prompt":"{task}"}}}}"#
+            );
+            r.codex("root", &crate::json::parse(data.as_bytes()).unwrap());
+        };
+        let child = r#"["child"]"#;
+        spawn(&mut roster, "wrong", "spawnAgent", child, "wrong sender");
+        assert!(roster.rows.is_empty());
+        spawn(
+            &mut roster,
+            "root",
+            "spawnAgent",
+            r#"["child","other"]"#,
+            "ambiguous",
+        );
+        spawn(&mut roster, "root", "sendInput", child, "direction");
+        let sibling = br#"{"threadId":"other","item":{"type":"subAgentActivity","agentThreadId":"child","kind":"started","task":"wrong parent"}}"#;
+        for _ in 0..2 {
+            roster.codex("root", &crate::json::parse(sibling).unwrap());
+        }
+        assert_eq!(roster.rows[0].parent, None);
+        assert!(roster.rows.iter().all(|a| a.assignment().is_none()));
+        spawn(&mut roster, "root", "spawnAgent", child, "Private task");
+        spawn(&mut roster, "root", "spawnAgent", child, "late duplicate");
+        assert_eq!(roster.rows[0].clone().assignment(), Some("Private task"));
+        assert!(roster.rows[1].assignment().is_none());
+        assert!(!format!("{roster:?}").contains("Private task"));
+        assert!(!encode(&roster.rows).contains("Private task"));
+    }
+    #[test]
+    fn activity_only_shares_explicit_assignments_when_started() {
+        let mut roster = Roster::default();
+        for (kind, task) in [
+            ("started", "[encrypted]"),
+            ("interacted", "follow-up"),
+            ("started", "read the files"),
+        ] {
+            let data = format!(
+                r#"{{"threadId":"root","item":{{"type":"subAgentActivity","kind":"{kind}","agentThreadId":"child","task":"{task}"}}}}"#
+            );
+            roster.codex("root", &crate::json::parse(data.as_bytes()).unwrap());
+        }
+        assert_eq!(roster.rows[0].assignment(), Some("read the files"));
+    }
+    #[test]
+    fn child_usage_breakdown_is_a_snapshot_and_settings_belong_to_the_child() {
+        let mut r = Roster::default();
+        let start = br#"{"threadId":"root","item":{"type":"subAgentActivity","agentThreadId":"child","kind":"started","model":"gpt-6.3-astra","reasoningEffort":"ultra"}}"#;
+        r.codex("root", &crate::json::parse(start).unwrap());
+        let sample = br#"{"threadId":"child","tokenUsage":{"total":{"totalTokens":678763,"inputTokens":678388,"cachedInputTokens":663963,"outputTokens":375,"reasoningOutputTokens":128},"last":{"totalTokens":12000}}}"#;
+        let sample = crate::json::parse(sample).unwrap();
+        assert!(r.codex_usage("root", &sample));
+        assert!(!r.codex_usage("root", &sample));
+        let wire = r.rows[0].encode();
+        let copy = Agent::decode(&crate::json::parse(wire.as_bytes()).unwrap()).unwrap();
+        assert_eq!((&*copy.model, &*copy.effort), ("gpt-6.3-astra", "ultra"));
+        assert_eq!(copy.tokens, Some(678763));
+        let usage = copy.breakdown.unwrap();
+        assert_eq!(
+            (usage.input - usage.read, usage.read, usage.output),
+            (14425, 663963, 375)
+        );
+        let bad = br#"{"threadId":"child","tokenUsage":{"total":{"totalTokens":700000,"inputTokens":699999,"cachedInputTokens":700001,"outputTokens":1}}}"#;
+        assert!(r.codex_usage("root", &crate::json::parse(bad).unwrap()));
+        assert!(r.rows[0].breakdown.is_none());
+        assert!(!r.codex_usage("root", &sample));
+        assert!(r.rows[0].breakdown.is_none());
+    }
+    #[test]
+    fn actual_settings_win_in_either_event_order() {
+        let requested = br#"{"threadId":"root","item":{"type":"collabAgentToolCall","tool":"spawnAgent","senderThreadId":"root","receiverThreadIds":["a"],"model":"large","reasoningEffort":"low"}}"#;
+        let resolved = br#"{"threadId":"root","item":{"type":"subAgentActivity","agentThreadId":"a","kind":"started","model":"small","reasoningEffort":"high"}}"#;
+        for events in [
+            [requested.as_slice(), resolved.as_slice()],
+            [resolved, requested],
+        ] {
+            let mut r = Roster::default();
+            for item in events {
+                r.codex("root", &crate::json::parse(item).unwrap());
+            }
+            let a = &r.rows[0];
+            assert_eq!((&*a.model, &*a.effort), ("small", "high"));
+            assert!(!a.model_requested && !a.effort_requested);
+        }
+    }
+    #[test]
+    fn only_explicit_agent_settings_survive_partial_updates() {
+        let mut r = Roster::default();
+        for item in [
+            r#"{"type":"collabAgentToolCall","tool":"spawnAgent","senderThreadId":"root","receiverThreadIds":["a"],"model":"small","reasoningEffort":"low"}"#,
+            r#"{"type":"subAgentActivity","agentThreadId":"a","kind":"completed","model":null,"reasoningEffort":null}"#,
+            r#"{"type":"subAgentActivity","agentThreadId":"b","kind":"started"}"#,
+        ] {
+            let p = format!(r#"{{"threadId":"root","item":{item}}}"#);
+            r.codex("root", &crate::json::parse(p.as_bytes()).unwrap());
+        }
+        assert_eq!(r.rows[0].model, "small");
+        assert_eq!(r.rows[0].effort, "low");
+        let encoded = r.rows[0].encode();
+        let a = Agent::decode(&crate::json::parse(encoded.as_bytes()).unwrap()).unwrap();
+        assert!(a.model_requested && a.effort_requested);
+        assert!(r.rows[1].effort.is_empty() && r.rows[1].model.is_empty());
+        send(
+            &mut r,
+            r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"c","model":"opus","effort":"high"}"#,
+        );
+        assert_eq!(r.rows[2].effort, "high");
+        assert_eq!(r.rows[2].model, "opus");
     }
     #[test]
     fn codex_child_totals_are_cumulative_scoped_and_survive_ssh() {
@@ -640,7 +1036,11 @@ mod tests {
         let mut r = Roster::default();
         send(
             &mut r,
-            r#"{"type":"system","subtype":"task_notification","task_id":"1","run_id":"a1","status":"completed","usage":{"total_tokens":165}}"#,
+            r#"{"type":"system","subtype":"task_updated","task_id":"1","run_id":"a1","patch":{"effort":"high"}}"#,
+        );
+        send(
+            &mut r,
+            r#"{"type":"system","subtype":"task_notification","task_id":"1","run_id":"a1","status":"completed","model":"opus","usage":{"total_tokens":165}}"#,
         );
         for i in 0..5 {
             send(
@@ -694,6 +1094,7 @@ mod tests {
         assert_eq!(r.rows[4].parent, Some(3));
         assert_eq!(r.rows[4].tokens, None);
         assert_eq!(r.rows[1].tokens, Some(165));
+        assert_eq!((&*r.rows[1].model, &*r.rows[1].effort), ("opus", "high"));
         assert_eq!(r.rows[2].tokens, Some(7));
         assert!(r.rows[2].background && r.rows[2].millis() >= 157000);
         send(

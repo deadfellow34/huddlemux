@@ -9,6 +9,74 @@ const fitDraft = grows(draft)
 const drafts = new Map()
 /** Shows the computer that an order comes from this page. */
 let proof = ""
+let deadline = 0
+let lastLease = 0
+let checkedDeadline = 0
+let checkingExpired = false
+// Reading state does not extend the idle window. A second tab may have renewed it.
+async function refreshLease() {
+  const token = proof
+  if (!token || !deadline) return
+  const since = Date.now()
+  if (deadline - since <= 15000) checkedDeadline = deadline
+  try {
+    const data = await api("state", undefined, token, SHORT)
+    if (proof !== token) return
+    if (data.csrf !== token) return gate("ended")
+    lease(data, since)
+  } catch (error) {
+    if (error.status === 403 && proof === token) gate("ended")
+  }
+}
+async function checkExpiry(resumed = false) {
+  if (checkingExpired) return
+  const left = deadline - Date.now()
+  if (proof && deadline && left <= 0) {
+    // This tab may have slept through a renewal elsewhere. Hide private
+    // content while the server confirms the current session (at most SHORT).
+    checkingExpired = true
+    document.documentElement.hidden = true
+    try {
+      await refreshLease()
+    } finally {
+      checkingExpired = false
+      expiry()
+      document.documentElement.hidden = false
+    }
+    return
+  }
+  if (proof && deadline && (resumed || (deadline !== checkedDeadline && left <= 15000))) refreshLease()
+  expiry()
+}
+function lease(data, since) {
+  if (data.csrf !== proof || !Number.isFinite(data.expires_ms) || since < lastLease) return
+  lastLease = since
+  const next = since + data.expires_ms
+  if (Math.abs(next - deadline) < 2000 && checkedDeadline === deadline) checkedDeadline = next
+  deadline = next
+  expiry()
+}
+function unsentText() {
+  const entries = [...drafts.values(), ...stranded]
+  if (room && draft.value.trim()) entries.push({ text: draft.value })
+  return entries.map(({ text }) => text).join("\n\n")
+}
+function expiry() {
+  const box = $("expiry")
+  const left = deadline - Date.now()
+  if (proof && deadline && left <= 0) {
+    if (!checkingExpired) gate("ended")
+    return
+  }
+  const soon = proof && deadline && left <= 120000
+  box.hidden = !proof || (!soon && $("sure").hidden)
+  if (box.hidden) return
+  const none = !unsentText()
+  $("copyDrafts").hidden = $("saveDrafts").hidden = none
+  const words = soon ? "Erişim iki dakikadan kısa süre içinde sona erecek." : "Erişim sona erecek."
+  const line = none ? words : words + " Taslaklarını şimdi al."
+  if ($("expiryWords").textContent !== line) $("expiryWords").textContent = line
+}
 /** The chats this device may see, as they were listed last. */
 let chats = []
 /** The open chat, as the computer described it last. */
@@ -57,6 +125,11 @@ function gate(name) {
   leave()
   chats = []
   proof = ""
+  listed++
+  deadline = lastLease = checkedDeadline = nextActivity = 0
+  $("error").after($("expiry"))
+  $("expiry").hidden = $("sure").hidden = true
+  $("disconnect").hidden = false
   drafts.clear()
   offer([])
   owed.clear()
@@ -124,11 +197,15 @@ async function claim(own, end) {
   for (let first = true; own === visit; first = false) {
     if (Date.now() >= end) return gate("late")
     try {
-      const { csrf } = await api("claim", {}, "pair")
+      const since = Date.now()
+      const data = await api("claim", {}, "pair")
+      const { csrf } = data
       if (own !== visit) return
       if (csrf) {
         proof = csrf
-        return list()
+        lease(data, since)
+        if (proof) return list()
+        return
       }
     } catch (e) {
       const entered = e.status && (await inside())
@@ -143,7 +220,11 @@ async function claim(own, end) {
 }
 async function start() {
   try {
-    proof = (await api("state")).csrf
+    const since = Date.now()
+    const data = await api("state")
+    proof = data.csrf
+    lease(data, since)
+    if (!proof) return
   } catch (e) {
     return gate(e.status === 403 ? "first" : "far")
   }
@@ -157,6 +238,11 @@ async function start() {
 
 /** Leaves the chat. What was written and not sent stays with it. */
 function leave() {
+  if (!$("sure").hidden) {
+    $("error").after($("expiry"))
+    $("sure").hidden = true
+    $("disconnect").hidden = false
+  }
   visit++
   drop()
   const { id, title, gone } = room ?? {}
@@ -684,10 +770,10 @@ async function older() {
   try {
     const page = await api(`sessions/${id}/before/${before}`)
     if (own !== visit) return
-    room = { ...room, before: page.before }
     if (page.rev !== room.rev) return await refresh()
     talk.keep(() => {
       talk.before(page.messages)
+      room = { ...room, before: page.before }
       $("older").hidden = !room.before
       $("limit").hidden = !!room.before || !room.limited
     })
@@ -730,19 +816,26 @@ function summaries() {
 }
 /** Tells the computer once a minute that somebody is here. */
 let nextActivity = 0
-async function here() {
+async function here(event) {
+  if ($("expiry").contains(event?.target)) return
   if (!proof || Date.now() < nextActivity) return
   nextActivity = Date.now() + 60000
+  const token = proof
   try {
-    await api("activity", {})
+    const since = Date.now()
+    const result = await api("activity", {})
+    if (proof === token) lease(result, since)
   } catch (e) {
-    if (e.status && proof) gate("ended")
+    if (e.status && proof === token) gate("ended")
   }
 }
 /** Asks once more before the device lets go, where the thumb already is. */
 function sure(yes) {
+  if (yes) $("sure").prepend($("expiry"))
+  else $("error").after($("expiry"))
   $("sure").hidden = !yes
   $("disconnect").hidden = yes
+  expiry()
   $(yes ? "stay" : "disconnect").focus({ preventScroll: true })
   $(yes ? "sure" : "disconnect").scrollIntoView({ block: "nearest" })
 }
@@ -778,12 +871,37 @@ $("summaries").onchange = () => {
 summaries()
 for (const kind of ["pointerdown", "keydown", "wheel"]) document.addEventListener(kind, here, { passive: true })
 addEventListener("online", wake)
+$("copyDrafts").onclick = async () => {
+  if (!proof) return
+  const token = proof
+  try {
+    await navigator.clipboard.writeText(unsentText())
+    if (proof === token) problem("Kopyalandı", "calm")
+  } catch {
+    if (proof === token) problem("Kopyalanamadı. Taslakları bu cihaza indirebilirsin.")
+  }
+}
+$("saveDrafts").onclick = () => {
+  if (!proof || !unsentText()) return
+  const link = document.createElement("a")
+  const url = URL.createObjectURL(new Blob([unsentText()], { type: "text/plain;charset=utf-8" }))
+  link.setAttribute("href", url)
+  link.download = "huddlemux-drafts.txt"
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+setInterval(checkExpiry, 1000)
 setInterval(pulse, 4000)
 setInterval(beats, 1000)
 let slept = 0
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) slept = Date.now()
-  else if (Date.now() - slept > 15000) wake()
+  if (document.hidden) {
+    slept = Date.now()
+  } else {
+    checkExpiry(true).then(() => {
+      if (proof && Date.now() - slept > 15000) wake()
+    })
+  }
 })
 addEventListener("popstate", () => {
   if (!proof) return

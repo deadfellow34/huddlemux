@@ -10,12 +10,41 @@ pub struct Entry {
     pub id: u64,
     pub text: String,
     pub turn: u64,
+    /// No path or file name crosses SSH until the user sends the message.
+    /// None denotes a local row or a host predating attachment counts.
+    pub expected_files: Option<usize>,
+    /// An opaque edit ID distinguishes replacements with the same file
+    /// count and unchanged text. Zero is the original selection.
+    pub file_revision: u64,
+}
+pub(crate) fn expected_files(row: &crate::json::Value<'_>) -> Result<Option<usize>, String> {
+    let count = &row["expected_files"];
+    count
+        .exists()
+        .then(|| {
+            count
+                .number()
+                .filter(|n| *n <= crate::picture::MOST)
+                .ok_or_else(|| "Uzak sıradaki ek sayısı geçersiz.".to_owned())
+        })
+        .transpose()
 }
 const REFUSED: &str =
     "Sıraya yalnızca 96 KiB’a kadar düz mesaj eklenebilir. / komutları çalıştırılmaz.";
 
+/// A slash in an argument (e.g. /run /tmp/x) must not turn a command
+/// into a message. Double slash escapes are reserved for provider commands.
+pub fn path_message(s: &str) -> bool {
+    s.split_whitespace()
+        .next()
+        .and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.starts_with('/') && (name.is_empty() || name.contains(['/', '\\', '.']))
+        })
+}
+
 pub fn validate(s: &str) -> Result<(), String> {
-    if s.trim_start().starts_with('/') {
+    if s.trim_start().starts_with('/') && !path_message(s) {
         return Err(REFUSED.into());
     }
     sound(s)
@@ -52,6 +81,12 @@ impl Queue {
                 id,
                 turn: row["turn"].number().ok_or(err)?,
                 text: text.to_string(),
+                expected_files: expected_files(row)?,
+                file_revision: if row["file_revision"].exists() {
+                    row["file_revision"].number().ok_or(err)?
+                } else {
+                    0
+                },
             });
         }
         Ok(q)
@@ -75,7 +110,27 @@ impl Queue {
             id: self.serial,
             text,
             turn,
+            expected_files: None,
+            file_revision: 0,
         });
+        Ok(())
+    }
+    pub(crate) fn set_expected(
+        &mut self,
+        id: u64,
+        files: Option<usize>,
+        revision: u64,
+    ) -> Result<(), String> {
+        let item = self
+            .entries
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or("Mesaj artık sırada değil.")?;
+        if item.expected_files.unwrap_or(0) > 0 && files.is_none() {
+            return Err("Ekli mesajı düzenlemek için Huddlemux’u güncelle.".into());
+        }
+        item.expected_files = files;
+        item.file_revision = revision;
         Ok(())
     }
     pub fn edit(&mut self, id: u64, text: String) -> Result<(), String> {
@@ -110,6 +165,11 @@ impl Queue {
             self.entries.swap(i, i + 1)
         }
     }
+    pub fn to_end(&mut self, id: u64) {
+        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
+            self.entries[i..].rotate_left(1);
+        }
+    }
     pub fn pause(&mut self) {
         if !self.entries.is_empty() {
             self.paused = true
@@ -125,6 +185,8 @@ impl Queue {
         Some(self.entries.remove(0))
     }
     pub fn restore(&mut self, item: Entry) {
+        // A recovered draft can restore an entry before the first local add.
+        self.serial = self.serial.max(item.id);
         self.entries.insert(0, item);
         self.paused = true
     }
@@ -132,6 +194,20 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn later_and_end_are_distinct_moves() {
+        let mut q = Queue::default();
+        for i in 1..=4 {
+            q.add(i.to_string(), 1).unwrap();
+        }
+        q.later(1);
+        assert_eq!(q.rows()[1].id, 1);
+        q.to_end(1);
+        assert_eq!(
+            q.rows().iter().map(|e| e.id).collect::<Vec<_>>(),
+            [2, 3, 4, 1]
+        );
+    }
     #[test]
     fn only_explicit_follow_ups() {
         let mut q = Queue::default();
@@ -152,8 +228,15 @@ mod tests {
     #[test]
     fn a_message_may_begin_with_a_slash_when_the_caller_knows_it() {
         let mut q = Queue::default();
-        assert!(q.add("/tmp/a.txt oku".into(), 1).is_err());
-        q.admit("/tmp/a.txt oku".into(), 1).unwrap();
+        q.add("/tmp/a.txt oku".into(), 1).unwrap();
+        q.edit(1, " /Users/ali/not.md oku".into()).unwrap();
+        assert!(validate("/run /tmp/a.txt").is_err());
+        assert!(validate("//compact").is_err());
+        assert!(validate("/compact").is_err());
+        let data =
+            crate::json::parse(br#"{"serial":1,"rows":[{"id":1,"turn":1,"text":"/tmp/a.txt"}]}"#)
+                .unwrap();
+        assert_eq!(Queue::decode(&data).unwrap().rows()[0].text, "/tmp/a.txt");
         assert!(q.edit(1, "/compact".into()).is_err());
         q.rewrite(1, "/compact".into()).unwrap();
         assert_eq!(q.next_after(true).unwrap().text, "/compact");

@@ -126,9 +126,13 @@ impl App {
             Kind::Login | Kind::Interrupted | Kind::Missing | Kind::Closed | Kind::Garbled => {
                 step("Bağlantıları aç", Msg::Page(Page::Connections))
             }
-            Kind::Quota => match self.stand_in() {
-                Some(to) => {
-                    let name = format!("{} ile sürdür", short_name(to));
+            Kind::Quota => match self.stand_in_choice() {
+                Some((to, unknown)) => {
+                    let name = if unknown {
+                        format!("{} ile sürdür · kota bilinmiyor", short_name(to))
+                    } else {
+                        format!("{} ile sürdür", short_name(to))
+                    };
                     Some((name.into(), Msg::Relieve(to, a.input)))
                 }
                 None => step("Kullanımı aç", Msg::Page(Page::Usage)),
@@ -151,12 +155,32 @@ impl App {
         let end = clock::turn_footer(a).filter(|_| self.prefs.clock && a.refusal.is_none());
         let end = end.map(|end| small(end, c.muted));
         let futile = matches!(f.kind, Kind::Length | Kind::Refused);
-        let again = t.retries(a.id) && !futile;
+        let writable = t.ssh.is_none() || self.ssh_writable();
+        let again = t.retries(a.id) && !futile && writable;
         let again = again.then(|| Msg::Retry(t.id, a.id));
         if f.kind == Kind::Cancelled {
-            // The user stopped it. Nothing went wrong.
-            let again = again.map(|msg| press("Yeniden dene", Look::Outline, Some(msg)));
-            let words = text(f.message()).size(14).color(c.muted);
+            // The log records the interruption, but not necessarily who requested it.
+            let edit = a.observed
+                && still
+                && writable
+                && !t.occupied()
+                && !t.runs_there()
+                && t.asked_by(a.input);
+            let again = if edit {
+                Some(press(
+                    "Düzenle",
+                    Look::Outline,
+                    Some(Msg::EditAgain(a.input)),
+                ))
+            } else {
+                again.map(|msg| press("Yeniden dene", Look::Outline, Some(msg)))
+            };
+            let label = if !t.docs[index].answered() {
+                "Yanıt gelmeden durduruldu."
+            } else {
+                f.message()
+            };
+            let words = text(label).size(14).color(c.muted);
             let stopped = row![glyph("stop", c.muted, 16.), words]
                 .spacing(7)
                 .align_y(Center);
@@ -177,7 +201,12 @@ impl App {
         let advice = advice.map(|words| text(words).size(13).line_height(1.45).color(c.muted));
         let scene = scene(a, f).filter(|_| a.refusal.is_none());
         let scene = scene.map(|words| text(words).size(12.5).line_height(1.45).color(c.muted));
-        let words = column![title, advice, scene].spacing(3).width(Fill);
+        let mut words = column![title, advice, scene].spacing(3).width(Fill);
+        if still && f.kind == Kind::Quota {
+            for detail in self.alternative_details() {
+                words = words.push(small(detail, c.muted));
+            }
+        }
         let remedy = self.remedy(a, f.kind).filter(|_| still);
         let look = if remedy.is_some() {
             Look::Outline

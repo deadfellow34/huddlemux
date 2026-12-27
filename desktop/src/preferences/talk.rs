@@ -133,7 +133,7 @@ impl App {
         });
         column![
             group("Eş zamanlı alt ajan sınırı", rows, c),
-            small("1–255 arası bir sayı gir. Varsayılana dönmek için alanı boşalt. Yeni sohbetlerde geçerlidir. SSH için uzak Huddlemux’u da güncelle.", c.muted)
+            small("1–255 arası bir sayı gir. Sağlayıcının varsayılanı için alanı boşalt. Sohbette ayrı bir sınır seçersen o değer geçerli olur.", c.muted)
         ].spacing(10).into()
     }
     /// Whose summaries show.

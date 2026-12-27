@@ -157,6 +157,32 @@ fn an_older_host_is_not_asked_for_steps() {
 }
 
 #[test]
+fn a_stopped_turn_is_visible_after_reopening_even_without_steps() {
+    let (mut a, host) = far(Depth::Off);
+    for _ in 0..2 {
+        host.says(history(
+            &[
+                said(true, "devam"),
+                json!({"user":false,"at":time::now()+3502,"stopped":true}),
+            ],
+            "",
+        ));
+        let read = a.ssh_read(a.current().id, false);
+        settle(&mut a, read);
+        assert!(host.asked().iter().all(|v| v["op"] != "send"));
+        let t = a.current();
+        assert_eq!(t.docs.len(), 2);
+        assert!(t.docs[0].user && t.docs[1].raw.is_empty());
+        let attempt = t.docs[1].attempt.as_ref().unwrap();
+        assert_eq!(attempt.status, crate::turn::Phase::Stopped);
+        assert_eq!(t.docs[0].input, Some(attempt.input));
+        let text = Window::new().texts(&a).join("\n");
+        assert!(text.contains("Yanıt gelmeden durduruldu."), "{text}");
+        assert!(!text.contains("kaydedilmiş bir yanıt yok"));
+    }
+}
+
+#[test]
 fn a_page_that_begins_in_a_turn_waits_for_its_beginning() {
     let (mut a, host) = far(Depth::Full);
     let mut newest = history(&[ran("t2", "ls", "b"), said(false, "Bitti.")], "90.2");

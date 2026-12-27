@@ -42,6 +42,8 @@ pub enum Set {
     Clock(bool),
     /// One of the accent colours; 0 for the one of the theme.
     Accent(u8),
+    AccentFor(bool, u8),
+    BoldScrollbars(bool),
     /// The faces for text and for code, by name.
     Face(String),
     CodeFace(String),
@@ -89,6 +91,7 @@ pub struct Colors {
     day: u8,
     paint: [Paint; 2],
     accent: u8,
+    day_accent: Option<u8>,
 }
 impl From<Set> for Msg {
     fn from(what: Set) -> Self {
@@ -121,6 +124,7 @@ const LOOK: &[Read] = &[
             day: p.day,
             paint: p.paint,
             accent: p.accent,
+            day_accent: p.day_accent,
         })
     },
     |p| Set::Face(p.face.clone()),
@@ -132,6 +136,7 @@ const LOOK: &[Read] = &[
     |p| Set::ChatWidth(p.chat_width),
     |p| Set::Clock(p.clock),
     |p| Set::Motion(p.motion),
+    |p| Set::BoldScrollbars(p.bold_scrollbars),
     |p| Set::Gauges(p.gauges),
 ];
 const CHAT: &[Read] = &[
@@ -206,13 +211,23 @@ impl Prefs {
             Set::Paint(dark, paint) => self.paint[usize::from(!dark)] = paint,
             Set::Colors(all) => {
                 (self.theme, self.night, self.day) = (all.theme, all.night, all.day);
-                (self.paint, self.accent) = (all.paint, all.accent)
+                (self.paint, self.accent) = (all.paint, all.accent);
+                self.day_accent = all.day_accent;
             }
             Set::Accent(n) => {
-                self.accent = n.min(crate::theme::ACCENTS.len() as u8 - 1);
-                // One of the row takes the place of the one that was typed.
-                self.paint.iter_mut().for_each(|p| p.accent = None)
+                self.put(Set::AccentFor(true, n));
+                self.put(Set::AccentFor(false, n));
             }
+            Set::AccentFor(dark, n) => {
+                let n = n.min(crate::theme::ACCENTS.len() as u8 - 1);
+                let day = if dark { self.accent_for(false) } else { n };
+                if dark {
+                    self.accent = n;
+                }
+                self.day_accent = (day != self.accent).then_some(day);
+                self.paint[usize::from(!dark)].accent = None;
+            }
+            Set::BoldScrollbars(on) => self.bold_scrollbars = on,
             Set::Face(name) => self.face = name,
             Set::CodeFace(name) => self.code_face = name,
             Set::Zoom(percent) => self.zoom = percent,
@@ -271,6 +286,18 @@ impl Prefs {
 
 impl App {
     pub(crate) fn set(&mut self, what: Set) -> Task<Msg> {
+        if matches!(
+            what,
+            Set::Mode(_) | Set::Theme(_) | Set::Colors(_) | Set::Several(_)
+        ) {
+            self.extra.color_target = None;
+        }
+        if matches!(
+            what,
+            Set::AccentFor(..) | Set::Accent(_) | Set::Half(..) | Set::Mode(_) | Set::Several(_)
+        ) {
+            self.extra.typed = None;
+        }
         let before = self.prefs.clone();
         self.prefs.put(what);
         Task::batch([self.adapt(&before), self.save()])
@@ -328,7 +355,18 @@ impl App {
     }
 }
 /// Keeps the window large enough for an interface drawn at `zoom`.
+pub(crate) fn minimum_size(zoom: f32) -> Size {
+    crate::titlebar::least(LEAST) * (1. / zoom.clamp(1., SHRINK))
+}
+
+#[test]
+fn minimum_size_tracks_zoom_up_to_the_layout_limit() {
+    assert_eq!(minimum_size(0.9).width, 760.);
+    assert_eq!(minimum_size(1.25).width, 608.);
+    assert_eq!(minimum_size(1.5), minimum_size(1.25));
+}
+
 fn least(zoom: f32) -> Task<Msg> {
-    let size = crate::titlebar::least(LEAST) * (1. / zoom.clamp(1., SHRINK));
+    let size = minimum_size(zoom);
     window::oldest().and_then(move |id| window::set_min_size(id, Some(size)))
 }

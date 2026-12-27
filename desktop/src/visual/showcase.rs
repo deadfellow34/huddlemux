@@ -615,7 +615,7 @@ const SCENES: &[Scene] = &[
     scene("show-blocks-end", |app| app.update(Msg::Latest)),
     scene("show-full-code", |app| {
         let last = app.current().docs.len() - 1;
-        app.update(Msg::FullCode(Some((last, 1))))
+        app.update(Msg::FullCode(Some((app.current().docs[last].key, 1))))
     }),
     scene("show-live", live),
     scene("show-approval", approval),

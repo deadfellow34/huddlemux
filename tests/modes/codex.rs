@@ -18,10 +18,11 @@ fn settings(stage: &Stage) -> Vec<[String; 3]> {
     turns.iter().map(read).collect()
 }
 
+const STEER: &str = r#"{"initialize":[{"capabilities":{"methods":["turn/steer"]}}],"turn/steer":[{"turnId":"t1"}]}"#;
+
 #[test]
 fn codex_accepts_two_directions_while_one_command_runs() {
     let name = "codex::codex_accepts_two_directions_while_one_command_runs";
-    let answers = r#"{"initialize":[{"capabilities":{"methods":["turn/steer"]}}],"turn/steer":[{"turnId":"t1"}]}"#;
     // The command stays silent until both requests reach the same turn.
     let scene = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},
         {"method":"item/started","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"build","command":"make","status":"inProgress"}}},
@@ -29,7 +30,7 @@ fn codex_accepts_two_directions_while_one_command_runs() {
         {"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"commandExecution","id":"build","command":"make","status":"completed","exitCode":0}}},
         {"method":"item/agentMessage/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"a","delta":"Bitti"}},
         {"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
-    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, answers, scene)) else {
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, STEER, scene)) else {
         return;
     };
     stage.window.directions = vec![("build", "Önce test et"), ("|", "Sonra özetle")];
@@ -51,6 +52,83 @@ fn codex_accepts_two_directions_while_one_command_runs() {
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["text"].text(), text);
     }
+}
+
+#[test]
+fn codex_gets_the_pictures_and_words_in_one_direction() {
+    let name = "codex::codex_gets_the_pictures_and_words_in_one_direction";
+    let scene = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},
+        {"method":"item/agentMessage/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"a","delta":"Önce"}},
+        {"wait":"turn/steer"},
+        {"method":"item/agentMessage/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"a","delta":"Sonra"}},
+        {"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, STEER, scene)) else {
+        return;
+    };
+    let paths = ["ilk resim.png", "öbür.png"].map(|name| stage.home.join(name));
+    for path in &paths {
+        fs::write(path, b"\x89PNG\r\n\x1a\n-").unwrap();
+        stage.window.pictures.push(Picture::open(path).unwrap());
+    }
+    stage.window.directions = vec![("Önce", "Karşılaştır")];
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.told, ["Ready", "Accepted"]);
+    assert_eq!(stage.window.text, "Önce|Sonra");
+    assert_eq!(stage.wire(r#""turn/start""#).len(), 1);
+    assert!(stage.wire("turn/interrupt").is_empty());
+    let requests = stage.wire(r#""turn/steer""#);
+    assert_eq!(requests.len(), 1);
+    let request = json::parse(requests[0].as_bytes()).unwrap();
+    let params = &request["params"];
+    assert_eq!(params["expectedTurnId"].text(), "t1");
+    let input = params["input"].items();
+    assert_eq!(input.len(), 3);
+    for (block, path) in input.iter().zip(&paths) {
+        assert_eq!(block["type"].text(), "localImage");
+        assert_eq!(block["path"].text(), path.to_str().unwrap());
+    }
+    assert_eq!(input[2]["type"].text(), "text");
+    assert_eq!(input[2]["text"].text(), "Karşılaştır");
+}
+
+#[test]
+fn a_changed_picture_withholds_the_whole_direction_and_the_turn_goes_on() {
+    let name = "codex::a_changed_picture_withholds_the_whole_direction_and_the_turn_goes_on";
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, STEER, DONE)) else {
+        return;
+    };
+    let path = stage.home.join("ekran.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\n-").unwrap();
+    stage.window.pictures.push(Picture::open(&path).unwrap());
+    fs::write(&path, b"not a picture").unwrap();
+    stage.window.directions = vec![("", "Ekrana bak")];
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.told, ["Ready", "Unconfirmed"]);
+    assert!(stage.wire("turn/steer").is_empty());
+    assert!(stage.wire("turn/interrupt").is_empty());
+}
+
+#[test]
+fn a_refused_picture_is_never_retried_as_text() {
+    let name = "codex::a_refused_picture_is_never_retried_as_text";
+    let answers = r#"{"initialize":[{"capabilities":{"methods":["turn/steer"]}}],"turn/steer":[{"error":{"code":-32602,"message":"unsupported image"}}]}"#;
+    let scene = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},
+        {"wait":"turn/steer refused"},
+        {"method":"item/agentMessage/delta","params":{"threadId":"demo","turnId":"$turn","itemId":"a","delta":"Bitti"}},
+        {"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, answers, scene)) else {
+        return;
+    };
+    let path = stage.home.join("ekran.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\n-").unwrap();
+    stage.window.pictures.push(Picture::open(&path).unwrap());
+    stage.window.directions = vec![("", "Ekrana bak")];
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.told, ["Ready", "Unconfirmed"]);
+    assert_eq!(stage.window.text, "Bitti");
+    assert_eq!(stage.wire("turn/steer").len(), 1);
+    assert_eq!(stage.wire("localImage").len(), 1);
+    assert_eq!(stage.wire("turn/start").len(), 1);
 }
 
 #[test]

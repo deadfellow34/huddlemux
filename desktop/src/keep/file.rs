@@ -1,6 +1,6 @@
 //! What is kept between two runs, as one JSON file with a version and bounds.
 use super::over::Rights;
-use crate::{along::Along, apart::Place};
+use crate::{along::Along, apart::Place, pictures::Selection};
 use huddlemux_core::{
     chat::validate,
     connection::Connection,
@@ -38,7 +38,7 @@ pub(super) fn real(side: f32) -> bool {
 #[derive(Clone, Debug, Default, Hash, PartialEq)]
 pub(crate) struct Waiting {
     pub text: String,
-    pub pictures: Vec<PathBuf>,
+    pub pictures: Vec<Selection>,
 }
 /// The host owns the text of an SSH row. These local files may only return
 /// to the same row. Keep them separate from messages to enqueue.
@@ -46,6 +46,9 @@ pub(crate) struct Waiting {
 pub(crate) struct Attached {
     pub id: u64,
     pub turn: u64,
+    pub file_revision: u64,
+    /// Only set after this desktop has actually submitted the files.
+    pub delivery: String,
     pub message: Waiting,
     /// A separate, uncommitted editor. It has its own attachment limit.
     pub edit: Option<Waiting>,
@@ -53,23 +56,25 @@ pub(crate) struct Attached {
 impl Attached {
     fn encode(&self) -> String {
         format!(
-            r#"{{"id":{},"turn":{},"message":{},"edit":{}}}"#,
+            r#"{{"id":{},"turn":{},"file_revision":{},"delivery":{},"message":{},"edit":{}}}"#,
             self.id,
             self.turn,
+            self.file_revision,
+            quote(&self.delivery),
             self.message.encode(),
             self.edit
                 .as_ref()
                 .map_or_else(|| "null".into(), Waiting::encode)
         )
     }
-    fn decode(v: &Value<'_>) -> Option<Self> {
+    fn decode(v: &Value<'_>, staged: bool) -> Option<Self> {
         let message = Waiting::decode(&v["message"]);
         let id = v["id"].number()?;
         let edit = v["edit"]["text"]
             .exists()
             .then(|| Waiting::decode(&v["edit"]));
         if id == 0
-            || (message.pictures.is_empty() && edit.is_none())
+            || (!staged && message.pictures.is_empty() && edit.is_none())
             || message.pictures.len() != v["message"]["pictures"].items().len()
             || edit
                 .as_ref()
@@ -77,9 +82,16 @@ impl Attached {
         {
             return None;
         }
+        let ticket = v["delivery"].text();
         Some(Self {
             id,
             turn: v["turn"].number()?,
+            file_revision: v["file_revision"].number().unwrap_or(0),
+            delivery: if ticket.len() == 32 {
+                ticket.to_owned()
+            } else {
+                String::new()
+            },
             message,
             edit,
         })
@@ -91,12 +103,14 @@ pub(crate) struct Words {
     /// The message box.
     pub text: String,
     /// The pictures in it. They are not copied, only named.
-    pub pictures: Vec<PathBuf>,
+    pub pictures: Vec<Selection>,
     /// What goes with it besides: notes on lines.
     pub along: Along,
     /// Messages that wait, in their order.
     pub queue: Vec<Waiting>,
     pub remote: Vec<Attached>,
+    /// The complete, paused SSH queue is still held here during handoff.
+    pub staged: bool,
     /// The box held more than is kept.
     pub cut: bool,
     /// The file had no room for all of them.
@@ -116,6 +130,7 @@ pub(crate) struct Entry {
     pub space: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub agent_limit: Option<std::num::NonZeroU8>,
     pub title: String,
     /// The user gave the title.
     pub named: bool,
@@ -163,19 +178,46 @@ impl Waiting {
     fn decode(v: &Value<'_>) -> Self {
         Self {
             text: v["text"].text().to_owned(),
-            pictures: paths(&v["pictures"]),
+            pictures: paths(v),
         }
     }
 }
-fn files(paths: &[PathBuf]) -> String {
-    let paths = paths.iter().map(|p| quote(&p.to_string_lossy()));
-    format!("[{}]", paths.collect::<Vec<_>>().join(","))
+// Keep the original paths array readable by older clients. An optional
+// parallel array identifies the selected versions without probing the disk.
+fn files(paths: &[Selection]) -> String {
+    let names = paths.iter().map(|s| quote(&s.path.to_string_lossy()));
+    let mut out = format!("[{}]", names.collect::<Vec<_>>().join(","));
+    if paths.iter().any(|s| s.version.is_some()) {
+        let stamps = paths
+            .iter()
+            .map(|s| quote(s.version.as_deref().unwrap_or("")));
+        out.push_str(&format!(
+            r#","versions":[{}]"#,
+            stamps.collect::<Vec<_>>().join(",")
+        ));
+    }
+    out
 }
-fn paths(v: &Value<'_>) -> Vec<PathBuf> {
-    let paths = v.items().iter().map(|p| PathBuf::from(p.text()));
-    // Never one that depends on where Ortak was started.
-    let sound = paths.filter(|p| p.is_absolute() && p.as_os_str().len() <= NAME);
-    sound.take(picture::MOST).collect()
+fn paths(v: &Value<'_>) -> Vec<Selection> {
+    let versions = v["versions"].items();
+    v["pictures"]
+        .items()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let path = PathBuf::from(item.text());
+            if !path.is_absolute() || path.as_os_str().len() > NAME {
+                return None;
+            }
+            let version = versions
+                .get(i)
+                .map(Value::text)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(160).collect());
+            Some(Selection { path, version })
+        })
+        .take(picture::MOST)
+        .collect()
 }
 impl Words {
     pub fn is_empty(&self) -> bool {
@@ -290,6 +332,7 @@ impl Words {
             short: self.short || other.short,
             sent: self.sent || other.sent,
             carried: self.carried || other.carried,
+            staged: self.staged || other.staged,
         }
         .bounded()
     }
@@ -304,6 +347,9 @@ fn head(mut text: String) -> String {
 }
 
 impl Entry {
+    pub(super) fn has_saved_content(&self) -> bool {
+        !self.words.is_empty() || self.id.is_some() && self.agent_limit.is_some()
+    }
     /// Two names for one chat. A chat that was never sent is only itself.
     pub fn same_chat(&self, other: &Self) -> bool {
         self.id.is_some()
@@ -345,14 +391,17 @@ impl Entry {
         let words = self.words.within(left);
         let entry = Self { words, ..bare };
         let row = entry.encode();
-        (entry.open || !entry.words.is_empty()).then_some((Some(entry), row))
+        (entry.open || entry.has_saved_content()).then_some((Some(entry), row))
     }
     fn encode(&self) -> String {
         let maybe = |s: &Option<String>| quote(s.as_deref().unwrap_or_default());
         let words = &self.words;
         let queue = words.queue.iter().map(Waiting::encode);
+        let limit = self
+            .agent_limit
+            .map_or_else(String::new, |n| format!(r#","agent_limit":{n}"#));
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -369,6 +418,7 @@ impl Entry {
             words.short,
             words.sent,
             words.carried,
+            words.staged,
             queue.collect::<Vec<_>>().join(","),
             words
                 .remote
@@ -390,16 +440,18 @@ impl Entry {
         if [&id, &space].into_iter().flatten().any(|s| s.len() > NAME) {
             return None;
         }
+        let staged = v["staged"].yes() && space.is_some();
         let words = Words {
+            staged,
             text: v["text"].text().to_owned(),
-            pictures: paths(&v["pictures"]),
+            pictures: paths(v),
             along: Along::decode(&v["along"]),
             queue: v["queue"].items().iter().map(Waiting::decode).collect(),
-            remote: if id.is_some() && space.is_some() {
+            remote: if staged || id.is_some() && space.is_some() {
                 v["remote"]
                     .items()
                     .iter()
-                    .filter_map(Attached::decode)
+                    .filter_map(|v| Attached::decode(v, staged))
                     .collect()
             } else {
                 Vec::new()
@@ -420,6 +472,7 @@ impl Entry {
             space,
             model: choice("model"),
             effort: choice("effort"),
+            agent_limit: v["agent_limit"].number(),
             title: title(v["title"].text()),
             named: v["named"].yes(),
             place: Place::read(v["place"].text()),
@@ -441,7 +494,12 @@ type Row = (Option<Entry>, String);
 fn fitting(chats: &[Entry]) -> Vec<Option<Row>> {
     let mut rows: Vec<Option<String>> = chats.iter().map(|e| Some(e.encode())).collect();
     let mut ranks: Vec<usize> = (0..chats.len()).collect();
-    ranks.sort_by_key(|&i| Reverse((chats[i].open, chats[i].active, chats[i].at)));
+    ranks.sort_by_key(|&i| {
+        let e = &chats[i];
+        // A limit alone must never displace a draft.
+        let limit_only = !e.open && e.agent_limit.is_some() && e.words.is_empty();
+        Reverse((e.open, !limit_only, e.active, e.at))
+    });
     ranks.truncate(CHATS);
     // Some of it is for what stands around the chats.
     let mut left = BYTES - 1024;
@@ -573,6 +631,7 @@ mod tests {
             space: None,
             model: None,
             effort: None,
+            agent_limit: None,
             title: "Kargo takibi".into(),
             named: false,
             place: None,
@@ -593,8 +652,11 @@ mod tests {
             ..Kept::default()
         }
     }
-    fn picture(name: &str) -> PathBuf {
-        std::env::temp_dir().join(name)
+    fn picture(name: &str) -> Selection {
+        Selection {
+            path: std::env::temp_dir().join(name),
+            version: None,
+        }
     }
     fn read(kept: &Kept) -> Kept {
         let (read, whole) = Kept::decode(kept.encode().as_bytes()).unwrap();
@@ -622,6 +684,8 @@ mod tests {
                 remote: vec![Attached {
                     id: 12,
                     turn: 8,
+                    file_revision: 42,
+                    delivery: "a".repeat(32),
                     edit: Some(Waiting {
                         text: "Kaydedilmemiş".into(),
                         pictures: vec![picture("yeni.png")],
@@ -642,6 +706,7 @@ mod tests {
                 short: true,
                 sent: true,
                 carried: true,
+                staged: false,
             },
             ..entry("o-1", "", -3)
         };

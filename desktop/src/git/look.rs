@@ -282,9 +282,15 @@ impl App {
     }
     pub(super) fn read_past(&self, dir: PathBuf, skip: u32) -> Task<Msg> {
         let at = dir.clone();
+        let filters = self
+            .repos
+            .get(&dir)
+            .map(|r| r.applied_filters.clone())
+            .unwrap_or_default();
+        let sent = filters.clone();
         blocking(
-            move || git::log::log(&dir, skip, PAST),
-            move |r| Call::Past(at.clone(), skip, r).into(),
+            move || git::log::filtered(&dir, skip, PAST, &filters),
+            move |r| Call::Past(at.clone(), skip, sent.clone(), r).into(),
         )
     }
     pub(super) fn past_came(

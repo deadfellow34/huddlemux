@@ -96,8 +96,9 @@ pub(crate) fn show_focus() -> Task<Msg> {
 
 #[derive(Default)]
 struct ShowFocus {
-    entering: Option<Rectangle>,
-    body: Option<Rectangle>,
+    target: Option<Id>,
+    entering: Option<(Id, Rectangle)>,
+    body: Option<(Id, Rectangle)>,
     delta: f32,
 }
 impl Operation for ShowFocus {
@@ -109,21 +110,33 @@ impl Operation for ShowFocus {
         moved: Vector,
         _: &mut dyn Scrollable,
     ) {
-        if id == Some(&Id::new(crate::dialog::BODY)) {
-            self.entering = Some(view + moved);
+        use crate::preferences::{INDEX, PINNED, PREFERENCES, USAGE};
+        let lists = [
+            crate::dialog::BODY,
+            crate::navigation::MENU_LIST,
+            INDEX,
+            PINNED,
+            PREFERENCES,
+            USAGE,
+        ];
+        if let Some(id) = id.filter(|id| lists.into_iter().any(|name| **id == Id::new(name))) {
+            self.entering = Some((id.clone(), view + moved));
         }
     }
     fn traverse(&mut self, each: &mut dyn FnMut(&mut dyn Operation)) {
         // The fixed search field, page-down button and footer are outside the body.
-        let outer = self.body;
-        self.body = self.entering.take().or(outer);
+        let outer = self.body.clone();
+        if let Some(list) = self.entering.take() {
+            self.body = Some(list);
+        }
         each(self);
         self.body = outer;
     }
     fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
-        if let Some(view) = self.body
+        if let Some((id, view)) = &self.body
             && state.is_focused()
         {
+            self.target = Some(id.clone());
             let room = (view.height - bounds.height).max(0.);
             let margin = (room * 0.5).min(18.);
             let top = bounds.y - view.y;
@@ -143,7 +156,9 @@ impl Operation for ShowFocus {
             y: self.delta,
         };
         Outcome::Chain(Box::new(scrollable::scroll_by(
-            Id::new(crate::dialog::BODY),
+            self.target
+                .clone()
+                .unwrap_or_else(|| Id::new(crate::dialog::BODY)),
             by,
         )))
     }

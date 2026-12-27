@@ -66,10 +66,36 @@ fn run_small(program: &str, args: &[&str]) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut data).map(|_| data));
+    });
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if std::time::Instant::now() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return None;
+            }
+        }
+    }
+    let data = rx
+        .recv_timeout(limit.saturating_duration_since(std::time::Instant::now()))
+        .ok()?
+        .ok()?;
+    Some(String::from_utf8_lossy(&data).into_owned())
 }
 
 #[cfg(windows)]
@@ -291,8 +317,12 @@ pub fn process_report(dir: &Path) -> String {
     };
     #[cfg(not(windows))]
     let (health, rows) = (HostHealth::sample(dir), processes());
+    let mut rows = rows;
+    rows.sort_by_key(|p| std::cmp::Reverse(p.rss_kib));
+    let total = rows.iter().fold(0u64, |n, p| n.saturating_add(p.rss_kib));
     let mut value = health.encode();
     value.pop();
+    value.push_str(&format!(r#","total_rss_kib":{total}"#));
     value.push_str(",\"processes\":[");
     for (i, p) in rows.into_iter().take(256).enumerate() {
         if i > 0 {

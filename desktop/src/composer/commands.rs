@@ -1,4 +1,4 @@
-//! Lines that begin with "/": what Ortak does itself, what the assistant
+//! Lines that begin with "/": what Huddlemux does itself, what the assistant
 //! does, and what is only text.
 use super::menu::{Choice, Sign, under};
 use crate::{
@@ -75,51 +75,55 @@ const LOCAL: &[Local] = &[
     ("/term", "Gömülü gerçek terminal (PTY)", "shell"),
     ("/verify", "Otomatik doğrulama döngüsü", "check"),
     ("/checkpoints", "Dosya anlık görüntüleri", "undo"),
-];
-/// Names that work without standing in the list.
-const ALSO: &[&str] = &[
-    "/api",
-    "/sub",
-    "/acp",
-    "/resume",
-    "/settings",
-    "/agent",
-    "/output",
-    "/stop",
-    "/wait",
-    "/pipeline",
-    "/sprint",
-    "/issues",
-    "/prs",
-    "/ports",
-    "/profile",
-    "/mcp",
-    "/voice",
-    "/notify",
-    "/decisions",
-    "/ci",
-    "/logs",
-    "/hunks",
-    "/secrets",
-    "/context",
-    "/files",
-    "/fleet",
-    "/services",
-    "/db",
-    "/prune",
-    "/tags",
-    "/backup",
-    "/failover",
-    "/speak",
+    ("/api ", "API ile yeni sohbet", "link"),
+    ("/sub ", "Abonelikle yeni sohbet", "person"),
+    ("/acp ", "ACP ile yeni sohbet", "agent"),
+    ("/resume", "Geçmişteki sohbeti sürdür", "chat"),
+    ("/settings", "Ayarları aç", "settings"),
+    ("/agent ", "Bağımsız görev başlat", "agent"),
+    ("/output ", "Görev çıktısını göster", "list"),
+    ("/stop ", "Görevi durdur", "tasks"),
+    ("/wait ", "Görevin bitmesini bekle", "clock"),
+    ("/pipeline", "Orkestratör zinciri", "swap"),
+    ("/sprint", "Sprint panosu", "list"),
+    ("/issues", "GitHub sorunları", "branch"),
+    ("/prs", "GitHub çekme istekleri", "branch"),
+    ("/ports", "Port yönlendirme", "server"),
+    ("/profile", "Proje profili", "person"),
+    ("/mcp", "MCP sunucuları", "server"),
+    ("/voice", "Sesli dikte", "mic"),
+    ("/notify", "Bildirim bağlantılarını yönet", "bell"),
+    ("/decisions", "Karar günlüğü", "list"),
+    ("/ci", "CI çalıştırmaları", "check"),
+    ("/logs", "Günlükleri incele", "list"),
+    ("/hunks", "Değişiklik blokları", "diff"),
+    ("/secrets", "Gizli bilgi taraması", "shield"),
+    ("/context", "Bağlam araçları", "eye"),
+    ("/files", "Dosyaları gez", "list"),
+    ("/fleet", "Makine filosu", "server"),
+    ("/services", "Servisleri incele", "server"),
+    ("/db", "Veritabanı araçları", "server"),
+    ("/prune", "Çalışma alanlarını temizle", "branch"),
+    ("/tags", "Git etiketleri", "branch"),
+    ("/backup", "Yedekleme", "pull"),
+    ("/failover", "Yedek asistana geç", "swap"),
+    ("/speak", "Yanıtı sesli oku", "mic"),
+    ("/guide", "Etkileşimli rehber", "info"),
+    ("/health", "Bağlantı sağlığı", "pulse"),
+    ("/layout", "Çalışma alanı düzeni", "columns"),
+    ("/recovery", "Oturum kurtarma merkezi", "undo"),
+    ("/whatsnew", "Yenilikler", "bell"),
+    ("/simple", "Sade arayüz", "eye"),
+    ("/expert", "Uzman arayüzü", "tools"),
 ];
 
 fn first(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or_default()
 }
-/// Whether Ortak does this itself. `plans`: the chat has the plan mode of Ortak.
+/// Whether Huddlemux does this itself. `plans`: the chat has the plan mode of Huddlemux.
 fn ours(line: &str, plans: bool) -> bool {
     let word = first(line);
-    let known = ALSO.contains(&word) || LOCAL.iter().any(|(name, ..)| first(name) == word);
+    let known = LOCAL.iter().any(|(name, ..)| first(name) == word);
     known && (plans || word != PLAN)
 }
 /// One line that begins with "!" runs in a shell. Two of them are only loud words.
@@ -132,11 +136,6 @@ pub(crate) fn shell(text: &str) -> Option<&str> {
 /// A saved prompt cannot be called so.
 pub(crate) fn taken(name: &str) -> bool {
     ours(&format!("/{name}"), true)
-}
-/// "/Users/ali/not.md oku" is a sentence, not a command.
-fn path(line: &str) -> bool {
-    let word = first(line).trim_start_matches('/');
-    word.is_empty() || word.contains(['/', '\\', '.'])
 }
 /// A message as the assistant gets it. A second "/" at its start only kept it
 /// from being a command of ours.
@@ -215,7 +214,9 @@ impl App {
             Line::Message
         } else if ours(line, self.current().plans()) || self.prompt(name).is_some() {
             Line::Ours
-        } else if path(line) || self.their_commands().iter().any(known) {
+        } else if huddlemux_core::queue::path_message(line)
+            || self.their_commands().iter().any(known)
+        {
             Line::Message
         } else {
             Line::Unknown
@@ -290,6 +291,28 @@ mod tests {
             name: name.into(),
             description: description.into(),
             hint: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_slash_menu_includes_advanced_tools_and_help() {
+        let rows = local("/");
+        let offered = titles(&rows);
+        for name in [
+            "/failover",
+            "/hunks",
+            "/pipeline",
+            "/files",
+            "/speak",
+            "/stop",
+            "/guide",
+            "/health",
+            "/layout",
+            "/recovery",
+            "/whatsnew",
+        ] {
+            assert!(offered.contains(&name), "{name}");
+            assert!(ours(name, true));
         }
     }
 
@@ -440,7 +463,7 @@ mod tests {
     #[test]
     fn every_name_of_ours_does_something() {
         let names = LOCAL.iter().map(|(name, ..)| *name);
-        for name in names.chain(ALSO.iter().copied()) {
+        for name in names {
             let (mut a, _) = App::new();
             let _ = a.slash(name.trim_end());
             let said = &a.current().error;

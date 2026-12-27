@@ -38,7 +38,9 @@ fn request(home: &Path, dir: &Path, v: &Value<'_>) -> Result<String, String> {
             return Err(BAD.into());
         }
         let raw = fs::read(path).map_err(|e| e.to_string())?;
-        if json::parse(&raw).is_none_or(|row| row["root"].text() != project) {
+        if json::parse(&raw)
+            .is_some_and(|row| !row["root"].text().is_empty() && row["root"].text() != project)
+        {
             return Err(BAD.into());
         }
         Ok(raw)
@@ -48,6 +50,9 @@ fn request(home: &Path, dir: &Path, v: &Value<'_>) -> Result<String, String> {
         "get" => {
             let raw = read(id)?;
             let item = json::parse(&raw).ok_or(BAD)?;
+            if item["root"].text() != project || !(1..=24).contains(&item["tabs"].items().len()) {
+                return Err(BAD.into());
+            }
             return Ok(format!(r#"{{"tabs":{}}}"#, item["tabs"].encode()));
         }
         "delete" if v["confirmed"].yes() => {
@@ -57,19 +62,35 @@ fn request(home: &Path, dir: &Path, v: &Value<'_>) -> Result<String, String> {
         "list" | "save" => {}
         _ => return Err(BAD.into()),
     }
+    let device = |row: &Value<'_>| {
+        quote(
+            &row["device"]
+                .text()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(48)
+                .collect::<String>(),
+        )
+    };
     let mut rows = Vec::new();
+    let mut damaged = Vec::new();
     for ent in fs::read_dir(&root).map_err(|e| e.to_string())? {
         let name = ent.map_err(|e| e.to_string())?.file_name();
         let Some(key) = name.to_str().filter(|s| valid(s)) else {
             continue;
         };
-        let raw = read(key)?;
-        let row = json::parse(&raw).ok_or(BAD)?;
-        rows.push((
-            row["at"].number::<i64>().ok_or(BAD)?,
-            key.to_owned(),
-            row["tabs"].encode(),
-        ));
+        let Ok(raw) = read(key) else { continue };
+        let Some((row, at)) = json::parse(&raw).and_then(|row| {
+            let at = row["at"].number::<i64>()?;
+            (row["root"].text() == project && (1..=24).contains(&row["tabs"].items().len()))
+                .then_some((row, at))
+        }) else {
+            if damaged.len() < 12 {
+                damaged.push(format!(r#"{{"id":"{key}","damaged":true}}"#));
+            }
+            continue;
+        };
+        rows.push((at, device(&row), key.to_owned(), row["tabs"].encode()));
         if rows.len() > 12 {
             return Err(FULL.into());
         }
@@ -88,21 +109,25 @@ fn request(home: &Path, dir: &Path, v: &Value<'_>) -> Result<String, String> {
         if path.exists() {
             return Err(BAD.into());
         }
-        let item = format!(r#"{{"root":{},"at":{at},"tabs":{tabs}}}"#, quote(project));
+        let origin = device(v);
+        let item = format!(
+            r#"{{"device":{origin},"root":{},"at":{at},"tabs":{tabs}}}"#,
+            quote(project)
+        );
         if item.len() > super::MAX_REQUEST {
             return Err(SIZE.into());
         }
         system::atomic(&path, item.as_bytes()).map_err(|e| e.to_string())?;
-        rows.push((at, key, tabs));
+        rows.push((at, origin, key, tabs));
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-    let list=rows.into_iter().map(|(at,key,data)|{
+    let list=rows.into_iter().map(|(at,origin,key,data)|{
         let Some(v)=json::parse(data.as_bytes()) else {return String::new()};
         let count=|name:&str|v.items().iter().filter(|t|t[name].yes()).count();
         let drafts=v.items().iter().filter(|t|!t["text"].text().is_empty()||!t["images"].items().is_empty()).count();
         let photos:usize=v.items().iter().map(|t|t["images"].items().len()).sum();
-        format!(r#"{{"at":{at},"id":"{key}","tabs":{},"drafts":{drafts},"photos":{photos},"running":{},"pending":{}}}"#,v.items().len(),count("running"),count("pending"))
-    }).collect::<Vec<_>>().join(",");
+        format!(r#"{{"device":{origin},"at":{at},"id":"{key}","tabs":{},"drafts":{drafts},"photos":{photos},"running":{},"pending":{}}}"#,v.items().len(),count("running"),count("pending"))
+    }).chain(damaged).collect::<Vec<_>>().join(",");
     Ok(format!(r#"{{"versions":[{list}]}}"#))
 }
 
@@ -134,6 +159,26 @@ mod tests {
         assert!(req("a", r#"{"action":"get","item_id":"../../outside"}"#).is_err());
         assert!(req("a", &ask).is_ok());
         assert!(req("a", &format!(r#"{{"action":"delete","item_id":"{id}"}}"#)).is_err());
+        let root = base.join("continuity-v1").join(format!(
+            "{:016x}",
+            hash(base.join("a").canonicalize().unwrap().to_str().unwrap())
+        ));
+        fs::write(root.join(id), b"{").unwrap();
+        assert!(req("a", &ask).is_err());
+        let data = req("a", r#"{"action":"save","device":"Office","tabs":[{}]}"#).unwrap();
+        assert!(data.contains("Office") && data.contains("damaged"));
+        let data = req(
+            "a",
+            &format!(r#"{{"action":"delete","item_id":"{id}","confirmed":true}}"#),
+        )
+        .unwrap();
+        assert!(!data.contains("damaged"));
+        assert_eq!(
+            json::parse(data.as_bytes()).unwrap()["versions"]
+                .items()
+                .len(),
+            2
+        );
         fs::remove_dir_all(base).unwrap();
     }
 }

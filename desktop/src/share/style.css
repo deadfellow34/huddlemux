@@ -152,3 +152,10 @@
 #unsent > .kept + .tool {
   margin-block: 1px -11px;
 }
+
+#expiry {
+  flex-wrap: wrap;
+}
+#expiryWords {
+  flex-basis: 100%;
+}

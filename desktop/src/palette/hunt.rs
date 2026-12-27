@@ -36,7 +36,7 @@ const PAUSE: Duration = Duration::from_millis(250);
 const ROUND: Duration = Duration::from_millis(150);
 /// More of them would only wait for the disk.
 const WORKERS: usize = 4;
-/// Nobody reads more rows than this. More letters bring them down.
+/// Number of matching chats revealed at a time.
 const MOST: usize = 60;
 /// Letters of a message that are kept before and after the words.
 const BEFORE: usize = 32;
@@ -104,6 +104,7 @@ struct Hit {
 pub struct Round {
     hits: Vec<Hit>,
     without: Vec<String>,
+    failed: usize,
     /// Where the next round begins. None: every chat was looked through.
     next: Option<usize>,
 }
@@ -122,8 +123,11 @@ pub struct Hunt {
     job: Arc<Job>,
     hits: Vec<Hit>,
     without: Vec<String>,
+    failed: usize,
     /// Chats are left to be looked through.
     pub on: bool,
+    limit: usize,
+    resume: Option<usize>,
 }
 impl Drop for Hunt {
     fn drop(&mut self) {
@@ -148,12 +152,18 @@ impl Job {
                 };
                 let row = &self.library.rows[row];
                 let known = self.without.contains(&row.key);
-                let last = (!known).then(|| self.last(&row.chat, &raw)).flatten();
-                let hit = last.ok_or_else(|| row.key.clone());
-                let hit = hit.map(|(at, quote)| Hit {
-                    key: row.key.clone(),
-                    at,
-                    quote,
+                let last = if known {
+                    Ok(None)
+                } else {
+                    self.last(&row.chat, &raw)
+                };
+                let hit = last.map(|last| {
+                    last.map(|(at, quote)| Hit {
+                        key: row.key.clone(),
+                        at,
+                        quote,
+                    })
+                    .ok_or_else(|| row.key.clone())
                 });
                 found.lock().expect("a worker failed").push((n, hit))
             }
@@ -171,15 +181,18 @@ impl Job {
         };
         for (_, hit) in found {
             match hit {
-                Ok(hit) => round.hits.push(hit),
-                Err(key) => round.without.push(key),
+                Ok(Ok(hit)) => round.hits.push(hit),
+                Ok(Err(key)) => round.without.push(key),
+                Err(_) => round.failed += 1,
             }
         }
         round
     }
     /// The last message of a chat that has the words.
-    fn last(&self, chat: &Chat, raw: &Raw) -> Option<(Option<i64>, Quote)> {
-        let path = chat.source.as_deref()?;
+    fn last(&self, chat: &Chat, raw: &Raw) -> std::io::Result<Option<(Option<i64>, Quote)>> {
+        let Some(path) = chat.source.as_deref() else {
+            return Ok(None);
+        };
         let mut found = None;
         let last = |lines: &[u8]| raw.last(lines);
         let mut each = |m: Message| {
@@ -187,9 +200,8 @@ impl Job {
             found = quote(m, &self.words).map(|quote| (at, quote));
             found.is_none()
         };
-        // A log that cannot be read has nothing to show.
-        Archive::sift(path, chat, &last, &|| self.wanted(), &mut each).ok()?;
-        found
+        Archive::sift(path, chat, &last, &|| self.wanted(), &mut each)?;
+        Ok(found)
     }
 }
 /// The last place with the words, in the text as it is drawn.
@@ -235,7 +247,9 @@ impl App {
             known.cloned().collect()
         });
         let library = self.library.clone();
-        let mut order: Vec<_> = (0..library.rows.len()).collect();
+        let mut order: Vec<_> = (0..library.rows.len())
+            .filter(|&i| library.rows[i].chat.source.is_some())
+            .collect();
         order.sort_by_key(|&i| Reverse(library.rows[i].last));
         let job = Arc::new(Job {
             words,
@@ -249,6 +263,9 @@ impl App {
             hits: Vec::new(),
             without: Vec::new(),
             on: true,
+            failed: 0,
+            limit: MOST,
+            resume: None,
         });
         go_on(job, 0, PAUSE)
     }
@@ -262,11 +279,47 @@ impl App {
         }
         hunt.hits.extend(round.hits);
         hunt.without.extend(round.without);
-        let next = round.next.filter(|_| hunt.hits.len() < MOST);
+        hunt.failed += round.failed;
+        let next = round.next.filter(|_| hunt.hits.len() < hunt.limit);
         hunt.on = next.is_some();
+        hunt.resume = round.next.filter(|_| !hunt.on);
         let job = hunt.job.clone();
         self.refill();
         next.map_or_else(Task::none, |next| go_on(job, next, Duration::ZERO))
+    }
+    pub(super) fn more_hits(&mut self) -> Task<Msg> {
+        let Some(hunt) = &mut self.palette.hunt else {
+            return Task::none();
+        };
+        hunt.limit += MOST;
+        let task = if hunt.hits.len() < hunt.limit
+            && let Some(from) = hunt.resume.take()
+        {
+            hunt.on = true;
+            go_on(hunt.job.clone(), from, Duration::ZERO)
+        } else {
+            Task::none()
+        };
+        let at = self.palette.at;
+        let from_more = self
+            .palette
+            .items
+            .get(at)
+            .is_some_and(|item| item.id == "more-hits");
+        self.refill();
+        if from_more {
+            self.palette.at = at.min(self.palette.items.len().saturating_sub(1));
+        }
+        Task::batch([task, self.palette_reveal()])
+    }
+    pub(super) fn hunt_scope(&self) -> Option<String> {
+        let h = self.palette.hunt.as_ref()?;
+        let done = h.hits.len() + h.without.len();
+        let all = h.job.order.len();
+        Some(format!(
+            "{} {done}/{all}",
+            crate::lang::pick("Yerel günlükler", "Local logs")
+        ))
     }
     /// The rows of the chats that were found.
     pub(super) fn hits(&self) -> Vec<Item> {
@@ -295,7 +348,33 @@ impl App {
                 )
             })
         };
-        hunt.hits.iter().take(MOST).filter_map(item).collect()
+        let mut rows: Vec<_> = hunt.hits.iter().take(hunt.limit).filter_map(item).collect();
+        if hunt.hits.len() > hunt.limit || hunt.resume.is_some() {
+            rows.push(Item {
+                id: "more-hits".into(),
+                ..Item::new(
+                    Sign::Icon("next"),
+                    "Daha fazla",
+                    Go::Stay(Box::new(Move::MoreHits.into())),
+                )
+            });
+        }
+        if hunt.failed != 0 {
+            rows.push(Item {
+                id: "retry-hunt".into(),
+                note: format!(
+                    "{} {}",
+                    hunt.failed,
+                    crate::lang::pick("günlük okunamadı", "unreadable logs")
+                ),
+                ..Item::new(
+                    Sign::Icon("warn"),
+                    "Yeniden dene",
+                    Go::Stay(Box::new(Move::RetryHunt.into())),
+                )
+            });
+        }
+        rows
     }
 }
 /// Shows these messages of these rows of the library, as if a search had
@@ -330,6 +409,9 @@ pub fn sample(app: &mut App, typed: &str, said: &[(usize, bool, &str)], on: bool
         hits,
         without: Vec::new(),
         on,
+        failed: 0,
+        limit: MOST,
+        resume: None,
     });
     app.refill();
     app.palette_reveal()

@@ -17,6 +17,12 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) fn saved_app() -> (App, impl Drop) {
+    let home = store::tests::Home::new("transfer");
+    (tests::start(&home), home)
+}
+
 use crate::{
     app::{App, Doc, Msg, Tab, blocking},
     kit::{setting, switch},
@@ -304,7 +310,7 @@ fn unheard(t: &Tab) -> Option<&Doc> {
     let a = t.docs.last()?.attempt.as_deref()?;
     let logged = match &t.ssh {
         // The other computer has the message when it answers.
-        Some(far) => !(far.starting || far.unsure),
+        Some(far) => far.delivery.claimed_row().is_some() || !(far.starting || far.unsure),
         None => t.chat.id.is_some() && !t.chat.connection.api() && !connecting(&a.phase),
     };
     // It would have gone out by itself later. The next run asks.
@@ -332,33 +338,41 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         };
         Waiting {
             text: text.clone(),
-            pictures: pictures::paths(files),
+            pictures: pictures::selections(files),
         }
     });
     let mut words = Words {
-        pictures: pictures::paths(&t.pictures),
+        pictures: pictures::selections(&t.pictures),
         along: t.along.clone(),
         queue: queue.collect(),
         carried: t.carry.is_some() || t.chat.fork.is_some(),
         ..Words::default()
     };
     if let Some(target) = &t.ssh
-        && t.chat.id.is_some()
+        && (t.chat.id.is_some() || f.staged)
     {
+        words.staged = f.staged;
         let queued = f.saved_rows().iter().map(|row| (row, f.pictures(row.id)));
-        for (row, shots) in target.uploading_row().into_iter().chain(queued) {
-            let pictures = pictures::paths(shots);
+        for (row, shots) in target
+            .uploading_row()
+            .into_iter()
+            .chain(target.delivery.claimed_row())
+            .chain(queued)
+        {
+            let pictures = pictures::selections(shots);
             let edit = editing
                 .take_if(|(id, _)| *id == row.id)
                 .map(|(_, text)| Waiting {
                     text,
-                    pictures: pictures::paths(&f.edit_pictures),
+                    pictures: pictures::selections(&f.edit_pictures),
                 })
                 .filter(|draft| draft.text != row.text || draft.pictures != pictures);
-            if !pictures.is_empty() || edit.is_some() {
+            if f.staged || !pictures.is_empty() || edit.is_some() {
                 words.remote.push(file::Attached {
                     id: row.id,
                     turn: row.turn,
+                    file_revision: row.file_revision,
+                    delivery: target.delivery.upload_ticket(row.id).to_owned(),
                     edit,
                     message: Waiting {
                         text: row.text.clone(),
@@ -375,7 +389,7 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
     // It has not gone out yet.
     if let Some(held) = &t.held {
         words.text = crate::follow::before(&held.message.text, &words.text);
-        let pictures = pictures::paths(&held.message.pictures);
+        let pictures = pictures::selections(&held.message.pictures);
         words.pictures.splice(0..0, pictures);
     }
     // If no named queue owns this edit, recover what fits as an unsent
@@ -386,7 +400,7 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
             words.text = crate::follow::before(&edit, &words.text);
             words
                 .pictures
-                .splice(0..0, pictures::paths(&f.edit_pictures));
+                .splice(0..0, pictures::selections(&f.edit_pictures));
         }
     }
     // It may never be read.
@@ -400,7 +414,7 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         words.sent = true;
         let last = Waiting {
             text: last.raw.clone(),
-            pictures: pictures::paths(&last.pictures),
+            pictures: pictures::selections(&last.pictures),
         };
         let free = words.pictures.is_empty() && words.along.is_empty();
         if words.text.trim().is_empty() && free {
@@ -427,12 +441,13 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         || carried
         || chat.model.is_some()
         || chat.effort.is_some()
+        || t.agent_limit.is_some()
         || t.place.is_some()
         || t.named
         || active && chat.connection != Connection::Codex;
     let space = t.ssh.as_ref().map(|s| s.space.clone());
     let kept = match (&space, &chat.id) {
-        (Some(_), _) => !words.is_empty(),
+        (Some(_), id) => !words.is_empty() || id.is_some() && t.agent_limit.is_some(),
         (None, id) => id.is_some() || begun,
     };
     kept.then(|| Entry {
@@ -441,6 +456,7 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         dir: chat.cwd.clone(),
         model: chat.model.clone(),
         effort: chat.effort.clone(),
+        agent_limit: t.agent_limit,
         // The title came with what was taken from another chat, which stays behind.
         title: if carried { TITLE } else { &t.title }.to_owned(),
         named: t.named && !carried,
@@ -656,6 +672,39 @@ impl App {
                 self.save_kept()
             }
             _ => self.wait(now),
+        }
+    }
+    /// An SSH detach can remove the only remote copy before the normal draft
+    /// debounce fires. Save the complete, still source-bound queue first.
+    pub(crate) fn queue_checkpoint(
+        &mut self,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static + use<> {
+        let t = self.current();
+        let count = t.followups.queue.rows().len();
+        let source = entry(t, words(t, None), time::now(), true).filter(|e| {
+            e.id.is_some() && e.words.staged && count > 0 && e.words.remote.len() == count
+        });
+        let save = if self.saves() && source.is_some() {
+            // A previous write of the same state may itself still be in flight.
+            self.keep.written = None;
+            self.next_write()
+        } else {
+            None
+        };
+        move || {
+            let Some((source, (store, kept, ticket))) = source.zip(save) else {
+                return Err(UNSAVED.into());
+            };
+            // Check the actual restore format, including file size limits
+            // and the validation of each attachment path.
+            let (saved, _) = Kept::decode(kept.encode().as_bytes()).map_err(|_| UNSAVED)?;
+            if !saved.chats.iter().any(|e| {
+                e.same_chat(&source) && e.words.staged && e.words.remote == source.words.remote
+            }) {
+                return Err(UNSAVED.into());
+            }
+            let mut store = store.lock().map_err(|_| UNSAVED)?;
+            store.checkpoint(&kept, ticket)
         }
     }
     fn save_kept(&mut self) -> Task<Msg> {

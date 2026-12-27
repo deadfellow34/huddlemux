@@ -239,6 +239,26 @@ impl Along {
         parts
     }
 
+    /// The order here matches text_sizes, including its omission of blank notes.
+    pub(crate) fn remove_text_part(&mut self, index: usize) -> bool {
+        if index < self.pastes.len() {
+            self.pastes.remove(index);
+            return true;
+        }
+        let index = index - self.pastes.len();
+        let key = self.written().nth(index).map(|note| note.key);
+        if let Some(key) = key {
+            self.drop(key);
+            return true;
+        }
+        let index = index - self.written().count();
+        if index < self.talks.len() {
+            self.talks.remove(index);
+            return true;
+        }
+        false
+    }
+
     /// The same without the chats, which give way to all others.
     fn fixed(&self) -> usize {
         let pastes = self.pastes.iter().map(Paste::size);

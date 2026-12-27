@@ -367,6 +367,36 @@ const ORDERS: &[Order] = &[
         "pano kanban yapılacak görev iş listesi todo board",
     ),
     says(
+        "info",
+        crate::suite::guide::TITLE,
+        |_| crate::suite::Act::Open(crate::suite::DialogKind::Guide).into(),
+        "guide help tutorial onboarding rehber",
+    ),
+    says(
+        "undo",
+        "Oturum kurtarma merkezi",
+        |_| crate::suite::guide::Page::Recovery.message(),
+        "recover queue draft interrupted kurtarma taslak",
+    ),
+    says(
+        "pulse",
+        "Bağlantı sağlığı",
+        |_| crate::suite::guide::Page::Health.message(),
+        "health ssh latency version",
+    ),
+    says(
+        "columns",
+        "Çalışma alanı düzeni",
+        |_| crate::suite::guide::Page::Layout.message(),
+        "layout simple expert sade uzman",
+    ),
+    says(
+        "bell",
+        "Yenilikler",
+        |_| crate::suite::guide::Page::News.message(),
+        "whatsnew changes changelog updates",
+    ),
+    says(
         "tools",
         crate::suite::HUB_TITLE,
         |_| crate::suite::Act::Open(crate::suite::DialogKind::Hub).into(),

@@ -137,6 +137,8 @@ pub struct Repo {
     /// The pull request of the branch.
     pub(super) hub: Hub,
     pub(super) past: Vec<Entry>,
+    pub(super) filters: huddlemux_core::git::log::Filter,
+    pub(super) applied_filters: huddlemux_core::git::log::Filter,
     /// There are no older commits.
     pub(super) past_ends: bool,
     pub(super) brought: Brought,

@@ -237,6 +237,25 @@ impl App {
         if let Some(toast) = toast.filter(|_| self.toast.as_ref().is_none_or(Toast::passing)) {
             tasks.push(self.toast(toast))
         }
+        // Leave pending decisions and undo actions in front. Each burst is
+        // announced once, and only while there is still a live reading.
+        if self.focused && self.toast.is_none() {
+            let here = self.current().id;
+            for tab in &mut self.tabs {
+                let id = tab.id;
+                let warning = tab
+                    .crews()
+                    .find_map(|a| a.rates.take(a.end.is_none(), &a.agents));
+                if let Some(words) = warning {
+                    let mut toast = Toast::low(words);
+                    if id != here || !front {
+                        toast = toast.action("Aç", Msg::Focus(id));
+                    }
+                    tasks.push(self.toast(toast));
+                    break;
+                }
+            }
+        }
         let here = |chat: &u64| self.tabs.iter().any(|t| t.id == *chat);
         let gone: Vec<_> = self.alerts.notes.keys().copied().collect();
         for chat in gone.into_iter().filter(|chat| !here(chat)) {

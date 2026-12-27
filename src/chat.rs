@@ -39,6 +39,8 @@ pub struct Chat {
     pub remote: Option<String>,
     pub native: Option<String>,
     /// Per-chat preference supplied by the desktop. None preserves provider defaults.
+    /// Requested Codex window for this tab, separate from measured capacity.
+    pub requested_window: Option<u64>,
     pub subagent_limit: Option<std::num::NonZeroU8>,
     pub background: bool,
     /// How freely Codex or Claude Code may work from the next message on.
@@ -103,6 +105,7 @@ impl Chat {
             },
             last_diff: None,
             native: None,
+            requested_window: None,
             subagent_limit: None,
             background: false,
             mode: Mode::Provider,
@@ -185,6 +188,7 @@ impl Chat {
             remote: None,
             last_diff: None,
             native: None,
+            requested_window: None,
             subagent_limit: None,
             background: false,
             mode: Mode::Provider,
@@ -347,11 +351,13 @@ const RECAP: &str = "This session is being continued from a previous conversatio
 /// The program wrote this message of the user, to go on after a full context. Only the
 /// text tells it: older programs on another computer hand over nothing else.
 pub fn recap(text: &str) -> bool {
+    if !text.starts_with('<') {
+        return text.starts_with(RECAP);
+    }
     // A note about what others wrote can stand before it, in a tag of its own.
     let end = text.char_indices().nth(2048).map_or(text.len(), |(i, _)| i);
     let head = &text[..end];
-    head.starts_with(RECAP)
-        || head.starts_with('<') && head.lines().any(|line| line.starts_with(RECAP))
+    head.lines().any(|line| line.starts_with(RECAP))
 }
 pub fn excerpt(file: &Path, api: bool, provider: Provider) -> Vec<(bool, String)> {
     let mut lines = std::collections::VecDeque::new();

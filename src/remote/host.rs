@@ -48,6 +48,7 @@ pub enum Page {
     Events(Box<dyn FnMut() -> Option<String> + Send>),
 }
 pub trait Web: Send + Sync {
+    fn deadline(&self, _end: Instant) {}
     fn request(&self, path: &str, headers: &HashMap<String, &str>, body: &[u8]) -> Page;
     fn revoke(&self);
 }
@@ -181,6 +182,9 @@ impl Host {
             patience: PATIENCE,
         });
         let end = Instant::now() + life;
+        if let Some(web) = &service.web {
+            web.deadline(end);
+        }
         let thread = thread::Builder::new()
             .name("huddlemux-serve".into())
             .spawn(move || {
@@ -302,7 +306,7 @@ fn send_with_cookie(
         });
     write!(
         s,
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {kind}; charset=utf-8\r\nConnection: close\r\n{cookie}Cache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {kind}; charset=utf-8\r\nConnection: close\r\n{cookie}Cache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n{body}",
         body.len()
     )
 }

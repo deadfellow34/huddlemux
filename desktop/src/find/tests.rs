@@ -311,3 +311,101 @@ fn keys_in_the_field_go_from_place_to_place() {
     let _ = a.update(Msg::Escape);
     assert!(a.current().find.is_none());
 }
+
+#[test]
+fn source_search_selects_a_url_hidden_by_markdown() {
+    let mut a = app(&[(false, "İlk satır\n\n[bağlantı](https://example.org/liman)")]);
+    look_for(&mut a, "example.org");
+    assert_eq!(bar(&a).total(), 0);
+    let _ = a.update(Msg::Select(0));
+    look_for(&mut a, "example.org");
+    assert_eq!(at(&a), (1, 1, 0));
+    assert_eq!(
+        a.current().docs[0]
+            .selection
+            .as_ref()
+            .unwrap()
+            .selection()
+            .as_deref(),
+        Some("example.org")
+    );
+    let _ = a.update(Msg::Select(0));
+    assert_eq!(bar(&a).total(), 0);
+}
+
+#[test]
+fn replacing_a_piece_with_equal_length_refreshes_matches() {
+    let mut a = app(&[(false, "metin")]);
+    a.tab().docs[0].think("kargo", None);
+    look_for(&mut a, "kargo");
+    assert_eq!(bar(&a).total(), 1);
+    a.tab().docs[0].think("liman", None);
+    let _ = a.find_on();
+    assert_eq!(bar(&a).total(), 0);
+    look_for(&mut a, "liman");
+    assert_eq!(bar(&a).total(), 1);
+}
+
+#[test]
+fn an_expanded_block_stays_on_the_same_message_and_page() {
+    let code: String = (0..500).map(|n| format!("satir_{n}\n")).collect();
+    let mut a = app(&[(false, &format!("```\n{code}```"))]);
+    let key = a.current().docs[0].key;
+    look_for(&mut a, "satir_333");
+    let _ = a.update(Msg::FullCode(Some((key, 0))));
+    assert_eq!(a.current().block_find.at, 333);
+    a.tab()
+        .put_before(vec![Doc::new(false, "```\nother\n```".into())]);
+    let _ = a.update(Ask::CopyBlock(key, 0).into());
+    assert!(a.just_copied(crate::toast::Copied::Code(a.current().id, 1, 0)));
+    let _ = a.update(Ask::BlockText("satir_381".into()).into());
+    assert_eq!(a.current().block_find.at, 381);
+    let _ = a.update(Msg::FullCode(None));
+    assert_eq!(a.current().docs[1].code_offset[&0], 320);
+    let _ = a.update(Msg::FullCode(Some((key, 0))));
+    assert_eq!(a.current().block_find.at, 381);
+    let _ = a.update(Ask::Line("11".into()).into());
+    let _ = a.update(Ask::Jump.into());
+    assert_eq!(a.current().block_find.at, 10);
+}
+
+#[test]
+fn compact_history_keeps_the_same_anchor_across_a_hundred_pages() {
+    let mut a = app(&[]);
+    let t = a.tab();
+    t.fold(false);
+    for i in 0..500 {
+        t.add_doc(Doc::new(i % 3 == 0, "satır".into()));
+    }
+    t.follow = false;
+    t.scroll = 18000.;
+    t.viewport = 600.;
+    let first = |t: &Tab| t.docs[t.heights.first(t.scroll, t.viewport)].key;
+    let anchor = first(t);
+    t.density(true);
+    assert_eq!(t.gap(1), 17.);
+    assert_eq!(t.gap(2), 8.);
+    assert_eq!(first(t), anchor);
+    for _ in 0..100 {
+        t.put_before(vec![
+            Doc::new(true, "soru".into()),
+            Doc::new(false, "yanıt".into()),
+        ]);
+        assert_eq!(first(t), anchor);
+    }
+    let range = t.visible(600.);
+    t.reflow();
+    assert_eq!(range, t.visible(600.));
+}
+
+#[test]
+fn loading_a_skipped_page_splits_the_remaining_offsets() {
+    let mut a = app(&[(true, "older"), (true, "newer")]);
+    let t = a.tab();
+    let key = t.docs[1].key;
+    t.skipped_pages.insert(key, vec![900, 700, 500]);
+    t.fill_gap(key, 1, vec![Doc::new(true, "middle".into())]);
+    assert_eq!(t.skipped_pages[&key], [900]);
+    assert_eq!(t.skipped_pages[&t.docs[1].key], [500]);
+    assert_eq!(t.docs[1].raw, "middle");
+}

@@ -50,9 +50,9 @@ fn handle<'a>(side: Drag, c: Ink) -> El<'a> {
     let h = side == Drag::Bottom;
     // It belongs to the panel beside it, so the page ends in one line.
     let grab = container(if h {
-        space().width(Fill).height(4)
+        space().width(Fill).height(crate::panel::HANDLE)
     } else {
-        space().width(4).height(Fill)
+        space().width(crate::panel::HANDLE).height(Fill)
     });
     let grab = grab.style(move |_| surface(c.panel, Color::TRANSPARENT, 0.));
     let grab = column![h.then(|| line(c)), grab];
@@ -117,6 +117,7 @@ pub(crate) fn provider_name(provider: Provider) -> &'static str {
 }
 impl App {
     pub fn view(&self) -> El<'_> {
+        crate::kit::bold_scrollbars(self.prefs.bold_scrollbars);
         crate::shortcuts::say(&self.prefs.keys);
         crate::lang::choose(self.prefs.language);
         #[cfg(feature = "visual-test")]
@@ -169,6 +170,9 @@ impl App {
         let main = main.width(Fill).height(Fill);
         let main = stack![crate::layer::background(main.into(), covered, false)];
         layout = layout.push(main.push(covered.then(|| opaque(self.panel_view(c)))));
+        if let Some(reader) = self.aide_sheet(c, true) {
+            layout = layout.push(reader);
+        }
         let panel = self.panel_open() && !git && !covered;
         if panel && wide {
             layout = layout.push(handle(Drag::Right, c)).push(self.panel_view(c))
@@ -210,7 +214,7 @@ impl App {
         let form = form.or_else(|| self.notes_window(c));
         let form = form.or_else(|| self.paste_window(c));
         let form = form.or_else(|| self.talk_window(c));
-        let form = form.or_else(|| self.aide_sheet(c));
+        let form = form.or_else(|| self.aide_sheet(c, false));
         if let Some(form) = form.or_else(|| self.shelf_form(c)) {
             return layers.push(form).into();
         }
@@ -251,37 +255,70 @@ impl App {
     /// One code block in the whole window, with the numbers of its lines.
     fn code_view(&self, c: Ink) -> Option<El<'_>> {
         let tab = self.current();
-        let (i, j) = tab.full_code?;
+        use crate::find::{
+            Ask,
+            words::{Sought, Words},
+        };
+        let (key, j) = tab.full_code?;
+        let i = tab.docs.iter().position(|d| d.key == key)?;
+        let query = &tab.block_find;
         let (language, code) = tab.docs.get(i)?.code(j)?;
         let size = self.prefs.font as f32 - 2.;
-        let count = code.lines().count();
+        let count = crate::app::line_count(code);
         let done = self.just_copied(crate::toast::Copied::Code(tab.id, i, j));
         let head = row![
             label(crate::paint::title(language), c.fg),
             small(format!("{count} satır"), c.muted),
             space().width(Fill),
-            crate::navigation::copying("Kodu kopyala", Msg::CopyCode(i, j), done, c),
+            crate::navigation::copying("Kodu kopyala", Ask::CopyBlock(key, j).into(), done, c),
             crate::navigation::tool("close", "Kapat", Msg::FullCode(None), c)
         ]
         .spacing(8)
         .align_y(Center);
-        let numbers = (1..=count).map(|n| n.to_string()).collect::<Vec<_>>();
-        let lane = text(numbers.join("\n"))
+        let mut numbers = String::with_capacity(count.saturating_mul(5));
+        for n in 1..=count {
+            use std::fmt::Write;
+            if n > 1 {
+                numbers.push('\n');
+            }
+            let _ = write!(numbers, "{n}");
+        }
+        let lane = text(numbers)
             .font(crate::theme::mono())
             .size(size)
             .line_height(1.5)
             .align_x(iced::Alignment::End)
             .color(c.muted);
-        let body = crate::prose::painted(code, language, &[], c)
+        let words = Words::new(&query.text);
+        let marks = Sought::new(&words, Some(query.nth)).marks(code);
+        let hits = if marks.is_empty() { 0 } else { query.nth + 1 };
+        let bar = row![
+            crate::kit::bare_field("Kodda ara", &query.text)
+                .on_input(|s| Ask::BlockText(s).into())
+                .on_submit(Ask::BlockStep(true).into())
+                .width(Fill),
+            small(format!("{hits} / {}", marks.len()), c.muted),
+            crate::navigation::tool("less", "Önceki eşleşme", Ask::BlockStep(false).into(), c),
+            crate::navigation::tool("down", "Sonraki eşleşme", Ask::BlockStep(true).into(), c),
+            crate::kit::bare_field("Satıra git", &query.line)
+                .on_input(|s| Ask::Line(s).into())
+                .on_submit(Ask::Jump.into())
+                .width(86),
+            crate::navigation::tool("next", "Satıra git", Ask::Jump.into(), c)
+        ]
+        .spacing(6)
+        .align_y(Center);
+        let body = crate::prose::painted(code, language, &marks, c, tab.docs[i].syntax(j))
             .size(size)
             .line_height(1.5)
             .wrapping(text::Wrapping::None);
         let lines = row![lane, body].spacing(18);
         let page = crate::kit::scroll_both(lines.padding(Padding::from([8, 0]).bottom(18)))
+            .id(crate::find::BLOCK)
             .width(Fill)
             .height(Fill);
         Some(
-            container(column![head, line(c), page])
+            container(column![head, bar, line(c), page])
                 .width(Fill)
                 .height(Fill)
                 .padding(Padding::from([10, 20]).bottom(0))

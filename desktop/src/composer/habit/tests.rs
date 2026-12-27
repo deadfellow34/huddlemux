@@ -242,7 +242,8 @@ fn the_line_under_the_box_says_what_the_key_does() {
     write(&mut a, "/help");
     assert_eq!(says(&a), "Enter komutu çalıştırır");
     write(&mut a, "/tmp/a.txt oku");
-    assert_eq!(says(&a), "Enter sıraya ekler, yanıt bitince gider");
+    assert!(says(&a).starts_with("Enter çalışan yanıta iletir, "));
+    assert!(matches!(a.during(), Action::Steer));
     write(&mut a, "Kısa tut");
     let input = r#"{"command":"ls"}"#.to_owned();
     let ask = crate::worker::Request::new(a.current().id, 1, 1, "Bash".into(), input);
@@ -398,11 +399,23 @@ fn queue_labels_live_steering_only_when_there_is_room_and_the_turn_can_take_it()
     f.queue
         .admit("/tmp/notlar.txt dosyasını oku".into(), 1)
         .unwrap();
+    // An explicit provider command still cannot be promoted mid-turn.
+    f.queue.admit("/compact".into(), 1).unwrap();
     let mut w = Window::new();
     a.width = crate::testing::WINDOW.width;
     assert_eq!(
         w.texts(&a).iter().filter(|s| *s == "Bu tura ilet").count(),
-        1
+        2
+    );
+    assert!(
+        w.stops(&a)
+            .iter()
+            .any(|m| matches!(m, Msg::Queue(Action::Into(2))))
+    );
+    assert!(
+        !w.stops(&a)
+            .iter()
+            .any(|m| matches!(m, Msg::Queue(Action::Into(3))))
     );
     assert!(
         w.clicked(&a, "Bu tura ilet")

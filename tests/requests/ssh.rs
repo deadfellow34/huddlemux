@@ -323,7 +323,7 @@ exec "$HOME/peer/claude" "$@"
         client.call("send", &data, |v| assert!(v["error"].exists()));
     }
     for (provider, extra) in [
-        ("codex", r#","subagent_limit":20"#),
+        ("codex", r#","subagent_limit":20,"context_window":128000"#),
         ("claude", r#","subagent_limit":7"#),
         ("claude", ""),
         ("codex", ""),
@@ -332,6 +332,7 @@ exec "$HOME/peer/claude" "$@"
         assert_eq!(client.end(), "");
     }
     let args = fs::read_to_string(f.0.join("argv")).unwrap();
+    assert_eq!(args.matches("model_context_window=128000").count(), 1);
     assert_eq!(
         args.matches("agents.max_concurrent_threads_per_session=20")
             .count(),
@@ -626,6 +627,9 @@ fn persistent_run_survives_a_disconnected_ssh_client_and_retains_pending_approva
         assert_eq!(v["data"]["runs"].items().len(), 1, "{}", v.encode())
     });
     second.call("grant", r#","write":false"#, ok);
+    second.call("runs", r#","history":true"#, |v| {
+        assert_eq!(v["data"]["runs"].items()[0]["state"].text(), "running");
+    });
     second.call("attach", id, |v| assert!(v["error"].exists()));
     second.call("grant", r#","write":true"#, ok);
     second.key = second.call("attach", id, |v| {
@@ -639,6 +643,81 @@ fn persistent_run_survives_a_disconnected_ssh_client_and_retains_pending_approva
     second.call("receipt", id, |v| {
         assert_eq!(v["data"]["state"].text(), "cancelled", "{}", v.encode())
     });
+    second.call("runs", r#","history":true"#, |v| {
+        let row = &v["data"]["runs"].items()[0];
+        assert_eq!(row["state"].text(), "cancelled");
+        assert!(row["at"].number::<i64>().is_some());
+    });
+}
+
+#[test]
+fn a_persistent_agents_log_is_read_independently_by_two_ssh_clients() {
+    let f = Fixture::new(
+        r#"{"type":"system","subtype":"init","session_id":"terminal","model":"claude-x"}
+{"type":"system","subtype":"task_started","session_id":"terminal","task_id":"a1","task_type":"local_agent","description":"Kargo paketi"}
+{"type":"control_request","request_id":"1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"u1","input":{"command":"ls"}}}
+?
+{"type":"result","subtype":"success","session_id":"terminal","result":"Bitti"}"#,
+    );
+    let id = r#","delivery_id":"abcdef0123456789abcdef0123456789""#;
+    let log = follow::Terminal::new(&f);
+    let mut first = Client::open(&f, follow::HELLO);
+    first.ask("claude", &format!(r#"{id},"persistent":true"#));
+    let (token, _) = first.permit();
+    log.asks(follow::CHAT, "dene");
+    let path = "terminal/subagents/agent-a1.jsonl";
+    log.asks(path, "Kargoya bak");
+    let read = |c: &mut Client, first: bool| {
+        let rest = format!(r#","revision":1,"agent":1,"first":{first}"#);
+        c.call("aide", &rest, |v| {
+            ok(v);
+            let data = &v["data"];
+            assert_eq!(data["agent"]["title"].text(), "Kargo paketi");
+            data["entries"]
+                .items()
+                .iter()
+                .map(|e| e["text"].text().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(read(&mut first, true), ["Kargoya bak"]);
+    for invalid in [
+        r#","revision":0,"agent":1"#,
+        r#","revision":1,"agent":7"#,
+        r#","revision":1,"agent":1,"there":true"#,
+    ] {
+        first.call("aide", invalid, |v| assert!(v["error"].exists()));
+    }
+    first.poll(|v| assert_eq!(v["session"].text(), "terminal"));
+    let add =
+        r#","revision":1,"session":"terminal","change":"add","turn":4,"text":"keep after attach""#;
+    let version = first.call("queue", add, |v| {
+        ok(v);
+        v["data"]["version"].text().to_owned()
+    });
+    let mut second = Client::open(&f, follow::HELLO);
+    second.key = second.call("attach", id, |v| {
+        ok(v);
+        let queue = &v["data"]["queue"];
+        assert_eq!(queue["version"].text(), version);
+        assert_eq!(queue["rows"].items()[0]["text"].text(), "keep after attach");
+        v["data"]["key"].number().unwrap()
+    });
+    second.call("aide", r#","revision":1,"first":false,"agent":7"#, |v| {
+        assert!(v["error"].exists());
+    });
+    second.call("aide", r#","revision":1,"first":false,"agent":1"#, |v| {
+        ok(v);
+        assert!(v["data"]["anew"].yes());
+    });
+    assert_eq!(read(&mut second, true), ["Kargoya bak"]);
+    log.says(path, "end_turn", "Kargo tamam");
+    for c in [&mut first, &mut second] {
+        assert_eq!(read(c, false), ["Kargo tamam"]);
+        assert!(read(c, false).is_empty());
+    }
+    assert!(second.answer(&token, r#""allow":false"#));
+    second.end();
 }
 
 #[test]
@@ -708,4 +787,292 @@ fn profile_approvals_match_the_reviewed_contents_and_require_write_access() {
     c.call("profile-rules", r#","approve":false"#, |v| {
         assert!(v["error"].exists())
     });
+}
+
+#[test]
+fn a_claim_survives_ssh_loss_until_the_agent_accepts_it() {
+    for accepted in [false, true] {
+        let reply = if accepted {
+            r#"{"type":"stream_event","session_id":"terminal","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}}"#
+        } else {
+            ""
+        };
+        let f = Fixture::new(&format!(
+            r#"{reply}
+{{"type":"control_request","request_id":"1","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"u1","input":{{"command":"ls"}}}}}}
+?"#
+        ));
+        let log = follow::Terminal::new(&f);
+        log.asks(follow::CHAT, "prior");
+        log.says(follow::CHAT, "end_turn", "prior response");
+        let mut first = Client::open(&f, follow::HELLO);
+        first.finds();
+        let add =
+            r#","revision":0,"session":"terminal","change":"add","turn":4,"text":"keep this""#;
+        let version = first.call("queue", add, |v| {
+            ok(v);
+            v["data"]["version"].text().to_owned()
+        });
+        let request = |version: &str| {
+            format!(
+                r#","revision":0,"session":"terminal","entry":1,"text":"keep this","version":"{version}""#
+            )
+        };
+        let run = format!(
+            r#"{},"delivery_id":"0123456789abcdef0123456789abcdef""#,
+            request(&version)
+        );
+        let next = first.call("send", &run, |v| {
+            ok(v);
+            let queue = &v["data"]["queue"];
+            assert!(queue["rows"].items().is_empty());
+            queue["version"].text().to_owned()
+        });
+        first.permit();
+        drop(first);
+        let mut second = Client::open(&f, follow::HELLO);
+        second.finds();
+        let read = r#","revision":0,"before":"""#;
+        second.call("read", read, |v| {
+            ok(v);
+            let queue = &v["data"]["queue"];
+            assert_eq!(queue["version"].text(), next);
+            if accepted {
+                assert!(queue["rows"].items().is_empty(), "{}", queue.encode());
+                assert_eq!(queue["accepted"].items()[0].number(), Some(1u64));
+                assert_eq!(
+                    queue["accepted_deliveries"]["1"].text(),
+                    "0123456789abcdef0123456789abcdef"
+                );
+            } else {
+                assert!(queue["paused"].yes(), "{}", queue.encode());
+                assert_eq!(queue["uncertain"].number(), Some(1u64));
+                assert_eq!(queue["rows"].items()[0]["text"].text(), "keep this");
+            }
+        });
+        // Neither an old CAS version nor a fresh delivery ID can replay it.
+        for version in [&version, &next] {
+            second.call("send", &request(version), |v| assert!(v["error"].exists()));
+        }
+        if !accepted {
+            for (change, entry) in [("resume", 0), ("remove", 1), ("edit", 1), ("retry", 2)] {
+                second.call("queue", &format!(
+                    r#","revision":0,"session":"terminal","version":"{next}","change":"{change}","entry":{entry}"#
+                ), |v| assert!(v["error"].exists()));
+            }
+            second.call(
+                "queue",
+                &format!(
+                    r#","revision":0,"session":"terminal","version":"{next}","change":"retry","entry":1"#
+                ),
+                |v| {
+                    ok(v);
+                    assert!(!v["data"]["paused"].yes());
+                    assert_eq!(v["data"]["rows"].items().len(), 1);
+                },
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(f.0.join("wire"))
+                .unwrap()
+                .matches("keep this")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_second_window_cannot_send_a_queued_message_without_its_files() {
+    let f = Fixture::new("");
+    let log = follow::Terminal::new(&f);
+    log.asks(follow::CHAT, "prior");
+    log.says(follow::CHAT, "end_turn", "prior response");
+    let mut a = Client::open(&f, follow::HELLO);
+    a.finds();
+    let version = a.call("queue", r#","revision":0,"session":"terminal","change":"add","turn":4,"text":"look","expected_files":1"#, |v| {
+        ok(v);
+        v["data"]["version"].text().to_owned()
+    });
+    drop(a);
+    let mut b = Client::open(&f, follow::HELLO);
+    b.finds();
+    b.call("queue", r#","revision":0,"change":"snapshot""#, |v| {
+        ok(v);
+        assert_eq!(
+            v["data"]["rows"].items()[0]["expected_files"].number::<u64>(),
+            Some(1)
+        );
+    });
+    let row = format!(
+        r#","revision":0,"session":"terminal","entry":1,"version":"{version}","text":"look""#
+    );
+    b.call("send", &row, |v| assert!(v["error"].exists()));
+    b.call("queue", &format!(r#"{row},"change":"edit""#), |v| {
+        assert!(v["error"].exists())
+    });
+    let edited = b.call(
+        "queue",
+        &format!(r#"{row},"change":"edit","expected_files":1,"file_revision":123"#),
+        |v| {
+            ok(v);
+            assert_eq!(
+                v["data"]["rows"].items()[0]["file_revision"].number::<u64>(),
+                Some(123)
+            );
+            v["data"]["version"].text().to_owned()
+        },
+    );
+    assert_ne!(version, edited);
+    let row = row.replace(&version, &edited);
+    b.call(
+        "queue",
+        &format!(r#"{row},"change":"edit","expected_files":0"#),
+        |v| {
+            ok(v);
+            assert_eq!(
+                v["data"]["rows"].items()[0]["expected_files"].number::<u64>(),
+                Some(0)
+            );
+        },
+    );
+}
+
+#[test]
+fn a_queued_direction_is_claimed_before_delivery_and_reconciles_without_a_client_remove() {
+    let f = Fixture::new("");
+    let program = f.0.join("bin/claude");
+    fs::remove_file(&program).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mode_peer.py"),
+        program,
+    )
+    .unwrap();
+    fs::write(f.0.join("play"),r#"{"scenes":[[
+        {"type":"command_lifecycle","command_uuid":"$message","state":"started","session_id":"$session"},
+        {"init":{"model":"claude-x"}},
+        {"wait":"user"},
+        {"type":"command_lifecycle","command_uuid":"$steer","state":"started","session_id":"$session"},
+        {"type":"result","subtype":"success","session_id":"$session","result":"done","user_message_uuids":["$message","$steer"]}
+    ]]}"#).unwrap();
+    let log = follow::Terminal::new(&f);
+    log.asks(follow::CHAT, "prior");
+    log.says(follow::CHAT, "end_turn", "prior response");
+    let mut first = Client::open(&f, follow::HELLO);
+    first.finds();
+    let add = r#","revision":0,"session":"terminal","change":"add","turn":4"#;
+    let old = first.call("queue", &format!(r#"{add},"text":"later""#), |v| {
+        ok(v);
+        v["data"]["version"].text().to_owned()
+    });
+    let current = first.call(
+        "queue",
+        &format!(r#"{add},"version":"{old}","text":"steer me""#),
+        |v| {
+            ok(v);
+            v["data"]["version"].text().to_owned()
+        },
+    );
+    first.call("send",r#","revision":0,"text":"start","delivery_id":"abcdabcdabcdabcdabcdabcdabcdabcd","persistent":true"#,ok);
+    let start = Instant::now();
+    while !first.poll(|v| v["steering"].text() == "ready") {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+    let steer = |version: &str, turn: u64, id: char| {
+        format!(
+            r#","revision":1,"session":"terminal","turn":{turn},"entry":2,"serial":0,"delivery_id":"{}","version":"{version}","text":"steer me""#,
+            id.to_string().repeat(32)
+        )
+    };
+    for request in [steer(&old, 4, 'a'), steer(&current, 3, 'b')] {
+        first.call("queue-steer-v1", &request, |v| assert!(v["error"].exists()));
+    }
+    let next = first.call("queue-steer-v1", &steer(&current, 4, 'c'), |v| {
+        ok(v);
+        assert_eq!(v["data"]["queue_from"].text(), current);
+        v["data"]["queue_version"].text().to_owned()
+    });
+    drop(first);
+    let mut second = Client::open(&f, follow::HELLO);
+    second.finds();
+    let start = Instant::now();
+    loop {
+        let pending = second.call("queue", r#","revision":0,"change":"snapshot""#, |v| {
+            ok(v);
+            let q = &v["data"];
+            assert_eq!(q["version"].text(), next);
+            if !q["claimed"].text().is_empty() {
+                assert!(q["paused"].yes());
+                return true;
+            }
+            assert_eq!(q["rows"].items().len(), 1, "{}", q.encode());
+            assert_eq!(q["rows"].items()[0]["text"].text(), "later");
+            assert_eq!(q["accepted_deliveries"]["2"].text(), "c".repeat(32));
+            false
+        });
+        if !pending {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("wire"))
+            .unwrap()
+            .matches("steer me")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn snapshot_range_survives_ssh_restart_and_requires_write_access() {
+    let lines = r#"{"method":"item/started","params":{"threadId":"demo","turnId":"t","item":{"type":"commandExecution","id":"c","command":"ls","status":"inProgress"}}}
+{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"demo","turnId":"t","itemId":"c","command":"ls"}}
+?
+{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}"#;
+    let f = Fixture::new(lines);
+    assert!(
+        f.command("git")
+            .args(["init", "--quiet", "--template="])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = f.0.join("proje/example.txt");
+    for text in ["before\n", "after\n"] {
+        let mut c = Client::open(&f, r#","features":["asks"]"#);
+        c.call("history-v1", r#","action":"recording","enabled":true"#, ok);
+        c.ask("codex", "");
+        let (token, _) = c.permit();
+        fs::write(&path, text).unwrap();
+        assert!(c.answer(&token, r#""allow":true"#));
+        c.end();
+    }
+    fs::write(&path, "unsaved\n").unwrap();
+    let mut c = Client::open(&f, "");
+    let args = c.call("history-v1", r#","action":"status""#, |v| {
+        ok(v);
+        let points = v["data"]["points"].items();
+        assert_eq!(points.len(), 2, "{}", v.encode());
+        format!(
+            r#","action":"compare","item_id":{},"other":{},"name":"example.txt""#,
+            quote(points[0]["id"].text()),
+            quote(points[1]["id"].text())
+        )
+    });
+    c.call("history-v1", &args, |v| {
+        ok(v);
+        let review = &v["data"]["review"];
+        assert_eq!(review["total"].number::<usize>(), Some(1));
+        let diff = review["patch"].text();
+        assert!(
+            diff.contains("-before") && diff.contains("+after") && !diff.contains("unsaved"),
+            "{diff}"
+        );
+    });
+    assert_eq!(fs::read_to_string(path).unwrap(), "unsaved\n");
+    c.call("grant", r#","write":false"#, ok);
+    c.call("history-v1", &args, |v| assert!(v["error"].exists()));
 }

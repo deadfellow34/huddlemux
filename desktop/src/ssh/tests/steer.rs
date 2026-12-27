@@ -30,8 +30,19 @@ fn reply(a: &mut App, op: Op, result: Result<Value, String>) {
 }
 
 fn poll(a: &mut App, serial: u64, status: &str, active: bool) {
-    let v = json!({"reply":{"v":1,"revision":0,"active":active,"offset":0},
+    let mut v = json!({"reply":{"v":1,"revision":0,"active":active,"offset":0},
                    "steering":status,"steer_serial":serial});
+    let t = a
+        .tabs
+        .iter()
+        .find(|t| t.chat.id.as_deref() == Some("uzak"))
+        .unwrap();
+    if let Some(id) = t.followups.steered_id() {
+        let s = t.ssh.as_ref().unwrap();
+        v["steer_delivery_id"] = json!(s.delivery.upload_ticket(id));
+        v["queue_from"] = json!(s.queue_version);
+        v["queue_version"] = json!("a".repeat(24));
+    }
     reply(a, Op::Poll, Ok(v));
 }
 
@@ -45,6 +56,91 @@ fn queue(a: &mut App, rows: &[(u64, &str)]) {
         Op::Queue,
         Ok(json!({"serial":3,"paused":false,"version":"updated","rows":rows})),
     );
+}
+
+#[test]
+fn interrupt_keeps_running_if_a_host_cannot_accept_the_next_limit() {
+    let mut a = running();
+    let conn = a.current().chat.connection;
+    assert!(a.offers_interrupt());
+    a.prefs
+        .agent_limits
+        .set(conn, true, std::num::NonZeroU8::new(4));
+    let feature = huddlemux_core::remote::bridge::SUBAGENT_LIMIT;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh
+        .links
+        .get_mut(&space)
+        .unwrap()
+        .features
+        .retain(|s| s != feature);
+    let id = a.current().id;
+    let _ = a.queue_action(Action::Interrupt(id, 1, Some(1)));
+    assert!(!a.current().cancelled && !a.offers_interrupt());
+    a.ssh
+        .links
+        .get_mut(&space)
+        .unwrap()
+        .features
+        .push(feature.into());
+    assert!(a.offers_interrupt());
+}
+
+#[test]
+fn interrupt_needs_a_saved_head_and_the_final_poll_before_it_claims_the_message() {
+    let mut a = running();
+    let heard = a.far_hears();
+    let id = a.current().id;
+    a.tab().followups.queue = Default::default();
+    a.tab().draft = Content::with_text("next");
+    let _ = answers(a.queue_action(Action::Interrupt(id, 1, None)));
+    assert!(!a.current().cancelled);
+    assert_eq!(heard.lock().unwrap()[0]["change"], "add");
+    queue(&mut a, &[(3, "next")]);
+    assert!(a.current().cancelled);
+    assert_eq!(heard.lock().unwrap()[1]["op"], "cancel");
+    reply(&mut a, Op::Cancel, Ok(json!({})));
+    poll(&mut a, 0, "", true);
+    assert!(!a.current().followups.ready);
+    assert_eq!(a.current().turn, 1);
+    poll(&mut a, 0, "", false);
+    assert!(a.current().followups.ready);
+    let _ = answers(a.go_on());
+    let messages = heard.lock().unwrap();
+    let sent = messages.last().unwrap();
+    assert_eq!(sent["op"], "send");
+    assert_eq!(sent["entry"], 3);
+    assert_eq!(sent["version"], "updated");
+}
+
+#[test]
+fn interrupt_does_not_cancel_before_the_exact_draft_is_saved() {
+    let mut a = running();
+    let id = a.current().id;
+    a.tab().followups.queue = Default::default();
+    a.tab().draft = Content::with_text("my message");
+    let _ = a.queue_action(Action::Interrupt(id, 1, None));
+    queue(&mut a, &[(1, "unrelated")]);
+    assert!(!a.current().cancelled);
+    assert_eq!(a.current().draft.text(), "my message");
+    assert!(a.current().followups.queue.rows().is_empty());
+}
+
+#[test]
+fn interrupt_refuses_read_only_and_cannot_replay_on_a_lost_poll() {
+    let mut a = running();
+    let id = a.current().id;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh.links.get_mut(&space).unwrap().write = false;
+    let _ = a.queue_action(Action::Interrupt(id, 1, Some(1)));
+    assert!(!a.current().cancelled);
+    a.ssh.links.get_mut(&space).unwrap().write = true;
+    let _ = a.queue_action(Action::Interrupt(id, 1, Some(1)));
+    assert!(a.current().cancelled);
+    reply(&mut a, Op::Poll, Err("lost".into()));
+    assert!(a.current().followups.queue.paused);
+    assert!(!a.current().followups.ready);
+    assert_eq!(a.current().followups.queue.rows().len(), 2);
 }
 
 #[test]
@@ -67,22 +163,29 @@ fn acknowledgement_during_add_removes_once_then_steers_in_the_original_tab() {
     poll(&mut a, 1, "accepted", true);
     assert_eq!(heard.lock().unwrap().len(), 1);
     queue(&mut a, &[(1, "En son"), (2, "İlk"), (3, "Sonraki")]);
-    {
-        let requests = heard.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1]["change"], "remove");
-        assert_eq!(requests[1]["entry"], 2);
-        assert_eq!(requests[1]["version"], "updated");
-    }
-    queue(&mut a, &[(1, "En son"), (3, "Sonraki")]);
+    assert_eq!(
+        a.tabs[original]
+            .followups
+            .queue
+            .rows()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
     assert_eq!(a.tabs[original].followups.steered_id(), Some(3));
     assert!(a.current().followups.direction.is_none());
     let requests = heard.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[2]["op"], "steer");
-    assert_eq!(requests[2]["serial"], 1);
-    assert_eq!(requests[2]["key"], 7);
-    assert_eq!(requests[2]["text"], "Sonraki");
+    assert_eq!(requests.len(), 2);
+    let req = &requests[1];
+    assert_eq!(req["op"], "queue-steer-v1");
+    assert_eq!(req["entry"], 3);
+    assert_eq!(req["version"], "updated");
+    assert_eq!(req["session"], "uzak");
+    assert_eq!(req["turn"], 1);
+    assert_eq!(req["serial"], 1);
+    assert_eq!(req["key"], 7);
+    assert_eq!(req["text"], "Sonraki");
 }
 
 #[test]
@@ -203,9 +306,14 @@ fn a_matching_receipt_crossing_stop_is_honored_without_steering_again() {
     assert_eq!(a.current().followups.queue.rows().len(), 1);
     assert!(a.current().followups.queue.paused);
     let requests = heard.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["change"], "remove");
-    assert_eq!(requests[0]["entry"], 2);
+    assert!(
+        requests.is_empty(),
+        "The host owns removal even if the window closes now"
+    );
+    assert_eq!(
+        a.current().ssh.as_ref().unwrap().queue_version,
+        "a".repeat(24)
+    );
 }
 
 #[test]
@@ -235,4 +343,54 @@ fn a_poll_places_the_instruction_between_the_two_parts_of_the_answer() {
     let kinds: Vec<_> = d.pieces.iter().map(|piece| piece.kind).collect();
     assert_eq!(kinds, [Kind::Answer, Kind::Word, Kind::Answer]);
     assert_eq!(d.raw, text);
+}
+
+#[test]
+fn a_missing_remote_file_blocks_automatic_and_live_delivery_until_explicitly_resolved() {
+    let mut a = running();
+    let heard = a.far_hears();
+    let row = json!({"serial":1,"rows":[{"id":1,"text":"look","expected_files":2,"turn":1}]});
+    let encoded = row.to_string();
+    let raw = huddlemux_core::json::parse(encoded.as_bytes()).unwrap();
+    let t = a.tab();
+    t.ssh.as_mut().unwrap().queue_version = "v1".into();
+    t.followups.queue = huddlemux_core::queue::Queue::decode(&raw).unwrap();
+    t.followups.show = true;
+    assert!(!t.followups.goes_in(&t.followups.queue.rows()[0]));
+    let id = t.id;
+    let _ = answers(a.queue_action(Action::Into(1)));
+    let _ = answers(a.queue_action(Action::Interrupt(id, 1, Some(1))));
+    assert!(!a.current().cancelled);
+    a.tab().busy = false;
+    let _ = answers(a.dequeue());
+    assert!(a.current().followups.queue.paused);
+    assert_eq!(a.current().followups.queue.rows().len(), 1);
+    let _ = a.queue_action(Action::Edit(1));
+    assert_eq!(a.current().followups.edit_missing(), Some(1));
+    let _ = answers(a.queue_action(Action::Save));
+    let _ = answers(a.queue_action(Action::SaveText(id, 1, "stale".into())));
+    assert!(heard.lock().unwrap().is_empty());
+    let _ = answers(a.queue_action(Action::SaveText(id, 1, "v1".into())));
+    let requests = heard.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["change"], "edit");
+    assert_eq!(requests[0]["expected_files"], 0);
+}
+
+#[test]
+fn an_old_host_cannot_turn_a_queued_delivery_into_an_untracked_instruction() {
+    let mut a = running();
+    let heard = a.far_hears();
+    a.ssh
+        .links
+        .values_mut()
+        .next()
+        .unwrap()
+        .features
+        .retain(|name| name != "queue-steer-v1");
+    let _ = answers(a.queue_action(Action::Into(2)));
+    assert!(heard.lock().unwrap().is_empty());
+    assert!(a.current().followups.queue.paused);
+    assert_eq!(a.current().followups.queue.rows().len(), 2);
+    assert!(a.current().error.contains("güncelle"));
 }

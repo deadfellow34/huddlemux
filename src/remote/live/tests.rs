@@ -297,6 +297,20 @@ fn who_asks_nonsense_or_nothing_holds_up_nobody() {
 }
 
 #[test]
+fn snapshot_after_early_disconnects_preserves_the_wire_bytes() {
+    let dir = Folder::new();
+    let m = Monitor::at(&dir.0).unwrap();
+    m.begin(&chat(), "test");
+    m.push("Türkçe {json} \"test\"\n");
+    let tag = dir.tag();
+    for _ in 0..5 {
+        drop(channel::tests::look(&dir.0, &tag));
+    }
+    let expected = hold(&m.state).now.encode();
+    assert_eq!(channel::read(&dir.0, &tag).unwrap(), expected.as_bytes());
+}
+
+#[test]
 fn who_looks_at_a_terminal_and_does_not_read_holds_up_nobody() {
     let dir = Folder::new();
     let m = Monitor::at(&dir.0).unwrap();

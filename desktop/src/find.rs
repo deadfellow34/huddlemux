@@ -39,6 +39,78 @@ const WIDTH: f32 = 372.;
 /// The words may still be typed, so older messages wait this long.
 const PAUSE: Duration = Duration::from_millis(250);
 
+pub const BLOCK: &str = "expanded-code";
+
+#[derive(Default)]
+pub struct BlockFind {
+    pub text: String,
+    pub line: String,
+    pub nth: usize,
+    block: Option<(u64, usize)>,
+    at: usize,
+}
+impl App {
+    pub(crate) fn open_block(&mut self, item: Option<(u64, usize)>) -> Task<Msg> {
+        let t = self.tab();
+        t.full_code = item;
+        let Some((key, block)) = item else {
+            return Task::none();
+        };
+        let Some(d) = t.docs.iter().find(|d| d.key == key) else {
+            t.full_code = None;
+            return Task::none();
+        };
+        let first = d.code_offset.get(&block).copied().unwrap_or(0);
+        if t.block_find.block != item || t.block_find.at / CODE_LINES != first / CODE_LINES {
+            t.block_find = BlockFind {
+                block: item,
+                at: first,
+                ..Default::default()
+            };
+        }
+        self.scroll_block()
+    }
+    fn scroll_block(&self) -> Task<Msg> {
+        let line = self.current().block_find.at.saturating_sub(3);
+        let y = line as f32 * (self.prefs.font as f32 - 2.) * 1.5;
+        operation::scroll_to(BLOCK, iced::widget::scrollable::AbsoluteOffset { x: 0., y })
+    }
+    fn block_step(&mut self, next: Option<bool>, jump: bool) -> Task<Msg> {
+        let t = self.tab();
+        let Some((key, block)) = t.full_code else {
+            return Task::none();
+        };
+        let Some(d) = t.docs.iter_mut().find(|d| d.key == key) else {
+            return Task::none();
+        };
+        let Some((_, code)) = d.code(block) else {
+            return Task::none();
+        };
+        let f = &mut t.block_find;
+        if jump {
+            let Ok(line) = f.line.parse::<usize>() else {
+                return Task::none();
+            };
+            f.at = line
+                .saturating_sub(1)
+                .min(code.lines().count().saturating_sub(1));
+        } else {
+            let found = Words::new(&f.text).find(code);
+            if found.is_empty() {
+                return Task::none();
+            }
+            f.nth = match next {
+                None => 0,
+                Some(true) => (f.nth + 1) % found.len(),
+                Some(false) => (f.nth + found.len() - 1) % found.len(),
+            };
+            f.at = code[..found[f.nth].start].matches('\n').count();
+        }
+        d.code_offset.insert(block, f.at / CODE_LINES * CODE_LINES);
+        self.scroll_block()
+    }
+}
+
 /// What is looked for in a chat, and what was found.
 #[derive(Default)]
 pub struct Find {
@@ -54,6 +126,7 @@ pub struct Find {
     coming: bool,
     /// The words stand in no message that is older than those in the list.
     done: bool,
+    inspected: std::collections::HashSet<u64>,
     /// Tells a worker that what it looks for is no longer wanted.
     turn: Arc<AtomicUsize>,
 }
@@ -84,6 +157,11 @@ struct Place {
 pub enum Ask {
     /// Opens the bar, or goes back into it.
     Open,
+    CopyBlock(u64, usize),
+    BlockText(String),
+    BlockStep(bool),
+    Line(String),
+    Jump,
     Text(String),
     /// Opens the chat with this key at its last message with the words.
     In(String, String),
@@ -91,6 +169,14 @@ pub enum Ask {
     Step(bool),
     /// A worker looked through older messages, up to where the list begins.
     Older(u64, usize, u64, Result<Option<Older>, String>),
+    Fill(u64, u64),
+    Filled(
+        u64,
+        u64,
+        u64,
+        Option<usize>,
+        Result<Option<(usize, past::Page)>, String>,
+    ),
     Close,
 }
 impl From<Ask> for Msg {
@@ -103,6 +189,7 @@ impl From<Ask> for Msg {
 pub struct Older {
     docs: past::Page,
     end: Option<u64>,
+    skipped: Vec<u64>,
 }
 
 /// Reads back until the words stand in a message. None: in none of them.
@@ -113,16 +200,27 @@ fn look_back(
     wanted: impl Fn() -> bool,
 ) -> Result<Option<Older>, String> {
     let path = chat.source.as_deref().ok_or("Geçmiş dosyası bulunamadı.")?;
-    let mut pages = Vec::new();
+    // Retain one neighbouring page for context and offsets for the rest.
+    let mut neighbour: Option<(u64, Vec<Doc>)> = None;
+    let mut skipped = Vec::new();
     while wanted() {
         let page = past::read(path, chat, Some(end)).map_err(|e| e.to_string())?;
         let found = page.0.iter().any(|d| words.count(&text_of(d)) > 0);
-        pages.push(page.0);
         if found {
+            let mut docs = page.0;
+            if let Some((_, mut newer)) = neighbour {
+                docs.append(&mut newer);
+            }
             return Ok(Some(Older {
-                docs: past::Page::new(pages.into_iter().rev().flatten().collect()),
+                docs: past::Page::new(docs),
                 end: page.1,
+                skipped,
             }));
+        }
+        if !page.0.is_empty()
+            && let Some((offset, _)) = neighbour.replace((end, page.0))
+        {
+            skipped.push(offset);
         }
         match page.1.filter(|next| *next < end) {
             Some(next) => end = next,
@@ -234,16 +332,21 @@ impl App {
     /// can unfold.
     fn read_parts<'a>(&'a self, d: &'a Doc) -> impl Iterator<Item = usize> + 'a {
         let whole = d.asked().then_some(0);
-        let shown = d.pieces.iter().enumerate().filter(move |(_, piece)| {
-            let text = !matches!(piece.kind, Kind::Plan | Kind::Agents);
+        let last = d.raw_view.then(|| d.final_part()).flatten();
+        let shown = d.pieces.iter().enumerate().filter(move |(n, piece)| {
+            let text = !matches!(piece.kind, Kind::Plan | Kind::Agents)
+                && (!d.raw_view || piece.kind != Kind::Answer || last == Some(*n));
             !d.asked() && text && d.attempt.as_ref().is_none_or(|a| self.may(a, piece))
         });
         whole.into_iter().chain(shown.map(|(n, _)| n))
     }
     fn state_of(&self, d: &Doc) -> u64 {
-        self.read_parts(d).fold(d.raw.len() as u64, |state, n| {
-            let more = d.pieces.get(n).map_or(0, |p| p.text.len());
-            state.rotate_left(9) ^ (more as u64 + 1).wrapping_mul(n as u64 + 3)
+        let base = (d.raw.len() as u64) << 1 | u64::from(d.raw_view);
+        self.read_parts(d).fold(base, |state, n| {
+            let more = d.pieces.get(n).map_or(0, |p| {
+                (p.text.len() as u64).wrapping_add(p.revision.rotate_left(32))
+            });
+            state.rotate_left(9) ^ more.wrapping_add(1).wrapping_mul(n as u64 + 3)
         })
     }
     fn read_doc(&self, d: &Doc, state: u64) -> Read {
@@ -251,6 +354,7 @@ impl App {
         let live = d.attempt.as_ref().is_some_and(|turn| turn.end.is_none());
         let text = |n: usize| match d.pieces.get(n) {
             _ if d.asked() => plain(&d.raw),
+            Some(piece) if d.raw_view && piece.kind == Kind::Answer => plain(&d.raw),
             Some(piece) if spoken(piece.kind) => plain(&piece.text),
             Some(piece) if live => joined(&prose::read(piece.items(&d.raw), c)),
             Some(piece) => piece.inspect(&d.raw, |items| joined(&prose::read(items, c))),
@@ -265,14 +369,45 @@ impl App {
     /// Reads messages that are new or have changed. True when there were any.
     fn read_chat(&self, find: &mut Find) -> bool {
         let docs = &self.current().docs;
-        let same = find.read.len() == docs.len()
+        // Streaming usually changes one part at the tail. Keep all other
+        // matches and their ordinals, including those in folded messages.
+        if find.read.len() <= docs.len()
             && find
                 .read
                 .iter()
                 .zip(docs)
-                .all(|(read, d)| read.key == d.key && read.state == self.state_of(d));
-        if same {
-            return false;
+                .all(|(read, d)| read.key == d.key)
+        {
+            let mut changed = false;
+            for (doc, d) in docs.iter().enumerate() {
+                let state = self.state_of(d);
+                if find.read.get(doc).is_some_and(|read| read.state == state) {
+                    continue;
+                }
+                changed = true;
+                let read = self.read_doc(d, state);
+                let start = find.found.partition_point(|f| f.doc < doc);
+                let end = find.found.partition_point(|f| f.doc <= doc);
+                let matches = read.parts.iter().filter_map(|(part, text)| {
+                    let count = find.words.count(text);
+                    (count > 0).then_some(Found {
+                        key: d.key,
+                        doc,
+                        part: *part,
+                        count,
+                    })
+                });
+                find.found.splice(start..end, matches);
+                if doc == find.read.len() {
+                    find.read.push(read)
+                } else {
+                    find.read[doc] = read
+                }
+            }
+            if changed {
+                find.here = find.here.filter(|here| find.at(*here).is_some());
+            }
+            return changed;
         }
         let mut old: HashMap<u64, Read> = find.read.drain(..).map(|r| (r.key, r)).collect();
         let read = docs.iter().map(|d| {
@@ -281,6 +416,7 @@ impl App {
             known.unwrap_or_else(|| self.read_doc(d, state))
         });
         find.read = read.collect();
+        find.count();
         true
     }
     /// Keeps what was found in step with the chat. Older messages that were
@@ -291,9 +427,6 @@ impl App {
         };
         let first = find.read.first().map(|r| r.key);
         let changed = !find.words.none() && self.read_chat(&mut find);
-        if changed {
-            find.count()
-        }
         let came = changed && first.is_some() && first != find.read.first().map(|r| r.key);
         let on = came && std::mem::take(&mut find.looking);
         let there = !self.current().loading && std::mem::take(&mut find.coming);
@@ -332,6 +465,22 @@ impl App {
     }
     pub(crate) fn find(&mut self, ask: Ask) -> Task<Msg> {
         match ask {
+            Ask::CopyBlock(key, j) => {
+                if let Some(i) = self.current().docs.iter().position(|d| d.key == key) {
+                    return self.apply(Msg::CopyCode(i, j));
+                }
+                Task::none()
+            }
+            Ask::BlockText(text) => {
+                self.tab().block_find.text = text;
+                self.block_step(None, false)
+            }
+            Ask::BlockStep(next) => self.block_step(Some(next), false),
+            Ask::Line(line) => {
+                self.tab().block_find.line = line;
+                Task::none()
+            }
+            Ask::Jump => self.block_step(None, true),
             Ask::Open => {
                 self.menu = None;
                 self.mention = None;
@@ -346,6 +495,7 @@ impl App {
                     return Task::none();
                 };
                 find.turn.fetch_add(1, Ordering::Relaxed);
+                find.inspected.clear();
                 find.words = Words::new(&text);
                 (find.text, find.looking, find.done) = (text, false, false);
                 if !find.words.none() {
@@ -382,8 +532,68 @@ impl App {
                     // The chat is read again after every message (find_on).
                     Ok(Some(older)) => {
                         t.end = older.end;
+                        if !older.skipped.is_empty()
+                            && let Some(first) = t.docs.first()
+                        {
+                            find.inspected.extend(older.skipped.iter().copied());
+                            t.skipped_pages.insert(first.key, older.skipped);
+                        }
                         t.put_before(older.docs.take());
                         return t.read_pictures();
+                    }
+                }
+                Task::none()
+            }
+            Ask::Fill(key, end) => self.fill_pages(key, end, false),
+            Ask::Filled(id, key, end, generation, result) => {
+                let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                    return Task::none();
+                };
+                if let Some(turn) = generation {
+                    let Some(find) = &mut t.find else {
+                        return Task::none();
+                    };
+                    if find.turn.load(Ordering::Relaxed) != turn {
+                        return Task::none();
+                    }
+                    find.looking = false;
+                }
+                let Some(pages) = t
+                    .skipped_pages
+                    .get(&key)
+                    .filter(|p| p.first() == Some(&end))
+                else {
+                    return Task::none();
+                };
+                match result {
+                    Err(e) => t.error = e,
+                    Ok(None) => {
+                        if let Some(find) = &mut t.find {
+                            find.inspected.extend(pages);
+                        }
+                        if self.current().id == id {
+                            return self.go_to_next(true);
+                        }
+                    }
+                    Ok(Some((index, docs))) => {
+                        if let Some(find) = &mut t.find
+                            && generation.is_some()
+                        {
+                            find.inspected.extend(&pages[..index]);
+                        }
+                        let at = t.fill_gap(key, index, docs.take());
+                        let pictures = t.read_pictures();
+                        if generation.is_some()
+                            && self.current().id == id
+                            && let Some(i) = at
+                        {
+                            let _ = self.find_on();
+                            let place = self.current().find.as_ref().and_then(|find| find.near(i));
+                            if let Some(place) = place {
+                                return Task::batch([pictures, self.lead(place)]);
+                            }
+                        }
+                        return pictures;
                     }
                 }
                 Task::none()
@@ -426,7 +636,7 @@ impl App {
         if let Some(place) = find.next(older) {
             return self.lead(place);
         }
-        if older && t.end.is_some() && !find.done {
+        if older && (t.end.is_some() || !t.skipped_pages.is_empty()) && !find.done {
             return self.look(Duration::ZERO);
         }
         // Behind the last place comes the first one again.
@@ -437,6 +647,53 @@ impl App {
         };
         around.map_or_else(Task::none, |place| self.lead(place))
     }
+    fn fill_pages(&mut self, key: u64, end: u64, searching: bool) -> Task<Msg> {
+        let t = self.tab();
+        let Some(pages) = t
+            .skipped_pages
+            .get(&key)
+            .filter(|p| p.first() == Some(&end))
+        else {
+            return Task::none();
+        };
+        let mut pages = pages.clone();
+        let mut wanted = None;
+        let mut generation = None;
+        if searching {
+            let Some(find) = &mut t.find else {
+                return Task::none();
+            };
+            find.looking = true;
+            let turn = find.turn.fetch_add(1, Ordering::Relaxed) + 1;
+            generation = Some(turn);
+            wanted = Some((find.turn.clone(), turn, find.words.clone()));
+        } else {
+            pages.truncate(1);
+        }
+        let (id, chat) = (t.id, t.chat.clone());
+        blocking(
+            move || {
+                let path = chat.source.as_deref().ok_or("Geçmiş dosyası bulunamadı.")?;
+                for (index, offset) in pages.into_iter().enumerate() {
+                    if wanted
+                        .as_ref()
+                        .is_some_and(|(seq, n, _)| seq.load(Ordering::Relaxed) != *n)
+                    {
+                        break;
+                    }
+                    let (docs, _) =
+                        past::read(path, &chat, Some(offset)).map_err(|e| e.to_string())?;
+                    if wanted.as_ref().is_none_or(|(_, _, words)| {
+                        docs.iter().any(|d| words.count(&text_of(d)) > 0)
+                    }) {
+                        return Ok(Some((index, past::Page::new(docs))));
+                    }
+                }
+                Ok(None)
+            },
+            move |r| Ask::Filled(id, key, end, generation, r).into(),
+        )
+    }
     /// Looks through messages that are not in the list yet.
     fn look(&mut self, pause: Duration) -> Task<Msg> {
         let far = self.current().ssh.is_some();
@@ -444,7 +701,18 @@ impl App {
         let Some(find) = &mut t.find else {
             return Task::none();
         };
-        if find.looking || t.end.is_none() {
+        if find.looking {
+            return Task::none();
+        }
+        let gap = t.docs.iter().rev().find_map(|d| {
+            let end = *t.skipped_pages.get(&d.key)?.first()?;
+            (!find.inspected.contains(&end)).then_some((d.key, end))
+        });
+        if let Some((key, end)) = gap {
+            return self.fill_pages(key, end, true);
+        }
+        if t.end.is_none() {
+            find.done = true;
             return Task::none();
         }
         if far {
@@ -501,6 +769,7 @@ impl App {
         let d = &t.docs[i];
         let said = match d.pieces.get(place.part) {
             _ if d.asked() => Some(&d.raw),
+            Some(piece) if d.raw_view && piece.kind == Kind::Answer => Some(&d.raw),
             Some(piece) if spoken(piece.kind) => Some(&piece.text),
             _ => None,
         };
@@ -511,6 +780,27 @@ impl App {
             };
             let folded = d.user && crate::story::head(said).is_some_and(|h| h.len() < at.end);
             let down = part(at.start, said.len());
+            if d.raw_view && std::ptr::eq(said, &d.raw) {
+                use iced::widget::text_editor::{Content, Cursor, Position};
+                let pos = |at: usize| {
+                    let before = &said[..at];
+                    Position {
+                        line: before.matches('\n').count(),
+                        column: before
+                            .rsplit('\n')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches('\r')
+                            .len(),
+                    }
+                };
+                let mut source = Content::with_text(said);
+                source.move_to(Cursor {
+                    position: pos(at.end),
+                    selection: Some(pos(at.start)),
+                });
+                t.docs[i].selection = Some(source);
+            }
             if folded {
                 t.docs[i].open = true
             }
@@ -536,6 +826,13 @@ impl App {
             let first = line / CODE_LINES * CODE_LINES;
             let shown = (code.lines().count() - first).min(CODE_LINES);
             let block = first_block(place.part) + number;
+            t.block_find = BlockFind {
+                text: find.text.clone(),
+                line: String::new(),
+                nth: left,
+                block: Some((place.key, block)),
+                at: line,
+            };
             t.docs[i].code_offset.insert(block, first);
             return part(line - first, shown);
         }
@@ -556,7 +853,7 @@ impl App {
         let Some(find) = &t.find else {
             return space().into();
         };
-        let more = t.end.is_some() && !find.done;
+        let more = (t.end.is_some() || !t.skipped_pages.is_empty()) && !find.done;
         let total = find.total();
         let note = match find.number() {
             _ if find.words.none() => String::new(),
@@ -606,19 +903,54 @@ fn keys(key: &Key, held: Modifiers) -> Option<Msg> {
     Some(Ask::Step(older).into())
 }
 impl Tab {
+    fn fill_gap(&mut self, key: u64, index: usize, mut docs: Vec<Doc>) -> Option<usize> {
+        let at = self.docs.iter().position(|d| d.key == key)?;
+        let first = docs.first()?.key;
+        let mut pages = self.skipped_pages.remove(&key)?;
+        let older = pages.split_off(index + 1);
+        pages.pop();
+        if !pages.is_empty() {
+            self.skipped_pages.insert(key, pages);
+        }
+        if !older.is_empty() {
+            self.skipped_pages.insert(first, older);
+        }
+        let n = docs.len();
+        for d in &mut docs {
+            d.fit_clock(self.clocks());
+        }
+        let shift = |i: usize| if i >= at { i + n } else { i };
+        self.response = self.response.map(shift);
+        if let Some(c) = &mut self.continuation {
+            c.through = shift(c.through);
+        }
+        self.markdown_window = shift(self.markdown_window.start)..shift(self.markdown_window.end);
+        self.docs.splice(at..at, docs);
+        self.reflow();
+        Some(at + n - 1)
+    }
     /// Puts older messages before the others.
     pub(crate) fn put_before(&mut self, mut docs: Vec<Doc>) {
-        self.response = self.response.map(|i| i + docs.len());
-        self.markdown_window.start += docs.len();
-        self.markdown_window.end += docs.len();
-        docs.append(&mut self.docs);
-        self.docs = docs;
-        let clocks = self.clocks();
-        for doc in &mut self.docs {
-            doc.fit_clock(clocks)
+        let before = self.docs.len();
+        crate::story::past::reconcile(&docs, &mut self.docs);
+        let removed = before - self.docs.len();
+        let n = docs.len();
+        let move_by = |i: usize| i.saturating_sub(removed) + n;
+        self.response = self.response.map(move_by);
+        if let Some(c) = &mut self.continuation {
+            c.through = move_by(c.through);
         }
-        // An older page may end in the middle of a turn.
-        self.reflow()
+        self.markdown_window =
+            move_by(self.markdown_window.start)..move_by(self.markdown_window.end);
+        for doc in &mut docs {
+            doc.fit_clock(self.clocks())
+        }
+        self.docs.splice(..0, docs);
+        if removed == 0 && self.heights.len() == before {
+            self.prepend_heights(n)
+        } else {
+            self.reflow()
+        }
     }
 }
 

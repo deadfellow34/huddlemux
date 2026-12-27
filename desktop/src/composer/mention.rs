@@ -308,6 +308,12 @@ impl App {
         std::iter::once(any)
             .chain(own)
             .chain(talk)
+            .chain([Choice::new(
+                crate::lang::pick("Bağlam seç", "Choose context"),
+                crate::suite::Act::Open(crate::suite::DialogKind::Context).into(),
+            )
+            .hint("/context")
+            .sign(Sign::Icon("list"))])
             .chain(inspect)
             .collect()
     }
@@ -551,10 +557,13 @@ mod tests {
     fn files_need_a_project_on_this_computer() {
         let mut a = app(&["ana.rs"]);
         let _ = a.update(Msg::Menu(Menu::Add));
-        assert_eq!(rows(&a), [ANY, "Projeden dosya seç…", talk::TITLE]);
+        assert_eq!(
+            rows(&a),
+            [ANY, "Projeden dosya seç…", talk::TITLE, "Bağlam seç"]
+        );
         a.tab().chat.cwd = PathBuf::new();
         // A picture is read here, wherever it lies.
-        assert_eq!(rows(&a), [ANY, talk::TITLE]);
+        assert_eq!(rows(&a), [ANY, talk::TITLE, "Bağlam seç"]);
         let _ = a.update(Msg::Dropped(vec!["/proje/b.rs".into()]));
         assert!(a.current().draft.is_empty() && !a.current().error.is_empty());
     }

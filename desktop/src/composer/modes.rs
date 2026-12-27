@@ -155,12 +155,14 @@ impl Tab {
                 _ => false,
             }
     }
-    pub(crate) fn granted_tools(&self) -> Vec<u64> {
-        self.pending
+    pub(crate) fn granted_tools(&self) -> Option<Vec<u64>> {
+        let keys: Vec<_> = self
+            .pending
             .iter()
             .filter(|r| self.grants_tool(r))
             .map(|r| r.key)
-            .collect()
+            .collect();
+        (!keys.is_empty()).then_some(keys)
     }
     /// A local plan has its own card. SSH answers go through the host's token check.
     pub(crate) fn lets_pass(&self, r: &Request) -> bool {
@@ -235,7 +237,7 @@ impl App {
         ];
         let open = self.menu == Some(Menu::Mode);
         let mode = chip(mode, Msg::Menu(Menu::Mode), open, self.mode_hint());
-        if !self.current().plans() {
+        if !self.current().plans() || (self.prefs.simple && !r.plan) {
             return vec![mode];
         }
         let ink = if r.plan { c.fg } else { c.muted };
@@ -369,8 +371,10 @@ impl App {
             }
         }
         let t = self.current();
-        if t.upgraded() && (t.ssh.is_none() || self.ssh_writable()) {
-            let allow = self.allow_tools(t.id, t.turn, t.granted_tools());
+        if let Some(keys) = t.granted_tools()
+            && (t.ssh.is_none() || self.ssh_writable())
+        {
+            let allow = self.allow_tools(t.id, t.turn, keys);
             return Task::batch([allow, focus()]);
         }
         if t.ssh.is_some() && t.changes_now() && t.chat.mode == t.rights.mode {

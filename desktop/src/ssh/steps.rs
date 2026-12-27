@@ -114,6 +114,9 @@ fn part(v: &Value) -> Option<Part> {
     if let Some(text) = text(&v["text"]) {
         return Some(Part::Text(text));
     }
+    if v["user"] == false && v["stopped"] == true {
+        return Some(Part::Stopped);
+    }
     if let Some(text) = text(&v["remark"]) {
         return Some(Part::Remark(text));
     }

@@ -143,7 +143,10 @@ impl Mail {
         let Some(sent) = &mut self.sent else {
             return;
         };
-        if line["type"].text() == "system" && line["subtype"].text() == "init" {
+        if sent.back.is_none()
+            && line["type"].text() == "system"
+            && line["subtype"].text() == "init"
+        {
             sent.idle = None
         }
         let back = sent.back.as_deref().is_some_and(|id| answers(line, id));
@@ -161,14 +164,31 @@ impl Mail {
         }
     }
     fn lost(&mut self, loose: bool, out: &mut dyn Sink) {
+        self.own.pop();
         (self.sent, self.loose) = (None, loose);
         out.steering(Steering::Unconfirmed)
     }
     /// Nothing runs until Claude Code begins with what it has not read yet.
     fn rest(&mut self) {
-        if let Some(sent) = &mut self.sent {
+        if let Some(sent) = &mut self.sent
+            && sent.back.is_none()
+        {
             sent.idle = Some(Instant::now())
         }
+    }
+    // A cancellation of the previous command can arrive after the next
+    // direction started. An unnamed result may still belong to the new one.
+    pub(super) fn superseded(&self, result: &Value<'_>) -> bool {
+        let accepted = self
+            .own
+            .len()
+            .saturating_sub(usize::from(self.sent.is_some()));
+        if accepted < 2 || !result["terminal_reason"].text().starts_with("aborted_") {
+            return false;
+        }
+        let (latest, earlier) = self.own[..accepted].split_last().unwrap();
+        names(result).any(|id| earlier.iter().any(|old| old == id))
+            && !names(result).any(|id| id == latest)
     }
     /// Whether a result belongs to a turn that Claude Code began by itself.
     pub(super) fn other(&mut self, result: &Value<'_>) -> bool {
@@ -255,6 +275,50 @@ impl Mail {
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn recall_deadline_survives_init_and_late_abort_cannot_end_new_direction() {
+        struct Output;
+        impl Sink for Output {
+            fn state(&mut self) -> &mut crate::hud::Hud {
+                unreachable!()
+            }
+            fn push(&mut self, _: &str) {}
+        }
+        let since = Instant::now();
+        let mut mail = Mail {
+            own: vec!["a".into(), "b".into()],
+            sent: Some(Sent {
+                id: "b".into(),
+                idle: Some(since),
+                back: Some("request".into()),
+            }),
+            ..Mail::default()
+        };
+        mail.see(
+            &json::parse(br#"{"type":"system","subtype":"init"}"#).unwrap(),
+            &mut Output,
+        );
+        mail.rest();
+        assert_eq!(mail.sent.as_ref().unwrap().idle, Some(since));
+        let old =
+            json::parse(br#"{"terminal_reason":"aborted_user","user_message_uuid":"a"}"#).unwrap();
+        assert!(!mail.superseded(&old));
+        mail.see(
+            &json::parse(br#"{"type":"command_lifecycle","command_uuid":"b","state":"started"}"#)
+                .unwrap(),
+            &mut Output,
+        );
+        assert!(mail.superseded(&old));
+        assert!(
+            !mail.superseded(
+                &json::parse(
+                    br#"{"terminal_reason":"aborted_user","user_message_uuids":["a","b"]}"#
+                )
+                .unwrap()
+            )
+        );
+    }
 
     #[test]
     fn an_id_is_new_each_time_and_looks_like_one() {

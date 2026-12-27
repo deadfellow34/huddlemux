@@ -1,4 +1,5 @@
 //! Huddlemux shared chat, storage and protocol engine.
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod acp;
 pub mod actions;
 pub mod agents;

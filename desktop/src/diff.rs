@@ -351,6 +351,24 @@ pub fn cards<'a>(files: &[File], room: f32, shown: u32, open: bool, c: Ink) -> E
 }
 /// The same, for whoever lets people choose what happens with long lines.
 pub fn cards_in<'a>(files: &[File], look: Look<'a, '_>, open: bool, c: Ink) -> El<'a> {
+    card_list(files, look, open, c, None)
+}
+pub fn step_card<'a>(
+    file: &File,
+    look: Look<'a, '_>,
+    open: bool,
+    c: Ink,
+    more: Option<crate::app::Msg>,
+) -> El<'a> {
+    card_list(std::slice::from_ref(file), look, open, c, more)
+}
+fn card_list<'a>(
+    files: &[File],
+    look: Look<'a, '_>,
+    open: bool,
+    c: Ink,
+    more: Option<crate::app::Msg>,
+) -> El<'a> {
     let mut list = Column::new().spacing(10);
     for file in files {
         let state = (file.change != Change::Edited).then(|| {
@@ -398,7 +416,12 @@ pub fn cards_in<'a>(files: &[File], look: Look<'a, '_>, open: bool, c: Ink) -> E
         };
         let hidden = file.lines().saturating_sub(look.shown);
         let hidden = (hidden > 0).then(|| {
-            let words = small(format!("{hidden} satır daha"), c.muted);
+            let label = format!("{hidden} satır daha");
+            let words = if let Some(msg) = &more {
+                crate::kit::press_small(label, crate::kit::Look::Outline, Some(msg.clone()))
+            } else {
+                small(label, c.muted)
+            };
             container(words).padding(Padding::new(14.).top(6).bottom(4))
         });
         // The tint of the last line would cover the round corners.

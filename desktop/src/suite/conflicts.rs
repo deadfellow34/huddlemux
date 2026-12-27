@@ -37,11 +37,13 @@ pub struct State {
     checked: Option<Instant>,
     warned: HashSet<(u64, u64, u64, u64)>,
     live_only: bool,
+    focus_path: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub enum Action {
     Open,
     Visit(u64, u64),
+    Review(super::automation::Project, u64, u64, String),
     Sandbox,
     Toggle,
     Lock(Target),
@@ -142,8 +144,7 @@ impl Owner {
 }
 type Groups = BTreeMap<String, Vec<Owner>>;
 impl App {
-    fn competing(&self, live_only: bool) -> Groups {
-        let project = self.automation_project(self.current());
+    fn competing(&self, project: &super::automation::Project, live_only: bool) -> Groups {
         let mut groups = Groups::new();
         if project.dir.is_empty() {
             return groups;
@@ -151,7 +152,7 @@ impl App {
         for tab in self
             .tabs
             .iter()
-            .filter(|t| (!live_only || t.busy) && self.automation_project(t) == project)
+            .filter(|t| (!live_only || t.busy) && &self.automation_project(t) == project)
         {
             for d in tab
                 .docs
@@ -221,6 +222,9 @@ impl App {
         groups.retain(|_, owners| owners.len() > 1);
         groups
     }
+    pub(super) fn live_conflicts(&self, project: &super::automation::Project) -> Vec<String> {
+        self.competing(project, true).into_keys().collect()
+    }
     pub(super) fn conflicts_follow(&mut self) -> Task<Msg> {
         self.extra
             .suite
@@ -241,19 +245,32 @@ impl App {
             self.extra.suite.conflicts.warned.clear();
             return Task::none();
         }
-        for owners in self.competing(true).values() {
-            for (a, b) in pairs(owners) {
-                if self
-                    .extra
-                    .suite
-                    .conflicts
-                    .warned
-                    .insert((a.tab, a.doc, b.tab, b.doc))
-                {
-                    return self.toast(
-                        Toast::new("İki eşzamanlı tur aynı dosyayı bildiriyor.")
-                            .action("İncele", Act::Open(DialogKind::Conflicts).into()),
-                    );
+        let mut counts = BTreeMap::new();
+        for t in self.tabs.iter().filter(|t| t.busy) {
+            *counts.entry(self.automation_project(t)).or_insert(0usize) += 1;
+        }
+        for (project, _) in counts.into_iter().filter(|(_, n)| *n > 1) {
+            for (path, owners) in self.competing(&project, true) {
+                for (a, b) in pairs(&owners) {
+                    if self
+                        .extra
+                        .suite
+                        .conflicts
+                        .warned
+                        .insert((a.tab, a.doc, b.tab, b.doc))
+                    {
+                        let host = project.space.as_deref().unwrap_or("localhost");
+                        let label =
+                            format!("{host} · {} · {}", cut(&project.dir, 42), cut(&path, 42));
+                        let review = Action::Review(project.clone(), a.tab, a.doc, path.clone());
+                        return self.toast(
+                            Toast::new(format!(
+                                "{} · {label}",
+                                crate::lang::say("İki eşzamanlı tur aynı dosyayı bildiriyor.")
+                            ))
+                            .action("İncele", msg(review)),
+                        );
+                    }
                 }
             }
         }
@@ -289,7 +306,26 @@ impl App {
             Action::Unlock(target) => {
                 self.extra.suite.conflicts.held.remove(&target);
             }
-            Action::Open => self.extra.suite.conflicts.live_only = false,
+            Action::Open => {
+                self.extra.suite.conflicts.live_only = false;
+                self.extra.suite.conflicts.focus_path = None;
+            }
+            Action::Review(project, tab, doc, path) => {
+                if !self.tabs.iter().any(|t| {
+                    t.id == tab
+                        && self.automation_project(t) == project
+                        && t.docs.iter().any(|d| d.key == doc)
+                }) {
+                    return self.toast(Toast::error("Sohbet kapandı veya hedef değişti."));
+                }
+                let focus = self.update(Msg::Focus(tab));
+                if self.current().id != tab {
+                    return focus;
+                }
+                let open = self.suite_act(Act::Open(DialogKind::Conflicts));
+                self.extra.suite.conflicts.focus_path = Some(path);
+                return Task::batch([focus, open]);
+            }
             Action::Toggle => self.extra.suite.conflicts.live_only ^= true,
             Action::Sandbox => return self.slash("/sandbox"),
             Action::Visit(tab, doc) => {
@@ -311,7 +347,10 @@ impl App {
     }
     pub(super) fn conflicts_card(&self, c: Ink) -> El<'_> {
         let live = self.extra.suite.conflicts.live_only;
-        let groups = self.competing(live);
+        let groups = self.competing(&self.automation_project(self.current()), live);
+        let mut groups = groups.into_iter().collect::<Vec<_>>();
+        groups
+            .sort_by_key(|(path, _)| Some(path) != self.extra.suite.conflicts.focus_path.as_ref());
         let mut body=column![
             small("Açık sohbet başına son 12 tur. Yama satırları farklı dosya sürümlerine ait olabilir.",c.muted),
             small("Çakışma varsa ikinci izni beklet. Yeni işleri ayrı çalışma alanında başlat.",c.muted),

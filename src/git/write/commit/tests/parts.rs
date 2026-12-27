@@ -116,3 +116,19 @@ fn blocks_can_join_the_last_commit() {
     assert_eq!(at_head(&r, "a.txt"), text(&[(25, "iki")]).trim_end());
     assert_eq!(r.git(&["rev-list", "--count", "HEAD"]), "2");
 }
+
+#[test]
+fn review_reads_only_the_chosen_index_and_rejects_changed_content() {
+    let r = blocks();
+    let plan = || prepare(&r, "Parça", &["a.txt"], None).unwrap();
+    let selected = plan().with(&[part(&r, "a.txt", &[1])]).unwrap();
+    let (patch, cut) = selected.review().unwrap();
+    assert!(!cut && patch.contains("+iki") && !patch.contains("+bir") && !patch.contains("+üç"));
+    let head = r.head();
+    assert!(
+        plan()
+            .run_reviewed(Some(&patch), &mut |_| (), &AtomicBool::new(false))
+            .is_err()
+    );
+    assert_eq!(r.head(), head);
+}

@@ -5,9 +5,16 @@ use crate::{
     paths::kept,
     worker::Snapshot,
 };
-use huddlemux_core::{agents::Agent, archive::story::Part};
+use huddlemux_core::{
+    agents::Agent,
+    archive::story::Part,
+    failure::{Failure, Kind as FailureKind},
+};
 use iced::widget::markdown;
-use std::{cell::OnceCell, time::Instant};
+use std::{
+    cell::{Cell, OnceCell},
+    time::Instant,
+};
 
 mod aide;
 #[cfg(test)]
@@ -21,6 +28,7 @@ pub(crate) mod past;
 pub(crate) mod plan;
 pub(crate) mod proposal;
 pub(crate) mod recap;
+mod repetition;
 mod step;
 mod view;
 
@@ -48,6 +56,8 @@ pub enum Kind {
 }
 pub struct Piece {
     pub kind: Kind,
+    /// Replacements need a generation even if they preserve byte length.
+    pub(crate) revision: u64,
     /// Steps of the turn that came before it.
     pub after: usize,
     /// Where it begins: in `Doc::raw`, or in everything the provider shared of
@@ -55,19 +65,46 @@ pub struct Piece {
     start: usize,
     /// Its text, unless it is a part of the answer.
     pub text: String,
+    /// A receipt can include images sent while the answer was running.
+    pictures: Box<[crate::pictures::Shot]>,
     /// Exclusive end in Doc::raw for an answer. All other kinds own their text.
     end: usize,
+    /// Only needed while waiting for a paragraph boundary after a step.
+    boundary: Option<Box<Boundary>>,
     /// A hidden message normally needs only its original bytes. Parse and
     /// keep Markdown on first display or code access.
     content: OnceCell<Box<Rendered>>,
 }
 struct Rendered {
     body: markdown::Content,
+    colors: crate::prose::Syntax,
     paths: Option<crate::paths::State>,
+    /// Items before this point cannot contain a block of code.
+    skip: Cell<usize>,
 }
 impl Rendered {
+    fn code(&self, number: usize) -> Option<(Option<&str>, &str)> {
+        use markdown::Item;
+        let items = self.body.items();
+        let start = self.skip.get().min(items.len());
+        let skip = items[start..].iter().position(|item| {
+            matches!(
+                item,
+                Item::CodeBlock { .. } | Item::List { .. } | Item::Quote(_)
+            )
+        });
+        let first = skip.map_or(items.len(), |i| start + i);
+        self.skip.set(first);
+        crate::prose::block(&items[first..], number)
+    }
     fn extend(&mut self, before: &str, more: &str) {
         if !more.is_empty() {
+            // Iced reparses the last item. A partial fence can become code.
+            self.skip.set(
+                self.skip
+                    .get()
+                    .min(self.body.items().len().saturating_sub(1)),
+            );
             let paths = self
                 .paths
                 .get_or_insert_with(|| crate::paths::State::after(before));
@@ -82,7 +119,7 @@ impl Piece {
             ..Self::new(Kind::Answer, 0, 0)
         }
     }
-    fn source<'a>(&'a self, raw: &'a str) -> &'a str {
+    pub(crate) fn source<'a>(&'a self, raw: &'a str) -> &'a str {
         if self.kind == Kind::Answer {
             &raw[self.start..self.end]
         } else {
@@ -102,21 +139,29 @@ impl Piece {
         }
     }
     pub(crate) fn items(&self, raw: &str) -> &[markdown::Item] {
-        self.content
-            .get_or_init(|| {
-                let body = self.parse(raw);
-                Box::new(Rendered { body, paths: None })
+        self.rendered(raw).body.items()
+    }
+    fn rendered(&self, raw: &str) -> &Rendered {
+        self.content.get_or_init(|| {
+            let body = self.parse(raw);
+            Box::new(Rendered {
+                body,
+                colors: Default::default(),
+                paths: None,
+                skip: Cell::new(0),
             })
-            .body
-            .items()
+        })
     }
     fn new(kind: Kind, after: usize, start: usize) -> Self {
         Self {
             kind,
+            revision: 0,
             after,
             start,
             text: String::new(),
+            pictures: Box::default(),
             end: start,
+            boundary: None,
             content: OnceCell::new(),
         }
     }
@@ -131,6 +176,7 @@ impl Piece {
         if let Some(more) = text.strip_prefix(&self.text) {
             self.write(more)
         } else {
+            self.revision = self.revision.wrapping_add(1);
             self.text = text.to_owned();
             self.content.take();
         }
@@ -145,6 +191,48 @@ pub fn first_block(piece: usize) -> usize {
 }
 
 impl Doc {
+    /// Materialize the public conversation before detaching a provider's actions.
+    /// An untyped piece would otherwise render as assistant prose, even a thought.
+    pub(crate) fn into_transcript(mut self, rows: &mut Vec<Doc>) {
+        self.input = None;
+        self.attempt = None;
+        self.mark = None;
+        if self.user || self.pieces.iter().all(|p| p.kind == Kind::Answer) {
+            if self.user || !self.raw.is_empty() || !self.pictures.is_empty() {
+                rows.push(self);
+            }
+            return;
+        }
+        let start = rows.len();
+        for piece in self.pieces {
+            let user = match piece.kind {
+                Kind::Answer | Kind::Proposal => false,
+                Kind::Reply => {
+                    let (asked, said) = piece.text.split_at(piece.start);
+                    if !asked.trim().is_empty() {
+                        rows.push(Doc::new(false, asked.trim_end().to_owned()));
+                    }
+                    if !said.trim().is_empty() {
+                        rows.push(Doc::new(true, said.to_owned()));
+                    }
+                    continue;
+                }
+                Kind::Word => true,
+                Kind::Remark | Kind::Thought | Kind::Agents | Kind::Plan => continue,
+            };
+            let text = piece.source(&self.raw);
+            if !text.trim().is_empty() || !piece.pictures.is_empty() {
+                let mut row = Doc::new(user, text.to_owned());
+                row.pictures = piece.pictures.into_vec();
+                rows.push(row);
+            }
+        }
+        if let Some(last) = rows[start..].iter_mut().rev().find(|d| !d.user) {
+            last.at = self.at;
+            last.spent = self.spent;
+        }
+    }
+
     /// Steps the turn has reported so far.
     fn seen(&self) -> usize {
         self.attempt.as_ref().map_or(0, |a| a.steps.len())
@@ -165,32 +253,41 @@ impl Doc {
     /// in the middle of a paragraph: an SSH host reports text and steps apart.
     pub(crate) fn append(&mut self, chunk: &str) {
         let last = self.last(Kind::Answer);
+        let before = self.raw.len();
+        self.raw.push_str(chunk);
         let seam = match last {
             None => Some(0),
             Some(i) if self.newest(i) => None,
             // A live user message is a hard boundary, even within a paragraph.
             Some(i) if self.pieces[i + 1..].iter().any(|p| p.kind == Kind::Word) => Some(0),
-            Some(i) => seam(&self.raw[self.pieces[i].start..], chunk),
+            Some(i) => {
+                let piece = &mut self.pieces[i];
+                piece
+                    .boundary
+                    .get_or_insert_default()
+                    .find(&self.raw[piece.start..], before - piece.start)
+            }
         };
-        let (old, new) = match seam {
-            Some(at) if !chunk[at..].trim().is_empty() => chunk.split_at(at),
-            _ => (chunk, ""),
-        };
+        let (old, new) = chunk.split_at(seam.unwrap_or(chunk.len()));
+        let opens = !new.trim().is_empty();
         if let Some(i) = last {
             let piece = &mut self.pieces[i];
             if !old.is_empty()
                 && let Some(rendered) = piece.content.get_mut()
             {
-                rendered.extend(&self.raw[piece.start..], old);
+                rendered.extend(&self.raw[piece.start..before], old);
             }
             piece.end += old.len();
+            if opens {
+                piece.boundary = None;
+            }
         }
-        self.raw.push_str(old);
-        if !new.is_empty() {
-            let start = self.raw.len();
-            self.raw.push_str(new);
-            let piece = self.open(Kind::Answer, start);
-            piece.end += new.len();
+        if opens {
+            // Leave whitespace after a boundary in raw until the first word
+            // arrives. It can be a code block's indentation, even across chunks.
+            let start = last.map_or(0, |i| self.pieces[i].end);
+            let end = self.raw.len();
+            self.open(Kind::Answer, start).end = end;
         }
     }
     /// What a log tells next of the turn. A step that is new began at `at`.
@@ -198,6 +295,12 @@ impl Doc {
         match part {
             Part::Text(text) if self.raw.is_empty() => self.append(text),
             Part::Text(text) => self.append(&format!("\n\n{text}")),
+            Part::Stopped => {
+                if let Some(a) = &mut self.attempt {
+                    a.failure
+                        .get_or_insert_with(|| Failure::of(FailureKind::Cancelled));
+                }
+            }
             Part::Remark(text) => {
                 self.remark("");
                 self.remark(text)
@@ -238,6 +341,7 @@ impl Doc {
     }
     pub fn agents(&mut self, rows: Vec<Agent>) {
         if let Some(a) = self.attempt.as_mut() {
+            a.rates.agents(Instant::now(), &rows);
             a.agents = rows;
             if !a.agents.is_empty() {
                 self.mark(Kind::Agents)
@@ -349,24 +453,34 @@ impl Doc {
     pub fn final_part(&self) -> Option<usize> {
         self.last(Kind::Answer)
     }
+    /// Replaying history only needs line counts, so borrow the visible text.
+    fn spoken(&self, all: bool) -> impl Iterator<Item = &str> {
+        let last = if all { None } else { self.final_part() };
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter_map(move |(n, piece)| {
+                let text = match piece.kind {
+                    Kind::Answer if all || last == Some(n) => piece.source(&self.raw),
+                    Kind::Remark if all => &piece.text,
+                    Kind::Proposal => &piece.text,
+                    _ => return None,
+                }
+                .trim();
+                (!text.is_empty()).then_some(text)
+            })
+    }
     /// What is copied: with `all` everything the assistant said in the turn,
     /// else the part that stays when the work is folded.
     pub fn said(&self, all: bool) -> String {
-        let text = |p: &Piece| match p.kind {
-            Kind::Answer => p.source(&self.raw).trim().to_owned(),
-            Kind::Remark if all => p.text.trim().to_owned(),
-            Kind::Proposal => p.text.trim().to_owned(),
-            _ => String::new(),
-        };
-        let from = if all { None } else { self.final_part() };
-        let shown = |(n, p): &(usize, &Piece)| {
-            // A plan stays in view when the work of the turn is folded.
-            p.kind == Kind::Proposal || from.is_none_or(|from| *n >= from)
-        };
-        let shown = self.pieces.iter().enumerate().filter(shown);
-        let texts = shown.map(|(_, p)| text(p));
-        let texts: Vec<_> = texts.filter(|t| !t.is_empty()).collect();
-        texts.join("\n\n")
+        let mut text = String::new();
+        for part in self.spoken(all) {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(part);
+        }
+        text
     }
     /// The table with this number, counted as the code is.
     pub(crate) fn table(&self, number: usize) -> Option<Vec<Vec<String>>> {
@@ -374,10 +488,17 @@ impl Doc {
         let text = piece.source(&self.raw);
         crate::sheets::tables(text).into_iter().nth(number % BLOCKS)
     }
+    pub(crate) fn syntax(&self, number: usize) -> Option<&crate::prose::Syntax> {
+        // One slot per piece. Other fences must not evict it on every redraw.
+        if !number.is_multiple_of(BLOCKS) {
+            return None;
+        }
+        Some(&self.pieces.get(number / BLOCKS)?.content.get()?.colors)
+    }
     /// The code block with this number (first_block), and its language.
     pub(crate) fn code(&self, number: usize) -> Option<(Option<&str>, &str)> {
         let piece = self.pieces.get(number / BLOCKS)?;
-        crate::prose::block(piece.items(&self.raw), number % BLOCKS)
+        piece.rendered(&self.raw).code(number % BLOCKS)
     }
 }
 
@@ -422,41 +543,57 @@ impl Tab {
     }
     /// The provider took in what was sent into the running turn.
     pub(crate) fn steered(&mut self, text: String) {
-        self.followups.taken();
+        let pictures = self.followups.taken();
         if let Some(d) = self.reply() {
-            d.word(&text)
+            let piece = d.open(Kind::Word, 0);
+            piece.text = text;
+            piece.pictures = pictures.into_boxed_slice();
         }
     }
 }
 
-/// How much of `chunk` still belongs to the text it continues: up to the end of
-/// the paragraph. None when no paragraph ends in it. A blank line in fenced
-/// code ends nothing.
-fn seam(open: &str, chunk: &str) -> Option<usize> {
-    if !chunk.contains('\n') && !open.ends_with('\n') {
-        return None;
-    }
-    let text = [open, chunk].concat();
-    let mut fence: Option<(char, usize)> = None;
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        at += line.len();
-        let line = line.trim_start_matches(' ');
-        let sign = line.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let long = sign.map_or(0, |s| line.chars().take_while(|c| *c == s).count());
-        match fence {
-            Some((s, n)) => {
-                let ends = sign == Some(s) && long >= n && line[long..].trim().is_empty();
-                fence = fence.filter(|_| !ends)
-            }
-            None if long >= 3 => fence = sign.map(|s| (s, long)),
-            None if at >= open.len() && line.trim().is_empty() && line.ends_with('\n') => {
-                return Some(at - open.len());
-            }
-            None => {}
+/// Only completed lines can change the fence state. An incomplete line may
+/// still acquire more backticks, or text following a potential closing fence.
+#[derive(Default)]
+struct Boundary {
+    read: usize,
+    fence: Option<(char, usize)>,
+    ready: bool,
+}
+impl Boundary {
+    /// Bytes in the new chunk through the first blank line outside code.
+    fn find(&mut self, text: &str, before: usize) -> Option<usize> {
+        if self.ready {
+            return Some(0);
         }
+        if !text[before..].contains('\n') && !text[..before].ends_with('\n') {
+            return None;
+        }
+        for line in text[self.read..].split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break;
+            }
+            self.read += line.len();
+            let line = line.trim_start_matches(' ');
+            let sign = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+            let long = sign.map_or(0, |s| line.chars().take_while(|c| *c == s).count());
+            match self.fence {
+                Some((s, n)) => {
+                    let ends = sign == Some(s) && long >= n && line[long..].trim().is_empty();
+                    if ends {
+                        self.fence = None;
+                    }
+                }
+                None if long >= 3 => self.fence = sign.map(|s| (s, long)),
+                None if self.read >= before && line.trim().is_empty() => {
+                    self.ready = true;
+                    return Some(self.read - before);
+                }
+                None => {}
+            }
+        }
+        None
     }
-    None
 }
 
 #[cfg(test)]

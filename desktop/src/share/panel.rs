@@ -15,8 +15,7 @@ pub struct Sharing {
     /// What is being waited for.
     pub(super) working: Option<&'static str>,
     pub(super) login: String,
-    /// What the next device may do.
-    pub(super) rights: Rights,
+    pub(super) review: Option<u64>,
     /// The device whose rights are in view.
     pub(super) device: Option<String>,
     /// The chats are being chosen anew while the devices stay.
@@ -76,6 +75,8 @@ pub enum Control {
     Change,
     /// Shares a chat from now on, or no longer.
     Share(u64),
+    Review(u64),
+    Widen(u64, String, Vec<String>),
     Start,
     Started(Result<Arc<Host>, String>),
     Open,
@@ -83,8 +84,7 @@ pub enum Control {
     Stopped(bool),
     Decide(String, bool),
     Remove(String),
-    /// Lets the next device do it, or not.
-    Grant(Right),
+    Grant(String, Right),
     /// Shows the rights of a device that is in, or puts them away.
     Device(String),
     Allow(String, Right),
@@ -179,6 +179,7 @@ impl App {
             }
             Change => {
                 r.error.clear();
+                ui.review = None;
                 ui.changing = !ui.changing
             }
             Share(id) => {
@@ -187,7 +188,26 @@ impl App {
                     r.error = hub.toggle(t, &self.prefs).err().unwrap_or_default()
                 }
             }
-            Grant(right) => ui.rights.flip(right),
+            Review(id) => ui.review = (ui.review != Some(id)).then_some(id),
+            Widen(id, owner, devices) if ui.changing && ui.review == Some(id) => {
+                if let Some(h) = &ui.hub {
+                    r.error = h.widen(id, &owner, &devices).err().unwrap_or_default();
+                    ui.review = None;
+                }
+            }
+            Grant(id, right) => {
+                if let Some(h) = &ui.hub {
+                    let mut s = h.0.lock().unwrap();
+                    s.expire();
+                    if let Some(p) = s
+                        .pending
+                        .values_mut()
+                        .find(|p| p.id == id && p.approved.is_none())
+                    {
+                        p.proposed.flip(right);
+                    }
+                }
+            }
             Device(id) => ui.device = (ui.device.as_ref() != Some(&id)).then_some(id),
             Allow(id, right) => {
                 if let Some(h) = &ui.hub {
@@ -211,12 +231,11 @@ impl App {
                             .values_mut()
                             .find(|p| p.id == id && p.approved.is_none())
                         {
-                            p.approved = Some(ui.rights)
+                            p.approved = Some(p.proposed)
                         }
                     } else {
                         s.pending.retain(|_, p| p.id != id)
                     }
-                    ui.rights = Rights::default()
                 }
             }
             Remove(id) => {
@@ -322,11 +341,8 @@ impl App {
         if let Some((id, code)) = pending {
             fs::write(dir.join("compare"), code).unwrap();
             if fs::remove_file(dir.join("accept")).is_ok() {
-                self.remote.live.rights = Rights {
-                    write: true,
-                    cancel: true,
-                    decide: false,
-                };
+                let _ = self.share_control(Grant(id.clone(), Right::Write));
+                let _ = self.share_control(Grant(id.clone(), Right::Cancel));
                 return self.share_control(Decide(id, true));
             }
         }

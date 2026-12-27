@@ -32,6 +32,8 @@ static CHANGED: Changes<Changed> = Changes::new();
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Note {
     name: String,
+    /// A key on this computer, never a copy of the source messages.
+    previous: String,
     /// When the chat was put away, 0 for never. A message after that brings
     /// it back, also one written in a terminal.
     away: i64,
@@ -112,6 +114,7 @@ impl Notes {
             let key = v["key"].text();
             let note = Note {
                 name: tidy(v["name"].text()),
+                previous: v["previous"].text().to_owned(),
                 away: v["away"].number().unwrap_or(0),
                 later: v["later"].yes(),
                 folder: folder_name(v["folder"].text()),
@@ -127,9 +130,10 @@ impl Notes {
     fn encode(&self) -> String {
         let chats = self.chats.iter().map(|(key, note)| {
             format!(
-                r#"{{"key":{},"name":{},"away":{},"later":{},"folder":{},"tint":{}}}"#,
+                r#"{{"key":{},"name":{},"previous":{},"away":{},"later":{},"folder":{},"tint":{}}}"#,
                 quote(key),
                 quote(&note.name),
+                quote(&note.previous),
                 note.away,
                 note.later,
                 quote(&note.folder),
@@ -176,6 +180,15 @@ impl Notes {
             self.chats.insert(key.to_owned(), note);
         }
     }
+    pub(crate) fn link(&mut self, key: &str, previous: &str) {
+        if key != previous {
+            self.edit(key, |note| previous.clone_into(&mut note.previous));
+        }
+    }
+    pub(crate) fn previous(&self, key: &str) -> Option<&str> {
+        let prior = &self.chats.get(key)?.previous;
+        (!prior.is_empty() && prior != key).then_some(prior)
+    }
     pub fn name(&self, key: &str) -> Option<&str> {
         let name = &self.chats.get(key)?.name;
         (!name.is_empty()).then_some(name.as_str())
@@ -188,6 +201,9 @@ impl Notes {
         self.chats
             .get(key)
             .is_some_and(|n| n.away != 0 && n.away >= last)
+    }
+    pub(crate) fn archived_at(&self, key: &str) -> Option<i64> {
+        self.chats.get(key).map(|n| n.away).filter(|at| *at != 0)
     }
     pub fn put_away(&mut self, key: &str, at: Option<i64>) {
         self.edit(key, |note| note.away = at.unwrap_or(0))
@@ -308,8 +324,10 @@ mod tests {
         assert!(old.name("a") == Some("x") && !old.later("a"));
         // A folder and a label are kept in the same place.
         notes.file("Codex:a", " Müşteri  işleri ", 3);
+        notes.link("Codex:a", "Claude:previous");
         notes.file("Codex:z", "", 99);
         let read = Notes::parse(notes.encode().as_bytes());
+        assert_eq!(read.previous("Codex:a"), Some("Claude:previous"));
         assert_eq!(
             (read.folder("Codex:a"), read.tint("Codex:a")),
             (Some("Müşteri işleri"), 3)

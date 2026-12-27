@@ -522,6 +522,51 @@ pub fn discover(p: Provider, cwd: &Path) -> Report {
     }
     report
 }
+/// Explicit local diagnostics only. Use the same trust check and bounded
+/// subprocess as the provider version check. Never execute in the project.
+pub fn cli_version(project: &Path) -> Option<String> {
+    let cwd = PathBuf::from(home()?);
+    let name = if cfg!(windows) {
+        "huddlemux.exe"
+    } else {
+        "huddlemux"
+    };
+    let spec = dirs().into_iter().find_map(|(dir, source)| {
+        let exe = dir.join(name);
+        let target = check(&exe, &cwd, source).ok()?;
+        if !project.as_os_str().is_empty()
+            && (!trusted(&target, project) || !trusted(&exe, project))
+        {
+            return None;
+        }
+        Some(LaunchSpec {
+            exe,
+            source,
+            entry: Entry::Native,
+            target,
+            helpers: vec![],
+        })
+    })?;
+    let result = crate::acp::probe(&spec, &cwd, &["--version"]).ok()?;
+    cli_banner(&result).map(str::to_owned)
+}
+
+fn cli_banner(raw: &str) -> Option<&str> {
+    let v = raw.trim().strip_prefix("huddlemux ")?;
+    (v.len() <= 48
+        && v.as_bytes().first()?.is_ascii_digit()
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)))
+    .then_some(v)
+}
+
+#[test]
+fn cli_version_requires_a_single_huddlemux_banner() {
+    assert_eq!(cli_banner("huddlemux 0.22.0-rc.1\n"), Some("0.22.0-rc.1"));
+    assert_eq!(cli_banner("another 1.2.3"), None);
+    assert_eq!(cli_banner("huddlemux 1\nextra"), None);
+}
+
 pub fn resolve(p: Provider, cwd: &Path) -> Result<LaunchSpec, String> {
     let report = discover(p, cwd);
     report.selected.clone().ok_or_else(|| report.message(p))

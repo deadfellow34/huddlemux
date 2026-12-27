@@ -88,6 +88,15 @@ impl Shot {
             look: Default::default(),
         }
     }
+    pub(crate) fn verify_selection(&self) -> Result<(), String> {
+        let metadata = self.file.path.metadata().map_err(|_| {
+            format!(
+                "{} okunamadı. Taşınmış ya da silinmiş olabilir.",
+                self.file.name()
+            )
+        })?;
+        self.file.verify_selection(&metadata)
+    }
     /// Reads it small, beside the window.
     fn look(&self) -> Task<Msg> {
         let (path, look) = (self.file.path.clone(), Arc::downgrade(&self.look));
@@ -134,6 +143,14 @@ pub(crate) struct Opening {
     batches: Vec<u64>,
     send: Option<Box<Submission>>,
 }
+impl Opening {
+    pub(crate) fn delayed(&self) -> bool {
+        self.send.is_some()
+    }
+    pub(crate) fn pending(&self) -> bool {
+        !self.batches.is_empty() || self.send.is_some()
+    }
+}
 struct Submission {
     msg: Msg,
     turn: u64,
@@ -176,6 +193,7 @@ pub enum Act {
     Opened(u64, Vec<(u64, Result<Picture, String>)>),
     /// Something can be drawn now.
     Seen,
+    CancelSend(u64),
     Remove(u64),
     Show(Source, usize),
     /// The next picture, or the one before.
@@ -198,6 +216,38 @@ pub(crate) fn named(path: &Path) -> bool {
     kind.is_some_and(|e| KINDS.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 const KINDS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// A draft retains the identity of each selection, even when two queued
+/// messages refer to different versions of the same path.
+#[derive(Clone, Debug, Hash, PartialEq)]
+pub(crate) struct Selection {
+    pub path: PathBuf,
+    pub version: Option<String>,
+}
+
+#[cfg(test)]
+impl PartialEq<PathBuf> for Selection {
+    fn eq(&self, path: &PathBuf) -> bool {
+        &self.path == path
+    }
+}
+
+pub(crate) fn selections(shots: &[Shot]) -> Vec<Selection> {
+    shots
+        .iter()
+        .map(|s| Selection {
+            path: s.file.path.clone(),
+            version: s.file.selection().map(str::to_owned),
+        })
+        .collect()
+}
+
+pub(crate) fn restore(selections: Vec<Selection>) -> Vec<Shot> {
+    selections
+        .into_iter()
+        .map(|s| Shot::new(next(), Picture::restore_selection(s.path, s.version)))
+        .collect()
+}
 
 /// The pictures of a message that was written in an earlier run. Sending tells
 /// when one of the files is gone.
@@ -280,10 +330,89 @@ pub(crate) fn admit(
     Ok(task)
 }
 
+// Upper bound for decoded history thumbnails per tab. Draft and zoomed
+// pictures have their own lifetimes and must survive scrolling.
+const PREVIEW_BUDGET: usize = 32 * 1024 * 1024;
+const PREVIEW_COUNT: usize = PREVIEW_BUDGET / (read::SMALL as usize * read::SMALL as usize * 4);
+const MARGIN: usize = 8;
 impl Tab {
+    fn preview_bounds(&self) -> (usize, usize) {
+        let len = self.docs.len();
+        if len <= PREVIEW_COUNT {
+            return (0, len);
+        }
+        if self.heights.len() != len {
+            return (len.saturating_sub(PREVIEW_COUNT), len);
+        }
+        let (a, b, _, _) = self.visible(self.viewport.max(800.));
+        (a.min(len), b.min(len))
+    }
+    fn nearby(&self) -> impl Iterator<Item = usize> {
+        let (a, b) = self.preview_bounds();
+        (a..b)
+            .rev()
+            .chain(b..(b + MARGIN).min(self.docs.len()))
+            .chain((a.saturating_sub(MARGIN)..a).rev())
+    }
+    pub(crate) fn update_previews(&mut self) -> Task<Msg> {
+        let (a, b) = self.preview_bounds();
+        let len = self.docs.len();
+        if self.preview_window == Some((len, a, b)) {
+            return Task::none();
+        }
+        let prev = self.preview_window.replace((len, a, b));
+        if let Some((n, first, last)) = prev {
+            let shift = len.saturating_sub(n);
+            let ranges = [
+                first.saturating_sub(MARGIN)..(last + MARGIN).min(len),
+                first.saturating_sub(MARGIN) + shift..(last + MARGIN + shift).min(len),
+            ];
+            let previous = || {
+                ranges
+                    .iter()
+                    .take(if shift == 0 { 1 } else { 2 })
+                    .cloned()
+                    .flatten()
+            };
+            if !previous().any(|i| !self.docs[i].pictures.is_empty()) {
+                if self.nearby().any(|i| !self.docs[i].pictures.is_empty()) {
+                    return self.read_pictures();
+                }
+                return Task::none();
+            }
+            let mut remaining = PREVIEW_COUNT;
+            let keep: std::collections::HashMap<_, _> = self
+                .nearby()
+                .map(|i| {
+                    let count = remaining.min(self.docs[i].pictures.len());
+                    remaining -= count;
+                    (i, count)
+                })
+                .collect();
+            // A new history page can shift all old indices by its length.
+            for i in previous() {
+                for shot in self.docs[i]
+                    .pictures
+                    .iter_mut()
+                    .skip(*keep.get(&i).unwrap_or(&0))
+                {
+                    if shot.look.get().is_some() || Arc::weak_count(&shot.look) > 0 {
+                        shot.look = Default::default();
+                    }
+                }
+            }
+        }
+        if self.nearby().any(|i| !self.docs[i].pictures.is_empty()) {
+            return self.read_pictures();
+        }
+        Task::none()
+    }
     /// Reads how the pictures look that nobody has seen yet.
     pub(crate) fn read_pictures(&self) -> Task<Msg> {
-        let sent = self.docs.iter().rev().flat_map(|d| &d.pictures);
+        let sent = self
+            .nearby()
+            .flat_map(|i| &self.docs[i].pictures)
+            .take(PREVIEW_COUNT);
         let shots = self.pictures.iter().chain(self.followups.shots());
         let mut reads = Vec::new();
         let mut index = HashMap::new();
@@ -389,6 +518,11 @@ impl App {
             }
             Act::Opened(tab, found) => return self.opened(tab, found),
             Act::Seen => {}
+            Act::CancelSend(id) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.opening.send = None;
+                }
+            }
             Act::Remove(key) => {
                 self.tab().pictures.retain(|s| s.key != key);
                 return focus();
@@ -495,6 +629,7 @@ impl App {
                         Queue::Now
                             | Queue::Add
                             | Queue::AddLive
+                            | Queue::Interrupt(_, _, None)
                             | Queue::Steer
                             | Queue::SteerHere(..)
                     )

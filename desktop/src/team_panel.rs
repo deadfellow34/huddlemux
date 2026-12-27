@@ -37,6 +37,8 @@ impl std::fmt::Debug for Token {
 #[derive(Clone, Debug)]
 pub enum TeamAct {
     Refresh(bool),
+    Older,
+    MoreFiles,
     Loaded(u64, Result<Value, String>),
     Draft(String),
     Send(bool),
@@ -63,6 +65,7 @@ pub struct CommitRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct ChatRow {
+    pub id: String,
     pub author: String,
     pub at: i64,
     pub text: String,
@@ -84,6 +87,7 @@ struct Scope {
 }
 
 enum Operation {
+    Older,
     Refresh,
     Send(String),
     Login,
@@ -108,6 +112,9 @@ struct Room {
     pub collaborators: Vec<String>,
     pub commits: Vec<CommitRow>,
     pub changed_files: Vec<String>,
+    changed_total: usize,
+    shown: usize,
+    before: String,
     pub messages: Vec<ChatRow>,
     pub draft: String,
     pub show_login: bool,
@@ -116,7 +123,18 @@ struct Room {
 }
 
 impl Room {
-    fn apply(&mut self, v: &Value) {
+    fn apply(&mut self, v: &Value, older: bool) {
+        let same = self.loaded
+            && v["mode"] == self.mode
+            && v["user"] == self.user
+            && v["repo"].as_str().unwrap_or_default() == self.repo
+            && v["channel_issue"].as_u64() == self.channel_issue
+            && v["visibility"].as_str().unwrap_or_default() == self.visibility;
+        if older && !same {
+            self.error = "Ekip kanalı değişti. Mesajları yenile.".into();
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.messages);
         self.loaded = true;
         self.checked = v["team_version"].as_u64() == Some(2);
         self.visibility = v["visibility"].as_str().unwrap_or_default().to_owned();
@@ -136,6 +154,9 @@ impl Room {
                     .collect()
             })
             .unwrap_or_default();
+        if v["accounts_verified"] != true || self.mode != "github" || !self.logged_in {
+            self.collaborators.clear();
+        }
         self.changed_files = v["changed_files"]
             .as_array()
             .map(|a| {
@@ -144,6 +165,12 @@ impl Room {
                     .collect()
             })
             .unwrap_or_default();
+        self.changed_total = v["changed_total"]
+            .as_u64()
+            .map_or(self.changed_files.len(), |n| n as usize);
+        if !same {
+            self.shown = 20;
+        }
         self.commits = v["commits"]
             .as_array()
             .map(|a| {
@@ -162,6 +189,7 @@ impl Room {
             .map(|a| {
                 a.iter()
                     .map(|m| ChatRow {
+                        id: m["id"].as_str().unwrap_or_default().to_owned(),
                         author: m["author"].as_str().unwrap_or_default().to_owned(),
                         at: m["at"].as_i64().unwrap_or(0),
                         text: m["text"].as_str().unwrap_or_default().to_owned(),
@@ -171,6 +199,24 @@ impl Room {
                     .collect()
             })
             .unwrap_or_default();
+        let before = v["before"].as_str().unwrap_or_default().to_owned();
+        if older {
+            self.messages.append(&mut previous);
+            self.before = before;
+        } else if same
+            && self.messages.first().is_some_and(|m| !m.id.is_empty())
+            && let Some(i) = previous.iter().position(|m| m.id == self.messages[0].id)
+            && i > 0
+        {
+            previous.truncate(i);
+            previous.append(&mut self.messages);
+            self.messages = previous;
+        } else {
+            self.before = before;
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.messages
+            .retain(|m| m.id.is_empty() || seen.insert(m.id.clone()));
     }
     fn can_send(&self, writable: bool, git: bool) -> bool {
         writable
@@ -219,6 +265,22 @@ impl Room {
             (_, _, true) => "Bu SSH hesabının proje dosyasına kaydedilir. GitHub’a gönderilmez.",
             _ => "Yalnızca bu bilgisayardaki proje kaydına yazılır. GitHub’a gönderilmez.",
         }
+    }
+}
+
+fn profile<'a>(name: &str, verified: bool, c: Ink) -> El<'a> {
+    if verified
+        && !name.is_empty()
+        && name.len() <= 39
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        press_small(
+            format!("@{name}"),
+            Look::Plain,
+            Some(Msg::OpenLink(format!("https://github.com/{name}"))),
+        )
+    } else {
+        badge(name, c.muted)
     }
 }
 
@@ -298,9 +360,9 @@ impl App {
                 room.error = error;
                 return Task::none();
             }
-            (Operation::Refresh, Ok(v)) => {
+            (kind @ (Operation::Refresh | Operation::Older), Ok(v)) => {
                 if v["messages"].is_array() && v["mode"].is_string() {
-                    room.apply(&v);
+                    room.apply(&v, matches!(kind, Operation::Older));
                 } else {
                     room.error = "Ekip bilgileri okunamadı.".into();
                 }
@@ -354,6 +416,15 @@ impl App {
                 let action = if fetch && writable { "fetch" } else { "status" };
                 room.begin(id, Operation::Refresh);
                 self.team_call(json!({"op":"team","action":action}), map)
+            }
+            TeamAct::Older if room.pending.is_none() && !room.before.is_empty() => {
+                let request = json!({"op":"team", "action":"status", "before":room.before});
+                room.begin(id, Operation::Older);
+                self.team_call(request, map)
+            }
+            TeamAct::MoreFiles => {
+                room.shown = room.shown.saturating_add(20);
+                Task::none()
             }
             TeamAct::Draft(s) => {
                 room.draft = s;
@@ -472,8 +543,8 @@ impl App {
         // Keep local, SSH and GitHub destinations distinct.
         let auth_badge = if !st.loaded {
             badge("Yükleniyor…", c.muted)
-        } else if st.logged_in {
-            badge(format!("@{}", st.user), c.mint)
+        } else if github && st.logged_in {
+            profile(&st.user, true, c)
         } else if st.repo.is_empty() {
             badge("GitHub deposu bağlı değil", c.muted)
         } else {
@@ -531,13 +602,7 @@ impl App {
             .collaborators
             .iter()
             .take(6)
-            .map(|name| {
-                let is_me = name.eq_ignore_ascii_case(&st.user);
-                El::from(badge(
-                    format!("@{name}"),
-                    if is_me { c.mint } else { c.muted },
-                ))
-            })
+            .map(|name| profile(name, true, c))
             .collect();
         let meta_row = Row::with_children(
             vec![
@@ -615,6 +680,13 @@ impl App {
                 .into()
         } else {
             let mut col = Column::new().spacing(8).width(Fill);
+            if !st.before.is_empty() {
+                col = col.push(press_small(
+                    "Önceki mesajları yükle",
+                    Look::Outline,
+                    idle.then(|| TeamAct::Older.into()),
+                ));
+            }
             for m in &st.messages {
                 let age = if m.at > 0 {
                     let diff = (now - m.at).max(0) as u64;
@@ -627,10 +699,7 @@ impl App {
                     String::new()
                 };
                 let head = row![
-                    text(format!("@{}", m.author))
-                        .size(11.5)
-                        .font(weight(Weight::Semibold))
-                        .color(if m.mine { c.copper } else { c.mint }),
+                    profile(&m.author, github && st.logged_in, c),
                     space().width(Fill),
                     small(age, c.muted),
                 ]
@@ -768,10 +837,6 @@ impl App {
                     .size(12.5)
                     .font(weight(Weight::Semibold))
                     .color(c.fg),
-                (!st.changed_files.is_empty()).then(|| badge(
-                    format!("{} yerel değişiklik", st.changed_files.len()),
-                    c.gold
-                )),
                 space().width(Fill),
                 press_small(
                     "Farkları aç",
@@ -782,6 +847,26 @@ impl App {
             .spacing(6)
             .align_y(Center),
         );
+        if !st.changed_files.is_empty() {
+            let shown = st.shown.min(st.changed_files.len());
+            let total = st.changed_total;
+            let summary = if crate::lang::english() {
+                format!("{total} files · {shown} shown")
+            } else {
+                format!("{total} dosya · {shown} gösteriliyor")
+            };
+            git_col = git_col.push(small(summary, c.gold));
+            for path in st.changed_files.iter().take(shown) {
+                git_col = git_col.push(small(path, c.muted));
+            }
+            if shown < st.changed_files.len() {
+                git_col = git_col.push(press_small(
+                    "Daha fazla dosya",
+                    Look::Outline,
+                    Some(TeamAct::MoreFiles.into()),
+                ));
+            }
+        }
         if writable && !st.branch.is_empty() {
             git_col = git_col.push(press_small(
                 "Git fetch ve mesajları yenile",
@@ -835,6 +920,26 @@ impl App {
 mod tests {
     use super::*;
     use crate::testing;
+
+    #[test]
+    fn older_and_live_pages_merge_by_id_without_losing_the_cursor() {
+        let mut room = Room::default();
+        let page = |before: &str, ids: &[&str]| {
+            json!({"mode":"local","user":"a","before":before,
+            "messages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()})
+        };
+        room.apply(&page("c", &["b", "c"]), false);
+        room.apply(&page("a", &["a", "b"]), true);
+        room.apply(&page("d", &["c", "d"]), false);
+        assert_eq!(room.before, "a");
+        assert_eq!(
+            room.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+    }
 
     fn status(user: &str) -> Value {
         json!({"team_version":2, "mode":"local", "messages":[], "user":user,"summary":"main"})

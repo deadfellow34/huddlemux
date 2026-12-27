@@ -67,6 +67,8 @@ pub enum Menu {
     Providers,
     Model,
     Effort,
+    AgentLimit,
+    CustomLimit,
     Mode,
     Detail,
     Commands,
@@ -85,6 +87,7 @@ pub enum Drag {
 }
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Suggestion((u64, usize), crate::permit::suggestions::Action),
     Queue(crate::follow::Action),
     /// A chat in a copy of its project.
     Apart(crate::apart::Act),
@@ -181,6 +184,9 @@ pub enum Msg {
     /// The message over the page was read.
     Seen,
     HoldToast(bool),
+    ToastFocus(bool),
+    ToastAction,
+    NextToast,
     ToastTime,
     Edit(text_editor::Action),
     /// Writes this file in place of the name that is being typed.
@@ -231,7 +237,9 @@ pub enum Msg {
     WholeStep(u64, String),
     Preferences(SettingsTab),
     QueryModel(String),
-    FullCode(Option<(usize, usize)>),
+    LimitInput(String),
+    AgentLimit(Option<std::num::NonZeroU8>),
+    FullCode(Option<(u64, usize)>),
     Projects,
     Navigate(bool),
     MenuEnter,
@@ -318,6 +326,7 @@ pub enum Msg {
     UsageDay(i64),
     QuotaTime,
     Copy(usize),
+    DiffLines(u64, String, String, u32),
     CopyCode(usize, usize),
     CodePage(usize, usize, usize),
     CopyLink(String),
@@ -355,16 +364,20 @@ pub fn code_window(code: &str, offset: usize) -> (&str, bool) {
     let start = if offset == 0 {
         0
     } else {
-        code.match_indices('\n')
+        memchr::memchr_iter(b'\n', code.as_bytes())
             .nth(offset - 1)
-            .map_or(0, |(i, _)| i + 1)
+            .map_or(0, |i| i + 1)
     };
     let span = &code[start..];
-    let end = span
-        .match_indices('\n')
+    let end = memchr::memchr_iter(b'\n', span.as_bytes())
         .nth(CODE_LINES - 1)
-        .map_or(span.len(), |(i, _)| i + 1);
+        .map_or(span.len(), |i| i + 1);
     (&span[..end], end < span.len())
+}
+/// Like str::lines().count(), including a final unterminated line.
+pub(crate) fn line_count(text: &str) -> usize {
+    memchr::memchr_iter(b'\n', text.as_bytes()).count()
+        + usize::from(!text.is_empty() && !text.ends_with('\n'))
 }
 pub struct Doc {
     /// Its own among all messages of the app, whatever its place in a chat.
@@ -375,6 +388,8 @@ pub struct Doc {
     pub(crate) spent: Option<Box<crate::ledger::Spent>>,
     pub height: f32,
     pub user: bool,
+    /// First real user message after continuing with quoted history.
+    pub(crate) continued: bool,
     /// Claude Code wrote it in the place of the user: what was said before it, summed up.
     pub recap: bool,
     /// What went with a message of the user.
@@ -421,8 +436,9 @@ impl Doc {
             input: None,
             attempt: None,
             spent: None,
-            height: 68. + m.text.lines().count().max(1) as f32 * 21.,
+            height: 68. + line_count(&m.text).max(1) as f32 * 21.,
             user: m.user,
+            continued: false,
             recap: m.user && huddlemux_core::chat::recap(&m.text),
             pictures: Vec::new(),
             unseen: m.pictures,
@@ -504,6 +520,8 @@ pub(crate) struct Quotes {
     title: String,
 }
 pub struct Tab {
+    pub(crate) context_pick: crate::suite::context::Selection,
+    pub(crate) suggestions: crate::permit::suggestions::Suggestions,
     pub ssh: Option<crate::ssh::Target>,
     pub response: Option<usize>,
     /// The last turn failed and the user has not seen it.
@@ -514,7 +532,12 @@ pub struct Tab {
     pub named: bool,
     pub cancelled: bool,
     pub model_query: String,
-    pub full_code: Option<(usize, usize)>,
+    pub agent_limit: Option<std::num::NonZeroU8>,
+    pub limit_input: String,
+    pub full_code: Option<(u64, usize)>,
+    pub(crate) block_find: crate::find::BlockFind,
+    /// Unloaded pages immediately preceding the keyed message, newest first.
+    pub(crate) skipped_pages: std::collections::HashMap<u64, Vec<u64>>,
     /// The lines of a turn, in the whole window.
     pub lines: Option<crate::touched::Lines>,
     /// The question before files are put back.
@@ -543,6 +566,8 @@ pub struct Tab {
     /// It goes out when the terminal is done (held.rs).
     pub(crate) held: Option<crate::held::Held>,
     pub carry: Option<huddlemux_core::handoff::Transfer>,
+    /// The visible transcript belongs to the chat, independently of the excerpts.
+    pub(crate) continuation: Option<crate::transfer::Continuation>,
     /// The quotes that went out with a message, until the assistant is known to have them.
     pub(crate) spent: Option<huddlemux_core::handoff::Transfer>,
     /// The quotes the user took out, until the next message is sent.
@@ -552,6 +577,7 @@ pub struct Tab {
     pub(crate) due: Option<crate::renewed::Due>,
     pub docs: Vec<Doc>,
     pub(crate) markdown_window: std::ops::Range<usize>,
+    pub(crate) preview_window: Option<(usize, usize, usize)>,
     pub(crate) heights: Heights,
     pub tools: Vec<Tool>,
     pub options: Settings,
@@ -624,6 +650,7 @@ pub struct Tab {
     pub(crate) book: crate::ledger::Book,
     /// Heights of dated user messages count their clock line ("Saatleri
     /// göster"); App::update keeps it in step with the setting.
+    pub(crate) compact: bool,
     clocks: bool,
     /// Old turns show only their last message ("Yanıt bitince daralt").
     folds: bool,
@@ -635,6 +662,8 @@ impl Tab {
             id,
             chat,
             title,
+            context_pick: Default::default(),
+            suggestions: Default::default(),
             limits_known: false,
             limits: vec![],
             ssh: None,
@@ -644,7 +673,11 @@ impl Tab {
             named: false,
             cancelled: false,
             model_query: String::new(),
+            agent_limit: None,
+            limit_input: String::new(),
             full_code: None,
+            block_find: Default::default(),
+            skipped_pages: Default::default(),
             lines: None,
             restore: None,
             draft: text_editor::Content::new(),
@@ -660,12 +693,14 @@ impl Tab {
             held: None,
             rounds: None,
             carry: None,
+            continuation: None,
             spent: None,
             laid_aside: None,
             origin: None,
             due: None,
             docs: Vec::new(),
             markdown_window: 0..0,
+            preview_window: None,
             heights: Heights::default(),
             tools: Vec::new(),
             options: Default::default(),
@@ -717,6 +752,7 @@ impl Tab {
             composer_bounds: iced::Rectangle::default(),
             tokens_synced: false,
             book: Default::default(),
+            compact: false,
             clocks: true,
             folds: true,
         }
@@ -756,7 +792,12 @@ impl Tab {
     pub fn visible(&self, viewport: f32) -> (usize, usize, f32, f32) {
         let anchor = if self.follow { 0. } else { self.scroll };
         let (range, above, below) = self.heights.window(anchor, viewport, true);
-        (range.start, range.end, above, below)
+        (
+            range.start.min(self.docs.len()),
+            range.end.min(self.docs.len()),
+            above,
+            below,
+        )
     }
     /// Brings docs[i] to the top of the view. The heights decide what is drawn
     /// there, so they come first.
@@ -883,6 +924,10 @@ impl Tab {
                 use huddlemux_core::stream::Steering;
                 let f = &mut self.followups;
                 f.can_steer = status != Steering::Unconfirmed;
+                f.can_steer_images = f.can_steer
+                    && self.ssh.is_none()
+                    && self.chat.connection == huddlemux_core::connection::Connection::Codex
+                    && self.sees != Some(false);
                 if status == Steering::Accepted {
                     if let Some(text) = f.direction.take() {
                         self.steered(text)
@@ -935,8 +980,21 @@ impl Tab {
                     }
                 }
                 Event::Tool(tool) => {
+                    let failed = matches!(tool.status.as_str(), "failed" | "Hata")
+                        || tool.exit.is_some_and(|code| code != 0);
+                    let state = failed.then(|| {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        (&self.git.status, &self.git.files, &self.git.patch).hash(&mut hash);
+                        hash.finish()
+                    });
                     if let Some(a) = self.attempt() {
-                        a.step(&tool)
+                        a.step(&tool);
+                        if let Some(state) = state
+                            && let Some(step) = a.find(&tool.id)
+                        {
+                            step.file_state = state;
+                        }
                     }
                     if let Some(t) = self.tools.iter_mut().find(|t| t.id == tool.id) {
                         if !tool.name.is_empty() {
@@ -978,7 +1036,7 @@ impl Tab {
                     self.options = *opts;
                     self.sees = Some(can.pictures)
                 }
-                Event::History(user, text) => self.delta(&text, user),
+                Event::History(user, text) => self.replay(user, &text),
                 Event::Commands(list) => self.commands = list,
                 Event::Plan(items) => {
                     if let Some(d) = self.reply() {
@@ -1028,6 +1086,8 @@ impl Tab {
             // `receive` has taken it, whichever turn it belongs to.
             Output::Touched(_) | Output::Speaks => {}
             Output::Done(chat, result) => {
+                let same_session =
+                    chat.id.is_some() && self.interrupt_session() == chat.id.as_deref();
                 self.followups.finish_steering();
                 if let Some(why) = self.unsure() {
                     self.followups.halt();
@@ -1059,7 +1119,17 @@ impl Tab {
                             a.refusal = Some(std::mem::take(&mut self.notice))
                         }
                         a.held = !self.follow;
-                        if a.status != Phase::Complete {
+                        // A stop request is not a receipt. Only this turn's
+                        // terminal event in the same session may start the head.
+                        let restart = self.cancelled
+                            && a.status == Phase::Stopped
+                            && !self.followups.queue.paused
+                            && self
+                                .followups
+                                .interrupt
+                                .is_some_and(|(turn, _)| turn == self.turn)
+                            && same_session;
+                        if a.status != Phase::Complete && !restart {
                             self.followups.halt()
                         } else {
                             self.followups.ready = true
@@ -1086,7 +1156,14 @@ impl Tab {
                 self.chat.thinking = detail;
                 // A chat without a name begins anew with the next message.
                 let lost = (result.is_err() || self.cancelled) && self.chat.id.is_none();
-                self.carry = self.spent.take().filter(|_| lost).or(self.carry.take());
+                if let Some(sent) = self.spent.take() {
+                    if lost {
+                        self.carry = Some(sent);
+                    } else if let Some(previous) = &mut self.continuation {
+                        previous.shared =
+                            sent.excerpts.into_iter().filter(|e| e.selected).collect();
+                    }
+                }
             }
         }
         self.send_next_direction();
@@ -1234,6 +1311,7 @@ pub struct App {
     /// Chats that were put away are unfolded.
     pub shelf: bool,
     pub toast: Option<Toast>,
+    pub(crate) waiting_toasts: std::collections::VecDeque<Toast>,
     /// Quotas that were said to be low.
     pub(crate) low: crate::usage::Told,
     pub copied: Option<(Copied, Instant)>,
@@ -1246,6 +1324,7 @@ pub struct App {
     pub focused: bool,
     pub alerts: crate::alert::Alerts,
     pub scanning: bool,
+    scan_pending: Option<bool>,
     pub(crate) scanned: Instant,
     /// What was said about the limits of spending.
     pub(crate) capped: crate::cap::Told,
@@ -1376,6 +1455,7 @@ impl App {
             pair: Default::default(),
             shelf: false,
             toast: None,
+            waiting_toasts: Default::default(),
             low: Default::default(),
             copied: None,
             marked: None,
@@ -1385,6 +1465,7 @@ impl App {
             focused: true,
             alerts: Default::default(),
             scanning: true,
+            scan_pending: None,
             scanned: Instant::now(),
             capped: Default::default(),
             live: Default::default(),
@@ -1453,6 +1534,10 @@ impl App {
             self.scanning = false;
             return Task::none();
         }
+        if self.scanning && self.epoch > 0 {
+            self.scan_pending = Some(full || self.scan_pending.unwrap_or(false));
+            return Task::none();
+        }
         self.epoch += 1;
         let n = self.epoch;
         self.scanning = true;
@@ -1484,7 +1569,7 @@ impl App {
             || t.restore.is_some()
             || t.listing
             || t.pasted.is_some()
-            || t.aides.open.is_some();
+            || t.aides.open.is_some() && self.aide_dock().is_none();
         let own = self.apart.setup.is_some() || self.saved.open.is_some();
         let own = own || self.onward_open() || self.labels.is_some() || self.rounds.is_some();
         let own = own || self.timed.open.is_some() || self.extra.card.is_some();
@@ -1642,10 +1727,7 @@ impl App {
         let bus = self.bus.clone();
         let records = self.records.clone();
         let cat = self.library.catalog.clone();
-        let subagent_limit = self
-            .prefs
-            .agent_limits
-            .get(self.current().chat.connection, false);
+        let subagent_limit = self.agent_limit();
         let t = self.tab();
         if t.busy || t.loading || t.transfer.is_some() || t.approval.is_some() {
             return Task::none();
@@ -1668,7 +1750,7 @@ impl App {
         let outbound = match (&cmd, &t.carry) {
             (Command::Send(message), Some(ctx)) => {
                 let text = &message.text;
-                if text.len() + ctx.prefix.len() > ctx.limit {
+                if text.len() + ctx.prefix.len() > ctx.available(message.pictures.len()) {
                     t.error="Mesaj ve seçilen geçmiş aktarım sınırını aştı. Mesajı kısalt veya geçmişi kaldır.".into();
                     return Task::none();
                 }
@@ -1760,7 +1842,9 @@ impl App {
         let end = if reset { None } else { t.end };
         if reset {
             let waited = t.waits_with();
+            t.continuation = None;
             t.docs.clear();
+            t.skipped_pages.clear();
             t.heights.clear();
             t.log = None;
             t.wait_ends(waited);
@@ -2076,6 +2160,12 @@ impl App {
         }
         match cmd {
             "/prompts" => self.update(crate::shelf::Act::Open.into()),
+            "/guide" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Guide)),
+            "/health" => self.guide_page(crate::suite::guide::Page::Health),
+            "/layout" => self.guide_page(crate::suite::guide::Page::Layout),
+            "/recovery" => self.guide_page(crate::suite::guide::Page::Recovery),
+            "/whatsnew" => self.guide_page(crate::suite::guide::Page::News),
+            "/simple" | "/expert" => self.guide_mode(cmd == "/simple"),
             "/new" => self.update(Msg::New(self.current().chat.connection)),
             "/connect" => self.update(Msg::Menu(Menu::Providers)),
             "/api" | "/sub" | "/acp" => match Connection::slash(cmd, arg) {
@@ -2265,7 +2355,7 @@ impl App {
     fn unfolds(&self, msg: &Msg) -> bool {
         match msg {
             Msg::Step(..) | Msg::WholeStep(..) | Msg::Group(..) | Msg::Expand(..) => true,
-            Msg::Details(_) | Msg::WholePlan(_) | Msg::Unfold(_) => true,
+            Msg::Details(_) | Msg::WholePlan(_) | Msg::Unfold(_) | Msg::DiffLines(..) => true,
             Msg::Proposal(crate::story::proposal::Act::Fold(_)) => true,
             // The task panel shows the same agents beside the list.
             Msg::AgentList(1..) | Msg::AgentChoice(..) => !self.tasks,
@@ -2287,6 +2377,7 @@ impl App {
             let had_badge = self.current().fresh || self.current().unread;
             let task = self.apply(msg);
             self.raw_editors();
+            let task = Task::batch([task, self.tab().update_previews()]);
             if had_badge && remaining <= NEAR_END && self.focused && self.page == Page::Chat {
                 (self.tab().fresh, self.tab().unread) = (false, false);
                 self.arrange();
@@ -2301,6 +2392,18 @@ impl App {
         let name = self.leave_name(&msg);
         let before = self.keep_watch(&msg);
         let task = Task::batch([name, self.apply(msg)]);
+        self.restore_panel_layout();
+        if !matches!(
+            self.extra.card,
+            Some(crate::extra::Card::Suite(crate::suite::DialogKind::Backup))
+        ) {
+            let backup = &mut self.extra.suite.pro;
+            if !backup.backup_pass.is_empty() || backup.backup_preview.is_some() {
+                backup.backup_pass.clear();
+                backup.backup_preview = None;
+                backup.backup_revision = backup.backup_revision.wrapping_add(1);
+            }
+        }
         // New tabs and a changed setting: estimates follow the clock line, and
         // old turns fold like the ones that end in this window.
         // Nobody sees a request behind something else, so no key and no press answers it.
@@ -2309,6 +2412,12 @@ impl App {
         let shown = self.page == Page::Chat && !covered;
         let command = self.drafted() != Line::Message;
         for (i, t) in self.tabs.iter_mut().enumerate() {
+            if let Some((key, _)) = t.full_code
+                && !t.docs.iter().any(|d| d.key == key)
+            {
+                t.full_code = None;
+            }
+            t.density(self.prefs.compact);
             t.show_clocks(self.prefs.clock);
             t.fold(self.prefs.collapse && self.prefs.show_summary(t.chat.connection));
             t.follow_card(shown && i == self.active, command)
@@ -2343,7 +2452,7 @@ impl App {
         ]);
         self.raw_editors();
         self.read_answer();
-        let task = Task::batch([task, self.read_finds()]);
+        let task = Task::batch([task, self.read_finds(), self.tab().update_previews()]);
         self.stay_awake();
         let task = if self.closing {
             task
@@ -2356,6 +2465,7 @@ impl App {
                 self.tell(),
                 self.tell_low(),
                 self.watch_cap(),
+                self.cache_size_follow(),
                 self.seat(),
                 self.keep_up(before),
             ])
@@ -2567,7 +2677,11 @@ impl App {
                 self.right = false;
                 self.tab().chat.thinking = p.detail;
                 self.prefs = p;
-                self.prefs.tab = crate::panel::Tab::Details;
+                if let Some(layout) = self.prefs.layout {
+                    self.workspace_layout(layout);
+                } else {
+                    self.prefs.tab = crate::panel::Tab::Details;
+                }
                 self.stand();
                 self.homes_kept();
                 let auto_check = if self.prefs.auto_update && !cfg!(test) {
@@ -2689,7 +2803,26 @@ impl App {
             Msg::Queue(_) if self.waits_for_files(&msg) => return Task::none(),
             Msg::Queue(action) => return self.queue_action(action),
             Msg::Switch(c) => return self.switch_provider(c),
-            Msg::Relieve(c, input) => return self.relieve(c, None, input),
+            Msg::Relieve(c, input) => {
+                let t = self.current();
+                // A quota can change between drawing and pressing the button.
+                if (t.ssh.is_some() && self.stand_in() != Some(c))
+                    || (t.ssh.is_none()
+                        && self.alternative_quota(c, huddlemux_core::time::now()) == Some(false))
+                {
+                    return Task::none();
+                }
+                if t.due.is_some() && t.followups.saved_rows().is_empty() {
+                    return self.relieve(c, None, input);
+                }
+                if t.docs
+                    .last()
+                    .and_then(|d| d.attempt.as_ref())
+                    .is_some_and(|a| a.input == input)
+                {
+                    return self.continue_with(c);
+                }
+            }
             Msg::Transfer(id, act) => return self.transfer_act(id, act),
             Msg::Branch(act) => return self.branch_act(act),
             Msg::RemoveContext => {
@@ -2698,8 +2831,12 @@ impl App {
                 let Some(carry) = t.carry.take() else {
                     return Task::none();
                 };
-                let docs: Vec<_> = t.docs.drain(..carry.count.min(t.docs.len())).collect();
-                let title = std::mem::replace(&mut t.title, "Yeni sohbet".into());
+                let (docs, title) = if t.continuation.is_some() {
+                    (Vec::new(), t.title.clone())
+                } else {
+                    let docs = t.docs.drain(..carry.count.min(t.docs.len())).collect();
+                    (docs, std::mem::replace(&mut t.title, "Yeni sohbet".into()))
+                };
                 let words = format!("{} alıntı çıkarıldı.", carry.count);
                 t.laid_aside = Some(Quotes { carry, docs, title });
                 t.reflow();
@@ -2758,7 +2895,10 @@ impl App {
             }
             // Only a visible composer can accept a "/" or "@" suggestion.
             Msg::NextFocus(false)
-                if !self.sheet() && self.menu.is_none() && self.chosen().is_some() =>
+                if !self.settings_open()
+                    && !self.sheet()
+                    && self.menu.is_none()
+                    && self.chosen().is_some() =>
             {
                 return self.update(Msg::Send);
             }
@@ -2768,7 +2908,11 @@ impl App {
                 } else {
                     operation::focus_next()
                 };
-                return if self.extra.card.is_some() {
+                return if self.settings_open()
+                    || self.extra.card.is_some()
+                    || self.popup.is_some()
+                    || self.projects
+                {
                     step.chain(crate::fade::show_focus())
                 } else {
                     step
@@ -2784,6 +2928,16 @@ impl App {
                 return self.activate();
             }
             Msg::Escape if self.bar_shuts() => return focus(),
+            Msg::Escape
+                if self.page == Page::Chat
+                    && self.popup.is_none()
+                    && self.menu.is_none()
+                    && !self.sheet()
+                    && !self.chat_covered()
+                    && self.dismiss_suggestion() =>
+            {
+                return focus();
+            }
             Msg::Escape => {
                 if self.labels.take().is_some()
                     || self.rounds.take().is_some()
@@ -2948,6 +3102,7 @@ impl App {
             }
             Msg::Indexed(n, r) if n == self.epoch => {
                 self.scanning = false;
+                let again = self.scan_pending.take().map(|full| self.scan(full));
                 match r {
                     Ok(lib) => {
                         let lively = lib.lively.clone();
@@ -2955,6 +3110,7 @@ impl App {
                         self.settle_levels();
                         let heard = self.hear_logs(lively);
                         let mut updates = vec![heard, self.look_for_homes(), self.ask_quotas()];
+                        updates.extend(again);
                         for t in &mut self.tabs {
                             if !std::mem::take(&mut t.reload_after_share)
                                 || t.busy
@@ -2978,6 +3134,9 @@ impl App {
                         return Task::batch(updates);
                     }
                     Err(e) => {
+                        if let Some(retry) = again {
+                            return retry;
+                        }
                         let again = Toast::error(e).action("Yeniden dene", Msg::Refresh);
                         return self.toast(again);
                     }
@@ -3002,7 +3161,10 @@ impl App {
             Msg::Noted(click) => return self.note_used(click),
             Msg::SampleNote => self.sample_note(),
             Msg::Say(toast) => return self.toast(toast),
-            Msg::Seen => self.toast = None,
+            Msg::Seen => self.dismiss_toast(),
+            Msg::ToastFocus(held) => self.focus_toast(held),
+            Msg::ToastAction => return self.toast_action(),
+            Msg::NextToast => self.next_toast(),
             Msg::HoldToast(held) => self.hold_toast(held),
             Msg::ToastTime => self.expire_toast(Instant::now()),
             Msg::Only(dir) => return self.only(dir),
@@ -3042,7 +3204,23 @@ impl App {
                 self.menu = None;
                 self.projects = !self.projects;
             }
-            Msg::FullCode(item) => self.tab().full_code = item,
+            Msg::FullCode(item) => return self.open_block(item),
+            Msg::LimitInput(q) => {
+                if self.menu == Some(Menu::CustomLimit)
+                    && q.len() <= 3
+                    && q.chars().all(|c| c.is_ascii_digit())
+                {
+                    self.tab().limit_input = q;
+                }
+            }
+            Msg::AgentLimit(limit) => {
+                if self.can_limit_agents() {
+                    self.tab().agent_limit = limit;
+                }
+                self.menu = None;
+                self.cursor = None;
+                return focus();
+            }
             Msg::QueryModel(q) => {
                 self.cursor = None;
                 self.tab().model_query = q;
@@ -3104,6 +3282,15 @@ impl App {
                 let detail = self.prefs.detail;
                 if let Some(s) = self.tab().turn(id).and_then(|a| a.find(&key)) {
                     s.open = Some(!s.shown(detail))
+                }
+            }
+            Msg::DiffLines(id, step, path, count) => {
+                if let Some(s) = self.tab().turn(id).and_then(|a| a.find(&step)) {
+                    if count == 0 {
+                        s.diff_lines.remove(&path);
+                    } else {
+                        s.diff_lines.insert(path, count);
+                    }
                 }
             }
             Msg::WholeStep(id, key) => {
@@ -3219,6 +3406,9 @@ impl App {
                     return Task::none();
                 }
                 if t.runs_there() {
+                    if self.suite_check_secrets(crate::suite::SendRoute::Hold) {
+                        return Task::none();
+                    }
                     return self.hold();
                 }
                 if t.busy {
@@ -3228,11 +3418,11 @@ impl App {
                     self.tab().error = "Mesaj sınırı 96 KiB.".into();
                     return Task::none();
                 }
+                if self.suite_check_secrets(crate::suite::SendRoute::Send) {
+                    return Task::none();
+                }
                 if let Some(task) = self.copy_first() {
                     return task;
-                }
-                if self.suite_check_secrets(&text) {
-                    return Task::none();
                 }
                 let cp = self.suite_before_send(&text);
                 return Task::batch([cp, self.send_written()]);
@@ -3332,6 +3522,10 @@ impl App {
                     }
                 }
             }
+            Msg::Suggestion(key, act) => {
+                self.suggestion_act(key, act);
+                return focus();
+            }
             Msg::Permit(key, act) => return self.permit_act(key, act),
             Msg::History => return self.load(false),
             Msg::Loaded(id, seq, r) => {
@@ -3425,6 +3619,10 @@ impl App {
                 self.show_chat();
                 self.mention = None;
                 self.menu = if self.menu == Some(m) { None } else { Some(m) };
+                if self.menu == Some(Menu::CustomLimit) {
+                    self.tab().limit_input.clear();
+                    return crate::layer::take("custom-agent-limit");
+                }
                 if matches!(self.menu, Some(Menu::Model | Menu::Effort)) {
                     self.refresh_catalog();
                 }
@@ -3971,6 +4169,23 @@ mod tests {
         let (mut a, _) = App::new();
         a.tab().chat.cwd = PathBuf::from("/proje");
         a
+    }
+    #[test]
+    fn concurrent_archive_refreshes_coalesce_and_preserve_full_request() {
+        let mut a = app();
+        let _ = a.scan(false);
+        let epoch = a.epoch;
+        for i in 0..20 {
+            let _ = a.scan(i == 7);
+        }
+        assert_eq!(a.epoch, epoch);
+        assert_eq!(a.scan_pending, Some(true));
+        let _ = a.update(Msg::Indexed(epoch, Err("offline".into())));
+        assert!(a.scanning);
+        assert_eq!(a.epoch, epoch + 1);
+        assert_eq!(a.scan_pending, None);
+        let _ = a.update(Msg::Indexed(epoch + 1, Err("offline".into())));
+        assert!(!a.scanning);
     }
     #[test]
     fn only_long_idle_recoverable_workers_are_released() {

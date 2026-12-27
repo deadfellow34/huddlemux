@@ -155,13 +155,23 @@ impl App {
     }
     /// What is left of the quota that a chat uses.
     pub(crate) fn rights_of(&self, t: &Tab) -> Vec<huddlemux_core::indicators::Indicator> {
+        let cards = self.quota_cards_of(t);
+        huddlemux_core::indicators::rights_for(
+            t.chat.connection,
+            &cards,
+            &t.state.model,
+            time::now(),
+        )
+    }
+
+    fn quota_cards_of(&self, t: &Tab) -> Vec<Card> {
         let conn = t.chat.connection;
         let cleared = t.limits_known
             && t.limits.is_empty()
             && t.ssh
                 .as_ref()
                 .is_none_or(|s| s.lost || !s.terminal.is_empty());
-        let cards = if cleared {
+        if cleared {
             Vec::new()
         } else {
             let local = t.chat.native.is_none() && t.ssh.is_none();
@@ -179,7 +189,6 @@ impl App {
                 if local { t.chat.quota.as_ref() } else { None },
                 &sources,
             )
-        };
-        huddlemux_core::indicators::rights_for(conn, &cards, &t.state.model, time::now())
+        }
     }
 }

@@ -30,6 +30,16 @@ fn read(row: &str) -> Value<'_> {
     json::parse(row.as_bytes()).unwrap()
 }
 
+#[test]
+fn an_abort_is_a_status_and_never_an_assistant_message() {
+    for steps in [Steps::Names, Steps::Short, Steps::Full] {
+        let wire = encode(&entry(Part::Stopped), Some(steps));
+        let row = read(&wire);
+        assert!(row["stopped"].yes());
+        assert!(row["text"].text().is_empty());
+    }
+}
+
 fn whole(tool: &Tool) -> String {
     step(tool, Steps::Full.room())
 }

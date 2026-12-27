@@ -76,6 +76,16 @@ impl App {
         ];
         let beside = [
             Some(setting(
+                "Belirgin kaydırma çubukları",
+                "Kaydırma çubuklarının kalınlığını ve kontrastını artırır.",
+                switch(
+                    p.bold_scrollbars,
+                    Set::BoldScrollbars(!p.bold_scrollbars).into(),
+                    c,
+                ),
+                c,
+            )),
+            Some(setting(
                 "Saatleri göster",
                 "Mesaj saatleri, gün ayraçları ve yanıt süresi.",
                 switch(p.clock, Set::Clock(!p.clock).into(), c),

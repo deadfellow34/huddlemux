@@ -188,8 +188,87 @@ fn a_paragraph_or_a_code_block_is_never_torn_apart() {
         ("", "Yeni", None),
     ] {
         let at = cut.map(str::len);
-        assert_eq!(seam(open, chunk), at, "{open:?} {chunk:?}");
+        let mut boundary = Boundary::default();
+        assert_eq!(
+            boundary.find(&format!("{open}{chunk}"), open.len()),
+            at,
+            "{open:?} {chunk:?}"
+        );
     }
+}
+
+#[test]
+fn indentation_delivered_before_the_first_word_stays_in_the_answer() {
+    let mut d = Doc::new(false, String::new());
+    d.append("    ");
+    d.append("örnek\n");
+    assert_eq!(d.pieces[0].source(&d.raw), d.raw);
+    let cold = Doc::new(false, d.raw.clone());
+    assert_eq!(d.code(0), cold.code(0));
+}
+
+#[test]
+fn indentation_after_a_step_stays_with_the_next_answer_across_chunks() {
+    let answer = "    let x = 1;";
+    let cold = Doc::new(false, answer.into());
+    let delta = format!("\n\n{answer}");
+    for split in 0..=delta.len() {
+        let mut a = app(Connection::Claude);
+        text(&mut a, "Önce");
+        step(&mut a, "1", "Read", "");
+        text(&mut a, &delta[..split]);
+        let d = doc(&a);
+        if delta[..split].trim().is_empty() {
+            assert_eq!(d.pieces.len(), 1);
+        }
+        let _ = d.pieces[0].items(&d.raw);
+        text(&mut a, &delta[split..]);
+        let d = doc(&a);
+        assert_eq!(d.pieces.len(), 2);
+        assert_eq!(d.pieces[0].source(&d.raw), "Önce\n\n", "split {split}");
+        assert_eq!(d.pieces[1].source(&d.raw), answer, "split {split}");
+        assert_eq!(d.code(first_block(1)), cold.code(0), "split {split}");
+    }
+}
+
+#[test]
+fn after_a_step_split_fences_and_delayed_text_keep_their_order() {
+    let mut d = Doc::new(false, "Önce\n\n``".into());
+    d.remark("Ara");
+    for chunk in ["`rust\n", "let a = 1;\n", "\n", "``", "`\n", "\n  "] {
+        d.append(chunk);
+        assert_eq!(d.pieces.len(), 2);
+    }
+    d.append("Sonra");
+    assert_eq!(d.pieces.len(), 3);
+    assert_eq!(d.said(false), "Sonra");
+    assert_eq!(d.code(0), Some((Some("rust"), "let a = 1;\n\n")));
+    assert_eq!(
+        d.pieces[0].source(&d.raw).to_owned() + d.pieces[2].source(&d.raw),
+        d.raw
+    );
+}
+
+#[test]
+fn streaming_code_lookup_rechecks_incomplete_fences_and_nested_blocks() {
+    let mut d = Doc::new(false, "Önce.\n\n".repeat(50));
+    let parts = [
+        "``",
+        "`rust\n",
+        "42\n```\n\n",
+        "> ```sh\n> ls\n> ```\n\n",
+        "- ```\n  x\n  ```",
+    ];
+    for part in parts {
+        d.append(part);
+        for n in 0..4 {
+            let expected = crate::prose::block(d.pieces[0].items(&d.raw), n);
+            assert_eq!(d.code(n), expected);
+        }
+    }
+    assert_eq!(d.code(0), Some((Some("rust"), "42\n")));
+    assert_eq!(d.code(1), Some((Some("sh"), "ls\n")));
+    assert_eq!(d.code(2), Some((None, "x\n")));
 }
 
 #[test]

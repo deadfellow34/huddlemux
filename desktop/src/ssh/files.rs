@@ -9,8 +9,8 @@ use huddlemux_core::{
 };
 use std::{
     fs::{self, File},
-    io::Read,
-    path::{Path, PathBuf},
+    io::{Read, Seek},
+    path::Path,
     sync::atomic::{AtomicBool, AtomicU64},
     time::Duration,
 };
@@ -56,7 +56,8 @@ pub(crate) fn open(path: &Path) -> Result<Picture, String> {
         ));
     }
     let path = std::path::absolute(path).map_err(|_| lost(path))?;
-    Ok(Picture::kept(path))
+    let meta = fs::metadata(&path).map_err(|_| lost(&path))?;
+    Ok(Picture::document(path, &meta))
 }
 fn size(path: &Path) -> Result<u64, String> {
     let about = fs::metadata(path).map_err(|_| lost(path))?;
@@ -75,6 +76,23 @@ pub(super) struct Way {
     pub stop: AtomicBool,
     pub done: AtomicU64,
     pub all: AtomicU64,
+}
+/// Dropping the active turn or losing the connection also stops its upload.
+#[derive(Default)]
+pub(crate) struct LiveUpload(Arc<Way>);
+impl LiveUpload {
+    pub(super) fn way(&self) -> Arc<Way> {
+        self.0.clone()
+    }
+    pub(crate) fn uploading(&self) -> bool {
+        let all = self.0.all.load(Ordering::Relaxed);
+        all == 0 || self.0.done.load(Ordering::Relaxed) < all
+    }
+}
+impl Drop for LiveUpload {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Release);
+    }
 }
 /// A message whose files are on their way.
 pub struct Bringing {
@@ -101,23 +119,52 @@ pub(super) fn next(piece: usize, took: Duration) -> usize {
     next.clamp(FIRST / 4, PIECE)
 }
 /// Brings the files over and returns what the other computer calls them.
-fn carry(pipe: &Pipe, root: &str, paths: &[PathBuf], way: &Way) -> Result<Vec<String>, String> {
+pub(super) fn carry(
+    pipe: &Pipe,
+    root: &str,
+    shots: &[crate::pictures::Shot],
+    way: &Way,
+    images_only: bool,
+) -> Result<Vec<String>, String> {
     let ask = |mut request: Value| {
         request["op"] = json!("file");
         request["project"] = json!(root);
         pipe.exchange(request).map(|(_, reply)| reply)
     };
     // One that is gone is told before the first one goes.
-    let files = paths.iter().map(|path| {
+    let mut images = Vec::new();
+    let files = shots.iter().map(|shot| {
+        let path = &shot.file.path;
         let size = size(path)?;
-        let file = File::open(path).map_err(|_| lost(path))?;
-        Ok((file, name(path), size))
+        let mut file = File::open(path).map_err(|_| lost(path))?;
+        shot.file
+            .verify_selection(&file.metadata().map_err(|_| lost(path))?)?;
+        if images_only {
+            images.push(Picture::inspect(path, &mut file)?);
+            file.rewind().map_err(|_| lost(path))?;
+            if file.metadata().map_err(|_| lost(path))?.len() != size {
+                return Err(lost(path));
+            }
+        }
+        Ok((file, name(path), size, &shot.file))
     });
     let files = files.collect::<Result<Vec<_>, String>>()?;
+    huddlemux_core::picture::fit(&images)?;
     way.all
         .store(files.iter().map(|f| f.2).sum(), Ordering::Relaxed);
     let mut ids = Vec::new();
-    let mut bring = |(mut file, name, size): (File, String, u64)| {
+    let mut bring = |(mut file, name, size, picture): (File, String, u64, &Picture)| {
+        let check = |file: &File| {
+            let metadata = file.metadata().map_err(|_| lost(&picture.path))?;
+            if metadata.len() != size {
+                return Err(format!("{name} okunurken değişti."));
+            }
+            picture.verify_selection(&metadata)
+        };
+        check(&file)?;
+        if way.stop.load(Ordering::Acquire) {
+            return Err(String::new());
+        }
         let id = get(&ask(json!({"name":name,"size":size}))?, "file");
         if !safe_id(&id) {
             return Err("Uzak bilgisayar dosyayı almadı.".to_owned());
@@ -131,13 +178,14 @@ fn carry(pipe: &Pipe, root: &str, paths: &[PathBuf], way: &Way) -> Result<Vec<St
             let mut bytes = vec![0; piece.min((size - at) as usize)];
             let read = file.read_exact(&mut bytes);
             read.map_err(|_| format!("{name} okunurken değişti."))?;
+            check(&file)?;
             let since = Instant::now();
             ask(json!({"file":id,"at":at,"data":encode(&bytes)}))?;
             at += bytes.len() as u64;
             way.done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             piece = next(piece, since.elapsed())
         }
-        Ok(())
+        check(&file)
     };
     let brought = files.into_iter().try_for_each(&mut bring);
     match brought {
@@ -177,6 +225,9 @@ impl Target {
     }
 }
 impl Tab {
+    pub(crate) fn uploading_head(&self) -> bool {
+        self.ssh.as_ref().and_then(Target::uploading_row).is_some()
+    }
     fn bringing(&self) -> Option<&Bringing> {
         self.ssh.as_ref()?.bringing.as_ref()
     }
@@ -250,7 +301,7 @@ impl App {
             return Task::none();
         }
         let (pipe, root) = (link.pipe.clone(), link.root.clone());
-        let paths = crate::pictures::paths(&words.pictures);
+        let shots = words.pictures.clone();
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let way = Arc::new(Way::default());
         let bringing = Bringing {
@@ -268,7 +319,7 @@ impl App {
         t.notice.clear();
         t.ssh.as_mut().unwrap().bringing = Some(bringing);
         blocking(
-            move || carry(&pipe, &root, &paths, &way),
+            move || carry(&pipe, &root, &shots, &way, false),
             move |done| message(Ui::Brought(id, number, done)),
         )
     }
@@ -315,9 +366,19 @@ impl App {
             Ok(ids) => {
                 if let Some(far) = &mut self.tab().ssh {
                     far.files = ids;
-                    far.claim = b.queued.as_ref().map(|e| e.id);
+                    far.claim.clone_from(&b.queued);
                 }
-                self.dispatch(Command::Send(b.message.clone()), b.retry)
+                // A queue upload dispatches twice. The editor can already
+                // hold an unrelated draft by the time the files arrive.
+                let draft = b
+                    .queued
+                    .as_ref()
+                    .map(|_| std::mem::take(&mut self.tab().draft));
+                let task = self.dispatch(Command::Send(b.message.clone()), b.retry);
+                if let Some(draft) = draft {
+                    self.tab().draft = draft;
+                }
+                task
             }
             Err(why) => {
                 let stays = if b.queued.is_some() {

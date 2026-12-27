@@ -154,7 +154,7 @@ fn left_for(home: &Path, id: &str, before: &[String], now: i64) -> Option<Kept> 
         kept.chats.retain_mut(|e| {
             e.at = e.at.min(now);
             let of = e.space.as_ref().and_then(|s| s.split_once('#'));
-            of.is_some_and(|(of, _)| ids().any(|id| id == of)) && !e.words.is_empty()
+            of.is_some_and(|(of, _)| ids().any(|id| id == of)) && e.has_saved_content()
         });
         kept
     });
@@ -325,9 +325,16 @@ impl Store {
         let lock = std::mem::replace(&mut self._lock, lock);
         self.taken.push((file, lock));
         let mut chats = kept.map_or_else(Vec::new, |kept| kept.chats);
-        chats.retain(|e| !e.words.is_empty());
+        chats.retain(Entry::has_saved_content);
         settle(&mut chats, id);
         chats
+    }
+    /// A superseded snapshot cannot authorize removing a remote queue.
+    pub(super) fn checkpoint(&mut self, kept: &Kept, ticket: u64) -> Result<(), String> {
+        if self.ticket >= ticket {
+            return Err(super::UNSAVED.into());
+        }
+        self.write(kept, ticket)
     }
     /// Writes the file unless a later state was written already.
     pub fn write(&mut self, kept: &Kept, ticket: u64) -> Result<(), String> {
@@ -455,6 +462,7 @@ pub(super) mod tests {
                 space: None,
                 model: None,
                 effort: None,
+                agent_limit: None,
                 title: "Yeni sohbet".into(),
                 named: false,
                 place: None,

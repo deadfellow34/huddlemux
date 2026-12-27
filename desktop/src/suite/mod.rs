@@ -4,8 +4,10 @@
 mod acceptance;
 pub mod automation;
 pub mod conflicts;
+pub(crate) mod context;
 pub mod continuity;
 pub mod ghost;
+pub mod guide;
 pub mod history;
 pub mod inbox;
 pub mod intel_ui;
@@ -76,6 +78,7 @@ macro_rules! tool_kinds {
 }
 
 tool_kinds! {
+    Guide,
     Resources,
     Timeline,
     Ghost,
@@ -113,8 +116,38 @@ tool_kinds! {
     Intel,
 }
 
+struct PanelRequest {
+    key: u64,
+    tab: u64,
+    project: automation::Project,
+}
+
+impl App {
+    fn panel_request(&self) -> PanelRequest {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        PanelRequest {
+            key: NEXT.fetch_add(1, Ordering::Relaxed),
+            tab: self.current().id,
+            project: self.automation_project(self.current()),
+        }
+    }
+
+    fn panel_key(&self, request: &Option<PanelRequest>) -> Option<u64> {
+        let request = request.as_ref()?;
+        (request.tab == self.current().id
+            && request.project == self.automation_project(self.current()))
+        .then_some(request.key)
+    }
+}
+
 #[derive(Default)]
 pub struct Suite {
+    mcp_request: Option<PanelRequest>,
+    sym_request: Option<PanelRequest>,
+    fs_request: Option<PanelRequest>,
+    pub guide: guide::State,
+    pub(crate) active_layout: guide::Active,
     pub resources: resources::State,
     pub timeline: timeline::State,
     pub ghost: ghost::State,
@@ -181,6 +214,7 @@ pub struct Suite {
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    Guide(guide::Action),
     Resources(resources::Action),
     Timeline(timeline::Action),
     Ghost(ghost::Action),
@@ -212,7 +246,9 @@ pub enum Act {
     CustomRun(usize),
     CouncilPrompt(String),
     CouncilStart,
-    CouncilSynthesize,
+    CouncilSynthesize(u64, bool),
+    CouncilRetry(u64, usize),
+    CouncilStop(u64),
     // #3 Smart Quota Failover
     FailoverNow,
     // #2 Auto-Verify
@@ -220,9 +256,16 @@ pub enum Act {
     VerifyRetries(u8),
     VerifyToggle(bool),
     VerifyRunNow,
+    VerifyStop,
     VerifyDone(u64, Result<(bool, i32, String), String>),
     // #3 Sprint
     SprintStart,
+    SprintRead(
+        u64,
+        automation::Project,
+        bool,
+        Result<crate::stored::Both, String>,
+    ),
     SprintStop,
     // #4 GitHub + #7 CI + #8 PR Comments
     GithubRefresh,
@@ -289,13 +332,13 @@ pub enum Act {
     McpRefresh,
     McpName(String),
     McpTarget(String),
-    McpAdd,
-    McpToggleServer(String, bool),
-    McpToggleSkill(String, String, bool),
-    McpLoaded(Result<McpInventory, String>),
+    McpAdd(u64),
+    McpToggleServer(u64, String, bool),
+    McpToggleSkill(u64, String, String, bool),
+    McpLoaded(u64, Result<McpInventory, String>),
     // #13 Voice Dictation
     VoiceStart,
-    VoiceDone(Result<String, String>),
+    VoiceDone(u64, Result<String, String>),
     // #14 Outbound Webhooks
     HookEnabled(bool),
     HookKind(String),
@@ -321,34 +364,36 @@ pub enum Act {
     LogSendToChat,
     // #5 Single-Hunk Revert
     HunksRefresh,
-    HunksLoaded(Result<Vec<DiffHunk>, String>),
-    HunkRevert(usize),
-    HunkReverted(Result<Vec<DiffHunk>, String>),
+    HunksLoaded(u64, bool, Result<(String, Vec<DiffHunk>), String>),
+    HunkRevert(u64, usize),
+
     // #6 Secret Guard
     SecretRedactAndSend,
     SecretSendAnyway,
     SecretScanStaged,
     // #9 Symbols & #18 Web Docs
+    Context(u64, context::Action),
+    ContextDetails,
     CtxTab(u8),
     SymQuery(String),
     SymSearch,
-    SymLoaded(Result<Vec<SymbolHit>, String>),
-    SymInject(String, usize),
-    SymExtracted(Result<String, String>),
+    SymLoaded(u64, Result<Vec<SymbolHit>, String>),
+    SymInject(u64, String, usize),
+    SymExtracted(u64, Result<String, String>),
     WebUrl(String),
     WebFetch,
     WebLoaded(Result<String, String>),
     WebInject,
     // #10 SSH File Browser
     FsList(String),
-    FsListed(Result<Vec<FsEntry>, String>),
+    FsListed(u64, Result<Vec<FsEntry>, String>),
     FsRead(String),
-    FsReadDone(Result<String, String>),
+    FsReadDone(u64, String, Result<String, String>),
     FsWritePath(String),
     FsWriteBody(String),
     FsWrite,
     FsWritten(Result<(), String>),
-    FsInject,
+    FsInject(u64),
     // #11 Fleet
     FleetCmd(String),
     FleetRun,
@@ -383,7 +428,12 @@ pub enum Act {
     BackupPath(String),
     BackupExport,
     BackupImport,
+    BackupPreview(
+        u64,
+        Result<huddlemux_core::workspace_meta::RestorePlan, String>,
+    ),
     BackupDone(bool, Result<usize, String>),
+    BackupReport(Result<(usize, Vec<&'static str>), String>),
 }
 
 impl From<Act> for Msg {
@@ -401,6 +451,30 @@ pub(super) fn back_to_hub<'a>() -> El<'a> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SendRoute {
+    Send,
+    Hold,
+    Add,
+    Live,
+    Steer,
+    Into(u64),
+    Interrupt(Option<u64>),
+    Edit(u64),
+}
+
+#[derive(PartialEq)]
+pub(super) struct Submission {
+    tab: u64,
+    turn: u64,
+    connection: huddlemux_core::connection::Connection,
+    target: (String, Option<String>),
+    route: SendRoute,
+    prefix: String,
+    text: String,
+    files: Vec<crate::pictures::Shot>,
+}
+
 impl App {
     /// Returns `(project_dir, optional_ssh_space)` for starting new chats (Pipeline, Sprint, GitHub).
     pub(super) fn suite_target(&self) -> (String, Option<String>) {
@@ -408,28 +482,129 @@ impl App {
         (target.dir, target.space)
     }
 
-    /// #6 Secret Guard check run before `Msg::Send` (zero tokens, zero delay on clean messages).
-    /// Returns `true` if a secret was detected and the confirmation card was opened.
-    pub(crate) fn suite_check_secrets(&mut self, text: &str) -> bool {
-        if cfg!(test) {
+    fn secret_submission(&self, route: SendRoute) -> Option<Submission> {
+        let t = self.current();
+        let f = &t.followups;
+        let (text, files) = match route {
+            SendRoute::Into(id) | SendRoute::Interrupt(Some(id)) => {
+                let row = f.queue.rows().iter().find(|row| row.id == id)?;
+                (row.text.clone(), f.pictures(id).to_vec())
+            }
+            SendRoute::Edit(id) => {
+                let (editing, text) = f.edit_text()?;
+                if id != editing {
+                    return None;
+                }
+                (text, f.edit_pictures.clone())
+            }
+            _ => {
+                let written = t.written();
+                (written.text, written.pictures)
+            }
+        };
+        Some(Submission {
+            tab: t.id,
+            turn: t.turn,
+            connection: t.chat.connection,
+            target: self.suite_target(),
+            route,
+            prefix: t
+                .carry
+                .as_ref()
+                .filter(|_| matches!(route, SendRoute::Send | SendRoute::Hold))
+                .map(|carry| carry.prefix.clone())
+                .unwrap_or_default(),
+            text,
+            files,
+        })
+    }
+
+    pub(crate) fn suite_check_secrets(&mut self, route: SendRoute) -> bool {
+        let Some(candidate) = self.secret_submission(route) else {
+            return true;
+        };
+        let pro = &mut self.extra.suite.pro;
+        if pro.approved.take().as_ref() == Some(&candidate) {
             return false;
         }
-        if self.extra.suite.pro.secret_bypass_once {
-            self.extra.suite.pro.secret_bypass_once = false;
-            return false;
-        }
-        let findings = huddlemux_core::secrets::scan(text);
+        let findings = if candidate.prefix.is_empty() {
+            huddlemux_core::secrets::scan(&candidate.text)
+        } else {
+            huddlemux_core::secrets::scan(&format!("{}{}", candidate.prefix, candidate.text))
+        };
         if findings.is_empty() {
             return false;
         }
-        self.extra.suite.pro.secret_findings = findings;
-        self.extra.suite.pro.secret_pending_text = text.to_owned();
+        pro.secret_findings = findings;
+        pro.pending_send = Some(candidate);
         self.extra.card = Some(Card::Suite(DialogKind::Secrets));
         true
     }
 
-    /// Runs a JSON op either over the current SSH pipe (with `"project"` and `"v20"` check)
-    /// or locally via `local_fn`.
+    fn confirm_secret(&mut self, redact: bool) -> Task<Msg> {
+        use crate::follow::Action;
+        if !matches!(self.extra.card, Some(Card::Suite(DialogKind::Secrets))) {
+            return Task::none();
+        }
+        let Some(pending) = self.extra.suite.pro.pending_send.take() else {
+            return Task::none();
+        };
+        self.extra.suite.pro.secret_findings.clear();
+        self.extra.card = None;
+        let route = pending.route;
+        if self.secret_submission(route).as_ref() != Some(&pending)
+            || self.current().opening.pending()
+            || self.pastes()
+            || matches!(route, SendRoute::Hold) != self.current().runs_there()
+            || matches!(route, SendRoute::Send) && self.current().busy
+        {
+            self.tab().error = "Gönderim değişti. Yeniden dene.".into();
+            return Task::none();
+        }
+        let msg = match route {
+            SendRoute::Send | SendRoute::Hold => Msg::Send,
+            SendRoute::Add => Msg::Queue(Action::Add),
+            SendRoute::Live => Msg::Queue(Action::AddLive),
+            SendRoute::Steer => Msg::Queue(Action::Steer),
+            SendRoute::Into(id) => Msg::Queue(Action::Into(id)),
+            SendRoute::Edit(_) => Msg::Queue(Action::Save),
+            SendRoute::Interrupt(id) => {
+                Msg::Queue(Action::Interrupt(pending.tab, pending.turn, id))
+            }
+        };
+        if redact {
+            let safe = huddlemux_core::secrets::redact(&pending.text);
+            let content = iced::widget::text_editor::Content::with_text(&safe);
+            let t = self.tab();
+            match route {
+                SendRoute::Edit(id) => t.followups.editing = Some((id, content)),
+                SendRoute::Into(_) | SendRoute::Interrupt(Some(_)) => return Task::none(),
+                _ => {
+                    if !pending.prefix.is_empty()
+                        && let Some(carry) = &mut t.carry
+                    {
+                        for excerpt in carry.excerpts.iter_mut().filter(|e| e.selected) {
+                            excerpt.text = huddlemux_core::secrets::redact(&excerpt.text);
+                        }
+                        carry.rebuild();
+                    }
+                    // The redacted text already contains the quotes and pasted blocks.
+                    t.along = Default::default();
+                    t.noting = None;
+                    t.pasted = None;
+                    t.draft = content;
+                }
+            }
+        } else {
+            self.extra.suite.pro.approved = Some(pending);
+        }
+        // Only synchronous dispatch may consume the exact approval. An early return
+        // or deferred read must never authorize a later submission.
+        let task = self.update(msg);
+        self.extra.suite.pro.approved = None;
+        task
+    }
+
     pub(crate) fn suite_bridge<T: Send + 'static>(
         &self,
         req: Value,
@@ -477,6 +652,12 @@ impl App {
 
     pub(crate) fn suite_act(&mut self, act: Act) -> Task<Msg> {
         match act {
+            Act::Context(id, action) => self.context_action(id, action),
+            Act::ContextDetails => {
+                self.extra.card = None;
+                self.update(crate::details::Act::Open.into())
+            }
+            Act::Guide(event) => self.guide_act(event),
             Act::Flow(flow) => self.flow_act(flow),
             Act::Resources(event) => self.resources_act(event),
             Act::Timeline(event) => self.timeline_act(event),
@@ -501,6 +682,9 @@ impl App {
                 self.hub_top()
             }
             Act::Open(kind) => {
+                if self.extra.suite.pro.pending_send.take().is_some() {
+                    self.extra.suite.pro.secret_findings.clear();
+                }
                 self.prime_tools();
                 if !matches!(kind, DialogKind::Hub) {
                     let key = self.profile_key();
@@ -516,6 +700,14 @@ impl App {
                 self.close_popup();
                 self.extra.card = Some(Card::Suite(kind));
                 match kind {
+                    DialogKind::Backup => {
+                        let p = &mut self.extra.suite.pro;
+                        p.backup_preview = None;
+                        p.backup_pass.clear();
+                        p.backup_revision = p.backup_revision.wrapping_add(1);
+                        Task::none()
+                    }
+                    DialogKind::Guide => self.guide_home(),
                     DialogKind::Resources => self.resources_act(resources::Action::Open),
                     DialogKind::Timeline => self.timeline_act(timeline::Action::Open),
                     DialogKind::Ghost => self.ghost_act(ghost::Action::Open),
@@ -523,6 +715,10 @@ impl App {
                     DialogKind::Xray => self.xray_act(xray::Action::Open),
                     DialogKind::Release => self.release_act(release::Action::Open),
                     DialogKind::Map => self.map_act(map::Action::Open),
+                    DialogKind::Sprint => self.refresh_sprint(false),
+                    DialogKind::Pipeline if self.current().ssh.is_none() => {
+                        self.scan_programs(false)
+                    }
                     DialogKind::Conflicts => self.conflicts_act(conflicts::Action::Open),
                     DialogKind::Inbox => self.inbox_act(inbox::Action::Open),
                     DialogKind::History => self.history_act(history::Action::Open),
@@ -538,7 +734,13 @@ impl App {
                     DialogKind::Hunks => self.pro_act(Act::HunksRefresh),
                     DialogKind::Services => self.pro_act(Act::ServicesRefresh),
                     DialogKind::Files => self.pro_act(Act::FsList(String::new())),
-                    DialogKind::Context => self.pro_act(Act::SymSearch),
+                    DialogKind::Context => {
+                        self.extra.suite.sym_request = None;
+                        self.extra.suite.pro.sym_hits.clear();
+                        self.extra.suite.pro.ctx_tab = 2;
+                        self.tab().context_pick = Default::default();
+                        Task::none()
+                    }
                     DialogKind::Tags => {
                         self.ensure_tags_loaded();
                         Task::none()
@@ -577,9 +779,10 @@ impl App {
             Act::VerifyCmd(_)
             | Act::VerifyRetries(_)
             | Act::VerifyToggle(_)
+            | Act::VerifyStop
             | Act::VerifyRunNow
             | Act::VerifyDone(..) => self.verify_act(act),
-            Act::SprintStart | Act::SprintStop => self.sprint_act(act),
+            Act::SprintRead(..) | Act::SprintStart | Act::SprintStop => self.sprint_act(act),
             Act::GithubRefresh
             | Act::GithubLoaded(_)
             | Act::GithubSolve(..)
@@ -635,11 +838,11 @@ impl App {
             Act::McpRefresh
             | Act::McpName(_)
             | Act::McpTarget(_)
-            | Act::McpAdd
+            | Act::McpAdd(_)
             | Act::McpToggleServer(..)
             | Act::McpToggleSkill(..)
-            | Act::McpLoaded(_) => self.mcp_act(act),
-            Act::VoiceStart | Act::VoiceDone(_) => self.voice_act(act),
+            | Act::McpLoaded(..) => self.mcp_act(act),
+            Act::VoiceStart | Act::VoiceDone(..) => self.voice_act(act),
             Act::HookEnabled(_)
             | Act::HookKind(_)
             | Act::HookUrl(_)
@@ -665,6 +868,7 @@ impl App {
         match kind {
             DialogKind::Hub => self.hub_card(c),
             DialogKind::Resources => self.resources_card(c),
+            DialogKind::Guide => self.guide_card(c),
             DialogKind::Timeline => self.timeline_card(c),
             DialogKind::Ghost => self.ghost_card(c),
             DialogKind::Continuity => self.continuity_card(c),
@@ -878,6 +1082,12 @@ impl App {
             Category::Automation,
             "Otomasyon & Çoklu Ajan",
             &[
+                Tool(
+                    "info",
+                    guide::TITLE,
+                    "Başlangıç, düzenler, SSH, kurtarma ve yenilikler (/guide)",
+                    DialogKind::Guide,
+                ),
                 Tool(
                     "bell",
                     "Gelen kutusu",
@@ -1259,6 +1469,60 @@ mod tests {
         model::Tokens,
     };
     use iced::Size;
+
+    #[test]
+    fn voice_returns_to_its_tab_or_a_separate_unsent_draft() {
+        let mut a = App::new().0;
+        let id = a.current().id;
+        a.serial += 1;
+        a.tabs
+            .push(Tab::new(a.serial, a.current().chat.clone(), "Other".into()));
+        a.active = 1;
+        let _ = a.voice_act(Act::VoiceDone(id, Ok("spoken".into())));
+        assert_eq!(a.tabs[0].draft.text(), "spoken");
+        assert!(a.current().draft.is_empty());
+        a.tabs.remove(0);
+        a.active = 0;
+        let _ = a.voice_act(Act::VoiceDone(id, Ok("saved".into())));
+        assert_eq!(a.tabs[1].draft.text(), "saved");
+        assert!(a.current().draft.is_empty());
+    }
+
+    #[test]
+    fn stale_project_cannot_install_inventory_or_append_symbols() {
+        let mut a = App::new().0;
+        a.extra.card = Some(Card::Suite(DialogKind::Mcp));
+        let _ = a.mcp_act(Act::McpRefresh);
+        let key = a.extra.suite.mcp_request.as_ref().unwrap().key;
+        a.tab().chat.cwd.push("other");
+        let _ = a.mcp_act(Act::McpLoaded(key, Ok(Default::default())));
+        assert!(a.extra.suite.mcp_busy);
+        a.extra.card = Some(Card::Suite(DialogKind::Context));
+        let _ = a.pro_act(Act::SymSearch);
+        let key = a.extra.suite.sym_request.as_ref().unwrap().key;
+        a.tab().chat.cwd.push("another");
+        let _ = a.pro_act(Act::SymExtracted(key, Ok("secret".into())));
+        assert!(a.current().draft.is_empty());
+    }
+
+    #[test]
+    fn failed_and_out_of_order_file_reads_leave_no_preview_to_inject() {
+        let mut a = App::new().0;
+        a.extra.card = Some(Card::Suite(DialogKind::Files));
+        let _ = a.pro_act(Act::FsRead("a".into()));
+        let first = a.extra.suite.fs_request.as_ref().unwrap().key;
+        let loaded = Act::FsReadDone(first, "a".into(), Ok("a text".into()));
+        let _ = a.pro_act(loaded.clone());
+        assert_eq!(a.extra.suite.pro.fs_content, "a text");
+        let _ = a.pro_act(Act::FsRead("b".into()));
+        let next = a.extra.suite.fs_request.as_ref().unwrap().key;
+        let _ = a.pro_act(loaded);
+        let _ = a.pro_act(Act::FsReadDone(next, "b".into(), Err("failed".into())));
+        let _ = a.pro_act(Act::FsInject(next));
+        assert!(a.current().draft.is_empty());
+        assert!(a.extra.suite.pro.fs_open_path.is_empty());
+        assert!(a.extra.suite.pro.fs_content.is_empty());
+    }
 
     #[test]
     fn all_suite_slash_commands_open_and_render_cleanly() {

@@ -130,7 +130,7 @@ impl App {
         let Some(old) = self.extra.mini.take() else {
             return Task::none();
         };
-        let least = Some(crate::titlebar::least(crate::preferences::LEAST));
+        let least = Some(crate::preferences::minimum_size(self.prefs.zoomed()));
         window::oldest().and_then(move |id| {
             let place = old.place.filter(|_| !old.maximized);
             let place = place.map_or_else(Task::none, |at| window::move_to(id, at));

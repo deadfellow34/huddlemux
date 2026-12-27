@@ -44,6 +44,7 @@ impl App {
             id: id.into(),
             code: code.into(),
             at: Instant::now() - Duration::from_secs(ago),
+            proposed: Rights::default(),
             approved: None,
             kind: "iPhone",
         };

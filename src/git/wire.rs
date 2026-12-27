@@ -69,9 +69,12 @@ pub fn below(root: &Path, dir: &Path) -> Option<String> {
 impl View {
     /// `past` asks for the commits after so many newer ones.
     pub fn read(dir: &Path, past: Option<u32>) -> Result<Self> {
+        Self::filtered(dir, past, &log::Filter::default())
+    }
+    pub fn filtered(dir: &Path, past: Option<u32>, filters: &log::Filter) -> Result<Self> {
         let mut view = Self::whole(status::status(dir)?, dir);
         if let Some(skip) = past {
-            view.past = log::log(dir, skip, COMMITS + 1)?;
+            view.past = log::filtered(dir, skip, COMMITS + 1, filters)?;
             view.more = view.past.len() > COMMITS as usize;
             view.past.truncate(COMMITS as usize)
         }

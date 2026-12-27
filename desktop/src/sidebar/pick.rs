@@ -156,24 +156,29 @@ impl App {
         }
         let tabs = keys.iter().filter_map(|key| self.tab_of(key));
         let tabs: Vec<_> = tabs.map(|t| t.id).collect();
+        let before = keys
+            .iter()
+            .map(|key| (key.clone(), self.notes.archived_at(key)))
+            .collect();
+        let now = time::now();
         for key in &keys {
-            self.notes.put_away(key, Some(time::now()))
+            self.notes.put_away(key, Some(now))
         }
         self.arrange();
         let mut words = counted(keys.len(), "arşivlendi");
         if !busy.is_empty() {
             words.push_str(&format!(" İşi süren {} sohbet listede kaldı.", busy.len()))
         }
-        let undo = Act::BringAllBack(Arc::new(keys)).into();
+        let undo = Act::BringAllBack(Arc::new(before)).into();
         let toast = self.toast(Toast::new(words).action("Geri al", undo));
         let close = tabs.into_iter().map(|id| self.update(Msg::Close(id)));
         let close = Task::batch(close.collect::<Vec<_>>());
         Task::batch([close, toast, self.save_notes()])
     }
-    pub(super) fn bring_all_back(&mut self, keys: &[String]) -> Task<Msg> {
+    pub(super) fn bring_all_back(&mut self, before: &[(String, Option<i64>)]) -> Task<Msg> {
         self.toast = None;
-        for key in keys {
-            self.notes.put_away(key, None)
+        for (key, at) in before {
+            self.notes.put_away(key, *at)
         }
         self.arrange();
         Task::batch([focus(), self.save_notes()])

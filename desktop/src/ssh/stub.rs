@@ -318,6 +318,9 @@ impl App {
             } else {
                 vec![
                     "modes".into(),
+                    crate::transfer::QUEUE_HANDOFF.into(),
+                    huddlemux_core::remote::bridge::QUEUE_STEER.into(),
+                    huddlemux_core::remote::bridge::QUEUE_FILES.into(),
                     huddlemux_core::mode::AGENTS.into(),
                     huddlemux_core::jobs::shells::FEATURE.into(),
                     huddlemux_core::persona::FEATURE.into(),

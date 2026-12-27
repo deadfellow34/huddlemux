@@ -127,6 +127,33 @@ impl Files {
     }
     /// The files of a message that is about to go.
     pub fn take(&mut self, ids: &Value<'_>, text: &str) -> Result<Vec<PathBuf>, String> {
+        let paths = self.resolve(ids, text, false)?;
+        self.mark_used(ids);
+        Ok(paths)
+    }
+    /// A valid upload may still be rejected by the turn or queue. Keep
+    /// unused images eligible for cleanup when this connection closes.
+    pub(super) fn steer(
+        &mut self,
+        slot: &mut super::Slot,
+        root: &super::Root,
+        v: &Value<'_>,
+    ) -> Result<String, String> {
+        let mut forwarded = false;
+        let reply = slot.steer_request(root, v, &mut forwarded, |ids, text| {
+            self.resolve(ids, text, true)
+        });
+        if reply.is_ok() || forwarded {
+            self.mark_used(&v["files"]);
+        }
+        reply
+    }
+    fn resolve(
+        &self,
+        ids: &Value<'_>,
+        text: &str,
+        images_only: bool,
+    ) -> Result<Vec<PathBuf>, String> {
         let ids = ids.items();
         if ids.len() > MOST {
             return Err(BAD.into());
@@ -137,17 +164,22 @@ impl Files {
             paths.push(brought.ok_or(GONE)?.path.clone())
         }
         // The client hears it now. Later only the turn would fail.
-        let (pictures, _) = kinds(&paths, true);
+        let (pictures, others) = kinds(&paths, true);
+        if images_only && !others.is_empty() {
+            return Err(BAD.into());
+        }
         picture::fit(&pictures)?;
         if words(text, &paths).len() > LETTERS {
             return Err("Mesaj ve dosya adları sınırı aştı. Mesajı kısalt.".into());
         }
-        for id in ids {
+        Ok(paths)
+    }
+    fn mark_used(&mut self, ids: &Value<'_>) {
+        for id in ids.items() {
             if let Some(brought) = self.all.get_mut(id.text()) {
                 brought.used = true
             }
         }
-        Ok(paths)
     }
 }
 impl Brought {

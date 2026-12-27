@@ -313,6 +313,19 @@ impl Catalog {
             (Provider::Claude, true) => CLAUDE.map(|m| fixed(m, LEVELS, Some(1_000_000))).to_vec(),
         }
     }
+    /// Apply a configured default only to models that support it.
+    pub(crate) fn default_effort<'a>(&'a self, chat: &Chat, model: &'a Choice) -> &'a str {
+        let configured = if chat.connection.provider() == Provider::Codex {
+            &self.cx.1
+        } else {
+            &self.cl.1
+        };
+        if !chat.connection.api() && !configured.is_empty() && model.levels.contains(configured) {
+            configured
+        } else {
+            &model.default
+        }
+    }
     pub fn current(&self, chat: &Chat) -> Choice {
         if chat.connection.profile().is_some() {
             return Choice {
@@ -324,7 +337,7 @@ impl Catalog {
                 ..Choice::default()
             };
         }
-        let (name, effort) = if chat.connection.provider() == Provider::Codex {
+        let (name, _) = if chat.connection.provider() == Provider::Codex {
             &self.cx
         } else {
             &self.cl
@@ -340,9 +353,7 @@ impl Catalog {
             .into_iter()
             .find(|m| m.id == id)
             .unwrap_or_else(|| fixed(id, &unlisted(chat), None));
-        if !chat.connection.api() && !effort.is_empty() && model.levels.contains(effort) {
-            model.default = effort.clone();
-        }
+        model.default = self.default_effort(chat, &model).to_owned();
         if let Some(effort) = &chat.effort {
             let (level, ultra) = parts(effort);
             // Ultracode alone leaves the level as it is.

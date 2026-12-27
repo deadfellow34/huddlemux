@@ -18,6 +18,8 @@ use iced::{
     widget::{Column, button, column, container, mouse_area, opaque, row, space, stack, tooltip},
 };
 
+pub(crate) const MENU_LIST: &str = "popup-actions";
+
 pub fn tool<'a>(name: &str, hint: impl Into<String>, msg: Msg, c: Ink) -> El<'a> {
     toggle(name, hint, msg, false, c)
 }
@@ -150,7 +152,7 @@ pub fn card<'a>(content: impl Into<El<'a>>, width: f32, c: Ink) -> El<'a> {
 }
 impl App {
     pub fn pane_width(&self) -> f32 {
-        self.width - self.left_width() - self.right_width()
+        self.width - self.left_width() - self.right_width() - self.aide_dock().unwrap_or(0.)
     }
     pub fn chat_width(&self) -> f32 {
         let w = self.pane_width();
@@ -267,6 +269,10 @@ impl App {
             None => return stack![self.scrim(Msg::Escape, false), self.project_menu(c)].into(),
         }
         let x = left.unwrap_or(self.width - self.right_width() - width - 18.);
+        let list = crate::kit::scroll(items)
+            .id(MENU_LIST)
+            .height(iced::Length::Shrink);
+        let items = container(list).max_height((self.height - top - 24.).max(ROW));
         let panel = container(self.arrives(card(items, width, c), -6.)).padding(Padding {
             top,
             left: x,

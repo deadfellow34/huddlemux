@@ -213,3 +213,92 @@ fn a_real_log_is_added_up_in_time() {
         );
     }
 }
+
+#[test]
+fn resumed_codex_chat_counts_child_only_once_without_its_inherited_history() {
+    let logs = Logs::new();
+    let main = logs.0.join("sessions/2026/09/01/rollout-root.jsonl");
+    let (y, m, d) = crate::time::civil(crate::time::day(AT));
+    let folder = logs.0.join(format!("sessions/{y}/{m:02}/{d:02}"));
+    let child = folder.join("rollout-child.jsonl");
+    let mut chat = chat(Provider::Codex);
+    chat.id = Some("root".into());
+    logs.add(&main, &[
+        r#"{"type":"session_meta","payload":{"id":"root"}}"#.into(),
+        format!(r#"{{{},"type":"event_msg","payload":{{"type":"user_message","message":"hi"}}}}"#, at(0)),
+        format!(r#"{{{},"type":"token_usage_record","payload":{{"thread_id":"root","response_id":"parent-call","usage":{{"input_tokens":100}}}}}}"#, at(1)),
+    ]);
+    let mut books = Ledgers::default();
+    let first = books.read(&main, &chat, LONG).unwrap();
+    assert_eq!(first.stats.tokens.total, 100);
+    let header = r#"{"type":"session_meta","payload":{"id":"child","session_id":"root","thread_source":"subagent","subagent_history_start_ordinal":3}}"#;
+    let rows = [
+        header.to_owned(),
+        format!(
+            r#"{{{},"ordinal":1,"type":"response_item","payload":{{"type":"function_call","name":"inherited"}}}}"#,
+            at(1)
+        ),
+        format!(
+            r#"{{{},"ordinal":2,"type":"token_usage_record","payload":{{"response_id":"old","usage":{{"input_tokens":900}}}}}}"#,
+            at(1)
+        ),
+        format!(
+            r#"{{{},"ordinal":3,"type":"token_usage_record","payload":{{"response_id":"parent-call","usage":{{"input_tokens":100}}}}}}"#,
+            at(2)
+        ),
+        format!(
+            r#"{{{},"ordinal":4,"type":"token_usage_record","payload":{{"thread_id":"child","response_id":"child-call","usage":{{"input_tokens":40}}}}}}"#,
+            at(3)
+        ),
+        format!(
+            r#"{{{},"ordinal":5,"type":"response_item","payload":{{"type":"function_call","name":"test"}}}}"#,
+            at(4)
+        ),
+    ];
+    logs.add(&child, &rows);
+    logs.add(&folder.join("rollout-copy.jsonl"), &rows);
+    logs.add(&folder.join("rollout-other.jsonl"),&[
+        header.replace("child","other").replace("root","unrelated"),
+        format!(r#"{{{},"ordinal":8,"type":"token_usage_record","payload":{{"usage":{{"input_tokens":700}}}}}}"#, at(9)),
+    ]);
+    for mut books in [books, Ledgers::default()] {
+        let told = books.read(&main, &chat, LONG).unwrap();
+        assert!(told.whole);
+        assert_eq!(told.stats.tokens.total, 140);
+        assert_eq!(told.stats.sub, 40);
+        assert_eq!(told.agents, 1);
+        assert_eq!(told.tools, [("test".to_owned(), 1)]);
+        assert_eq!(told.turns[0].stats, told.stats);
+    }
+}
+
+#[test]
+fn reopening_a_historical_codex_turn_finds_children_across_midnight_and_later_activity() {
+    let _clock = crate::time::pin(|_| 0);
+    let logs = Logs::new();
+    let main = logs.0.join("sessions/2021/12/31/rollout-root.jsonl");
+    let mut chat = chat(Provider::Codex);
+    chat.id = Some("root".into());
+    logs.add(&main, &[
+        r#"{"type":"session_meta","payload":{"id":"root"}}"#.into(),
+        r#"{"timestamp":"2021-12-31T23:55:00Z","type":"event_msg","payload":{"type":"user_message","message":"work"}}"#.into(),
+        r#"{"timestamp":"2022-01-03T23:59:00Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent"}}"#.into(),
+    ]);
+    for day in ["01", "03", "04"] {
+        let path = logs
+            .0
+            .join(format!("sessions/2022/01/{day}/rollout-child-{day}.jsonl"));
+        logs.add(&path, &[
+            format!(r#"{{"type":"session_meta","payload":{{"id":"child-{day}","session_id":"root","thread_source":"subagent"}}}}"#),
+            format!(r#"{{"timestamp":"2022-01-{day}T00:01:00Z","type":"token_usage_record","payload":{{"thread_id":"child-{day}","response_id":"usage-{day}","usage":{{"input_tokens":10}}}}}}"#),
+        ]);
+    }
+    let mut books = Ledgers::default();
+    for _ in 0..2 {
+        let ledger = books.read(&main, &chat, LONG).unwrap();
+        assert!(ledger.whole);
+        assert_eq!(ledger.agents, 3);
+        assert_eq!(ledger.stats.sub, 30);
+        assert_eq!(ledger.turns[0].stats, ledger.stats);
+    }
+}

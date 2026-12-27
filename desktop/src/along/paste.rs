@@ -104,7 +104,7 @@ impl Paste {
 impl App {
     /// Whether a pasted text goes beside the words of this chat. A command and the
     /// answer to a question are one text, so there it goes into the box.
-    fn sets_aside(&self, tab: u64, text: &str) -> bool {
+    pub(crate) fn sets_aside(&self, tab: u64, text: &str) -> bool {
         let t = self.tabs.iter().find(|t| t.id == tab);
         let free = t.is_some_and(|t| !t.draft.text().trim_start().starts_with('/'));
         let asked = self.current().id == tab && self.asked().is_some();

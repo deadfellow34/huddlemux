@@ -210,9 +210,11 @@ fn hits(combo: &str, key: &Key, typed: &Key, m: Modifiers) -> bool {
         _ => false,
     };
     // A sign may need Shift, and on another key in every layout.
-    let sign = name.len() == 1 && !name.as_bytes()[0].is_ascii_alphabetic();
+    let sign = name.len() == 1 && name.as_bytes()[0].is_ascii_punctuation();
     let same = is(key, name) || sign && is(typed, name) || name == "+" && is(key, "=");
-    let held = if control {
+    let held = if cfg!(target_os = "macos") {
+        command == m.command() && control == m.control()
+    } else if control {
         m.control()
     } else {
         command == m.command()
@@ -235,10 +237,14 @@ pub fn pressed(own: &Own, key: &Key, typed: &Key, m: Modifiers) -> Option<Msg> {
         return Some(Msg::Do(what));
     }
     match key.as_ref() {
-        Key::Character(s) if m.command() && !m.shift() => match s.parse() {
-            Ok(n @ 1..=9) => Some(Msg::Nth(n - 1)),
-            _ => None,
-        },
+        Key::Character(s)
+            if m.command() && !m.shift() && !(cfg!(target_os = "macos") && m.control()) =>
+        {
+            match s.parse() {
+                Ok(n @ 1..=9) => Some(Msg::Nth(n - 1)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -422,6 +428,9 @@ mod tests {
     fn letters_need_the_right_shift_and_signs_do_not() {
         let command = Modifiers::COMMAND;
         let both = command | Modifiers::SHIFT;
+        assert_eq!(what("0", ")", both), None);
+        #[cfg(target_os = "macos")]
+        assert_eq!(what("w", "w", command | Modifiers::CTRL), None);
         assert_eq!(what("f", "f", command), Some(Do::Find));
         assert_eq!(what("f", "F", both), Some(Do::Search));
         assert_eq!(what("n", "N", both), None);
@@ -510,8 +519,8 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_lists_every_shortcut() {
-        let readme = include_str!("../../SHORTCUTS.md");
+    fn the_guide_lists_every_shortcut() {
+        let readme = include_str!("../../GUIDE.md");
         for s in all() {
             let combo = s.combo.replace("Mod", "Ctrl/Cmd").replace(' ', "+");
             let row = format!("| {combo} | {} |", s.title);

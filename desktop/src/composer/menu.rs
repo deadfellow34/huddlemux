@@ -259,12 +259,28 @@ impl App {
             Some(Menu::Detail) => self.details(),
             Some(Menu::Place) => self.place_rows(),
             Some(Menu::Drafts) => self.draft_rows(),
+            Some(Menu::AgentLimit | Menu::CustomLimit) => self.limit_rows(),
             Some(m @ (Menu::Model | Menu::Effort | Menu::Mode)) => self.options(m),
         };
         if t.ssh.is_some() {
             rows.retain(|r| !matches!(r.msg, Msg::Switch(conn) if !self.ssh_installed(conn)))
         }
         if matches!(self.menu, Some(Menu::Model | Menu::Providers)) {
+            let blocker = self.switch_blocker();
+            for row in &mut rows {
+                if let Msg::Switch(to) = row.msg {
+                    if to != t.chat.connection
+                        && let Some(reason) = blocker
+                    {
+                        row.off = true;
+                        row.about = Cow::Borrowed(reason);
+                        row.hint.clear();
+                    }
+                    if !t.docs.is_empty() || !t.followups.saved_rows().is_empty() {
+                        row.msg = Msg::Transfer(t.id, crate::transfer::Act::Continue(to));
+                    }
+                }
+            }
             let q = plain(&t.model_query);
             let own = plain(t.chat.connection.label()).contains(&q);
             rows.retain(|r| {
@@ -323,6 +339,25 @@ impl App {
                 _ => vec![],
             }
         };
+        if menu == Menu::Effort
+            && conn.profile().is_none()
+            && let Some(auto) = rows.first_mut()
+        {
+            let level = if auto.on {
+                self.effort_level()
+            } else if t.ssh.is_some() {
+                self.ssh_default_effort(t)
+            } else {
+                let mut default_chat = chat.clone();
+                default_chat.effort = None;
+                Some(self.library.catalog.current(&default_chat).default)
+            };
+            auto.hint = match level.as_deref().and_then(|v| catalog::parts(v).0) {
+                Some(value) if auto.on => format!("Şu an {}", effort_name(value).to_lowercase()),
+                Some(value) => effort_name(value),
+                None => "Düzey bildirilmedi".into(),
+            };
+        }
         if menu == Menu::Model {
             rows = under(format!("{} modelleri", short(conn)), rows);
             for row in &mut rows {
@@ -341,12 +376,35 @@ impl App {
     pub(super) fn models(&self, chat: &Chat) -> Vec<Choice> {
         let t = self.current();
         let catalog = &self.library.catalog;
+        // Attempts do not identify an account. Never turn a historical
+        // refusal into a ban on the current account.
         let denied = |id: &str| {
-            let attempts = t.docs.iter().rev().filter_map(|d| d.attempt.as_ref());
-            attempts.filter(|a| a.model == id).any(|a| {
-                let failure = a.failure.as_ref();
-                failure.is_some_and(|f| f.kind == Kind::Model)
-            })
+            let Some(last) = t
+                .docs
+                .iter()
+                .rev()
+                .filter_map(|d| d.attempt.as_ref())
+                .find(|a| a.connection == chat.connection && a.model == id)
+            else {
+                return false;
+            };
+            let Some(failure) = last.failure.as_ref().filter(|f| f.kind == Kind::Model) else {
+                return false;
+            };
+            let age = last.end.unwrap_or(last.start).elapsed().as_secs();
+            let now = huddlemux_core::time::now();
+            age < failure.retry_after.unwrap_or(300)
+                && !self.usage.report.cards.iter().any(|card| {
+                    card.provider == chat.connection.provider()
+                        && (card.models.is_empty() || card.models.iter().any(|model| model == id))
+                        && last.ended.is_some_and(|end| {
+                            card.at > end
+                                || card
+                                    .windows
+                                    .iter()
+                                    .any(|w| w.reset.is_some_and(|r| r > end && r <= now))
+                        })
+                })
         };
         let auto = Choice::no_model().on(chat.model.is_none());
         let models = catalog.models(chat).into_iter().map(|m| {
@@ -355,35 +413,26 @@ impl App {
             let row = Choice::model(&m.id);
             let about = Some(row.hint.clone()).filter(|hint| !hint.is_empty());
             let hint = match off {
-                true => "Hesap erişimi yok".into(),
+                true => "Son denemede erişim yoktu · yeniden dene".into(),
                 false => about
                     .into_iter()
                     .chain(window)
                     .collect::<Vec<_>>()
                     .join(", "),
             };
-            row.hint(hint)
-                .on(chat.model.as_ref() == Some(&m.id))
-                .off(off)
+            row.hint(hint).on(chat.model.as_ref() == Some(&m.id))
         });
         std::iter::once(auto).chain(models).collect()
     }
     /// Automatic, then what the model of `chat` offers.
     fn levels(&self, chat: &Chat) -> Vec<Choice> {
         let model = self.library.catalog.current(chat);
-        let level = self.current().effort(&model);
         // A model without levels has nothing to choose.
         if model.levels.is_empty() {
             return vec![];
         }
         let levels = model.levels.iter().map(String::as_str);
-        let mut rows = Choice::efforts(levels, chat.effort.as_deref(), true);
-        if rows[0].on
-            && let (Some(level), _) = catalog::parts(&level)
-        {
-            rows[0].hint = format!("Şu an {}", effort_name(level).to_lowercase())
-        }
-        rows
+        Choice::efforts(levels, chat.effort.as_deref(), true)
     }
     /// The options an ACP agent reports about itself.
     fn reported(&self, menu: Menu) -> Vec<Choice> {
@@ -424,10 +473,17 @@ impl App {
         (!row.off).then(|| row.msg.clone())
     }
     fn highlighted(&self, rows: &[Choice]) -> usize {
-        let on = || rows.iter().position(|r| r.on && !r.switch);
+        let on = || rows.iter().position(|r| r.on && !r.switch && !r.off);
         // A row above may only say why something is missing.
         let first = || rows.iter().position(|r| !r.off);
-        self.cursor.or_else(on).or_else(first).unwrap_or(0)
+        self.cursor
+            .filter(|&i| {
+                rows.get(i)
+                    .is_some_and(|r| self.mention.is_some() || !r.off)
+            })
+            .or_else(on)
+            .or_else(first)
+            .unwrap_or(0)
     }
     /// Moves the highlight and keeps it in view.
     pub(crate) fn navigate(&mut self, down: bool) -> Task<Msg> {
@@ -435,7 +491,19 @@ impl App {
             return Task::none();
         };
         let (n, i) = (rows.len(), self.highlighted(&rows));
-        let index = (if down { i + 1 } else { i + n - 1 }) % n;
+        let Some(index) = (1..=n)
+            .map(|step| {
+                if down {
+                    (i + step) % n
+                } else {
+                    (i + n - step) % n
+                }
+            })
+            .find(|&index| self.mention.is_some() || !rows[index].off)
+        else {
+            self.cursor = None;
+            return Task::none();
+        };
         self.cursor = Some(index);
         let above: f32 = rows[..index].iter().map(Choice::height).sum();
         let y = (above - 2. * ROW).max(0.);
@@ -446,7 +514,9 @@ impl App {
         let t = self.current();
         let rows = self.picker()?;
         let search = matches!(self.menu, Some(Menu::Model | Menu::Providers));
+        let custom = self.menu == Some(Menu::CustomLimit);
         let title = match self.menu {
+            Some(Menu::AgentLimit | Menu::CustomLimit) => "Eş zamanlı alt ajan sınırı",
             Some(Menu::Effort) => "Çaba düzeyi",
             Some(Menu::Mode) => t.mode_name(),
             Some(Menu::Detail) => DEPTH,
@@ -495,7 +565,7 @@ impl App {
         };
         let rest = self.menu.is_none() && self.some_files_missing();
         let chrome = 16.
-            + if search { 46. } else { 0. }
+            + if search || custom { 46. } else { 0. }
             + if title.is_empty() { 0. } else { HEAD }
             + if rest { HEAD } else { 0. };
         // The title of the chat stays free.
@@ -533,6 +603,13 @@ impl App {
                     .center_y(HEAD),
             )
         }
+        if custom {
+            let input = field("Özel sayı (1–255)", &t.limit_input)
+                .id("custom-agent-limit")
+                .on_input(Msg::LimitInput)
+                .on_submit_maybe(self.chosen());
+            body = body.push(container(input).padding(Padding::ZERO.bottom(8)));
+        }
         if search {
             body = body.push(
                 container(searching(
@@ -563,7 +640,7 @@ impl App {
             Some(Menu::Mode) if t.governed() => MODES,
             Some(Menu::Place) => MODES,
             Some(Menu::Detail | Menu::Add) => 360.,
-            Some(Menu::Effort | Menu::Mode) => 300.,
+            Some(Menu::Effort | Menu::Mode | Menu::AgentLimit | Menu::CustomLimit) => 300.,
             _ => 480.,
         };
         let width = f32::min(wide, self.width - 2. * EDGE);
@@ -655,6 +732,18 @@ fn choice_row<'a>(choice: Choice, active: bool, c: Ink) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_available_option_wins_over_an_inactive_selection() {
+        let mut app = App::new().0;
+        app.cursor = Some(2);
+        let rows = [
+            Choice::model("first").off(true).on(true),
+            Choice::model("available"),
+            Choice::model("last").off(true),
+        ];
+        assert_eq!(app.highlighted(&rows), 1);
+    }
 
     #[test]
     fn effort_levels_have_turkish_names_and_products_keep_theirs() {

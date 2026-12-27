@@ -525,7 +525,48 @@ impl App {
         crate::bleed::bleed(row, 8.)
     }
     fn agents_part(&self, c: Ink) -> Option<El<'_>> {
-        let a = self.last_with(|a| !a.agents.is_empty())?;
+        let Some(a) = self.last_with(|a| !a.agents.is_empty()) else {
+            let agents = &self.current().ssh.as_ref()?.previous_agents;
+            if agents.is_empty() {
+                return None;
+            }
+            let body: Option<El<'_>> = (!self.detail_folded("agents")).then(|| {
+                let mut rows = column![small(
+                    crate::lang::pick(
+                        "Son görülen durum · canlı veri bekleniyor",
+                        "Last seen · awaiting live data"
+                    ),
+                    c.gold
+                )]
+                .spacing(9);
+                for agent in agents {
+                    let mut info = vec![agent.model.clone(), agent.effort.clone()];
+                    if let Some(n) = agent.tokens {
+                        info.push(format!("{} token", many(n)));
+                    }
+                    let info = info
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    rows = rows.push(
+                        column![
+                            crate::lang::own(agent.title.clone()).size(13.).color(c.fg),
+                            small(info, c.muted)
+                        ]
+                        .spacing(2),
+                    );
+                }
+                rows.into()
+            });
+            return self.details_section(
+                "agents",
+                "Alt ajanlar",
+                Some(small(agents.len().to_string(), c.muted)),
+                body,
+                c,
+            );
+        };
         let count = small(a.agents.len().to_string(), c.muted);
         self.details_section(
             "agents",

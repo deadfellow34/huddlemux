@@ -1,37 +1,56 @@
-//! The form before a chat goes on with another assistant: the messages it gets to
-//! read, and the exact text that is added.
-use super::{Act, Change};
+//! The messages an assistant gets to read and the exact text added to the next request.
+use super::{Act, Change, Topic};
+use crate::lang::pick;
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
     dialog::Dialog,
-    kit::{Look, ink, mark, notice, press, press_as, scroll_beside, segmented, tick},
+    kit::{Look, ink, mark, notice, press, press_as, press_small, scroll_beside, segmented, tick},
+    notify::text::line,
     probes::State,
     theme::{Ink, control, surface, weight},
     view::{El, PRICE, short_name, small, to_name},
 };
-use huddlemux_core::handoff::Excerpt;
+use huddlemux_core::{connection::Connection, handoff::Excerpt};
 use iced::{
     Alignment::Center,
     Length::Fill,
     font::Weight,
-    widget::{Column, button, column, container, row, space},
+    widget::{Row, button, column, container, markdown, row, space},
 };
 
-/// Most letters shown of one message. They fill about two lines.
+/// Keep a few lines per message in the picker. The exact preview has no such cut.
 const SHOWN: usize = 170;
-/// Height of the form without its list, and of what it says only sometimes.
-const AROUND: f32 = 322.;
+/// Space for dialog chrome, explanation and controls, before optional notices.
+const AROUND: f32 = 290.;
 const LINE: f32 = 32.;
 const NOTICE: f32 = 58.;
 
-/// A message on two lines, without its line breaks.
-fn shortened(text: &str) -> String {
-    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match words.char_indices().nth(SHOWN) {
-        Some((end, _)) => format!("{}…", words[..end].trim_end()),
-        None => words,
+/// Read answers like the conversation does. Keep user input literal and identify
+/// any attached chat by its title instead of showing its escaped quote records.
+fn shortened(e: &Excerpt, c: Ink) -> String {
+    if e.user {
+        if let Some(title) = crate::along::talk::along(&e.text) {
+            let own = huddlemux_core::handoff::own(&e.text);
+            let title = crate::lang::say(&title);
+            return line(&format!("{own} · {title}"), SHOWN);
+        }
+    } else if e.text.contains(['*', '_', '`', '[', '#', '>', '\n', '~']) {
+        // This runs during redraw. Parse just the opening of a long answer.
+        let end = e.text.floor_char_boundary(SHOWN * 6);
+        let opening = &e.text[..end];
+        let page = markdown::Content::parse(&crate::paths::kept("", opening));
+        let spots = crate::prose::read(page.items(), c);
+        let words: Vec<_> = spots.iter().map(|part| part.text()).collect();
+        let mut words = words.join(" ");
+        if !words.trim().is_empty() {
+            if end < e.text.len() {
+                words.push('…');
+            }
+            return line(&words, SHOWN);
+        }
     }
+    line(&e.text, SHOWN)
 }
 /// Why some messages are not in the list.
 fn missing(change: &Change) -> Option<String> {
@@ -54,22 +73,61 @@ impl App {
         let change = t.transfer.as_ref()?;
         let (plan, to) = (&change.plan, change.plan.to);
         let act = |act| Msg::Transfer(t.id, act);
+        if change.waiting.is_some() {
+            let busy = t.handoff_pending();
+            let reason = if busy {
+                None
+            } else {
+                self.cannot_move_queue(to)
+            };
+            let count = t.followups.queue.rows().len();
+            let files = t.followups.shots().count();
+            let facts = format!("{count} mesaj · {files} ek");
+            let body = column![
+                small(facts, c.muted),
+                text("Sırayı taşırsan mesajlar ve ekleri yeni sohbette aynı sırayla bekler. Sen sürdürmeden gönderilmez.").size(14).line_height(1.5),
+                small("Sırayı burada bırakırsan eski sohbet açık kalır ve sıra duraklatılır.", c.muted),
+                reason.as_ref().map(|words| notice("warn", c.gold, words.clone(), c))
+            ];
+            let bar = if busy {
+                row![small("Uzak sıra kaydediliyor…", c.muted)]
+            } else {
+                let actions = row![
+                    press("Vazgeç", Look::Outline, Some(Msg::Escape)),
+                    press("Burada bırak", Look::Outline, Some(act(Act::LeaveQueue))),
+                    press(
+                        "Sırayı taşı",
+                        Look::Primary,
+                        reason.is_none().then(|| act(Act::MoveQueue))
+                    )
+                ]
+                .spacing(8);
+                row![actions.wrap()]
+            };
+            return Some(self.dialog(
+                Dialog {
+                    sign: mark(to.provider(), 18., c),
+                    title: format!("{} geç", to_name(to)),
+                    body,
+                    bar,
+                    width: 570.,
+                    leave: Msg::Escape,
+                },
+                c,
+            ));
+        }
         let far = self.ssh_link().map(|link| link.profile.name.as_str());
 
-        let goes =
-            "Seçtiğin mesajlar ilk mesajına eklenir, sen gönderene kadar hiçbir şey paylaşılmaz.";
-        let what = match &change.dir {
-            Some(_) if t.free() => {
-                format!("Sohbet, seçtiğin projede yeni bir sohbet olarak sürer. {goes}")
-            }
-            None if change.start.is_some() => {
-                let who = short_name(to);
-                format!("{who} bu sohbeti tam bu noktadan sürdüremiyor. {goes}")
-            }
-            Some(_) => {
-                format!("Bu sohbetin klasörü artık yok, yerine yeni bir sohbet açılır. {goes}")
-            }
-            None => format!("{} bu konuşmayı bilmiyor. {goes}", short_name(to)),
+        let (title, what, facts) = if change.review {
+            (
+                format!("Sohbet geçmişi · {}", short_name(to)),
+                "Seçtiğin alıntılar bir sonraki mesajına eklenir. Sohbet geçmişin burada kalır."
+                    .to_owned(),
+                None,
+            )
+        } else {
+            let (title, what, facts) = new_chat(change, t.free(), far);
+            (title, what, Some(small(facts, c.muted)))
         };
         let what = text(what).size(13.5).line_height(1.5).color(c.fg);
         let warning = if to.api() {
@@ -82,26 +140,43 @@ impl App {
         } else {
             None
         };
+        let delta = change.delta.as_ref().map(|d| {
+            let mut details = crate::lang::say(&format!(
+                "Son devirden beri {} mesaj · {} tekrar çıkarıldı · {} değişen dosya",
+                d.fresh,
+                d.repeated,
+                d.files.len()
+            ))
+            .into_owned();
+            if !d.files.is_empty() {
+                details.push_str("  ·  ");
+                details.push_str(
+                    &d.files
+                        .iter()
+                        .take(5)
+                        .map(|name| crate::view::cut(name, 42))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                if d.files.len() > 5 {
+                    details.push('…');
+                }
+                details.push_str(" · ");
+                details.push_str(&crate::lang::say(
+                    "Bu dosyalara ilişkin eski kararları kontrol et.",
+                ));
+            }
+            small(details, c.muted)
+        });
         let missing = missing(change);
-        let place = match (&change.dir, far) {
-            (Some(dir), _) => format!("{} klasöründe, ", crate::platform::tilde(dir)),
-            (_, Some(name)) => format!("{name} bilgisayarında, "),
-            _ => String::new(),
-        };
-        let model = match plan.model.as_str() {
-            _ if change.start.is_some() => "aynı modelle".into(),
-            "" => "varsayılan modelle".into(),
-            name => format!("{} modeliyle", crate::titles::model(name)),
-        };
-        let facts = match change.begins_instead() {
-            true => format!("Sohbet {place}{model} burada yeniden başlar."),
-            false => format!("Yeni sohbet {place}{model} açılır. Bu sohbet listede kalır."),
-        };
-
+        let narrow = self.width < 580.;
         let used = AROUND
+            + if narrow { LINE } else { 0. }
+            + if facts.is_some() { LINE } else { 0. }
             + if warning.is_some() { NOTICE } else { 0. }
             + if missing.is_some() { LINE } else { 0. };
-        let room = (self.height - used).clamp(96., 320.);
+        let used = used + if delta.is_some() { NOTICE } else { 0. };
+        let room = (self.height - used).clamp(96., 400.);
         let messages = (!plan.excerpts.is_empty()).then(|| {
             let views = [
                 ("Mesajlar", !change.exact, act(Act::Exact(false))),
@@ -114,111 +189,290 @@ impl App {
                 "Hepsini seç"
             };
             let count = format!("{} / {} seçili", plan.count, plan.excerpts.len());
-            let head = row![
-                segmented(views, c),
-                space().width(Fill),
-                small(count, c.muted),
-                press(title, Look::Outline, Some(act(Act::All(!all))))
-            ];
-            let list: El = if change.exact {
-                let words = if plan.count == 0 {
-                    "Hiç mesaj seçili değil. Yalnızca kendi mesajın gider."
-                } else {
-                    plan.prefix.trim_end()
-                };
-                // Exactly what is sent, so it does not look like prose.
-                let words = iced_selection::text(words)
-                    .size(12.5)
-                    .line_height(1.5)
-                    .font(crate::theme::mono())
-                    .wrapping(text::Wrapping::WordOrGlyph);
-                container(words.style(ink(c.fg)).width(Fill))
-                    .padding([6, 8])
+            let tabs = segmented(views, c);
+            let count = small(count, c.muted);
+            let all = press_small(title, Look::Outline, Some(act(Act::All(!all))));
+            let head: El = if narrow {
+                column![tabs, row![count, space().width(Fill), all].align_y(Center)]
+                    .spacing(6)
                     .into()
             } else {
-                let rows = plan.excerpts.iter().enumerate();
-                Column::with_children(rows.map(|(i, e)| self.excerpt(e, act(Act::Toggle(i)), c)))
+                row![tabs, space().width(Fill), count, all]
+                    .spacing(10)
+                    .align_y(Center)
                     .into()
             };
-            let list = container(scroll_beside(list, 4.).height(room))
+            let list: El = if change.exact {
+                let words: El = if plan.count == 0 {
+                    small(
+                        "Hiç mesaj seçili değil. Yalnızca kendi mesajın gider.",
+                        c.muted,
+                    )
+                } else {
+                    // Show the literal outgoing quotes, including escaping and line breaks.
+                    iced_selection::text(plan.prefix.trim_end())
+                        .size(13.)
+                        .line_height(1.5)
+                        .font(crate::theme::mono())
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .style(ink(c.fg))
+                        .width(Fill)
+                        .into()
+                };
+                container(words).padding([6, 8]).width(Fill).into()
+            } else {
+                let from = t
+                    .continuation
+                    .as_ref()
+                    .filter(|_| change.review)
+                    .map_or(t.chat.connection, |p| p.from);
+                let mut groups = row![].spacing(4);
+                for (kind, title) in [
+                    (Topic::Goal, pick("Hedef", "Goal")),
+                    (Topic::Decision, pick("Kararlar", "Decisions")),
+                    (
+                        Topic::Failure,
+                        pick("Metinde geçen test hataları", "Test failures in messages"),
+                    ),
+                    (Topic::Pending, pick("Açık işler", "Open tasks")),
+                    (Topic::Message, pick("Diğer", "Other")),
+                ] {
+                    let matching = plan.excerpts.iter().filter(|e| e.topic == kind);
+                    let total = matching.clone().count();
+                    if total != 0 {
+                        let n = matching.filter(|e| e.selected).count();
+                        groups = groups.push(press_small(
+                            format!("{title} {n}/{total}"),
+                            Look::Outline,
+                            Some(act(Act::Group(kind))),
+                        ));
+                    }
+                }
+                let bytes = if plan.count == 0 {
+                    0
+                } else {
+                    plan.prefix.len()
+                };
+                let estimate = format!(
+                    "{} · {}–{} token · {} / {} B",
+                    pick("Tahmini metin", "Estimated text"),
+                    bytes.div_ceil(4),
+                    bytes.div_ceil(2),
+                    bytes,
+                    plan.available(
+                        change
+                            .start
+                            .as_ref()
+                            .map_or(t.pictures.len(), super::Start::attachments)
+                    )
+                );
+                let mut list = column![groups.wrap(), small(estimate, c.muted)].spacing(5);
+                for (i, e) in plan.excerpts.iter().enumerate() {
+                    let item = excerpt(e, from, act(Act::Toggle(i)), narrow, c);
+                    let source = e
+                        .source
+                        .filter(|_| change.review && !narrow && plan.count > 0)
+                        .filter(|key| t.docs.iter().any(|d| d.key == *key));
+                    list = list.push(if let Some(key) = source {
+                        row![
+                            container(item).width(Fill),
+                            press_small(
+                                pick("Kaydet ve git", "Save and go"),
+                                Look::Plain,
+                                Some(act(Act::Inspect(key)))
+                            )
+                        ]
+                        .align_y(Center)
+                        .into()
+                    } else {
+                        item
+                    });
+                }
+                list.into()
+            };
+            let list = container(scroll_beside(list, 4.))
+                .max_height(room)
                 .padding(5)
                 .style(move |_| surface(c.sunken, c.edge, 10.));
-            column![head.spacing(10).align_y(Center), list].spacing(10)
+            column![head, list].spacing(10)
         });
         let none = plan
             .excerpts
             .is_empty()
             .then(|| small("Bu sohbette aktarılabilecek mesaj yok.", c.muted));
-        let verb = match (&change.dir, &change.start) {
-            (Some(_), _) => "sürdür",
-            (_, Some(_)) => "aç",
-            _ => "geç",
-        };
-        let go = |with| Some(act(Act::Go(with)));
-        let with = (!plan.excerpts.is_empty()).then(|| {
-            let go = go(true).filter(|_| plan.count > 0);
-            // As wide as for all of them, so the others stay where they are.
-            let widest = with_messages(plan.excerpts.len(), verb);
-            press_as(with_messages(plan.count, verb), &widest, Look::Primary, go)
-        });
-        let without = if with.is_some() {
-            Look::Outline
-        } else {
-            Look::Primary
-        };
-        let title = match &change.dir {
-            Some(_) => "Proje klasöründe sürdür".into(),
-            None if change.start.is_some() => crate::branch::HERE.into(),
-            None => format!("{} geç", to_name(to)),
-        };
         let dialog = Dialog {
             sign: mark(to.provider(), 18., c),
             title,
             body: column![
                 what,
+                delta,
                 messages,
                 none,
                 missing.map(|words| small(words, c.muted)),
                 warning.map(|words| notice("warn", c.gold, words, c)),
-                small(facts, c.muted)
+                facts
             ],
-            bar: row![
-                press("Vazgeç", Look::Outline, Some(Msg::Escape)),
-                press(format!("Mesajsız {verb}"), without, go(false)),
-                with
-            ],
-            width: 640.,
+            bar: actions(change, t.id, self.width),
+            width: 680.,
             leave: Msg::Escape,
         };
         Some(self.dialog(dialog, c))
     }
-    fn excerpt<'a>(&'a self, e: &'a Excerpt, msg: Msg, c: Ink) -> El<'a> {
-        let who = if huddlemux_core::chat::recap(&e.text) {
-            "Özet"
-        } else if e.user {
-            "Sen"
-        } else {
-            short_name(self.current().chat.connection)
-        };
-        let who = text(who).size(12.5).font(weight(Weight::Medium));
-        let shade = if e.selected { c.fg } else { c.muted };
-        let words = crate::lang::own(shortened(&e.text));
-        let line = row![
-            container(tick(e.selected.then_some("check"), true, c)).padding([1, 0]),
-            container(who.color(c.muted)).width(76),
-            words.size(13).line_height(1.4).color(shade).width(Fill)
-        ];
-        let face = button(line.spacing(9))
-            .padding([7, 8])
-            .width(Fill)
-            .on_press(msg.clone())
-            .style(|theme, status| control(theme, status, false));
-        crate::layer::focusable(face.into(), msg)
+}
+
+/// Only the manual transfer and branch flows open a chat when the form is accepted.
+fn new_chat(change: &Change, free: bool, far: Option<&str>) -> (String, String, String) {
+    let to = change.plan.to;
+    let title = match &change.dir {
+        Some(_) => "Proje klasöründe sürdür".into(),
+        None if change.start.is_some() => crate::branch::HERE.into(),
+        None => format!("{} geç", to_name(to)),
+    };
+    let goes =
+        "Seçtiğin mesajlar ilk mesajına eklenir, sen gönderene kadar hiçbir şey paylaşılmaz.";
+    let what = match &change.dir {
+        Some(_) if free => {
+            format!("Sohbet, seçtiğin projede yeni bir sohbet olarak sürer. {goes}")
+        }
+        None if change.start.is_some() => {
+            let who = short_name(to);
+            format!("{who} bu sohbeti tam bu noktadan sürdüremiyor. {goes}")
+        }
+        Some(_) => {
+            format!("Bu sohbetin klasörü artık yok, yerine yeni bir sohbet açılır. {goes}")
+        }
+        None => format!("{} bu konuşmayı bilmiyor. {goes}", short_name(to)),
+    };
+    let place = match (&change.dir, far) {
+        (Some(dir), _) => format!("{} klasöründe, ", crate::platform::tilde(dir)),
+        (_, Some(name)) => format!("{name} bilgisayarında, "),
+        _ => String::new(),
+    };
+    let model = match change.plan.model.as_str() {
+        _ if change.start.is_some() => "aynı modelle".into(),
+        "" => "varsayılan modelle".into(),
+        name => format!("{} modeliyle", crate::titles::model(name)),
+    };
+    let facts = match change.begins_instead() {
+        true => format!("Sohbet {place}{model} burada yeniden başlar."),
+        false => format!("Yeni sohbet {place}{model} açılır. Bu sohbet listede kalır."),
+    };
+    (title, what, facts)
+}
+
+fn actions<'a>(change: &Change, id: u64, width: f32) -> Row<'a, Msg> {
+    let plan = &change.plan;
+    let verb = match (&change.dir, &change.start) {
+        (Some(_), _) => "sürdür",
+        (_, Some(_)) => "aç",
+        _ => "geç",
+    };
+    let go = |with| Msg::Transfer(id, Act::Go(with));
+    let with = (!plan.excerpts.is_empty()).then(|| {
+        let save = (plan.count > 0).then(|| go(true));
+        if change.review {
+            return press("Seçimi kaydet", Look::Primary, save);
+        }
+        // As wide as for all of them, so the other buttons stay where they are.
+        let widest = with_messages(plan.excerpts.len(), verb);
+        press_as(
+            with_messages(plan.count, verb),
+            &widest,
+            Look::Primary,
+            save,
+        )
+    });
+    let without = if with.is_some() {
+        Look::Outline
+    } else {
+        Look::Primary
+    };
+    let label = if change.review {
+        "Alıntıları çıkar".into()
+    } else {
+        format!("Mesajsız {verb}")
+    };
+    let bar = row![
+        press("Vazgeç", Look::Outline, Some(Msg::Escape)),
+        press(label, without, Some(go(false))),
+        with
+    ];
+    if width < 520. {
+        row![bar.spacing(8).wrap()]
+    } else {
+        bar
     }
+}
+
+fn excerpt<'a>(e: &Excerpt, from: Connection, msg: Msg, narrow: bool, c: Ink) -> El<'a> {
+    let who = if huddlemux_core::chat::recap(&e.text) {
+        "Özet"
+    } else if e.user {
+        "Sen"
+    } else {
+        short_name(from)
+    };
+    let tone = if e.user || !e.selected {
+        c.muted
+    } else {
+        c.provider(from.provider())
+    };
+    let who = text(who)
+        .size(12.5)
+        .font(weight(Weight::Semibold))
+        .color(tone);
+    let shade = if e.selected { c.fg } else { c.muted };
+    let words = crate::lang::own(shortened(e, c))
+        .size(13.5)
+        .line_height(1.45)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .color(shade)
+        .width(Fill);
+    let message: El = if narrow {
+        column![who, words].spacing(3).into()
+    } else {
+        row![container(who).width(94), words].spacing(8).into()
+    };
+    let line = row![
+        container(tick(e.selected.then_some("check"), false, c)).padding([1, 0]),
+        message
+    ];
+    let face = button(line.spacing(9))
+        .padding([8, 9])
+        .width(Fill)
+        .on_press(msg.clone())
+        .style(|theme, status| control(theme, status, false));
+    crate::layer::focusable(face.into(), msg)
 }
 fn with_messages(count: usize, go: &str) -> String {
     match count {
         0 => format!("Mesajlarla {go}"),
         n => format!("{n} mesajla {go}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_follow_the_conversation_without_changing_the_quote() {
+        let mut e = Excerpt {
+            index: 0,
+            topic: Topic::Message,
+            source: None,
+            user: false,
+            text: "## Öneri\n\n**Dosya** `a.rs`".into(),
+            selected: true,
+        };
+        let c = Ink::new(true);
+        let sent = e.line();
+        assert_eq!(shortened(&e, c), "Öneri Dosya a.rs");
+        assert_eq!(e.line(), sent);
+        e.user = true;
+        assert_eq!(shortened(&e, c), "## Öneri **Dosya** `a.rs`");
+        let title = huddlemux_core::handoff::headed("Rapor", "Codex");
+        e.text = format!("Oku\n\n{title}\n{sent}");
+        assert_eq!(shortened(&e, c), "Oku · Eklenen sohbet: Rapor");
     }
 }

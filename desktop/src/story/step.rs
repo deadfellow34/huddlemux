@@ -230,7 +230,7 @@ impl App {
         pressed(words, 5., Msg::Step(a.id, s.id.clone()))
     }
     /// What was asked and what came back.
-    fn behind<'a>(&'a self, a: &'a Attempt, s: &'a Step, width: f32, c: Ink) -> El<'a> {
+    pub(super) fn behind<'a>(&'a self, a: &'a Attempt, s: &'a Step, width: f32, c: Ink) -> El<'a> {
         let inset = LANE + ROOM;
         let mut body = Column::new().width(Fill).spacing(8);
         if !s.reason.is_empty() {
@@ -245,12 +245,24 @@ impl App {
         if !s.files.is_empty() {
             let room = (width - inset).max(1.);
             let open = self.editor().is_some();
-            let look = diff::Look {
-                wrap: self.current().wrap,
-                shown: LINES,
-                ..diff::Look::new(room)
-            };
-            body = body.push(diff::cards_in(&s.files, look, open, c))
+            for file in &s.files {
+                let shown = s.diff_lines.get(&file.path).copied().unwrap_or(LINES);
+                let look = diff::Look {
+                    wrap: self.current().wrap,
+                    shown,
+                    ..diff::Look::new(room)
+                };
+                let change = |n| Msg::DiffLines(a.id, s.id.clone(), file.path.clone(), n);
+                let more = (file.lines() > shown).then(|| change(shown.saturating_add(LINES)));
+                body = body.push(diff::step_card(file, look, open, c, more));
+                if shown > LINES {
+                    body = body.push(crate::kit::press_small(
+                        "Farkı katla",
+                        crate::kit::Look::Outline,
+                        Some(change(0)),
+                    ));
+                }
+            }
         }
         // The cards say what was asked for a change; its reply is worth
         // reading only when it did not work. A command says more than they do.

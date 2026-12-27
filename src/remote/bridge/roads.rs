@@ -67,9 +67,15 @@ impl Roads {
                 let (patch, cut) = patch(dir, &names(v))?;
                 Ok(format!(r#"{{"patch":{},"cut":{cut}}}"#, quote(&patch)))
             }
-            "commit" => {
+            "review" => {
+                let plan = Commit::prepare(dir, "review", &names(v), None)?;
+                let (patch, cut) = plan.review()?;
+                Ok(format!(r#"{{"patch":{},"cut":{cut}}}"#, quote(&patch)))
+            }
+            "commit" | "reviewed" => {
                 let commit = Commit::prepare(dir, v["message"].text(), &names(v), None)?;
-                let done = commit.run(&mut |_| (), &AtomicBool::new(false));
+                let expected = (v["action"].text() == "reviewed").then(|| v["review"].text());
+                let done = commit.run_reviewed(expected, &mut |_| (), &AtomicBool::new(false));
                 let done = done.map_err(|e| e.message)?;
                 Ok(format!(r#"{{"notice":{}}}"#, quote(&done.message)))
             }

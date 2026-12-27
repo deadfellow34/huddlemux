@@ -103,6 +103,7 @@ struct Pending {
     id: String,
     code: String,
     at: Instant,
+    proposed: Rights,
     approved: Option<Rights>,
     kind: &'static str,
 }
@@ -422,6 +423,7 @@ const RECEIPTS: usize = 256;
 #[derive(Default)]
 struct State {
     closed: bool,
+    deadline: Option<Instant>,
     slots: Vec<Slot>,
     pending: HashMap<String, Pending>,
     devices: HashMap<String, Device>,
@@ -452,6 +454,11 @@ impl State {
     fn shared(&self) -> impl Iterator<Item = u64> + '_ {
         let all = self.slots.iter().filter(|p| p.owner.is_none());
         all.map(|p| p.tab)
+    }
+    fn audience(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.devices.values().map(|d| d.id.clone()).collect();
+        ids.sort();
+        ids
     }
     fn waiting(&self) -> impl Iterator<Item = &Pending> {
         let all = self.pending.values();
@@ -503,11 +510,8 @@ impl Hub {
     /// of the chats: without any there is nothing to share.
     pub fn toggle(&self, t: &Tab, prefs: &Prefs) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();
-        // One that a device began is seen by it alone. From now on by all of them.
-        let lone = |p: &&mut Slot| p.tab == t.id && p.owner.is_some();
-        if let Some(own) = s.slots.iter_mut().find(lone) {
-            own.owner = None;
-            return Ok(());
+        if s.slots.iter().any(|p| p.tab == t.id && p.owner.is_some()) {
+            return Err("Önce paylaşılacak cihazları kontrol et.".into());
         }
         if s.slots.iter().any(|p| p.tab == t.id) {
             if s.shared().any(|id| id != t.id) {
@@ -516,6 +520,21 @@ impl Hub {
             return Ok(());
         }
         s.share(t, prefs)
+    }
+    fn widen(&self, tab: u64, owner: &str, devices: &[String]) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        s.expire();
+        if s.audience() == devices
+            && let Some(slot) = s
+                .slots
+                .iter_mut()
+                .find(|p| p.tab == tab && p.owner.as_deref() == Some(owner))
+        {
+            slot.owner = None;
+            Ok(())
+        } else {
+            Err("Cihazlar değişti. Listeyi yeniden kontrol et.".into())
+        }
     }
     /// The chats that somebody can look at on another device now, by their tabs.
     pub fn watched(&self) -> Vec<u64> {

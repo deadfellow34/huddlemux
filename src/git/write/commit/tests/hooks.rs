@@ -281,3 +281,56 @@ fn signing_runs_as_configured() {
             .contains("gpgsig SAHTE İMZA")
     );
 }
+
+#[test]
+fn preview_cannot_trigger_a_post_index_change_hook() {
+    let r = Repo::new();
+    r.write("a.txt", "reviewed\n");
+    let plan = prepare(&r, "reviewed", &["a.txt"], None).unwrap();
+    r.hook("post-index-change", "echo triggered > preview-effect");
+    assert_eq!(plan.review().unwrap_err(), HOOKS);
+    assert!(!r.path("preview-effect").exists());
+}
+#[test]
+fn reviewed_commit_stops_before_hooks_even_when_the_hooks_directory_moves() {
+    for custom in [false, true] {
+        let r = Repo::new();
+        r.write("a.txt", "reviewed\n");
+        let plan = prepare(&r, "reviewed", &["a.txt"], None).unwrap();
+        let (patch, partial) = plan.review().unwrap();
+        assert!(!partial);
+        r.hook("pre-commit", "echo extra >> a.txt; git add a.txt");
+        if custom {
+            fs::rename(r.path(".git/hooks"), r.path(".git/custom-hooks")).unwrap();
+            r.git(&["config", "core.hooksPath", ".git/custom-hooks"]);
+        }
+        let before = r.state();
+        let err = plan
+            .run_reviewed(Some(&patch), &mut |_| (), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(err.message, HOOKS);
+        assert_eq!(r.state(), before);
+        assert_eq!(r.read("a.txt"), "reviewed\n");
+        commit(&r, "manual", &["a.txt"]);
+        assert_eq!(at_head(&r, "a.txt"), "reviewed\nextra");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewed_commit_ignores_non_executable_hook_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    r.write("a.txt", "reviewed\n");
+    r.hook("prepare-commit-msg", "exit 1");
+    fs::set_permissions(
+        r.path(".git/hooks/prepare-commit-msg"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let plan = prepare(&r, "reviewed", &["a.txt"], None).unwrap();
+    let (patch, _) = plan.review().unwrap();
+    plan.run_reviewed(Some(&patch), &mut |_| (), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(at_head(&r, "a.txt"), "reviewed");
+}

@@ -13,7 +13,7 @@ const ASIDES: usize = 40;
 
 fn aside(part: &story::Part) -> Option<Aside> {
     Some(match part {
-        story::Part::Text(_) => return None,
+        story::Part::Text(_) | story::Part::Stopped => return None,
         story::Part::Thought(text) => Aside::thought(text),
         story::Part::Remark(text) => Aside::remark(text),
         story::Part::Plan(rows) => Aside::remark(super::current(rows)),
@@ -44,6 +44,7 @@ fn parts(entries: &[story::Entry], name: &str) -> Vec<Part> {
         }
         out.push(match (&e.part, aside) {
             (_, Some(aside)) => Part::Aside(aside),
+            (story::Part::Stopped, _) => Part::Rows(vec![style(DIM, "Yanıt durduruldu.")]),
             (story::Part::Text(text), _) if e.user => {
                 named = false;
                 Part::User(text.trim_matches('\n').into())

@@ -774,3 +774,59 @@ fn the_window_speaks_the_chosen_language_on_every_page() {
     let _ = a.update(Set::Language(Language::Turkish).into());
     assert!(has(&w.texts(&a), "Uygulama dili"));
 }
+
+#[test]
+fn settings_tab_follows_focus_and_language_preview_can_be_cancelled() {
+    use crate::lang::Language;
+    use iced::keyboard::key::Named;
+    let mut a = app();
+    let size = Size::new(608., 416.);
+    let _ = a.update(Msg::Size(size));
+    let _ = a.update(Msg::Preferences(SettingsTab::General));
+    a.prefs.language = Language::Turkish;
+    let mut w = Window::of(size);
+    let mut language_step = None;
+    let mut steps = 0;
+    while steps < 40 {
+        steps += 1;
+        let step = a.update(Msg::NextFocus(false));
+        w.carry(&a, step);
+        if language_step.is_none() {
+            let _ = w.key(&a, Named::ArrowDown, Default::default());
+            if w.taken {
+                assert!(w.key(&a, Named::Escape, Default::default()).is_empty());
+                assert!(w.taken);
+                assert_eq!(a.prefs.language, Language::Turkish);
+                let _ = w.key(&a, Named::ArrowDown, Default::default());
+                let apply = w.key(&a, Named::Enter, Default::default());
+                assert!(
+                    apply
+                        .iter()
+                        .any(|msg| matches!(msg, Msg::Set(Set::Language(Language::English))))
+                );
+                language_step = Some(steps);
+            }
+        }
+        // The first small adjustment can leave the language picker visible.
+        // Keep going until returning to it actually requires a scroll.
+        if w.spot(&a, "Uygulama dili").unwrap().y < -40. {
+            break;
+        }
+    }
+    assert!(w.spot(&a, "Uygulama dili").unwrap().y < -40.);
+    let down = scrolled(&mut w, &a);
+    for _ in language_step.expect("previewed the language picker")..steps {
+        let step = a.update(Msg::NextFocus(true));
+        w.carry(&a, step);
+    }
+    assert!(scrolled(&mut w, &a) < down);
+    let label = w.spot(&a, "Uygulama dili").unwrap();
+    assert!(label.y >= 0. && label.y + label.height <= size.height);
+    let _ = w.key(&a, Named::ArrowDown, Default::default());
+    let apply = w.key(&a, Named::Enter, Default::default());
+    assert!(
+        apply
+            .iter()
+            .any(|msg| matches!(msg, Msg::Set(Set::Language(Language::English))))
+    );
+}

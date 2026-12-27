@@ -78,7 +78,8 @@ pub struct EnvInfo {
     pub has_cli: bool,
     pub has_legacy: bool,
     has_legacy_alias: bool,
-    pub installed_version: Option<String>,
+    cli_version: Option<String>,
+    gui_version: Option<String>,
     running_procs: Vec<PathBuf>,
 }
 
@@ -93,7 +94,8 @@ impl Default for EnvInfo {
             has_cli: false,
             has_legacy: false,
             has_legacy_alias: false,
-            installed_version: None,
+            cli_version: None,
+            gui_version: None,
             running_procs: Vec::new(),
         }
     }
@@ -335,6 +337,121 @@ pub fn gui(root: &Path) -> PathBuf {
     root.join(r"Huddlemux Desktop\huddlemux-desktop.exe")
 }
 
+// Both executables carry the ProductVersion string from packaging/stamp.rs.
+// Read their resources without launching either installed program.
+fn product_version(path: &Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let path = HSTRING::from(path);
+    // SAFETY: the UTF-16 inputs and aligned output buffer remain live throughout.
+    // VerQueryValueW returns a borrowed string inside the version information.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 || size > 1024 * 1024 {
+            return None;
+        }
+        let mut data = vec![0u32; (size as usize).div_ceil(4)];
+        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()).ok()?;
+        let key = windows::core::w!(r"\StringFileInfo\041F04B0\ProductVersion");
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        if !VerQueryValueW(data.as_ptr().cast(), key, &mut ptr, &mut len).as_bool() || ptr.is_null()
+        {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize);
+        let raw = String::from_utf16(units).ok()?;
+        let version = raw.trim_end_matches('\0').split('+').next()?;
+        semver::Version::parse(version).ok()?;
+        Some(version.into())
+    }
+}
+
+const TARGET: &str = env!("CARGO_PKG_VERSION");
+const DOWNGRADE: &str = "Eski sürüme dön";
+
+impl EnvInfo {
+    fn components(&self, mode: Mode) -> [(&'static str, bool, bool, Option<&str>); 2] {
+        let selected = self.selected(mode);
+        [
+            (
+                "Masaüstü",
+                selected.gui,
+                self.has_gui,
+                self.gui_version.as_deref(),
+            ),
+            (
+                "CLI",
+                selected.cli,
+                self.has_cli,
+                self.cli_version.as_deref(),
+            ),
+        ]
+    }
+
+    pub fn plan(&self, mode: Mode) -> [String; 2] {
+        self.components(mode)
+            .map(|(name, active, installed, version)| {
+                let old = if installed {
+                    version.unwrap_or("sürüm bilinmiyor")
+                } else {
+                    "yok"
+                };
+                let target = if !active {
+                    old
+                } else if mode == Mode::Remove {
+                    "yok"
+                } else {
+                    TARGET
+                };
+                let action = component_action(mode, active, installed, version);
+                format!("{name} · {old} → {target} · {action}")
+            })
+    }
+
+    pub fn action(&self, mode: Mode) -> &'static str {
+        let parts = self.components(mode);
+        if mode == Mode::Remove {
+            "Kaldır"
+        } else if parts.iter().any(|&(_, active, exists, ver)| {
+            component_action(mode, active, exists, ver) == DOWNGRADE
+        }) {
+            DOWNGRADE
+        } else if mode == Mode::Repair && (self.has_gui || self.has_cli) {
+            "Onar"
+        } else if parts.iter().any(|&(_, active, exists, _)| active && exists) {
+            "Güncelle"
+        } else {
+            "Kur"
+        }
+    }
+}
+
+fn component_action(
+    mode: Mode,
+    active: bool,
+    installed: bool,
+    version: Option<&str>,
+) -> &'static str {
+    if !active || (!installed && mode == Mode::Remove) {
+        "Değişmez"
+    } else if mode == Mode::Remove {
+        "Kaldır"
+    } else if !installed {
+        "Kur"
+    } else if version
+        .and_then(|v| semver::Version::parse(v).ok())
+        .is_some_and(|v| v > semver::Version::parse(TARGET).unwrap())
+    {
+        DOWNGRADE
+    } else if mode == Mode::Repair {
+        "Onar"
+    } else {
+        "Güncelle"
+    }
+}
+
 /// Probe the current Windows installation environment (called asynchronously on startup).
 pub fn probe_env() -> EnvInfo {
     let mut info = EnvInfo::default();
@@ -361,26 +478,8 @@ pub fn probe_env() -> EnvInfo {
         if got.is_ok() {
             info.free_bytes = Some(free);
         }
-        if cli.exists()
-            && let Ok(out) = Command::new(&cli)
-                .arg("--version")
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            && out.status.success()
-        {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let ver = raw
-                .trim()
-                .strip_prefix("huddlemux ")
-                .unwrap_or(raw.trim())
-                .split('+')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !ver.is_empty() {
-                info.installed_version = Some(ver.to_owned());
-            }
-        }
+        info.cli_version = product_version(&cli);
+        info.gui_version = product_version(&desktop);
         info.running_procs = processes::images(&info.selected(Mode::Both).targets(&root_dir));
     }
     info
@@ -596,9 +695,33 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
             && run.get_value::<String, _>(LEGACY_STARTUP_NAME).is_ok()
         {
             let line = format!("\"{}\" --startup", desktop.display());
-            let _ = run.set_value(STARTUP_NAME, &line);
+            // Preserve the opaque Task Manager state, including disabled entries.
+            let approved = user.open_subkey_with_flags(STARTUP_KEYS[1], KEY_READ | KEY_SET_VALUE);
+            let migrate = || -> io::Result<()> {
+                if run.get_raw_value(STARTUP_NAME).is_ok() {
+                    return Ok(());
+                }
+                match &approved {
+                    Ok(key) => match key.get_raw_value(LEGACY_STARTUP_NAME) {
+                        Ok(state) => {
+                            if key.get_raw_value(STARTUP_NAME).is_err() {
+                                key.set_raw_value(STARTUP_NAME, &state)?;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e),
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(io::Error::from(e.kind())),
+                }
+                run.set_value(STARTUP_NAME, &line)
+            };
+            if migrate().is_err() {
+                rep.log(LogLevel::Warn, "Windows başlangıç tercihi taşınamadı.");
+                return;
+            }
             let _ = run.delete_value(LEGACY_STARTUP_NAME);
-            if let Ok(said) = user.open_subkey_with_flags(STARTUP_KEYS[1], KEY_SET_VALUE) {
+            if let Ok(said) = approved {
                 let _ = said.delete_value(LEGACY_STARTUP_NAME);
             }
             rep.log(
@@ -715,12 +838,25 @@ impl Change {
         Ok(())
     }
 
-    fn rollback(&mut self) {
-        if self.placed && fs::read(&self.dest).ok() == self.bytes {
-            let _ = fs::remove_file(&self.dest);
+    fn rollback(&self) -> io::Result<()> {
+        if self.placed && self.dest.try_exists()? {
+            if fs::read(&self.dest)? != *self.bytes.as_ref().unwrap() {
+                return Err(io::Error::other("Hedef değişti"));
+            }
+            fs::remove_file(&self.dest)?;
         }
-        if self.moved && !self.dest.exists() {
-            let _ = fs::rename(&self.backup, &self.dest);
+        if self.moved {
+            if self.dest.try_exists()? {
+                return Err(io::Error::other("Hedef dolu"));
+            }
+            fs::rename(&self.backup, &self.dest)?;
+        }
+        match &self.prev {
+            Some(old) if fs::read(&self.dest)? != *old => {
+                Err(io::Error::other("İçerik doğrulanamadı"))
+            }
+            None if self.dest.try_exists()? => Err(io::Error::other("Yeni dosya kaldı")),
+            _ => Ok(()),
         }
     }
 }
@@ -961,6 +1097,22 @@ fn transaction(
 
         rep.start_stage(5, 0.86, "PATH ve kısayollar güncelleniyor…");
         let mut path_notes = Vec::new();
+        if use_gui && !remove {
+            *phase = "Klasör menüsü";
+            let user = RegKey::predef(HKEY_CURRENT_USER);
+            menu::withdraw(&user);
+            if folders {
+                menu::offer(&user, &desktop)?;
+                rep.log(
+                    LogLevel::Ok,
+                    "Klasör sağ tık menüsü kaydedildi (“Huddlemux’ta aç”).",
+                );
+                path_notes.push("Sağ tık menüsü açık");
+            } else {
+                rep.log(LogLevel::Info, "Klasör sağ tık menüsü kapalı bırakıldı.");
+                path_notes.push("Sağ tık menüsü kapalı");
+            }
+        }
         if use_cli {
             *phase = "Kullanıcı PATH kaydı";
             let changed = user_path(&bin, remove, Some(&legacy_bin))?;
@@ -982,22 +1134,6 @@ fn transaction(
                 path_notes.push("PATH güncel");
             }
         }
-        if use_gui && !remove {
-            *phase = "Klasör menüsü";
-            let user = RegKey::predef(HKEY_CURRENT_USER);
-            menu::withdraw(&user);
-            if folders {
-                menu::offer(&user, &desktop)?;
-                rep.log(
-                    LogLevel::Ok,
-                    "Klasör sağ tık menüsü kaydedildi (“Huddlemux’ta aç”).",
-                );
-                path_notes.push("Sağ tık menüsü açık");
-            } else {
-                rep.log(LogLevel::Info, "Klasör sağ tık menüsü kapalı bırakıldı.");
-                path_notes.push("Sağ tık menüsü kapalı");
-            }
-        }
         rep.finish_stage(
             5,
             StageStatus::Done,
@@ -1016,10 +1152,33 @@ fn transaction(
             LogLevel::Warn,
             "Hata oluştu — önceki dosyalar geri yükleniyor (rollback)…",
         );
-        for f in changes.iter_mut().rev() {
-            f.rollback()
+        let mut failures = Vec::new();
+        if matches!(*phase, "Klasör menüsü" | "Kullanıcı PATH kaydı") {
+            failures.push("Windows PATH ve klasör menüsü kayıtları kısmen değişmiş olabilir. Onarımdan sonra bu iki ayarı kontrol et.".into());
         }
-        rep.log(LogLevel::Info, "Geri yükleme tamamlandı.");
+        for f in changes.iter().rev() {
+            if let Err(reason) = f.rollback() {
+                failures.push(format!(
+                    "{} ({reason}) · Yedek: {}",
+                    f.dest.display(),
+                    if f.moved {
+                        f.backup.display().to_string()
+                    } else {
+                        "yok".into()
+                    }
+                ));
+            }
+        }
+        if !failures.is_empty() {
+            *phase = ROLLBACK;
+            let message = format!(
+                "{}\nUygulamaları kapat, yedekleri koru ve “Kurulu bileşenleri onar” seçeneğini çalıştır.",
+                failures.join("\n")
+            );
+            rep.log(LogLevel::Err, message.clone());
+            return Err(io::Error::other(message));
+        }
+        rep.log(LogLevel::Info, "Önceki dosyalar doğrulandı.");
     } else {
         rep.start_stage(6, 0.95, "Yedekler ve eski kayıtlar temizleniyor…");
         for f in changes {
@@ -1042,6 +1201,8 @@ fn transaction(
     result
 }
 
+const ROLLBACK: &str = "Geri yükleme doğrulanamadı";
+
 fn write_setup_log(mode: Mode, phase: &str, code: i32) -> String {
     let record = format!("{mode:?} · {phase} · kod {code}\r\n");
     folder(&FOLDERID_LocalAppData)
@@ -1061,6 +1222,13 @@ fn write_setup_log(mode: Mode, phase: &str, code: i32) -> String {
             Some(file)
         })
         .map_or("Günlük yazılamadı".into(), |p| p.display().to_string())
+}
+
+fn failure_detail(phase: &str, result: &io::Result<()>) -> String {
+    match result {
+        Err(e) if phase == ROLLBACK => format!("{phase}\n{e}"),
+        _ => phase.into(),
+    }
 }
 
 fn error_message(phase: &str, code: i32, log: &str) -> String {
@@ -1090,7 +1258,8 @@ pub fn run_live(
         .err()
         .and_then(|e| e.raw_os_error())
         .unwrap_or(i32::from(result.is_err()));
-    let log_path = write_setup_log(mode, phase, code);
+    let detail = failure_detail(phase, &result);
+    let log_path = write_setup_log(mode, &detail, code);
     rep.log(LogLevel::Info, format!("Günlük kaydedildi: {log_path}"));
 
     match result {
@@ -1119,7 +1288,7 @@ pub fn run_live(
             })
         }
         Err(_) => {
-            let msg = error_message(phase, code, &log_path);
+            let msg = error_message(&detail, code, &log_path);
             rep.log(LogLevel::Err, msg.clone());
             rep.fail_active(format!("{phase} (kod {code})"));
             Err(msg)
@@ -1137,7 +1306,8 @@ pub fn run(mode: Mode, folders: bool, auto_close: bool) -> Result<String, String
         .err()
         .and_then(|e| e.raw_os_error())
         .unwrap_or(i32::from(result.is_err()));
-    let log = write_setup_log(mode, phase, code);
+    let detail = failure_detail(phase, &result);
+    let log = write_setup_log(mode, &detail, code);
     if result.is_ok() {
         return Ok(if mode == Mode::Remove {
             "Kaldırıldı. Sohbetlerin ve projelerin korundu."
@@ -1150,5 +1320,46 @@ pub fn run(mode: Mode, folders: bool, auto_close: bool) -> Result<String, String
         }
         .into());
     }
-    Err(error_message(phase, code, &log))
+    Err(error_message(&detail, code, &log))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_alone_drives_the_plan_and_downgrade_label() {
+        let env = EnvInfo {
+            has_gui: true,
+            gui_version: Some("999.0.0".into()),
+            ..Default::default()
+        };
+        assert_eq!(env.action(Mode::Both), DOWNGRADE);
+        assert!(env.plan(Mode::Gui)[0].contains(DOWNGRADE));
+        assert!(env.plan(Mode::Gui)[1].contains("Değişmez"));
+        assert_eq!(env.action(Mode::Cli), "Kur");
+    }
+
+    #[test]
+    fn rollback_reports_locked_destination_and_keeps_backup() {
+        let dir = std::env::temp_dir().join(format!("hm-rollback-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("app.exe");
+        fs::write(&dest, b"before").unwrap();
+        let mut change =
+            Change::prepare(dest.clone(), false, Some(b"after"), &dest, false).unwrap();
+        change.apply().unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+        assert!(change.rollback().is_err());
+        assert_eq!(fs::read(&change.backup).unwrap(), b"before");
+        drop(lock);
+        change.rollback().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"before");
+        drop(change);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

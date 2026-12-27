@@ -251,3 +251,42 @@ fn a_chat_opens_at_the_words() {
     let _ = a.update(Ask::In("codex:gone".into(), "x".into()).into());
     assert_eq!(a.current().id, id);
 }
+
+#[test]
+fn a_failed_log_can_be_retried_without_changing_the_query() {
+    let logs = some("retry");
+    let mut a = logs.app();
+    let file = logs.1[1].chat.source.as_ref().unwrap();
+    let saved = file.with_extension("saved");
+    std::fs::rename(file, &saved).unwrap();
+    open(&mut a, Level::Chats, "liman");
+    finish(&mut a);
+    let retry = a
+        .palette
+        .items
+        .iter()
+        .position(|i| i.id == "retry-hunt")
+        .unwrap();
+    assert_eq!(found(&a).len(), 1);
+    std::fs::rename(saved, file).unwrap();
+    let _ = a.update(Move::Run(retry).into());
+    finish(&mut a);
+    assert_eq!(found(&a).len(), 2);
+}
+
+#[test]
+fn the_sixty_first_result_is_revealed_without_a_new_search() {
+    let logs = (0..=MOST).fold(Logs::new("more"), |logs, i| {
+        logs.chat(&format!("No {i}"), i as i64, &[(true, "liman")])
+    });
+    let mut a = logs.app();
+    open(&mut a, Level::Chats, "liman");
+    let old = job(&a);
+    finish(&mut a);
+    assert_eq!(found(&a).len(), MOST);
+    a.palette.at = 4;
+    let _ = a.update(Move::MoreHits.into());
+    assert_eq!(found(&a).len(), MOST + 1);
+    assert_eq!(a.palette.at, 4);
+    assert!(Arc::ptr_eq(&old, &job(&a)));
+}

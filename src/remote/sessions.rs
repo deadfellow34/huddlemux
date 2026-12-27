@@ -353,7 +353,13 @@ impl Board {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        Some(format!("{}:{mtime}", meta.len()))
+        // A pre-upgrade Codex page omitted aborts even when the file was unchanged.
+        let version = if chat.connection == crate::connection::Connection::Codex {
+            "c2:"
+        } else {
+            ""
+        };
+        Some(format!("{version}{}:{mtime}", meta.len()))
     }
     fn allowed(&self, chat: &Chat) -> bool {
         !(self.keyless && chat.connection.api())

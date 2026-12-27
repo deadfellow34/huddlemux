@@ -106,32 +106,42 @@ fn line_mark(rest: &str) -> usize {
 /// The whole paths in a line of an answer, with the lines they name.
 pub fn within(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
-    if !text.contains(['/', '\\']) {
+    let bytes = text.as_bytes();
+    if memchr::memchr2(b'/', b'\\', bytes).is_none() {
         return found;
     }
-    let mut at = 0;
-    let mut before = ' ';
-    while let Some(c) = text[at..].chars().next() {
+    // Jump to a Unix path or a drive separator. The letter preceding
+    // a colon must be ASCII before we can take a slice starting there.
+    let mut consumed = 0;
+    for i in memchr::memchr3_iter(b'/', b'~', b':', bytes) {
+        let at = if bytes[i] == b':' {
+            if i == 0 || !bytes[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            i - 1
+        } else {
+            i
+        };
+        if at < consumed {
+            continue;
+        }
+        let before = text[..at].chars().next_back().unwrap_or(' ');
+        if before.is_alphanumeric() || "/\\:._-~@%#=&?".contains(before) {
+            continue;
+        }
         let rest = &text[at..];
-        let free = !before.is_alphanumeric() && !"/\\:._-~@%#=&?".contains(before);
-        let len = match c {
-            _ if !free => None,
-            _ if drive(rest) && !rest[2..].starts_with("//") => {
-                Some(end_of(rest)).filter(|n| *n > 3)
+        let len = if bytes[i] == b':' {
+            if !drive(rest) || rest[2..].starts_with("//") {
+                continue;
             }
-            '/' | '~' => end_of_unix(rest),
-            _ => None,
+            Some(end_of(rest)).filter(|n| *n > 3)
+        } else {
+            end_of_unix(rest)
         };
-        let step = match len {
-            Some(len) => {
-                let len = len + line_mark(&rest[len..]);
-                found.push(at..at + len);
-                len
-            }
-            None => c.len_utf8(),
-        };
-        at += step;
-        before = text[..at].chars().next_back().unwrap_or(' ')
+        if let Some(len) = len {
+            consumed = at + len + line_mark(&rest[len..]);
+            found.push(at..consumed);
+        }
     }
     found
 }
@@ -284,6 +294,13 @@ mod tests {
             assert_eq!(all(text), Vec::<&str>::new(), "{text}");
         }
     }
+    #[test]
+    fn path_candidates_preserve_unicode_boundaries_and_never_overlap() {
+        let text =
+            r":🙂: Ş:\a Ö:C:\no.rs C:\test\one.rs:4:2 ~/a.rs 🙂/tmp/ş.rs https://example.com/a.rs";
+        assert_eq!(all(text), [r"C:\test\one.rs:4:2", "~/a.rs", "/tmp/ş.rs"]);
+    }
+
     #[test]
     fn code_is_a_path_only_as_a_whole() {
         for code in [

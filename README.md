@@ -6,6 +6,8 @@ Written in Rust with zero cloud relay: your assistants, keys, sessions, and git 
 
 ![Huddlemux chat view](assets/chat.png)
 
+Open `/guide` in Desktop for interactive examples in English or Turkish. Read the [Turkish user guide](GUIDE.md) or browse the [keyboard shortcuts](SHORTCUTS.md).
+
 ## Highlights
 
 - **Multiple assistants in one place** — Claude Code, Codex, Antigravity (ACP), OpenCode, Copilot, and direct OpenAI / Anthropic APIs.

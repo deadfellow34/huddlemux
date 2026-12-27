@@ -28,6 +28,7 @@ pub(crate) mod commands;
 mod foot;
 pub(crate) mod habit;
 mod later;
+mod limits;
 mod mention;
 pub(crate) mod menu;
 pub(crate) mod modes;
@@ -98,8 +99,7 @@ impl Tab {
     }
 }
 impl App {
-    /// The draft holds something that can be sent.
-    pub(crate) fn writes(&self) -> bool {
+    fn draft_size(&self) -> (usize, bool) {
         let draft = &self.current().draft;
         let mut size = draft.line_count().saturating_sub(1);
         let mut filled = false;
@@ -109,12 +109,38 @@ impl App {
         }
         let along = &self.current().along;
         let filled = filled || self.current().laden();
-        filled && size + along.size(size) <= MOST && !along.reads()
+        (size + along.size(size), filled)
+    }
+    pub(crate) fn writes(&self) -> bool {
+        let (size, filled) = self.draft_size();
+        filled && size <= MOST && !self.current().along.reads()
     }
     pub fn composer(&self, c: Ink) -> El<'_> {
         let t = self.current();
         let compact = self.height < 625.;
+        let size = self.draft_size().0;
+        let budget = (size >= MOST * 9 / 10).then(|| {
+            let label = if size > MOST {
+                crate::lang::pick("bayt fazla", "bytes over")
+            } else {
+                crate::lang::pick("bayt kaldı", "bytes left")
+            };
+            crate::view::small(format!("96 KiB · {} {label}", size.abs_diff(MOST)), c.gold)
+        });
+        let delayed = t.opening.delayed().then(|| {
+            row![
+                fit("Okuma bitince gönderilecek")
+                    .size(13.)
+                    .width(Fill)
+                    .color(c.fg),
+                queue::small_press("Vazgeç", pictures::Act::CancelSend(t.id).into(), c),
+            ]
+            .align_y(Center)
+            .into()
+        });
         let words = column![
+            placed(delayed),
+            placed(budget),
             placed(self.attached(c)),
             placed(self.beside_words(c)),
             self.writing(c)
@@ -166,14 +192,30 @@ impl App {
     }
     /// The quotes of an earlier chat that go with the first message.
     fn carried(&self, c: Ink) -> Option<El<'_>> {
-        let carry = self.current().carry.as_ref()?;
-        let words = format!(
-            "İlk mesaja önceki sohbetten {} alıntı eklenecek",
-            carry.count
-        );
+        let t = self.current();
+        let carry = t.carry.as_ref()?;
+        let words = match &t.continuation {
+            Some(previous) => {
+                let from = crate::view::short_name(previous.from);
+                let to = crate::view::short_name(carry.to);
+                format!(
+                    "{} → {} · İlk mesaja {} alıntı eklenecek",
+                    from, to, carry.count
+                )
+            }
+            None => format!(
+                "İlk mesaja önceki sohbetten {} alıntı eklenecek",
+                carry.count
+            ),
+        };
+        let review = t.continuation.as_ref().map(|_| {
+            let msg = Msg::Transfer(t.id, crate::transfer::Act::Review);
+            press("İncele", Look::Outline, Some(msg))
+        });
         let line = row![
             glyph("chat", c.muted, 14.),
             fit(words).size(13.).color(c.fg).width(Fill),
+            review,
             press("Alıntıları çıkar", Look::Outline, Some(Msg::RemoveContext))
         ]
         .spacing(8)

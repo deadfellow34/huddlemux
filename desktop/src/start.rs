@@ -125,6 +125,7 @@ impl App {
         chat.model = old.chat.model.take();
         chat.effort = old.chat.effort.take();
         chat.thinking = old.chat.thinking;
+        chat.requested_window = old.chat.requested_window;
         let mut next = Tab::new(id, chat, std::mem::take(&mut old.title));
         next.named = old.named;
         next.draft = std::mem::take(&mut old.draft);
@@ -264,7 +265,12 @@ impl App {
         } else {
             0.
         };
-        let head = LINE + pills + GAP;
+        let setup = if self.assistant_setup().is_some() {
+            PILL + GAP
+        } else {
+            0.
+        };
+        let head = LINE + pills + GAP + setup;
         let free = (self.height - HEADER_H - BOX - head).max(0.);
         // The rows keep their room while a message is written.
         let most = if self.current().homeless() {
@@ -283,11 +289,34 @@ impl App {
         let edge = (free - list).max(0.) / 2.;
         (head + edge, list + edge, rows)
     }
+    fn assistant_setup(&self) -> Option<(&'static str, Msg)> {
+        use crate::probes::State;
+        let t = self.current();
+        let conn = t.chat.connection;
+        if t.ssh.is_some() || conn.api() {
+            return None;
+        }
+        let label = match self.diagnostics.state(conn, &t.chat.cwd) {
+            State::Works => return None,
+            State::Missing => "Asistanı kur ve oturum aç",
+            _ => "Oturum ve bağlantıyı denetle",
+        };
+        Some((label, Msg::Program(conn)))
+    }
     /// What stands over the message box.
     pub(crate) fn start_head(&self, width: f32, c: Ink) -> El<'_> {
         let partners = self.partners();
         let pills = (partners.len() > 1).then(|| self.pills(&partners, width, c));
-        let head = column![self.title_line(width, c), pills]
+        let setup = self.assistant_setup().map(|(label, msg)| {
+            let link = crate::kit::press_small(label, Look::Outline, Some(msg));
+            container(tip(
+                link,
+                "Kurulu programları açıp girişlerini sorar. Mesaj göndermez.",
+                tooltip::Position::Bottom,
+            ))
+            .center_x(Fill)
+        });
+        let head = column![self.title_line(width, c), pills, setup]
             .spacing(GAP)
             .width(width)
             .padding(Padding::ZERO.bottom(GAP));
@@ -475,7 +504,29 @@ impl App {
                 .vertical_spacing(WAY_GAP)
         };
         let mut prompts = Vec::new();
-        for way in ways.into_iter().skip(skip).take(rows) {
+        // The limit is in visual rows, not in the number of actions.
+        let mut count = 0;
+        let mut used = 0.;
+        let mut line = 0;
+        for way in ways.iter().skip(skip) {
+            if matches!(way.go, Msg::Write(_)) && way.note.is_empty() {
+                let need = measure(&way.title, 13.5, weight(Weight::Medium)) + 48.;
+                if used == 0. || used + 8. + need > width {
+                    line += 1;
+                    used = need;
+                } else {
+                    used += 8. + need;
+                }
+            } else {
+                line += 1;
+                used = 0.;
+            }
+            if line > rows {
+                break;
+            }
+            count += 1;
+        }
+        for way in ways.into_iter().skip(skip).take(count) {
             let sign = match way.sign {
                 Sign::Mark(provider) => mark(provider, 16., c),
                 Sign::Icon(name) => glyph(name, c.muted, 16.),

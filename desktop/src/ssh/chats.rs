@@ -80,6 +80,7 @@ pub struct Chats {
     pub(super) of: HashMap<String, Others>,
     /// The chat that is being opened, and the tab and page where it was pressed.
     pub(super) want: Option<Want>,
+    result_ticket: Option<String>,
     from: Option<(u64, Page)>,
 }
 /// Why a project did not open.
@@ -91,6 +92,7 @@ pub enum Miss {
 }
 #[derive(Clone)]
 pub enum Event {
+    Cached(String, Option<Value>),
     /// The answer of a computer to one of the questions.
     Listed(String, u64, Result<Value, String>),
     Open(Want),
@@ -248,8 +250,12 @@ impl App {
                 .iter()
                 .any(|t| t.ssh.as_ref().is_some_and(|s| s.lost));
         if any_lost && !self.ssh.testing {
-            self.ssh.auto_retries.clear();
-            self.ssh.error.clear();
+            self.ssh
+                .auto_retries
+                .retain(|id, _| self.ssh.retry_errors.contains_key(id));
+            if self.ssh.flaw.is_none() && self.ssh.retry_errors.is_empty() {
+                self.ssh.settle();
+            }
         }
         let mut tasks = Vec::new();
         let mut seen_hosts = std::collections::HashSet::new();
@@ -372,19 +378,22 @@ impl App {
             .map(|r| r.folder.as_str())
             .filter(|f| !f.is_empty())
     }
-    /// Preloads cached SSH chat lists for saved profiles so the sidebar renders immediately on launch.
-    pub(super) fn preload_cached_chats(&mut self) {
-        let ids: Vec<String> = self.ssh.profiles.iter().map(Profile::id).collect();
-        for id in ids {
+    pub(super) fn preload_cached_chats(&mut self) -> Task<Msg> {
+        let mut tasks = Vec::new();
+        for profile in &self.ssh.profiles {
+            let id = profile.id();
             let entry = self.ssh.chats.of.entry(id.clone()).or_default();
-            if entry.rows.is_empty()
-                && let Some(cached) = crate::fast_cache::load_ssh_chats(&id)
-            {
-                entry.hear(&cached, |_| false);
-                // Keep `at = 0` so the first live sync does not trigger false "new answer" badges.
-                entry.at = 0;
+            if entry.heard == 0 && entry.rows.is_empty() {
+                tasks.push(blocking(
+                    move || {
+                        let list = crate::fast_cache::load_ssh_chats(&id);
+                        (id, list)
+                    },
+                    |(id, list)| message(Ui::Chats(Event::Cached(id, list))),
+                ));
             }
         }
+        Task::batch(tasks)
     }
     /// The same for a connection that is new.
     pub(super) fn ssh_meet(&mut self, space: &str) -> Task<Msg> {
@@ -396,11 +405,6 @@ impl App {
         let others = self.ssh.chats.of.entry(host_id.clone()).or_default();
         if old.is_some() {
             *others = Others::default()
-        } else if others.rows.is_empty()
-            && let Some(cached) = crate::fast_cache::load_ssh_chats(&host_id)
-        {
-            others.hear(&cached, |_| false);
-            others.at = 0;
         }
         others.old = old;
         self.ssh_look(space)
@@ -429,6 +433,20 @@ impl App {
     }
     pub(super) fn chats_event(&mut self, event: Event) -> Task<Msg> {
         match event {
+            Event::Cached(id, cached) => {
+                if let Some(cached) = cached
+                    && self.ssh.saved(&id).is_some()
+                    && let Some(entry) = self.ssh.chats.of.get_mut(&id)
+                    && entry.heard == 0
+                    && entry.rows.is_empty()
+                    && entry.old.is_none()
+                {
+                    entry.hear(&cached, |_| false);
+                    entry.at = 0;
+                    self.ssh.shelf_cache.get_mut().take();
+                }
+                Task::none()
+            }
             Event::Listed(id, n, answer) => {
                 let known = self.ssh.chats.of.get_mut(&id);
                 let Some(others) = known.filter(|o| n > o.heard) else {
@@ -449,7 +467,7 @@ impl App {
                 }
                 Task::none()
             }
-            Event::Open(want) => self.ssh_visit(want),
+            Event::Open(want) => self.ssh_visit(want, None),
             Event::Arrived(turn, _) | Event::Found(turn, ..) if turn != self.ssh.generation => {
                 Task::none()
             }
@@ -467,14 +485,17 @@ impl App {
                     }
                 });
                 match found {
-                    Ok(()) => self.ssh_land(&space, want),
+                    Ok(()) => {
+                        let ticket = self.ssh.chats.result_ticket.take();
+                        self.ssh_land(&space, want, ticket)
+                    }
                     Err(e) => self.toast(Toast::error(e)),
                 }
             }
         }
     }
     /// Opens a chat of another folder. What is in view stays until it is there.
-    fn ssh_visit(&mut self, want: Want) -> Task<Msg> {
+    pub(super) fn ssh_visit(&mut self, want: Want, ticket: Option<String>) -> Task<Msg> {
         let Some(link) = self.ssh_link() else {
             return Task::none();
         };
@@ -484,12 +505,13 @@ impl App {
         let link = self.ssh.links.get(&space);
         let there = link.filter(|l| !l.pipe.closed()).map(|l| l.pipe.clone());
         if there.is_some() && self.ssh_row(&space, &want).is_some() {
-            return self.ssh_land(&space, Some(want));
+            return self.ssh_land(&space, Some(want), ticket);
         }
         let from = self.in_view();
         let s = &mut self.ssh;
         s.abort();
         s.chats.want = Some(want.clone());
+        s.chats.result_ticket = ticket;
         s.chats.from = from;
         let turn = s.generation;
         if let Some(pipe) = there {
@@ -537,7 +559,8 @@ impl App {
                 self.ssh.hello = hello;
                 let space = format!("{}#{project}", self.ssh.form.id());
                 let open = self.ssh_event(Ui::Selected(turn, project, Ok(data)));
-                Task::batch([self.ssh_land(&space, want), open])
+                let ticket = self.ssh.chats.result_ticket.take();
+                Task::batch([self.ssh_land(&space, want, ticket), open])
             }
         }
     }
@@ -548,7 +571,7 @@ impl App {
         let same = |r: &&Value| r["provider"] == bin && r["session"] == want.session;
         rows.iter().find(same).map(|r| number(r, "key"))
     }
-    fn ssh_land(&mut self, space: &str, want: Option<Want>) -> Task<Msg> {
+    fn ssh_land(&mut self, space: &str, want: Option<Want>, ticket: Option<String>) -> Task<Msg> {
         let Some(want) = want.filter(|_| self.ssh.links.contains_key(space)) else {
             return Task::none();
         };
@@ -563,7 +586,23 @@ impl App {
             }
             self.active = self.tabs.iter().rposition(there).unwrap_or(self.active)
         }
-        self.ssh_open(key)
+        let open = self.ssh_open(key);
+        let Some(ticket) = ticket.filter(|_| want.is(self.current(), space)) else {
+            return open;
+        };
+        // Focusing an existing tab alone does not validate its history.
+        let refresh = self.ssh_read(self.current().id, false);
+        let t = self.tab();
+        if t.loading
+            && !t.busy
+            && let Some(s) = &mut t.ssh
+            && s.key == key
+            && s.cache_id != 0
+        {
+            s.delivery.reviewing = Some((s.cache_id, want, ticket));
+            s.delivery.review_ready = None;
+        }
+        Task::batch([open, refresh])
     }
     /// What stands below the chats.
     pub(super) fn ssh_shelf<'a>(&'a self, link: &'a Link, c: Ink) -> El<'a> {

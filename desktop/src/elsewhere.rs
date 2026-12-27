@@ -252,7 +252,10 @@ impl Tab {
             last = entry.at.or(last)
         }
         let runs = news.state == State::Runs;
-        if runs && self.open_attempt().is_none() {
+        // A message-only host can report both the question and its interruption
+        // in one poll, without an answer or an earlier running state.
+        let stopped = news.state == State::Stopped && news.fresh.last().is_some_and(|e| e.user);
+        if (runs || stopped) && self.open_attempt().is_none() {
             // How long it has been running is only known from its question.
             self.begin_there(None)
         }
@@ -303,6 +306,7 @@ impl Tab {
         let sent = asked.unwrap_or(at);
         self.begin_turn(Message::default(), Some(self.turn), sent);
         if let Some(a) = self.attempt() {
+            a.observed = true;
             a.start = moment(sent);
             a.status = Phase::Running;
             a.phase = "Yanıt bekleniyor".into()
@@ -310,7 +314,14 @@ impl Tab {
     }
     fn told_there(&mut self, entry: &Entry) {
         if self.open_attempt().is_none() {
+            if matches!(entry.part, Part::Stopped) && self.docs.last().is_none_or(|d| !d.user) {
+                return;
+            }
             self.begin_there(entry.at)
+        }
+        // A retry may follow immediately, with a different final state for the batch.
+        if matches!(entry.part, Part::Stopped) {
+            return self.over_there(State::Stopped, entry.at);
         }
         if let Part::Step(tool) = &entry.part {
             let known = self.attempt().map_or(0, |a| a.steps.len());

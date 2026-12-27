@@ -5,6 +5,7 @@ mod hunt;
 #[cfg(feature = "visual-test")]
 pub mod hunt;
 mod orders;
+mod remote_hunt;
 mod talks;
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,7 @@ pub enum Level {
     All,
     Chats,
     Projects,
+    Filter,
     Providers,
     Themes,
     Computers,
@@ -73,6 +75,7 @@ impl Level {
             Self::All => "Komutlar",
             Self::Chats => "Sohbetler",
             Self::Projects => "Projeler",
+            Self::Filter => "Proje filtresi",
             Self::Providers => "Yeni sohbet",
             Self::Themes => "Tema",
             Self::Computers => "Bilgisayarlar",
@@ -91,7 +94,7 @@ impl Level {
         match self {
             Self::All => "Komut, sohbet, proje veya ayar ara",
             Self::Chats => "Başlıklarda ve mesajlarda ara",
-            Self::Projects => "Proje ara",
+            Self::Projects | Self::Filter => "Proje ara",
             Self::Providers => "Asistan ara",
             Self::Themes => "Tema ara",
             Self::Computers => "Bilgisayar ara",
@@ -125,6 +128,10 @@ pub enum Move {
     Scrolled(f32),
     /// Messages with the words were found, or a part of the chats has none.
     Hunted(Trail, Round),
+    MoreHits,
+    SearchHost,
+    HostResults(remote_hunt::RemoteResults),
+    RetryHunt,
 }
 impl From<Move> for Msg {
     fn from(event: Move) -> Self {
@@ -241,6 +248,7 @@ pub struct Palette {
     offset: f32,
     /// The words are looked for in messages too.
     hunt: Option<Hunt>,
+    remote_hunt: Option<remote_hunt::RemoteHunt>,
     chats: Vec<Entry>,
     projects: Vec<Entry>,
     settings: Vec<Entry>,
@@ -309,7 +317,7 @@ impl App {
                 }
                 self.menu = None;
                 self.projects = false;
-                if self.width < 990. {
+                if self.width < 990. && level != Level::Filter {
                     self.left = false
                 }
                 self.popup = Some(Popup::Palette);
@@ -332,12 +340,13 @@ impl App {
                 return self.palette_back(false);
             }
             Move::Typed(s) => {
+                self.palette.remote_hunt = None;
                 self.palette.typed = s;
                 let hunt = self.hunt();
                 self.find_items();
                 return Task::batch([self.palette_top(), hunt]);
             }
-            Move::Over(i) => self.palette.at = i.min(self.palette.items.len()),
+            Move::Over(i) => self.palette.at = i.min(self.palette.items.len().saturating_sub(1)),
             Move::Step(down) => return self.palette_move(if down { 1 } else { -1 }, true),
             Move::Leap(down) => return self.palette_move(if down { 8 } else { -8 }, false),
             Move::Enter => return self.palette_run(self.palette.at),
@@ -345,6 +354,15 @@ impl App {
             Move::Back => return self.palette_back(false),
             Move::Leave => return self.palette_back(true),
             Move::Scrolled(y) => self.palette.offset = y,
+            Move::SearchHost => return self.search_host(),
+            Move::HostResults(result) => self.host_results(result),
+            Move::MoreHits => return self.more_hits(),
+            Move::RetryHunt => {
+                self.palette.hunt = None;
+                let task = self.hunt();
+                self.refill();
+                return task;
+            }
             Move::Hunted(trail, round) => return self.hunted(&trail, round),
         }
         Task::none()
@@ -365,6 +383,7 @@ impl App {
         }
         let (level, typed) = before.unwrap_or_default();
         let left = self.palette.level;
+        self.palette.remote_hunt = None;
         self.palette.level = level;
         self.palette.typed = typed;
         let hunt = self.hunt();
@@ -406,6 +425,7 @@ impl App {
                 let from = self.palette.level;
                 let typed = std::mem::take(&mut self.palette.typed);
                 self.palette.way.push((from, typed));
+                self.palette.remote_hunt = None;
                 self.palette.level = level;
                 self.find_items();
                 let fetch = self.fetch_level();
@@ -414,6 +434,7 @@ impl App {
             Go::With(level) => {
                 let (from, typed) = (self.palette.level, self.palette.typed.clone());
                 self.palette.way.push((from, typed));
+                self.palette.remote_hunt = None;
                 self.palette.level = level;
                 let hunt = self.hunt();
                 self.find_items();
@@ -467,12 +488,18 @@ impl App {
     fn near_chats(&self) -> Vec<Entry> {
         let rows = &self.library.rows;
         let current = self.current().id;
-        let mut taken = Vec::new();
+        let mut taken = vec![false; rows.len()];
         let mut found = Vec::new();
         let home = |chat: &huddlemux_core::chat::Chat| self.home_of(&chat.cwd).to_owned();
-        for t in self.tabs.iter().filter(|t| t.ssh.is_none()) {
-            let record = rows.iter().position(|r| t.matches(&r.chat));
-            taken.extend(record);
+        for (t, record) in self
+            .tabs
+            .iter()
+            .zip(self.tab_records())
+            .filter(|(t, _)| t.ssh.is_none())
+        {
+            if let Some(i) = record {
+                taken[i] = true;
+            }
             let started = t.chat.id.is_some() || !t.docs.is_empty() || t.busy || t.waiting();
             if !started {
                 continue;
@@ -494,7 +521,7 @@ impl App {
             ))
         }
         for (i, r) in rows.iter().enumerate() {
-            if !taken.contains(&i) {
+            if !taken[i] {
                 let go = Msg::Open(i);
                 let home = home(&r.chat);
                 let entry = chat_entry(r.key.clone(), &r.title, (&r.chat, &home), go, None, r.last);
@@ -511,7 +538,11 @@ impl App {
         };
         let filed = found.into_iter().map(|(last, mut e)| {
             away(&mut e, last);
-            e
+            let folder = self.notes.folder(&e.item.id).unwrap_or_default();
+            let tint = crate::labels::name(self.notes.tint(&e.item.id));
+            e.also(folder, 0.7)
+                .also(tint, 0.6)
+                .also(&crate::lang::say(tint), 0.6)
         });
         filed.collect()
     }
@@ -576,7 +607,7 @@ impl App {
         let typed = self.palette.typed.trim_start();
         let orders_only = typed.starts_with(ONLY_ORDERS);
         let query = Query::new(typed.trim_start_matches(ONLY_ORDERS));
-        let (items, rest) = match self.palette.level {
+        let (mut items, rest) = match self.palette.level {
             Level::All if orders_only => {
                 let orders = self.orders();
                 if query.is_empty() {
@@ -623,7 +654,11 @@ impl App {
                 let head = "";
                 let entries = self.level_entries(level);
                 // The first question of a long chat is wanted as well.
-                let most = if level == Level::Own { 4 * MOST } else { MOST };
+                let most = match level {
+                    Level::Own => 4 * MOST,
+                    Level::Filter => entries.len(),
+                    _ => MOST,
+                };
                 let (mut items, rest) = if query.is_empty() {
                     let rest = entries.len().saturating_sub(most);
                     (headed(entries.into_iter().take(most), head), rest)
@@ -638,6 +673,9 @@ impl App {
                 (items, rest)
             }
         };
+        if !orders_only {
+            self.host_rows(&mut items);
+        }
         self.palette.items = items;
         self.palette.rest = rest;
         // The first one that can be used, or the one in use of a short list. The chat
@@ -654,6 +692,27 @@ impl App {
         match level {
             Level::All | Level::Files => Vec::new(),
             Level::Chats => self.palette.chats.clone(),
+            Level::Filter => self
+                .known_projects()
+                .into_iter()
+                .map(|(dir, _, _)| {
+                    let item = Item {
+                        id: format!("dir:{}", dir.display()),
+                        note: above(dir),
+                        end: if self.prefs.scope.as_deref() == Some(dir) {
+                            End::On
+                        } else {
+                            End::Nothing
+                        },
+                        ..Item::say(
+                            Sign::Icon("folder"),
+                            folder_name(dir),
+                            Msg::Only(Some(dir.to_owned())),
+                        )
+                    };
+                    Entry::new(item).also(&dir.to_string_lossy(), 0.4)
+                })
+                .collect(),
             Level::Projects => {
                 let mut all = self.palette.projects.clone();
                 let sign = Sign::Icon("folder-plus");

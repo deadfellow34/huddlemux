@@ -38,8 +38,10 @@ pub struct About {
     checked: Option<i64>,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
-    /// Cached byte count of `~/.huddlemux/cache/` after a manual clear.
+    /// Latest background measurement of the on-disk history cache.
     cache_bytes: Option<u64>,
+    measuring: bool,
+    measured: u64,
 }
 #[derive(Clone, Debug)]
 pub enum News {
@@ -52,6 +54,7 @@ pub enum News {
     ToldSilent(Result<Version, String>),
     ClearCache,
     CacheCleared(u64),
+    Measured(u64, u64),
 }
 impl From<News> for Msg {
     fn from(news: News) -> Self {
@@ -66,7 +69,45 @@ impl About {
     }
 }
 
+impl About {
+    fn needs_measurement(&mut self, revision: u64) -> bool {
+        if self.measuring || self.measured == revision {
+            return false;
+        }
+        self.measuring = true;
+        true
+    }
+}
+
+#[test]
+fn about_measures_once_per_revision_even_across_many_redraws() {
+    let mut about = About::default();
+    assert!(about.needs_measurement(1));
+    for _ in 0..100 {
+        assert!(!about.needs_measurement(1));
+    }
+    assert!(!about.needs_measurement(2));
+    about.measuring = false;
+    about.measured = 1;
+    assert!(!about.needs_measurement(1));
+    assert!(about.needs_measurement(2));
+}
 impl App {
+    pub(crate) fn cache_size_follow(&mut self) -> Task<Msg> {
+        if self.page != crate::app::Page::Settings
+            || self.preferences != crate::app::SettingsTab::About
+        {
+            self.about.measured = 0;
+            return Task::none();
+        }
+        let revision = crate::fast_cache::revision();
+        if !self.about.needs_measurement(revision) {
+            return Task::none();
+        }
+        blocking(crate::fast_cache::total_bytes, move |bytes| {
+            News::Measured(revision, bytes).into()
+        })
+    }
     pub(crate) fn news(&mut self, news: News) -> Task<Msg> {
         match news {
             News::Facts => self.about.facts ^= true,
@@ -104,7 +145,17 @@ impl App {
                     News::CacheCleared(left).into()
                 });
             }
+            News::Measured(revision, bytes) => {
+                self.about.measuring = false;
+                if revision == crate::fast_cache::revision() {
+                    self.about.measured = revision;
+                    self.about.cache_bytes = Some(bytes);
+                }
+            }
             News::CacheCleared(left) => {
+                if left > 0 {
+                    return self.toast(crate::toast::Toast::error("Önbellekte dosyalar kaldı."));
+                }
                 self.about.cache_bytes = Some(left);
                 return self.toast(crate::toast::Toast::new("Hızlı önbellek temizlendi."));
             }
@@ -178,11 +229,12 @@ impl App {
             let open = press("Klasörü aç", Look::Outline, Some(Act::Folder(dir).into()));
             Some(setting(title, format!("{hint}\n{}", tilde(&path)), open, c))
         };
-        let bytes = self
+        let bytes = self.about.cache_bytes.unwrap_or(0);
+        let size = self
             .about
             .cache_bytes
-            .unwrap_or_else(crate::fast_cache::total_bytes);
-        let size = crate::fast_cache::format_bytes(bytes);
+            .map(crate::fast_cache::format_bytes)
+            .unwrap_or_else(|| "…".into());
         let clear = press(
             "Önbelleği temizle",
             Look::Outline,
@@ -243,7 +295,25 @@ impl App {
             c.muted
         ));
         column![
-            column![head, trouble].spacing(12),
+            column![
+                head,
+                trouble,
+                row![
+                    press(
+                        crate::suite::guide::TITLE,
+                        Look::Outline,
+                        Some(crate::suite::Act::Open(crate::suite::DialogKind::Guide).into())
+                    ),
+                    press(
+                        "Yenilikler",
+                        Look::Outline,
+                        Some(crate::suite::guide::Page::News.message())
+                    )
+                ]
+                .spacing(8)
+                .wrap()
+            ]
+            .spacing(12),
             group(
                 "Güncellemeler",
                 [checked, Some(auto_update), Some(safety), guide],

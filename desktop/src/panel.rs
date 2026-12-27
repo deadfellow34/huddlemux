@@ -42,7 +42,7 @@ const ROOM: f32 = 1200.;
 const OVER: f32 = 620.;
 const REST: f32 = 48.;
 /// The edge to draw it by.
-const HANDLE: f32 = 4.;
+pub(crate) const HANDLE: f32 = 12.;
 /// From this width on the tabs have room for numbers.
 const ROOMY: f32 = 400.;
 
@@ -463,7 +463,11 @@ impl App {
             let hint = Do::Sidebar.hint("Sohbetleri göster");
             bar = bar.push(tool("panel", hint, Msg::ToggleLeft, c))
         }
-        for tab in Tab::ALL.into_iter().filter(|tab| self.has_tab(*tab)) {
+        for tab in self
+            .panel_tools()
+            .into_iter()
+            .filter(|tab| self.has_tab(*tab))
+        {
             bar = bar.push(self.tab_button(tab, width >= ROOMY, c))
         }
         bar = bar.push(space().width(Fill));

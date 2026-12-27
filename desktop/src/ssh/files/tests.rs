@@ -1,7 +1,7 @@
 use super::*;
 use crate::testing::{Window, run};
 use iced::widget::text_editor::Content;
-use std::sync::Mutex;
+use std::{path::PathBuf, sync::Mutex};
 
 struct Folder(PathBuf);
 impl Folder {
@@ -41,12 +41,13 @@ fn app(room: u64) -> (App, Asked) {
         match v["op"].as_str().unwrap_or_default() {
             "new" => Ok(json!({"key":7})),
             "send" => Ok(json!({"revision":1,"active":true})),
+            "queue-steer-v1" => Ok(json!({"delivery_id":v["delivery_id"]})),
             "queue" => Ok(json!({
                 "identity": "p:codex:bir",
                 "version": "111111111111111111111111",
                 "serial": 1,
                 "paused": false,
-                "rows": [{"id": 1, "turn": v["turn"], "text": v["text"]}]
+                "rows": [{"id": 1, "turn": v["turn"], "text": v["text"],"expected_files": v["expected_files"]}]
             })),
             "file" if v["file"].is_null() => {
                 count += 1;
@@ -82,6 +83,196 @@ fn names(a: &App) -> Vec<String> {
 }
 fn of<'a>(asked: &'a [Value], op: &str) -> Vec<&'a Value> {
     asked.iter().filter(|v| v["op"] == op).collect()
+}
+
+fn active_with_pictures(room: u64, live: bool) -> (App, Asked) {
+    let (mut a, asked) = app(room);
+    a.page = Page::Chat;
+    a.width = crate::testing::WINDOW.width;
+    a.height = crate::testing::WINDOW.height;
+    a.left = false;
+    a.ssh_offers(&["codex"]);
+    let t = a.tab();
+    t.chat.connection = Connection::Codex;
+    t.chat.id = Some("bir".into());
+    t.ssh.as_mut().unwrap().key = 7;
+    (t.turn, t.busy) = (1, true);
+    t.begin_attempt("Başla".into(), None);
+    let space = t.ssh.as_ref().unwrap().space.clone();
+    if live {
+        a.ssh
+            .links
+            .get_mut(&space)
+            .unwrap()
+            .features
+            .push("steer-images-v1".into());
+    }
+    steer_poll(&mut a, "ready", true);
+    (a, asked)
+}
+
+fn steer_poll(a: &mut App, status: &str, active: bool) {
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    let (space, id, turn, seq) = (s.space.clone(), t.id, t.turn, s.seq + 1);
+    let mut response = json!({"reply":{"v":1,"revision":0,"active":active,"offset":0},
+        "steering":status, "steer_serial":u64::from(status == "accepted")});
+    if let Some(id) = t.followups.steered_id() {
+        response["steer_delivery_id"] = json!(s.delivery.upload_ticket(id));
+    }
+    let task = a.ssh_reply(0, &space, id, turn, Op::Poll, Ok((seq, response)));
+    let _ = crate::testing::answers(task);
+}
+
+#[test]
+fn interrupt_two_ssh_photos_uploads_only_the_head_after_the_stop() {
+    let f = Folder::new("interrupt-two");
+    let (mut a, asked) = active_with_pictures(u64::MAX, false);
+    let later = f.picture("second.png");
+    for (name, path) in [("First", f.picture("first.png")), ("Second", later.clone())] {
+        drop_in(&mut a, &[path]);
+        write(&mut a, name);
+        let t = a.tab();
+        let msg = t.written();
+        t.unload();
+        t.draft = Content::default();
+        t.followups.admit(msg, 1).unwrap();
+        t.followups.show = true;
+    }
+    let mut w = Window::new();
+    assert!(!w.texts(&a).iter().any(|s| s == "Bu tura ilet"));
+    let click = w
+        .clicked(&a, "Durdur ve gönder")
+        .into_iter()
+        .find(|m| matches!(m, Msg::Queue(crate::follow::Action::Interrupt(..))))
+        .unwrap();
+    let _ = crate::testing::answers(a.update(click));
+    assert!(a.current().cancelled);
+    assert_eq!(of(&asked.lock().unwrap(), "cancel").len(), 1);
+    steer_poll(&mut a, "", true);
+    assert!(!a.current().followups.ready);
+    assert!(of(&asked.lock().unwrap(), "file").is_empty());
+    steer_poll(&mut a, "", false);
+    write(&mut a, "Unrelated draft");
+    let task = a.go_on();
+    assert!(a.current().brings() && !a.current().cancelled);
+    let _ = crate::testing::answers(a.update(Msg::Queue(crate::follow::Action::Toggle)));
+    assert!(a.current().followups.pending.is_none());
+    assert!(of(&asked.lock().unwrap(), "queue").is_empty());
+    done(&mut a, task);
+    assert_eq!(a.current().draft.text(), "Unrelated draft");
+    let rows = &a.current().followups;
+    assert_eq!(rows.queue.rows().len(), 1);
+    assert_eq!(crate::pictures::paths(rows.pictures(2)), [later]);
+    let asked = asked.lock().unwrap();
+    let sends = of(&asked, "send");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0]["entry"], 1);
+    assert_eq!(sends[0]["text"], "First");
+    assert_eq!(sends[0]["files"], json!([format!("{:024}", 1)]));
+    assert_eq!(of(&asked, "file")[0]["name"], "first.png");
+}
+
+#[test]
+fn live_picture_ssh_row_is_preserved_if_the_upload_becomes_stale() {
+    use crate::follow::Action;
+    let f = Folder::new("steer-stale");
+    for scenario in ["changed", "stopped", "finished"] {
+        let (mut a, asked) = active_with_pictures(u64::MAX, true);
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        a.ssh
+            .links
+            .get_mut(&space)
+            .unwrap()
+            .features
+            .push("delivery-v1".into());
+        let photo = f.picture("later.png");
+        drop_in(&mut a, &[photo.clone(), f.picture("other.png")]);
+        write(&mut a, "Later");
+        let t = a.tab();
+        let msg = t.written();
+        t.unload();
+        t.draft = Content::default();
+        t.followups.admit(msg, 1).unwrap();
+        t.followups.show = true;
+        let mut w = Window::new();
+        assert!(w.texts(&a).iter().any(|s| s == "Bu tura ilet"));
+        if scenario == "changed" {
+            std::fs::write(&photo, b"not a picture").unwrap();
+        }
+        let task = a.update(Msg::Queue(Action::Into(1)));
+        assert!(a.current().followups.live_upload.is_some());
+        if scenario == "stopped" {
+            let _ = a.update(Msg::Cancel);
+            assert!(a.current().cancelled);
+            assert!(a.current().followups.live_upload.is_none());
+        } else if scenario == "finished" {
+            steer_poll(&mut a, "", false);
+            assert!(a.current().followups.live_upload.is_none());
+            assert!(
+                a.current()
+                    .ssh
+                    .as_ref()
+                    .unwrap()
+                    .delivery
+                    .label()
+                    .starts_with('!')
+            );
+        }
+        run(
+            &mut a,
+            task,
+            |m| matches!(m, Msg::Ssh(ui) if matches!(**ui,Ui::Result(..))),
+        );
+        let t = a.current();
+        assert!(t.followups.queue.paused);
+        assert_eq!(t.followups.pictures(1).len(), 2);
+        let asked = asked.lock().unwrap();
+        assert!(of(&asked, "queue-steer-v1").is_empty());
+        assert!(of(&asked, "file").is_empty());
+    }
+}
+
+#[test]
+fn live_picture_ssh_draft_stays_in_queue_until_agent_receipt() {
+    let f = Folder::new("live-draft");
+    for room in [u64::MAX, 0] {
+        let (mut a, asked) = active_with_pictures(room, true);
+        a.prefs.direct = true;
+        drop_in(&mut a, &[f.picture("live.png")]);
+        write(&mut a, "Bak");
+        let task = a.update(Msg::Send);
+        run(&mut a, task, |m| {
+            matches!(m,Msg::Ssh(ui) if matches!(**ui,
+            Ui::Result(_,_,_,_,Op::Queue,_) | Ui::Result(_,_,_,_,Op::Steer(_),Err(_))))
+        });
+        assert_eq!(a.current().followups.pictures(1).len(), 1);
+        assert_eq!(a.current().followups.queue.rows().len(), 1);
+        {
+            let asked = asked.lock().unwrap();
+            assert!(of(&asked, "cancel").is_empty() && of(&asked, "send").is_empty());
+            assert!(of(&asked, "steer").is_empty());
+            let live = of(&asked, "queue-steer-v1");
+            if room == 0 {
+                assert!(live.is_empty());
+                assert!(a.current().followups.queue.paused);
+                continue;
+            }
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0]["text"], "Bak");
+            assert_eq!(live[0]["files"], json!([format!("{:024}", 1)]));
+        }
+        steer_poll(&mut a, "accepted", true);
+        let t = a.current();
+        assert!(t.busy && !t.cancelled && t.followups.queue.rows().is_empty());
+        assert!(t.followups.pictures(1).is_empty());
+        let asked = asked.lock().unwrap();
+        let calls = of(&asked, "queue");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["change"], "add");
+        assert_eq!(calls[0]["expected_files"], 1);
+        assert!(calls[0].get("files").is_none());
+    }
 }
 
 #[test]
@@ -622,4 +813,42 @@ fn a_message_that_has_waited_is_not_lost_with_its_files() {
     let _ = waits(&mut a, &f);
     let _ = a.update(Msg::Cancel);
     assert!(stays(&a));
+}
+
+#[test]
+fn replacing_a_queued_file_stops_before_the_first_upload_request() {
+    let folder = Folder::new("queue-changed");
+    let (mut a, asked) = app(u64::MAX);
+    let t = a.tab();
+    t.chat.id = Some("bir".into());
+    t.ssh.as_mut().unwrap().key = 7;
+    t.busy = true;
+    t.begin_attempt("Başla".into(), None);
+    let path = folder.file("document.txt", b"first");
+    drop_in(&mut a, std::slice::from_ref(&path));
+    write(&mut a, "Sonra");
+    let task = a.update(Msg::Send);
+    run(
+        &mut a,
+        task,
+        |m| matches!(m, Msg::Ssh(ui) if matches!(**ui, Ui::Result(..))),
+    );
+    fs::write(&path, b"replacement").unwrap();
+    a.tab().busy = false;
+    let task = a.dequeue();
+    run(
+        &mut a,
+        task,
+        |m| matches!(m, Msg::Ssh(ui) if matches!(**ui, Ui::Brought(..))),
+    );
+    assert!(
+        a.current().error.contains("document.txt değişti"),
+        "{}",
+        a.current().error
+    );
+    assert!(a.current().followups.queue.paused);
+    assert_eq!(a.current().followups.pictures(1).len(), 1);
+    let requests = asked.lock().unwrap();
+    assert!(of(&requests, "file").is_empty());
+    assert!(of(&requests, "send").is_empty());
 }

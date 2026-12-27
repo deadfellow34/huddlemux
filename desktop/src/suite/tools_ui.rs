@@ -529,10 +529,31 @@ impl App {
 
     // --- #11 Interactive MCP & Skills Manager ---
     pub(super) fn mcp_act(&mut self, act: Act) -> Task<Msg> {
+        let active = self.panel_key(&self.extra.suite.mcp_request);
         match act {
+            Act::McpLoaded(key, _)
+            | Act::McpAdd(key)
+            | Act::McpToggleServer(key, ..)
+            | Act::McpToggleSkill(key, ..)
+                if Some(key) != active
+                    || !matches!(
+                        self.extra.card,
+                        Some(extra::Card::Suite(super::DialogKind::Mcp))
+                    ) =>
+            {
+                return Task::none();
+            }
             Act::McpName(s) => self.extra.suite.mcp_name = s,
             Act::McpTarget(s) => self.extra.suite.mcp_target = s,
             Act::McpRefresh => {
+                if active.is_none() {
+                    self.extra.suite.mcp_name.clear();
+                    self.extra.suite.mcp_target.clear();
+                }
+                self.extra.suite.mcp = Default::default();
+                let request = self.panel_request();
+                let key = request.key;
+                self.extra.suite.mcp_request = Some(request);
                 self.extra.suite.mcp_busy = true;
                 return self.suite_bridge(
                     json!({"op":"mcp","action":"list"}),
@@ -543,10 +564,10 @@ impl App {
                         Ok(mcp_manage::decode(&p))
                     },
                     |dir| Ok(mcp_manage::inspect(&dir)),
-                    |res| Act::McpLoaded(res).into(),
+                    move |res| Act::McpLoaded(key, res).into(),
                 );
             }
-            Act::McpAdd => {
+            Act::McpAdd(key) => {
                 let name = self.extra.suite.mcp_name.trim().to_owned();
                 let target = self.extra.suite.mcp_target.trim().to_owned();
                 if name.is_empty() || target.is_empty() {
@@ -564,10 +585,10 @@ impl App {
                         Ok(mcp_manage::decode(&p))
                     },
                     move |dir| mcp_manage::add_server(&dir, &n2, &t2),
-                    |res| Act::McpLoaded(res).into(),
+                    move |res| Act::McpLoaded(key, res).into(),
                 );
             }
-            Act::McpToggleServer(name, on) => {
+            Act::McpToggleServer(key, name, on) => {
                 let n2 = name.clone();
                 return self.suite_bridge(
                     json!({"op":"mcp","action":"toggle_server","name":name,"enabled":on}),
@@ -578,10 +599,10 @@ impl App {
                         Ok(mcp_manage::decode(&p))
                     },
                     move |dir| mcp_manage::toggle_server(&dir, &n2, on),
-                    |res| Act::McpLoaded(res).into(),
+                    move |res| Act::McpLoaded(key, res).into(),
                 );
             }
-            Act::McpToggleSkill(owner, name, on) => {
+            Act::McpToggleSkill(key, owner, name, on) => {
                 let (o2, n2) = (owner.clone(), name.clone());
                 return self.suite_bridge(
                     json!({"op":"mcp","action":"toggle_skill","owner":owner,"name":name,"enabled":on}),
@@ -591,14 +612,14 @@ impl App {
                         Ok(mcp_manage::decode(&p))
                     },
                     move |dir| mcp_manage::toggle_skill(&dir, &o2, &n2, on),
-                    |res| Act::McpLoaded(res).into(),
+                    move |res| Act::McpLoaded(key, res).into(),
                 );
             }
-            Act::McpLoaded(Ok(inv)) => {
+            Act::McpLoaded(_, Ok(inv)) => {
                 self.extra.suite.mcp_busy = false;
                 self.extra.suite.mcp = inv;
             }
-            Act::McpLoaded(Err(e)) => {
+            Act::McpLoaded(_, Err(e)) => {
                 self.extra.suite.mcp_busy = false;
                 return self.toast(Toast::error(e));
             }
@@ -608,7 +629,15 @@ impl App {
     }
 
     pub(super) fn mcp_card(&self, c: Ink) -> El<'_> {
-        let inv = &self.extra.suite.mcp;
+        let key = self
+            .panel_key(&self.extra.suite.mcp_request)
+            .unwrap_or_default();
+        let empty = Default::default();
+        let inv = if key == 0 {
+            &empty
+        } else {
+            &self.extra.suite.mcp
+        };
         let srv_rows = inv.servers.iter().map(|s| {
             container(
                 row![
@@ -623,7 +652,7 @@ impl App {
                     .width(Fill),
                     switch(
                         s.enabled,
-                        Act::McpToggleServer(s.name.clone(), !s.enabled).into(),
+                        Act::McpToggleServer(key, s.name.clone(), !s.enabled).into(),
                         c
                     )
                 ]
@@ -646,7 +675,8 @@ impl App {
                     container(small(format!("{} · {}", s.name, owner), c.fg)).width(Fill),
                     switch(
                         s.enabled,
-                        Act::McpToggleSkill(s.owner.clone(), s.name.clone(), !s.enabled).into(),
+                        Act::McpToggleSkill(key, s.owner.clone(), s.name.clone(), !s.enabled)
+                            .into(),
                         c
                     )
                 ]
@@ -664,8 +694,8 @@ impl App {
                 .on_input(|s| Act::McpName(s).into()),
             field("Komut veya https:// URL", &self.extra.suite.mcp_target)
                 .on_input(|s| Act::McpTarget(s).into())
-                .on_submit(Act::McpAdd.into()),
-            press("Ekle", Look::Primary, Some(Act::McpAdd.into()))
+                .on_submit(Act::McpAdd(key).into()),
+            press("Ekle", Look::Primary, Some(Act::McpAdd(key).into()))
         ]
         .spacing(8)
         .align_y(Center);
@@ -713,19 +743,40 @@ impl App {
                 if self.extra.suite.voice_listening {
                     return Task::none();
                 }
+                let id = self.current().id;
                 self.extra.suite.voice_listening = true;
                 let english = self.prefs.language == crate::lang::Language::English;
                 Task::batch([
                     self.toast(Toast::new("Dinleniyor… (konuş, bitince otomatik yazılır)")),
                     blocking(
                         move || huddlemux_core::voice::dictate_once(english, 10),
-                        |res| Act::VoiceDone(res).into(),
+                        move |res| Act::VoiceDone(id, res).into(),
                     ),
                 ])
             }
-            Act::VoiceDone(Ok(spoken)) => {
+            Act::VoiceDone(id, Ok(spoken)) => {
                 self.extra.suite.voice_listening = false;
-                let t = self.tab();
+                let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                    // Preserve the transcript in a separate, unsent, folderless draft.
+                    let chat = huddlemux_core::chat::Chat::at(
+                        self.current().chat.connection,
+                        Default::default(),
+                        None,
+                    )
+                    .expect("a new chat");
+                    self.serial += 1;
+                    let mut tab = crate::app::Tab::new(
+                        self.serial,
+                        chat,
+                        crate::lang::pick("Dikte", "Dictation").into(),
+                    );
+                    tab.draft = iced::widget::text_editor::Content::with_text(&spoken);
+                    self.tabs.push(tab);
+                    return self.toast(Toast::new(crate::lang::pick(
+                        "Dikte yeni bir taslağa kaydedildi.",
+                        "Dictation saved in a new draft.",
+                    )));
+                };
                 let current = t.draft.text();
                 let next = if current.trim().is_empty() {
                     spoken
@@ -733,9 +784,13 @@ impl App {
                     format!("{} {spoken}", current.trim_end())
                 };
                 t.draft = iced::widget::text_editor::Content::with_text(&next);
-                crate::app::focus()
+                if self.current().id == id {
+                    crate::app::focus()
+                } else {
+                    Task::none()
+                }
             }
-            Act::VoiceDone(Err(e)) => {
+            Act::VoiceDone(_, Err(e)) => {
                 self.extra.suite.voice_listening = false;
                 self.toast(Toast::error(e))
             }

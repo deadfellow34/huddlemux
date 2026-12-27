@@ -55,7 +55,10 @@ fn prune(dir: &Path) -> Result<(), String> {
         {
             continue;
         }
-        if old(&path, TTL) && system::lock(&path.join("live"), false).is_ok() {
+        if old(&path, TTL)
+            && system::lock(&path.join("live"), false).is_ok()
+            && !super::queue::awaits(&path)
+        {
             let _ = fs::remove_dir_all(path);
         } else {
             count += 1;
@@ -74,10 +77,18 @@ impl Ticket {
         v: &Value<'_>,
     ) -> Result<Option<Self>, String> {
         let persistent = v["persistent"].yes();
-        if !v["delivery_id"].exists() && !persistent {
-            return Ok(None);
-        }
-        let id = v["delivery_id"].text();
+        // A client predating delivery-v1 still needs a durable receipt for
+        // a queue claim. It can recover that row through an ordinary read.
+        let generated;
+        let id = if !v["delivery_id"].exists() && !persistent {
+            if v["op"].text() != "send" || !v["entry"].exists() {
+                return Ok(None);
+            }
+            generated = format!("{}{}", super::random_code()?, &super::random_code()?[..8]);
+            &generated
+        } else {
+            v["delivery_id"].text()
+        };
         if !valid(id) || (persistent && (v["op"].text() != "send" || !cfg!(unix))) {
             return Err(BAD.into());
         }
@@ -126,6 +137,11 @@ impl Ticket {
             time::now()
         );
         system::atomic(&self.path.join("status"), wire.as_bytes()).map_err(|_| DISK.to_owned())
+    }
+    fn following(&self) -> bool {
+        self.persistent
+            && self.path.join("active").is_file()
+            && self.lock().is_err_and(|e| e == system::HELD)
     }
     pub fn lock(&self) -> Result<system::Lock, String> {
         system::lock(&self.path.join("live"), false)
@@ -200,30 +216,47 @@ impl Project {
             "runs" => {
                 let dir = store(&self.root)?;
                 let mut runs = Vec::new();
+                let history = v["history"].yes();
                 for entry in fs::read_dir(dir).map_err(|_| DISK)?.flatten() {
                     let name = entry.file_name();
                     let id = name.to_string_lossy();
-                    if !valid(&id) || !entry.path().join("active").exists() {
+                    if !valid(&id) || !history && !entry.path().join("active").exists() {
                         continue;
                     }
                     if let Ok((ticket, status)) = Ticket::read(&self.root, &id)
                         && ticket.persistent
-                        && status.contains(r#""state":"running""#)
+                        && let Some(row) = json::parse(status.as_bytes())
                     {
-                        runs.push(status);
-                    }
-                    if runs.len() >= 64 {
-                        break;
+                        let following = ticket.following();
+                        let active =
+                            following || matches!(row["state"].text(), "running" | "starting");
+                        let at = row["at"].number::<i64>().unwrap_or(0);
+                        let status = if following {
+                            status.replacen('{', r#"{"following":true,"#, 1)
+                        } else {
+                            status
+                        };
+                        if history || active {
+                            runs.push((active, at, status));
+                        }
                     }
                 }
-                Ok(format!(r#"{{"runs":[{}]}}"#, runs.join(",")))
+                runs.sort_unstable_by(|a, b| b.cmp(a));
+                let rows = runs
+                    .into_iter()
+                    .take(64)
+                    .map(|(_, _, s)| s)
+                    .collect::<Vec<_>>();
+                Ok(format!(r#"{{"runs":[{}]}}"#, rows.join(",")))
             }
             "attach" => {
                 if !self.write {
                     return Err(READ_ONLY.into());
                 }
                 let (ticket, status) = Ticket::read(&self.root, id)?;
-                if !ticket.persistent || !status.contains(r#""state":"running""#) {
+                if !ticket.persistent
+                    || (!status.contains(r#""state":"running""#) && !ticket.following())
+                {
                     return Err(STALE.into());
                 }
                 let key = if let Some((&key, _)) = self
@@ -248,8 +281,18 @@ impl Project {
                     self.slots.insert(self.next, slot);
                     self.next
                 };
+                // Attaching skips the history read. Supply its queue snapshot
+                // here so a reconnecting window can match its local files.
+                let mut queue = String::new();
+                if !ticket.session.is_empty() {
+                    let mut chat = self.slots[&key].chat.clone();
+                    chat.id = Some(ticket.session.clone());
+                    let state = super::queue::transact(&self.root, &chat, None, None)
+                        .unwrap_or_else(|_| "null".into());
+                    queue = format!(r#","queue":{state}"#);
+                }
                 Ok(format!(
-                    r#"{{"key":{key},"revision":{},"session":{},"provider":{},"active":true}}"#,
+                    r#"{{"key":{key},"revision":{},"session":{},"provider":{},"active":true{queue}}}"#,
                     ticket.revision,
                     quote(&ticket.session),
                     quote(&ticket.provider)
@@ -277,6 +320,9 @@ impl Tracker {
             accepted: false,
         })
     }
+    pub fn persistent(&self) -> bool {
+        self.ticket.persistent
+    }
     pub fn session(&mut self, id: &str) {
         self.ticket.session = id.to_owned();
         let delivery = if self.accepted {
@@ -293,8 +339,34 @@ impl Tracker {
             let _ = self.ticket.record("running", "accepted", None);
         }
     }
-    pub fn finish(self, state: &str, delivery: &str, session: Option<&str>) {
+    pub fn finish(&self, state: &str, delivery: &str, session: Option<&str>) {
         let delivery = if self.accepted { "accepted" } else { delivery };
         let _ = self.ticket.record(state, delivery, session);
     }
+}
+
+#[test]
+fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard() {
+    let path = std::env::temp_dir().join(super::random_code().unwrap());
+    fs::create_dir(&path).unwrap();
+    let ticket = Ticket {
+        id: "a".repeat(32),
+        path: path.clone(),
+        persistent: true,
+        provider: "codex".into(),
+        revision: 1,
+        session: "s1".into(),
+    };
+    let guard = Tracker::begin(ticket.clone()).unwrap();
+    fs::write(path.join("active"), b"").unwrap();
+    guard.finish("done", "accepted", None);
+    assert!(ticket.following());
+    assert!(
+        fs::read_to_string(path.join("status"))
+            .unwrap()
+            .contains(r#""state":"done""#)
+    );
+    drop(guard);
+    assert!(!ticket.following());
+    fs::remove_dir_all(path).unwrap();
 }

@@ -109,6 +109,7 @@ impl What {
 
 pub enum Errand {
     Commit {
+        review: Option<String>,
         message: String,
         paths: Vec<String>,
         /// Those of which only some blocks go in.
@@ -161,6 +162,7 @@ impl Errand {
         let quiet = |message| Done::new(message, "");
         match self {
             Self::Commit {
+                review,
                 message,
                 paths,
                 parts,
@@ -168,8 +170,9 @@ impl Errand {
                 ..
             } => Commit::amend(dir, &oid, &message, &paths)?
                 .with(&parts)?
-                .run(report, cancel),
+                .run_reviewed(review.as_deref(), report, cancel),
             Self::Commit {
+                review,
                 message,
                 paths,
                 parts,
@@ -177,7 +180,7 @@ impl Errand {
                 ..
             } => Commit::prepare(dir, &message, &paths, branch.as_deref())?
                 .with(&parts)?
-                .run(report, cancel),
+                .run_reviewed(review.as_deref(), report, cancel),
             Self::Plan(plan) => plan.run(report, cancel),
             Self::Pull => Pull::prepare(dir)?.run(report, cancel),
             Self::Fetch => Fetch::prepare(dir)?.run(report, cancel),

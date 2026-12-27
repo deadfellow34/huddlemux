@@ -218,7 +218,9 @@ impl App {
             Call::Merge => return self.palette_event(Move::Open(Level::Merge, String::new())),
             Call::Switch(name, new) => return self.road_to(&name, new),
             Call::Take(from) => return self.road_in(from),
-            Call::Older => json!({"action":"command","line":LOG,"skip":repo.past.len()}),
+            Call::Older => {
+                json!({"action":"command","line":LOG,"skip":repo.past.len(),"filters":repo.applied_filters})
+            }
             Call::CheckWhole => return repo.checks_whole(),
             Call::Check => {
                 repo.leaves_whole();
@@ -294,7 +296,9 @@ impl App {
             (Pane::Whole, Some(whole)) if shut.is_none() => {
                 json!({"action":"since","commit":whole.base})
             }
-            (Pane::Past, _) => typed(LOG.into()),
+            (Pane::Past, _) => {
+                json!({"action":"command","line":LOG,"filters":repo.applied_filters})
+            }
             // What the chat did itself comes with the list.
             _ if tells => json!({"action":"command","line":LOOK,"mine":true}),
             _ => typed(LOOK.into()),
@@ -417,7 +421,12 @@ impl App {
             if look || log || since {
                 repo.brought.whole = view.whole
             }
-            if log && !view.bare {
+            if log
+                && !view.bare
+                && (sent["filters"] == json!(repo.applied_filters)
+                    || (sent["filters"].is_null()
+                        && repo.applied_filters.iter().all(String::is_empty)))
+            {
                 let skip = sent["skip"].as_u64().unwrap_or_default();
                 keep_past(repo, skip as usize, view.past, !view.more)
             }

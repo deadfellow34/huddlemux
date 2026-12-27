@@ -15,6 +15,7 @@ pub(super) struct Metrics {
     context: Option<Context>,
     stats: Option<crate::index::Stats>,
     model: String,
+    effort: String,
     summary: String,
     thinking: bool,
     phase: String,
@@ -66,6 +67,7 @@ impl Metrics {
             self.stats = Some(h.stats);
         }
         self.model = public(&h.model);
+        self.effort = public(&h.effort);
         self.summary = summary(&h.progress.summary);
         self.phase = public(&h.progress.phase);
         self.note = public(&h.progress.note);
@@ -140,6 +142,7 @@ impl Metrics {
                 estimated: x["estimated"].yes(),
             });
             m.model = public(v["model"].text());
+            m.effort = public(v["effort"].text());
             m.summary = summary(v["summary"].text());
             m.thinking = v["thinking"].yes();
             m.phase = public(v["phase"].text());
@@ -242,8 +245,8 @@ impl Metrics {
             },
         );
         fields.push_str(&format!(
-            r#""context":{context},{stats}"model":{},"summary":{},"thinking":{},"phase":{},"note":{},"tools":[{tools}],"plan":[{plan}],{events}"#,
-            quote(&self.model),quote(&self.summary),self.thinking,quote(&self.phase),quote(&self.note)
+            r#""context":{context},{stats}"model":{},"effort":{},"summary":{},"thinking":{},"phase":{},"note":{},"tools":[{tools}],"plan":[{plan}],{events}"#,
+            quote(&self.model),quote(&self.effort),quote(&self.summary),self.thinking,quote(&self.phase),quote(&self.note)
         ));
         fields
     }
@@ -343,11 +346,13 @@ mod tests {
         let chat = crate::chat::Chat::new(crate::model::Provider::Codex, None).unwrap();
         let mut hud = Hud::new(&chat, &Default::default());
         hud.progress.events = 7;
+        hud.effort = "xhigh".into();
         let mut m = Metrics::default();
         m.refresh(&hud);
         let body = format!(r#"{{{}"turn":1}}"#, m.fields());
         let v = crate::json::parse(body.as_bytes()).unwrap();
         assert_eq!(v["events"].number::<u64>(), Some(7));
+        assert!(Metrics::decode(&v).fields().contains(r#""effort":"xhigh""#));
         assert!(Metrics::decode(&v).fields().contains(r#""events":7,"#));
     }
 }

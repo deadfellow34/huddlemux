@@ -188,6 +188,43 @@ fn a_panorama_stays_inside_its_queue_tile_in_the_software_renderer() {
 }
 
 #[test]
+fn scrolling_a_thousand_messages_releases_offscreen_previews() {
+    let f = Folder::new("budget");
+    let (mut a, _) = app();
+    let file = f.picture("one.png");
+    let t = a.tab();
+    t.viewport = 800.;
+    t.follow = true;
+    for _ in 0..1000 {
+        let mut doc = crate::app::Doc::new(true, "Bak".into());
+        doc.hold(kept(vec![file.clone(); 4]));
+        t.heights.push(140.);
+        t.docs.push(doc);
+    }
+    let task = t.update_previews();
+    done(&mut a, task);
+    let decoded = |a: &App| {
+        a.current()
+            .docs
+            .iter()
+            .flat_map(|d| &d.pictures)
+            .filter(|shot| shot.drawn())
+            .count()
+    };
+    assert!((1..=PREVIEW_COUNT).contains(&decoded(&a)));
+    let last = Arc::downgrade(&a.current().docs[999].pictures[0].look);
+    assert!(last.upgrade().unwrap().get().is_some());
+    let t = a.tab();
+    t.follow = false;
+    t.scroll = 140000.;
+    let task = t.update_previews();
+    done(&mut a, task);
+    assert!(last.upgrade().is_none());
+    assert!(a.current().docs[0].pictures[0].drawn());
+    assert!((1..=PREVIEW_COUNT).contains(&decoded(&a)));
+}
+
+#[test]
 fn discarded_attachments_need_no_decoder_or_redraw() {
     let f = Folder::new("closed");
     let (mut a, _asked) = app();
@@ -648,4 +685,21 @@ fn an_old_message_tells_how_many_pictures_it_had() {
         "{texts:?}"
     );
     assert_eq!(texts.iter().filter(|t| t.contains("gönderildi")).count(), 1);
+}
+
+#[test]
+fn cancelling_deferred_enter_keeps_the_file_without_sending() {
+    let f = Folder::new("wait-cancel");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "Bak");
+    let read = a.update(Msg::Dropped(vec![f.picture("later.png")]));
+    let _ = a.update(Msg::Send);
+    assert!(a.current().opening.delayed());
+    assert_eq!(a.switch_blocker(), Some("Dosyalar okunuyor…"));
+    let _ = a.update(Act::CancelSend(tab).into());
+    done(&mut a, read);
+    assert!(asked.try_recv().is_err());
+    assert_eq!(names(&a.current().pictures), ["later.png"]);
+    assert_eq!(a.current().draft.text(), "Bak");
 }

@@ -15,8 +15,9 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+pub mod range;
 mod undo;
-pub use undo::{modified, undo};
+pub use undo::{modified, undo, undo_block};
 const MAX_BLOB: u64 = 8 * MIB;
 const MAX_POINT: u64 = 16 * MIB;
 const BAD: &str = "Geçmiş kaydı geçersiz veya eksik.";

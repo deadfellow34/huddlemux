@@ -23,6 +23,7 @@ mod rounds;
 mod steps;
 #[cfg(any(test, feature = "visual-test"))]
 mod stub;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -188,6 +189,9 @@ pub(crate) fn provider(bin: &str) -> Option<Connection> {
         .copied()
         .find(|c| !c.api() && c.provider().bin() == bin)
 }
+pub(crate) fn remote_runs() -> Msg {
+    message(Ui::Delivery(delivery::Action::Open))
+}
 pub(crate) fn message(event: Ui) -> Msg {
     Msg::Ssh(Arc::new(event))
 }
@@ -202,6 +206,8 @@ const DEVICE: u8 = 4;
 #[derive(Clone)]
 pub enum Ui {
     Delivery(delivery::Action),
+    SyncPanel(u64),
+    SyncNow(u64, bool),
     Step(Step),
     /// On to the next step, or the connection after the last one.
     Next,
@@ -231,6 +237,8 @@ pub enum Ui {
     Forget(Profile),
     Disconnect(String),
     Reconnect,
+    ReviewQueue(u64),
+    CachedStory(u64, u64, u64, String, Option<(String, Value)>),
     Projects(Profile),
     Select(String),
     /// The window of a computer was opened: true. It was there: false.
@@ -268,7 +276,9 @@ impl std::fmt::Debug for Ui {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Op {
+    Reattach,
     Receipt,
+    PriorReceipt,
     RefreshJobs,
     Queue,
     /// Serial expected in the poll after the host accepts this direction.
@@ -335,6 +345,9 @@ pub struct State {
     /// begins with that again, as long as this window is open.
     granted: HashSet<String>,
     /// Automatic reconnect attempts and last try timestamp per SSH space.
+    automatic: bool,
+    retry_errors: HashMap<String, String>,
+    cache_serial: u64,
     pub(crate) auto_retries: HashMap<String, (u8, Instant)>,
     /// An explicit disconnect takes precedence over automatic recovery for every tab.
     disconnected: HashSet<String>,
@@ -359,7 +372,7 @@ pub struct Link {
     /// The words with which the host names what it can do.
     pub features: Vec<String>,
     /// The Ortak that answered over there.
-    version: String,
+    pub(crate) version: String,
     /// The id of the computer when it was reached. Its address may have been corrected since.
     reached: String,
     /// Why the host takes no files.
@@ -383,12 +396,20 @@ pub struct Link {
 }
 #[derive(Default)]
 pub struct Target {
+    pub(crate) sync: sync::SyncStatus,
+    // Wait for the previous write grant before resuming a persistent worker.
+    pub(crate) reattach: bool,
+    pub(crate) replay_pending: bool,
+    pub(crate) replay_pages: Vec<Value>,
+    /// Display-only fallback. Agent numbers are connection-local, so never
+    /// use this list for actions or requesting a log from the new host.
+    pub(crate) previous_agents: Vec<huddlemux_core::agents::Agent>,
     pub(crate) delivery: delivery::Delivery,
     pub queue_version: String,
     pub steer_serial: u64,
     /// Acknowledged while a queue change may still be in flight.
     pub(super) accepted_entry: Option<u64>,
-    pub claim: Option<u64>,
+    pub claim: Option<huddlemux_core::queue::Entry>,
     pub(crate) bringing: Option<files::Bringing>,
     /// The files that are there for the message that goes now.
     pub files: Vec<String>,
@@ -405,6 +426,10 @@ pub struct Target {
     pub released: bool,
     pub previous: bool,
     pub polling: bool,
+    pub(crate) last_poll: Option<Instant>,
+    pub(crate) quiet_polls: u8,
+    pub(crate) cache_id: u64,
+    pub(crate) queue_changes: String,
     pub seq: u64,
     pub tokens: HashMap<u64, String>,
     /// The last notice of the host. Every poll brings it again.
@@ -512,8 +537,22 @@ impl State {
         }
     }
 
+    fn failed_reconnect(&mut self, error: String, permanent: bool) {
+        let id = self.form.id();
+        if let Some((tries, _)) = self.auto_retries.get_mut(&id) {
+            if permanent {
+                *tries = 3;
+            }
+            if *tries >= 3 {
+                self.retry_errors.insert(id, error);
+            }
+        }
+        self.abort();
+    }
+
     pub(crate) fn abort(&mut self) {
         self.generation += 1;
+        self.automatic = false;
         self.testing = false;
         self.peers.clear();
         self.hint.clear();
@@ -587,6 +626,15 @@ impl App {
         let state = &mut self.ssh;
         match event {
             Ui::Delivery(a) => return self.delivery_event(a),
+            Ui::SyncPanel(id) => {
+                if self.current().id == id
+                    && let Some(s) = &mut self.tab().ssh
+                {
+                    s.sync.expanded = !s.sync.expanded;
+                }
+                return Task::none();
+            }
+            Ui::SyncNow(id, history) => return self.sync_now(id, history),
             Ui::Step(step) if state.guide && !state.busy() => {
                 state.abort();
                 state.settle();
@@ -780,10 +828,17 @@ impl App {
             Ui::Opened(p, projects, done) => return self.ssh_opened(p, projects, done),
             Ui::Called(projects) => return self.ssh_called(projects),
             Ui::Comes(projects, turn, list) => return self.ssh_comes(projects, turn, list),
+            Ui::CachedStory(id, serial, turn, session, cached) => {
+                return self.ssh_cached_story(id, serial, turn, &session, cached);
+            }
+            Ui::ReviewQueue(id) if self.tabs[self.active].id == id => {
+                return self.ssh_read(id, false);
+            }
             Ui::Reconnect => {
                 let Some(profile) = self.ssh_link().map(|l| l.profile.clone()) else {
                     return Task::none();
                 };
+                self.ssh.retry_errors.remove(&profile.id());
                 self.ssh.auto_retries.remove(&profile.id());
                 return self.ssh_test(Some(profile), true);
             }
@@ -791,6 +846,11 @@ impl App {
                 state.testing = false;
                 match result {
                     Err(e) => {
+                        if state.automatic {
+                            let permanent = transport::help_step(&e) != Step::Device;
+                            state.failed_reconnect(e, permanent);
+                            return self.update(Msg::Page(Page::Chat));
+                        }
                         state.moved = false;
                         state.step = transport::help_step(&e);
                         // What a press can mend is no error any more.
@@ -814,6 +874,10 @@ impl App {
                         {
                             let id = state.form.last.clone();
                             return self.ssh_event(Ui::Select(id));
+                        }
+                        if state.automatic {
+                            state.failed_reconnect("Proje değişti. Yeniden bağlan.".into(), true);
+                            return self.update(Msg::Page(Page::Chat));
                         }
                         state.access = Access::Ssh;
                         return self.ssh_reached();
@@ -843,6 +907,10 @@ impl App {
                 let data = match reply {
                     Ok(v) => v,
                     Err(e) => {
+                        if state.automatic {
+                            state.failed_reconnect(e, false);
+                            return self.update(Msg::Page(Page::Chat));
+                        }
                         state.error = e;
                         return Task::none();
                     }
@@ -853,6 +921,10 @@ impl App {
                         .iter()
                         .any(|p| p["dir"] == dir && p["id"] == root)
                 {
+                    if state.automatic {
+                        state.failed_reconnect("Proje değişti. Yeniden bağlan.".into(), true);
+                        return self.update(Msg::Page(Page::Chat));
+                    }
                     state.error = "Proje değişti. Yeniden bağlan.".into();
                     state.abort();
                     return Task::none();
@@ -861,6 +933,7 @@ impl App {
                     return Task::none();
                 };
                 state.cancel = None;
+                state.automatic = false;
                 let mut profile = state.form.clone();
                 profile.last = root.clone();
                 let space = format!("{}#{}", profile.id(), root);
@@ -887,6 +960,7 @@ impl App {
                 let state = &mut self.ssh;
                 state.disconnected.remove(&profile.id());
                 state.auto_retries.remove(&profile.id());
+                state.retry_errors.remove(&profile.id());
                 let rows = items(&data["list"]["sessions"]).to_vec();
                 state.links.insert(
                     space.clone(),
@@ -923,12 +997,18 @@ impl App {
                 let active = self.tabs[self.active].id;
                 let mut focus_id = None;
                 let mut reload = Vec::new();
+                let can_resume = self.ssh.granted.contains(&space)
+                    && self.ssh.links[&space].knows("persistent-v1");
                 for tab in &mut self.tabs {
                     if tab.ssh.as_ref().is_none_or(|s| s.space != space) {
                         continue;
                     }
                     let known = moved::rejoin(tab, &space, &rows);
-                    if known {
+                    let target = tab.ssh.as_mut().unwrap();
+                    if can_resume && target.uncertain && target.delivery.live_ticket().is_some() {
+                        target.reattach = true;
+                        tab.loading = true;
+                    } else if known {
                         reload.push(tab.id)
                     }
                     if tab.id == active || known && focus_id.is_none() {
@@ -950,6 +1030,7 @@ impl App {
                 }
                 if let Some(id) = focus_id {
                     let mut tasks = vec![save, self.update(Msg::Focus(id))];
+                    reload.sort_by_key(|tab| *tab != id);
                     for tab in reload {
                         tasks.push(self.ssh_read(tab, false));
                     }

@@ -121,9 +121,9 @@ fn a_device_gets_what_the_switches_say_and_the_next_one_nothing() {
     a.share_open();
     a.share_ask("bir", "482913", 5);
     a.share_ask("iki", "100200", 5);
-    does(&mut a, Grant(Right::Cancel));
-    does(&mut a, Decide("bir".into(), true));
+    does(&mut a, Grant("bir".into(), Right::Cancel));
     does(&mut a, Decide("iki".into(), true));
+    does(&mut a, Decide("bir".into(), true));
     let hub = a.remote.live.hub.clone().unwrap();
     let s = hub.0.lock().unwrap();
     let given = |id: &str| says(s.pending[id].approved.unwrap());
@@ -307,4 +307,20 @@ fn rights_and_codes_are_written_for_people() {
     ] {
         assert_eq!(kind(agent), name)
     }
+}
+
+#[test]
+fn expiring_a_request_discards_its_proposed_rights() {
+    let mut a = app();
+    a.tabs.pop();
+    a.share_open();
+    a.share_ask("old", "123456", 1);
+    does(&mut a, Grant("old".into(), Right::Write));
+    let hub = a.remote.live.hub.clone().unwrap();
+    hub.0.lock().unwrap().pending.get_mut("old").unwrap().at -= PAIR;
+    a.share_ask("new", "123456", 1);
+    does(&mut a, Decide("new".into(), true));
+    let state = hub.0.lock().unwrap();
+    assert!(!state.pending.contains_key("old"));
+    assert_eq!(state.pending["new"].approved, Some(Rights::default()));
 }

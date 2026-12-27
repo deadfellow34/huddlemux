@@ -3,6 +3,9 @@ use super::{Path, PathBuf, Result, branch::fresh, copy, read, run::Place};
 use crate::model::clean;
 use std::sync::atomic::AtomicBool;
 
+mod impact;
+pub use impact::{Impact, MergeCheck};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     root: PathBuf,
@@ -56,6 +59,45 @@ impl Worktree {
         }
     }
     pub fn prepare(dir: &Path, name: &str) -> Result<Self> {
+        Self::plan(dir, name, true)
+    }
+    /// A writer gets only tracked files at the pinned commit. Neither reading
+    /// nor creating this checkout consults the project's local include list.
+    pub fn isolated(dir: &Path, name: &str) -> Result<Self> {
+        let tree = Self::plan(dir, name, false)?;
+        if tree.root.canonicalize().ok() != Some(dir.canonicalize().map_err(|e| e.to_string())?) {
+            return Err("Git deposunun kök klasörünü aç.".into());
+        }
+        Ok(tree)
+    }
+    pub fn create_isolated(&self, dir: &Path, cancel: &AtomicBool) -> Result<()> {
+        if Self::isolated(dir, &self.name)? != *self {
+            return Err("Dal veya hedef değişti. Yeniden dene.".into());
+        }
+        copy::add(
+            &self.root,
+            &self.destination,
+            &self.name,
+            &self.head,
+            cancel,
+        )
+    }
+    /// A setup command could have replaced the checkout, or switched branches.
+    pub fn attached(&self) -> Result<bool> {
+        let common = |p: &Path| {
+            let path = super::run::text(p, &["rev-parse", "--git-common-dir"])?;
+            p.join(path).canonicalize().map_err(|e| e.to_string())
+        };
+        Ok(!self.path().is_symlink()
+            && self
+                .path()
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            && common(self.path())? == common(self.root())?
+            && super::status::head(self.path())?.0.branch() == Some(self.branch()))
+    }
+    fn plan(dir: &Path, name: &str, include_local: bool) -> Result<Self> {
         if name.is_empty()
             || name.len() > 64
             || name.starts_with(['.', '-'])
@@ -91,7 +133,10 @@ impl Worktree {
         }
         fresh(&Place::find(&root)?, name)?;
         read(&root, &["worktree", "list", "--porcelain"])?;
-        let along = Some(copy::local(&root)?).filter(|local| local.listed);
+        let along = include_local
+            .then(|| copy::local(&root))
+            .transpose()?
+            .filter(|local| local.listed);
         Ok(Self {
             along: along.map(|local| local.files).unwrap_or_default(),
             root,

@@ -49,13 +49,11 @@ pub fn load_pipelines_in(base: &Path) -> Vec<CustomPipeline> {
     v["items"]
         .items()
         .iter()
-        .take(30)
         .filter_map(|x| {
             let name = clean(x["name"].text());
             let steps: Vec<CustomStep> = x["steps"]
                 .items()
                 .iter()
-                .take(8)
                 .map(|s| CustomStep {
                     role: clean(s["role"].text()),
                     assistant: clean(s["assistant"].text()),
@@ -77,7 +75,6 @@ pub fn save_pipelines_in(base: &Path, items: &[CustomPipeline]) -> Result<(), St
     system::private(base).map_err(|e| e.to_string())?;
     let rows = items
         .iter()
-        .take(30)
         .map(|p| {
             let steps = p
                 .steps
@@ -326,14 +323,8 @@ pub fn set_hook_trusted(project_key: &str, trusted: bool) -> Result<(), String> 
 
 // --- #25 Password-Encrypted Settings Backup & Restore (Pure Rust SHA-256 CTR + HMAC) ---
 
-const SAFE_FILES: &[&str] = &[
-    "desktop-prefs.json",
-    "desktop-prompts.json",
-    "rules.json",
-    "pipelines.json",
-    "tags.json",
-    "persona.json",
-];
+mod bundle;
+pub use bundle::{RestorePlan, preview_bundle};
 
 /// Exports non-secret Huddlemux settings into a password-encrypted `.huddlemux-bundle` file.
 pub fn export_encrypted_bundle(password: &str, dest: &Path) -> Result<usize, String> {
@@ -346,13 +337,35 @@ pub fn export_encrypted_bundle_from(
     password: &str,
     dest: &Path,
 ) -> Result<usize, String> {
-    if password.len() < 6 {
+    export_with_report(base, password, dest).map(|(n, _)| n)
+}
+
+pub fn export_bundle_report(
+    password: &str,
+    dest: &Path,
+) -> Result<(usize, Vec<&'static str>), String> {
+    export_with_report(&system::own()?, password, dest)
+}
+
+fn export_with_report(
+    base: &Path,
+    password: &str,
+    dest: &Path,
+) -> Result<(usize, Vec<&'static str>), String> {
+    if password.chars().count() < 6 {
         return Err("Yedekleme parolası en az 6 karakter olmalı.".into());
     }
-    let mut entries = Vec::new();
-    for &name in SAFE_FILES {
-        if let Ok(text) = fs::read_to_string(base.join(name)) {
-            entries.push(format!("{}:{}", quote(name), quote(&text)));
+    let (entries, missing) = bundle::collect(base, dest)?;
+    if let Ok(m) = fs::symlink_metadata(dest) {
+        use std::io::Read;
+        let mut prefix = [0u8; 8];
+        if !m.is_file()
+            || fs::File::open(dest)
+                .and_then(|mut f| f.read_exact(&mut prefix))
+                .is_err()
+            || &prefix != b"HMUXB001"
+        {
+            return Err("Hedef bir Huddlemux yedeği değil. Başka bir dosya seç.".into());
         }
     }
     let count = entries.len();
@@ -364,7 +377,7 @@ pub fn export_encrypted_bundle_from(
     blob.extend_from_slice(&salt);
     blob.extend_from_slice(&ciphertext);
     system::atomic(dest, &blob).map_err(|e| e.to_string())?;
-    Ok(count)
+    Ok((count, missing))
 }
 
 /// Decrypts and restores settings from an encrypted `.huddlemux-bundle` file.
@@ -378,27 +391,7 @@ pub fn import_encrypted_bundle_into(
     password: &str,
     src: &Path,
 ) -> Result<usize, String> {
-    let blob = fs::read(src).map_err(|e| format!("Yedek dosyası okunamadı: {e}"))?;
-    if blob.len() < 8 + 16 + 32 || &blob[..8] != b"HMUXB001" {
-        return Err("Geçersiz Huddlemux yedek dosyası.".into());
-    }
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&blob[8..24]);
-    let plain = open(password.as_bytes(), &salt, &blob[24..])
-        .ok_or_else(|| "Parola yanlış veya yedek dosyası bozulmuş.".to_owned())?;
-    let v = json::parse(&plain).ok_or("Yedek içeriği okunamadı.")?;
-    system::private(base).map_err(|e| e.to_string())?;
-    let mut restored = 0usize;
-    if let Value::Object(files) = &v["files"] {
-        for (name, val) in files {
-            if SAFE_FILES.contains(&name.as_ref()) {
-                system::atomic(&base.join(name.as_ref()), val.text().as_bytes())
-                    .map_err(|e| e.to_string())?;
-                restored += 1;
-            }
-        }
-    }
-    Ok(restored)
+    bundle::preview_in(base, password, src)?.apply()
 }
 
 pub fn default_backup_path() -> PathBuf {
@@ -573,6 +566,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backup_preserves_local_drafts_and_only_moves_portable_settings() {
+        let root = std::env::temp_dir().join(format!("hm-portable-{}", std::process::id()));
+        let src = root.join("from");
+        let dst = root.join("to");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let file = root.join("portable.huddlemux-bundle");
+        fs::write(
+            src.join("desktop.json"),
+            r#"{"theme":2,"keys":[],"project":"private"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("desktop-shelf.json"),
+            r#"{"prompts":[{"name":"test","text":"demo"}],"drafts":["private"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("command-rules.json"),
+            r#"{"allow":[],"deny":["x"]}"#,
+        )
+        .unwrap();
+        fs::write(dst.join("desktop-shelf.json"), r#"{"drafts":["keep"]}"#).unwrap();
+        assert!(export_with_report(&src, "şşş", &file).is_err());
+        let alias = src.join("nested");
+        fs::create_dir_all(&alias).unwrap();
+        assert!(export_with_report(&src, "sifre123", &alias.join("../tags.json")).is_err());
+        assert!(!src.join("tags.json").exists());
+        let (n, missing) = export_with_report(&src, "sifre123", &file).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(missing.len(), 3);
+        let unrelated = root.join("important.txt");
+        fs::write(&unrelated, "untouched").unwrap();
+        assert!(export_encrypted_bundle_from(&src, "sifre123", &unrelated).is_err());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "untouched");
+        assert_eq!(
+            import_encrypted_bundle_into(&dst, "sifre123", &file).unwrap(),
+            3
+        );
+        let shelf = fs::read_to_string(dst.join("desktop-shelf.json")).unwrap();
+        assert!(shelf.contains("keep") && shelf.contains("demo") && !shelf.contains("private"));
+        let prefs = fs::read_to_string(dst.join("desktop.json")).unwrap();
+        assert!(!prefs.contains("private") && prefs.contains("theme"));
+        assert!(dst.join("command-rules.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn roundtrips_encrypted_bundle_and_rejects_wrong_password() {
         let root = std::env::temp_dir().join(format!("huddlemux-bak-{}", std::process::id()));
         let src_dir = root.join("src");
@@ -581,7 +622,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&src_dir).unwrap();
         fs::write(
-            src_dir.join("rules.json"),
+            src_dir.join("command-rules.json"),
             r#"{"allow":["git status"],"deny":[]}"#,
         )
         .unwrap();
@@ -597,7 +638,7 @@ mod tests {
         let restored = import_encrypted_bundle_into(&dst_dir, "sifre123", &bundle).unwrap();
         assert_eq!(restored, 1);
         assert_eq!(
-            fs::read_to_string(dst_dir.join("rules.json")).unwrap(),
+            fs::read_to_string(dst_dir.join("command-rules.json")).unwrap(),
             r#"{"allow":["git status"],"deny":[]}"#
         );
         assert!(!dst_dir.join("notify-hook.json").exists());
@@ -615,14 +656,19 @@ mod tests {
         let loaded = TagStore::load_in(&root);
         assert_eq!(loaded.chat_tags["c1"], vec!["Acil", "Bug"]);
 
-        let pipes = vec![CustomPipeline {
-            name: "Güvenlik".into(),
-            steps: vec![CustomStep {
-                role: "Tara".into(),
-                assistant: "claude".into(),
-                instruction: "Güvenlik açığı ara".into(),
-            }],
-        }];
+        let pipes = (0..31)
+            .map(|i| CustomPipeline {
+                name: format!("Güvenlik {i}"),
+                steps: vec![
+                    CustomStep {
+                        role: "Tara".into(),
+                        assistant: "claude".into(),
+                        instruction: "Güvenlik açığı ara".into(),
+                    };
+                    9
+                ],
+            })
+            .collect::<Vec<_>>();
         save_pipelines_in(&root, &pipes).unwrap();
         assert_eq!(load_pipelines_in(&root), pipes);
         let _ = fs::remove_dir_all(&root);

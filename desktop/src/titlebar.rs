@@ -111,7 +111,13 @@ const MENUS: [(&str, Groups); 4] = [
     (
         "Yardım",
         &[
+            &[crate::suite::guide::TITLE, "Yenilikler"],
             &["Komutlar", "Klavye kısayolları"],
+            &[
+                "Çalışma alanı düzeni",
+                "Oturum kurtarma merkezi",
+                "Bağlantı sağlığı",
+            ],
             &["Bağlantılar", "Kullanım"],
             &["Hakkında"],
         ],

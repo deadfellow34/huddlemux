@@ -19,6 +19,7 @@ let stopping = false
 let away = false
 /** Counts the screens. What comes back for an older one is dropped. */
 let visit = 0
+let cancelDictation = () => {}
 let listed = 0
 
 const FAR = "Bilgisayarına ulaşılamıyor. Uyanık olduğuna ve iki cihazda da Tailscale’in açık olduğuna bak."
@@ -101,6 +102,7 @@ async function login() {
 /** Leaves the chat. What was written and not sent stays with it. */
 function leave() {
   visit++
+  cancelDictation()
   hurry()
   if (room) drafts.set(room.key, draft.value)
   room = null
@@ -553,34 +555,42 @@ if (SpeechRec && $("mic")) {
   const mic = $("mic")
   mic.hidden = false
   let rec = null
+  cancelDictation = () => {
+    const old = rec
+    rec = null
+    mic.setAttribute("aria-pressed", "false")
+    old?.abort()
+  }
+  addEventListener("pagehide", cancelDictation)
   mic.onclick = () => {
-    if (rec) {
-      rec.stop()
-      rec = null
-      mic.setAttribute("aria-pressed", "false")
-      return
-    }
-    rec = new SpeechRec()
-    rec.lang = uiLang === "en" ? "en-US" : "tr-TR"
-    rec.interimResults = false
-    rec.maxAlternatives = 1
+    if (rec) return rec.stop()
+    if (!room || !writable) return
+    const own = visit
+    const key = room.key
+    const current = new SpeechRec()
+    rec = current
+    current.lang = uiLang === "en" ? "en-US" : "tr-TR"
+    current.interimResults = false
+    current.maxAlternatives = 1
     mic.setAttribute("aria-pressed", "true")
-    rec.onresult = (ev) => {
+    current.onresult = (ev) => {
+      if (own !== visit || room?.key !== key || rec !== current || !writable) return
       const spoken = ev.results?.[0]?.[0]?.transcript || ""
       if (spoken) {
         draft.value = draft.value ? draft.value + " " + spoken : spoken
         fitDraft()
-        if (room) allow($("submit"), "Gönder", unable())
+        allow($("submit"), "Gönder", unable())
       }
     }
-    rec.onend = () => {
+    current.onend = current.onerror = () => {
+      if (rec !== current) return
       rec = null
       mic.setAttribute("aria-pressed", "false")
     }
-    rec.onerror = () => {
-      rec = null
-      mic.setAttribute("aria-pressed", "false")
+    try {
+      current.start()
+    } catch {
+      current.onerror()
     }
-    rec.start()
   }
 }

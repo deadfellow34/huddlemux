@@ -2,7 +2,7 @@
 //! on top, in the folders as well as among them. Which of them is open changes nothing in
 //! that: only a message of the user or of an assistant moves a row.
 use super::{
-    chats::{Event, Others, Row},
+    chats::{Event, Others, Row, Want},
     computers::folder,
     *,
 };
@@ -100,33 +100,44 @@ impl Shelf {
         self.chats.first().map_or(i64::MAX, |far| far.last)
     }
 }
-/// Folders with the same name are told apart by where they are.
-fn name(all: &mut [Shelf]) {
-    let dirs: Vec<_> = all.iter().map(|s| s.dir.clone()).collect();
-    for shelf in all {
-        let own = folder(&shelf.dir);
-        let same = dirs.iter().filter(|dir| folder(dir) == own).count();
-        let above = shelf.dir.trim_end_matches(['/', '\\']);
-        let above = above.rfind(['/', '\\']).map_or("", |i| folder(&above[..i]));
-        shelf.name = match same > 1 && !above.is_empty() {
-            true => format!("{own} · {above}"),
-            false => own.to_owned(),
-        }
-    }
+/// Keep the first directory and encounter order of each project, even when times tie.
+#[derive(Default)]
+struct Projects<'a> {
+    shelves: Vec<Shelf>,
+    index: HashMap<&'a str, usize>,
+    names: HashMap<&'a str, usize>,
 }
-/// The shelf of a project, a new one if it has none yet.
-fn shelf<'a>(all: &'a mut Vec<Shelf>, project: &str, dir: &str) -> &'a mut Vec<Far> {
-    let known = all.iter().position(|s| s.project == project);
-    let i = known.unwrap_or_else(|| {
-        all.push(Shelf {
-            name: String::new(),
-            dir: dir.to_owned(),
-            project: project.to_owned(),
-            chats: Vec::new(),
+impl<'a> Projects<'a> {
+    fn shelf(&mut self, project: &'a str, dir: &'a str) -> &mut Vec<Far> {
+        let i = self.index.entry(project).or_insert_with(|| {
+            let name = folder(dir);
+            *self.names.entry(name).or_default() += 1;
+            self.shelves.push(Shelf {
+                name: name.to_owned(),
+                dir: dir.to_owned(),
+                project: project.to_owned(),
+                chats: Vec::new(),
+            });
+            self.shelves.len() - 1
         });
-        all.len() - 1
-    });
-    &mut all[i].chats
+        &mut self.shelves[*i].chats
+    }
+    fn sorted(mut self) -> Vec<Shelf> {
+        for shelf in &mut self.shelves {
+            shelf.chats.sort_by_key(|far| Reverse(far.last));
+            // Folders with the same name are told apart by where they are.
+            if self.names[shelf.name.as_str()] > 1 {
+                let dir = shelf.dir.trim_end_matches(['/', '\\']);
+                let above = dir.rfind(['/', '\\']).map_or("", |i| folder(&dir[..i]));
+                if !above.is_empty() {
+                    shelf.name.push_str(" · ");
+                    shelf.name.push_str(above);
+                }
+            }
+        }
+        self.shelves.sort_by_key(|shelf| Reverse(shelf.newest()));
+        self.shelves
+    }
 }
 /// The part that the connections to one computer share in their names.
 pub(crate) fn computer_of(space: &str) -> &str {
@@ -265,12 +276,20 @@ impl App {
     }
     /// The chats of the open project from its own list, which also has those that are
     /// too new for a log. It does not say when they were used, only in which order.
-    fn near_rows(&self, link: &Link, space: &str, others: Option<&Others>) -> Vec<Far> {
+    fn near_rows<'a>(
+        &self,
+        link: &Link,
+        space: &str,
+        others: Option<&'a Others>,
+    ) -> (Vec<Far>, HashSet<&'a Want>) {
         let told = others.map_or(&[][..], |o| &o.rows);
         let told = told.iter().filter(|r| r.chat.project == link.root);
-        let told: HashMap<_, _> = told.map(|r| (r.chat.session.as_str(), r)).collect();
+        let told: HashMap<_, _> = told
+            .map(|r| ((r.chat.conn, r.chat.session.as_str()), r))
+            .collect();
+        let mut matched = HashSet::new();
         let mut below = i64::MIN;
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(link.rows.len());
         for r in link.rows.iter().rev() {
             let key = number(r, "key");
             let Some(conn) = provider(&get(r, "provider")) else {
@@ -279,14 +298,23 @@ impl App {
             let session = get(r, "session");
             let here = |t: &&Tab| {
                 let far = t.ssh.as_ref().filter(|s| s.space == space);
-                let same = !session.is_empty() && t.chat.id.as_ref() == Some(&session);
+                let same = t.chat.connection == conn
+                    && !session.is_empty()
+                    && t.chat.id.as_ref() == Some(&session);
                 far.is_some_and(|s| s.key == key || same)
             };
-            let tab = self.tabs.iter().find(here);
-            let known = told.get(session.as_str()).filter(|r| r.chat.conn == conn);
+            let known = told.get(&(conn, session.as_str())).copied();
+            let tab = if known.is_none() {
+                self.tabs.iter().find(here)
+            } else {
+                None
+            };
             let terminal = !get(r, "terminal").is_empty();
             let mut far = match (known, tab) {
-                (Some(row), _) => self.far_row(row, others.expect("told"), space),
+                (Some(row), _) => {
+                    matched.insert(&row.chat);
+                    self.far_row(row, others.expect("told"), space)
+                }
                 (None, Some(t)) => self.tab_row(t, below),
                 (None, None) => Far {
                     title: get(r, "title"),
@@ -295,7 +323,7 @@ impl App {
                     terminal,
                     current: false,
                     msg: message(Ui::Open(key)),
-                    session: session.clone(),
+                    session,
                     runs: false,
                     news: false,
                     last: below,
@@ -313,7 +341,7 @@ impl App {
             rows.push(far)
         }
         rows.reverse();
-        rows
+        (rows, matched)
     }
     /// Fast hash of everything that affects SSH sidebar shelves ordering/state.
     fn shelves_key(&self, link: &Link, own: &Target, others: Option<&Others>) -> u64 {
@@ -367,22 +395,24 @@ impl App {
         {
             return cached.clone();
         }
-        let near = self.near_rows(link, &own.space, others);
-        let sessions = link.rows.iter().map(|r| get(r, "session"));
-        let sessions: HashSet<_> = sessions.collect();
-        let mut all = Vec::new();
-        shelf(&mut all, &link.root, &link.dir).extend(near);
-        for (r, others) in others
-            .iter()
-            .flat_map(|o| o.rows.iter().map(move |r| (r, *o)))
-        {
-            if r.chat.project != link.root || !sessions.contains(&r.chat.session) {
+        let (near, matched) = self.near_rows(link, &own.space, others);
+        let mut all = Projects::default();
+        *all.shelf(&link.root, &link.dir) = near;
+        if let Some(others) = others {
+            for r in &others.rows {
+                if r.chat.project == link.root && matched.contains(&r.chat) {
+                    continue;
+                }
                 let far = self.far_row(r, others, &own.space);
-                shelf(&mut all, &r.chat.project, &r.dir).push(far)
+                all.shelf(&r.chat.project, &r.dir).push(far)
             }
         }
         // What has begun in this window is in no list of the host yet.
-        let listed = all.iter().flat_map(|s| &s.chats).filter_map(|far| far.tab);
+        let listed = all
+            .shelves
+            .iter()
+            .flat_map(|s| &s.chats)
+            .filter_map(|far| far.tab);
         let listed: HashSet<_> = listed.collect();
         for t in self.tabs.iter().filter(|t| self.on_shelf(t)) {
             let s = t.ssh.as_ref().expect("on a shelf");
@@ -390,15 +420,10 @@ impl App {
             let link = &self.ssh.links[&s.space];
             if !empty && !listed.contains(&t.id) {
                 let last = t.last_used().unwrap_or_else(time::now);
-                shelf(&mut all, &link.root, &link.dir).push(self.tab_row(t, last))
+                all.shelf(&link.root, &link.dir).push(self.tab_row(t, last))
             }
         }
-        for shelf in &mut all {
-            shelf.chats.sort_by_key(|far| Reverse(far.last))
-        }
-        all.sort_by_key(|shelf| Reverse(shelf.newest()));
-        name(&mut all);
-        let all = Arc::new(self.layout_shelves(all, &own.space));
+        let all = Arc::new(self.layout_shelves(all.sorted(), &own.space));
         *self.ssh.shelf_cache.borrow_mut() = Some((key, all.clone()));
         all
     }
@@ -559,15 +584,14 @@ impl App {
     fn shelf_line(&self, far: &Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
         let space = self.current().ssh.as_ref().map_or("", |s| &s.space);
         let key = note_key(space, far.conn, &far.session);
+        let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        let route = self.handoff_label(tab, key.as_deref(), far.conn);
         let tint = key.as_ref().map_or(0, |key| self.chat_tint(key));
         let y = y.min(self.height - MENU_H).max(12.) as u32;
         let pin = key
             .clone()
             .map(|key| (self.pinned(&key), Act::Pin(key).into()));
-        let works = far.runs || {
-            let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
-            tab.is_some_and(|t| t.busy || t.waiting())
-        };
+        let works = far.runs || tab.is_some_and(|t| t.busy || t.waiting());
         let put = key.clone().filter(|_| !works).map(|key| {
             match (self.shelved(&key, far.last), far.tab) {
                 (true, _) => (true, Act::BringBack(key).into()),
@@ -594,7 +618,6 @@ impl App {
                 message(Ui::Menu(Arc::new(chosen), y))
             }
         };
-        let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
         let opens = match (&far.msg, &self.ssh.chats.want) {
             (Msg::Ssh(ui), Some(want)) => {
                 matches!(&**ui, Ui::Chats(Event::Open(chat)) if chat == want)
@@ -629,7 +652,7 @@ impl App {
                 plain(dir)
             ),
             title: far.title.clone(),
-            place: short_name(far.conn).into(),
+            place: route.unwrap_or_else(|| short_name(far.conn).into()),
             apart: false,
             state,
             fresh: far.news || tab.is_some_and(Tab::calls),

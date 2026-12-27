@@ -22,6 +22,7 @@ mod edits;
 mod items;
 mod report;
 use calls::Call;
+pub(in crate::archive) use items::kind as tool_kind;
 
 /// Where the step of a call stands.
 struct Place {
@@ -54,6 +55,9 @@ pub(super) struct Reader {
     /// The step that began a terminal session.
     sessions: HashMap<String, String>,
     twins: Twins,
+    /// An abort must belong to a visible question, never an earlier finished turn.
+    pub(super) asked: bool,
+    turn_id: String,
     /// The log keeps finished items.
     itemized: bool,
     /// The log goes on in front of what was read.
@@ -70,8 +74,16 @@ impl Reader {
         self.itemized = mode == Some("paginated")
     }
     pub(super) fn row(&mut self, draft: &mut Draft, cwd: &Path, mut row: Value<'_>) {
+        if super::super::codex_boundary(&row) {
+            draft.previous = None;
+        }
         chat::message(&row, false, Provider::Codex, |user, text, at| {
-            draft.say(user, text, at);
+            if draft.say(user, text, at) && user {
+                self.asked = true;
+                if self.turn_id.is_empty() {
+                    self.turn_id = row["payload"]["turn_id"].text().into();
+                }
+            }
         });
         let at = logged(&row);
         let sheet = &mut Sheet { draft, cwd, at };
@@ -94,8 +106,26 @@ impl Reader {
         let raw = self.places.values().filter(|p| self.itemized && p.raw);
         raw.map(|p| p.entry)
     }
+    pub(super) fn matches_turn(&self, id: &str) -> bool {
+        id.is_empty() || self.turn_id.is_empty() || id == self.turn_id
+    }
     fn event(&mut self, sheet: &mut Sheet<'_>, mut p: Value<'_>) {
         match p["type"].text() {
+            "task_started" | "turn_started" => {
+                self.turn_id = p["turn_id"].text().into();
+                self.asked = false;
+            }
+            "turn_aborted" | "task_complete" | "turn_complete" => {
+                let id = p["turn_id"].text();
+                if !self.matches_turn(id) {
+                    return;
+                }
+                if self.asked && p["type"].text() == "turn_aborted" {
+                    sheet.draft.add(false, Part::Stopped, sheet.at);
+                }
+                self.asked = false;
+                self.turn_id.clear();
+            }
             "agent_message" => {
                 let shown = p["phase"].text() != "commentary";
                 self.said(sheet, Twin::Event, p["message"].text(), shown)

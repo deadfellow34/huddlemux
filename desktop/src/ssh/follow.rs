@@ -156,6 +156,7 @@ impl Tab {
         let on = v["follow"] == true;
         self.log = on.then(Log::default);
         let Some(s) = &mut self.ssh else { return };
+        s.sync.chat = Some(Instant::now());
         s.follow = Watch {
             on,
             ..Default::default()
@@ -171,6 +172,26 @@ impl Tab {
             self.notice = OLD.into()
         }
     }
+    pub(super) fn can_wake(&self, link: &Link) -> bool {
+        let Some(s) = &self.ssh else { return false };
+        (!self.docs.is_empty() || self.log.is_some() || s.follow.on)
+            && !link.pipe.closed()
+            && link.follow == There::Follows
+            && !s.lost
+            && s.key != 0
+            && self.chat.id.is_some()
+    }
+
+    pub(super) fn can_refresh_log(&self, link: &Link) -> bool {
+        self.can_wake(link)
+            && self.rests()
+            && self
+                .ssh
+                .as_ref()
+                .is_some_and(|s| !s.follow.waits && s.follow.news.is_none())
+            && Arc::strong_count(&link.pipe) == 1
+    }
+
     /// Nothing of its own keeps the chat busy, and its last rows are on the disk. A new
     /// turn would make the answer to an open question void.
     pub(super) fn rests(&self) -> bool {
@@ -282,13 +303,10 @@ impl App {
             let Some(s) = &t.ssh else {
                 return Task::none();
             };
-            let loaded = !t.docs.is_empty() || t.log.is_some() || s.follow.on;
-            let link_ok = self
-                .ssh
+            self.ssh
                 .links
                 .get(&s.space)
-                .is_some_and(|l| !l.pipe.closed() && l.follow == There::Follows);
-            loaded && link_ok && !s.lost && s.key != 0 && t.chat.id.is_some()
+                .is_some_and(|link| t.can_wake(link))
         };
         if !can_wake {
             return Task::none();
@@ -337,10 +355,20 @@ impl App {
         }
         watch.heard = true;
         let (news, rows) = (news(&v), crew(&v));
+        if let Some(s) = &mut t.ssh {
+            if news.is_some() {
+                s.sync.chat = Some(Instant::now());
+            }
+            if rows.is_some() {
+                s.sync.agents = Some(Instant::now());
+            }
+        }
         if news.is_none() && rows.is_none() {
+            let watch = &mut t.ssh.as_mut().unwrap().follow;
             watch.calm = watch.calm.saturating_add(1);
             return Task::none();
         }
+        let watch = &mut t.ssh.as_mut().unwrap().follow;
         watch.calm = 0;
         if v["more"] == true {
             watch.asked = None
@@ -352,6 +380,11 @@ impl App {
                 s.cached_stamp.clear();
             }
             t.hear(news)
+        }
+        if rows.as_ref().is_some_and(|r| !r.is_empty())
+            && let Some(s) = t.ssh.as_mut()
+        {
+            s.previous_agents.clear();
         }
         t.crew(rows);
         let down = match front && t.follow && self.page == Page::Chat {

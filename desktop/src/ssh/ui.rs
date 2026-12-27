@@ -139,8 +139,17 @@ impl App {
     pub fn ssh_status(&self, c: Ink) -> El<'_> {
         let t = self.current();
         let s = t.ssh.as_ref().unwrap();
+        let practice = || {
+            press_small(
+                "Teslim provası",
+                Look::Outline,
+                Some(crate::suite::guide::delivery_lesson()),
+            )
+        };
         let Some(l) = self.ssh_link() else {
-            return small("Bağlantı yok", c.muted);
+            return row![small("Bağlantı yok", c.muted), practice()]
+                .spacing(8)
+                .into();
         };
         let name = &l.profile.name;
         let act = |title, ui| Some((title, message(ui)));
@@ -148,7 +157,19 @@ impl App {
         let (sign, tone, words, act) = if s.lost || l.pipe.closed() {
             let words =
                 format!("{name} bağlantısı kesildi. Son isteğin sonucunu geçmişten doğrula.");
-            ("warn", c.red, words, act("Yeniden bağlan", Ui::Reconnect))
+            let words = if let Some(why) = self.ssh.retry_errors.get(&l.profile.id()) {
+                format!("{name} · {why}")
+            } else if let Some((n, _)) = self.ssh.auto_retries.get(&l.profile.id()) {
+                format!("{words} · {n}/3")
+            } else {
+                words
+            };
+            let retry = if self.ssh.auto_retries.contains_key(&l.profile.id()) {
+                "Şimdi yeniden bağlan"
+            } else {
+                "Yeniden bağlan"
+            };
+            ("warn", c.red, words, act(retry, Ui::Reconnect))
         } else if s.released {
             let words = "Terminaldeki oturum bitti.".into();
             ("info", c.muted, words, act("Burada devam et", Ui::Handoff))
@@ -195,7 +216,7 @@ impl App {
             ("server", c.muted, words, quiet)
         };
         let act = act.map(|(title, msg)| press(title, Look::Outline, Some(msg)));
-        let controls = l.write && !s.lost && !l.pipe.closed() && l.knows("persistent-v1");
+        let controls = !s.lost && !l.pipe.closed() && l.knows("persistent-v1");
         let panel = controls.then(|| self.delivery_panel(c)).flatten();
         let jobs = (controls && panel.is_none()).then(|| {
             press_small(
@@ -222,12 +243,105 @@ impl App {
         let head = row![
             glyph(sign, tone, 15.),
             container(small(words, c.muted)).width(Fill),
+            (!s.lost && !l.pipe.closed() && s.key != 0).then(|| press_small(
+                crate::lang::pick("Eşitleme", "Sync"),
+                Look::Plain,
+                Some(message(Ui::SyncPanel(t.id)))
+            )),
             jobs,
+            (!s.lost
+                && !l.pipe.closed()
+                && l.knows("delivery-v1")
+                && s.uncertain
+                && s.delivery.tracked()
+                && !t.busy)
+                .then(|| press_small(
+                    "Teslimi kontrol et",
+                    Look::Outline,
+                    Some(message(Ui::Delivery(delivery::Action::Check)))
+                )),
+            ((s.lost || l.pipe.closed())
+                && self.ssh.auto_retries.contains_key(&l.profile.id())
+                && !self.ssh.disconnected.contains(&l.profile.id()))
+            .then(|| press_small(
+                "Vazgeç",
+                Look::Outline,
+                Some(message(Ui::Disconnect(l.profile.id())))
+            )),
             act
         ]
         .spacing(10)
         .align_y(Center);
-        column![head, panel].spacing(6).into()
+        let help = (s.lost
+            || l.pipe.closed()
+            || s.unsure
+            || s.uncertain
+            || s.delivery.needs_recovery()
+            || s.delivery.queue_uncertain())
+        .then(practice);
+        let review = s
+            .delivery
+            .review_ready
+            .as_ref()
+            .filter(|(want, _)| controls && want.is(t, &s.space))
+            .map(|(_, ticket)| {
+                let answer = |yes| {
+                    (!t.loading).then(|| {
+                        message(Ui::Delivery(delivery::Action::Reviewed(
+                            t.id,
+                            ticket.clone(),
+                            yes,
+                        )))
+                    })
+                };
+                let label = crate::lang::pick(
+                    "Sonuç önceki mesajlarda olabilir",
+                    "The result may be in earlier messages",
+                );
+                row![
+                    container(small(
+                        format!("#{} · {label}", ticket.get(..8).unwrap_or(ticket)),
+                        c.muted
+                    ))
+                    .width(Fill),
+                    press_small(
+                        crate::lang::pick("Okundu işaretle", "Mark as read"),
+                        Look::Outline,
+                        answer(true)
+                    ),
+                    press_small(
+                        crate::lang::pick("Sonra", "Later"),
+                        Look::Plain,
+                        answer(false)
+                    )
+                ]
+                .align_y(Center)
+                .spacing(6)
+            });
+        column![head, help, review, s.sync.panel(t, l, c), panel]
+            .spacing(6)
+            .into()
+    }
+    /// Use the same model for the list of levels and its default. A pending
+    /// model selection takes precedence over the model of the running turn.
+    fn ssh_effort_model<'a>(t: &Tab, provider: &'a Value) -> Option<&'a Value> {
+        let name = t.model_id().or_else(|| provider["default"].as_str())?;
+        items(&provider["models"])
+            .iter()
+            .find(|m| m["name"] == name)
+    }
+    /// A host may know the levels but have no default for this particular model.
+    pub(crate) fn ssh_default_effort(&self, t: &Tab) -> Option<String> {
+        let link = self.ssh.links.get(&t.ssh.as_ref()?.space)?;
+        let bin = t.chat.connection.provider().bin();
+        let provider = items(&link.providers).iter().find(|p| p["bin"] == bin)?;
+        let source = match Self::ssh_effort_model(t, provider) {
+            Some(model) => model,
+            None if t.model_id().is_none() => provider,
+            None => return None,
+        };
+        let level = source["default_effort"].as_str()?;
+        huddlemux_core::catalog::parts(level).0.map(str::to_owned)
     }
     pub fn ssh_models(&self) -> Vec<Choice> {
         let t = self.current();
@@ -244,8 +358,7 @@ impl App {
         let models = items(&p["models"]);
         if self.menu == Some(Menu::Effort) {
             // Without a choice the host uses its own default.
-            let id = chat.model.clone().unwrap_or_else(|| get(p, "default"));
-            let named = models.iter().find(|m| get(m, "name") == id);
+            let named = Self::ssh_effort_model(t, p);
             let Some(m) = named.or_else(|| models.first().filter(|_| chat.model.is_none())) else {
                 return vec![];
             };

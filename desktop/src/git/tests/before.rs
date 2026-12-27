@@ -72,3 +72,29 @@ fn the_same_on_another_computer() {
     assert_eq!(p.git(&["log", "-1", "--format=%s"]), "uzak iş");
     assert!(p.git(&["status", "--porcelain"]).is_empty());
 }
+
+#[test]
+fn ssh_commit_keeps_the_unchecked_files() {
+    let p = Project::new();
+    for name in ["one", "two", "three", "four", "five"] {
+        p.write(name, name);
+    }
+    let mut a = super::far::far(&p);
+    a.prefs.checks = false;
+    go(&mut a, Act::There);
+    for name in ["three", "four", "five"] {
+        go(&mut a, Act::Toggle(name.into()));
+    }
+    go(&mut a, Act::Preview);
+    let paste = iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("two files".into()));
+    go(
+        &mut a,
+        Act::Text(iced::widget::text_editor::Action::Edit(paste)),
+    );
+    go(&mut a, Act::Go);
+    assert_eq!(
+        p.git(&["show", "--format=", "--name-only", "HEAD"]),
+        "one\ntwo"
+    );
+    assert_eq!(p.git(&["status", "--porcelain"]).lines().count(), 3);
+}

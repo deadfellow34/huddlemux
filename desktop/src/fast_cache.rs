@@ -23,6 +23,26 @@ const MAX_STORY_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum uncompressed JSON size accepted for any single cache entry (4 MiB).
 const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
+// A clear waits for active writes and invalidates queued ones.
+static CLEAR: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn background_save(write: impl FnOnce() + Send + 'static) {
+    use std::sync::atomic::Ordering;
+    let submitted = GENERATION.load(Ordering::Acquire);
+    std::thread::spawn(move || {
+        let Ok(_guard) = CLEAR.read() else { return };
+        if submitted == GENERATION.load(Ordering::Acquire) {
+            write()
+        }
+    });
+}
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn changed() {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 fn root() -> Option<PathBuf> {
     if cfg!(test) || !crate::platform::keeps() {
         return None;
@@ -71,6 +91,7 @@ fn deflate_write(path: &Path, payload: &Value) -> Result<bool, String> {
         system::private(parent).map_err(|e| e.to_string())?;
     }
     system::atomic(path, &packed).map_err(|e| e.to_string())?;
+    changed();
     Ok(true)
 }
 
@@ -103,7 +124,7 @@ impl ChatCache {
     pub(crate) fn save(&self, host_id: String, sequence: u64, payload: Value) {
         let Some(base) = root() else { return };
         let writer = self.0.clone();
-        std::thread::spawn(move || {
+        background_save(move || {
             if let Ok(mut writer) = writer.lock() {
                 let _ = writer.save_at(&chats_path(&base, &host_id), sequence, &payload);
             }
@@ -162,7 +183,7 @@ pub(crate) fn save_story(
     payload: Value,
 ) {
     let Some(base) = root() else { return };
-    std::thread::spawn(move || {
+    background_save(move || {
         let _ = save_story_at(&base, &space, &bin, &session, &steps, &stamp, payload);
     });
 }
@@ -184,6 +205,12 @@ fn transcript(mut payload: Value) -> (Value, bool) {
                 return false;
             };
             rows.retain_mut(|row| {
+                // Keep an explicit stop across launches, without caching tool output.
+                if row["stopped"] == true && row["user"] == false && !row["text"].is_string() {
+                    let at = row["at"].as_i64();
+                    *row = json!({"user":false, "stopped":true, "at":at});
+                    return true;
+                }
                 let Some(fields) = row
                     .as_object_mut()
                     .filter(|m| m.get("text").is_some_and(Value::is_string))
@@ -250,7 +277,8 @@ fn load_story_at(
     session: &str,
     steps: &str,
 ) -> Option<(String, Value)> {
-    let raw = inflate_read(&story_path(base, space, bin, session, steps))?;
+    let path = story_path(base, space, bin, session, steps);
+    let raw = inflate_read(&path)?;
     let mut v: Value = serde_json::from_slice(&raw).ok()?;
     let stamp = v["stamp"].as_str()?.to_owned();
     if stamp.is_empty() {
@@ -264,6 +292,10 @@ fn load_story_at(
         let elapsed = huddlemux_core::time::now().saturating_sub(saved);
         body["now"] = json!(now.saturating_add(elapsed));
     }
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now()));
     Some((
         if v["partial"] == true {
             String::new()
@@ -332,7 +364,10 @@ pub(crate) fn total_bytes() -> u64 {
 /// Clears all files in `~/.huddlemux/cache/` and returns the remaining size (0).
 pub(crate) fn clear_all() -> u64 {
     let Some(base) = root() else { return 0 };
+    let _guard = CLEAR.write().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     let _ = fs::remove_dir_all(&base);
+    changed();
     dir_bytes(&base)
 }
 
@@ -352,6 +387,19 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_keeps_only_the_stop_marker_and_its_time() {
+        let (page, partial) = transcript(json!({"entries":[
+            {"user":true, "text":"devam"},
+            {"user":false,"stopped":true,"at":42,"step":{"input":"private"}}
+        ]}));
+        assert!(!partial);
+        assert_eq!(
+            page["entries"][1],
+            json!({"user":false,"stopped":true,"at":42})
+        );
+    }
 
     #[test]
     fn the_transcript_moves_text_and_drops_private_and_nested_values() {
@@ -427,7 +475,16 @@ mod tests {
             )
             .unwrap();
         }
+        let path = story_path(&dir, "mac#p1", "agy", "s3", "short");
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let (stamp, loaded) = load_story_at(&dir, "mac#p1", "agy", "s3", "short").unwrap();
+        assert!(fs::metadata(path).unwrap().modified().unwrap() > old);
         assert_eq!(stamp, "100:3");
         assert_eq!(loaded, body);
 

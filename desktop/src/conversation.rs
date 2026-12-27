@@ -30,6 +30,7 @@ const ACTIONS_H: f32 = 36.;
 /// The round way back to the end, its room to the messages, and to the message box.
 const BACK: f32 = 32.;
 const BACK_NAME: &str = "back-to-the-end";
+const NO_REPLY: &str = "Bu mesajdan sonra kaydedilmiş bir yanıt yok.";
 const BESIDE: f32 = 8.;
 const ABOVE: f32 = 10.;
 /// The room for the messages that are out of view, among the names of the others.
@@ -38,6 +39,41 @@ const UNDER: u64 = OVER - 1;
 #[cfg(test)]
 mod band;
 impl Tab {
+    /// Older logs can end with just the user's message. Only describe what
+    /// is missing from the log once live work and delivery checks have settled.
+    fn missing_reply(&self) -> bool {
+        let Some(last) = self.docs.last() else {
+            return false;
+        };
+        if !last.user || last.recap || last.input.is_some() || last.attempt.is_some() {
+            return false;
+        }
+        if self.occupied()
+            || self.runs_there()
+            || self.response.is_some()
+            || self.streaming
+            || self.makes()
+            || self.held.is_some()
+            || self.followups.direction.is_some()
+            || !self.followups.queue.rows().is_empty()
+        {
+            return false;
+        }
+        let Some(s) = &self.ssh else {
+            return self.history_gen != 0 || self.chat.id.is_some() || self.chat.remote.is_some();
+        };
+        s.key != 0
+            && !s.lost
+            && !s.starting
+            && !s.asks()
+            && !s.polling
+            && !s.uncertain
+            && !s.unsure
+            && s.terminal.is_empty()
+            && s.follow.told()
+            && !s.delivery.awaiting_receipt()
+    }
+
     pub fn welcome(&self) -> bool {
         !self.busy
             && !self.loading
@@ -122,7 +158,23 @@ impl App {
         let asked = self.asked_line(c).unwrap_or_else(|| space().into());
         let content = stack![content, latest, asked, self.find_bar(c)];
         // A long request may come close to the header, but does not touch it.
-        let permit = self.permit(c);
+        let mut permit = self.permit(c);
+        let question = if t.wants() == Some(crate::permit::Want::Answer) {
+            permit.take()
+        } else {
+            self.suggestions(c)
+        };
+        let content = stack![crate::layer::background(
+            content.into(),
+            question.is_some(),
+            false
+        )]
+        .push(question.map(|card| {
+            container(container(card).max_width(width.min(680.)))
+                .padding(12)
+                .center(Fill)
+                .style(move |_| container::Style::default().background(c.veil()))
+        }));
         let permit = permit.map(|card| container(card).padding(Padding::ZERO.top(8)).into());
         let below = match empty {
             true => 0.,
@@ -268,6 +320,8 @@ impl App {
         } else if t.end.is_some() {
             let (title, msg) = if t.loading {
                 ("Önceki mesajlar yükleniyor…", None)
+            } else if t.busy && t.ssh.is_none() {
+                ("Yanıt bitince geçmiş yüklenebilir", None)
             } else {
                 ("Önceki mesajları yükle", Some(Msg::History))
             };
@@ -308,21 +362,59 @@ impl App {
                     None => line,
                 };
                 let content = container(content).align_right(Fill);
-                match d.came {
+                let bubble: El = match d.came {
                     Some(at) => self.arrives_at(content, 12., Some(at)),
                     None => content.into(),
+                };
+                if i + 1 == len && t.missing_reply() {
+                    let hint = row![glyph("info", c.muted, 14.), small(NO_REPLY, c.muted)]
+                        .spacing(6)
+                        .align_y(Center);
+                    column![bubble, hint].spacing(8).into()
+                } else {
+                    bubble
                 }
             } else {
                 self.answer(i, d, c)
             };
             // The heading is part of the measured message, so the height
             // window stays exact.
+            let opening = i == 0 && d.user && t.end.is_none() && t.continuation.is_none();
+            let source = (d.continued || opening)
+                && self.previous_chat().is_some()
+                && t.continuation.as_ref().is_none_or(|p| i == p.through)
+                && !t.docs[i + 1..].iter().any(|later| later.continued);
+            let msg = if d.continued || source {
+                let heading = if source {
+                    let open = Msg::Transfer(t.id, crate::transfer::Act::Source);
+                    let prior =
+                        crate::kit::press_small("Önceki sohbeti aç", Look::Outline, Some(open));
+                    row![crate::view::line(c), prior, crate::view::line(c)]
+                        .spacing(12)
+                        .align_y(Center)
+                        .into()
+                } else {
+                    clock::heading("Önceki sohbetten devam".into(), c)
+                };
+                column![heading, msg].spacing(clock::HEADING_SPACING).into()
+            } else {
+                msg
+            };
             let day = days.next().flatten();
             let msg = match day {
                 Some(label) => column![clock::heading(label, c), msg]
                     .spacing(clock::HEADING_SPACING)
                     .into(),
                 None => msg,
+            };
+            let msg = if let Some(pages) = t.skipped_pages.get(&t.place(i)) {
+                let load = crate::find::Ask::Fill(t.place(i), pages[0]);
+                let button = press("Atlanan mesajları yükle", Look::Outline, Some(load.into()));
+                column![container(button).center_x(Fill), msg]
+                    .spacing(12)
+                    .into()
+            } else {
+                msg
             };
             // The gap sits outside the sensor: Heights entry i is the gap
             // plus the measured height. Whatever is laid out is measured, also
@@ -337,11 +429,7 @@ impl App {
                         .anticipate(f32::INFINITY),
                 )
                 .id(steady::name(t.place(i)))
-                .padding(Padding::ZERO.top(if self.prefs.compact {
-                    (t.gap(i) * 0.55).round()
-                } else {
-                    t.gap(i)
-                }))
+                .padding(Padding::ZERO.top(t.gap(i)))
                 .into(),
             ))
         }

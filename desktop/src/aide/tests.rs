@@ -82,6 +82,117 @@ fn tell(a: &mut App, entries: Vec<Entry>) {
 }
 
 #[test]
+fn a_plain_codex_assignment_is_visible_before_the_log_and_not_repeated() {
+    let mut a = app();
+    let mut roster = Roster::default();
+    let event = br#"{"threadId":"root","item":{"type":"collabAgentToolCall","id":"task","senderThreadId":"root","receiverThreadIds":["child"],"tool":"spawnAgent","prompt":"Review the CPU panel"}}"#;
+    roster.codex("root", &json::parse(event).unwrap());
+    let t = a.tab();
+    t.attempt().unwrap().connection = Connection::Codex;
+    t.chat.connection = Connection::Codex;
+    t.attempt().unwrap().agents = roster.rows;
+    let n = t.attempt().unwrap().agents[0].number;
+    let turn = t.turn;
+    let _ = a.update(Act::Open(turn, n).into());
+    let check = |a: &App| {
+        let shown = Window::new().texts(a).join("\n");
+        assert_eq!(shown.matches("Review the CPU panel").count(), 1, "{shown}");
+        assert!(shown.contains("Görev") && !shown.contains("ilk talimat görünmüyor"));
+    };
+    check(&a);
+    tell(
+        &mut a,
+        vec![entry(true, Part::Text("Review the CPU panel".into()))],
+    );
+    a.tab().aides.open.as_mut().unwrap().sealed = true;
+    check(&a);
+}
+
+#[test]
+fn unavailable_task_instructions_leave_a_factual_summary_in_both_languages() {
+    use crate::lang::{Language, choose};
+    let mut a = app();
+    let turn = a.current().turn;
+    a.tab().attempt().unwrap().connection = Connection::Codex;
+    a.tab().chat.connection = Connection::Codex;
+    let _ = a.update(Act::Open(turn, 2).into());
+    tell(
+        &mut a,
+        vec![
+            entry(false, step("a", "Tamamlandı")),
+            entry(false, step("b", "Tamamlandı")),
+        ],
+    );
+    a.tab().aides.open.as_mut().unwrap().sealed = true;
+    let tr = Window::new().texts(&a).join("\n");
+    a.prefs.language = Language::English;
+    let en = Window::new().texts(&a).join("\n");
+    choose(Language::Turkish);
+    assert!(
+        tr.contains("Bu kayıtta alt ajana verilen ilk talimat görünmüyor.")
+            && tr.contains("Codex 2 komut çalıştırdı"),
+        "{tr}"
+    );
+    assert!(
+        en.contains("The initial instructions for this subagent are unavailable in this log.")
+            && !en.contains("komut çalıştırdı"),
+        "{en}"
+    );
+}
+
+#[test]
+fn the_roster_shows_real_child_settings_and_the_sheet_separates_cache_from_output() {
+    use crate::lang::{Language, choose};
+    let mut a = app();
+    let data = br#"{"number":1,"title":"CPU","status":"Tamamland\u0131","ms":19540,"model":"gpt-6.3-astra","effort":"high","tokens":678763,"inputTokens":678388,"cachedInputTokens":663963,"outputTokens":375}"#;
+    a.tab().attempt().unwrap().agents[0] = Agent::decode(&json::parse(data).unwrap()).unwrap();
+    let attempt = a.current().docs.last().unwrap().attempt.as_ref().unwrap();
+    let mut w = Window::new();
+    for narrow in [true, false] {
+        let labels = w.read(a.agent_rows(attempt, a.ink(), narrow)).join("\n");
+        assert!(labels.contains("GPT-6.3 Astra · Yüksek"), "{labels}");
+    }
+    choose(Language::English);
+    let labels = w.read(a.agent_rows(attempt, a.ink(), true)).join("\n");
+    choose(Language::Turkish);
+    assert!(labels.contains("GPT-6.3 Astra · High"), "{labels}");
+    let turn = a.current().turn;
+    let _ = a.update(Act::Open(turn, 1).into());
+    let shown = w.texts(&a).join("\n");
+    for part in ["14.425", "663.963", "375", "GPT-6.3 Astra · Yüksek"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    a.prefs.language = Language::English;
+    let shown = w.texts(&a).join("\n");
+    choose(Language::Turkish);
+    for part in [
+        "Uncached input 14,425",
+        "Cached input 663,963",
+        "Output 375",
+    ] {
+        assert!(shown.contains(part), "{shown}");
+    }
+}
+
+#[test]
+fn requested_effort_is_marked_and_missing_effort_is_not_the_parents() {
+    let mut a = app();
+    let t = a.tab();
+    t.chat.effort = Some("high".into());
+    let agents = &mut t.attempt().unwrap().agents;
+    agents[0].model = "gpt-6.3-astra".into();
+    agents[0].effort = "low".into();
+    agents[0].effort_requested = true;
+    agents[1].model = "opus".into();
+    let turn = a.current().docs.last().unwrap().attempt.as_ref().unwrap();
+    let shown = Window::new()
+        .read(a.agent_rows(turn, a.ink(), true))
+        .join("\n");
+    assert!(shown.contains("GPT-6.3 Astra · Düşük (istenen)"), "{shown}");
+    assert!(shown.contains("Opus · Çaba —"), "{shown}");
+}
+
+#[test]
 fn details_and_chat_show_each_known_subagent_total_beside_its_time() {
     use crate::lang::{Language, choose};
     let mut a = app();
@@ -432,4 +543,69 @@ fn a_narrow_window_can_pick_an_agent_and_return_to_the_log() {
     assert_eq!(before, after);
     assert!(after.iter().any(|s| s == "Görev"));
     assert!(w.place(&a, "aide-detail").is_some());
+}
+
+#[test]
+fn fifteen_agents_filter_one_permission_without_reordering_the_open_row() {
+    let mut rows: Vec<_> = (1..=15)
+        .map(|number| {
+            let data = format!(
+                r#"{{"number":{number},"title":"Worker {number}","status":"Çalışıyor","ms":5}}"#
+            );
+            Agent::decode(&json::parse(data.as_bytes()).unwrap()).unwrap()
+        })
+        .collect();
+    rows[4].status = Status::Waiting;
+    rows[13].status = Status::Waiting;
+    rows[13].permission_wait = true;
+    let mut roster = RosterView::default();
+    roster.select(&rows, Filter::Permission);
+    assert_eq!(roster.tree(&rows), [(13, 0)]);
+    rows[13].status = Status::Complete;
+    assert_eq!(roster.tree(&rows), [(13, 0)]);
+    roster.select(&rows, Filter::Permission);
+    roster.query = "wORkeR 15".into();
+    assert_eq!(roster.tree(&rows), [(14, 0)]);
+    roster.query.clear();
+    rows[1].parent = Some(1);
+    rows[2].parent = Some(2);
+    assert_eq!(&roster.tree(&rows)[..3], &[(0, 0), (1, 1), (2, 2)]);
+    roster.toggle(1);
+    assert_eq!(roster.tree(&rows).len(), 13);
+    roster.toggle(1);
+    rows[0].parent = Some(3);
+    assert_eq!(roster.tree(&rows).len(), 15);
+}
+
+#[test]
+fn explicit_permission_round_trips_but_pending_does_not_imply_permission() {
+    let rows = both(("one", "pending"), ("two", "waiting_for_approval"));
+    assert!(!rows[0].permission_wait);
+    assert!(rows[1].permission_wait);
+    let encoded = rows[1].encode();
+    assert!(
+        Agent::decode(&json::parse(encoded.as_bytes()).unwrap())
+            .unwrap()
+            .permission_wait
+    );
+}
+
+#[test]
+fn pinning_and_expanding_keep_the_same_log_and_scroll_offset() {
+    let (mut app, mut window) = nine_agents(Size::new(1366., 768.));
+    let _ = app.update(Act::Pick(1, 4).into());
+    let serial = app.current().aides.open.as_ref().unwrap().serial;
+    let _ = app.update(Act::Scrolled(235.).into());
+    let _ = app.update(Act::Pin.into());
+    assert!(!app.sheet());
+    assert!(window.place(&app, "aide-detail").unwrap().width <= 520.);
+    let _ = app.update(Act::Pin.into());
+    assert!(app.sheet());
+    assert!(window.place(&app, "aide-detail").unwrap().width > 950.);
+    let sheet = app.current().aides.open.as_ref().unwrap();
+    assert_eq!(
+        (sheet.serial, sheet.row.number, sheet.offset),
+        (serial, 4, 235.)
+    );
+    assert!(!sheet.follow);
 }

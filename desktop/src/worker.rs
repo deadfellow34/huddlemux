@@ -10,8 +10,9 @@ use huddlemux_core::{
     hud::Hud,
     index::Stats,
     mode::Mode,
+    picture::Picture,
     progress::Progress,
-    stream::{Answer, Ask, Event, Sink},
+    stream::{Answer, Ask, Event, Sink, Steering},
 };
 use iced::{Subscription, futures::stream};
 use std::{
@@ -195,7 +196,7 @@ fn wish(ask: &Ask) -> Wish {
 }
 #[derive(Debug, Clone)]
 pub enum Output {
-    Steering(huddlemux_core::stream::Steering),
+    Steering(Steering),
     Delta(String),
     Notice(Event),
     Hud(Box<Snapshot>),
@@ -257,7 +258,7 @@ pub struct Handle {
     finished: mpsc::Receiver<()>,
     inbox: mpsc::SyncSender<Input>,
     stop: Arc<AtomicBool>,
-    directions: mpsc::SyncSender<(u64, String)>,
+    directions: mpsc::SyncSender<Direction>,
     answers: mpsc::SyncSender<(u64, u64, Answer)>,
     picked: Picked,
     ends: Ends,
@@ -267,6 +268,8 @@ pub struct Handle {
     #[cfg(test)]
     tame: bool,
 }
+/// The turn that should get this instruction, its text and attached pictures.
+type Direction = (u64, String, Vec<Picture>);
 /// The mode picked during a turn, with the turn, until the provider is asked for it.
 type Picked = Arc<Mutex<Option<(u64, Mode)>>>;
 /// Commands of the assistant that the user ends, by name.
@@ -605,8 +608,8 @@ impl Handle {
             .try_send(input)
             .map_err(|_| "Sohbet başlatılamadı. Kapatıp yeniden aç.".into())
     }
-    pub fn steer(&self, turn: u64, text: String) -> bool {
-        self.directions.try_send((turn, text)).is_ok()
+    pub fn steer(&self, turn: u64, text: String, pictures: Vec<Picture>) -> bool {
+        self.directions.try_send((turn, text, pictures)).is_ok()
     }
     /// Another mode for the running turn. Only the latest one counts.
     pub fn pick(&self, turn: u64, mode: Mode) {
@@ -655,7 +658,7 @@ struct Gui<'a> {
     dir: &'a Path,
     id: u64,
     turn: u64,
-    directions: &'a mpsc::Receiver<(u64, String)>,
+    directions: &'a mpsc::Receiver<Direction>,
     decisions: &'a mpsc::Receiver<(u64, u64, Answer)>,
     cancel: &'a AtomicBool,
     picked: &'a Mutex<Option<(u64, Mode)>>,
@@ -726,16 +729,24 @@ impl Gui<'_> {
     }
 }
 impl Sink for Gui<'_> {
-    fn steering(&mut self, state: huddlemux_core::stream::Steering) {
+    fn steering(&mut self, state: Steering) {
         self.settle();
         self.flush();
         self.emit(Output::Steering(state))
     }
     fn take_direction(&mut self) -> Option<String> {
+        let (text, pictures) = self.take_direction_with_pictures()?;
+        if !pictures.is_empty() {
+            self.steering(Steering::Unconfirmed);
+            return None;
+        }
+        Some(text)
+    }
+    fn take_direction_with_pictures(&mut self) -> Option<(String, Vec<Picture>)> {
         self.directions
             .try_iter()
-            .find(|(turn, _)| *turn == self.turn)
-            .map(|(_, text)| text)
+            .find(|(turn, ..)| *turn == self.turn)
+            .map(|(_, text, pictures)| (text, pictures))
     }
     fn take_mode(&mut self) -> Option<Mode> {
         let picked = self.picked.lock().ok()?.take();

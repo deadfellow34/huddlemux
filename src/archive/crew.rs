@@ -1,6 +1,5 @@
-//! The sub-agents of a chat that Claude Code runs in a terminal. Each writes a log
-//! of its own into a folder beside the log of the chat, with a small file that says
-//! what it is for. Nothing here writes to them.
+//! The sub-agents of a chat that runs in a terminal. Claude Code keeps a folder
+//! beside the chat, Codex writes a separate thread for each child.
 use super::{
     WINDOW,
     follow::{SILENCE, Sign, State, grown, said, speaks},
@@ -23,6 +22,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
+mod codex;
+pub(super) use codex::Rollouts;
 
 /// Logs that are asked for their length at one look: of agents that work, and of
 /// others, which can be woken again.
@@ -33,7 +34,7 @@ const RUNS: usize = 8;
 /// What is read at one look. A long log is caught up with in steps.
 const PORTION: u64 = 16 * WINDOW;
 /// More than any real chat has.
-const KNOWN: usize = 4096;
+pub(super) const KNOWN: usize = 4096;
 /// A bounded set of usage snapshots per sub-agent, without any message text.
 const CALLS: usize = 2048;
 /// So long after its last change a folder may have got one more entry in the same tick.
@@ -65,30 +66,42 @@ impl Folder {
 
 pub(super) struct Crew {
     cwd: PathBuf,
+    codex: Option<codex::Rollouts>,
     /// The one of the chat, the one with those of the workflows, and these.
     folders: Vec<Folder>,
     members: Vec<Member>,
-    /// Where a member stands, by the name that Claude Code gave it.
+    /// Where a member stands, by its provider id.
     places: HashMap<String, usize>,
     looks: u64,
     since: Option<i64>,
 }
 impl Crew {
-    pub(super) fn beside(log: &Path, chat: &Chat) -> Option<Self> {
-        let folder = log.with_extension("").join("subagents");
-        let mut crew = (chat.connection == Connection::Claude).then(|| Self {
+    pub(super) fn beside(log: &Path, chat: &Chat, head: &[u8]) -> Option<Self> {
+        let mut folders = Vec::new();
+        let codex = match chat.connection {
+            Connection::Codex => Some(codex::Rollouts::new(log, chat, head)?),
+            Connection::Claude => {
+                let folder = log.with_extension("").join("subagents");
+                folders.push(Folder::new(folder.clone(), false));
+                folders.push(Folder::new(folder.join("workflows"), true));
+                None
+            }
+            _ => return None,
+        };
+        let mut crew = Self {
             cwd: chat.cwd.clone(),
-            folders: vec![
-                Folder::new(folder.clone(), false),
-                Folder::new(folder.join("workflows"), true),
-            ],
+            codex,
+            folders,
             members: Vec::new(),
             places: HashMap::new(),
             looks: 0,
             since: None,
-        })?;
+        };
         crew.list();
         Some(crew)
+    }
+    pub(super) fn needs_start(&self) -> bool {
+        !self.members.is_empty() || self.codex.as_ref().is_some_and(codex::Rollouts::pending)
     }
     pub(super) fn member(&self, number: u64) -> Option<&Agent> {
         let mut members = self.members.iter().map(|m| &m.agent);
@@ -143,6 +156,10 @@ impl Crew {
     /// Looks for new agents and gives the folders that were looked into. A folder
     /// that did not change is not read again.
     fn list(&mut self) -> Vec<usize> {
+        if let Some(rollouts) = &mut self.codex {
+            rollouts.list(&mut self.members, &mut self.places);
+            return Vec::new();
+        }
         let works = |n: usize| {
             let mut members = self.members.iter();
             members.any(|m| m.folder == n && m.works())
@@ -220,7 +237,7 @@ impl Crew {
         {
             let m = &mut self.members[i];
             m.seen = self.looks;
-            m.measure(fs::metadata(&m.path).ok())
+            m.measure(fs::symlink_metadata(&m.path).ok().filter(|m| m.is_file()))
         }
     }
     /// Reads what is new in the logs that were written since then.
@@ -295,6 +312,7 @@ impl Crew {
 
 struct Member {
     path: PathBuf,
+    codex: Option<codex::Run>,
     folder: usize,
     /// Who started it, when that was a sub-agent too.
     parent: String,
@@ -318,13 +336,16 @@ struct Member {
     fresh: bool,
     shown: bool,
     told: bool,
-    calls: Option<HashMap<u64, u64>>,
+    calls: Option<HashMap<u64, (Tokens, bool)>>,
+    parts: Tokens,
+    incomplete: usize,
     agent: Agent,
 }
 impl Member {
     fn new(path: PathBuf, folder: usize, number: u64) -> Self {
         Self {
             path,
+            codex: None,
             folder,
             parent: String::new(),
             named: false,
@@ -342,6 +363,8 @@ impl Member {
             shown: false,
             told: false,
             calls: Some(HashMap::new()),
+            parts: Tokens::default(),
+            incomplete: 0,
             agent: Agent::new(number),
         }
     }
@@ -379,7 +402,7 @@ impl Member {
         replace(&mut a.role, v["agentType"].text());
         // All agents of a workflow have the same type.
         replace(&mut a.role, v["workflowPhase"].text());
-        replace(&mut a.model, v["model"].text());
+        a.settings(&v);
         a.depth = v["spawnDepth"].number();
         a.background = v["requestShape"].text() == "background" || v["inWorkflowRun"].yes();
         self.parent = v["parentAgentId"].text().chars().take(64).collect();
@@ -405,6 +428,9 @@ impl Member {
         left
     }
     fn row(&mut self, cwd: &Path, row: &Value<'_>) {
+        if self.codex.is_some() {
+            return self.codex_row(row);
+        }
         let user = match row["type"].text() {
             _ if row["isMeta"].yes() => return,
             "user" => true,
@@ -433,9 +459,6 @@ impl Member {
         let Some(tokens) = Tokens::read(&message["usage"], Provider::Claude) else {
             return;
         };
-        let Some(calls) = self.calls.as_mut() else {
-            return;
-        };
         let id = [
             message["id"].text(),
             row["requestId"].text(),
@@ -443,26 +466,50 @@ impl Member {
         ]
         .into_iter()
         .find(|id| !id.is_empty() && id.len() <= 512);
-        let mut total = self.agent.tokens.unwrap_or_default();
+        self.add_usage(
+            id,
+            tokens,
+            message["usage"]["cache_read_input_tokens"].exists(),
+        )
+    }
+    fn add_usage(&mut self, id: Option<&str>, tokens: Tokens, cache_known: bool) {
+        let Some(calls) = self.calls.as_mut() else {
+            return;
+        };
+        let mut previous = Tokens::default();
         if let Some(id) = id {
             let key = crate::cache::hash(id);
             if calls.len() >= CALLS && !calls.contains_key(&key) {
                 // Never present a partial tally as the total of a very long run.
                 self.calls = None;
                 self.agent.tokens = None;
+                self.agent.breakdown = None;
                 return;
             }
-            if let Some(previous) = calls.insert(key, tokens.total) {
-                total = total.saturating_sub(previous);
+            if let Some((old, known)) = calls.insert(key, (tokens, cache_known)) {
+                previous = old;
+                self.incomplete -= usize::from(!known);
             }
         }
-        self.agent.tokens = Some(total.saturating_add(tokens.total));
+        let total = self.agent.tokens.unwrap_or_default();
+        let sum = total
+            .saturating_sub(previous.total)
+            .saturating_add(tokens.total);
+        self.incomplete += usize::from(!cache_known);
+        self.parts = self.parts.delta(previous);
+        self.parts += tokens;
+        self.agent.breakdown = (self.incomplete == 0
+            && self.parts.total == sum
+            && self.parts.read <= self.parts.input
+            && self.parts.input.checked_add(self.parts.output) == Some(sum))
+        .then_some(self.parts);
+        self.agent.tokens = Some(sum);
     }
     fn tell(&mut self, cwd: &Path, message: &Value<'_>) {
         // Claude Code names what it says itself in angle brackets.
         let model = message["model"].text();
         if !model.starts_with('<') {
-            replace(&mut self.agent.model, model)
+            self.agent.settings(message)
         }
         for part in message["content"].items() {
             match part["type"].text() {

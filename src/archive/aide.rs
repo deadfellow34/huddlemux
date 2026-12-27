@@ -7,7 +7,8 @@ use super::{
     story::{Entry, Reader, first},
 };
 use crate::{
-    chat::Chat,
+    agents::{MAX_ASSIGNMENT, assignment_text, placeholder},
+    chat::{self, Chat},
     index::Index,
     json::{self, Value},
     model::{Provider, safe_id},
@@ -32,6 +33,12 @@ pub enum Look {
     /// The log was written anew. What was read before does not count.
     Anew,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Unknown,
+    Visible,
+    Withheld,
+}
 pub struct Aide {
     path: PathBuf,
     provider: Provider,
@@ -44,7 +51,7 @@ pub struct Aide {
     len: u64,
     reader: Reader,
     cut: bool,
-    sealed: bool,
+    task: Task,
 }
 
 /// The log of a sub-agent of this chat, by the name that the assistant gave it.
@@ -113,6 +120,16 @@ fn owned(path: &Path, id: &str) -> bool {
     })
 }
 
+/// Plain strings next to protected content can be routing metadata.
+fn protected(message: &Value<'_>) -> bool {
+    let marked = |v: &Value<'_>| {
+        v["encrypted_content"].exists()
+            || v["encryptedContent"].exists()
+            || matches!(v["type"].text(), "encrypted_content" | "encryptedContent")
+    };
+    marked(message) || message["content"].items().iter().any(marked)
+}
+
 impl Aide {
     /// `chat` is the one that the sub-agent works for.
     pub fn open(path: &Path, chat: &Chat) -> io::Result<Self> {
@@ -126,16 +143,16 @@ impl Aide {
             len: 0,
             reader: Reader::within(chat, &head),
             cut: false,
-            sealed: false,
+            task: Task::Unknown,
         })
     }
     /// The log is so long that its middle was left out.
     pub fn cut(&self) -> bool {
         self.cut
     }
-    /// The assistant keeps the task in a form that nobody else can read.
+    /// The child log's initial instruction was not available as plain text.
     pub fn sealed(&self) -> bool {
-        self.sealed
+        self.task == Task::Withheld
     }
     /// Asks only for the length of the log while nothing was added to it.
     pub fn read(&mut self) -> io::Result<Look> {
@@ -147,6 +164,7 @@ impl Aide {
             return Ok(Look::Same);
         }
         let mut file = File::open(&self.path)?;
+        let sealed = self.sealed();
         if self.at == 0 && len > WHOLE {
             self.begin(&mut file, len)?
         }
@@ -160,44 +178,131 @@ impl Aide {
         }
         self.len = len;
         let news = self.reader.news();
-        Ok(match news.is_empty() {
+        Ok(match news.is_empty() && sealed == self.sealed() {
             true => Look::Same,
             false => Look::News(news),
         })
     }
     /// Takes only the task from the beginning of a long log and goes on near its end.
     fn begin(&mut self, file: &mut File, len: u64) -> io::Result<()> {
-        if let Some((bytes, _)) = grown(file, 0, len)? {
+        // A fork may begin with several windows copied from its parent. Keep
+        // the scan bounded even when the provider kept a very large history.
+        self.at = len - END;
+        let mut at = 0;
+        let limit = if self.provider == Provider::Codex {
+            END.min(self.at)
+        } else {
+            self.at
+        };
+        'head: while let Some((bytes, next)) = grown(file, at, limit)? {
+            at = next;
             for row in bytes.split(|&b| b == b'\n').filter_map(json::parse) {
-                self.sealed |= self.seals(&row);
-                if row["type"].text() == "user" {
+                if self.provider == Provider::Codex {
+                    if !self.own(&row) {
+                        continue;
+                    }
+                    let consumed = self.instruction(&row);
+                    if self.task == Task::Unknown {
+                        continue;
+                    }
+                    if !consumed {
+                        self.reader.row(row);
+                    }
+                    break 'head;
+                } else if row["type"].text() == "user" {
                     self.row(row);
-                    break;
+                    break 'head;
                 }
             }
+            if self.provider != Provider::Codex {
+                break;
+            }
         }
-        (self.at, self.cut) = (len - END, true);
+        if self.provider == Provider::Codex && self.task == Task::Unknown {
+            // A direction in the tail must not be promoted to the initial task.
+            self.task = Task::Withheld;
+        }
+        self.cut = true;
         Ok(())
     }
-    fn seals(&self, row: &Value<'_>) -> bool {
+    fn own(&self, row: &Value<'_>) -> bool {
+        self.from == 0
+            || row["ordinal"]
+                .number::<u64>()
+                .is_some_and(|n| n >= self.from)
+    }
+    /// Only the first instruction belongs at the top. A later agent message
+    /// can be a follow-up, and mixed envelopes include routing text. True
+    /// when this row has already been handled and must skip normal parsing.
+    fn instruction(&mut self, row: &Value<'_>) -> bool {
         let p = &row["payload"];
-        let own = row["ordinal"]
-            .number::<u64>()
-            .is_none_or(|n| n >= self.from);
-        let mut parts = p["content"].items().iter();
-        self.provider == Provider::Codex
-            && own
-            && p["type"].text() == "agent_message"
-            && parts.any(|part| part["encrypted_content"].exists())
+        if row["type"].text() == "event_msg" {
+            let message = match p["type"].text() {
+                "user_message" => p,
+                "item_completed" if p["item"]["type"].text() == "UserMessage" => &p["item"],
+                _ => return false,
+            };
+            if protected(message) {
+                if self.task == Task::Unknown {
+                    self.task = Task::Withheld;
+                }
+                return true;
+            }
+            let mut hidden = false;
+            chat::message(row, false, Provider::Codex, |user, text, _| {
+                if user && !text.trim().is_empty() {
+                    if self.task == Task::Unknown {
+                        hidden = assignment_text(text).is_none();
+                        self.task = if hidden {
+                            Task::Withheld
+                        } else {
+                            Task::Visible
+                        };
+                    } else {
+                        hidden = placeholder(text);
+                    }
+                }
+            });
+            return hidden;
+        }
+        if self.task != Task::Unknown
+            || row["type"].text() != "response_item"
+            || p["type"].text() != "agent_message"
+        {
+            return false;
+        }
+        let parts = p["content"].items();
+        if protected(p) {
+            self.task = Task::Withheld;
+            return true;
+        }
+        if parts.is_empty() || !parts.iter().all(|c| c["type"].text() == "input_text") {
+            return false;
+        }
+        let mut words = String::new();
+        for part in parts {
+            let text = part["text"].text();
+            if words.len() + text.len() > MAX_ASSIGNMENT {
+                self.task = Task::Withheld;
+                return true;
+            }
+            words.push_str(text);
+        }
+        let Some(text) = assignment_text(&words) else {
+            self.task = Task::Withheld;
+            return true;
+        };
+        self.reader.assignment(&text, chat::logged(row));
+        self.task = Task::Visible;
+        true
     }
     fn row(&mut self, mut row: Value<'_>) {
-        if row["ordinal"]
-            .number::<u64>()
-            .is_some_and(|n| n < self.from)
-        {
+        if !self.own(&row) {
             return;
         }
-        self.sealed |= self.seals(&row);
+        if self.provider == Provider::Codex && self.instruction(&row) {
+            return;
+        }
         // Every row here is of the sub-agent. The reader would take them for those of
         // another chat.
         if let Value::Object(fields) = &mut row {

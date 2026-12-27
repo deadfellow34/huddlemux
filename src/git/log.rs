@@ -83,19 +83,82 @@ pub fn whole(dir: &Path) -> Result<Option<Whole>> {
 
 /// Newest first. `skip` leaves out what was read before.
 pub fn log(dir: &Path, skip: u32, count: u32) -> Result<Vec<Entry>> {
+    filtered(dir, skip, count, &Filter::default())
+}
+
+/// Author, calendar date, literal path, local branch and commit prefix.
+pub type Filter = [String; 5];
+
+pub fn filtered(dir: &Path, skip: u32, count: u32, filter: &Filter) -> Result<Vec<Entry>> {
+    let [author, date, path, branch, commit] = filter;
     let place = Place::find(dir)?;
     let root = &place.root;
-    let (head, oid) = head(root)?;
+    let (head, mut oid) = head(root)?;
+    if !branch.is_empty() {
+        let reference = format!("refs/heads/{branch}");
+        if run::maybe(root, &["check-ref-format", &reference])?.is_none() {
+            return Err("Geçersiz dal adı.".into());
+        }
+        oid = run::text(root, &["rev-parse", "--verify", &reference])?;
+    }
     if oid.is_empty() {
         return Ok(Vec::new());
     }
     let count = count.min(MOST);
-    let unsent = lacking(root, head.branch(), &[&oid], skip + count)?;
+    let branch = if branch.is_empty() {
+        head.branch()
+    } else {
+        Some(branch.as_str())
+    };
+    let unsent = lacking(root, branch, &[&oid], skip.saturating_add(count))?;
     let mut git = run::local(root);
-    git.arg("log")
-        .args(QUIET)
-        .args([format!("--skip={skip}"), format!("--max-count={count}")])
+    git.arg("log").args(QUIET);
+    if !author.is_empty() {
+        git.args(["--fixed-strings", "--regexp-ignore-case"])
+            .arg(format!("--author={author}"));
+    }
+    if !date.is_empty() {
+        if date.len() != 10
+            || !date.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 4 | 7) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Err("Tarih YYYY-AA-GG biçiminde olmalı.".into());
+        }
+        git.args([
+            format!("--since={date} 00:00:00"),
+            format!("--until={date} 23:59:59"),
+        ]);
+    }
+    if !commit.is_empty() {
+        known(commit)?;
+        let id = run::text(
+            root,
+            &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+        )?;
+        if !id.starts_with(&commit.to_ascii_lowercase())
+            || run::gather(
+                run::local(root).args(["merge-base", "--is-ancestor", &id, &oid]),
+                vec![],
+            )?
+            .code
+                != Some(0)
+        {
+            return Ok(Vec::new());
+        }
+        // --no-walk still traverses parents with some path filters.
+        // Exclude the parents explicitly so a non-matching id returns no rows.
+        oid = format!("{id}^!");
+    }
+    git.args([format!("--skip={skip}"), format!("--max-count={count}")])
         .args([FORMAT, &oid, "--"]);
+    if !path.is_empty() {
+        git.arg(path);
+    }
     let mut list = Vec::new();
     entries(&mut git, &unsent, &mut |entry, _| list.push(entry))?;
     Ok(list)
@@ -288,6 +351,39 @@ mod tests {
         assert!(log(&r.dir, 9, 9).unwrap().is_empty());
         assert_eq!(log(&r.path("alt"), 0, 9).unwrap().len(), 5);
         assert!(log(&Repo::empty().dir, 0, 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_hunk_cannot_overwrite_another_edit() {
+        let r = Repo::new();
+        r.write("a.txt", "one\n");
+        let patch = crate::ops::list_hunks(&r.dir).unwrap().remove(0).patch;
+        r.write("a.txt", "two\n");
+        assert!(crate::ops::revert_hunk(&r.dir, &patch).is_err());
+        assert_eq!(r.read("a.txt"), "two\n");
+    }
+
+    #[test]
+    fn history_filters_before_paging() {
+        let r = Repo::new();
+        r.write("a.txt", "change");
+        let id = r.commit("older");
+        r.write("b.txt", "change");
+        r.commit("newer");
+        let mut filter = ["Deneme", "", "a.txt", "main", ""].map(String::from);
+        assert_eq!(
+            subjects(&filtered(&r.dir, 0, 1, &filter).unwrap()),
+            ["older"]
+        );
+        filter[4] = id[..10].to_owned();
+        assert_eq!(
+            subjects(&filtered(&r.dir, 0, 5, &filter).unwrap()),
+            ["older"]
+        );
+        filter[2] = "b.txt".into();
+        assert!(filtered(&r.dir, 0, 5, &filter).unwrap().is_empty());
+        filter[3] = "main..HEAD".into();
+        assert!(filtered(&r.dir, 0, 1, &filter).is_err());
     }
 
     #[test]

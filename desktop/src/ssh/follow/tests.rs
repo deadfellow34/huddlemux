@@ -500,3 +500,18 @@ fn manual_disconnect_suspends_automatic_retries() {
     assert!(!a.ssh.auto_retries.contains_key(&id));
     assert!(host.asked().is_empty());
 }
+
+#[test]
+fn sync_details_show_only_acknowledged_sources() {
+    let (mut a, host) = app(true);
+    let mut w = testing::Window::of(iced::Size::new(1200., 900.));
+    assert!(sees(&a, "Eşitleme"));
+    w.settle_on(&mut a, "Eşitleme");
+    assert!(sees(&a, "Alt ajanlar · —"));
+    let mut v = told("runs", &[(true, "Yeni"), (false, "Başladı")]);
+    v["agents"] = agent("Çalışıyor");
+    host.says(v);
+    pulse(&mut a);
+    assert!(sees(&a, "Alt ajanlar · şimdi"));
+    assert!(sees(&a, "İzinler · —"));
+}

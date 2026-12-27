@@ -37,6 +37,62 @@ fn asked(host: &Host) -> Vec<Value> {
 }
 
 #[test]
+fn only_the_selected_agents_detail_can_fill_in_a_missing_task() {
+    let (mut a, host) = crew(true);
+    Window::new().settle_on(&mut a, "Kargo paketi");
+    host.says(json!({"agent":{"number":2},"task":"Different agent",
+        "entries":[{"user":true, "text":"Different agent log"}]}));
+    later(&mut a);
+    assert_eq!(asked(&host)[0]["task"], true);
+    assert!(
+        !Window::new()
+            .texts(&a)
+            .join("\n")
+            .contains("Different agent")
+    );
+    host.says(json!({"agent":{"number":1},"task":"Check the shipment","none":true}));
+    later(&mut a);
+    assert!(
+        Window::new()
+            .texts(&a)
+            .join("\n")
+            .contains("Check the shipment")
+    );
+    asked(&host);
+    host.says(json!({"agent":{"number":1},"entries":[{"user":false,"text":"Done"}],"sealed":true}));
+    later(&mut a);
+    assert_eq!(asked(&host)[0]["task"], false);
+    let shown = Window::new().texts(&a).join("\n");
+    assert!(shown.contains("Check the shipment"), "{shown}");
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    assert_eq!(sheet.docs.last().unwrap().raw, "Done");
+    assert!(!shown.contains("ilk talimat görünmüyor"));
+}
+
+#[test]
+fn an_early_follow_up_does_not_replace_the_original_assignment() {
+    let (mut a, host) = crew(true);
+    Window::new().settle_on(&mut a, "Kargo paketi");
+    host.says(json!({"agent":{"number":1},"sealed":true,
+        "entries":[{"user":true,"text":"Include the tests"}]}));
+    later(&mut a);
+    let before = Window::new().texts(&a).join("\n");
+    assert!(
+        before.contains("ilk talimat görünmüyor") && before.contains("Ek talimat"),
+        "{before}"
+    );
+    asked(&host);
+    host.says(json!({"agent":{"number":1},"task":"Check the shipment","entries":[],"sealed":true}));
+    later(&mut a);
+    assert_eq!(asked(&host)[0]["task"], true);
+    let after = Window::new().texts(&a).join("\n");
+    assert!(!after.contains("ilk talimat görünmüyor"));
+    assert_eq!(after.matches("Check the shipment").count(), 1, "{after}");
+    assert_eq!(after.matches("Include the tests").count(), 1, "{after}");
+    assert!(after.find("Check the shipment") < after.find("Include the tests"));
+}
+
+#[test]
 fn a_sub_agent_of_another_computer_is_read_there() {
     let (mut a, host) = crew(true);
     Window::new().settle_on(&mut a, "Kargo paketi");
@@ -59,6 +115,7 @@ fn a_sub_agent_of_another_computer_is_read_there() {
     assert_eq!(first[0]["there"], true);
     let texts = Window::new().texts(&a).join("\n");
     assert!(texts.contains("Kargoya bak"), "{texts}");
+    assert!(!texts.contains("ilk talimat görünmüyor") && !texts.contains("şifreli saklıyor"));
     assert!(!texts.contains("Durdur\n"), "only the terminal can stop it");
     host.says(json!({"entries":[{"user":false,"text":"Kargo temiz"}],"now":now}));
     later(&mut a);

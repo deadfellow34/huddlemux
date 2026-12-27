@@ -25,14 +25,6 @@ impl App {
                 Set::QuotaMode(mode).into(),
             )
         });
-        let idle =
-            [(1, "1 dk"), (5, "5 dk"), (10, "10 dk"), (0, "Kapalı")].map(|(minutes, label)| {
-                (
-                    label,
-                    self.prefs.idle_minutes == minutes,
-                    Set::IdleMinutes(minutes).into(),
-                )
-            });
         let count = self
             .tabs
             .iter()
@@ -109,13 +101,7 @@ impl App {
                 )),
                 Some(setting(
                     "Bellek tasarrufu",
-                    "Sürdürülebilen yerel oturumları boşta kaldığında kapatır. Dinlemedeki Claude açık kalır. Sonraki mesaj birkaç saniye gecikebilir.",
-                    kit::segmented(idle, c),
-                    c,
-                )),
-                Some(setting(
-                    "Yerel kaynak profili",
-                    "Tasarruf 30 sn, Dengeli 2–5 dk, Performans 10–30 dk. Otomatik, RAM kullanımına göre ayarlar.",
+                    crate::suite::resources::profile_hint(self.prefs.idle_minutes),
                     iced::widget::container(crate::suite::resources::profiles(self.prefs.idle_minutes, c)).width(220),
                     c,
                 )),

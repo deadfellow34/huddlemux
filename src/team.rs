@@ -21,6 +21,7 @@ pub struct TeamStatus {
     pub visibility: String,
     pub summary: String,
     pub collaborators: Vec<String>,
+    pub before: String,
     pub channel_issue: Option<u64>,
     pub mode: String,
     pub commits: Vec<TeamCommit>,
@@ -174,34 +175,34 @@ fn git_summary_line(dir: &Path, branch: &str, count: usize) -> String {
 
 // Read the newest comments in chronological order. A single query also resolves
 // the account, Issue number and visibility shown in the confirmation.
-const QUERY: &str = r#"query($owner:String!, $name:String!, $search:String!) {
+const QUERY: &str = r#"query($owner:String!, $name:String!, $search:String!, $before:String) {
   viewer { login }
   repository(owner:$owner, name:$name) { nameWithOwner visibility }
   search(query:$search, type:ISSUE, first:5) {
     nodes { ... on Issue {
       number title repository { nameWithOwner }
-      comments(last:40) { nodes { id author { login } body createdAt } }
+      comments(last:40, before:$before) { pageInfo { hasPreviousPage startCursor } nodes { id author { login } body createdAt } }
     } }
   }
 }"#;
-fn github_channel(dir: &Path, repo: &str) -> Result<(TeamStatus, Vec<TeamMessage>), String> {
+fn github_channel(
+    dir: &Path,
+    repo: &str,
+    before: &str,
+) -> Result<(TeamStatus, Vec<TeamMessage>), String> {
     let (owner, name) = repo.split_once('/').ok_or("GitHub deposu bulunamadı.")?;
-    let raw = run_cmd(
-        dir,
-        "gh",
-        &[
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={QUERY}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("name={name}"),
-            "-f",
-            &format!("search=repo:{repo} is:issue is:open in:title \"{CHANNEL_TITLE}\""),
-        ],
-    )?;
+    let query = format!("query={QUERY}");
+    let owner = format!("owner={owner}");
+    let name = format!("name={name}");
+    let search = format!("search=repo:{repo} is:issue is:open in:title \"{CHANNEL_TITLE}\"");
+    let cursor = format!("before={before}");
+    let mut args = vec![
+        "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-f", &search,
+    ];
+    if !before.is_empty() {
+        args.extend(["-f", &cursor]);
+    }
+    let raw = run_cmd(dir, "gh", &args)?;
     parse_channel(&raw, repo)
 }
 
@@ -237,6 +238,10 @@ fn parse_channel(raw: &str, repo: &str) -> Result<(TeamStatus, Vec<TeamMessage>)
                 .eq_ignore_ascii_case(repo)
     }) {
         status.channel_issue = Some(channel["number"].number().ok_or(wrong)?);
+        let page = &channel["comments"]["pageInfo"];
+        if page["hasPreviousPage"].yes() {
+            status.before = page["startCursor"].text().into();
+        }
         for item in channel["comments"]["nodes"].items() {
             let author = item["author"]["login"].text();
             let (text, git_meta) = split_git_meta(item["body"].text());
@@ -253,18 +258,23 @@ fn parse_channel(raw: &str, repo: &str) -> Result<(TeamStatus, Vec<TeamMessage>)
     Ok((status, messages))
 }
 
-fn inspect_team(dir: &Path, collaborators: bool) -> Result<(TeamStatus, Vec<TeamMessage>), String> {
+fn inspect_team(
+    dir: &Path,
+    collaborators: bool,
+    before: &str,
+) -> Result<(TeamStatus, Vec<TeamMessage>), String> {
     let repo = repo_slug(dir).unwrap_or_default();
-    let (mut status, messages) = if let Ok(data) = github_channel(dir, &repo) {
+    let (mut status, messages) = if let Ok(data) = github_channel(dir, &repo, before) {
         data
     } else {
         let user = local_git_user(dir);
-        let messages = load_local(&team_local_file(dir)?, &user)?;
+        let (messages, before) = load_local(&team_local_file(dir)?, &user, before)?;
         (
             TeamStatus {
                 user,
                 repo,
                 mode: "local".into(),
+                before,
                 ..Default::default()
             },
             messages,
@@ -295,7 +305,6 @@ fn inspect_team(dir: &Path, collaborators: bool) -> Result<(TeamStatus, Vec<Team
             .collect();
     }
 
-    let collaborators = &mut status.collaborators;
     // Recent commits (shows teammate activity clearly).
     let mut commits = Vec::new();
     if let Ok(raw) = run_cmd(
@@ -313,13 +322,6 @@ fn inspect_team(dir: &Path, collaborators: bool) -> Result<(TeamStatus, Vec<Team
             let parts: Vec<&str> = line.splitn(4, '\t').collect();
             if parts.len() == 4 {
                 let author = parts[1].trim().to_owned();
-                if !collaborators
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&author))
-                    && collaborators.len() < 8
-                {
-                    collaborators.push(author.clone());
-                }
                 commits.push(TeamCommit {
                     hash: parts[0].to_owned(),
                     author,
@@ -331,33 +333,46 @@ fn inspect_team(dir: &Path, collaborators: bool) -> Result<(TeamStatus, Vec<Team
         }
     }
 
-    if let Ok(changes) = run_cmd(dir, "git", &["status", "--porcelain"]) {
+    if let Ok(changes) = run_cmd(
+        dir,
+        "git",
+        &["status", "--porcelain", "--untracked-files=all"],
+    ) {
         let files = changes.lines().filter(|l| !l.trim().is_empty());
         status.summary = git_summary_line(dir, &status.branch, files.clone().count());
-        status.changed_files = files.take(20).map(|l| l.trim().to_owned()).collect();
+        status.changed_files = files.map(|l| l.trim().to_owned()).collect();
     }
     status.commits = commits;
     Ok((status, messages))
 }
 
-fn load_local(path: &Path, user: &str) -> Result<Vec<TeamMessage>, String> {
+fn load_local(path: &Path, user: &str, before: &str) -> Result<(Vec<TeamMessage>, String), String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), String::new()));
+        }
         Err(e) => return Err(e.to_string()),
     };
     let mut messages = std::collections::VecDeque::with_capacity(40);
-    for line in std::io::BufReader::new(file).lines() {
+    let mut more = false;
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         let Some(v) = json::parse(line.as_bytes()) else {
             continue;
         };
+        // Legacy IDs had second precision. The append-only row disambiguates collisions.
+        let id = format!("{index}:{}", v["id"].text());
+        if id == before {
+            break;
+        }
         let author = v["author"].text().to_owned();
         if messages.len() == 40 {
+            more = true;
             messages.pop_front();
         }
         messages.push_back(TeamMessage {
-            id: v["id"].text().to_owned(),
+            id,
             mine: author.eq_ignore_ascii_case(user),
             author,
             at: v["at"].number().unwrap_or(0),
@@ -365,7 +380,12 @@ fn load_local(path: &Path, user: &str) -> Result<Vec<TeamMessage>, String> {
             git_meta: v["git_meta"].text().to_owned(),
         });
     }
-    Ok(messages.into())
+    let cursor = if more {
+        messages[0].id.clone()
+    } else {
+        String::new()
+    };
+    Ok((messages.into(), cursor))
 }
 
 fn split_git_meta(body: &str) -> (String, String) {
@@ -403,7 +423,7 @@ fn send_message(dir: &Path, req: &Value<'_>) -> Result<(), String> {
     if clean.chars().count() > 2000 {
         return Err("Ekip mesajı en fazla 2000 karakter olabilir.".into());
     }
-    let (status, _) = inspect_team(dir, false)?;
+    let (status, _) = inspect_team(dir, false, "")?;
     check_target(&status, req)?;
     let git_meta = if attach_git {
         status.summary.as_str()
@@ -443,7 +463,7 @@ fn send_message(dir: &Path, req: &Value<'_>) -> Result<(), String> {
         let path = team_local_file(dir)?;
         let row = format!(
             r#"{{"id":{},"author":{},"at":{},"text":{},"git_meta":{}}}"#,
-            quote(&time::now().to_string()),
+            quote(&crate::remote::random_code()?),
             quote(&status.user),
             time::now(),
             quote(body_text),
@@ -515,7 +535,9 @@ pub fn encode_team(status: &TeamStatus, msgs: &[TeamMessage]) -> String {
         .channel_issue
         .map_or("null".into(), |n| n.to_string());
     format!(
-        r#"{{"team_version":2,"visibility":{},"summary":{},"logged_in":{},"user":{},"repo":{},"branch":{},"mode":{},"channel_issue":{issue},"collaborators":[{}],"commits":[{}],"changed_files":[{}],"messages":[{}]}}"#,
+        r#"{{"team_version":2,"accounts_verified":true,"before":{},"changed_total":{},"visibility":{},"summary":{},"logged_in":{},"user":{},"repo":{},"branch":{},"mode":{},"channel_issue":{issue},"collaborators":[{}],"commits":[{}],"changed_files":[{}],"messages":[{}]}}"#,
+        quote(&status.before),
+        status.changed_files.len(),
         quote(&status.visibility),
         quote(&status.summary),
         status.logged_in,
@@ -545,7 +567,7 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
             if v["action"].text() == "fetch" {
                 run_cmd(dir, "git", &["fetch", "--quiet"])?;
             }
-            let (status, msgs) = inspect_team(dir, true)?;
+            let (status, msgs) = inspect_team(dir, true, v["before"].text())?;
             Ok(encode_team(&status, &msgs))
         }
         _ => Err("Geçersiz ekip işlemi.".into()),
@@ -563,7 +585,7 @@ mod tests {
             {"title":"[huddlemux-team] Shared Workspace Chat","repository":{"nameWithOwner":"org/app"},"number":7,
             "comments":{"nodes":[{"id":"ID42","author":{"login":"ali"},"createdAt":"2025-09-01T12:00:00Z","body":"yeni"}]}}
         ]}}}"#;
-        assert!(QUERY.contains("comments(last:40)"));
+        assert!(QUERY.contains("comments(last:40, before:$before)"));
         let (mut status, messages) = parse_channel(raw, "org/app").unwrap();
         assert_eq!(messages[0].text, "yeni");
         assert!(messages[0].mine && messages[0].at > 0);
@@ -602,7 +624,11 @@ mod tests {
         for n in 1..=45 {
             append_local(&private, &format!(r#"{{"author":"a","text":"{n}"}}"#)).unwrap();
         }
-        let messages = load_local(&private, "a").unwrap();
+        let (messages, before) = load_local(&private, "a", "").unwrap();
+        let (older, end) = load_local(&private, "a", &before).unwrap();
+        assert_eq!(older.len(), 5);
+        assert!(end.is_empty());
+        assert_ne!(older.last().unwrap().id, messages[0].id);
         assert_eq!(messages.len(), 40);
         assert_eq!(messages[0].text, "6");
         assert_eq!(messages[39].text, "45");
@@ -627,6 +653,18 @@ mod tests {
         ] {
             assert!(github_slug(url).is_none());
         }
+    }
+
+    #[test]
+    fn all_changed_paths_and_the_total_reach_the_panel() {
+        let status = TeamStatus {
+            changed_files: (1..=37).map(|i| format!("M file-{i}")).collect(),
+            ..Default::default()
+        };
+        let data = encode_team(&status, &[]);
+        let page = json::parse(data.as_bytes()).unwrap();
+        assert_eq!(page["changed_total"].number::<u64>(), Some(37));
+        assert_eq!(page["changed_files"].items().len(), 37);
     }
 
     #[test]

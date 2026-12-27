@@ -80,6 +80,7 @@ pub struct Facts<'a> {
     pub seconds: u64,
     /// Seconds since the last provider event, None when not known.
     pub silent: Option<u64>,
+    pub rate_warning: Option<String>,
     pub tokens: u64,
     pub effort: &'a str,
 }
@@ -196,7 +197,7 @@ pub fn compose(f: &Facts, budget: usize) -> Line {
     let quiet = if f.waiting.is_some() {
         None
     } else {
-        f.silent.and_then(quiet)
+        f.silent.and_then(quiet).or_else(|| f.rate_warning.clone())
     };
     let fixed = CHROME_CHARS
         + chars(&label)
@@ -283,6 +284,7 @@ impl App {
             },
             seconds: a.seconds(),
             silent: silence(t, a),
+            rate_warning: a.rates.warning(None),
             tokens: a
                 .output_base
                 .map_or(0, |base| t.state.stats.tokens.output.saturating_sub(base)),

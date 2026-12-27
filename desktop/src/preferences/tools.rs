@@ -35,6 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod template;
 #[cfg(test)]
 mod tests;
 
@@ -137,6 +138,7 @@ pub enum Finds {
     Section(ToolsSection),
     Query(String),
     FilterKind(Option<Kind>),
+    ClearFilters,
     RuleTyped(String),
     RuleAdd(bool),
     RulePreset(bool, String),
@@ -145,11 +147,14 @@ pub enum Finds {
     SelectTemplate(usize),
     ToggleTemplateLocal,
     InstallTemplate(usize),
+    ApplyTemplate(bool),
+    UndoTemplate,
+    LocalTemplate(Result<Option<Arc<template::Edit>>, String>),
     TemplateDone(Result<String, String>),
     ScanCleanup,
-    CleanupScanned(Vec<CleanCandidate>),
+    CleanupScanned(u64, Vec<CleanCandidate>),
     AskClean(Option<usize>),
-    RunClean(usize),
+    RunClean(u64, usize),
     Cleaned(Result<String, String>),
 }
 impl From<Finds> for Msg {
@@ -168,8 +173,12 @@ pub struct Tools {
     rules: huddlemux_core::rules::Rules,
     rule_input: String,
     rules_loaded: bool,
+    preview: Option<Arc<template::Edit>>,
+    undo: Option<Arc<template::Edit>>,
     template_idx: usize,
     template_local_only: bool,
+    project: Option<PathBuf>,
+    scan: u64,
     cleanup_scanning: bool,
     cleanup_scanned: bool,
     cleanup_items: Vec<CleanCandidate>,
@@ -188,8 +197,12 @@ impl Default for Tools {
             rules: Default::default(),
             rule_input: String::new(),
             rules_loaded: false,
+            preview: None,
+            undo: None,
             template_idx: 0,
             template_local_only: true,
+            project: None,
+            scan: 0,
             cleanup_scanning: false,
             cleanup_scanned: false,
             cleanup_items: Vec::new(),
@@ -340,6 +353,43 @@ fn dir_size(path: &Path, budget: &mut usize) -> u64 {
     total
 }
 
+const ARTIFACTS: [(&str, &str, &str); 9] = [
+    ("target", "Rust derleme", "cargo build ile yeniden oluşur"),
+    (
+        "desktop/target",
+        "Rust derleme",
+        "cargo build ile yeniden oluşur",
+    ),
+    (
+        "node_modules",
+        "Node paketleri",
+        "npm/pnpm install ile geri gelir",
+    ),
+    (".next", "Next.js önbellek", "Derleme çıktısı"),
+    ("dist", "Derleme çıktısı", "Paketleme çıktısı"),
+    ("build", "Derleme çıktısı", "Derleme klasörü"),
+    ("__pycache__", "Python önbellek", "Yeniden oluşur"),
+    (".pytest_cache", "Test önbelleği", "Yeniden oluşur"),
+    (
+        ".venv",
+        "Python sanal ortam",
+        "Paket yöneticisiyle geri gelir",
+    ),
+];
+
+fn valid_artifact(root: &Path, path: &Path) -> bool {
+    let Ok(base) = root.canonicalize() else {
+        return false;
+    };
+    ARTIFACTS.iter().any(|(rel, _, _)| {
+        path == root.join(rel)
+            && path.is_dir()
+            && path
+                .canonicalize()
+                .is_ok_and(|actual| actual == base.join(rel))
+    })
+}
+
 /// Read-only scan of Huddlemux cache and common regenerable build directories.
 fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
     let mut out = Vec::new();
@@ -360,35 +410,12 @@ fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
             }
         }
     }
-    let Some(root) = project.filter(|p| p.is_dir()) else {
+    let Some(root) = project.and_then(|p| p.canonicalize().ok()) else {
         return out;
     };
-    const ARTIFACTS: [(&str, &str, &str); 9] = [
-        ("target", "Rust derleme", "cargo build ile yeniden oluşur"),
-        (
-            "desktop/target",
-            "Rust derleme",
-            "cargo build ile yeniden oluşur",
-        ),
-        (
-            "node_modules",
-            "Node paketleri",
-            "npm/pnpm install ile geri gelir",
-        ),
-        (".next", "Next.js önbellek", "Derleme çıktısı"),
-        ("dist", "Derleme çıktısı", "Paketleme çıktısı"),
-        ("build", "Derleme çıktısı", "Derleme klasörü"),
-        ("__pycache__", "Python önbellek", "Yeniden oluşur"),
-        (".pytest_cache", "Test önbelleği", "Yeniden oluşur"),
-        (
-            ".venv",
-            "Python sanal ortam",
-            "Paket yöneticisiyle geri gelir",
-        ),
-    ];
     for (rel, kind, note) in ARTIFACTS {
         let full = root.join(rel);
-        if !full.is_dir() {
+        if !valid_artifact(&root, &full) {
             continue;
         }
         let mut budget = 25_000;
@@ -408,74 +435,54 @@ fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
     out
 }
 
-/// Appends `rel_path` to `.git/info/exclude` inside a managed Huddlemux block.
-fn add_to_git_exclude(project: &Path, rel_path: &str) -> Result<(), String> {
-    let git = project.join(".git");
-    let exclude = if git.is_dir() {
-        git.join("info").join("exclude")
-    } else if git.is_file() {
-        let line = fs::read_to_string(&git).map_err(|e| e.to_string())?;
-        let target = line
-            .trim()
-            .strip_prefix("gitdir:")
-            .map(str::trim)
-            .ok_or("Geçersiz .git bağlantısı.")?;
-        let mut dir = PathBuf::from(target);
-        if !dir.is_absolute() {
-            dir = project.join(dir);
-        }
-        let common = dir.join("commondir");
-        if common.is_file()
-            && let Ok(c) = fs::read_to_string(&common)
-        {
-            dir = dir.join(c.trim());
-        }
-        dir.join("info").join("exclude")
-    } else {
-        return Ok(());
-    };
-    if let Some(parent) = exclude.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == rel_path) {
-        return Ok(());
-    }
-    let mut updated = existing;
-    if !updated.ends_with('\n') && !updated.is_empty() {
-        updated.push('\n');
-    }
-    if updated.contains(EXCLUDE_START) && updated.contains(EXCLUDE_END) {
-        updated = updated.replace(EXCLUDE_END, &format!("{rel_path}\n{EXCLUDE_END}"));
-    } else {
-        updated.push_str(&format!("\n{EXCLUDE_START}\n{rel_path}\n{EXCLUDE_END}\n"));
-    }
-    fs::write(&exclude, updated).map_err(|e| e.to_string())
-}
-
 impl App {
     pub(crate) fn find_tools(&mut self, what: Finds) -> Task<Msg> {
+        let active = self.tools_project();
         let page = &mut self.tools;
+        if page.project != active {
+            page.project = active.clone();
+            page.preview = None;
+            page.tries += 1;
+            page.seen = None;
+            page.kind_filter = None;
+            page.whole.clear();
+            page.scan += 1;
+            page.cleanup_items.clear();
+            page.cleanup_scanned = false;
+            page.cleanup_scanning = false;
+            page.cleanup_confirm = None;
+        }
         match what {
             Finds::Read => {
                 page.tries += 1;
                 page.reading = true;
                 let n = page.tries;
-                let project = self.tools_project();
-                let old = self.tools.seen.as_ref().and_then(|seen| seen.as_ref().ok());
-                if old.is_some_and(|seen| seen.project != project) {
-                    self.tools.seen = None;
-                    self.tools.cleanup_scanned = false;
-                }
+                let project = active;
+                let scan = page.section == ToolsSection::Cleanup
+                    && !page.cleanup_scanned
+                    && !page.cleanup_scanning;
                 let looked = blocking(
                     move || look(project),
                     move |seen| Finds::Told(n, seen).into(),
                 );
                 let rules_task = self.load_rules();
-                return Task::batch([looked, rules_task, self.find_editors()]);
+                let cleanup = if scan {
+                    self.find_tools(Finds::ScanCleanup)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([looked, rules_task, self.find_editors(), cleanup]);
             }
             Finds::Told(n, seen) if n == page.tries => {
                 page.reading = false;
+                if let (Some(kind), Ok(found)) = (page.kind_filter, &seen)
+                    && !found
+                        .all
+                        .iter()
+                        .any(|tools| tools.of(kind).next().is_some())
+                {
+                    page.kind_filter = None;
+                }
                 page.seen = Some(seen)
             }
             Finds::Told(..) => {}
@@ -492,6 +499,10 @@ impl App {
                 }
             }
             Finds::Query(q) => page.query = q,
+            Finds::ClearFilters => {
+                page.query.clear();
+                page.kind_filter = None;
+            }
             Finds::FilterKind(kind) => page.kind_filter = kind,
             Finds::RuleTyped(text) => page.rule_input = text,
             Finds::RulesLoaded(rules) => {
@@ -549,6 +560,7 @@ impl App {
                 }
             }
             Finds::SelectTemplate(idx) => {
+                page.preview = None;
                 page.template_idx = idx.min(TEMPLATES.len().saturating_sub(1));
             }
             Finds::ToggleTemplateLocal => {
@@ -590,24 +602,72 @@ impl App {
                         |res| Finds::TemplateDone(res).into(),
                     );
                 }
-                let Some(project) = self.tools_project() else {
+                let Some(project) = active else {
                     return self.toast(crate::toast::Toast::error("Önce bir proje klasörü aç."));
                 };
                 return blocking(
                     move || {
-                        let target = project.join(&rel);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        fs::write(&target, &content).map_err(|e| e.to_string())?;
-                        if local_only {
-                            let _ = add_to_git_exclude(&project, &rel);
-                        }
-                        Ok(format!("{rel} projeye kuruldu."))
+                        let edit = template::Edit::preview(project, idx)?;
+                        let edit = if edit.before.is_some() {
+                            edit
+                        } else {
+                            edit.apply(false, local_only)?
+                        };
+                        Ok(Some(Arc::new(edit)))
                     },
-                    |res| Finds::TemplateDone(res).into(),
+                    |res| Finds::LocalTemplate(res).into(),
                 );
             }
+            Finds::ApplyTemplate(merge) => {
+                let Some(edit) = page
+                    .preview
+                    .take()
+                    .filter(|e| Some(&e.project) == active.as_ref() && e.idx == page.template_idx)
+                else {
+                    return Task::none();
+                };
+                let local = page.template_local_only;
+                return blocking(
+                    move || {
+                        (*edit)
+                            .clone()
+                            .apply(merge, local)
+                            .map(|edit| Some(Arc::new(edit)))
+                    },
+                    |res| Finds::LocalTemplate(res).into(),
+                );
+            }
+            Finds::UndoTemplate => {
+                let Some(edit) = page
+                    .undo
+                    .clone()
+                    .filter(|e| Some(&e.project) == active.as_ref() && e.idx == page.template_idx)
+                else {
+                    return Task::none();
+                };
+                return blocking(
+                    move || edit.undo().map(|_| None),
+                    |res| Finds::LocalTemplate(res).into(),
+                );
+            }
+            Finds::LocalTemplate(Ok(Some(edit))) if !edit.applied() => {
+                if Some(&edit.project) == active.as_ref() && edit.idx == page.template_idx {
+                    page.preview = Some(edit);
+                }
+            }
+            Finds::LocalTemplate(Ok(edit)) => {
+                let msg = match &edit {
+                    Some(edit) => {
+                        let rel = TEMPLATES[edit.idx].rel_path;
+                        format!("{rel} projeye kuruldu.")
+                    }
+                    None => "Şablon geri alındı.".into(),
+                };
+                page.undo = edit;
+                page.preview = None;
+                return self.find_tools(Finds::TemplateDone(Ok(msg)));
+            }
+            Finds::LocalTemplate(Err(e)) => return self.toast(crate::toast::Toast::error(e)),
             Finds::TemplateDone(Ok(msg)) => {
                 let toast = self.toast(crate::toast::Toast::new(msg));
                 let reload = self.find_tools(Finds::Read);
@@ -619,13 +679,18 @@ impl App {
             Finds::ScanCleanup => {
                 page.cleanup_scanning = true;
                 page.cleanup_confirm = None;
-                let project = self.tools_project();
+                page.cleanup_items.clear();
+                page.scan += 1;
+                let scan = page.scan;
                 return blocking(
-                    move || scan_cleanup(project),
-                    |items| Finds::CleanupScanned(items).into(),
+                    move || scan_cleanup(active),
+                    move |items| Finds::CleanupScanned(scan, items).into(),
                 );
             }
-            Finds::CleanupScanned(items) => {
+            Finds::CleanupScanned(scan, items) => {
+                if scan != page.scan || !page.cleanup_scanning {
+                    return Task::none();
+                }
                 page.cleanup_scanning = false;
                 page.cleanup_scanned = true;
                 page.cleanup_items = items;
@@ -633,7 +698,10 @@ impl App {
             Finds::AskClean(idx) => {
                 page.cleanup_confirm = idx;
             }
-            Finds::RunClean(idx) => {
+            Finds::RunClean(scan, idx) => {
+                if scan != page.scan || page.cleanup_confirm != Some(idx) {
+                    return Task::none();
+                }
                 page.cleanup_confirm = None;
                 let Some(item) = page.cleanup_items.get(idx).cloned() else {
                     return Task::none();
@@ -641,8 +709,19 @@ impl App {
                 return blocking(
                     move || {
                         if item.is_cache {
-                            let _ = crate::fast_cache::clear_all();
-                        } else if item.path.is_dir() {
+                            let cache = huddlemux_core::system::own()?.join("cache");
+                            if cache != item.path || cache.is_symlink() {
+                                return Err("Temizlik hedefi değişti. Yeniden tara.".into());
+                            }
+                            crate::fast_cache::clear_all();
+                            if cache.try_exists().map_err(|e| e.to_string())? {
+                                return Err("Önbellek silinemedi.".into());
+                            }
+                        } else {
+                            let root = active.and_then(|p| p.canonicalize().ok());
+                            if !root.is_some_and(|root| valid_artifact(&root, &item.path)) {
+                                return Err("Temizlik hedefi değişti. Yeniden tara.".into());
+                            }
                             fs::remove_dir_all(&item.path).map_err(|e| e.to_string())?;
                         }
                         Ok(format!(
@@ -907,7 +986,7 @@ impl App {
                 present_kinds.push((kind, count));
             }
         }
-        if present_kinds.len() > 1 {
+        if present_kinds.len() > 1 || page.kind_filter.is_some() {
             let mut chips: Vec<El<'_>> = Vec::new();
             let all_on = page.kind_filter.is_none();
             chips.push(self.kind_chip("Tümü", None, all_on, c));
@@ -1187,12 +1266,63 @@ impl App {
             )
         });
         let can_install = self.tools_project().is_some() || self.current().ssh.is_some();
+        let existing = project
+            .as_ref()
+            .is_some_and(|dir| dir.join(tpl.rel_path).exists());
         let install_btn = press(
-            "Projeye kur",
+            if existing {
+                "Farkı göster"
+            } else {
+                "Projeye kur"
+            },
             Look::Primary,
             can_install.then(|| Finds::InstallTemplate(selected).into()),
         );
-        let action_bar = row![local_toggle, space().width(Fill), install_btn]
+        let undo = self
+            .tools
+            .undo
+            .as_ref()
+            .filter(|edit| edit.idx == selected && Some(&edit.project) == project.as_ref())
+            .map(|_| press_small("Geri al", Look::Outline, Some(Finds::UndoTemplate.into())));
+        let review = self
+            .tools
+            .preview
+            .as_ref()
+            .filter(|edit| edit.idx == selected && Some(&edit.project) == project.as_ref())
+            .map(|edit| {
+                let old = edit.before.as_deref().unwrap_or_default();
+                let merge = (!tpl.rel_path.ends_with(".toml") && !old.contains(tpl.content.trim()))
+                    .then(|| {
+                        press_small(
+                            "Sonuna ekle",
+                            Look::Primary,
+                            Some(Finds::ApplyTemplate(true).into()),
+                        )
+                    });
+                column![
+                    heading("Değişiklik önizlemesi", c),
+                    iced_selection::text(edit.diff())
+                        .size(12)
+                        .font(mono())
+                        .style(crate::kit::ink(c.fg)),
+                    row![
+                        merge,
+                        press_small(
+                            "Üzerine yaz",
+                            Look::Danger,
+                            Some(Finds::ApplyTemplate(false).into())
+                        ),
+                        press_small(
+                            "Vazgeç",
+                            Look::Outline,
+                            Some(Finds::SelectTemplate(selected).into())
+                        )
+                    ]
+                    .spacing(8)
+                ]
+                .spacing(8)
+            });
+        let action_bar = row![local_toggle, space().width(Fill), undo, install_btn]
             .spacing(10)
             .align_y(Center);
 
@@ -1206,6 +1336,7 @@ impl App {
                 .align_y(Center),
                 preview,
                 action_bar,
+                review,
             ]
             .spacing(10),
         )
@@ -1215,7 +1346,7 @@ impl App {
 
         column![
             small(
-                "Hazır proje talimatlarını tek tıkla mevcut projeye (yerel veya SSH) kur. İstersen .git/info/exclude ile yalnızca kendi bilgisayarında sakla.",
+                "Yerel dosyaları değiştirmeden önce karşılaştır. SSH kurulumu dosyanın üzerine yazar.",
                 c.muted
             ),
             row1,
@@ -1228,6 +1359,13 @@ impl App {
 
     /// Tab 4: Safe read-only-first Maintenance & Cleanup center (inspired by Timujaponya/araclar).
     fn tools_cleanup_tab(&self, c: Ink) -> El<'_> {
+        if self.tools.project != self.tools_project() {
+            return press_small(
+                "Yeniden tara",
+                Look::Outline,
+                Some(Finds::ScanCleanup.into()),
+            );
+        }
         let total: u64 = self.tools.cleanup_items.iter().map(|i| i.bytes).sum();
         let scan_btn = press_small(
             if self.tools.cleanup_scanning {
@@ -1296,7 +1434,7 @@ impl App {
                     press_small(
                         "Onayla ve sil",
                         Look::Danger,
-                        Some(Finds::RunClean(i).into())
+                        Some(Finds::RunClean(self.tools.scan, i).into())
                     ),
                 ]
                 .spacing(6)
@@ -1376,7 +1514,20 @@ impl App {
         let mut parts: Vec<El> = kinds.collect();
         if parts.is_empty() {
             if !q.is_empty() || self.tools.kind_filter.is_some() {
-                parts.push(small("Filtreye uyan dosya bulunamadı.", c.muted));
+                let kind = self.tools.kind_filter.map(title).unwrap_or("Tümü");
+                parts.push(
+                    column![
+                        small("Filtreye uyan dosya bulunamadı.", c.muted),
+                        small(format!("{} · {}", kind, self.tools.query.trim()), c.fg),
+                        press_small(
+                            "Filtreleri temizle",
+                            Look::Outline,
+                            Some(Finds::ClearFilters.into())
+                        )
+                    ]
+                    .spacing(6)
+                    .into(),
+                );
             } else {
                 parts.push(small(NONE_HERE, c.muted));
             }

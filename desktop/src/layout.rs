@@ -48,13 +48,19 @@ pub fn gap(index: usize, joined: bool) -> f32 {
 
 #[derive(Default)]
 pub struct Heights {
+    // Older pages grow in reverse order, leaving measured rows untouched.
+    early: Tree,
+    later: Tree,
+}
+#[derive(Default)]
+struct Tree {
     // Fenwick tree of positive, measured heights. Updating one early row in
     // a long archive must not invalidate every following prefix. In the
     // message list entry i is the space above message i plus its measured
     // height, so the spacers window() returns match the drawn list exactly.
     sums: Vec<f64>,
 }
-impl Heights {
+impl Tree {
     pub fn clear(&mut self) {
         self.sums.clear();
     }
@@ -93,6 +99,58 @@ impl Heights {
             i += i & i.wrapping_neg();
         }
     }
+    fn boundary(&self, mut y: f64, inclusive: bool) -> usize {
+        let mut n = 0;
+        let mut step = self.sums.len().next_power_of_two();
+        while step != 0 {
+            if let Some(&height) = self.sums.get(n + step - 1)
+                && (height < y || (inclusive && height == y))
+            {
+                n += step;
+                y -= height;
+            }
+            step >>= 1;
+        }
+        n
+    }
+}
+impl Heights {
+    pub fn len(&self) -> usize {
+        self.early.sums.len() + self.later.sums.len()
+    }
+    pub fn clear(&mut self) {
+        self.early.clear();
+        self.later.clear();
+    }
+    pub fn rebuild(&mut self, heights: impl Iterator<Item = f32>) {
+        self.early.clear();
+        self.later.rebuild(heights);
+    }
+    pub fn total(&self) -> f64 {
+        self.early.total() + self.later.total()
+    }
+    pub fn push(&mut self, height: f32) {
+        self.later.push(height);
+    }
+    pub fn prepend(&mut self, height: f32) {
+        self.early.push(height);
+    }
+    fn prefix(&self, n: usize) -> f64 {
+        let start = self.early.sums.len();
+        if n < start {
+            self.early.total() - self.early.prefix(start - n)
+        } else {
+            self.early.total() + self.later.prefix(n - start)
+        }
+    }
+    pub fn adjust(&mut self, index: usize, delta: f32) {
+        let start = self.early.sums.len();
+        if index < start {
+            self.early.adjust(start - 1 - index, delta)
+        } else {
+            self.later.adjust(index - start, delta)
+        }
+    }
     /// Gives an entry another height. False when it has that already.
     pub fn set(&mut self, index: usize, h: f32) -> bool {
         let old = (self.prefix(index + 1) - self.prefix(index)) as f32;
@@ -111,19 +169,16 @@ impl Heights {
     pub fn after(&self, i: usize) -> f32 {
         (self.total() - self.prefix(i + 1)) as f32
     }
-    fn boundary(&self, mut y: f64, inclusive: bool) -> usize {
-        let mut n = 0;
-        let mut step = self.sums.len().next_power_of_two();
-        while step != 0 {
-            if let Some(&height) = self.sums.get(n + step - 1)
-                && (height < y || (inclusive && height == y))
-            {
-                n += step;
-                y -= height;
-            }
-            step >>= 1;
+    fn boundary(&self, y: f64, inclusive: bool) -> usize {
+        let n = self.early.sums.len();
+        let before = self.early.total();
+        if y < before || (!inclusive && y == before) {
+            // The early tree is indexed from the other end. The prefix
+            // crossing this pixel belongs to the preceding (zero-based) row.
+            n.saturating_sub(1 + self.early.boundary(before - y, !inclusive))
+        } else {
+            n + self.later.boundary(y - before, inclusive)
         }
-        n
     }
     pub fn window(&self, offset: f32, height: f32, tail: bool) -> (Range<usize>, f32, f32) {
         let height = f64::from(height);
@@ -138,7 +193,8 @@ impl Heights {
         };
         let buffer = if tail { 200. } else { 160. };
         let low = self.boundary(y - buffer, true);
-        let high = (1 + self.boundary(y + height + buffer, false)).min(self.sums.len());
+        let high = (1 + self.boundary(y + height + buffer, false))
+            .min(self.early.sums.len() + self.later.sums.len());
         (
             low..high,
             self.prefix(low) as f32,
@@ -161,7 +217,7 @@ mod tests {
                 pushed.push(h);
             }
             rebuilt.rebuild(heights);
-            assert_eq!(rebuilt.sums, pushed.sums);
+            assert_eq!(rebuilt.later.sums, pushed.later.sums);
             for offset in [0., 481., 25000., 55000.] {
                 assert_eq!(
                     rebuilt.window(offset, 760., false),
@@ -201,6 +257,28 @@ mod tests {
         assert_eq!(gap(0, false), 0.);
     }
 
+    #[test]
+    fn earlier_pages_match_a_full_rebuild_at_every_pixel() {
+        let sizes = [0., 109., 0., 168., 139., 168., 0., 139., 168., 119.];
+        let mut expected = Heights::default();
+        expected.rebuild(sizes.iter().copied());
+        for split in 0..=sizes.len() {
+            let mut h = Heights::default();
+            h.rebuild(sizes[split..].iter().copied());
+            for &v in sizes[..split].iter().rev() {
+                h.prepend(v)
+            }
+            for px in -1..=1011 {
+                for eq in [false, true] {
+                    assert_eq!(
+                        h.boundary(px as f64, eq),
+                        expected.boundary(px as f64, eq),
+                        "{split}, {px}, {eq}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn random_edits_keep_pixel_boundaries() {
         let mut h = Heights::default();

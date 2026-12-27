@@ -30,13 +30,27 @@ impl App {
                 c,
             );
         }
+        use crate::kit::{Look, field, press_small};
+        let input = |i: usize, label: &str| {
+            field(label, &repo.filters[i])
+                .on_input(move |s| Call::Filter(i, s).into())
+                .on_submit(Call::SearchPast.into())
+                .size(12)
+                .padding(5)
+        };
+        let search = column![
+            row![input(0, "Yazar"), input(1, "YYYY-AA-GG")].spacing(4),
+            row![input(2, "Dosya yolu"), input(3, "Dal")].spacing(4),
+            row![
+                input(4, "Commit SHA"),
+                press_small("Ara", Look::Outline, Some(Call::SearchPast.into()))
+            ]
+            .spacing(4)
+        ]
+        .spacing(4)
+        .padding(5);
         if repo.past.is_empty() {
-            return hollow(
-                "commit",
-                "Henüz commit yok.",
-                "İlk commit burada görünür.",
-                c,
-            );
+            return column![search, small("Commit bulunamadı.", c.muted)].into();
         }
         let now = time::now();
         // The last row leads to older ones.
@@ -47,7 +61,7 @@ impl App {
                 None => older(c),
             }
         });
-        column![space().height(6), list].into()
+        column![search, space().height(6), list].into()
     }
 }
 pub(super) fn commit<'a>(repo: &Repo, entry: &Entry, now: i64, c: Ink) -> El<'a> {

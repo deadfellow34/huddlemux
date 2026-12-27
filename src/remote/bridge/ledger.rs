@@ -70,8 +70,9 @@ pub fn encode(ledger: &Ledger) -> String {
     let turns = turns.map(|t| format!("[{},{},{}]", t.at, t.tools, stats(&t.stats)));
     let (tools, turns): (Vec<_>, Vec<_>) = (tools.collect(), turns.collect());
     format!(
-        r#"{{"whole":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"skipped_turns":{},"turns":[{}]}}"#,
+        r#"{{"whole":{},"partial_coverage":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"skipped_turns":{},"turns":[{}]}}"#,
         ledger.whole,
+        ledger.partial_coverage,
         time::now(),
         stats(&ledger.stats),
         ledger.agents,
@@ -129,6 +130,7 @@ pub fn decode(v: &Value<'_>) -> Option<Ledger> {
         seconds: v["seconds"].number()?,
         skipped_turns: v["skipped_turns"].number::<usize>().unwrap_or_default(),
         turns: turns.filter_map(turn).collect(),
+        partial_coverage: v["partial_coverage"].yes(),
         whole: v["whole"].yes(),
     })
 }
@@ -165,6 +167,7 @@ mod tests {
             seconds: 77,
             skipped_turns: 0,
             turns: (0..300).map(turn).collect(),
+            partial_coverage: true,
             whole: true,
         };
         let text = encode(&ledger);

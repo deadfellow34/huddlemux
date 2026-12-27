@@ -49,6 +49,10 @@ fn hear(event: Event, status: Status, _: iced::window::Id) -> Option<Heard> {
     else {
         return None;
     };
+    // Escape may already have cancelled a keyboard preview in a picker.
+    if status == Status::Captured && key == Key::Named(Named::Escape) {
+        return None;
+    }
     let text = text.filter(|_| status == Status::Ignored).map(Into::into);
     let press = Press { key, typed, held };
     Some(Heard { press, text })

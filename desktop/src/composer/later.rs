@@ -87,7 +87,10 @@ impl App {
         let t = self.current();
         // It may have become a command, which nobody has asked for by now.
         let message = self.judge(&t.draft.text()) == Line::Message;
-        if message && t.pictures.is_empty() {
+        if message
+            && t.pictures.is_empty()
+            && !self.suite_check_secrets(crate::suite::SendRoute::Send)
+        {
             self.send_written()
         } else {
             Task::none()

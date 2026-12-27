@@ -20,7 +20,8 @@ pub fn path(cx: &Path, cl: &Path) -> Option<PathBuf> {
     if env::var_os("HUDDLEMUX_NO_CACHE").is_some() || env::var_os("ORTAK_NO_CACHE").is_some() {
         return None;
     }
-    Some(crate::system::cache_dir()?.join(format!("v1-{:016x}.idx", hash((cx, cl)))))
+    // Earlier indexes could include a parent's history in a Codex child's usage.
+    Some(crate::system::cache_dir()?.join(format!("v2-{:016x}.idx", hash((cx, cl)))))
 }
 
 #[derive(Default)]

@@ -19,7 +19,7 @@ use huddlemux_core::{
 use iced::widget::text_editor::Content;
 
 /// An Ortak that keeps its state in this folder.
-fn start(home: &Home) -> App {
+pub(super) fn start(home: &Home) -> App {
     start_with(home, true)
 }
 fn start_with(home: &Home, resume: bool) -> App {
@@ -159,6 +159,7 @@ fn what_was_open_comes_back_in_its_order() {
     let t = a.tab();
     t.chat.model = Some("claude-opus-5-6".into());
     t.chat.effort = Some("high".into());
+    t.agent_limit = std::num::NonZeroU8::new(11);
     write_in(&mut a, "hiç gönderilmedi\n");
     // Nobody touched this one.
     open(&mut a, Connection::Codex, "");
@@ -174,6 +175,7 @@ fn what_was_open_comes_back_in_its_order() {
     assert_eq!(new.connection, Connection::Claude);
     assert_eq!(new.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(new.effort.as_deref(), Some("high"));
+    assert_eq!(a.tabs[1].agent_limit, std::num::NonZeroU8::new(11));
     assert_eq!(new.cwd, std::env::temp_dir());
     assert!(new.id.is_none());
 }

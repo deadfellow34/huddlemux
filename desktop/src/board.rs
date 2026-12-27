@@ -138,6 +138,12 @@ impl App {
     pub(crate) fn board_chat(&self, id: u64, key: String) -> Task<Msg> {
         self.board_change(id, move |v| v["key"] = json!(key))
     }
+    pub(crate) fn read_sprint_board(
+        &self,
+        done: impl Fn(Result<Both, String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        stored::edit(FILE, &self.extra.board.all, |_| Vec::new(), done)
+    }
     /// Pending "Yapılacak" items for the current project (local or SSH), used by Autonomous Sprint (#3).
     pub(crate) fn board_todo_items(&self) -> Vec<(u64, String)> {
         let (dir, space_, _) = self.board_place();

@@ -41,6 +41,7 @@ fn entry(connection: Connection, id: &str, title: &str, project: &str, words: Wo
         space: None,
         model: None,
         effort: None,
+        agent_limit: None,
         title: title.into(),
         named: false,
         place: None,

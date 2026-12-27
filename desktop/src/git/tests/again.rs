@@ -116,9 +116,14 @@ fn an_answer_that_is_gone_makes_room_for_the_page() {
     let queue = &mut a.tab().followups.queue;
     queue.add("Testleri de çalıştır".into(), 0).unwrap();
     let id = a.current().id;
-    let _ = a.update(Msg::Switch(Connection::Codex));
+    a.ssh_offers(&["claude", "codex"]);
+    use crate::transfer::Act;
+    let _ = a.update(Msg::Transfer(id, Act::Continue(Connection::Codex)));
+    let _ = a.update(Msg::Transfer(id, Act::LeaveQueue));
+    let _ = a.update(Msg::Transfer(id, Act::Go(false)));
     assert_ne!(a.current().id, id);
     let _ = a.update(Msg::Focus(id));
+    assert!(a.current().followups.queue.paused);
     open(&mut a);
     assert!(sees(&a, "iki buçuk") && !sees(&a, "Dosyalar son commit ile aynı."));
 }

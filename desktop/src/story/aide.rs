@@ -2,14 +2,15 @@
 //! sub-agent said and did, whatever the settings hide in the chat itself.
 use super::{
     Kind, bubble,
-    crew::{facts, history, icon, tone},
+    crew::{facts, history, icon, settings_line, token_parts, tone},
+    deed::{Told, sentence},
     first_block, fold,
     step::pressed,
     view::PART,
 };
 use crate::lang::text;
 use crate::{
-    aide::{Act, LIST, ROSTER, Sheet, Source},
+    aide::{Act, Filter, LIST, ROSTER, Sheet, Source},
     app::{App, Doc},
     composer::tint,
     fit::fit,
@@ -36,8 +37,8 @@ const LANE: f32 = 14.;
 const MAX_WIDTH: f32 = 1640.;
 const SIDE_BY_SIDE: f32 = 980.;
 
-const SEALED: &str = "Codex, alt ajana verdiği görevi şifreli saklıyor. Burada yalnızca adı, adımları ve yanıtı görünür.";
-const CUT: &str = "Kayıt çok uzun. Görev ile son kısmı görünüyor, arası atlandı.";
+const NO_TASK: &str = "Bu kayıtta alt ajana verilen ilk talimat görünmüyor.";
+const CUT: &str = "Kayıt çok uzun olduğu için ortadaki adımlar atlandı.";
 const LOOKS: &str = "Kaydı okunuyor…";
 const YET: &str = "Kaydı henüz yok, yazmaya başlayınca burada görünür.";
 
@@ -86,12 +87,24 @@ fn note<'a>(sign: &str, words: &'a str, c: Ink) -> El<'a> {
 }
 
 impl App {
-    pub(crate) fn aide_sheet(&self, c: Ink) -> Option<El<'_>> {
+    fn aide_room(&self) -> Option<f32> {
+        let width = self.width - self.left_width() - self.right_width();
+        (width >= 840. && !self.git_there()).then_some((width * 0.38).clamp(375., 520.))
+    }
+    pub(crate) fn aide_dock(&self) -> Option<f32> {
+        let aides = &self.current().aides;
+        (aides.open.is_some() && aides.pinned)
+            .then(|| self.aide_room())
+            .flatten()
+    }
+    pub(crate) fn aide_sheet(&self, c: Ink, pinned: bool) -> Option<El<'_>> {
         let sheet = self.current().aides.open.as_deref()?;
-        // The sheet occupies the window, independently of the chat width
-        // preference and any panels behind the scrim.
+        let dock = self.aide_dock();
+        if dock.is_some() != pinned {
+            return None;
+        }
         let margin = if self.width < 680. { 8. } else { 18. };
-        let width = (self.width - 2. * margin).clamp(1., MAX_WIDTH);
+        let width = dock.unwrap_or_else(|| (self.width - 2. * margin).clamp(1., MAX_WIDTH));
         let others = self
             .current()
             .beside_aide()
@@ -148,6 +161,9 @@ impl App {
             .max_width(MAX_WIDTH)
             .clip(true)
             .style(move |_| raised(c.layer, c.rim(), 16., true));
+        if pinned {
+            return Some(container(card).width(width).height(Fill).into());
+        }
         let card = self.arrives(opaque(card), 10.);
         let place = container(card)
             .padding(Padding::from(margin).top(32.))
@@ -157,7 +173,13 @@ impl App {
     }
     fn aide_roster<'a>(&'a self, turn: &'a crate::turn::Attempt, current: usize, c: Ink) -> El<'a> {
         let mut list = Column::new().width(Fill).spacing(3);
-        for (index, agent) in turn.agents.iter().enumerate() {
+        let roster = &self.current().aides.roster;
+        let tree = roster.tree(&turn.agents);
+        if tree.is_empty() {
+            list = list.push(small("Eşleşen ajan yok", c.muted));
+        }
+        for (index, depth) in tree {
+            let agent = &turn.agents[index];
             let active = index == current;
             let color = tone(agent.status, c.provider(turn.connection.provider()), c);
             let title = crate::fit::own(&agent.title)
@@ -169,7 +191,7 @@ impl App {
                 } else {
                     Weight::Medium
                 }));
-            let mut meta = vec![agent.status.label().to_owned()];
+            let mut meta = vec![crate::lang::say(super::crew::state(agent)).into_owned()];
             if agent.millis() >= 1000 {
                 meta.push(time::elapsed(agent.millis() / 1000))
             }
@@ -177,17 +199,36 @@ impl App {
                 meta.push(format!("{} token", crate::busy_line::tokens(n)))
             }
             let details = fit(meta.join(" · ")).width(Fill).size(11.5).color(c.muted);
-            let name = column![title, details].spacing(3).width(Fill);
+            let name = column![title, settings_line(agent, c), details]
+                .spacing(3)
+                .width(Fill);
             let action = crate::app::Msg::from(Act::Pick(turn.id, agent.number));
             let content = row![glyph(icon(agent.status), color, 14.), name]
                 .spacing(9)
                 .align_y(Center);
             let item = button(content)
                 .width(Fill)
-                .padding([8, 9])
+                .padding([6, 5])
                 .style(move |theme, state| control(theme, state, active))
                 .on_press(action.clone());
-            list = list.push(crate::layer::focusable(item.into(), action));
+            let item = crate::layer::focusable(item.into(), action);
+            let branch = turn
+                .agents
+                .iter()
+                .any(|r| r.parent == Some(agent.number))
+                .then(|| {
+                    let folded = roster.collapsed.contains(&agent.number);
+                    let sign = glyph(if folded { "next" } else { "down" }, c.muted, 13.);
+                    button(sign)
+                        .padding(4)
+                        .style(super::step::quiet)
+                        .on_press(Act::Branch(agent.number).into())
+                });
+            list = list.push(
+                row![branch, item]
+                    .align_y(Center)
+                    .padding(Padding::ZERO.left(depth.min(4) as f32 * 12.)),
+            );
         }
         let head = row![
             glyph("agent", c.muted, 15.),
@@ -201,7 +242,30 @@ impl App {
         .align_y(Center)
         .spacing(7);
         let items = scroll_beside(list, 3.).id(ROSTER).width(Fill).height(Fill);
-        container(column![container(head).padding([6, 9]), items].spacing(6))
+        let search = crate::kit::field("Ajan ara", &roster.query)
+            .on_input(|q| Act::Search(q).into())
+            .size(13)
+            .padding(6);
+        let filters = iced::widget::Row::with_children(Filter::ALL.map(|filter| {
+            let active = roster.filter == Some(filter);
+            let face = button(text(filter.label()).size(12))
+                .padding([4, 6])
+                .style(move |theme, status| control(theme, status, active))
+                .on_press(Act::Filter(filter).into());
+            if filter == Filter::Stalled {
+                crate::kit::tip(
+                    face,
+                    "Hata, bağlantı kaybı veya iki dakikadır bildirim yok",
+                    iced::widget::tooltip::Position::Top,
+                )
+            } else {
+                face.into()
+            }
+        }))
+        .spacing(3)
+        .wrap()
+        .vertical_spacing(2);
+        container(column![container(head).padding([3, 6]), search, filters, items].spacing(5))
             .padding(9)
             .width(Fill)
             .height(Fill)
@@ -225,7 +289,43 @@ impl App {
             .width(Fill);
         let title = title.font(weight(Weight::Semibold));
         let told = fit(told.join(", ")).size(12.5).color(c.muted).width(Fill);
-        let words = column![title, told].spacing(3).width(Fill);
+        let usage = token_parts(row).map(|parts| {
+            iced::widget::Row::with_children(
+                parts.map(|value| crate::lang::own(value).size(11.5).color(c.muted).into()),
+            )
+            .spacing(12)
+            .align_y(Center)
+            .wrap()
+        });
+        let warning = t
+            .beside_aide()
+            .and_then(|(turn, _)| turn.rates.warning(Some(row.number)))
+            .map(|s| small(s, c.gold));
+        let trend = t
+            .beside_aide()
+            .and_then(|(turn, _)| turn.rates.chart(Some(row.number), c));
+        let reason = (status == Status::Waiting).then(|| small(super::crew::state(row), c.gold));
+        let child = t.beside_aide().and_then(|(turn, _)| {
+            let child = turn
+                .agents
+                .iter()
+                .filter(|r| r.parent == Some(row.number))
+                .min_by_key(|r| match r.status {
+                    Status::Waiting => 0,
+                    Status::Running => 1,
+                    _ => 2,
+                })?;
+            let label = format!(
+                "↳ {} · {}",
+                child.title,
+                crate::lang::say(super::crew::state(child))
+            );
+            let name = crate::fit::own(label).width(Fill).size(12.).color(c.fg);
+            Some(pressed(name, 2., Act::Open(turn.id, child.number).into()))
+        });
+        let words = column![title, told, reason, child, usage, trend, warning]
+            .spacing(3)
+            .width(Fill);
         let stop = t.may_stop(sheet.turn, row).then(|| {
             let ends = t.stopping(row);
             let words = if ends { "Durduruluyor…" } else { "Durdur" };
@@ -263,11 +363,21 @@ impl App {
             .spacing(10)
             .width(Fill)
             .align_y(Center);
-        let actions = row![others, copy, close].spacing(4).align_y(Center);
+        let pin = self.aide_room().map(|_| {
+            let (icon, hint) = if self.aide_dock().is_some() {
+                ("expand", "Bütün sayfaya aç")
+            } else {
+                ("pin", "Sohbetin yanına sabitle")
+            };
+            tool(icon, hint, Act::Pin.into(), c)
+        });
+        let actions = row![others, copy, pin, close].spacing(4).align_y(Center);
         let head: El<'a> = if width < 680. {
             column![
                 info,
-                row![stop, space().width(Fill), actions].align_y(Center)
+                row![stop, space().width(Fill), actions]
+                    .align_y(Center)
+                    .wrap()
             ]
             .spacing(5)
             .into()
@@ -281,6 +391,17 @@ impl App {
     /// All that is known of it, from its task on.
     fn aide_story<'a>(&'a self, sheet: &'a Sheet, room: f32, c: Ink) -> El<'a> {
         let mut page = Column::new().width(Fill).spacing(PART);
+        let recorded = sheet.recorded_assignment();
+        if !recorded && let Some(task) = sheet.assignment() {
+            page = page.push(self.aide_asked(
+                Act::Assignment,
+                Some("Görev"),
+                task,
+                sheet.task_open,
+                room,
+                c,
+            ));
+        }
         match sheet.source {
             Source::Log => {}
             Source::None(why) => {
@@ -299,11 +420,23 @@ impl App {
         }
         let parts = parts(&sheet.docs);
         let first = parts.len().saturating_sub(sheet.shown);
-        page = page.push(sheet.sealed.then(|| note("shield", SEALED, c)));
+        if !recorded && sheet.assignment().is_none() && sheet.sealed {
+            // Describe only observed actions. A command cannot tell us the task.
+            if let Some(a) = sheet.docs.iter().find_map(|d| d.attempt.as_deref())
+                && !a.steps.is_empty()
+            {
+                let told = Told {
+                    steps: true,
+                    agents: false,
+                    waits: false,
+                };
+                page = page.push(text(sentence("Codex", a, told)).size(14).color(c.fg));
+            }
+            page = page.push(note("info", NO_TASK, c));
+        }
         // The task stands at the top also when parts after it are not shown.
-        let task = parts.first().filter(|p| matches!(p, Part::Asked(_)));
-        if let Some(task) = task.filter(|_| first > 0) {
-            page = page.push(self.aide_part(sheet, task, room, c))
+        if recorded && first > 0 {
+            page = page.push(self.aide_part(sheet, &parts[0], room, c))
         }
         page = page.push(sheet.cut.then(|| note("info", CUT, c)));
         if first > 0 {
@@ -319,7 +452,17 @@ impl App {
     }
     fn aide_part<'a>(&'a self, sheet: &'a Sheet, part: &Part, room: f32, c: Ink) -> El<'a> {
         match part {
-            Part::Asked(i) => self.aide_asked(*i, &sheet.docs[*i], room, c),
+            Part::Asked(i) => {
+                let doc = &sheet.docs[*i];
+                let label = (*i == 0).then(|| {
+                    if sheet.recorded_assignment() {
+                        "Görev"
+                    } else {
+                        "Ek talimat"
+                    }
+                });
+                self.aide_asked(Act::Whole(*i), label, &doc.raw, doc.open, room, c)
+            }
             Part::Steps(i, range) => match &sheet.docs[*i].attempt {
                 Some(a) => self.group_in(a, range.clone(), room, c),
                 None => space().into(),
@@ -330,22 +473,30 @@ impl App {
             }
         }
     }
-    fn aide_asked<'a>(&'a self, i: usize, d: &'a Doc, room: f32, c: Ink) -> El<'a> {
-        let head = fold::head(&d.raw).filter(|_| !d.open);
-        let more = (head.is_some() || d.open).then(|| {
-            let (sign, words) = match d.open {
+    fn aide_asked<'a>(
+        &'a self,
+        toggle: Act,
+        label: Option<&'static str>,
+        raw: &'a str,
+        open: bool,
+        room: f32,
+        c: Ink,
+    ) -> El<'a> {
+        let head = fold::head(raw).filter(|_| !open);
+        let more = (head.is_some() || open).then(|| {
+            let (sign, words) = match open {
                 true => ("less", "Kısalt"),
                 false => ("down", "Tamamını göster"),
             };
             let words = text(words).size(13).color(c.muted);
             let words = row![words, glyph(sign, c.muted, 13.)];
             let words = words.spacing(6).align_y(Center);
-            container(pressed(words, 4., Act::Whole(i).into())).padding(Padding::ZERO.top(8))
+            container(pressed(words, 4., toggle.into())).padding(Padding::ZERO.top(8))
         });
         let font = self.prefs.font as f32;
-        let words = tint::words(head.unwrap_or(&d.raw), font, c.fg, &[], c);
+        let words = tint::words(head.unwrap_or(raw), font, c.fg, &[], c);
         let words = bubble(column![words, more], room, c);
-        let name = (i == 0).then(|| small("Görev", c.muted));
+        let name = label.map(|name| small(name, c.muted));
         let line = column![name, words].spacing(5).align_x(End);
         container(line).align_right(Fill).into()
     }

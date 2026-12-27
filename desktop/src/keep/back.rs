@@ -76,6 +76,33 @@ fn pick(t: &mut Tab, (model, effort): Picks) {
 fn give(t: &mut Tab, words: Words) -> String {
     let mut text = words.text;
     let mut shots = words.pictures;
+    if words.staged && t.ssh.is_some() && t.followups.queue.rows().is_empty() {
+        let f = &mut t.followups;
+        for row in words.remote.into_iter().rev() {
+            if f.queue.rows().iter().any(|entry| entry.id == row.id)
+                || huddlemux_core::queue::validate(&row.message.text).is_err()
+            {
+                text = crate::follow::before(&row.message.text, &text);
+                shots.splice(0..0, row.message.pictures);
+                continue;
+            }
+            f.put_back(
+                huddlemux_core::queue::Entry {
+                    id: row.id,
+                    turn: row.turn,
+                    text: row.message.text,
+                    expected_files: Some(row.message.pictures.len()),
+                    file_revision: row.file_revision,
+                },
+                pictures::restore(row.message.pictures),
+            );
+            if let Some(edit) = row.edit {
+                f.editing = Some((row.id, Content::with_text(&edit.text)));
+                f.edit_pictures = pictures::restore(edit.pictures);
+            }
+        }
+        f.staged = !f.queue.rows().is_empty();
+    }
     for Waiting {
         text: more,
         pictures,
@@ -83,7 +110,7 @@ fn give(t: &mut Tab, words: Words) -> String {
     {
         let message = Message {
             text: more.clone(),
-            pictures: pictures::kept(pictures.clone()),
+            pictures: pictures::restore(pictures.clone()),
         };
         // The bounds are the same, so this is only for a queue that is not empty.
         if t.followups.admit(message, t.turn).is_err() {
@@ -91,7 +118,7 @@ fn give(t: &mut Tab, words: Words) -> String {
             shots.splice(0..0, pictures);
         }
     }
-    t.pictures = pictures::kept(shots);
+    t.pictures = pictures::restore(shots);
     let (text, talks) = crate::along::talk::apart(&text);
     t.along = words.along;
     t.along.take_in(talks);
@@ -127,6 +154,7 @@ impl Entry {
             self.title
         };
         let mut tab = Tab::new(id, chat, title);
+        tab.agent_limit = self.agent_limit;
         tab.named = self.named && tab.chat.id.is_none();
         tab.place = self.place;
         let told = give(&mut tab, self.words);
@@ -139,7 +167,11 @@ impl Entry {
         self.space.as_ref() == far
             && match (&self.id, &t.chat.id) {
                 (Some(a), Some(b)) => a == b && self.connection == t.chat.connection,
-                (None, None) => far.is_some() && t.docs.is_empty(),
+                (None, None) => {
+                    far.is_some()
+                        && t.docs.is_empty()
+                        && (!self.words.staged || self.connection == t.chat.connection)
+                }
                 _ => false,
             }
     }
@@ -168,13 +200,15 @@ impl Keep {
             .map(|(row, draft)| super::file::Attached {
                 id: row.id,
                 turn: row.turn,
+                file_revision: row.file_revision,
+                delivery: String::new(),
                 message: Waiting {
                     text: row.text,
                     pictures: Vec::new(),
                 },
                 edit: Some(Waiting {
                     text: draft.text,
-                    pictures: pictures::paths(&draft.pictures),
+                    pictures: pictures::selections(&draft.pictures),
                 }),
             })
             .collect();
@@ -224,7 +258,7 @@ impl App {
         let returns = |e: &Entry| e.space.is_none() && (e.open || e.id.is_none());
         let (open, closed): (Vec<_>, Vec<_>) = kept.chats.into_iter().partition(returns);
         self.keep.shelf = closed;
-        self.keep.shelf.retain(|e| !e.words.is_empty());
+        self.keep.shelf.retain(Entry::has_saved_content);
         let mut tabs = Vec::new();
         let mut front = None;
         let mut homes = Vec::new();
@@ -470,8 +504,15 @@ impl App {
         // The chat may open before the first SSH queue reply. Restore the
         // draft now, but leave attachments on the shelf until that reply.
         let mut e = shelf.remove(i);
+        let t = &mut self.tabs[self.active];
+        if t.chat.connection == e.connection && t.agent_limit.is_none() {
+            t.agent_limit = e.agent_limit.take();
+        }
+        if e.words.is_empty() && !e.words.short {
+            return Task::none();
+        }
         let mut words = std::mem::take(&mut e.words);
-        if !words.remote.is_empty() {
+        if !words.staged && !words.remote.is_empty() {
             e.words.remote = std::mem::take(&mut words.remote);
             shelf.push(e);
             if words.is_empty() && !words.short {
@@ -498,7 +539,10 @@ impl App {
         };
         let mut saved = Vec::new();
         self.keep.shelf.retain_mut(|e| {
-            if e.is(t) && !e.words.remote.is_empty() {
+            if e.is(t)
+                && !e.words.remote.is_empty()
+                && (!e.words.staged || !t.followups.queue.rows().is_empty())
+            {
                 saved.append(&mut e.words.remote);
                 !e.words.is_empty()
             } else {
@@ -514,28 +558,46 @@ impl App {
         let mut changed = false;
         let mut deferred = Vec::new();
         for a in saved.iter().rev() {
-            let matches = t
-                .followups
-                .queue
-                .rows()
-                .iter()
-                .any(|row| row.id == a.id && row.turn == a.turn && row.text == a.message.text);
+            // Another desktop can send the same row without these files.
+            // Only a receipt for our own upload can retire the saved copy.
+            if a.edit.is_none()
+                && t.ssh
+                    .as_ref()
+                    .is_some_and(|s| s.delivery.accepted_upload(a.id, &a.delivery))
+            {
+                continue;
+            }
+            let matches = t.followups.queue.rows().iter().any(|row| {
+                row.id == a.id
+                    && row.turn == a.turn
+                    && row.file_revision == a.file_revision
+                    && row.text == a.message.text
+                    && (a.message.pictures.is_empty()
+                        || row
+                            .expected_files
+                            .is_none_or(|n| n == a.message.pictures.len()))
+            });
             let unique = saved.iter().all(|other| other.id != a.id || other == a);
             let current = t.followups.pictures(a.id);
             if matches
                 && unique
                 && (a.edit.is_none() || t.followups.editing.is_none())
-                && (current.is_empty() || pictures::paths(current) == a.message.pictures)
+                && (current.is_empty() || pictures::selections(current) == a.message.pictures)
             {
                 if current.is_empty() {
+                    t.ssh
+                        .as_mut()
+                        .unwrap()
+                        .delivery
+                        .restore_upload(a.id, &a.delivery);
                     t.followups
-                        .insert_pictures(a.id, pictures::kept(a.message.pictures.clone()));
+                        .insert_pictures(a.id, pictures::restore(a.message.pictures.clone()));
                 }
                 if let Some(edit) = &a.edit {
                     let mut text = Content::with_text(&edit.text);
                     text.perform(Action::Move(Motion::DocumentEnd));
                     t.followups.editing = Some((a.id, text));
-                    t.followups.edit_pictures = pictures::kept(edit.pictures.clone());
+                    t.followups.edit_pictures = pictures::restore(edit.pictures.clone());
                 }
                 continue;
             }
@@ -547,7 +609,7 @@ impl App {
             changed = true;
             t.comes_back(Message {
                 text: draft.text.clone(),
-                pictures: pictures::kept(draft.pictures.clone()),
+                pictures: pictures::restore(draft.pictures.clone()),
             });
         }
         if !deferred.is_empty() {
@@ -573,7 +635,7 @@ impl App {
         let t = &self.tabs[place];
         let answer = self.keep.marks.get(&id).and_then(|m| m.answer);
         let words = words(t, answer);
-        if words.is_empty() {
+        if words.is_empty() && (t.chat.id.is_none() || t.agent_limit.is_none()) {
             return;
         }
         if t.chat.id.is_some() {

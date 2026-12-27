@@ -381,3 +381,31 @@ fn pages_of_the_settings_are_found_by_what_is_on_them() {
     let _ = a.update(Move::Enter.into());
     assert!(a.page == Page::Remote);
 }
+
+#[test]
+fn folder_and_colour_find_both_open_and_closed_chats() {
+    let mut a = app();
+    let row = a.library.rows[0].clone();
+    a.tab().chat = row.chat;
+    a.tab().title = row.title;
+    for row in &a.library.rows[..2] {
+        a.notes.file(&row.key, "Denizcilik", 5);
+    }
+    for query in ["Mavi", "Denizcilik"] {
+        open(&mut a, Level::Chats, query);
+        assert_eq!(a.palette.items.len(), 2);
+    }
+}
+
+#[test]
+fn filtering_a_project_beyond_the_short_list_does_not_add_a_tab() {
+    let mut a = app();
+    a.prefs.recent = (0..16)
+        .map(|i| std::path::Path::new(WEB).join(format!("extra-{i}")))
+        .collect();
+    let tabs = a.tabs.len();
+    open(&mut a, Level::Filter, "extra-15");
+    let _ = a.update(Move::Enter.into());
+    assert!(a.prefs.scope.as_ref().unwrap().ends_with("extra-15"));
+    assert_eq!(a.tabs.len(), tabs);
+}

@@ -30,14 +30,21 @@ use iced::{
 use serde_json::json;
 use std::collections::HashSet;
 
+pub(super) struct CouncilMember {
+    pub agent: Connection,
+    pub run: Result<super::automation::Run, String>,
+}
+
 #[derive(Default)]
 pub struct ProState {
     // #1 Council (3-agent + referee)
     pub council_prompt: String,
-    pub(super) council_tabs: Vec<super::automation::Run>,
+    pub(super) council_tabs: Vec<CouncilMember>,
+    pub(super) council_id: u64,
+    pub(super) council_project: Option<super::automation::Project>,
+    pub(super) council_summary: Option<super::automation::Run>,
     pub council_goal: String,
     pub council_referee: Option<Connection>,
-    pub council_running: bool,
     // #2 Custom Pipeline Builder
     pub pipe_tab: u8, // 0 = presets, 1 = custom builder, 2 = council
     pub custom_pipes: Vec<CustomPipeline>,
@@ -54,10 +61,13 @@ pub struct ProState {
     // #5 Single-Hunk Revert
     pub hunks: Vec<DiffHunk>,
     pub hunks_busy: bool,
+    hunk_id: u64,
+    hunk_project: String,
+    hunk_tree: String,
     // #6 Secret Guard
     pub secret_findings: Vec<Finding>,
-    pub secret_pending_text: String,
-    pub secret_bypass_once: bool,
+    pub(super) pending_send: Option<super::Submission>,
+    pub(super) approved: Option<super::Submission>,
     // #9 Symbols & #18 Web Docs
     pub ctx_tab: u8, // 0 = symbols, 1 = web url
     pub sym_query: String,
@@ -99,6 +109,9 @@ pub struct ProState {
     pub backup_pass: String,
     pub backup_path: String,
     pub backup_busy: bool,
+    pub backup_missing: Vec<&'static str>,
+    pub backup_preview: Option<workspace_meta::RestorePlan>,
+    pub backup_revision: u64,
 }
 
 fn conn_from_idx(i: u8) -> Connection {
@@ -117,8 +130,105 @@ fn conn_from_bin(bin: &str) -> Connection {
     }
 }
 
+impl ProState {
+    fn commit_custom(
+        &mut self,
+        delete: Option<usize>,
+        save: impl FnOnce(&[CustomPipeline]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut next = self.custom_pipes.clone();
+        if let Some(i) = delete {
+            if i >= next.len() {
+                return Ok(());
+            }
+            next.remove(i);
+        } else {
+            if self.draft_steps.len() > super::automation::MAX_ROWS {
+                return Err(STEP_LIMIT.into());
+            }
+            let name = self.new_pipe_name.trim().to_owned();
+            if name.is_empty() || self.draft_steps.is_empty() {
+                return Err("Zincir adı ve en az 1 adım ekle.".into());
+            }
+            next.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            next.push(CustomPipeline {
+                name,
+                steps: self.draft_steps.clone(),
+            });
+        }
+        save(&next)?;
+        self.custom_pipes = next;
+        if delete.is_none() {
+            self.draft_steps.clear();
+            self.new_pipe_name.clear();
+        }
+        Ok(())
+    }
+}
+
+const STEP_LIMIT: &str = "Bir zincirde en fazla 32 adım olabilir.";
+#[test]
+fn failed_custom_writes_preserve_draft_and_previous_record() {
+    let mut pro = ProState::default();
+    let step = CustomStep {
+        role: "test".into(),
+        assistant: "codex".into(),
+        instruction: "run".into(),
+    };
+    pro.new_pipe_name = "test".into();
+    pro.draft_steps = vec![step; 9];
+    pro.custom_pipes.push(CustomPipeline {
+        name: "test".into(),
+        steps: vec![],
+    });
+    for action in [None, Some(0)] {
+        assert!(pro.commit_custom(action, |_| Err("denied".into())).is_err());
+        assert_eq!(pro.new_pipe_name, "test");
+        assert_eq!(pro.draft_steps.len(), 9);
+        assert!(pro.custom_pipes[0].steps.is_empty());
+    }
+    pro.commit_custom(None, |_| Ok(())).unwrap();
+    assert_eq!(pro.custom_pipes[0].steps.len(), 9);
+    assert!(pro.draft_steps.is_empty());
+    pro.draft_steps = vec![pro.custom_pipes[0].steps[0].clone(); super::automation::MAX_ROWS + 1];
+    assert_eq!(
+        pro.commit_custom(None, |_| panic!("must not save"))
+            .unwrap_err(),
+        STEP_LIMIT
+    );
+}
+
 impl App {
+    pub(super) fn council_busy(&self) -> bool {
+        let pro = &self.extra.suite.pro;
+        pro.council_tabs
+            .iter()
+            .filter_map(|m| m.run.as_ref().ok())
+            .chain(&pro.council_summary)
+            .any(|run| self.run_result(run).is_none())
+    }
+
+    pub(super) fn council_result(&self, member: &CouncilMember) -> Option<Result<String, String>> {
+        match &member.run {
+            Err(e) => Some(Err(e.clone())),
+            Ok(run) => match self.run_result(run) {
+                Some(Ok(answer)) if answer.trim().is_empty() => Some(Err("Yanıt eksik.".into())),
+                other => other,
+            },
+        }
+    }
+
+    fn hunk_project(&self) -> String {
+        json!([
+            self.current().id,
+            self.profile_key(),
+            self.ssh_link().map(|l| &l.root)
+        ])
+        .to_string()
+    }
+
     pub(super) fn pro_act(&mut self, act: Act) -> Task<Msg> {
+        let is_password = matches!(&act, Act::BackupPass(_));
         match act {
             // #1 Council + #2 Custom Pipeline Builder
             Act::PipeTab(t) => {
@@ -133,6 +243,9 @@ impl App {
             Act::CustomConn(i) => self.extra.suite.pro.new_step_conn = i.min(2),
             Act::CustomInstr(s) => self.extra.suite.pro.new_step_instr = s,
             Act::CustomAddStep => {
+                if self.extra.suite.pro.draft_steps.len() >= super::automation::MAX_ROWS {
+                    return self.toast(Toast::error(STEP_LIMIT));
+                }
                 let role = self.extra.suite.pro.new_step_role.trim().to_owned();
                 let instr = self.extra.suite.pro.new_step_instr.trim().to_owned();
                 if role.is_empty() || instr.is_empty() {
@@ -150,36 +263,32 @@ impl App {
                 self.extra.suite.pro.new_step_role.clear();
                 self.extra.suite.pro.new_step_instr.clear();
             }
-            Act::CustomSave => {
-                let name = self.extra.suite.pro.new_pipe_name.trim().to_owned();
-                if name.is_empty() || self.extra.suite.pro.draft_steps.is_empty() {
-                    return self.toast(Toast::error("Zincir adı ve en az 1 adım ekle."));
-                }
-                let steps = std::mem::take(&mut self.extra.suite.pro.draft_steps);
-                self.extra.suite.pro.new_pipe_name.clear();
-                self.extra
+            Act::CustomSave | Act::CustomDelete(_) => {
+                let delete = if let Act::CustomDelete(i) = act {
+                    Some(i)
+                } else {
+                    None
+                };
+                match self
+                    .extra
                     .suite
                     .pro
-                    .custom_pipes
-                    .retain(|p| !p.name.eq_ignore_ascii_case(&name));
-                self.extra
-                    .suite
-                    .pro
-                    .custom_pipes
-                    .push(CustomPipeline { name, steps });
-                let _ = workspace_meta::save_pipelines(&self.extra.suite.pro.custom_pipes);
-                return self.toast(Toast::new("Özel zincir kaydedildi."));
-            }
-            Act::CustomDelete(idx) => {
-                if idx < self.extra.suite.pro.custom_pipes.len() {
-                    self.extra.suite.pro.custom_pipes.remove(idx);
-                    let _ = workspace_meta::save_pipelines(&self.extra.suite.pro.custom_pipes);
+                    .commit_custom(delete, workspace_meta::save_pipelines)
+                {
+                    Err(e) => return self.toast(Toast::error(e)),
+                    Ok(()) if delete.is_none() => {
+                        return self.toast(Toast::new("Özel zincir kaydedildi."));
+                    }
+                    Ok(()) => {}
                 }
             }
             Act::CustomRun(idx) if !self.extra.suite.pipeline.running => {
                 let Some(pipe) = self.extra.suite.pro.custom_pipes.get(idx).cloned() else {
                     return Task::none();
                 };
+                if pipe.steps.len() > super::automation::MAX_ROWS {
+                    return self.toast(Toast::error(STEP_LIMIT));
+                }
                 let goal = self.extra.suite.pipeline.prompt.trim().to_owned();
                 if goal.is_empty() {
                     return self.toast(Toast::error("Önce hedef görev yaz."));
@@ -202,102 +311,119 @@ impl App {
                 return self.launch_pipeline_step(0, goal, self.automation_project(self.current()));
             }
             Act::CouncilPrompt(s) => self.extra.suite.pro.council_prompt = s,
-            Act::CouncilStart => {
+            Act::CouncilStart if !self.council_busy() => {
                 let goal = self.extra.suite.pro.council_prompt.trim().to_owned();
                 if goal.is_empty() {
                     return self.toast(Toast::error("Konsey için bir soru veya görev yaz."));
                 }
                 let target = self.automation_project(self.current());
-                self.extra.suite.pro.council_goal = goal.clone();
-                let agy = Connection::LocalAcp(Profile::Antigravity);
-                let members = [Connection::Claude, Connection::Codex, agy];
-                self.extra.suite.pro.council_tabs.clear();
-                self.extra.suite.pro.council_running = true;
+                let pro = &mut self.extra.suite.pro;
+                pro.council_id += 1;
+                pro.council_goal = goal.clone();
+                pro.council_project = Some(target.clone());
+                pro.council_tabs.clear();
+                pro.council_summary = None;
                 let mut tasks = Vec::new();
-                for conn in members {
-                    if let Ok((run, task)) = self.start_run(target.clone(), conn, goal.clone()) {
-                        self.extra.suite.pro.council_tabs.push(run);
-                        tasks.push(task);
-                    }
+                for agent in [
+                    Connection::Claude,
+                    Connection::Codex,
+                    Connection::LocalAcp(Profile::Antigravity),
+                ] {
+                    let run =
+                        self.start_run(target.clone(), agent, goal.clone())
+                            .map(|(run, task)| {
+                                tasks.push(task);
+                                run
+                            });
+                    self.extra
+                        .suite
+                        .pro
+                        .council_tabs
+                        .push(CouncilMember { agent, run });
                 }
                 if tasks.is_empty() {
-                    self.extra.suite.pro.council_running = false;
                     return self.toast(Toast::error("Konsey başlatılamadı."));
                 }
                 tasks.push(self.toast(Toast::new("Ajan Konseyi başladı.")));
                 return Task::batch(tasks);
             }
-            Act::CouncilSynthesize => {
-                let mut report = format!(
-                    "Aşağıdaki görev için asistanların bağımsız yanıtlarını incele, çelişkileri ayıkla ve en güvenli nihai çözümü tek raporda birleştir:\n\nGörev: {}\n",
-                    self.extra.suite.pro.council_goal
-                );
-                let Some(target) = self
-                    .extra
-                    .suite
-                    .pro
+            Act::CouncilStop(id) if id == self.extra.suite.pro.council_id => {
+                let pro = &self.extra.suite.pro;
+                let runs = pro
                     .council_tabs
-                    .first()
-                    .map(|run| run.project.clone())
-                else {
-                    return self.toast(Toast::error("Henüz tamamlanmış konsey yanıtı yok."));
+                    .iter()
+                    .filter_map(|m| m.run.as_ref().ok())
+                    .chain(&pro.council_summary)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return Task::batch(runs.iter().map(|run| self.cancel_run(run)));
+            }
+            Act::CouncilRetry(id, index) if id == self.extra.suite.pro.council_id => {
+                let pro = &self.extra.suite.pro;
+                let Some(member) = pro.council_tabs.get(index) else {
+                    return Task::none();
                 };
-                for run in &self.extra.suite.pro.council_tabs {
-                    match self.run_result(run) {
-                        Some(Ok(ans)) if !ans.trim().is_empty() => {
-                            report.push_str(&format!(
-                                "\n### {}\n{}\n",
-                                short_name(run.agent),
-                                cut(&ans, 3000)
-                            ));
+                if !matches!(self.council_result(member), Some(Err(_))) || self.council_busy() {
+                    return Task::none();
+                }
+                let Some(project) = pro.council_project.clone() else {
+                    return Task::none();
+                };
+                let result = self.start_run(project, member.agent, pro.council_goal.clone());
+                let member = &mut self.extra.suite.pro.council_tabs[index];
+                match result {
+                    Ok((run, task)) => {
+                        member.run = Ok(run);
+                        return task;
+                    }
+                    Err(e) => member.run = Err(e),
+                }
+            }
+            Act::CouncilSynthesize(id, partial)
+                if id == self.extra.suite.pro.council_id && !self.council_busy() =>
+            {
+                let pro = &self.extra.suite.pro;
+                let Some(target) = pro.council_project.clone() else {
+                    return Task::none();
+                };
+                let mut report = format!(
+                    "Aşağıdaki görev için bağımsız yanıtları karşılaştır. Kaynakları ve eksik görüşleri belirt. Eksik görüşleri varsayma.\n\nGörev: {}\n",
+                    pro.council_goal
+                );
+                let mut ready = 0;
+                for member in &pro.council_tabs {
+                    report.push_str(&format!("\n### {}\n", short_name(member.agent)));
+                    match self.council_result(member) {
+                        Some(Ok(ans)) => {
+                            ready += 1;
+                            report.push_str(&cut(&ans, 3000));
                         }
+                        Some(Err(_)) if partial => report.push_str("Yanıt eksik."),
                         _ => {
                             return self
                                 .toast(Toast::error("Konsey yanıtları henüz tamamlanmadı."));
                         }
                     }
                 }
-                let referee = self
-                    .extra
-                    .suite
-                    .pro
-                    .council_referee
-                    .unwrap_or(Connection::Claude);
-                self.extra.suite.pro.council_running = false;
-                self.extra.card = None;
+                if ready == 0 {
+                    return self.toast(Toast::error("Henüz tamamlanmış konsey yanıtı yok."));
+                }
+                let referee = pro.council_referee.unwrap_or(Connection::Claude);
                 match self.start_run(target, referee, report) {
                     Ok((run, task)) => {
-                        return Task::batch([task, self.update(Msg::Focus(run.tab))]);
+                        self.extra.card = None;
+                        let tab = run.tab;
+                        self.extra.suite.pro.council_summary = Some(run);
+                        return Task::batch([task, self.update(Msg::Focus(tab))]);
                     }
                     Err(e) => return self.toast(Toast::error(e)),
                 }
             }
-
-            // #3 Smart Quota Failover (1-click opt-in handoff, 0 hidden tokens)
             Act::FailoverNow => {
-                let cur = self.current().chat.connection;
-                let agy = Connection::LocalAcp(Profile::Antigravity);
-                let candidates = [Connection::Claude, Connection::Codex, agy];
-                let next = candidates
-                    .into_iter()
-                    .find(|&c| c != cur && (c == agy || self.diagnostics.installed(c)))
-                    .or_else(|| candidates.into_iter().find(|&c| c != cur))
-                    .unwrap_or(Connection::Codex);
-                let summary = self.build_compact_handoff(8);
-                let (dir, far) = self.suite_target();
-                match self.begins((&dir, far.as_deref()), next, summary) {
-                    Ok((tab, task)) => {
-                        return Task::batch([
-                            task,
-                            self.update(Msg::Focus(tab)),
-                            self.toast(Toast::new(format!(
-                                "Sohbet {} ile devralındı.",
-                                short_name(next)
-                            ))),
-                        ]);
-                    }
-                    Err(e) => return self.toast(Toast::error(e)),
-                }
+                return match self.stand_in() {
+                    Some(next) => self.continue_with(next),
+                    None => self.update(Msg::Menu(crate::app::Menu::Model)),
+                };
             }
 
             // #4 Live Log / Crash Watcher
@@ -340,73 +466,84 @@ impl App {
             }
 
             // #5 Single-Hunk Revert
-            Act::HunksRefresh => {
-                self.extra.suite.pro.hunks_busy = true;
-                return self.suite_bridge_v21(
-                    json!({"op":"hunk","action":"list"}),
-                    |v| {
-                        let raw = v.to_string();
-                        let p = huddlemux_core::json::parse(raw.as_bytes())
-                            .unwrap_or(huddlemux_core::json::Value::Null);
-                        Ok(huddlemux_core::ops::decode_hunks(&p))
-                    },
-                    |dir| huddlemux_core::ops::list_hunks(&dir),
-                    |res| Act::HunksLoaded(res).into(),
-                );
-            }
-            Act::HunkRevert(idx) => {
-                let Some(h) = self.extra.suite.pro.hunks.get(idx).cloned() else {
-                    return Task::none();
+            Act::HunksRefresh | Act::HunkRevert(..) => {
+                let project = self.hunk_project();
+                let writable = self.may_work();
+                let p = &mut self.extra.suite.pro;
+                let change = if let Act::HunkRevert(id, idx) = act {
+                    if !writable || p.hunks_busy || id != p.hunk_id || project != p.hunk_project {
+                        return Task::none();
+                    }
+                    let Some(h) = p.hunks.get(idx) else {
+                        return Task::none();
+                    };
+                    Some((p.hunk_tree.clone(), h.patch.clone()))
+                } else {
+                    None
                 };
-                self.extra.suite.pro.hunks_busy = true;
-                let patch = h.patch.clone();
+                let reverting = change.is_some();
+                self.serial += 1;
+                let id = self.serial;
+                p.hunk_id = id;
+                p.hunk_project = project;
+                p.hunks_busy = true;
+                p.hunks.clear();
+                let req = match &change {
+                    Some((tree, patch)) => {
+                        json!({"op":"hunk","action":"revert","tree":tree,"patch":patch})
+                    }
+                    None => json!({"op":"hunk","action":"list"}),
+                };
                 return self.suite_bridge_v21(
-                    json!({"op":"hunk","action":"revert","patch":h.patch}),
+                    req,
                     |v| {
+                        let tree = v["tree"]
+                            .as_str()
+                            .ok_or("Uzak bilgisayardaki Huddlemux bunu bilmiyor, orada güncelle")?;
                         let raw = v.to_string();
-                        let p = huddlemux_core::json::parse(raw.as_bytes())
-                            .unwrap_or(huddlemux_core::json::Value::Null);
-                        Ok(huddlemux_core::ops::decode_hunks(&p))
+                        let data =
+                            huddlemux_core::json::parse(raw.as_bytes()).ok_or("Geçersiz istek.")?;
+                        Ok((tree.to_owned(), huddlemux_core::ops::decode_hunks(&data)))
                     },
                     move |dir| {
-                        huddlemux_core::ops::revert_hunk(&dir, &patch)?;
-                        huddlemux_core::ops::list_hunks(&dir)
+                        use huddlemux_core::ops::{hunk_tree, list_hunks, revert_hunk};
+                        let tree = hunk_tree(&dir)?;
+                        let root = std::path::Path::new(&tree);
+                        if let Some((expected, patch)) = change {
+                            if tree != expected {
+                                return Err("Dosya değişti. Blokları yenile.".into());
+                            }
+                            revert_hunk(root, &patch)?;
+                        }
+                        Ok((tree.clone(), list_hunks(root)?))
                     },
-                    |res| Act::HunkReverted(res).into(),
+                    move |res| Act::HunksLoaded(id, reverting, res).into(),
                 );
             }
-            Act::HunksLoaded(Ok(list)) => {
-                self.extra.suite.pro.hunks_busy = false;
-                self.extra.suite.pro.hunks = list;
-            }
-            Act::HunkReverted(Ok(list)) => {
-                self.extra.suite.pro.hunks_busy = false;
-                self.extra.suite.pro.hunks = list;
-                return self.toast(Toast::new("Seçili değişiklik bloğu geri alındı."));
-            }
-            Act::HunksLoaded(Err(e)) | Act::HunkReverted(Err(e)) => {
-                self.extra.suite.pro.hunks_busy = false;
-                return self.toast(Toast::error(e));
+            Act::HunksLoaded(id, reverted, result) => {
+                let project = self.hunk_project();
+                let p = &mut self.extra.suite.pro;
+                if id != p.hunk_id || !p.hunks_busy || project != p.hunk_project {
+                    return Task::none();
+                }
+                p.hunks_busy = false;
+                match result {
+                    Ok((tree, list)) => {
+                        p.hunk_tree = tree;
+                        p.hunks = list;
+                        if reverted {
+                            return self.toast(Toast::new("Seçili değişiklik bloğu geri alındı."));
+                        }
+                    }
+                    Err(e) => return self.toast(Toast::error(e)),
+                }
             }
 
             // #6 Secret / PII Guard
-            Act::SecretRedactAndSend => {
-                let safe = secrets::redact(&self.extra.suite.pro.secret_pending_text);
-                self.extra.suite.pro.secret_findings.clear();
-                self.extra.suite.pro.secret_pending_text.clear();
-                self.extra.suite.pro.secret_bypass_once = true;
-                self.extra.card = None;
-                self.tab().draft = iced::widget::text_editor::Content::with_text(&safe);
-                return self.update(Msg::Send);
-            }
-            Act::SecretSendAnyway => {
-                self.extra.suite.pro.secret_findings.clear();
-                self.extra.suite.pro.secret_pending_text.clear();
-                self.extra.suite.pro.secret_bypass_once = true;
-                self.extra.card = None;
-                return self.update(Msg::Send);
-            }
+            Act::SecretRedactAndSend => return self.confirm_secret(true),
+            Act::SecretSendAnyway => return self.confirm_secret(false),
             Act::SecretScanStaged => {
+                self.extra.suite.pro.pending_send = None;
                 let dir = self.current().chat.cwd.clone();
                 if self.current().ssh.is_some() {
                     return self.toast(Toast::new(
@@ -422,9 +559,28 @@ impl App {
             }
 
             // #9 Semantic Symbols & #18 Web Docs
-            Act::CtxTab(t) => self.extra.suite.pro.ctx_tab = t.min(1),
+            Act::SymLoaded(key, _) | Act::SymInject(key, ..) | Act::SymExtracted(key, _)
+                if self.panel_key(&self.extra.suite.sym_request) != Some(key)
+                    || !matches!(
+                        self.extra.card,
+                        Some(extra::Card::Suite(super::DialogKind::Context))
+                    )
+                    || self.extra.suite.pro.ctx_tab != 0 =>
+            {
+                return Task::none();
+            }
+            Act::CtxTab(t) => {
+                self.extra.suite.pro.ctx_tab = t.min(2);
+                if t == 0 {
+                    return self.pro_act(Act::SymSearch);
+                }
+            }
             Act::SymQuery(s) => self.extra.suite.pro.sym_query = s,
             Act::SymSearch => {
+                let request = self.panel_request();
+                let key = request.key;
+                self.extra.suite.sym_request = Some(request);
+                self.extra.suite.pro.sym_hits.clear();
                 let q = self.extra.suite.pro.sym_query.trim().to_owned();
                 let q2 = q.clone();
                 return self.suite_bridge_v21(
@@ -436,21 +592,21 @@ impl App {
                         Ok(huddlemux_core::symbols::decode_symbols(&p))
                     },
                     move |dir| Ok(huddlemux_core::symbols::search_symbols(&dir, &q2, 40)),
-                    |res| Act::SymLoaded(res).into(),
+                    move |res| Act::SymLoaded(key, res).into(),
                 );
             }
-            Act::SymLoaded(Ok(hits)) => self.extra.suite.pro.sym_hits = hits,
-            Act::SymLoaded(Err(e)) => return self.toast(Toast::error(e)),
-            Act::SymInject(path, line) => {
+            Act::SymLoaded(_, Ok(hits)) => self.extra.suite.pro.sym_hits = hits,
+            Act::SymLoaded(_, Err(e)) => return self.toast(Toast::error(e)),
+            Act::SymInject(key, path, line) => {
                 let p2 = path.clone();
                 return self.suite_bridge_v21(
                     json!({"op":"symbols","action":"extract","path":path,"line":line}),
                     |v| Ok(v["body"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::symbols::extract_symbol(&dir, &p2, line),
-                    |res| Act::SymExtracted(res).into(),
+                    move |res| Act::SymExtracted(key, res).into(),
                 );
             }
-            Act::SymExtracted(Ok(body)) => {
+            Act::SymExtracted(_, Ok(body)) => {
                 self.inject_into_draft(body);
                 self.extra.card = None;
                 return Task::batch([
@@ -458,7 +614,7 @@ impl App {
                     self.toast(Toast::new("Sembol gövdesi mesaja eklendi.")),
                 ]);
             }
-            Act::SymExtracted(Err(e)) => return self.toast(Toast::error(e)),
+            Act::SymExtracted(_, Err(e)) => return self.toast(Toast::error(e)),
             Act::WebUrl(s) => self.extra.suite.pro.web_url = s,
             Act::WebFetch => {
                 let url = self.extra.suite.pro.web_url.trim().to_owned();
@@ -493,7 +649,22 @@ impl App {
             }
 
             // #10 SSH / Local File Browser
+            Act::FsReadDone(key, ..) | Act::FsListed(key, _) | Act::FsInject(key)
+                if self.panel_key(&self.extra.suite.fs_request) != Some(key)
+                    || !matches!(
+                        self.extra.card,
+                        Some(extra::Card::Suite(super::DialogKind::Files))
+                    ) =>
+            {
+                return Task::none();
+            }
             Act::FsList(sub) => {
+                self.extra.suite.pro.fs_entries.clear();
+                let request = self.panel_request();
+                let key = request.key;
+                self.extra.suite.fs_request = Some(request);
+                self.extra.suite.pro.fs_open_path.clear();
+                self.extra.suite.pro.fs_content.clear();
                 self.extra.suite.pro.fs_subdir = sub.clone();
                 self.extra.suite.pro.fs_busy = true;
                 let s2 = sub.clone();
@@ -506,33 +677,38 @@ impl App {
                         Ok(huddlemux_core::ops::decode_fs(&p))
                     },
                     move |dir| huddlemux_core::ops::fs_list(&dir, &s2),
-                    |res| Act::FsListed(res).into(),
+                    move |res| Act::FsListed(key, res).into(),
                 );
             }
-            Act::FsListed(Ok(list)) => {
+            Act::FsListed(_, Ok(list)) => {
                 self.extra.suite.pro.fs_busy = false;
                 self.extra.suite.pro.fs_entries = list;
             }
-            Act::FsListed(Err(e)) => {
+            Act::FsListed(_, Err(e)) => {
                 self.extra.suite.pro.fs_busy = false;
                 return self.toast(Toast::error(e));
             }
             Act::FsRead(path) => {
-                self.extra.suite.pro.fs_open_path = path.clone();
+                let request = self.panel_request();
+                let key = request.key;
+                self.extra.suite.fs_request = Some(request);
+                self.extra.suite.pro.fs_open_path.clear();
+                self.extra.suite.pro.fs_content.clear();
                 self.extra.suite.pro.fs_busy = true;
                 let p2 = path.clone();
                 return self.suite_bridge_v21(
                     json!({"op":"fs","action":"read","path":path}),
                     |v| Ok(v["content"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::ops::fs_read(&dir, &p2),
-                    |res| Act::FsReadDone(res).into(),
+                    move |res| Act::FsReadDone(key, path.clone(), res).into(),
                 );
             }
-            Act::FsReadDone(Ok(text)) => {
+            Act::FsReadDone(_, path, Ok(text)) => {
+                self.extra.suite.pro.fs_open_path = path;
                 self.extra.suite.pro.fs_busy = false;
                 self.extra.suite.pro.fs_content = text;
             }
-            Act::FsReadDone(Err(e)) => {
+            Act::FsReadDone(_, _, Err(e)) => {
                 self.extra.suite.pro.fs_busy = false;
                 return self.toast(Toast::error(e));
             }
@@ -562,7 +738,7 @@ impl App {
                 ]);
             }
             Act::FsWritten(Err(e)) => return self.toast(Toast::error(e)),
-            Act::FsInject => {
+            Act::FsInject(_) => {
                 let p = self.extra.suite.pro.fs_open_path.clone();
                 let body = self.extra.suite.pro.fs_content.clone();
                 if p.is_empty() || body.is_empty() {
@@ -812,27 +988,63 @@ impl App {
             }
 
             // #25 Encrypted Backup & Restore
-            Act::BackupPass(s) => self.extra.suite.pro.backup_pass = s,
-            Act::BackupPath(s) => self.extra.suite.pro.backup_path = s,
-            Act::BackupExport => {
-                let pass = self.extra.suite.pro.backup_pass.clone();
+            Act::BackupPass(s) | Act::BackupPath(s) => {
+                let p = &mut self.extra.suite.pro;
+                p.backup_preview = None;
+                p.backup_revision = p.backup_revision.wrapping_add(1);
+                if is_password {
+                    p.backup_pass = s
+                } else {
+                    p.backup_path = s
+                }
+            }
+            Act::BackupExport | Act::BackupImport if self.extra.suite.pro.backup_busy => {}
+            Act::BackupExport | Act::BackupImport => {
                 let path = self.backup_target_path();
-                self.extra.suite.pro.backup_busy = true;
+                let p = &mut self.extra.suite.pro;
+                let pass = p.backup_pass.clone();
+                let rev = p.backup_revision;
+                p.backup_busy = true;
+                p.backup_missing.clear();
+                if matches!(act, Act::BackupExport) {
+                    p.backup_preview = None;
+                    return blocking(
+                        move || workspace_meta::export_bundle_report(&pass, &path),
+                        |r| Act::BackupReport(r).into(),
+                    );
+                }
+                if let Some(plan) = p.backup_preview.take() {
+                    return blocking(move || plan.apply(), |r| Act::BackupDone(false, r).into());
+                }
                 return blocking(
-                    move || workspace_meta::export_encrypted_bundle(&pass, &path),
-                    |res| Act::BackupDone(true, res).into(),
+                    move || workspace_meta::preview_bundle(&pass, &path),
+                    move |r| Act::BackupPreview(rev, r).into(),
                 );
             }
-            Act::BackupImport => {
-                let pass = self.extra.suite.pro.backup_pass.clone();
-                let path = self.backup_target_path();
-                self.extra.suite.pro.backup_busy = true;
-                return blocking(
-                    move || workspace_meta::import_encrypted_bundle(&pass, &path),
-                    |res| Act::BackupDone(false, res).into(),
-                );
+            Act::BackupPreview(rev, result) => {
+                let p = &mut self.extra.suite.pro;
+                p.backup_busy = false;
+                if p.backup_revision == rev
+                    && matches!(
+                        self.extra.card,
+                        Some(extra::Card::Suite(super::DialogKind::Backup))
+                    )
+                {
+                    match result {
+                        Ok(plan) => p.backup_preview = Some(plan),
+                        Err(e) => return self.toast(Toast::error(e)),
+                    }
+                }
+            }
+            Act::BackupReport(result) => {
+                let count = result.map(|(n, missing)| {
+                    self.extra.suite.pro.backup_missing = missing;
+                    n
+                });
+                return self.pro_act(Act::BackupDone(true, count));
             }
             Act::BackupDone(export, Ok(n)) => {
+                self.extra.suite.pro.backup_pass.clear();
                 self.extra.suite.pro.backup_busy = false;
                 let msg = if export {
                     format!("{n} ayar dosyası şifreli yedeklendi.")
@@ -850,7 +1062,7 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn inject_into_draft(&mut self, text: String) {
+    pub(crate) fn inject_into_draft(&mut self, text: String) {
         let cur = self.current().draft.text();
         let next = if cur.trim().is_empty() {
             text
@@ -858,26 +1070,6 @@ impl App {
             format!("{}\n\n{text}", cur.trim_end())
         };
         self.tab().draft = iced::widget::text_editor::Content::with_text(&next);
-    }
-
-    fn build_compact_handoff(&self, max_msgs: usize) -> String {
-        let mut lines = vec![
-            "Önceki asistan kotası dolduğu için bu sohbeti devralıyorsun. Son mesaj özeti:"
-                .to_owned(),
-        ];
-        for d in self.current().docs.iter().rev().take(max_msgs).rev() {
-            let who = if d.user {
-                "Kullanıcı"
-            } else {
-                "Önceki asistan"
-            };
-            let txt = cut(&d.handed(), 600);
-            if !txt.trim().is_empty() {
-                lines.push(format!("- {who}: {txt}"));
-            }
-        }
-        lines.push("\nLütfen bu bağlamdan kaldığımız yerden devam et.".into());
-        lines.join("\n")
     }
 
     pub(crate) fn current_tag_key(&self) -> String {
@@ -972,36 +1164,43 @@ impl App {
 
     pub(super) fn hunks_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pro;
-        let rows = p.hunks.iter().enumerate().map(|(i, h)| {
-            container(
-                column![
-                    row![
-                        crate::lang::own(format!("{} · {}", h.file, h.header))
-                            .size(12.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium))
-                            .width(Fill),
-                        press_small(
-                            "Bu bloğu geri al",
-                            Look::Danger,
-                            Some(Act::HunkRevert(i).into())
-                        )
+        let current = p.hunk_project == self.hunk_project() && !p.hunks_busy;
+        let rows = p
+            .hunks
+            .iter()
+            .filter(move |_| current)
+            .enumerate()
+            .map(|(i, h)| {
+                container(
+                    column![
+                        row![
+                            crate::lang::own(format!("{} · {}", h.file, h.header))
+                                .size(12.5)
+                                .color(c.fg)
+                                .font(weight(Weight::Medium))
+                                .width(Fill),
+                            press_small(
+                                "Bu bloğu geri al",
+                                Look::Danger,
+                                (current && self.may_work())
+                                    .then(|| Act::HunkRevert(p.hunk_id, i).into())
+                            )
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                        crate::lang::own(h.preview.clone())
+                            .size(11.5)
+                            .font(mono())
+                            .color(c.muted)
+                            .width(Fill)
                     ]
-                    .spacing(8)
-                    .align_y(Center),
-                    crate::lang::own(h.preview.clone())
-                        .size(11.5)
-                        .font(mono())
-                        .color(c.muted)
-                        .width(Fill)
-                ]
-                .spacing(6),
-            )
-            .padding([8, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
+                    .spacing(6),
+                )
+                .padding([8, 10])
+                .width(Fill)
+                .style(move |_| surface(c.sunken, c.line(), 8.))
+                .into()
+            });
         let empty = (!p.hunks_busy && p.hunks.is_empty())
             .then(|| small("Geri alınacak değişiklik bloğu yok.", c.muted));
         self.dialog(
@@ -1047,7 +1246,13 @@ impl App {
             .style(move |_| surface(c.sunken, c.line(), 8.))
             .into()
         });
-        let has_pending = !p.secret_pending_text.is_empty();
+        let has_pending = p.pending_send.is_some();
+        let redact = p.pending_send.as_ref().is_some_and(|send| {
+            !matches!(
+                send.route,
+                super::SendRoute::Into(_) | super::SendRoute::Interrupt(Some(_))
+            )
+        });
         let empty = p
             .secret_findings
             .is_empty()
@@ -1064,21 +1269,26 @@ impl App {
                         c
                     ),
                     empty,
-                    Column::with_children(rows).spacing(6)
+                    Column::with_children(rows).spacing(6),
+                    row![
+                        super::back_to_hub(),
+                        press(
+                            "Staged Git diff tara",
+                            Look::Outline,
+                            Some(Act::SecretScanStaged.into())
+                        ),
+                        has_pending.then(|| press(
+                            "Yine de gönder",
+                            Look::Outline,
+                            Some(Act::SecretSendAnyway.into())
+                        )),
+                    ]
+                    .spacing(8)
+                    .wrap()
+                    .vertical_spacing(8)
                 ],
                 bar: row![
-                    super::back_to_hub(),
-                    press(
-                        "Staged Git diff tara",
-                        Look::Outline,
-                        Some(Act::SecretScanStaged.into())
-                    ),
-                    has_pending.then(|| press(
-                        "Yine de gönder",
-                        Look::Outline,
-                        Some(Act::SecretSendAnyway.into())
-                    )),
-                    has_pending.then(|| press(
+                    redact.then(|| press(
                         "Maskele ve gönder",
                         Look::Primary,
                         Some(Act::SecretRedactAndSend.into())
@@ -1095,43 +1305,57 @@ impl App {
     pub(super) fn context_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pro;
         let tabs = [
-            ("Sembol ekle (@fn)", p.ctx_tab == 0, Act::CtxTab(0).into()),
             (
-                "Web / Doküman (@url)",
-                p.ctx_tab == 1,
-                Act::CtxTab(1).into(),
+                crate::lang::pick("Seçim", "Selection"),
+                p.ctx_tab == 2,
+                Act::CtxTab(2).into(),
             ),
+            (
+                crate::lang::pick("Sembol", "Symbol"),
+                p.ctx_tab == 0,
+                Act::CtxTab(0).into(),
+            ),
+            ("Web", p.ctx_tab == 1, Act::CtxTab(1).into()),
         ];
-        let body: El<'_> = if p.ctx_tab == 0 {
-            let rows = p.sym_hits.iter().take(25).map(|h| {
-                container(
-                    row![
-                        column![
-                            crate::lang::own(format!(
-                                "{} {} ({}:{})",
-                                h.kind, h.name, h.path, h.line
-                            ))
-                            .size(12.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium)),
-                            small(cut(&h.signature, 72), c.muted)
+        let body: El<'_> = if p.ctx_tab == 2 {
+            self.context_selection(c)
+        } else if p.ctx_tab == 0 {
+            let key = self
+                .panel_key(&self.extra.suite.sym_request)
+                .unwrap_or_default();
+            let rows = p
+                .sym_hits
+                .iter()
+                .take(if key == 0 { 0 } else { 25 })
+                .map(|h| {
+                    container(
+                        row![
+                            column![
+                                crate::lang::own(format!(
+                                    "{} {} ({}:{})",
+                                    h.kind, h.name, h.path, h.line
+                                ))
+                                .size(12.5)
+                                .color(c.fg)
+                                .font(weight(Weight::Medium)),
+                                small(cut(&h.signature, 72), c.muted)
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            press_small(
+                                "Mesaja ekle",
+                                Look::Primary,
+                                Some(Act::SymInject(key, h.path.clone(), h.line).into())
+                            )
                         ]
-                        .spacing(2)
-                        .width(Fill),
-                        press_small(
-                            "Mesaja ekle",
-                            Look::Primary,
-                            Some(Act::SymInject(h.path.clone(), h.line).into())
-                        )
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .padding([7, 10])
-                .width(Fill)
-                .style(move |_| surface(c.sunken, c.line(), 8.))
-                .into()
-            });
+                        .spacing(8)
+                        .align_y(Center),
+                    )
+                    .padding([7, 10])
+                    .width(Fill)
+                    .style(move |_| surface(c.sunken, c.line(), 8.))
+                    .into()
+                });
             column![
                 small(
                     "Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (%70’e kadar token tasarrufu, yerel ve SSH).",
@@ -1187,7 +1411,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("search", c.fg, 18.),
-                title: "Akıllı bağlam araçları (@fn & @url)".into(),
+                title: crate::lang::pick("Bağlam seç", "Choose context").into(),
                 body: column![segmented(tabs, c), body],
                 bar: row![
                     super::back_to_hub(),
@@ -1214,33 +1438,40 @@ impl App {
                 Some(Act::FsList(parent).into()),
             )
         });
-        let rows = p.fs_entries.iter().take(40).map(|e| {
-            let icon = if e.is_dir { "folder" } else { "file" };
-            let msg = if e.is_dir {
-                Act::FsList(e.path.clone()).into()
-            } else {
-                Act::FsRead(e.path.clone()).into()
-            };
-            container(
-                row![
-                    glyph(icon, c.muted, 14.),
-                    container(small(e.path.clone(), c.fg)).width(Fill),
-                    (!e.is_dir).then(|| small(format!("{} B", e.size), c.muted)),
-                    press_small(
-                        if e.is_dir { "Gir" } else { "Oku" },
-                        Look::Outline,
-                        Some(msg)
-                    )
-                ]
-                .spacing(8)
-                .align_y(Center),
-            )
-            .padding([6, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let preview = (!p.fs_open_path.is_empty()).then(|| {
+        let key = self
+            .panel_key(&self.extra.suite.fs_request)
+            .unwrap_or_default();
+        let rows = p
+            .fs_entries
+            .iter()
+            .take(if key == 0 { 0 } else { 40 })
+            .map(|e| {
+                let icon = if e.is_dir { "folder" } else { "file" };
+                let msg = if e.is_dir {
+                    Act::FsList(e.path.clone()).into()
+                } else {
+                    Act::FsRead(e.path.clone()).into()
+                };
+                container(
+                    row![
+                        glyph(icon, c.muted, 14.),
+                        container(small(e.path.clone(), c.fg)).width(Fill),
+                        (!e.is_dir).then(|| small(format!("{} B", e.size), c.muted)),
+                        press_small(
+                            if e.is_dir { "Gir" } else { "Oku" },
+                            Look::Outline,
+                            Some(msg)
+                        )
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                )
+                .padding([6, 10])
+                .width(Fill)
+                .style(move |_| surface(c.sunken, c.line(), 8.))
+                .into()
+            });
+        let preview = (key != 0 && !p.fs_open_path.is_empty()).then(|| {
             container(
                 column![
                     row![
@@ -1249,7 +1480,11 @@ impl App {
                             .color(c.fg)
                             .font(weight(Weight::Medium))
                             .width(Fill),
-                        press_small("Mesaja ekle", Look::Primary, Some(Act::FsInject.into()))
+                        press_small(
+                            "Mesaja ekle",
+                            Look::Primary,
+                            (!p.fs_content.is_empty()).then(|| Act::FsInject(key).into())
+                        )
                     ]
                     .align_y(Center),
                     crate::lang::own(cut(&p.fs_content, 1600))
@@ -1699,18 +1934,24 @@ impl App {
                 title: "Şifreli ayar yedekleme & geri yükleme".into(),
                 body: column![
                     small(
-                        "Tema, kısayollar, kayıtlı istemler, komut kuralları, zincirler, etiketler ve kişiselleştirmeyi parolayla şifreleyip yedekler. API anahtarları ve webhook tokenları asla yedeklenmez.",
+                        "Tema, kısayollar, kayıtlı istemler, komut kuralları, zincirler, etiketler ve kişiselleştirmeyi parolayla şifreleyip yedekler. Kaydettiğin metinlerdeki özel bilgiler de yedeğe girer. Önce istemleri ve talimatları kontrol et.",
                         c.muted
                     ),
                     field("Parola (en az 6 karakter)", &p.backup_pass)
                         .secure(true)
                         .on_input(|s| Act::BackupPass(s).into()),
                     field(&def_path, &p.backup_path).on_input(|s| Act::BackupPath(s).into()),
+                    (!p.backup_missing.is_empty()).then(||small(format!("Bulunmayan ayarlar · {}",p.backup_missing.join(", ")),c.gold)),
+                    p.backup_preview.as_ref().map(|plan|column![
+                        small("↻ Güncelle   + Ekle   — Yedekte yok", c.fg),
+                        small(plan.summary(), c.muted),
+                        small("Komut izinleri değişebilir. Yalnızca kendi güvendiğin yedeği uygula. Taslaklar korunur.", c.gold)
+                    ].spacing(6)),
                 ],
                 bar: row![
                     super::back_to_hub(),
                     press(
-                        "Geri yükle",
+                        if p.backup_preview.is_some() { "Geri yüklemeyi onayla" } else { "Yedeği incele" },
                         Look::Outline,
                         (!p.backup_busy && p.backup_pass.len() >= 6)
                             .then(|| Act::BackupImport.into())
@@ -1718,12 +1959,12 @@ impl App {
                     press(
                         "Şifreli yedekle",
                         Look::Primary,
-                        (!p.backup_busy && p.backup_pass.len() >= 6)
+                        (!p.backup_busy && p.backup_pass.chars().count() >= 6)
                             .then(|| Act::BackupExport.into())
                     ),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
                 ],
-                width: 620.,
+                width: 720.,
                 leave: extra::Act::Leave.into(),
             },
             c,

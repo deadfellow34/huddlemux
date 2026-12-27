@@ -125,7 +125,7 @@ impl Job {
         self.poll_status().is_ok_and(|status| status.is_some())
     }
     /// Return the real exit status once, without parsing translated job summaries.
-    pub(crate) fn poll_status(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
+    pub fn poll_status(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
         let Some(child) = &mut self.child else {
             return Ok(None);
         };

@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, Read, Seek, SeekFrom},
     path::Path,
 };
 pub mod aide;
@@ -69,23 +69,33 @@ impl Archive {
     }
     fn chunk(&mut self, end: u64) -> io::Result<(u64, Vec<u8>)> {
         let mut span = WINDOW;
+        let mut tail = Vec::new();
         loop {
             let start = end.saturating_sub(span + 1);
+            // When a record spans several windows, read and search just the
+            // newly exposed prefix. The tail has no interior line breaks.
+            let size = (end - start) as usize;
+            let mut buf = Vec::with_capacity(size);
+            buf.resize(size - tail.len(), 0);
             self.file.seek(SeekFrom::Start(start))?;
-            let mut buf = vec![0; (end - start) as usize];
             self.file.read_exact(&mut buf)?;
             if start == 0 {
+                buf.extend_from_slice(&tail);
                 return Ok((0, buf));
             }
             // Skip the partial first line. Don't discard the last record just
             // because its terminating newline happens to be the only one.
-            if let Some(i) = buf[..buf.len() - 1].iter().position(|&b| b == b'\n') {
-                buf.drain(..=i);
-                return Ok((start + i as u64 + 1, buf));
+            let skip = buf.as_slice().skip_until(b'\n')?;
+            if skip < size && buf[..skip].ends_with(b"\n") {
+                buf.drain(..skip);
+                buf.extend_from_slice(&tail);
+                return Ok((start + skip as u64, buf));
             }
             if span == RECORD_LIMIT {
                 return Ok((start, Vec::new()));
             }
+            buf.extend_from_slice(&tail);
+            tail = buf;
             span *= 2;
         }
     }
@@ -109,6 +119,9 @@ impl Archive {
         };
         let first = self.entries.len();
         let mark = fork::mark(&v, self.api, self.provider, &mut self.turn);
+        if !self.api && self.provider == Provider::Codex && codex_boundary(&v) {
+            self.previous = None;
+        }
         chat::message(&v, self.api, self.provider, |user, text, at| {
             self.push(user, text, at)
         });
@@ -259,6 +272,15 @@ enum Pictured {
     /// that they are not from the user.
     Alone(String),
 }
+/// A retry may have the same words as a question that produced no output.
+/// Message-only pages and detailed history must keep the same questions.
+fn codex_boundary(v: &json::Value<'_>) -> bool {
+    v["type"].text() == "event_msg"
+        && matches!(
+            v["payload"]["type"].text(),
+            "task_started" | "turn_started" | "turn_aborted"
+        )
+}
 fn pictured(v: &json::Value<'_>, api: bool, provider: Provider) -> Pictured {
     let count = chat::pictures(v, api, provider).len();
     if count == 0 {
@@ -310,6 +332,29 @@ fn split(mut rest: &str, mut part: impl FnMut(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_record_can_begin_exactly_at_a_window_boundary() {
+        let file = std::env::temp_dir().join(format!(
+            "ortak-boundary-{}",
+            crate::cache::hash(std::time::SystemTime::now())
+        ));
+        let window = WINDOW as usize;
+        let earlier = format!("{}\n", "x".repeat(3 * window));
+        let last = format!("{}{}\n", "a".repeat(window), "b".repeat(window));
+        std::fs::write(&file, format!("{earlier}{last}")).unwrap();
+        let mut archive = Archive::of(&file, Provider::Codex, false).unwrap();
+        for missing in [0, 1] {
+            let (start, bytes) = archive.chunk(archive.ends[0] - missing).unwrap();
+            assert_eq!(start, earlier.len() as u64);
+            assert!(bytes == last.as_bytes()[..last.len() - missing as usize]);
+        }
+        let (start, bytes) = archive.chunk(earlier.len() as u64).unwrap();
+        assert_eq!(start, 0);
+        assert!(bytes == earlier.as_bytes());
+        drop(archive);
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn search_navigates_across_tool_output_in_both_directions() {

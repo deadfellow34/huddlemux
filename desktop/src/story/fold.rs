@@ -43,7 +43,19 @@ impl Tab {
     }
     /// docs[i] continues the provider turn of docs[i - 1].
     fn continues(&self, i: usize) -> bool {
-        i > 0 && i < self.docs.len() && layout::joins(self.slot(i - 1), self.slot(i))
+        if i == 0 || i >= self.docs.len() {
+            return false;
+        }
+        // Common question/answer pairs never join. Avoid converting their
+        // timestamps to local calendar days for every height and gap.
+        let current = &self.docs[i];
+        let previous = &self.docs[i - 1];
+        !current.user
+            && current.attempt.is_none()
+            && !previous.user
+            && previous.attempt.is_none()
+            && !self.skipped_pages.contains_key(&current.key)
+            && layout::joins(self.slot(i - 1), self.slot(i))
     }
     /// docs[i] is the last message of its turn and carries the turn's
     /// actions and footer.
@@ -125,10 +137,53 @@ impl Tab {
             return 0.;
         }
         // The last message of a folded turn stands where its first would.
-        if self.continues(i) && self.hidden(i - 1) {
-            return layout::gap(self.run(i).start, false);
+        let joined = self.continues(i);
+        let gap = if joined && self.hidden(i - 1) {
+            layout::gap(self.run(i).start, false)
+        } else {
+            layout::gap(i, joined)
+        };
+        if self.compact {
+            (gap * 0.55).round()
+        } else {
+            gap
         }
-        layout::gap(i, self.continues(i))
+    }
+    pub(crate) fn density(&mut self, compact: bool) {
+        if self.compact == compact {
+            return;
+        }
+        let first = self.heights.first(self.scroll, self.viewport);
+        let anchor = !self.follow && first < self.docs.len();
+        let old = anchor.then(|| self.heights.after(first));
+        self.compact = compact;
+        self.reflow();
+        if let Some(old) = old {
+            self.scroll = (self.scroll + self.heights.after(first) - old).max(0.);
+        }
+    }
+    pub(crate) fn prepend_heights(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        // The first existing turn may join the page or gain a gap above it.
+        let through = if n < self.docs.len() {
+            self.run_end(n)
+        } else {
+            n
+        };
+        let mut next = 0;
+        while next < through {
+            let run = next..self.run_end(next);
+            self.tuck(&run);
+            next = run.end;
+        }
+        for i in (0..n).rev() {
+            self.heights.prepend(self.entry(i));
+        }
+        for i in n..through {
+            self.heights.set(i, self.entry(i));
+        }
     }
     fn entry(&self, i: usize) -> f32 {
         if self.hidden(i) {
@@ -145,11 +200,9 @@ impl Tab {
             self.tuck(&run);
             next = run.end
         }
-        self.heights.clear();
-        for i in 0..self.docs.len() {
-            let entry = self.entry(i);
-            self.heights.push(entry)
-        }
+        let mut heights = std::mem::take(&mut self.heights);
+        heights.rebuild((0..self.docs.len()).map(|i| self.entry(i)));
+        self.heights = heights;
     }
     /// Counts a new last doc in. It can fold the messages before it.
     pub(crate) fn grow(&mut self) {

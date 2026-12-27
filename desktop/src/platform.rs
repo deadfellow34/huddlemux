@@ -61,6 +61,10 @@ pub struct Prefs {
     pub line_spacing: u8,
     /// Compact message spacing in the conversation list.
     pub compact: bool,
+    pub simple: bool,
+    pub layout: Option<crate::suite::guide::Layout>,
+    pub read_news: String,
+    pub(crate) guide: crate::suite::guide::Preferences,
     /// Maximum chat column width: 0 narrow, 1 normal, 2 wide, 3 full.
     pub chat_width: u8,
     /// Bypass permissions memory: 0 reset each chat, 1 session, 2 per project.
@@ -91,6 +95,9 @@ pub struct Prefs {
     pub code_face: String,
     /// One of [`crate::theme::ACCENTS`].
     pub accent: u8,
+    /// Legacy settings apply the same preset to both halves.
+    pub day_accent: Option<u8>,
+    pub bold_scrollbars: bool,
     /// Projects whose chats are folded there.
     pub folded: Vec<PathBuf>,
     /// Folders of the user that are closed there.
@@ -174,6 +181,10 @@ impl Default for Prefs {
             font: 16,
             line_spacing: 1,
             compact: false,
+            simple: false,
+            layout: None,
+            read_news: String::new(),
+            guide: Default::default(),
             chat_width: 1,
             bypass_policy: 0,
             quota_warn_at: 85,
@@ -192,6 +203,8 @@ impl Default for Prefs {
             face: String::new(),
             code_face: String::new(),
             accent: 0,
+            day_accent: None,
+            bold_scrollbars: false,
             folded: Vec::new(),
             closed: Vec::new(),
             details_folded: Vec::new(),
@@ -267,6 +280,10 @@ impl Prefs {
             p.warn_low = !v["low"].exists() || v["low"].yes();
             p.line_spacing = v["line_spacing"].number::<u8>().unwrap_or(1).min(2);
             p.compact = v["compact"].yes();
+            p.simple = v["simple"].yes();
+            p.layout = crate::suite::guide::Layout::read(v["layout"].text());
+            p.read_news = v["read_news"].text().into();
+            p.guide = crate::suite::guide::Preferences::parse(&v["guide"]);
             p.chat_width = v["chat_width"].number::<u8>().unwrap_or(1).min(3);
             p.bypass_policy = v["bypass_policy"].number::<u8>().unwrap_or(0).min(2);
             p.quota_warn_at = if v["quota_warn_at"].exists() {
@@ -414,6 +431,10 @@ impl Prefs {
                 .number::<u8>()
                 .filter(|i| (*i as usize) < crate::theme::ACCENTS.len())
                 .unwrap_or(0);
+            p.day_accent = v["day_accent"]
+                .number::<u8>()
+                .filter(|i| (*i as usize) < crate::theme::ACCENTS.len() && *i != p.accent);
+            p.bold_scrollbars = v["bold_scrollbars"].yes();
             p.folded = v["folded"]
                 .items()
                 .iter()
@@ -464,7 +485,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"simple":{},"layout":{},"read_news":{},"guide":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"day_accent":{},"bold_scrollbars":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -475,6 +496,10 @@ impl Prefs {
             self.font,
             self.line_spacing,
             self.compact,
+            self.simple,
+            quote(self.layout.map_or("", |l| l.key())),
+            quote(&self.read_news),
+            self.guide.encode(),
             self.chat_width,
             self.bypass_policy,
             self.quota_warn_at,
@@ -526,6 +551,8 @@ impl Prefs {
             quote(&self.face),
             quote(&self.code_face),
             self.accent,
+            self.day_accent.unwrap_or(self.accent),
+            self.bold_scrollbars,
             self.folded
                 .iter()
                 .map(|dir| quote(&dir.to_string_lossy()))

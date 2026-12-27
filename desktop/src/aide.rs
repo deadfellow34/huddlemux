@@ -30,6 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod roster;
+pub use roster::Filter;
+use roster::RosterView;
+
 /// How often the length of the log is asked for, and how often one that is not there yet.
 const PULSE: Duration = Duration::from_millis(500);
 const AGAIN: Duration = Duration::from_secs(2);
@@ -62,6 +66,11 @@ pub enum Act {
     Go(bool),
     /// Show the turn's roster instead of the log on a narrow screen.
     Roster,
+    Pin,
+    Search(String),
+    Filter(Filter),
+    Branch(u64),
+    Compare(u64),
     /// The row is already visible. Keep the list still under the pointer.
     Pick(u64, u64),
     /// What was read for a sheet: the tab, the number of the sheet, and the news.
@@ -71,6 +80,8 @@ pub enum Act {
     Scrolled(f32),
     /// Shows a long message to it as a whole, or in part again.
     Whole(usize),
+    /// Expand or fold the assignment supplied outside the child transcript.
+    Assignment,
     More,
     Code(usize, usize),
     Copy,
@@ -119,10 +130,13 @@ pub(crate) struct Sheet {
     pub docs: Vec<Doc>,
     /// The middle of a long log was left out.
     pub cut: bool,
-    /// Nobody but the assistant can read the task.
+    /// The child transcript did not include a readable assignment.
     pub sealed: bool,
+    pub remote_task: Option<String>,
+    pub task_open: bool,
     /// The end is in view and stays there.
     pub follow: bool,
+    pub offset: f32,
     pub shown: usize,
     pub choosing: bool,
     /// How far the other computer was asked for it.
@@ -138,6 +152,9 @@ struct Ending {
 #[derive(Default)]
 pub(crate) struct Aides {
     pub open: Option<Box<Sheet>>,
+    pub pinned: bool,
+    pub roster: RosterView,
+    pub compare: Option<u64>,
     endings: Vec<Ending>,
     /// The name that a new chat got in this turn. The chat itself has it at the end.
     pub named: Option<(u64, String)>,
@@ -163,7 +180,10 @@ impl Sheet {
             docs: Vec::new(),
             cut: false,
             sealed: false,
+            remote_task: None,
+            task_open: false,
             follow: true,
+            offset: 0.,
             shown: SHOWN,
             choosing: false,
             far: Default::default(),
@@ -171,6 +191,20 @@ impl Sheet {
     }
     pub(crate) fn serial(&self) -> u64 {
         self.serial
+    }
+    pub(crate) fn assignment(&self) -> Option<&str> {
+        self.row.assignment().or(self.remote_task.as_deref())
+    }
+    /// When the original task was withheld the first visible user entry
+    /// may already be a follow-up. Match an explicit copy before deduplicating.
+    pub(crate) fn recorded_assignment(&self) -> bool {
+        self.docs.first().is_some_and(|d| {
+            d.user
+                && (!self.sealed
+                    || self
+                        .assignment()
+                        .is_some_and(|task| task.trim() == d.raw.trim()))
+        })
     }
     /// It is the one of this row. A row may learn its name only later.
     fn is(&self, turn: u64, row: &Agent) -> bool {
@@ -438,6 +472,38 @@ impl App {
                 Some(_) => return self.update(Msg::AgentList(0)),
                 None => return self.toast(Toast::new(format!("{NONE}."))),
             },
+            Act::Compare(id) => {
+                let t = self.tab();
+                t.follow = false;
+                t.aides.compare = (t.aides.compare != Some(id)).then_some(id);
+            }
+            Act::Pin => {
+                let aides = &mut self.tab().aides;
+                aides.pinned = !aides.pinned;
+                if let Some(sheet) = &mut aides.open {
+                    sheet.choosing = false;
+                    return operation::scroll_to(
+                        LIST,
+                        AbsoluteOffset {
+                            x: 0.,
+                            y: sheet.offset,
+                        },
+                    );
+                }
+            }
+            Act::Branch(number) => self.tab().aides.roster.toggle(number),
+            Act::Search(query) => {
+                self.tab().aides.roster.query = query;
+                return operation::snap_to(ROSTER, operation::RelativeOffset { x: 0., y: 0. });
+            }
+            Act::Filter(filter) => {
+                let mut roster = std::mem::take(&mut self.tab().aides.roster);
+                if let Some((turn, _)) = self.current().beside_aide() {
+                    roster.select(&turn.agents, filter);
+                }
+                self.tab().aides.roster = roster;
+                return operation::snap_to(ROSTER, operation::RelativeOffset { x: 0., y: 0. });
+            }
             Act::Roster => {
                 self.on_sheet(|sheet| sheet.choosing = !sheet.choosing);
                 if self
@@ -467,7 +533,14 @@ impl App {
                 }
             }
             Act::Beat => {}
-            Act::Scrolled(left) => self.on_sheet(|sheet| sheet.follow = left <= NEAR),
+            Act::Scrolled(left) => self.on_sheet(|sheet| {
+                sheet.follow = left <= NEAR;
+                sheet.offset = left;
+            }),
+            Act::Assignment => {
+                self.tab().stand();
+                self.on_sheet(|sheet| sheet.task_open = !sheet.task_open)
+            }
             Act::Whole(i) => {
                 self.tab().stand();
                 self.on_sheet(|sheet| {
@@ -519,9 +592,11 @@ impl App {
         else {
             return Task::none();
         };
+        let rows = self.current().aides.roster.tree(&turn.agents);
+        let index = rows.iter().position(|&(index, _)| index == i).unwrap_or(0);
         let at = operation::RelativeOffset {
             x: 0.,
-            y: i as f32 / (turn.agents.len() - 1) as f32,
+            y: index as f32 / rows.len().saturating_sub(1).max(1) as f32,
         };
         operation::snap_to(ROSTER, at)
     }
@@ -547,6 +622,9 @@ impl App {
             None if row.id().is_empty() => Source::Yet,
             _ => Source::Waits,
         };
+        if t.aides.open.as_ref().is_none_or(|sheet| sheet.turn != turn) {
+            self.tab().aides.roster = Default::default();
+        }
         self.tab().aides.open = Some(Box::new(Sheet::new(turn, row, source)));
         // The one before may have been scrolled. Counted from the end, this is the end.
         let end = AbsoluteOffset { x: 0., y: 0. };

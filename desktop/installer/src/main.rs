@@ -34,6 +34,7 @@ struct App {
     /// Automatically launch Huddlemux Desktop after a successful install/update/repair.
     auto_launch: bool,
     env: EnvInfo,
+    probed: bool,
     running: bool,
     progress_shared: Option<Arc<Mutex<ProgressState>>>,
     display_pct: f32,
@@ -55,6 +56,7 @@ impl Default for App {
             folders: true,
             auto_launch: true,
             env: EnvInfo::default(),
+            probed: false,
             running: false,
             progress_shared: None,
             display_pct: 0.0,
@@ -98,6 +100,7 @@ fn update(app: &mut App, action: Action) -> Task<Action> {
     match action {
         Action::EnvReady(env) => {
             app.env = env;
+            app.probed = true;
         }
         Action::Choose(m) if !app.running => {
             app.selected = m;
@@ -109,7 +112,7 @@ fn update(app: &mut App, action: Action) -> Task<Action> {
         Action::AutoLaunch(on) if !app.running => {
             app.auto_launch = on;
         }
-        Action::Install if !app.running => {
+        Action::Install if !app.running && app.probed => {
             let mode = app.selected;
             let folders = app.folders;
             let shared = Arc::new(Mutex::new(ProgressState::new(mode)));
@@ -269,14 +272,10 @@ fn header_view(app: &App) -> Element<'_, Action> {
         pill("Tamamlandı", theme::MINT)
     } else if matches!(app.result, Some(Err(_))) {
         pill("Hata oluştu", theme::RED)
-    } else if !app.env.running_for(app.selected).is_empty() {
-        pill("Çalışan bileşen var", theme::GOLD)
-    } else if let Some(ver) = &app.env.installed_version {
-        pill(format!("Kurulu: v{ver}"), theme::MINT)
-    } else if app.env.has_legacy {
-        pill("Sürüm yükseltme", theme::COPPER)
+    } else if !app.probed {
+        pill("Denetleniyor…", theme::MUTED)
     } else {
-        pill("Yeni kurulum", theme::MUTED)
+        pill(app.env.action(app.selected), theme::COPPER)
     };
 
     let total_pkg = install::format_mb((install::cli_bytes() + install::gui_bytes()) as u64);
@@ -469,6 +468,18 @@ fn config_view(app: &App) -> Element<'_, Action> {
     ]
     .spacing(5);
 
+    if app.probed {
+        if app.env.has_legacy {
+            details_box = details_box.push(
+                text("Önceki Ortak kurulumu bulundu.")
+                    .size(12)
+                    .color(theme::GOLD),
+            );
+        }
+        for line in app.env.plan(app.selected) {
+            details_box = details_box.push(text(line).size(12.5).color(theme::FG));
+        }
+    }
     if app.env.includes_gui(app.selected) {
         let folder_cb = checkbox(app.folders)
             .label("Klasör sağ tık menüsüne “Huddlemux’ta aç” ekle")
@@ -803,20 +814,16 @@ fn footer_view(app: &App) -> Element<'_, Action> {
                 "Kuruluyor…"
             } else if app.result.is_some() {
                 "Yeniden dene"
-            } else if app.selected == Mode::Remove {
-                "Kaldır"
-            } else if app.selected == Mode::Repair {
-                "Onar"
-            } else if app.env.has_gui || app.env.has_cli || app.env.has_legacy {
-                "Güncelle"
+            } else if !app.probed {
+                "Denetleniyor…"
             } else {
-                "Kur"
+                app.env.action(app.selected)
             };
             bar = bar.push(
                 button(text(cta).size(13).font(theme::font(Weight::Semibold)))
                     .padding([9, 20])
                     .style(theme::primary_button(danger))
-                    .on_press_maybe((!app.running).then_some(Action::Install)),
+                    .on_press_maybe((!app.running && app.probed).then_some(Action::Install)),
             );
         }
     }

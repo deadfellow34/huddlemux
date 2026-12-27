@@ -77,6 +77,7 @@ pub struct Page<'a> {
     leading: f32,
     width: f32,
     place: Place,
+    doc: &'a Doc,
     pub wrap: bool,
     /// The block copied a moment ago.
     pub copied: Option<usize>,
@@ -100,6 +101,7 @@ impl<'a> Page<'a> {
             leading: LEADING,
             width,
             place,
+            doc,
             wrap: true,
             copied: None,
             offsets: &doc.code_offset,
@@ -229,10 +231,12 @@ impl<'a> Page<'a> {
             None => (code, false),
         };
         let paged = first > 0 || more;
-        let wide = shown.lines().any(|l| l.chars().count() > LONG);
-        let tall = paged || shown.lines().count() > TALL;
+        let wide = shown
+            .lines()
+            .any(|l| l.len() > LONG && l.chars().count() > LONG);
+        let tall = paged || crate::app::line_count(shown) > TALL;
         let copy = match self.place {
-            Place::Chat(i) => Msg::CopyCode(i, j),
+            Place::Chat(_) => crate::find::Ask::CopyBlock(self.doc.key, j).into(),
             Place::Peer(i) => Msg::Peer(crate::remote::Ui::CopyCode(i, j)),
             Place::Task(i) => crate::tasks::Act::Code(i, j).into(),
             Place::Aide(i) => crate::aide::Act::Code(i, j).into(),
@@ -249,10 +253,10 @@ impl<'a> Page<'a> {
                 self.wrap,
                 c
             )),
-            chat.filter(|_| tall).map(|i| small_tool(
+            chat.filter(|_| tall).map(|_| small_tool(
                 "expand",
                 "Büyük aç",
-                Msg::FullCode(Some((i, j))),
+                Msg::FullCode(Some((self.doc.key, j))),
                 false,
                 c
             )),
@@ -263,7 +267,7 @@ impl<'a> Page<'a> {
         // The whole block is counted, also what its page does not show.
         let from = shown.as_ptr() as usize - code.as_ptr() as usize;
         let marks = within(&self.marks(code), from..from + shown.len());
-        let body = painted(shown, language, &marks, c)
+        let body = painted(shown, language, &marks, c, self.doc.syntax(j))
             .size((self.size * 0.84).round())
             .line_height(1.5);
         let body: El = if self.wrap {
@@ -288,7 +292,7 @@ impl<'a> Page<'a> {
     /// The row under a long block: which lines these are, and the way on.
     fn pages(&self, i: usize, j: usize, first: usize, code: &str) -> El<'a> {
         let c = self.c;
-        let total = code.lines().count();
+        let total = crate::app::line_count(code);
         let last = (first + CODE_LINES).min(total);
         let turn = |name, hint, to: Option<usize>| match to {
             Some(line) => small_tool(name, hint, Msg::CodePage(i, j, line), false, c),
@@ -354,12 +358,57 @@ pub fn found(here: bool, c: Ink) -> (Highlight, Option<Color>) {
     };
     (highlight, ink)
 }
+// The visible block changes much less frequently than the widget tree.
+// Store only token boundaries, so colors and search highlights stay live.
+// This slot is released together with its piece's Markdown.
+#[derive(Default)]
+pub(crate) struct Syntax(RefCell<Option<Box<Tokenized>>>);
+struct Tokenized {
+    source: String,
+    language: String,
+    runs: Arc<Vec<(Range<usize>, Role)>>,
+}
+
+impl Syntax {
+    fn roles(
+        cache: Option<&Self>,
+        source: &str,
+        language: Option<&str>,
+        bare: Role,
+    ) -> Arc<Vec<(Range<usize>, Role)>> {
+        let name = language.unwrap_or_default();
+        if let Some(slot) = cache
+            && let Some(old) = slot.0.borrow().as_ref()
+            && old.language == name
+            && old.source == source
+        {
+            return old.runs.clone();
+        }
+        let runs = Arc::new(
+            paint::scan(source, language).unwrap_or_else(|| vec![(0..source.len(), bare)]),
+        );
+        if let Some(slot) = cache
+            && runs.len() > 1
+            && source.len() + name.len() + runs.capacity() * size_of::<(Range<usize>, Role)>()
+                <= 48 * 1024
+        {
+            slot.0.replace(Some(Box::new(Tokenized {
+                source: source.to_owned(),
+                language: name.to_owned(),
+                runs: runs.clone(),
+            })));
+        }
+        runs
+    }
+}
+
 /// Selectable code in the colours of its language.
 pub fn painted<'a>(
     source: &'a str,
     language: Option<&str>,
     marks: &[Mark],
     c: Ink,
+    cache: Option<&Syntax>,
 ) -> Rich<'a, (), Msg> {
     // A last line break would be drawn as one more line.
     let source = source.strip_suffix('\n').unwrap_or(source);
@@ -369,8 +418,7 @@ pub fn painted<'a>(
         Some(name) if !name.trim().is_empty() => Role::Plain,
         _ => Role::Name,
     };
-    let roles =
-        paint::scan(source, language).unwrap_or_else(|| Vec::from([(0..source.len(), bare)]));
+    let roles = Syntax::roles(cache, source, language, bare);
     let draw = |range: Range<usize>, role, here: Option<bool>| {
         let mut span = iced::widget::span::<(), _>(&source[range]);
         span.color = c.code(role);
@@ -382,9 +430,13 @@ pub fn painted<'a>(
         span
     };
     let mut spans = Vec::with_capacity(roles.len());
-    for (range, role) in roles {
-        for (range, here) in cut(range, marks) {
-            spans.push(draw(range, role, here));
+    for (range, role) in roles.iter() {
+        if marks.is_empty() && !range.is_empty() {
+            spans.push(draw(range.clone(), *role, None));
+            continue;
+        }
+        for (range, here) in cut(range.clone(), marks) {
+            spans.push(draw(range, *role, here));
         }
     }
     iced_selection::rich_text(spans).font(mono())
@@ -493,7 +545,10 @@ fn pathed(spans: Arc<[Words]>, ink: Color) -> Arc<[Words]> {
     let own = |span: &Words| span.link.is_none() && !coded(span);
     // Text::spans caches this Arc. Ordinary paragraphs can share it with
     // the widget instead of copying each styled string on every update.
-    if !spans.iter().any(|s| own(s) && s.text.contains(['/', '\\'])) {
+    if !spans
+        .iter()
+        .any(|s| own(s) && memchr::memchr2(b'/', b'\\', s.text.as_bytes()).is_some())
+    {
         return spans;
     }
     let whole = written(&spans);
@@ -604,11 +659,42 @@ impl<'a> Viewer<'a, Msg, Theme, Renderer> for Page<'a> {
     fn image(&self, settings: Settings, url: &'a Uri, _: &'a str, alt: &Text) -> El<'a> {
         let c = self.c;
         let msg = Msg::CopyLink(url.clone());
+        // Explicit click only. The project reader checks every symlink and
+        // rejects absolute paths and shares. Web images use the browser.
+        let preview = if crate::platform::web_address(url) {
+            Some(tool(
+                "image",
+                "Görseli tarayıcıda aç",
+                Msg::OpenLink(url.clone()),
+                c,
+            ))
+        } else if matches!(self.place, Place::Chat(_))
+            && !url.contains([':', '\\'])
+            && !url.starts_with('/')
+            && std::path::Path::new(url)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpeg" | "jpg" | "gif" | "webp"
+                    )
+                })
+        {
+            Some(tool(
+                "image",
+                "Projedeki görseli önizle",
+                crate::reader::Act::Open(url.clone()).into(),
+                c,
+            ))
+        } else {
+            None
+        };
         let (words, here) = self.line(alt, settings.style, self.size - 2., self.leading);
         let words = led(words.into(), here);
         container(
             row![
-                glyph("image", c.muted, 16.),
+                preview.unwrap_or_else(|| glyph("image", c.muted, 16.)),
                 words,
                 tool("link", "Resmin adresini kopyala", msg, c)
             ]
@@ -748,6 +834,22 @@ mod tests {
         Size,
         advanced::{layout::Limits, widget::Tree},
     };
+
+    #[test]
+    fn syntax_reuses_only_identical_code_and_language_and_bounds_memory() {
+        let cache = Syntax::default();
+        let first = Syntax::roles(Some(&cache), "let x = 1;", Some("rust"), Role::Plain);
+        let same = Syntax::roles(Some(&cache), "let x = 1;", Some("rust"), Role::Plain);
+        assert!(Arc::ptr_eq(&first, &same));
+        let changed = Syntax::roles(Some(&cache), "let y = 2;", Some("rust"), Role::Plain);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        let different = Syntax::roles(Some(&cache), "let y = 2;", Some("diff"), Role::Plain);
+        assert!(!Arc::ptr_eq(&changed, &different));
+        let empty = Syntax::default();
+        let big = "+a\n-b\n".repeat(10_000);
+        Syntax::roles(Some(&empty), &big, Some("diff"), Role::Plain);
+        assert!(empty.0.borrow().is_none());
+    }
 
     #[test]
     fn unlinked_paragraphs_share_the_styled_text() {

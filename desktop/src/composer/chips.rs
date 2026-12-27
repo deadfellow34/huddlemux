@@ -28,7 +28,7 @@ const SIZE: f32 = 13.;
 const SIGN: f32 = 15.;
 const ARROW: f32 = 14.;
 /// Room at each side of a chip, between its parts, and between two chips.
-const SIDE: f32 = 9.;
+const SIDE: f32 = 6.;
 const APART: f32 = 6.;
 const BETWEEN: f32 = 2.;
 /// The badge of a direct API with the room before it.
@@ -46,6 +46,8 @@ const FULL: &str = " dolu";
 pub(super) struct Words {
     pub mode: bool,
     pub effort: bool,
+    pub agents: bool,
+    pub agent_count: Option<std::num::NonZeroU8>,
     pub plan: bool,
     pub full: bool,
     /// The arrows of all chips that open a menu.
@@ -64,13 +66,15 @@ fn share(mut free: f32, needs: [f32; 5]) -> Words {
     Words {
         mode,
         effort,
+        agents: false,
+        agent_count: None,
         plan,
         full,
         arrows,
     }
 }
 fn wide(words: &str) -> f32 {
-    measure(words, SIZE, weight(Weight::Medium))
+    measure(&crate::lang::say(words), SIZE, weight(Weight::Medium)).ceil()
 }
 pub(super) fn label<'a>(words: impl Into<String>, ink: Color) -> El<'a> {
     text(words.into())
@@ -113,7 +117,7 @@ pub(super) fn chip<'a>(body: Row<'a, Msg>, msg: Msg, open: bool, hint: String) -
 impl Tab {
     /// The model of the next message, as a command takes it. None while the
     /// choice is left to the provider and it has not told its own.
-    pub(super) fn model_id(&self) -> Option<&str> {
+    pub(crate) fn model_id(&self) -> Option<&str> {
         let known = |id: &str| !matches!(id, "" | "auto" | "otomatik");
         let current = self.options.model.current.as_str();
         let own = [
@@ -149,13 +153,13 @@ impl App {
         let mut bar = row![
             opens("plus", "Fotoğraf veya dosya ekle", Menu::Add),
             opens("slash", "Komutlar", Menu::Commands),
-            toggle(
+            (!self.prefs.simple || self.extra.suite.voice_listening).then(|| toggle(
                 "mic",
                 "Sesli dikte (/voice)",
                 crate::suite::Act::VoiceStart.into(),
                 self.extra.suite.voice_listening,
                 c
-            )
+            ))
         ]
         .spacing(BETWEEN)
         .align_y(Center);
@@ -192,7 +196,12 @@ impl App {
         let who = bare + APART + wide(&self.who()) + if api { BADGE } else { 0. };
         let (mut taken, mut arrows) = (who, 1.);
         let mut needs = [0.; 5];
-        if let Some(level) = self.effort_level() {
+        let agents = self.can_limit_agents();
+        if agents {
+            taken += bare;
+            arrows += 1.;
+        }
+        if let Some(level) = self.chip_effort() {
             taken += bare;
             arrows += 1.;
             // Its words stand in the place of the sign.
@@ -203,12 +212,13 @@ impl App {
             arrows += 1.
         }
         if let Some((_, name)) = self.mode_shown() {
-            taken += if t.plans() { 2. * bare } else { bare };
+            let plan = t.plans() && (!self.prefs.simple || t.rights.plan);
+            taken += if plan { 2. * bare } else { bare };
             arrows += 1.;
             needs[0] = APART + wide(&crate::view::cut(name, modes::NAMED));
-            needs[2] = if t.plans() { APART + wide("Plan") } else { 0. }
+            needs[2] = if plan { APART + wide("Plan") } else { 0. }
         }
-        if self.gauges() {
+        if self.gauges() && !t.docs.is_empty() && t.state.context_snapshot().percent().is_some() {
             taken += 2. * SIDE + RING + BETWEEN;
             if width >= NARROW {
                 let number = |words: &str| measure(words, 12., crate::theme::face());
@@ -217,13 +227,40 @@ impl App {
             }
         }
         needs[4] = arrows * (APART + ARROW);
-        let rest = 2. * super::BESIDE + PLUS + ANSWERS + 2. * BETWEEN;
+        // Leave a little space between the last chip and the send controls
+        // even when several text runs round up during layout.
+        let rest = 2. * super::BESIDE + PLUS + ANSWERS + 2. * BETWEEN + APART;
         let live = if self.live_button() {
             super::ROUND + 6.
         } else {
             0.
         };
-        share(width - rest - taken - live, needs)
+        let force = if self.force_button() {
+            super::ROUND + 6.
+        } else {
+            0.
+        };
+        let free = width - rest - taken - live - force;
+        let label = if agents {
+            APART + wide(&self.limit_label())
+        } else {
+            0.
+        };
+        let room = free - needs[0] - needs[1];
+        let show = agents && room >= label;
+        let count = self.agent_limit().filter(|_| !show);
+        let short = count.map_or(0., |n| APART + wide(&n.to_string()));
+        let used = if show {
+            label
+        } else if room >= short {
+            short
+        } else {
+            0.
+        };
+        let mut words = share(free - used, needs);
+        words.agents = show;
+        words.agent_count = count.filter(|_| room >= short);
+        words
     }
     /// Who answers and how hard it thinks.
     fn chips(&self, words: Words, c: Ink) -> Vec<El<'_>> {
@@ -251,7 +288,7 @@ impl App {
                 None => format!("Asistan ve model: {}", conn.label()),
             })),
         )];
-        if let Some(level) = self.effort_level() {
+        if let Some(level) = self.chip_effort() {
             let (word, what) = (effort_word(&level), effort_name(&level));
             let face = match words.effort {
                 true => label(word, c.muted),
@@ -262,6 +299,29 @@ impl App {
                 Msg::Menu(Menu::Effort),
                 open(Menu::Effort),
                 hint(Do::Effort.hint(&format!("Çaba düzeyi: {what}"))),
+            ))
+        }
+        if self.can_limit_agents() {
+            let name = self.limit_label();
+            let note = if conn.profile().is_some() {
+                "Sınır sonraki mesajda agy’ye talimat olarak iletilir."
+            } else {
+                "Bu sohbetin sonraki mesajında geçerli olur."
+            };
+            let title = if words.agents {
+                Some(name.clone())
+            } else {
+                words.agent_count.map(|n| n.to_string())
+            };
+            chips.push(chip(
+                row![
+                    sign("agent", c.muted),
+                    title.map(|title| label(title, c.muted)),
+                    arrow(words, c)
+                ],
+                Msg::Menu(Menu::AgentLimit),
+                open(Menu::AgentLimit) || open(Menu::CustomLimit),
+                format!("{name}\n{note}"),
             ))
         }
         if let Some(own) = t
@@ -302,6 +362,13 @@ impl App {
         huddlemux_core::catalog::typed(words, now.as_deref()).unwrap_or_else(|| "auto".into())
     }
     /// The effort of the next message, when its model lets one choose.
+    fn chip_effort(&self) -> Option<String> {
+        if self.prefs.simple {
+            None
+        } else {
+            self.effort_level()
+        }
+    }
     pub(crate) fn effort_level(&self) -> Option<String> {
         self.effort_of(self.current())
     }
@@ -314,9 +381,16 @@ impl App {
         }
         if t.ssh.is_some() {
             let chat = t.next_chat();
-            return self
-                .ssh_has_effort()
-                .then(|| chat.effort.unwrap_or_default());
+            return self.ssh_has_effort().then(|| {
+                use huddlemux_core::catalog::{join, parts};
+                let (picked, ultra) = parts(chat.effort.as_deref().unwrap_or_default());
+                let live = parts(&t.state.effort).0.filter(|_| t.picks.is_empty());
+                let level = picked
+                    .or(live)
+                    .map(str::to_owned)
+                    .or_else(|| self.ssh_default_effort(t));
+                join(level.as_deref(), ultra).unwrap_or_default()
+            });
         }
         let model = self.library.catalog.current(&t.next_chat());
         (!model.levels.is_empty()).then(|| t.effort(&model))
@@ -339,9 +413,13 @@ impl App {
         let body = row![ring(used as f32 / 100., ink, c.edge, RING), number];
         Some(chip(
             body,
-            crate::details::Act::Open.into(),
+            crate::suite::Act::Open(crate::suite::DialogKind::Context).into(),
             false,
-            format!("Bağlam: {}", context.label(false)),
+            format!(
+                "{} · {}",
+                crate::lang::pick("Bağlam seç", "Choose context"),
+                context.label(false)
+            ),
         ))
     }
     /// Stop keeps its place beside Send for the whole turn.
@@ -383,7 +461,17 @@ impl App {
         self.ending(sign, hint, send, c)
     }
     fn live_button(&self) -> bool {
-        !self.prefs.direct && self.chat_width() >= 580. && self.current().steers_draft()
+        !self.prefs.direct
+            && !self.pastes()
+            && self.chat_width() >= 580.
+            && self.current().steers_draft()
+    }
+    fn force_button(&self) -> bool {
+        let t = self.current();
+        self.chat_width() >= 620.
+            && !self.pastes()
+            && t.followups.queue.rows().is_empty()
+            && self.offers_interrupt()
     }
     /// Keep Stop and Send in place when the live shortcut appears.
     fn ending(&self, sign: &str, hint: String, go: Option<Msg>, c: Ink) -> El<'_> {
@@ -397,8 +485,20 @@ impl App {
                 tooltip::Position::Top,
             )
         });
+        let force = (matches!(go, Some(Msg::Send))
+            && self.force_button()
+            && self.drafted() == Line::Message)
+            .then(|| {
+                let t = self.current();
+                let action = Msg::Queue(crate::follow::Action::Interrupt(t.id, t.turn, None));
+                tip(
+                    round("bolt", false, Some(action), c),
+                    super::queue::FORCE_HINT,
+                    tooltip::Position::Top,
+                )
+            });
         let send = tip(round(sign, true, go, c), hint, tooltip::Position::Top);
-        row![live, self.stop(c), send]
+        row![force, live, self.stop(c), send]
             .spacing(6)
             .align_y(Center)
             .into()

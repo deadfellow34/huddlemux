@@ -134,9 +134,43 @@ struct Codex {
     legacy: Vec<Call>,
     fallback_title: String,
     meta: bool,
+    own_from: u64,
+}
+
+/// The first session header establishes the same accounting owner in the
+/// full usage index and the incrementally read chat ledger.
+pub(crate) fn codex_parent<'a>(p: &'a Value<'_>, id: &str) -> Option<&'a str> {
+    let source = &p["source"];
+    if p["thread_source"].text() != "subagent"
+        && !source["subagent"].exists()
+        && source.text() != "subagent"
+    {
+        return None;
+    }
+    let root = p["session_id"].text();
+    Some(if !root.is_empty() && root != id {
+        root
+    } else {
+        source["subagent"]["thread_spawn"]["parent_thread_id"].text()
+    })
 }
 
 impl Codex {
+    /// A fork can start with its parent's history. Its cumulative counter
+    /// starts afresh, so copied snapshots must not seed the child's delta.
+    fn inherited(&self, log: &Log, row: &Value<'_>) -> bool {
+        if self.own_from == 0 {
+            return false;
+        }
+        if let Some(n) = row["ordinal"].number::<u64>() {
+            return n < self.own_from;
+        }
+        // Modern usage records can establish ownership without a sequence number.
+        row["type"].text() != "token_usage_record"
+            || log.id.is_empty()
+            || row["payload"]["thread_id"].text() != log.id
+    }
+
     fn event(&mut self, log: &mut Log, row: &Value<'_>, at: i64, pos: u64) {
         let p = &row["payload"];
         let kind = p["type"].text();
@@ -149,21 +183,9 @@ impl Codex {
                     log.id = p["session_id"].text().to_owned();
                 }
                 log.cwd = p["cwd"].text().into();
-                let source = &p["source"];
-                if p["thread_source"].text() == "subagent"
-                    || source["subagent"].exists()
-                    || source.text() == "subagent"
-                {
-                    let root = p["session_id"].text();
-                    let parent = source["subagent"]["thread_spawn"]["parent_thread_id"].text();
-                    log.parent = Some(
-                        if !root.is_empty() && root != log.id {
-                            root
-                        } else {
-                            parent
-                        }
-                        .to_owned(),
-                    );
+                if let Some(parent) = codex_parent(p, &log.id) {
+                    self.own_from = p["subagent_history_start_ordinal"].number().unwrap_or(0);
+                    log.parent = Some(parent.to_owned());
                 }
                 update_model(log, p["model"].text());
             }
@@ -364,8 +386,10 @@ impl Calls {
             claude: Claude::default(),
         }
     }
-    pub(crate) fn row(&mut self, row: &Value<'_>, at: i64) {
+    /// False for inherited rows, which must not contribute tool counts either.
+    pub(crate) fn row(&mut self, row: &Value<'_>, at: i64) -> bool {
         match self.log.connection.provider() {
+            Provider::Codex if self.codex.inherited(&self.log, row) => return false,
             Provider::Codex => self.codex.event(&mut self.log, row, at, 0),
             Provider::Claude => self.claude.event(&mut self.log, row, at),
             Provider::Acp(crate::connection::Profile::Antigravity) => {
@@ -378,6 +402,7 @@ impl Calls {
             }
             Provider::Acp(_) => {}
         }
+        true
     }
     /// A call can stand there more than once with the same key. The last one is right.
     pub(crate) fn all(&self) -> &[Call] {
@@ -474,6 +499,9 @@ pub fn read(
             log.skipped += 1;
             return;
         };
+        if provider == Provider::Codex && cx.inherited(&log, &row) {
+            return;
+        }
         let stamp = time::parse(row["timestamp"].text());
         if let Some(t) = stamp {
             log.last = log.last.max(t);
@@ -554,4 +582,46 @@ pub fn read(
         ));
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calls(rows: &str) -> Calls {
+        let mut calls = Calls::new(Provider::Codex, "", true);
+        for line in rows.lines() {
+            calls.row(&json::parse(line.as_bytes()).unwrap(), 1);
+        }
+        calls
+    }
+
+    #[test]
+    fn child_counts_only_its_own_legacy_snapshots() {
+        let child = calls(
+            r#"{"type":"session_meta","payload":{"id":"child","thread_source":"subagent","subagent_history_start_ordinal":4,"model":"helper"}}
+{"ordinal":1,"type":"turn_context","payload":{"model":"parent","cwd":"/parent"}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"user_message","message":"parent question"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":900}}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":23}}}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":23}}}}
+{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":31}}}}"#,
+        );
+        assert_eq!(child.all().len(), 2);
+        assert_eq!(child.all()[0].tokens.total, 23);
+        assert_eq!(child.all()[1].tokens.total, 8);
+        assert_eq!(child.all()[0].model, "helper");
+        assert!(child.log.title.is_empty() && child.log.cwd.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn an_explicit_child_usage_record_does_not_need_an_ordinal() {
+        let child = calls(
+            r#"{"type":"session_meta","payload":{"id":"child","source":{"subagent":{}},"subagent_history_start_ordinal":5}}
+{"type":"token_usage_record","payload":{"thread_id":"parent","usage":{"total_tokens":500}}}
+{"type":"token_usage_record","payload":{"thread_id":"child","usage":{"total_tokens":15}}}"#,
+        );
+        assert_eq!(child.all().len(), 1);
+        assert_eq!(child.all()[0].tokens.total, 15);
+    }
 }

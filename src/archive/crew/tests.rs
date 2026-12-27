@@ -66,6 +66,20 @@ fn row(title: &str, status: Status) -> (String, Status) {
 use Status::*;
 
 #[test]
+fn complete_usage_replaces_partial_message() {
+    let mut m = Member::new(PathBuf::new(), 0, 1);
+    for line in [
+        r#"{"message":{"id":"a","usage":{"input_tokens":10}}}"#,
+        r#"{"message":{"id":"b","usage":{"input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3}}}"#,
+        r#"{"message":{"id":"a","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":2}}}"#,
+    ] {
+        m.usage(&json::parse(line.as_bytes()).unwrap());
+    }
+    assert_eq!(m.agent.tokens, Some(22));
+    assert_eq!(m.agent.breakdown.unwrap().read, 5);
+}
+
+#[test]
 fn claude_subagent_total_counts_each_call_once_including_cache() {
     let mut member = Member::new(PathBuf::new(), 0, 1);
     for line in [
@@ -316,3 +330,5 @@ fn other_files_and_other_assistants_have_no_agents() {
     disk.agent("a1", 10, &about("Ortak’ın kendi işi"));
     assert!(matches!(behind.read().unwrap(), Look::Same) && behind.crew().is_none());
 }
+
+mod codex;

@@ -92,6 +92,53 @@ fn page(t: &Tab, rows: Vec<Message>) -> Box<History> {
 }
 
 #[test]
+fn an_unanswered_archive_tail_has_a_hint_only_while_idle() {
+    let mut a = app();
+    let t = a.tab();
+    t.chat.id = Some("saved".into());
+    t.loading = true;
+    t.history_gen = 1;
+    let rows = page(t, vec![message(true, "Devam", None)]);
+    let loaded = Msg::Loaded(t.id, t.history_gen, Ok(rows));
+    let _ = a.update(loaded);
+    let mut window = Window::new();
+    let mut hint = |a: &App| window.texts(a).iter().any(|s| s == super::NO_REPLY);
+    assert!(hint(&a));
+    assert_eq!(a.current().docs.len(), 1);
+    a.tab().loading = true;
+    assert!(!hint(&a));
+    a.tab().loading = false;
+    a.tab().busy = true;
+    assert!(!hint(&a));
+    a.tab().busy = false;
+    a.tab().followups.queue.add("Sıradaki".into(), 1).unwrap();
+    assert!(!hint(&a));
+    a.tab().followups = Default::default();
+    add(a.tab(), &[(false, "Yanıt")]);
+    assert!(!hint(&a));
+}
+
+#[test]
+fn remote_history_waits_for_the_host_before_reporting_a_missing_reply() {
+    let mut a = app();
+    let t = a.tab();
+    add(t, &[(true, "Devam")]);
+    t.ssh = Some(Default::default());
+    assert!(!t.missing_reply());
+    let s = t.ssh.as_mut().unwrap();
+    s.key = 1;
+    s.starting = true;
+    assert!(!t.missing_reply());
+    t.ssh.as_mut().unwrap().starting = false;
+    assert!(t.missing_reply());
+    t.ssh.as_mut().unwrap().terminal = "terminal".into();
+    assert!(!t.missing_reply());
+    t.ssh.as_mut().unwrap().terminal.clear();
+    t.ssh.as_mut().unwrap().lost = true;
+    assert!(!t.missing_reply());
+}
+
+#[test]
 fn answers_of_one_archive_turn_sit_closer_and_share_one_footer() {
     let mut a = app();
     let t = a.tab();

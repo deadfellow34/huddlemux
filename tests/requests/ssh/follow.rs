@@ -90,6 +90,45 @@ fn nothing() -> News {
 }
 
 #[test]
+fn reopening_a_read_only_codex_chat_reports_an_abort_before_any_output() {
+    let f = Fixture::new(LINES);
+    let folder = f.0.join(".codex/sessions");
+    fs::create_dir_all(&folder).unwrap();
+    let cwd = quote(&f.0.join("proje").display().to_string());
+    let log = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"0198ab77-abcd-4d00-9876-123456789012","cwd":{cwd},"source":"cli"}}}}
+{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"a"}}}}
+{{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"a","item":{{"type":"UserMessage","content":[{{"type":"text","text":"devam"}}]}}}}}}
+{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"a","reason":"interrupted"}}}}
+"#
+    );
+    fs::write(folder.join("rollout-a.jsonl"), log).unwrap();
+    let mut client = Client::open(&f, HELLO);
+    client.call("grant", r#","write":false"#, ok);
+    client.finds();
+    let read = r#","revision":0,"before":"","steps":"names""#;
+    let stamp = client.call("read", read, |v| {
+        ok(v);
+        let rows = v["data"]["entries"].items();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0]["user"].yes());
+        assert_eq!(rows[0]["text"].text(), "devam");
+        assert!(rows[1]["stopped"].yes() && !rows[1]["text"].exists());
+        v["data"]["stamp"].text().to_owned()
+    });
+    let old = stamp.strip_prefix("c2:").unwrap();
+    for (sent, unchanged) in [(old, false), (stamp.as_str(), true)] {
+        client.call("read", &format!(r#"{read},"stamp":{}"#, quote(sent)), |v| {
+            ok(v);
+            assert_eq!(v["data"]["unchanged"].yes(), unchanged);
+            if !unchanged {
+                assert!(v["data"]["entries"].items()[1]["stopped"].yes());
+            }
+        });
+    }
+}
+
+#[test]
 fn a_window_sees_what_a_terminal_there_does() {
     let f = Fixture::new(LINES);
     let log = Terminal::new(&f);
@@ -559,4 +598,61 @@ fn a_window_reads_what_a_sub_agent_there_did() {
             .collect::<Vec<_>>()
     });
     assert_eq!(whole[1], "t1 Çalışıyor: cat gizli.txt --token=abc|");
+}
+
+#[test]
+fn a_read_only_window_follows_codex_children_and_opens_their_details_by_number() {
+    let f = Fixture::new(LINES);
+    let folder = f.0.join(".codex/sessions/2026/01/01");
+    fs::create_dir_all(&folder).unwrap();
+    let cwd = quote(&f.0.join("proje").display().to_string());
+    let parent = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"root","cwd":{cwd},"source":"cli"}}}}
+{{"type":"event_msg","payload":{{"type":"task_started"}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"dene"}}}}
+"#
+    );
+    fs::write(folder.join("rollout-root.jsonl"), parent).unwrap();
+    let mut client = Client::open(&f, HELLO);
+    client.call("grant", r#","write":false"#, ok);
+    client.finds();
+    client.reads(r#","follow":true"#);
+    assert_eq!(client.follows("").1, "runs");
+
+    let child = folder.join("rollout-child.jsonl");
+    let log = r#"{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","agent_nickname":"Kargo paketi"}}}}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Kargoya bak"}}
+{"type":"token_usage_record","payload":{"thread_id":"child","usage":{"total_tokens":130}}}
+"#;
+    fs::write(&child, log).unwrap();
+    fs::write(
+        folder.join("rollout-other.jsonl"),
+        log.replace("root", "elsewhere").replace("child", "other"),
+    )
+    .unwrap();
+    client.call("follow", r#","revision":0"#, |v| {
+        ok(v);
+        let rows = v["data"]["agents"].items();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["number"].number::<u64>(), Some(1));
+        assert_eq!(rows[0]["tokens"].number::<u64>(), Some(130));
+        assert!(!v.encode().contains("Kargoya bak"));
+        assert!(!v.encode().contains("child"));
+    });
+    assert_eq!(client.follows(""), nothing());
+    assert_eq!(
+        aide(&mut client, r#","agent":1,"first":true"#),
+        (vec!["soru Kargoya bak".into()], true)
+    );
+    let mut file = fs::OpenOptions::new().append(true).open(child).unwrap();
+    writeln!(
+        file,
+        r#"{{"type":"event_msg","payload":{{"type":"turn_complete"}}}}"#
+    )
+    .unwrap();
+    assert_eq!(
+        client.follows("").2,
+        Some(vec!["Kargo paketi: Tamamlandı".into()])
+    );
 }

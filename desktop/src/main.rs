@@ -215,6 +215,7 @@ fn main() -> iced::Result {
         _ => keep::find(prefs.resume),
     };
     let (size, maximized) = kept.window(prefs.zoomed());
+    let minimum_size = preferences::minimum_size(prefs.zoomed());
     #[cfg(feature = "visual-test")]
     let size = visual::size(size);
     // Pictures say the same on every computer.
@@ -239,7 +240,7 @@ fn main() -> iced::Result {
             maximized: maximized && !cfg!(windows),
             visible: !cfg!(windows),
             exit_on_close_request: false,
-            min_size: Some(titlebar::least(preferences::LEAST)),
+            min_size: Some(minimum_size),
             decorations: !titlebar::wanted(),
             // The shadow and the corners that a window of the system has.
             #[cfg(windows)]

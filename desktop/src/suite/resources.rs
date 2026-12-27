@@ -55,7 +55,10 @@ impl Report {
             load: cut(value["load"].as_str().unwrap_or(""), 24),
             ram: value["ram_pct"].as_u64().filter(|n| *n <= 100),
             disk: value["disk_free_gb"].as_u64(),
-            total: rows.iter().map(|p| p.kib).sum(),
+            total: value["total_rss_kib"]
+                .as_u64()
+                .unwrap_or_default()
+                .max(rows.iter().map(|p| p.kib).sum()),
             rows,
         }
     }
@@ -118,11 +121,26 @@ pub(crate) fn profiles<'a>(selected: u8, c: Ink) -> El<'a> {
             (BALANCED, "Dengeli"),
             (PERFORMANCE, "Performans"),
             (AUTO, "Otomatik"),
+            (1, "1 dk"),
+            (5, "5 dk"),
+            (10, "10 dk"),
+            (0, "Kapalı"),
         ]
         .map(|(id, label)| (label, selected == id, Set::IdleMinutes(id).into())),
         c,
     )
 }
+pub(crate) fn profile_hint(mode: u8) -> String {
+    match mode {
+        0 => "Boştaki asistanlar otomatik kapanmaz.".into(),
+        ECONOMY => "Boştaki yerel asistan 30 saniye sonra kapanır.".into(),
+        BALANCED => "Boştaki yerel asistan 2 dakika, sık kullanılıyorsa 5 dakika sonra kapanır.".into(),
+        PERFORMANCE => "Boştaki yerel asistan 10 dakika, sık kullanılıyorsa 30 dakika sonra kapanır.".into(),
+        AUTO => "RAM %85 ve üstünde 30 sn, %65 altında 5–15 dk, diğer durumlarda 2–5 dk. Sık kullanılan asistan daha uzun açık kalır.".into(),
+        n => format!("Boştaki yerel asistan {n} dakika sonra kapanır."),
+    }
+}
+
 fn delay(mode: u8, frequent: bool, ram: Option<u8>) -> Duration {
     let seconds = match mode {
         ECONOMY => 30,
@@ -473,21 +491,10 @@ impl App {
             "Yalnızca Huddlemux ve alt süreçleri. CPU tek çekirdeğe göre ölçülür.",
             c.muted,
         ));
-        let intervals =
-            [(1, "1 dk"), (5, "5 dk"), (10, "10 dk"), (0, "Kapalı")].map(|(n, label)| {
-                (
-                    label,
-                    self.prefs.idle_minutes == n,
-                    Set::IdleMinutes(n).into(),
-                )
-            });
-        let hint = "Tasarruf 30 sn, Dengeli 2–5 dk, Performans 10–30 dk. Otomatik, RAM kullanımına göre ayarlar.";
         let settings = column![
             kit::heading("Yerel kaynak profili", c),
             profiles(self.prefs.idle_minutes, c),
-            small(hint, c.muted),
-            kit::heading("Sabit süre", c),
-            kit::pills(intervals, c)
+            small(profile_hint(self.prefs.idle_minutes), c.muted)
         ]
         .spacing(8);
         body = body.push(
@@ -518,6 +525,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn total_includes_rows_outside_the_preview() {
+        let rows = vec![json!({"rss":1}); 256];
+        let report = Report::read(json!({"processes":rows,"total_rss_kib":400}));
+        assert_eq!(report.total, 400);
+    }
     #[test]
     fn a_report_is_ranked_once_and_only_the_latest_snapshot_is_shown() {
         let mut app = App::new().0;
@@ -572,6 +585,9 @@ mod tests {
         assert_eq!(delay(BALANCED, false, None).as_secs(), 120);
         assert_eq!(delay(PERFORMANCE, true, None).as_secs(), 1800);
         assert_eq!(delay(5, true, Some(99)).as_secs(), 300);
+        assert!(profile_hint(5).contains("5 dakika"));
+        assert!(profile_hint(AUTO).contains("30 sn"));
+        assert!(!profile_hint(0).contains("dakika"));
     }
 }
 

@@ -148,6 +148,91 @@ fn subagent_limit_follows_the_local_or_ssh_chat() {
 }
 
 #[test]
+fn the_subagent_menu_overrides_only_this_chat_and_applies_on_the_next_send() {
+    use std::num::NonZeroU8;
+    for connection in crate::platform::limits::SUPPORTED {
+        let mut a = app();
+        a.tab().chat.connection = connection;
+        a.prefs
+            .agent_limits
+            .set(connection, false, NonZeroU8::new(3));
+        let id = a.current().id;
+        let asked = running(&mut a);
+        let _ = a.update(Msg::Menu(Menu::AgentLimit));
+        let rows = a.picker().unwrap();
+        assert_eq!(rows.len(), 7);
+        assert!(rows[0].on && rows[0].hint.contains('3'));
+        let _ = a.update(rows[5].msg.clone());
+        assert_eq!(a.agent_limit(), NonZeroU8::new(20));
+        assert_eq!(a.current().chat.subagent_limit, None);
+        answer(&mut a);
+        write(&mut a, "Devam");
+        let _ = a.update(Msg::Send);
+        assert_eq!(
+            asked.try_recv().unwrap().chat.subagent_limit,
+            NonZeroU8::new(20)
+        );
+        let _ = a.update(Msg::New(connection));
+        assert_eq!(a.agent_limit(), NonZeroU8::new(3));
+        let _ = a.update(Msg::Focus(id));
+        assert_eq!(a.agent_limit(), NonZeroU8::new(20));
+        let _ = a.update(Msg::AgentLimit(None));
+        assert_eq!(a.agent_limit(), NonZeroU8::new(3));
+    }
+}
+
+#[test]
+fn the_limit_menu_takes_a_custom_number_without_editing_the_draft() {
+    use iced::keyboard::key::Named;
+    let mut a = app();
+    a.left = false;
+    write(&mut a, "Taslak");
+    let mut w = Window::new();
+    w.settle_on(&mut a, "Alt ajanlar");
+    assert_eq!(a.menu, Some(Menu::AgentLimit));
+    for msg in w.clicked(&a, "Özel sayı") {
+        let task = a.update(msg);
+        let _ = w.carry(&a, task);
+    }
+    for digit in ["4", "2"] {
+        for msg in w.press(&a, digit, Modifiers::empty()) {
+            let _ = a.update(msg);
+        }
+    }
+    for msg in w.key(&a, Named::Enter, Modifiers::empty()) {
+        let _ = a.update(msg);
+    }
+    assert_eq!(a.menu, None);
+    assert_eq!(a.agent_limit().map(|n| n.get()), Some(42));
+    assert_eq!(a.current().draft.text(), "Taslak");
+}
+
+#[test]
+fn a_custom_subagent_limit_is_checked_and_sent_over_ssh() {
+    let mut a = app();
+    a.ssh_saved();
+    a.far("Ofis", "/srv/proje".into());
+    let requests = a.far_hears();
+    let _ = a.update(Msg::Menu(Menu::AgentLimit));
+    let custom = a.picker().unwrap().pop().unwrap();
+    let _ = a.update(custom.msg);
+    for bad in ["", "x", "0", "256"] {
+        let _ = a.update(Msg::LimitInput(bad.to_owned()));
+        assert!(a.chosen().is_none());
+    }
+    let _ = a.update(Msg::LimitInput("37".into()));
+    let _ = a.update(a.chosen().unwrap());
+    assert_eq!(a.limit_label(), "Alt ajanlar · 37");
+    a.tab().draft = text_editor::Content::with_text("Derle");
+    let _ = crate::testing::answers(a.update(Msg::Send));
+    let all = requests.lock().unwrap();
+    assert!(
+        all.iter()
+            .any(|r| r["op"] == "send" && r["subagent_limit"] == 37)
+    );
+}
+
+#[test]
 fn enter_during_a_turn_queues_the_message() {
     let mut a = app();
     let asked = running(&mut a);
@@ -494,4 +579,16 @@ fn requesting_effort_over_ssh_uses_the_remote_folder_only() {
     assert_eq!(requests[0]["provider"], "agy");
     assert_eq!(requests[1]["op"], "load");
     assert_eq!(requests[1]["key"], 7);
+}
+
+#[test]
+fn utf8_budget_counts_bytes_without_attachments() {
+    let mut a = app();
+    let words = "ş".repeat(super::MOST / 2);
+    a.tab().draft = text_editor::Content::with_text(&words);
+    assert_eq!(a.draft_size().0, super::MOST);
+    assert!(a.writes());
+    a.tab().draft = text_editor::Content::with_text(&format!("{words}ü"));
+    assert_eq!(a.draft_size().0, super::MOST + 2);
+    assert!(!a.writes());
 }

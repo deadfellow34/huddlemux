@@ -331,6 +331,8 @@ pub(super) mod tests {
             provider: Provider::Codex,
             cwd: "/".into(),
             turn: 4,
+            requested_window: None,
+            subagent_limit: None,
             effort: None,
             model: None,
             plan: Default::default(),

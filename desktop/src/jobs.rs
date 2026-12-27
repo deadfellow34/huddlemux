@@ -43,6 +43,14 @@ impl App {
         self.begins_configured((dir, far), conn, text, None, None)
     }
 
+    pub(crate) fn check_job_budget(&self) -> Result<(), String> {
+        let cap = self.prefs.cap;
+        if cap.stop && cap.day > 0 && self.spent_today() >= cap.day.into() {
+            return Err("Bugünkü harcama sınırı doldu.".into());
+        }
+        Ok(())
+    }
+
     /// Apply any explicit step settings to the new tab before the first message.
     pub(crate) fn begins_configured(
         &mut self,
@@ -59,10 +67,7 @@ impl App {
         if far.is_none() && !dir.is_dir() {
             return Err("Klasör yerinde yok.".into());
         }
-        let cap = self.prefs.cap;
-        if cap.stop && cap.day > 0 && self.spent_today() >= cap.day.into() {
-            return Err("Bugünkü harcama sınırı doldu.".into());
-        }
+        self.check_job_budget()?;
         match far {
             Some(space) => drop(self.far_chat(space, conn)),
             None => {

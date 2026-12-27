@@ -375,3 +375,14 @@ fn short_windows_keep_all_short_prompts_and_literal_folder_names() {
     a.tab().chat.cwd = project("Sunucu");
     assert!(w.spot(&a, "Sunucu").is_some());
 }
+
+#[test]
+fn setup_from_first_chat_preserves_unsent_draft() {
+    let mut a = app();
+    a.tab().draft = Content::with_text("taslak");
+    let (_, open) = a.assistant_setup().unwrap();
+    let _ = a.update(open);
+    assert_eq!(a.diagnostics.detail, Some(Connection::Claude));
+    assert_eq!(a.current().draft.text(), "taslak");
+    assert!(a.current().docs.is_empty() && !a.current().busy);
+}

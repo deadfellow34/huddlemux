@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// The two sides of a running turn: what the client asks and what the agent sees.
-fn turn(provider: Provider, asks: bool) -> (Slot, Output) {
+pub(super) fn turn(provider: Provider, asks: bool) -> (Slot, Output) {
     let mut slot = Slot::new(Chat::new(provider, None).unwrap());
     slot.progress = Arc::new(Mutex::new(State {
         active: true,

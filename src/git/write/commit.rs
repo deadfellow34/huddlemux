@@ -15,6 +15,7 @@ use last::Last;
 pub use parts::{Part, stamp};
 
 const MESSAGE: usize = 64 * 1024;
+const HOOKS: &str = "Git kancaları incelenen içeriği değiştirebilir. Otomatik commit durduruldu. Kancalarla devam etmek için incelemeyi kapatıp elle commit et.";
 const CHANGED: &str = "Dosyalar ya da dal bu arada değişti. Listeyi yenile, sonra tekrar dene.";
 const CANCELLED: &str = "Commit iptal edildi. Dal ve hazırlık alanı eskisi gibi.";
 const FOREIGN: &str =
@@ -150,6 +151,46 @@ impl Commit {
         self.message.lines().next().unwrap_or_default()
     }
 
+    /// Use the same temporary index and partial patches that a commit would use.
+    pub fn review(&self) -> Result<(String, bool)> {
+        self.check_review_hooks()?;
+        let temp = Temp::new()?;
+        let cancel = AtomicBool::new(false);
+        let mut report = |_| ();
+        let job = Job::new(&mut report, &cancel, WRITING);
+        let base = base(&self.place.root, &self.oid)?;
+        let index = Index::build(&self.place, base, &self.files, &self.parted(), &temp, &job)?;
+        self.review_index(&index)
+    }
+
+    fn review_index(&self, index: &Index<'_>) -> Result<(String, bool)> {
+        let mut cmd = run::local(&self.place.root);
+        cmd.env("GIT_INDEX_FILE", index.path()).args([
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--full-index",
+            "--no-renames",
+            "--unified=3",
+            &base(&self.place.root, self.parent())?,
+            "--",
+        ]);
+        let answer = run::gather(&mut cmd, vec![])?;
+        if answer.code != Some(0) {
+            return Err(run::explain(&answer.err));
+        }
+        let limit = 64 * 1024;
+        let bytes = &answer.out[..answer.out.len().min(limit)];
+        let text = String::from_utf8_lossy(bytes);
+        let partial = answer.cut
+            || answer.out.len() > limit
+            || std::str::from_utf8(bytes).is_err()
+            || text.lines().any(|l| l.starts_with("Binary files "));
+        Ok((text.into_owned(), partial))
+    }
+
     /// Blocks until the hooks are done. Without a commit, index and branch are as before.
     /// Meanwhile nobody else can stage or commit, just as with `git commit --only`.
     pub fn run(
@@ -157,10 +198,86 @@ impl Commit {
         report: &mut dyn FnMut(Step),
         cancel: &AtomicBool,
     ) -> std::result::Result<Done, Failure> {
+        self.run_reviewed(None, report, cancel)
+    }
+
+    /// Git resolves core.hooksPath (including relative paths and linked
+    /// worktrees). Refuse ambiguous metadata as well as executable hooks.
+    fn check_review_hooks(&self) -> Result<()> {
+        let root = &self.place.root;
+        let sample = run::text(root, &["rev-parse", "--git-path", "hooks/pre-commit"])?;
+        let dir = root.join(sample);
+        let dir = dir.parent().ok_or(HOOKS)?;
+        let names = [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-index-change",
+            "reference-transaction",
+            "post-commit",
+            "post-rewrite",
+        ];
+        // Git also supports hooks registered as configuration events.
+        let events = run::maybe(root, &["config", "--get-regexp", r"^hook\..*\.event$"])?;
+        if events.is_some_and(|s| {
+            s.lines().any(|line| {
+                line.split_whitespace()
+                    .last()
+                    .is_some_and(|event| names.contains(&event))
+            })
+        }) {
+            return Err(HOOKS.into());
+        }
+        for name in names {
+            let path = dir.join(name);
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    #[cfg(windows)]
+                    if path.with_extension("exe").try_exists().map_err(|_| HOOKS)? {
+                        return Err(HOOKS.into());
+                    }
+                    continue;
+                }
+                Err(_) => return Err(HOOKS.into()),
+            };
+            #[cfg(unix)]
+            if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
+                continue;
+            }
+            if meta.is_file() {
+                return Err(HOOKS.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_reviewed(
+        self,
+        reviewed: Option<&str>,
+        report: &mut dyn FnMut(Step),
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Done, Failure> {
         let mut job = Job::new(report, cancel, WRITING);
         job.say(Phase::Prepare);
+        if reviewed.is_some() {
+            self.check_review_hooks()?;
+        }
         let temp = Temp::new()?;
         let mut index = self.collect(&temp, &job)?;
+        if let Some(expected) = reviewed {
+            let (actual, partial) = self.review_index(&index)?;
+            if partial || actual.is_empty() || actual != expected {
+                return Err(CHANGED.to_owned().into());
+            }
+            self.check_review_hooks()?;
+            return self.write_index(&mut index, &temp, &mut job, true);
+        }
         self.write(&mut index, &temp, &mut job)
     }
     fn write(
@@ -169,11 +286,26 @@ impl Commit {
         temp: &Temp,
         job: &mut Job<'_>,
     ) -> std::result::Result<Done, Failure> {
+        self.write_index(index, temp, job, false)
+    }
+    fn write_index(
+        &self,
+        index: &mut Index<'_>,
+        temp: &Temp,
+        job: &mut Job<'_>,
+        reviewed: bool,
+    ) -> std::result::Result<Done, Failure> {
         let text = temp.file("message");
         fs::write(&text, &self.message)
             .map_err(|e| format!("Mesaj yazılamadı. Diskte yer olduğunu kontrol et. {e}"))?;
         self.branch_off()?;
         let mut git = run::user(&self.place.root);
+        if reviewed {
+            // Pin the checked absence of hooks against late filesystem changes.
+            let mut hooks = std::ffi::OsString::from("core.hooksPath=");
+            hooks.push(temp.file("empty-hooks"));
+            git.arg("-c").arg(hooks);
+        }
         git.env("GIT_INDEX_FILE", index.path())
             // Git's own cleanup would take this index for the real one and delete what is
             // staged only there. The next fetch or pull does it instead.

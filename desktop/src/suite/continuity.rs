@@ -6,7 +6,8 @@ use super::{
 use crate::{pictures, ssh};
 use huddlemux_core::{
     chat::Chat,
-    json as wire, picture,
+    json as wire,
+    picture::{self, Picture},
     remote::bridge::{continuity, files},
     system, time,
 };
@@ -27,11 +28,83 @@ const FAILED: &str = "Çalışma alanı okunamadı.";
 pub struct State {
     project: String,
     photos: bool,
+    choices: Vec<Choice>,
+    report: Vec<Outcome>,
     pending: bool,
     epoch: u64,
     versions: Value,
     remove: String,
     error: String,
+}
+struct Choice {
+    id: u64,
+    edit: bool,
+    title: String,
+    selected: bool,
+    bytes: usize,
+    images: Vec<(Picture, usize, bool)>,
+}
+impl Choice {
+    fn new(tab: &Tab, edit: bool) -> Self {
+        let (mut data, pictures) = capture(tab, edit, true);
+        data["images"] = json!([]);
+        let images = pictures
+            .into_iter()
+            .map(|picture| {
+                let bytes = picture
+                    .path
+                    .metadata()
+                    .ok()
+                    .map_or(continuity::LIMIT + 1, |m| {
+                        (m.len() as usize)
+                            .div_ceil(3)
+                            .saturating_mul(4)
+                            .saturating_add(2)
+                    });
+                (picture, bytes, false)
+            })
+            .collect();
+        Self {
+            id: tab.id,
+            edit,
+            title: tab.title.clone(),
+            selected: true,
+            bytes: data.to_string().len(),
+            images,
+        }
+    }
+    fn selected_entry(&self, tab: &Tab) -> Result<(Value, Vec<Picture>), String> {
+        let (data, current) = capture(tab, self.edit, true);
+        let mut selected = Vec::new();
+        for (i, (picture, _, on)) in self.images.iter().enumerate() {
+            if !on {
+                continue;
+            }
+            if picture.selection().is_none() || current.get(i) != Some(picture) {
+                return Err(FAILED.into());
+            }
+            picture.verify_selection(&picture.path.metadata().map_err(|e| e.to_string())?)?;
+            selected.push(picture.clone());
+        }
+        Ok((data, selected))
+    }
+    fn size(&self) -> usize {
+        let mut count = 0usize;
+        let mut size = self.bytes;
+        for (_, bytes, selected) in &self.images {
+            if *selected {
+                size = size.saturating_add(*bytes).saturating_add(count.min(1));
+                count += 1;
+            }
+        }
+        size
+    }
+}
+struct Outcome {
+    name: String,
+    status: &'static str,
+    recovery: String,
+    opened: bool,
 }
 type ImageSet = Vec<Vec<u8>>;
 type WorkspaceResult = Result<(Value, Vec<ImageSet>), String>;
@@ -39,6 +112,8 @@ type WorkspaceResult = Result<(Value, Vec<ImageSet>), String>;
 pub enum Action {
     Open,
     Photos,
+    Select(usize, Option<usize>),
+    Recover(usize),
     Save,
     Load(String, bool),
     Remove(String),
@@ -47,17 +122,28 @@ pub enum Action {
 fn msg(a: Action) -> Msg {
     Act::Continuity(a).into()
 }
-fn capture(t: &Tab, editing: bool, photos: bool) -> (Value, Vec<PathBuf>) {
+fn capture(t: &Tab, editing: bool, photos: bool) -> (Value, Vec<Picture>) {
     let (text, shots) = if let Some((_, edit)) = t.followups.editing.as_ref().filter(|_| editing) {
         (edit, &t.followups.edit_pictures)
     } else {
         (&t.draft, &t.pictures)
     };
     let pos = text.cursor().position;
-    let paths = if photos {
-        pictures::paths(shots)
-            .into_iter()
-            .filter(|p| pictures::named(p))
+    let images = if photos {
+        shots
+            .iter()
+            .filter(|shot| pictures::named(&shot.file.path))
+            .map(|shot| {
+                let file = &shot.file;
+                // Older drafts can lack a stamp. Pin them at the first preview.
+                if file.selection().is_none()
+                    && let Ok(meta) = file.path.metadata()
+                    && meta.is_file()
+                {
+                    return Picture::document(file.path.clone(), &meta);
+                }
+                file.clone()
+            })
             .collect()
     } else {
         vec![]
@@ -66,23 +152,29 @@ fn capture(t: &Tab, editing: bool, photos: bool) -> (Value, Vec<PathBuf>) {
         json!({"provider":t.chat.connection.provider().bin(),"api":t.chat.connection.api(),"session":t.chat.id,"text":text.text(),
             "line":pos.line,"column":pos.column,"scroll":t.scroll,"follow":t.follow,
             "edit":editing,"running":t.busy,"pending":!t.pending.is_empty()}),
-        paths,
+        images,
     )
 }
-fn pack(entries: Vec<(Value, Vec<PathBuf>)>) -> Result<Value, String> {
+fn pack(entries: Vec<(Value, Vec<Picture>)>) -> Result<Value, String> {
     if entries.len() > 24 {
         return Err(LIMIT.into());
     }
     let mut budget = continuity::LIMIT;
     let mut tabs = Vec::new();
-    for (mut tab, paths) in entries {
+    for (mut tab, pictures) in entries {
         let mut images = Vec::new();
-        for path in paths {
+        for picture in pictures {
             let mut data = Vec::new();
-            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-            file.take(budget as u64 + 1)
+            if picture.selection().is_none() || !picture.path.is_file() {
+                return Err(FAILED.into());
+            }
+            let file = fs::File::open(&picture.path).map_err(|e| e.to_string())?;
+            picture.verify_selection(&file.metadata().map_err(|e| e.to_string())?)?;
+            (&file)
+                .take(budget as u64 + 1)
                 .read_to_end(&mut data)
                 .map_err(|e| e.to_string())?;
+            picture.verify_selection(&file.metadata().map_err(|e| e.to_string())?)?;
             if data.len() > budget {
                 return Err(LIMIT.into());
             }
@@ -195,14 +287,27 @@ impl App {
                 || self
                     .ssh_link()
                     .is_some_and(|l| l.knows(continuity::FEATURE)));
-        let s = &mut self.extra.suite.continuity;
         if matches!(a, Action::Open) {
+            let dir = &self.current().chat.cwd;
+            let space = self.current().ssh.as_ref().map(|s| &s.space);
+            let mut choices = Vec::new();
+            for tab in self.tabs.iter().filter(|t| {
+                t.ssh.as_ref().map(|s| &s.space) == space && (space.is_some() || &t.chat.cwd == dir)
+            }) {
+                choices.push(Choice::new(tab, false));
+                if tab.followups.editing.is_some() {
+                    choices.push(Choice::new(tab, true));
+                }
+            }
+            let s = &mut self.extra.suite.continuity;
             *s = State {
                 project: key.clone(),
+                choices,
                 epoch: s.epoch,
                 ..Default::default()
             };
         }
+        let s = &mut self.extra.suite.continuity;
         if s.project != key {
             return Task::none();
         }
@@ -238,6 +343,29 @@ impl App {
             Action::Open => json!({"action":"list"}),
             Action::Photos => {
                 s.photos = !s.photos;
+                for tab in &mut s.choices {
+                    for image in &mut tab.images {
+                        image.2 = s.photos;
+                    }
+                }
+                return Task::none();
+            }
+            Action::Select(i, image) => {
+                if let Some(choice) = s.choices.get_mut(i) {
+                    if let Some(j) = image {
+                        if let Some(entry) = choice.images.get_mut(j) {
+                            entry.2 = !entry.2;
+                        }
+                    } else {
+                        choice.selected = !choice.selected;
+                    }
+                }
+                return Task::none();
+            }
+            Action::Recover(i) => {
+                if let Some(row) = s.report.get(i).filter(|r| !r.recovery.is_empty()) {
+                    return iced::clipboard::write(row.recovery.clone());
+                }
                 return Task::none();
             }
             Action::Save => json!({"action":"save"}),
@@ -259,32 +387,53 @@ impl App {
         s.error.clear();
         s.epoch = s.epoch.wrapping_add(1);
         let epoch = s.epoch;
-        let photos = s.photos;
-        let dir = self.current().chat.cwd.clone();
-        let space = self.current().ssh.as_ref().map(|s| &s.space);
         let mut entries = Vec::new();
         if req["action"] == "save" {
-            for tab in self
-                .tabs
-                .iter()
-                .filter(|t| {
-                    t.ssh.as_ref().map(|s| &s.space) == space
-                        && (space.is_some() || t.chat.cwd == dir)
-                })
-                .take(25)
-            {
-                entries.push(capture(tab, false, photos));
-                if tab.followups.editing.is_some() {
-                    entries.push(capture(tab, true, photos))
+            for choice in s.choices.iter().filter(|c| c.selected) {
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == choice.id && (!choice.edit || t.followups.editing.is_some()))
+                else {
+                    s.pending = false;
+                    s.error = FAILED.into();
+                    return Task::none();
+                };
+                match choice.selected_entry(tab) {
+                    Ok(entry) => entries.push(entry),
+                    Err(why) => {
+                        s.pending = false;
+                        s.error = why;
+                        return Task::none();
+                    }
                 }
             }
         }
+        let dir = self.current().chat.cwd.clone();
         let remote = self.ssh_link().map(|l| (l.pipe.clone(), l.root.clone()));
         req["op"] = json!(continuity::FEATURE);
         blocking(
             move || {
                 if req["action"] == "save" {
                     req["tabs"] = pack(entries)?;
+                    let host = std::env::var("COMPUTERNAME")
+                        .or_else(|_| std::env::var("HOSTNAME"))
+                        .ok()
+                        .or_else(|| {
+                            let out = std::process::Command::new("hostname").output().ok()?;
+                            out.status
+                                .success()
+                                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                        })
+                        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+                    req["device"] = json!(
+                        host.split('.')
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(48)
+                            .collect::<String>()
+                    );
                 }
                 let result = if let Some((pipe, root)) = remote {
                     req["project"] = json!(root);
@@ -304,14 +453,28 @@ impl App {
     fn restore_workspace(&mut self, data: Value, paths: Vec<ImageSet>, full: bool) -> Task<Msg> {
         let dir = self.current().chat.cwd.clone();
         let space = self.current().ssh.as_ref().map(|s| s.space.clone());
+        let mut report = Vec::new();
         let mut jobs = vec![self.update(extra::Act::Leave.into())];
         for (item, photos) in data["tabs"].as_array().into_iter().flatten().zip(paths) {
+            let draft = item["text"].as_str().unwrap_or("");
+            report.push(Outcome {
+                name: format!(
+                    "{} · {}",
+                    report.len() + 1,
+                    item["provider"].as_str().unwrap_or("?")
+                ),
+                status: "Atlandı · desteklenmeyen sağlayıcı",
+                recovery: if full { draft.into() } else { String::new() },
+                opened: false,
+            });
+            let row = report.last_mut().unwrap();
             let Some(bin) = item["provider"].as_str() else {
                 continue;
             };
             let Some(conn) = ssh::provider(bin) else {
                 continue;
             };
+            row.status = "Atlandı · API kullanılamıyor";
             let conn = if item["api"] == true {
                 if space.is_some() {
                     continue;
@@ -326,7 +489,7 @@ impl App {
                 conn
             };
             let session = item["session"].as_str().filter(|s| !s.is_empty());
-            let draft = item["text"].as_str().unwrap_or("");
+            row.status = "Atlandı · oturum bulunamadı";
             let has = full && (!draft.is_empty() || !photos.is_empty());
             let mut found = None;
             if let Some(session) = session {
@@ -366,6 +529,8 @@ impl App {
                     || existing.is_none_or(|t| {
                         !t.draft.is_empty() || t.laden() || t.busy || t.followups.editing.is_some()
                     }));
+            let existing_missing = existing.is_none();
+            row.status = "Atlandı · sekme açılamadı";
             let id = if copy {
                 if let Some(host) = &space {
                     self.far_chat(host, conn)
@@ -386,6 +551,17 @@ impl App {
             let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
                 continue;
             };
+            row.opened = true;
+            row.recovery.clear();
+            row.status = if copy && item["edit"] == true {
+                "Kopyalandı · düzenlenen mesaj"
+            } else if copy && existing_missing {
+                "Kopyalandı · oturum bulunamadı"
+            } else if copy {
+                "Kopyalandı · mevcut taslak veya görev korundu"
+            } else {
+                "Açıldı"
+            };
             if has {
                 if copy {
                     t.title = "Taslak kopyası".into()
@@ -404,7 +580,10 @@ impl App {
                         .and_then(|dir| keep_images(&dir.join("workspace-images"), photos))
                     {
                         Ok(paths) => t.pictures = pictures::kept(paths),
-                        Err(why) => t.error = why,
+                        Err(why) => {
+                            t.error = why;
+                            row.status = "Açıldı · görsel kaydedilemedi";
+                        }
                     }
                 }
             }
@@ -414,6 +593,8 @@ impl App {
             }
             jobs.push(self.update(Msg::Focus(id)));
         }
+        self.extra.suite.continuity.report = report;
+        self.extra.card = Some(extra::Card::Suite(super::DialogKind::Continuity));
         Task::batch(jobs)
     }
     pub(super) fn continuity_card(&self, c: Ink) -> El<'_> {
@@ -424,12 +605,121 @@ impl App {
             small("Bu projedeki sekmeleri ve taslakları proje bilgisayarında saklar. Yazma izni olan cihazlar okuyabilir. Her kayıt ayrı tutulur.",c.fg),
             small("Çakışmalar ve düzenlenen sıra mesajları ayrı taslak olur. Hiçbir mesaj gönderilmez.",c.muted),
             small(LIMIT,c.muted),
-            row![press_small(if s.photos{"✓ Görseller dahil"}else{"Görselleri dahil et"},Look::Outline,send(Action::Photos)),press_small("Yeni kayıt",Look::Primary,send(Action::Save))].spacing(8),
+
             s.pending.then(||small("Bekleniyor…",c.muted)),
             (!s.error.is_empty()).then(||small(&s.error,c.red))
         ].spacing(8);
+        if !s.report.is_empty() {
+            let opened = s.report.iter().filter(|r| r.opened).count();
+            body = body.push(small(format!("{opened}/{}", s.report.len()), c.fg));
+            for (i, result) in s.report.iter().enumerate() {
+                body = body.push(small(
+                    format!("{} · {}", result.name, crate::lang::say(result.status)),
+                    if result.opened { c.fg } else { c.gold },
+                ));
+                if !result.recovery.is_empty() {
+                    body = body.push(press_small(
+                        "Taslağı kopyala",
+                        Look::Outline,
+                        send(Action::Recover(i)),
+                    ));
+                }
+            }
+        }
+        let target = self
+            .ssh_link()
+            .map(|l| format!("SSH · {}", l.profile.id()))
+            .unwrap_or_else(|| crate::lang::say("Bu bilgisayar").into_owned());
+        let count = s.choices.iter().filter(|t| t.selected).count();
+        let used = s
+            .choices
+            .iter()
+            .filter(|t| t.selected)
+            .fold(2 + count.saturating_sub(1), |n, t| {
+                n.saturating_add(t.size())
+            });
+        let left = continuity::LIMIT as i128 - used as i128;
+        let valid = (1..=24).contains(&count) && left >= 0;
+        let label = crate::lang::say("Kalan alan");
+        body = body.push(small(
+            format!("{target} · {count}/24 · {label} {left} B"),
+            if valid { c.fg } else { c.red },
+        ));
+        body = body.push(
+            row![
+                press_small(
+                    if s.photos {
+                        "Görselleri çıkar"
+                    } else {
+                        "Görselleri dahil et"
+                    },
+                    Look::Outline,
+                    send(Action::Photos)
+                ),
+                press_small(
+                    "Yeni kayıt",
+                    Look::Primary,
+                    send(Action::Save).filter(|_| valid)
+                )
+            ]
+            .spacing(8),
+        );
+        let mark = |on: bool| if on { "✓" } else { "○" };
+        for (i, tab) in s.choices.iter().enumerate() {
+            let title: String = tab.title.chars().take(36).collect();
+            let edit = if tab.edit {
+                crate::lang::say("Düzenle")
+            } else {
+                "".into()
+            };
+            body = body.push(press_small(
+                format!(
+                    "{} {} · {title} {edit} · {} B",
+                    mark(tab.selected),
+                    i + 1,
+                    tab.size()
+                ),
+                Look::Outline,
+                send(Action::Select(i, None)),
+            ));
+            if tab.selected {
+                for (j, (picture, bytes, on)) in tab.images.iter().enumerate() {
+                    let name: String = picture.name().chars().take(36).collect();
+                    body = body.push(press_small(
+                        format!("   {} {name} · {bytes} B", mark(*on)),
+                        Look::Outline,
+                        send(Action::Select(i, Some(j))),
+                    ));
+                }
+            }
+        }
         for v in s.versions["versions"].as_array().into_iter().flatten() {
             let Some(id) = v["id"].as_str() else { continue };
+            let short = id.chars().take(8).collect::<String>();
+            if v["damaged"] == true {
+                let label = if crate::lang::english() {
+                    "Damaged record"
+                } else {
+                    "Bozuk kayıt"
+                };
+                body = body.push(
+                    row![
+                        small(format!("{label} · {short}"), c.fg),
+                        press_small(
+                            if s.remove == id {
+                                "Silmeyi onayla"
+                            } else {
+                                "Sil"
+                            },
+                            Look::Danger,
+                            send(Action::Remove(id.into()))
+                        )
+                    ]
+                    .spacing(6),
+                );
+                continue;
+            }
+            let device = v["device"].as_str().unwrap_or_default();
             let at = v["at"].as_i64().unwrap_or(0);
             body = body
                 .push(small(
@@ -446,7 +736,11 @@ impl App {
                             .map(|(k, w)| format!("{} {w}", v[*k]))
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        format!("{} · {}   {counts}", time::calendar(at), time::clock(at))
+                        format!(
+                            "{} · {} · {device} #{short}   {counts}",
+                            time::calendar(at),
+                            time::clock(at)
+                        )
                     },
                     c.fg,
                 ))
@@ -517,6 +811,58 @@ mod tests {
         assert!(keep_images(&dir, vec![image]).is_err());
         assert_eq!(fs::read(&saved[0]).unwrap(), b"GIF89az");
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn replacing_an_image_after_preview_or_before_packing_cancels_the_save() {
+        let mut app = App::new().0;
+        let path = std::env::temp_dir().join(format!(
+            "handoff-{}.gif",
+            huddlemux_core::remote::random_code().unwrap()
+        ));
+        fs::write(&path, b"GIF89a1").unwrap();
+        app.tab().pictures = pictures::kept(vec![path.clone()]);
+        let mut legacy = Choice::new(app.current(), false);
+        legacy.images[0].2 = true;
+        app.tab().pictures[0].file = Picture::open(&path).unwrap();
+        let mut choice = Choice::new(app.current(), false);
+        choice.images[0].2 = true;
+        let entry = choice.selected_entry(app.current()).unwrap();
+        assert!(pack(vec![entry.clone()]).is_ok());
+
+        fs::write(&path, b"GIF89a-replacement").unwrap();
+        assert!(pack(vec![entry]).is_err());
+        assert!(choice.selected_entry(app.current()).is_err());
+        app.tab().pictures[0].file = Picture::kept(path.clone());
+        assert!(legacy.selected_entry(app.current()).is_err());
+        app.tab().pictures[0].file = Picture::open(&path).unwrap();
+        assert!(choice.selected_entry(app.current()).is_err());
+        choice.images[0].2 = false;
+        assert!(pack(vec![choice.selected_entry(app.current()).unwrap()]).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn deselecting_an_oversize_image_leaves_the_exact_tab_budget() {
+        let app = App::new().0;
+        let mut choice = Choice::new(app.current(), false);
+        choice
+            .images
+            .push((Picture::kept("big.png".into()), continuity::LIMIT, true));
+        assert!(choice.size() > continuity::LIMIT);
+        choice.images[0].2 = false;
+        let packed = pack(vec![capture(app.current(), false, false)]).unwrap();
+        assert_eq!(choice.size() + 2, packed.to_string().len());
+    }
+    #[test]
+    fn unsupported_tabs_keep_a_recoverable_draft() {
+        let mut app = App::new().0;
+        let _ = app.restore_workspace(
+            json!({"tabs":[{"provider":"unknown", "text":"save me"}]}),
+            vec![vec![]],
+            true,
+        );
+        let row = &app.extra.suite.continuity.report[0];
+        assert!(!row.opened);
+        assert_eq!(row.recovery, "save me");
     }
     #[test]
     fn incoming_conflict_is_a_separate_draft_and_never_sent() {

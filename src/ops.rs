@@ -337,8 +337,28 @@ pub struct DiffHunk {
     pub patch: String,
 }
 
+pub fn hunk_tree(dir: &Path) -> Result<String, String> {
+    let root = crate::git::top(dir)?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    root.into_os_string()
+        .into_string()
+        .map_err(|_| "Geçersiz proje yolu.".into())
+}
+
 pub fn list_hunks(dir: &Path) -> Result<Vec<DiffHunk>, String> {
-    let diff = run_cmd(dir, "git", &["diff", "--no-color", "--unified=3"])?;
+    let diff = run_cmd(
+        dir,
+        "git",
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--full-index",
+            "--unified=3",
+        ],
+    )?;
     Ok(parse_hunks(&diff))
 }
 
@@ -404,10 +424,14 @@ pub fn revert_hunk(dir: &Path, patch: &str) -> Result<(), String> {
     if patch.trim().is_empty() || patch.len() > 256 * 1024 {
         return Err("Geçersiz yama bloğu.".into());
     }
+    let root = crate::git::top(dir)?;
+    if !list_hunks(&root)?.iter().any(|h| h.patch == patch) {
+        return Err("Dosya değişti. Blokları yenile.".into());
+    }
     let mut cmd = Command::new("git");
     system::background(&mut cmd)
-        .current_dir(dir)
-        .args(["apply", "-R", "--unidiff-zero", "-"])
+        .current_dir(root)
+        .args(["apply", "-R", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

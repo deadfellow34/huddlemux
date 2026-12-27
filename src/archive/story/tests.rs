@@ -18,6 +18,7 @@ pub(in crate::archive) fn told(entries: &[Entry]) -> Vec<String> {
     let line = |e: &Entry| match &e.part {
         Part::Text(text) if e.user => format!("soru {text}"),
         Part::Text(text) => format!("yanıt {text}"),
+        Part::Stopped => "durduruldu".into(),
         Part::Remark(text) => format!("not {text}"),
         Part::Thought(text) => format!("düşünce {text}"),
         Part::Plan(rows) => format!("plan {}", rows.join(", ")),
@@ -190,6 +191,33 @@ const LOGS: [(Connection, bool); 3] = [
     (Connection::Codex, false),
     (Connection::Codex, true),
 ];
+
+#[test]
+fn aborted_questions_are_distinct_on_both_plain_and_detailed_pages() {
+    let mut script = Script::new(Connection::Codex, true);
+    for question in [
+        r#""type":"user_message","message":"devam""#,
+        r#""type":"item_completed","item":{"type":"UserMessage","content":[{"type":"local_image","path":"/missing.png"}]}"#,
+    ] {
+        script.event(question);
+        script.event(r#""type":"turn_aborted","reason":"interrupted""#);
+        script.event(question);
+    }
+    let read = Log::new(&script.log)
+        .pages(&chat(Connection::Codex))
+        .concat();
+    assert_eq!(
+        told(&read),
+        [
+            "soru devam",
+            "durduruldu",
+            "soru devam",
+            "soru [Görsel]",
+            "durduruldu",
+            "soru [Görsel]"
+        ]
+    );
+}
 
 #[test]
 fn pictures_stand_with_the_message_they_went_with() {
@@ -571,6 +599,7 @@ fn no_entry_grows_without_a_limit() {
                 joined[kind].push_str(t)
             }
             Part::Plan(rows) => assert!(rows[0].len() <= 1280),
+            Part::Stopped => panic!("no aborted turn in this log"),
             Part::Step(t) => {
                 assert!(t.input.len() <= 4096 && t.input.ends_with("kısaltıldı."));
                 assert!(t.output.len() <= 8192 && t.patch.len() <= 256 * 1024);

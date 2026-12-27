@@ -147,3 +147,46 @@ fn hotspots_match_the_timestamp_even_when_only_the_last_page_is_loaded() {
     assert_eq!(hotspot_doc(&docs, 1000).unwrap().key, docs[2].key);
     assert!(hotspot_doc(&[doc(true, 3), doc(true, 3)], 3).is_none());
 }
+
+#[test]
+#[ignore = "offline usage matching benchmark"]
+fn match_usage_for_long_history() {
+    let turns: Vec<_> = (0..5000).map(|n| turn(AT + 10 * n, n as u64)).collect();
+    let mut docs: Vec<_> = turns[4500..]
+        .iter()
+        .flat_map(|t| [doc(true, t.at + 1), doc(false, t.at + 5)])
+        .collect();
+    let mut samples = Vec::new();
+    for _ in 0..9 {
+        let start = Instant::now();
+        share(&mut docs, &turns, false);
+        samples.push(start.elapsed().as_micros());
+        for (i, pair) in docs.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pair[1].spent.as_ref().unwrap().stats, turns[4500 + i].stats);
+        }
+    }
+    samples.sort_unstable();
+    println!("1000 documents, 5000 turns median_us={}", samples[4]);
+}
+
+#[test]
+fn usage_lookup_matches_a_linear_scan_even_with_ties_or_clock_changes() {
+    for times in [
+        &[][..],
+        &[0],
+        &[3, 3, 7, 7, 13],
+        &[8, 4, 1, 1, 6],
+        &[i64::MIN, i64::MAX],
+    ] {
+        let turns: Vec<_> = times.iter().map(|&t| turn(t, 1)).collect();
+        let sorted = turns.is_sorted_by_key(|t| t.at);
+        for at in (-3..20).chain([i64::MIN, i64::MAX]) {
+            let expected = (0..turns.len()).min_by_key(|&i| turns[i].at.abs_diff(at));
+            assert_eq!(
+                nearest_turn(&turns, sorted, at),
+                expected,
+                "{times:?} @ {at}"
+            );
+        }
+    }
+}

@@ -44,7 +44,7 @@ pub(crate) use geometry::Geometry;
 pub(crate) use links::far_programs;
 pub(crate) use persona::{Act as PersonaAct, Own};
 pub(crate) use rows::{Goal, Row, named};
-pub(crate) use set::{LEAST, Set, ZOOMS};
+pub(crate) use set::{Set, ZOOMS, minimum_size};
 pub(crate) use tools::{Finds, Tools};
 #[cfg(test)]
 mod tests;
@@ -77,6 +77,8 @@ const BODY: Id = Id::new("settings-body");
 /// Scrollable page bodies whose width must follow [`body_width`].
 pub(crate) const PREFERENCES: &str = "preferences";
 pub(crate) const USAGE: &str = "usage";
+pub(crate) const INDEX: &str = "settings-index";
+pub(crate) const PINNED: &str = "pinned-body";
 
 /// Outer size of the settings dialog for a window of this logical size. A small window
 /// belongs to the settings as a whole: a strip of the page around them tells nothing.
@@ -118,7 +120,7 @@ pub(crate) fn pane<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
 pub(crate) fn pinned<'a>(body: El<'a>, bar: Option<El<'a>>, width: f32, c: Ink) -> El<'a> {
     let body = container(container(body).max_width(width)).width(Fill);
     let body = scroll(beside_lane(body.padding(Padding::ZERO.bottom(4)))).width(Fill);
-    let body = more_below(body, "pinned-body", 0., c.bg, c);
+    let body = more_below(body, PINNED, 0., c.bg, c);
     let lane = Padding::ZERO.right(SCROLLBAR + SCROLL_GAP).bottom(INSET);
     let bar: El = match bar {
         Some(bar) => container(container(bar).max_width(width))
@@ -266,8 +268,10 @@ impl App {
             list.push(gap)
                 .push(entry(leaf.sign, leaf.title, leaf.open(), chosen, c))
         });
-        let list =
-            crate::smooth::smooth(scroll_beside(list, SCROLL_GAP).height(Fill), self.moves());
+        let list = crate::smooth::smooth(
+            scroll_beside(list, SCROLL_GAP).id(INDEX).height(Fill),
+            self.moves(),
+        );
         container(column![head, list].spacing(6))
             .padding(12)
             .height(Fill)

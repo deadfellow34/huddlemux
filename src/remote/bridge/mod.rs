@@ -13,6 +13,7 @@ pub mod fetch;
 pub mod files;
 pub mod follow;
 pub mod history;
+mod hunt;
 pub mod keeper;
 pub mod ledger;
 #[cfg(unix)]
@@ -47,7 +48,29 @@ use std::{
 use story::{Room, Steps};
 use worker::{Action, Slot};
 
+pub const CONTEXT_WINDOW: &str = "context_window";
+pub const WINDOW_CHOICES: [u64; 6] = [32000, 64000, 128000, 256000, 512000, 1000000];
+
+fn requested_window(
+    v: &Value<'_>,
+    c: crate::connection::Connection,
+) -> Result<Option<u64>, String> {
+    let n = &v[CONTEXT_WINDOW];
+    if !n.exists() {
+        return Ok(None);
+    }
+    n.number::<u64>()
+        .filter(|size| c == crate::connection::Connection::Codex && WINDOW_CHOICES.contains(size))
+        .map(Some)
+        .ok_or_else(|| BAD.to_owned())
+}
+
 pub const SUBAGENT_LIMIT: &str = "subagent_limit";
+pub const STEER_IMAGES: &str = "steer-images-v1";
+/// A separate operation prevents an old detached owner from silently
+/// forwarding the text without reserving the queue entry.
+pub const QUEUE_STEER: &str = "queue-steer-v1";
+pub const QUEUE_FILES: &str = "queue-files-v1";
 
 fn subagent_limit(v: &Value<'_>) -> Result<Option<std::num::NonZeroU8>, String> {
     let n = &v[SUBAGENT_LIMIT];
@@ -212,9 +235,10 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
                 .map(|m| {
                     format!(
                         // An older host takes ultracode only in place of a level.
-                        r#"{{"name":{},"levels":{},"both":{}}}"#,
+                        r#"{{"name":{},"levels":{},"default_effort":{},"both":{}}}"#,
                         quote(&m.id),
                         quote(&m.levels.join(" ")),
+                        quote(cat.default_effort(&chat, &m)),
                         m.levels.iter().any(|l| l == crate::catalog::ULTRACODE)
                     )
                 })
@@ -227,8 +251,9 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
                 .map(|s| format!(r#","options":{}"#, crate::registry::encode_settings(&s)))
                 .unwrap_or_default();
             format!(
-                r#"{{"default":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]{options}}}"#,
+                r#"{{"default":{},"default_effort":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]{options}}}"#,
                 quote(&current.id),
+                quote(&current.default),
                 current.window.unwrap_or(0),
                 quote(c.provider().bin()),
                 available(c, dir),
@@ -692,18 +717,25 @@ impl Project {
                 let hit = crate::ops::scan_log_errors(&self.root.dir, v["source"].text())?;
                 return Ok(format!(r#"{{"output":{}}}"#, quote(&hit)));
             }
-            "hunk" => match v["action"].text() {
-                "revert" if self.write => {
-                    crate::ops::revert_hunk(&self.root.dir, v["patch"].text())?;
-                    let items = crate::ops::list_hunks(&self.root.dir)?;
-                    return Ok(crate::ops::encode_hunks(&items));
+            "hunk" => {
+                let tree = crate::ops::hunk_tree(&self.root.dir)?;
+                let root = std::path::Path::new(&tree);
+                if v["action"].text() == "revert" {
+                    if !self.write {
+                        return Err(READ_ONLY.into());
+                    }
+                    if v["tree"].text() != tree {
+                        return Err(STALE.into());
+                    }
+                    crate::ops::revert_hunk(root, v["patch"].text())?;
                 }
-                "revert" => return Err(READ_ONLY.into()),
-                _ => {
-                    let items = crate::ops::list_hunks(&self.root.dir)?;
-                    return Ok(crate::ops::encode_hunks(&items));
-                }
-            },
+                let rows = crate::ops::encode_hunks(&crate::ops::list_hunks(root)?);
+                return Ok(format!(
+                    r#"{{"tree":{},{}"#,
+                    crate::json::quote(&tree),
+                    &rows[1..]
+                ));
+            }
             "tmux" => match v["action"].text() {
                 "run" if self.write => {
                     let out = crate::vt::tmux_run(
@@ -761,13 +793,32 @@ impl Project {
         if rev != slot.revision {
             return Err(STALE.into());
         }
+        if matches!(op, "steer" | STEER_IMAGES | QUEUE_STEER) {
+            if !self.write {
+                return Err(READ_ONLY.into());
+            }
+            return self.files.steer(slot, &self.root, v);
+        }
         #[cfg(unix)]
         if slot.detached.is_some()
-            && matches!(op, "poll" | "cancel" | "steer" | "answer" | worker::MODES)
+            && (matches!(op, "poll" | "cancel" | "answer" | worker::MODES)
+                || op == aide::FEATURE && !v["there"].yes())
         {
             return persistent::proxy(slot, v, self.write);
         }
         match op {
+            "search-log-v1" => {
+                let query = v["query"].text().trim();
+                if !(2..=80).contains(&query.chars().count()) || query.chars().any(char::is_control)
+                {
+                    return Err(BAD.into());
+                }
+                let record = slot.record.ok_or(STALE)?;
+                let page = self
+                    .board
+                    .run(Request::Read(record, v["before"].text().into()))?;
+                return Ok(hunt::result(page, query));
+            }
             "watch" => return live::watch(&slot.chat, v, seen(v)),
             "read" => {
                 let before = follows.as_deref().unwrap_or(v["before"].text());
@@ -854,6 +905,9 @@ impl Project {
                 return Ok("{}".into());
             }
             _ if !self.write => return Err(READ_ONLY.into()),
+            "queue" if v["change"].text() == "snapshot" => {
+                return queue::transact(&self.root, &slot.chat, None, None);
+            }
             "queue" => {
                 if live::list(&self.root.dir)
                     .iter()
@@ -864,14 +918,6 @@ impl Project {
                 return queue::transact(&self.root, &slot.chat, Some(v), None);
             }
             worker::MODES => return slot.pick(v["mode"].text()),
-            "steer" => {
-                let ticket = delivery::Ticket::reserve(&self.root, &slot.chat, slot.revision, v)?;
-                return slot.steer_tracked(
-                    v["text"].text(),
-                    v["serial"].number().ok_or(BAD)?,
-                    ticket,
-                );
-            }
             "answer" => return slot.answer(v["token"].text(), ask::answer(v).ok_or(BAD)?),
             _ => (),
         }
@@ -899,6 +945,7 @@ impl Project {
             }
         };
         let limit = subagent_limit(v)?;
+        let window = requested_window(v, c)?;
         let action = match op {
             "send" => {
                 let text = v["text"].text();
@@ -918,14 +965,15 @@ impl Project {
             slot.chat = chosen(&self.catalog, &slot.chat, model, effort)?;
         }
         slot.chat.subagent_limit = limit;
+        slot.chat.requested_window = window;
         // How the user of the window wants to be answered. Without a word of theirs
         // counts what this computer keeps.
         slot.chat.persona = match &v[persona::FEATURE] {
             sent @ Value::Object(_) => Some(Persona::parse(sent).into()),
             _ => None,
         };
-        // Reserve before consuming the queue head. A mid-flight crash can
-        // leave delivery unknown but can never cause a duplicate automatic send.
+        // Reserve before binding the queue head to its receipt. A claim
+        // survives launch failure and never authorizes an automatic retry.
         let ticket = if op == "send" {
             delivery::Ticket::reserve(&self.root, &slot.chat, slot.revision + 1, v)?
         } else {
@@ -938,7 +986,7 @@ impl Project {
                 &self.root,
                 &slot.chat,
                 Some(v),
-                Some(text),
+                Some((text, ticket.as_ref().ok_or(BAD)?)),
             )?)
         } else {
             None
@@ -1006,7 +1054,7 @@ impl Server {
             let user =
                 std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
             return Ok(format!(
-                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["{SUBAGENT_LIMIT}","delivery-v1",{}"list","read","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","selected-review","v20","v21","continuity-v1","history-v1","item-id-v1","release-idle-v1","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
+                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["{CONTEXT_WINDOW}","{SUBAGENT_LIMIT}","delivery-v1","queue-claims-v1","{QUEUE_STEER}","{QUEUE_FILES}","queue-resolution-v1","queue-handoff-v1",{}"list","read","search-log-v1","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","{STEER_IMAGES}","selected-review","v20","v21","continuity-v1","history-v1","history-range-v1","item-id-v1","release-idle-v1","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 quote(&clean(&user)),

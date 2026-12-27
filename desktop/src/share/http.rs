@@ -36,6 +36,9 @@ fn key(s: &str) -> bool {
     (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 impl Web for Hub {
+    fn deadline(&self, end: Instant) {
+        self.0.lock().unwrap().deadline = Some(end);
+    }
     fn revoke(&self) {
         *self.0.lock().unwrap() = State {
             closed: true,
@@ -82,7 +85,10 @@ impl Web for Hub {
         };
         let mut s = self.0.lock().unwrap();
         s.expire();
-        if s.closed {
+        let remaining = s
+            .deadline
+            .map_or(TTL, |end| end.saturating_duration_since(Instant::now()));
+        if s.closed || remaining.is_zero() {
             return Page::Denied;
         }
         if post && csrf == "pair" && url == "pair" {
@@ -107,6 +113,7 @@ impl Web for Hub {
                     id,
                     code: code.clone(),
                     at: Instant::now(),
+                    proposed: Rights::default(),
                     approved: None,
                     kind: kind(header("user-agent")),
                 },
@@ -139,7 +146,10 @@ impl Web for Hub {
                     kind,
                 },
             );
-            return Page::Json(json!({"csrf":csrf}).to_string(), Some(session));
+            return Page::Json(
+                json!({"csrf":csrf,"expires_ms":remaining.min(IDLE).as_millis()}).to_string(),
+                Some(session),
+            );
         }
         let Some(d) = s.devices.get_mut(token) else {
             return Page::Denied;
@@ -152,11 +162,11 @@ impl Web for Hub {
         if post {
             d.last = Instant::now()
         }
-        if url == "state" && !post {
-            return reply(json!({"csrf":d.csrf}));
-        }
-        if url == "activity" && post {
-            return reply(json!({}));
+        if (url == "state" && !post) || (url == "activity" && post) {
+            let left = remaining
+                .min(IDLE.saturating_sub(d.last.elapsed()))
+                .min(TTL.saturating_sub(d.at.elapsed()));
+            return reply(json!({"csrf":d.csrf,"expires_ms":left.as_millis()}));
         }
         if url == "disconnect" && post {
             s.devices.remove(token);

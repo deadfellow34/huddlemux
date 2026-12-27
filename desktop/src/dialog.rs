@@ -73,3 +73,28 @@ impl App {
         opaque(stack![self.scrim(dialog.leave, true), place].width(Fill))
     }
 }
+
+#[test]
+fn sensitive_actions_fit_the_zoomed_minimum_in_both_languages() {
+    use crate::{lang::Language, suite::SendRoute, testing::Window};
+    for (language, redact, close) in [
+        (Language::Turkish, "Maskele ve gönder", "Kapat"),
+        (Language::English, "Redact and send", "Close"),
+    ] {
+        let mut app = App::new().0;
+        app.prefs.language = language;
+        app.prefs.zoom = 125;
+        let size = crate::preferences::minimum_size(app.prefs.zoomed());
+        let _ = app.update(Msg::Size(size));
+        app.tab().draft =
+            iced::widget::text_editor::Content::with_text("host: my-box.tail99999.ts.net");
+        assert!(app.suite_check_secrets(SendRoute::Send));
+        let mut window = Window::of(size);
+        let action = window.spot(&app, redact).unwrap();
+        let leave = window.spot(&app, close).unwrap();
+        assert!(action.width > 80. && action.x >= 0.);
+        assert!(action.x + action.width < leave.x);
+        assert!(leave.x + leave.width <= size.width && leave.y + leave.height <= size.height);
+    }
+    crate::lang::choose(Language::Turkish);
+}

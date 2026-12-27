@@ -20,6 +20,32 @@ pub struct Picture {
     pub path: PathBuf,
     mime: &'static str,
     size: u64,
+    selected: Option<FileVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileVersion(String);
+impl From<&fs::Metadata> for FileVersion {
+    fn from(meta: &fs::Metadata) -> Self {
+        // Use a stable, lossless stamp across restarts, including pre-epoch files.
+        fn stamp(time: std::io::Result<std::time::SystemTime>) -> String {
+            match time.map(|t| t.duration_since(std::time::UNIX_EPOCH)) {
+                Ok(Ok(d)) => d.as_nanos().to_string(),
+                Ok(Err(e)) => format!("-{}", e.duration().as_nanos()),
+                Err(_) => String::new(),
+            }
+        }
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(meta);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Self(format!(
+            "1:{}:{}:{}:{inode}",
+            meta.len(),
+            stamp(meta.modified()),
+            stamp(meta.created())
+        ))
+    }
 }
 /// What the first bytes say a file is. Its name does not count.
 fn mime(head: &[u8]) -> Option<&'static str> {
@@ -46,6 +72,9 @@ fn mime(head: &[u8]) -> Option<&'static str> {
     }
 }
 impl Picture {
+    fn unsupported(name: &str) -> String {
+        format!("{name} eklenemedi. PNG, JPEG, GIF ve WebP görselleri eklenebilir.")
+    }
     /// One that was chosen in an earlier run. Nobody has looked at the file
     /// since then; sending does.
     pub fn kept(path: PathBuf) -> Self {
@@ -53,25 +82,37 @@ impl Picture {
             path,
             mime: "",
             size: 0,
+            selected: None,
         }
     }
     /// Looks at the file. The words of an error are for the user.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::kept(path.to_owned()).reopen()
+    }
+    fn reopen(&self) -> Result<Self, String> {
+        let path = &self.path;
         let name = name(path);
         let lost = |_| format!("{name} okunamadı. Taşınmış ya da silinmiş olabilir.");
         let path = std::path::absolute(path).map_err(lost)?;
         // Opening a pipe or a device could wait for ever.
-        let about = fs::metadata(&path).map_err(lost)?;
-        let mut head = Vec::new();
-        if about.is_file() {
-            let file = File::open(&path).map_err(lost)?;
-            file.take(12).read_to_end(&mut head).map_err(lost)?;
+        if !fs::metadata(&path).map_err(lost)?.is_file() {
+            return Err(Self::unsupported(&name));
         }
-        let Some(mime) = mime(&head) else {
-            return Err(format!(
-                "{name} eklenemedi. PNG, JPEG, GIF ve WebP görselleri eklenebilir."
-            ));
-        };
+        let mut file = File::open(&path).map_err(lost)?;
+        self.verify_selection(&file.metadata().map_err(lost)?)?;
+        let picture = Self::inspect(&path, &mut file)?;
+        self.verify_selection(&file.metadata().map_err(lost)?)?;
+        Ok(picture)
+    }
+    /// Validate the header on the same open file that will be uploaded.
+    /// The caller must rewind it before reading the image.
+    pub fn inspect(path: &Path, file: &mut File) -> Result<Self, String> {
+        let name = name(path);
+        let lost = |_| format!("{name} okunamadı. Taşınmış ya da silinmiş olabilir.");
+        let about = file.metadata().map_err(lost)?;
+        let mut head = Vec::new();
+        file.take(12).read_to_end(&mut head).map_err(lost)?;
+        let mime = mime(&head).ok_or_else(|| Self::unsupported(&name))?;
         let size = about.len();
         if size > LARGEST {
             return Err(format!(
@@ -79,8 +120,57 @@ impl Picture {
                 LARGEST / 1_000_000
             ));
         }
-        Ok(Self { path, mime, size })
+        Ok(Self {
+            path: path.to_path_buf(),
+            mime,
+            size,
+            selected: Some((&about).into()),
+        })
     }
+    /// Remember a non-image selected for upload, without counting it as image data.
+    pub fn document(path: PathBuf, meta: &fs::Metadata) -> Self {
+        Self {
+            selected: Some(meta.into()),
+            ..Self::kept(path)
+        }
+    }
+
+    /// The version at selection time. Do not refresh it when saving a draft.
+    pub fn selection(&self) -> Option<&str> {
+        self.selected.as_ref().map(|v| v.0.as_str())
+    }
+
+    pub fn restore_selection(path: PathBuf, version: Option<String>) -> Self {
+        Self {
+            selected: version.map(FileVersion),
+            ..Self::kept(path)
+        }
+    }
+
+    pub fn verify_selection(&self, meta: &fs::Metadata) -> Result<(), String> {
+        if let Some(version) = &self.selected
+            && *version != FileVersion::from(meta)
+        {
+            let when = meta
+                .modified()
+                .ok()
+                .map(crate::time::seconds)
+                .map(|at| {
+                    format!(
+                        " · {} {}",
+                        crate::time::calendar(at),
+                        crate::time::clock(at)
+                    )
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "{} değişti{when}. Eki çıkar veya yeniden seç.",
+                self.name()
+            ));
+        }
+        Ok(())
+    }
+
     /// Somebody has looked at it, and it is a picture.
     pub fn known(&self) -> bool {
         !self.mime.is_empty()
@@ -91,9 +181,14 @@ impl Picture {
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
         let mut bytes = Vec::with_capacity(self.size as usize);
-        File::open(&self.path)
-            .and_then(|file| file.take(LARGEST + 1).read_to_end(&mut bytes))
-            .map_err(|_| format!("{} okunamadı.", self.name()))?;
+        let lost = |_| format!("{} okunamadı.", self.name());
+        let file = File::open(&self.path).map_err(lost)?;
+        self.verify_selection(&file.metadata().map_err(lost)?)?;
+        (&file)
+            .take(LARGEST + 1)
+            .read_to_end(&mut bytes)
+            .map_err(lost)?;
+        self.verify_selection(&file.metadata().map_err(lost)?)?;
         // It may have been written anew since it was looked at.
         if bytes.len() as u64 > LARGEST || mime(&bytes) != Some(self.mime) {
             return Err(format!("{} okunurken değişti.", self.name()));
@@ -120,7 +215,7 @@ pub fn fit(pictures: &[Picture]) -> Result<(), String> {
 }
 /// The same files as they are now. Some time can lie between choosing and sending.
 pub(crate) fn again(pictures: &[Picture]) -> Result<Vec<Picture>, String> {
-    let now = pictures.iter().map(|p| Picture::open(&p.path));
+    let now = pictures.iter().map(Picture::reopen);
     let now = now.collect::<Result<Vec<_>, _>>()?;
     fit(&now)?;
     Ok(now)
@@ -283,6 +378,18 @@ mod tests {
     }
 
     #[test]
+    fn rechecking_an_image_never_refreshes_a_changed_selection() {
+        let path = std::env::temp_dir().join(format!("hm-recheck-{}.gif", std::process::id()));
+        fs::write(&path, b"GIF89a").unwrap();
+        let original = Picture::open(&path).unwrap();
+        assert!(again(std::slice::from_ref(&original)).is_ok());
+        fs::write(&path, b"GIF89a-changed").unwrap();
+        assert!(again(std::slice::from_ref(&original)).is_err());
+        assert!(original.bytes().is_err());
+        assert!(Picture::open(&path).unwrap().bytes().is_ok());
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn the_first_bytes_tell_what_a_file_is() {
         let f = Folder::new("bytes");
         for (name, bytes, kind) in [
@@ -324,14 +431,15 @@ mod tests {
         assert!(fit(&vec![one.clone(); 3]).unwrap_err().contains("50 MB"));
         grow(LARGEST + 1);
         assert!(Picture::open(&path).unwrap_err().contains("20 MB"));
-        // What counts is the file at the time of sending.
+        // A selected file must be reselected after it changes.
         assert!(
             again(std::slice::from_ref(&one))
                 .unwrap_err()
-                .contains("20 MB")
+                .contains("değişti")
         );
         grow(9);
-        assert_eq!(again(&[one]).unwrap()[0].size, 9);
+        assert!(again(&[one]).unwrap_err().contains("değişti"));
+        assert_eq!(again(&[Picture::open(&path).unwrap()]).unwrap()[0].size, 9);
         // One that nobody has looked at since the last run is looked at too.
         let kept = Picture::kept(path.clone());
         assert_eq!(again(&[kept]).unwrap(), [Picture::open(&path).unwrap()]);

@@ -125,6 +125,89 @@ fn scores(data: &Value) -> BTreeMap<&str, Score> {
 }
 
 impl App {
+    /// Journal timestamps are project-wide. Never infer a specific test or
+    /// agent from the nearest snapshot, especially with overlapping turns.
+    pub(super) fn range_checks(&self, from: i64, to: i64, c: Ink) -> El<'_> {
+        use crate::lang::pick;
+        let project = self.automation_project(self.current());
+        let state = &self.extra.suite.timeline;
+        if state.key != key(&project) || !state.error.is_empty() {
+            return small(
+                pick(
+                    "Doğrulama verisi alınamadı.",
+                    "Verification data unavailable.",
+                ),
+                c.muted,
+            );
+        }
+        let mut total = 0;
+        let mut passed = 0;
+        let mut first_failure = None;
+        for check in state.data["checks"].as_array().into_iter().flatten() {
+            let (Some(at), Some(ok)) = (check["at"].as_i64(), check["passed"].as_bool()) else {
+                continue;
+            };
+            if !(from..=to).contains(&at) {
+                continue;
+            }
+            total += 1;
+            if ok {
+                passed += 1
+            } else {
+                first_failure = Some(first_failure.map_or(at, |v: i64| v.min(at)));
+            }
+        }
+        let caption = if total == 0 {
+            pick(
+                "Bu aralıkta kayıtlı doğrulama yok.",
+                "No recorded checks in this interval.",
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{} · {passed}/{total} {}",
+                pick("Bu zaman aralığında", "In this interval"),
+                pick("doğrulama geçti", "checks passed")
+            )
+        };
+        let mut info = column![small(caption, c.muted)].spacing(4);
+        if let Some(at) = first_failure {
+            info = info.push(small(
+                format!(
+                    "{} · {} {}",
+                    pick("İlk başarısız doğrulama", "First failed check"),
+                    time::calendar(at),
+                    time::clock(at)
+                ),
+                c.red,
+            ));
+        }
+        let failed = self
+            .tabs
+            .iter()
+            .filter(|t| self.automation_project(t) == project)
+            .flat_map(|t| t.docs.iter().map(move |d| (t.id, d)))
+            .filter_map(|(id, d)| {
+                let a = d.attempt.as_ref()?;
+                let at = a.ended.or(d.at).or(a.started)?;
+                ((from..=to).contains(&at)
+                    && a.steps.iter().any(|s| s.exit.is_some_and(|n| n != 0)))
+                .then_some((at, id, d.key))
+            })
+            .min();
+        if let Some((_, tab, doc)) = failed {
+            info = info.push(press_small(
+                pick(
+                    "Hatalı komut içeren ilk tura git",
+                    "Go to first turn with a failed command",
+                ),
+                Look::Outline,
+                Some(msg(Action::Visit(tab, doc, None))),
+            ));
+        }
+        info.into()
+    }
+
     pub(super) fn timeline_act(&mut self, action: Action) -> Task<Msg> {
         let project = self.automation_project(self.current());
         let id = key(&project);

@@ -28,6 +28,8 @@ const HEAD: f32 = 32.;
 const ROW: f32 = 34.;
 /// How far the drawer stands in from the sides of the box.
 const INSET: f32 = 14.;
+pub(super) const FORCE: &str = "Durdur ve gönder";
+pub(super) const FORCE_HINT: &str = "Çalışan yanıtı durdurur. Durunca mesajı yeni turda gönderir.";
 
 /// A small button with a word, at the head of the drawer.
 pub(crate) fn small_press<'a>(words: &'static str, msg: Msg, c: Ink) -> El<'a> {
@@ -42,7 +44,9 @@ pub(crate) fn small_press<'a>(words: &'static str, msg: Msg, c: Ink) -> El<'a> {
 /// What stands at the end of a message that the assistant has not read yet.
 fn on_way<'a>(f: &State, c: Ink) -> El<'a> {
     let seconds = f.sent_at.map_or(0, |at| at.elapsed().as_secs());
-    let status = if seconds < 2 {
+    let status = if f.live_upload.as_ref().is_some_and(|u| u.uploading()) {
+        "Görseller yükleniyor…".to_owned()
+    } else if seconds < 2 {
         "Yanıta iletiliyor".to_owned()
     } else {
         format!("Kabul bekleniyor · {seconds} sn")
@@ -114,7 +118,8 @@ fn tools<'a>(id: u64, up: bool, down: bool, steers: bool, roomy: bool, c: Ink) -
         // Keep the steering, edit and remove targets aligned down a wide queue.
         (roomy && !up && down).then(|| iced::widget::space().width(crate::navigation::SMALL)),
         up.then(|| tool("rise", "Öne al", Action::Earlier(id))),
-        down.then(|| tool("down", "Sona al", Action::Later(id))),
+        down.then(|| tool("down", "Bir aşağı taşı", Action::Later(id))),
+        down.then(|| tool("queue", "Sona al", Action::End(id))),
         (roomy && up && !down).then(|| iced::widget::space().width(crate::navigation::SMALL)),
         tool("rename", "Düzenle", Action::Edit(id)),
         tool("close", "Sıradan çıkar", Action::Remove(id)),
@@ -156,7 +161,8 @@ impl App {
             return sent.map(|line| drawer(line, c));
         }
         let remote = t.ssh.is_some();
-        let steers = t.accepts_directions();
+        let uncertain = t.ssh.as_ref().filter(|s| s.delivery.queue_uncertain());
+        let steers = t.accepts_directions() && !f.staged;
         let count = if rows.len() == 1 {
             "Sırada 1 mesaj".to_owned()
         } else {
@@ -164,12 +170,19 @@ impl App {
         };
         // The editor below says itself that the queue waits.
         let edited = f.editing.is_some();
+        let uploading = t.uploading_head();
         let state = if edited {
             ""
         } else if f.pending.is_some() {
             "Uzak sıra kaydediliyor…"
+        } else if f.staged {
+            "Duraklatıldı · bu cihazda"
+        } else if rows.iter().any(|r| f.missing_files(r)) {
+            "Eksik ekler var"
         } else if f.queue.paused {
             "Duraklatıldı"
+        } else if remote && rows.iter().any(|row| !f.pictures(row.id).is_empty()) {
+            "Metin uzakta, ekler bu cihazda"
         } else if remote {
             "Uzak bilgisayarda saklanır"
         } else {
@@ -204,16 +217,75 @@ impl App {
             true => toggle.into(),
             false => focusable(toggle.into(), show),
         };
-        let pause = (!edited).then(|| {
-            let words = if f.queue.paused {
+        let pause = (uncertain.is_none()
+            && !edited
+            && !uploading
+            && !(f.staged && (t.busy || f.pending.is_some())))
+        .then(|| {
+            if t.detached_queue() || !remote && t.carry.is_some() && f.queue.paused {
+                return small_press(
+                    "İlkini taslağa al",
+                    Msg::Queue(Action::DraftHead(t.id, rows[0].id)),
+                    c,
+                );
+            }
+            let words = if f.staged {
+                "Uzağa kaydet"
+            } else if f.queue.paused {
                 "Sürdür"
             } else {
                 "Duraklat"
             };
             small_press(words, Msg::Queue(Action::Toggle), c)
         });
-        let head = row![toggle, pause].spacing(2).align_y(Center).height(HEAD);
+        // Both local and remote delivery claim only the first row.
+        let force = (uncertain.is_none()
+            && open
+            && self.offers_interrupt()
+            && !f.missing_files(&rows[0])
+            && State::ordinary(&rows[0].text)
+            && (f.pictures(rows[0].id).is_empty() || self.no_pictures().is_none()))
+        .then(|| {
+            let msg = Msg::Queue(Action::Interrupt(t.id, t.turn, Some(rows[0].id)));
+            let hint = "Çalışan yanıtı durdurur. Durunca sıradaki ilk mesajı yeni turda gönderir.";
+            if self.chat_width() >= 465. {
+                tip(small_press(FORCE, msg, c), hint, tooltip::Position::Top)
+            } else {
+                small_tool("bolt", hint, msg, false, c)
+            }
+        });
+        let head = row![toggle, force, pause]
+            .spacing(2)
+            .align_y(Center)
+            .height(HEAD);
         let mut body = column![sent, head];
+        if let Some(s) = uncertain {
+            let resolve = |retry| {
+                Msg::Queue(Action::Resolve(
+                    t.id,
+                    rows[0].id,
+                    s.queue_version.clone(),
+                    retry,
+                ))
+            };
+            body = body.push(
+                row![
+                    small_press(
+                        "Geçmişi incele",
+                        crate::ssh::message(crate::ssh::Ui::ReviewQueue(t.id)),
+                        c
+                    ),
+                    small_press("İşlendi", resolve(false), c),
+                    small_press("Tekrar gönder", resolve(true), c),
+                ]
+                .spacing(3),
+            );
+        }
+        if let Some(s) = &t.ssh
+            && !s.queue_changes.is_empty()
+        {
+            body = body.push(small(s.queue_changes.clone(), c.gold));
+        }
         if open || edited {
             body = body.push(crate::view::line(c));
         }
@@ -232,7 +304,18 @@ impl App {
             let lane = if more { SCROLL_LANE } else { 0. };
             let mut list = Column::new();
             for (i, entry) in rows.iter().enumerate() {
-                let end = if f.goes(entry.id) {
+                let end = if i == 0 && uncertain.is_some() {
+                    small("Teslim belirsiz", c.gold)
+                } else if uploading {
+                    iced::widget::space().into()
+                } else if f.interrupt.is_some() {
+                    let label = if i == 0 {
+                        "Yanıt durunca gönderilecek"
+                    } else {
+                        ""
+                    };
+                    small(label, c.muted)
+                } else if f.goes(entry.id) {
                     on_way(f, c)
                 } else if f.wants_steer(entry.id) {
                     row![
@@ -269,6 +352,16 @@ impl App {
                     container(small((i + 1).to_string(), c.muted))
                         .center(20)
                         .style(move |_| surface(c.layer, Color::TRANSPARENT, 6.)),
+                    f.missing_files(entry).then(|| {
+                        let n = entry.expected_files.unwrap_or_default();
+                        small(
+                            format!(
+                                "{n} {}",
+                                crate::lang::pick("ek bekleniyor", "attachments expected")
+                            ),
+                            c.gold,
+                        )
+                    }),
                     pictures::line(f.pictures(entry.id), c),
                     line(&entry.text, c),
                     end,
@@ -305,6 +398,14 @@ impl App {
             )
             .height(if attached.is_some() { 54 } else { 66 })
             .on_action(|a| Msg::Queue(Action::Text(a)));
+        let missing = f.edit_missing();
+        let (save_label, save) = match (missing, &self.current().ssh) {
+            (Some(id), Some(s)) if f.edit_pictures.is_empty() => (
+                "Yalnız metni kaydet",
+                Action::SaveText(self.current().id, id, s.queue_version.clone()),
+            ),
+            _ => ("Kaydet", Action::Save),
+        };
         let answers = row![
             press(
                 "Vazgeç",
@@ -312,9 +413,9 @@ impl App {
                 (!saving).then_some(Msg::Queue(Action::Leave))
             ),
             press(
-                "Kaydet",
+                save_label,
                 Look::Primary,
-                can_save.then_some(Msg::Queue(Action::Save))
+                can_save.then_some(Msg::Queue(save))
             )
         ]
         .spacing(8);
@@ -322,6 +423,8 @@ impl App {
             "Dosyalar okunuyor…"
         } else if f.pending.is_some() {
             "Uzak sıra kaydediliyor…"
+        } else if missing.is_some() && f.edit_pictures.is_empty() {
+            "Eksik ekleri yeniden seç."
         } else {
             "Düzenlerken sıra bekler."
         };
@@ -340,7 +443,22 @@ impl App {
                 small_tool("plus", title, pick, false, c)
             }
         });
-        let bar = row![attach, container(note).width(Fill), answers]
+        let read_action = if let Some(&key) = f.reading.last() {
+            Some(small_press(
+                "Okumayı iptal et",
+                Msg::Queue(Action::CancelRead(key)),
+                c,
+            ))
+        } else {
+            f.retry_read.as_ref().map(|source| {
+                small_press(
+                    "Yeniden dene",
+                    Msg::Queue(Action::Attach(source.clone())),
+                    c,
+                )
+            })
+        };
+        let bar = row![attach, read_action, container(note).width(Fill), answers]
             .spacing(6)
             .align_y(Center);
         column![attached, editor, bar]

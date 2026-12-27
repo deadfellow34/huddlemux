@@ -1,18 +1,38 @@
 //! A chat goes on with another assistant. Session IDs of a provider never cross to
 //! another one, only what the user picked from the messages.
 mod form;
+mod queue;
+pub(crate) use queue::FEATURE as QUEUE_HANDOFF;
 
 use crate::{
     app::{App, Doc, Msg, Tab, focus},
     branch::Start,
 };
-use huddlemux_core::{chat::Chat, connection::Connection, handoff::Transfer};
+use huddlemux_core::{
+    chat::Chat,
+    connection::Connection,
+    handoff::{Topic, Transfer},
+};
 use iced::Task;
 use std::{borrow::Cow, path::PathBuf};
+
+/// The source is a local notes key, never part of the text sent to the model.
+pub(crate) struct Continuation {
+    pub(crate) from: Connection,
+    pub(crate) source: Option<String>,
+    pub(crate) through: usize,
+    /// Only previously shared quotes may travel again. The full prior transcript
+    /// remains visible, even if some of its rows were excluded during review.
+    pub(crate) shared: Vec<huddlemux_core::handoff::Excerpt>,
+    delta: Option<Delta>,
+}
 
 /// What the form shows before a chat goes on with another assistant.
 pub struct Change {
     pub plan: Transfer,
+    delta: Option<Delta>,
+    /// Edit the outgoing selection without replacing the current session.
+    review: bool,
     /// The new chat works in this folder, because the old one is gone.
     pub(crate) dir: Option<PathBuf>,
     /// The exact text that is added, instead of the messages.
@@ -23,6 +43,30 @@ pub struct Change {
     start: Option<Start>,
     /// The form has put the message that failed into the box.
     brought: bool,
+    /// The picker awaits a separate decision about unsent follow-ups.
+    waiting: Option<queue::Waiting>,
+}
+/// Local metadata only. Paths are never inserted into the outgoing quotes.
+#[derive(Default, Clone)]
+struct Delta {
+    fresh: usize,
+    repeated: usize,
+    files: std::collections::BTreeSet<String>,
+}
+impl Delta {
+    fn record_files(&mut self, d: &Doc) {
+        let Some(a) = &d.attempt else { return };
+        if let Some(changed) = &a.touched {
+            self.files
+                .extend(changed.files.iter().map(|f| f.path.clone()));
+        }
+        self.files.extend(
+            a.steps
+                .iter()
+                .flat_map(|s| s.files.iter())
+                .map(|f| f.path.clone()),
+        );
+    }
 }
 impl Change {
     /// The new chat takes the place of the open one.
@@ -32,8 +76,15 @@ impl Change {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Act {
+    Continue(Connection),
+    MoveQueue,
+    LeaveQueue,
+    Review,
+    Source,
     /// Takes one message along, or leaves it.
     Toggle(usize),
+    Group(Topic),
+    Inspect(u64),
     All(bool),
     Exact(bool),
     /// Goes to the other assistant, with the messages or without.
@@ -51,8 +102,65 @@ impl Doc {
     }
 }
 impl Tab {
+    /// Only an unanswered final quota failure is a draft. A partial response or a
+    /// draft the user is editing takes precedence over the failed request.
+    fn prepare_transcript(&mut self) -> Delta {
+        // Even a quota failure with no prose may already have changed files.
+        // Keep their names locally before removing failed requests and tool events.
+        let mut delta = Delta::default();
+        if let Some(previous) = &self.continuation {
+            for d in self.docs.iter().skip(previous.through) {
+                delta.record_files(d);
+            }
+        }
+        let quota = self.docs.last().and_then(|d| {
+            let a = d.attempt.as_ref()?;
+            let failure = a.failure.as_ref()?;
+            (failure.kind == huddlemux_core::failure::Kind::Quota && !d.answered())
+                .then_some(a.input)
+        });
+        if let Some(input) = quota
+            && !self.laden()
+            && self.draft.text().trim().is_empty()
+            && let Some(i) = self
+                .docs
+                .iter()
+                .rposition(|d| d.user && d.input == Some(input))
+            && self.docs[i..].iter().skip(1).all(|d| {
+                !d.user
+                    && !d.answered()
+                    && !d.pieces.iter().any(|p| {
+                        matches!(p.kind, crate::story::Kind::Word | crate::story::Kind::Reply)
+                    })
+            })
+        {
+            let words = self.docs[i].raw.clone();
+            self.take_back(&words);
+            self.pictures = self.docs[i].pictures.clone();
+            self.docs.truncate(i);
+        }
+        let mut rows = Vec::with_capacity(self.docs.len());
+        for d in self.docs.drain(..) {
+            d.into_transcript(&mut rows);
+        }
+        self.docs = rows;
+        delta
+    }
+
+    fn live_helpers(&self) -> bool {
+        !self.chores().is_empty()
+            || self.docs.iter().any(|d| {
+                d.attempt
+                    .as_ref()
+                    .is_some_and(|a| a.agents.iter().any(|x| x.status.live()))
+            })
+    }
+
     /// Closes the form and leaves the chat as it was. False when there was none.
     pub(crate) fn leave_transfer(&mut self) -> bool {
+        if self.handoff_pending() {
+            return true;
+        }
         let Some(change) = self.transfer.take() else {
             return false;
         };
@@ -64,6 +172,120 @@ impl Tab {
     }
 }
 impl App {
+    /// Different sessions can have the same title and folder after a handoff.
+    /// Identify the route on the existing secondary line, without a second title.
+    pub(crate) fn handoff_label(
+        &self,
+        tab: Option<&Tab>,
+        key: Option<&str>,
+        to: Connection,
+    ) -> Option<String> {
+        let from = tab
+            .and_then(|t| t.continuation.as_ref().map(|p| p.from))
+            .or_else(|| {
+                let previous = self.notes.previous(key?)?;
+                let (label, _) = previous.rsplit('/').next()?.split_once(':')?;
+                Connection::ALL.iter().copied().find(|c| c.label() == label)
+            })?;
+        Some(format!(
+            "{} → {}",
+            crate::view::short_name(from),
+            crate::view::short_name(to)
+        ))
+    }
+
+    pub(crate) fn previous_chat(&self) -> Option<&str> {
+        let t = self.current();
+        t.continuation
+            .as_ref()
+            .and_then(|p| p.source.as_deref())
+            .or_else(|| self.notes.previous(&self.chat_key(t)?))
+    }
+
+    /// Switching assistants is a local preparation. The first explicit send is still
+    /// the only place where selected text can cross the provider boundary.
+    pub(crate) fn continue_with(&mut self, to: Connection) -> Task<Msg> {
+        self.menu = None;
+        let t = self.current();
+        if t.chat.connection == to {
+            return focus();
+        }
+        if t.ssh.is_some() && !self.ssh_installed(to) {
+            self.tab().error = "Bu asistan uzak bilgisayarda kullanılamıyor.".into();
+            return Task::none();
+        }
+        if let Some(reason) = self.switch_blocker() {
+            self.tab().error = reason.into();
+            return Task::none();
+        }
+        if !t.followups.saved_rows().is_empty() {
+            let waiting = queue::Waiting::snapshot(self);
+            let task = self.hand_on(to, None);
+            if let Some(change) = &mut self.tab().transfer {
+                change.waiting = Some(waiting);
+            }
+            return task;
+        }
+        self.continue_now(to)
+    }
+
+    pub(crate) fn switch_blocker(&self) -> Option<&'static str> {
+        if self.current().transfer.is_some() {
+            return Some("Asistan aktarımı bekliyor.");
+        }
+        self.continuation_blocker()
+    }
+
+    fn cannot_continue(&self) -> bool {
+        self.continuation_blocker().is_some()
+    }
+
+    fn continuation_blocker(&self) -> Option<&'static str> {
+        let t = self.current();
+        let f = &t.followups;
+        Some(match () {
+            _ if t.opening.pending() || !f.reading.is_empty() => "Dosyalar okunuyor…",
+            _ if t.along.reads() => "Alıntılar okunuyor…",
+            _ if self.pastes() => "Pano okunuyor…",
+            _ if t.brings() => "Dosya aktarımı sürüyor.",
+            _ if f.editing.is_some() => "Sıradaki mesajı kaydet veya düzenlemeden çık.",
+            _ if f.pending.is_some() || f.saved_rows().len() != f.queue.rows().len() => {
+                "Uzak sıra kaydediliyor…"
+            }
+            _ if f.direction.is_some() => "Canlı talimat için kabul bekleniyor.",
+            _ if f.interrupt.is_some() || f.later.is_some() || t.held.is_some() => {
+                "Bekleyen bir gönderim var."
+            }
+            _ if t.makes() => "Çalışma kopyası hazırlanıyor.",
+            _ if t.loading => "Geçmiş yükleniyor…",
+            _ if t.waiting() => "Önce bekleyen isteği yanıtla.",
+            _ if t.runs_there() => "Terminaldeki işlem sürüyor.",
+            _ if t.live_helpers() => "Alt ajanlar çalışıyor.",
+            _ if t.rounds.is_some() => "Otomatik turlar sürüyor.",
+            _ if t.ssh.as_ref().is_some_and(|s| {
+                s.asks() || s.delivery.awaiting_receipt() || s.delivery.queue_pending()
+            }) =>
+            {
+                "Uzak bilgisayardan onay bekleniyor."
+            }
+            _ if t.busy => "Asistanı değiştirmek için önce yanıtın bitmesini bekle veya durdur.",
+            _ => return None,
+        })
+    }
+
+    fn continue_now(&mut self, to: Connection) -> Task<Msg> {
+        let recorded = self.tab().prepare_transcript();
+        let task = self.hand_on(to, None);
+        let Some(change) = self.tab().transfer.as_mut() else {
+            return task;
+        };
+        if let Some(delta) = &mut change.delta {
+            delta.files = recorded.files;
+        }
+        let include = change.plan.count > 0;
+        self.finish_transfer(include, true)
+    }
+
     pub fn switch_provider(&mut self, to: Connection) -> Task<Msg> {
         self.menu = None;
         if to == self.current().chat.connection {
@@ -149,30 +371,85 @@ impl App {
         };
         let t = self.tab();
         let most = start.as_ref().map_or(t.docs.len(), |s| s.count);
-        let texts = t.docs.iter().take(most).enumerate();
-        let texts = texts.map(|(i, d)| match left {
-            Some(n) if n == i => (d.user, Cow::Borrowed("")),
-            _ => (d.user, d.handed()),
-        });
-        let texts: Vec<_> = texts.collect();
+        let mut texts = Vec::new();
+        let previous = t
+            .continuation
+            .as_ref()
+            .filter(|_| start.is_none() && to != t.chat.connection);
+        if let Some(previous) = previous {
+            let shared = t.carry.as_ref().map_or(&previous.shared, |p| &p.excerpts);
+            texts.extend(
+                shared
+                    .iter()
+                    .filter(|e| e.selected)
+                    .map(|e| (e.user, Cow::Borrowed(e.text.as_str()), e.source)),
+            );
+        }
+        let skip = previous.map_or(0, |p| p.through);
+        let mut delta = previous.map(|_| Delta::default());
+        let carried = texts.len();
+        for (i, d) in t.docs.iter().take(most).enumerate().skip(skip) {
+            if left != Some(i) {
+                if let Some(summary) = delta.as_mut() {
+                    summary.record_files(d);
+                    if !d.raw.trim().is_empty() {
+                        summary.fresh += 1;
+                    }
+                }
+                texts.push((d.user, d.handed(), Some(d.key)));
+            }
+        }
+        // Keep the newer occurrence, even for a short repeated correction.
+        if let Some(summary) = delta.as_mut() {
+            let (old, new) = texts.split_at(carried);
+            let recent: std::collections::HashSet<_> = new
+                .iter()
+                .rev()
+                .take(48)
+                .map(|(user, text, _)| (*user, text.as_ref()))
+                .collect();
+            let remove: Vec<_> = old
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (user, text, _))| {
+                    recent.contains(&(*user, text.as_ref())).then_some(i)
+                })
+                .collect();
+            summary.repeated = remove.len();
+            for i in remove.into_iter().rev() {
+                texts.remove(i);
+            }
+        }
         let written = start.as_ref().map(Start::written);
         let own = t.draft.text().len();
         let draft = written.unwrap_or_else(|| own + t.along.size(own));
-        let plan = Transfer::preview(to, model, capacity, draft, texts.len(), |i| {
+        let files = start.as_ref().map_or(t.pictures.len(), Start::attachments);
+        let draft = draft.saturating_add(Transfer::reserve(files));
+        let mut plan = Transfer::preview(to, model, capacity, draft, texts.len(), |i| {
             (texts[i].0, texts[i].1.as_ref())
         });
-        let written = texts.iter().filter(|(_, text)| !text.trim().is_empty());
+        for excerpt in &mut plan.excerpts {
+            excerpt.source = texts[excerpt.index].2;
+        }
+        let written = texts.iter().filter(|(_, text, _)| !text.trim().is_empty());
         let taken = plan.excerpts.len() + plan.guarded;
         let unfit = written.count().saturating_sub(taken);
         t.transfer = Some(Change {
             plan,
+            delta,
+            review: false,
             dir,
             exact: false,
             unfit,
             start,
             brought: left.is_some(),
+            waiting: None,
         });
-        if t.chat.id.is_none() && t.docs.is_empty() {
+        if t.chat.id.is_none()
+            && t.docs.is_empty()
+            && t.continuation.is_none()
+            && t.followups.saved_rows().is_empty()
+        {
             return self.apply_transfer(false);
         }
         Task::none()
@@ -182,8 +459,63 @@ impl App {
         if self.current().id != id {
             return Task::none();
         }
-        if let Act::Go(include) = act {
-            return self.apply_transfer(include);
+        if self
+            .current()
+            .transfer
+            .as_ref()
+            .is_some_and(|change| change.waiting.is_some())
+        {
+            return self.queue_choice(act);
+        }
+        match act {
+            Act::LeaveQueue | Act::MoveQueue => return Task::none(),
+            Act::Continue(to) => return self.continue_with(to),
+            Act::Inspect(key) => {
+                let t = self.tab();
+                if t.transfer.as_ref().is_some_and(|c| {
+                    c.review && c.plan.excerpts.iter().any(|e| e.source == Some(key))
+                }) && t.docs.iter().any(|d| d.key == key)
+                {
+                    let change = t.transfer.take().unwrap();
+                    if change.plan.count > 0 {
+                        t.carry = Some(change.plan);
+                    } else {
+                        return self.update(Msg::RemoveContext);
+                    }
+                    return self.update(crate::walk::Act::To(id, key).into());
+                }
+                return Task::none();
+            }
+            Act::Source => {
+                if let Some(open) = self.previous_chat().and_then(|key| self.opens_key(key)) {
+                    return self.update(open);
+                }
+                return self.toast(crate::toast::Toast::error(
+                    "Önceki sohbet bu cihazda bulunamadı.",
+                ));
+            }
+            Act::Review => {
+                let t = self.tab();
+                if !t.occupied()
+                    && t.continuation.is_some()
+                    && let Some(plan) = t.carry.clone()
+                {
+                    t.transfer = Some(Change {
+                        unfit: plan.omitted.saturating_sub(plan.guarded),
+                        plan,
+                        delta: t.continuation.as_ref().and_then(|prev| prev.delta.clone()),
+                        review: true,
+                        dir: None,
+                        exact: false,
+                        start: None,
+                        brought: false,
+                        waiting: None,
+                    });
+                }
+                return Task::none();
+            }
+            Act::Go(include) => return self.apply_transfer(include),
+            _ => {}
         }
         if let Some(change) = &mut self.tab().transfer {
             let rows = &mut change.plan.excerpts;
@@ -194,14 +526,30 @@ impl App {
                     }
                 }
                 Act::All(on) => rows.iter_mut().for_each(|row| row.selected = on),
+                Act::Group(kind) => {
+                    let on = rows.iter().any(|e| e.topic == kind && !e.selected);
+                    for e in rows.iter_mut().filter(|e| e.topic == kind) {
+                        e.selected = on;
+                    }
+                }
                 Act::Exact(on) => change.exact = on,
-                Act::Go(_) => {}
+                Act::Go(_)
+                | Act::Inspect(_)
+                | Act::Review
+                | Act::Continue(_)
+                | Act::Source
+                | Act::LeaveQueue
+                | Act::MoveQueue => unreachable!(),
             }
             change.plan.rebuild()
         }
         Task::none()
     }
     fn apply_transfer(&mut self, include: bool) -> Task<Msg> {
+        self.finish_transfer(include, false)
+    }
+    fn finish_transfer(&mut self, include: bool, automatic: bool) -> Task<Msg> {
+        let source = self.chat_key(self.current());
         let old = self.tab();
         if old.busy || old.loading || old.waiting() {
             return Task::none();
@@ -210,14 +558,33 @@ impl App {
         let Some(change) = old.transfer.take_if(ready) else {
             return Task::none();
         };
+        if change.review {
+            if include {
+                old.carry = Some(change.plan);
+                return focus();
+            }
+            return self.update(Msg::RemoveContext);
+        }
         if let Some(start) = change.start {
             return self.branch_quoted(start, include.then_some(change.plan));
         }
         // The other assistant takes over what waited for the quota.
         old.due = None;
         let dir = change.dir.unwrap_or_else(|| old.chat.cwd.clone());
-        let change = change.plan;
+        let unfit = change.unfit;
+        let delta = change.delta;
+        let mut change = change.plan;
         let (far, thinking) = (old.ssh.is_some(), old.chat.thinking);
+        let release = if automatic && old.ssh.as_ref().is_some_and(|s| s.key != 0) {
+            let id = old.id;
+            self.ssh_request(
+                id,
+                crate::ssh::Op::Release,
+                serde_json::json!({"op":"release"}),
+            )
+        } else {
+            Task::none()
+        };
         let mut chat = match far {
             true => Chat::at(change.to, dir, None).expect("new chat"),
             false => self.fresh_chat(change.to, dir),
@@ -225,9 +592,16 @@ impl App {
         chat.thinking = thinking;
         self.serial += 1;
         let mut next = Tab::new(self.serial, chat, "Yeni sohbet".into());
+        let space = self.current().ssh.as_ref().map(|s| s.space.as_str());
+        if let Some(options) = self.cached_acp_options(change.to, space, next.chat.model.as_deref())
+        {
+            next.options = options;
+        }
         let old = self.tab();
         next.ssh = old.ssh.as_ref().map(|s| crate::ssh::Target {
             space: s.space.clone(),
+            modes: s.modes,
+            frees: s.frees,
             ..Default::default()
         });
         std::mem::swap(&mut next.draft, &mut old.draft);
@@ -239,7 +613,29 @@ impl App {
         if old.welcome() {
             next.place = old.place
         }
-        if include {
+        if automatic {
+            next.title = old.title.clone();
+            next.named = true;
+            let prior = old.continuation.take().filter(|_| source.is_none());
+            next.continuation = Some(Continuation {
+                from: prior.as_ref().map_or(old.chat.connection, |p| p.from),
+                source: source.or_else(|| prior.and_then(|p| p.source)),
+                through: old.docs.len(),
+                shared: Vec::new(),
+                delta,
+            });
+            next.turn = old.turn;
+            next.follow = old.follow;
+            next.scroll = old.scroll;
+            next.docs = std::mem::take(&mut old.docs);
+            next.reflow();
+            if include {
+                change.omitted = change.guarded + unfit;
+                next.carry = Some(change);
+            } else {
+                next.notice = "Aktarılabilecek metin yok. Sohbet geçmişi burada kalır.".into();
+            }
+        } else if include {
             // The first message starts with the carried text, so the title the
             // assistant derives from it would say nothing.
             next.title = old.title.clone();
@@ -249,18 +645,15 @@ impl App {
             }
             next.carry = Some(change);
         }
-        let lives = |a: &crate::turn::Attempt| a.agents.iter().any(|x| x.status.live());
-        let crew = |d: &Doc| d.attempt.as_deref().is_some_and(lives);
         // What still runs for the old chat would end with it.
-        let runs = !old.chores().is_empty() || old.docs.iter().any(crew);
-        if old.followups.queue.rows().is_empty() && !runs {
+        if old.followups.saved_rows().is_empty() && !old.live_helpers() {
             *old = next;
         } else {
             old.followups.queue.pause();
             self.active = self.tabs.len();
             self.tabs.push(next)
         }
-        self.activate()
+        Task::batch([release, self.activate()])
     }
 }
 

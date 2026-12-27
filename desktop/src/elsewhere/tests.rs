@@ -194,6 +194,52 @@ fn a_first_turn_that_runs_leaves_no_empty_chat() {
 }
 
 #[test]
+fn a_fast_stop_and_a_retry_in_one_poll_stay_separate() {
+    let (mut app, _) = App::new();
+    let t = app.tab();
+    t.chat.connection = Connection::Codex;
+    t.log = Some(Log::default());
+    let at = Some(time::now());
+    let entry = |user, part| Entry {
+        user,
+        part,
+        at,
+        pictures: 0,
+        sent: Vec::new(),
+        mark: None,
+    };
+    let ask = || entry(true, Part::Text("Devam".into()));
+    let stop = || entry(false, Part::Stopped);
+    let poll = |fresh, state| News {
+        fresh,
+        state,
+        last: at,
+    };
+    t.hear(&poll(vec![ask(), stop(), ask()], State::Runs));
+    assert_eq!(t.docs.len(), 4);
+    assert_eq!(t.docs[1].attempt.as_ref().unwrap().status, Phase::Stopped);
+    assert_eq!(t.docs[2].input, Some(t.live().unwrap().input));
+    t.hear(&poll(vec![stop()], State::Stopped));
+    t.hear(&poll(vec![], State::Stopped));
+    assert_eq!(t.docs.len(), 4);
+    assert_eq!(t.docs[3].attempt.as_ref().unwrap().status, Phase::Stopped);
+    assert!(!t.runs_there());
+
+    // Hosts without step entries tell only the final state of the poll.
+    t.hear(&poll(vec![ask()], State::Stopped));
+    assert_eq!(t.docs.len(), 6);
+    let stopped = t.docs[5].attempt.as_ref().unwrap();
+    assert_eq!(stopped.status, Phase::Stopped);
+    assert_eq!(t.docs[4].input, Some(stopped.input));
+    let mut picture = ask();
+    picture.pictures = 1;
+    t.hear(&poll(vec![picture, stop()], State::Stopped));
+    let last = t.docs.last().unwrap().attempt.as_ref().unwrap();
+    assert!(last.observed && !last.past());
+    assert!(t.retry(last.id).is_none());
+}
+
+#[test]
 fn a_turn_that_begins_before_its_question_is_one_turn() {
     let log = Terminal::new();
     log.asks("Eski");

@@ -1,5 +1,5 @@
 //! One short message over the page: what just happened, and a way to undo it.
-//! A new one replaces the old one, and it leaves by itself.
+//! A displaced action waits for its turn without expiring in the background.
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
@@ -41,6 +41,8 @@ pub struct Toast {
     kind: Kind,
     action: Option<(&'static str, Box<Msg>)>,
     until: Option<Instant>,
+    hovered: bool,
+    focused: bool,
 }
 impl Toast {
     pub fn new(text: impl Into<String>) -> Self {
@@ -49,6 +51,8 @@ impl Toast {
             kind: Kind::Done,
             action: None,
             until: None,
+            hovered: false,
+            focused: false,
         }
     }
     pub fn error(text: impl Into<String>) -> Self {
@@ -128,18 +132,60 @@ impl App {
         self.copied.is_some_and(|(copied, _)| copied == what)
     }
     pub(crate) fn toast(&mut self, mut toast: Toast) -> Task<Msg> {
-        toast.rest(false);
-        self.toast = Some(toast);
+        if self.toast.as_ref().is_some_and(|t| t.focused || t.hovered)
+            && toast.kind != Kind::Working
+        {
+            self.waiting_toasts.push_back(toast);
+        } else {
+            if let Some(current) = self.toast.take().filter(|t| !t.passing()) {
+                self.waiting_toasts.push_front(current);
+            }
+            toast.rest(false);
+            self.toast = Some(toast);
+        }
         Task::none()
     }
     pub(crate) fn hold_toast(&mut self, held: bool) {
         if let Some(t) = &mut self.toast {
-            t.rest(held)
+            t.hovered = held;
+            t.rest(held || t.focused)
         }
+    }
+    pub(crate) fn focus_toast(&mut self, held: bool) {
+        if let Some(t) = &mut self.toast {
+            t.focused = held;
+            t.rest(held || t.hovered)
+        }
+    }
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.toast = self.waiting_toasts.pop_front().map(|mut next| {
+            next.focused = false;
+            next.hovered = false;
+            next.rest(false);
+            next
+        });
+    }
+    pub(crate) fn next_toast(&mut self) {
+        if !self.waiting_toasts.is_empty() {
+            if let Some(current) = self.toast.take() {
+                self.waiting_toasts.push_back(current);
+            }
+            self.dismiss_toast();
+        }
+    }
+    pub(crate) fn toast_action(&mut self) -> Task<Msg> {
+        let Some((_, action)) = self.toast.take().and_then(|t| t.action) else {
+            return Task::none();
+        };
+        let task = self.update(*action);
+        if self.toast.is_none() {
+            self.dismiss_toast();
+        }
+        task
     }
     pub(crate) fn expire_toast(&mut self, now: Instant) {
         if self.toast.as_ref().is_some_and(|t| t.over(now)) {
-            self.toast = None
+            self.dismiss_toast();
         }
         self.copied = self.copied.filter(|(_, until)| now < *until)
     }
@@ -154,7 +200,7 @@ impl App {
         };
         // Words for more than one line leave room for the buttons.
         let line = if t.action.is_some() { 34 } else { 52 };
-        let long = t.text.chars().count() > line;
+        let long = !self.waiting_toasts.is_empty() || t.text.chars().count() > line;
         // A small file is here before anybody can read how far it is.
         let part = self.fetch_part().filter(|_| t.kind == Kind::Working);
         let words = match part.filter(|part| *part > 0) {
@@ -172,12 +218,33 @@ impl App {
         .spacing(10)
         .align_y(Center)
         .padding(Padding::ZERO.left(14));
-        if let Some((name, msg)) = &t.action {
+        if let Some((name, action)) = &t.action {
+            // Navigation can be repeated. Undo and other one-shot actions must
+            // first leave the queue so they cannot be applied a second time.
+            let message = match action.as_ref() {
+                Msg::Act(crate::sidebar::act::Act::Folder(_))
+                | Msg::Editor(_)
+                | Msg::Page(_)
+                | Msg::Focus(_)
+                | Msg::OpenLink(_) => (**action).clone(),
+                _ => Msg::ToastAction,
+            };
             let face = button(text(*name).size(13).font(weight(Weight::Semibold)))
                 .padding([6, 10])
                 .style(|theme, status| crate::theme::control(theme, status, false))
-                .on_press((**msg).clone());
-            body = body.push(focusable(face.into(), (**msg).clone()))
+                .on_press(message.clone());
+            body = body.push(focusable(face.into(), message))
+        }
+        if !self.waiting_toasts.is_empty() {
+            let next = button(text(format!("+{}", self.waiting_toasts.len())).size(13))
+                .padding([6, 8])
+                .style(|theme, status| crate::theme::control(theme, status, false))
+                .on_press(Msg::NextToast);
+            body = body.push(crate::kit::tip(
+                focusable(next.into(), Msg::NextToast),
+                "Sıradaki bildirim",
+                iced::widget::tooltip::Position::Bottom,
+            ));
         }
         let close = button(container(icon("close", c.muted)).center(28))
             .padding(0)
@@ -192,7 +259,7 @@ impl App {
             .on_enter(Msg::HoldToast(true))
             .on_exit(Msg::HoldToast(false));
         let place = self.toast_place();
-        let card = self.arrives(card, -8.);
+        let card = self.arrives(crate::layer::watch_toast(card.into(), t.focused), -8.);
         Some(container(card).center_x(Fill).padding(place).into())
     }
     /// Below the header, in the middle of what the list leaves free. A panel that has
@@ -253,6 +320,30 @@ mod tests {
         e.rest(false);
         assert!(!e.over(now + SHOWN + Duration::from_secs(1)));
     }
+    #[test]
+    fn focused_undo_survives_timeout_and_another_message() {
+        let mut a = App::new().0;
+        let _ = a.toast(Toast::new("A").action("Geri al", Msg::Seen));
+        let mut window = Window::new();
+        for _ in 0..2 {
+            let step = a.update(Msg::NextFocus(true));
+            window.carry(&a, step);
+            window.settle(&mut a);
+        }
+        assert!(a.toast.as_ref().unwrap().focused);
+        a.hold_toast(true);
+        a.hold_toast(false);
+        let _ = a.toast(Toast::new("B"));
+        a.expire_toast(Instant::now() + Duration::from_secs(60));
+        assert_eq!(a.toast.as_ref().unwrap().words(), "A");
+        a.next_toast();
+        assert_eq!(a.toast.as_ref().unwrap().words(), "B");
+        a.dismiss_toast();
+        assert_eq!(a.toast.as_ref().unwrap().words(), "A");
+        a.expire_toast(Instant::now() + Duration::from_secs(60));
+        assert!(a.toast.is_none());
+    }
+
     #[test]
     fn long_words_leave_room_for_the_button() {
         let (mut a, _) = App::new();

@@ -40,6 +40,7 @@ pub enum Part {
 }
 #[derive(Clone, Debug)]
 pub enum Act {
+    Target(bool),
     Typed(bool, Part, String),
     /// Toggle the visual swatch + RGB picker for this colour slot.
     TogglePicker(bool, Part),
@@ -116,11 +117,25 @@ impl App {
             .iter()
             .map(|&half| Some(self.theme_row(half, mode == 0, c)));
         let rows = std::iter::once(Some(modes)).chain(themes);
+        let dark = self.extra.color_target.unwrap_or(dark);
+        let target = kit::segmented(
+            [
+                ("Açık tema", !dark, Act::Target(false).into()),
+                ("Koyu tema", dark, Act::Target(true).into()),
+            ],
+            c,
+        );
         let own = match dark {
             true => "Koyu temanın renkleri",
             false => "Açık temanın renkleri",
         };
         let tones = [
+            Some(setting(
+                "Düzenlenecek tema",
+                "Renkler yalnızca seçtiğin temaya uygulanır.",
+                target,
+                c,
+            )),
             Some(self.accents(dark, c)),
             self.picker_row(dark, Part::Accent, c),
             Some(self.tone_row(dark, Part::Ground, c)),
@@ -174,8 +189,8 @@ impl App {
         let plain = Ink::palette(self.prefs.half(dark), dark);
         let all = ACCENTS.iter().enumerate().map(|(n, (name, ..))| {
             let n = n as u8;
-            let chosen = !own && self.prefs.accent == n;
-            let msg = Msg::from(Set::Accent(n));
+            let chosen = !own && self.prefs.accent_for(dark) == n;
+            let msg = Msg::from(Set::AccentFor(dark, n));
             let dot = button(swatch(plain.accent(n).send, Color::TRANSPARENT))
                 .padding(AROUND)
                 .on_press(msg.clone())
@@ -212,6 +227,17 @@ impl App {
         };
         setting(title, words, self.tone_field(dark, part, c), c)
     }
+    fn color_pair(&self, dark: bool, part: Part) -> (u32, u32) {
+        let paint = self.prefs.paint(dark);
+        let ink = self.prefs.ink(dark);
+        let (requested, applied) = match part {
+            Part::Accent => (paint.accent, ink.mint),
+            Part::Ground => (paint.ground, ink.bg),
+            Part::Text => (paint.text, ink.fg),
+        };
+        let applied = paint::number(applied);
+        (requested.unwrap_or(applied), applied)
+    }
     fn tone_field(&self, dark: bool, part: Part, c: Ink) -> El<'_> {
         let ink = self.prefs.ink(dark);
         let tone = match part {
@@ -221,7 +247,10 @@ impl App {
         };
         let typed = self.extra.typed.as_ref();
         let typed = typed.filter(|(half, own, _)| (*half, *own) == (dark, part));
-        let text = typed.map_or_else(|| paint::written(paint::number(tone)), |(.., t)| t.clone());
+        let text = typed.map_or_else(
+            || paint::written(self.color_pair(dark, part).0),
+            |(.., t)| t.clone(),
+        );
         let line = field("#RRGGBB", &text)
             .width(104)
             .font(crate::theme::mono())
@@ -259,12 +288,7 @@ impl App {
             return None;
         }
         let ink = self.prefs.ink(dark);
-        let tone = match part {
-            Part::Accent => ink.mint,
-            Part::Ground => ink.bg,
-            Part::Text => ink.fg,
-        };
-        let num = paint::number(tone);
+        let (num, applied) = self.color_pair(dark, part);
         let (r, g, b) = (
             ((num >> 16) & 0xff) as u8,
             ((num >> 8) & 0xff) as u8,
@@ -313,24 +337,41 @@ impl App {
             .spacing(8)
             .align_y(Center)
         };
-        let ratio = contrast_ratio(ink.bg, ink.fg);
-        let grade = if ratio >= 7.0 {
-            "AAA"
-        } else if ratio >= 4.5 {
-            "AA"
-        } else {
-            "Düşük"
+        let ratio = |label: &str, fg: Color, bg: Color| {
+            let value = paint::contrast(fg, bg);
+            let label = crate::lang::say(label);
+            small(
+                format!("{label} · {value:.2}:1"),
+                if value >= 4.5 { c.fg } else { c.gold },
+            )
         };
-        let badge = small(
-            format!("Kontrast {ratio:.1}:1 · {grade}"),
-            if ratio >= 4.5 { c.mint } else { c.gold },
-        );
+        let badge: El<'_> = match part {
+            Part::Accent => column![
+                ratio("Bağlantı ve zemin", ink.mint, ink.bg),
+                ratio("Düğme ve etiket", ink.send, ink.bg),
+            ]
+            .spacing(4)
+            .into(),
+            _ => ratio("Metin ve zemin", ink.fg, ink.bg),
+        };
+        let correction = (num != applied).then(|| {
+            let adjusted = crate::lang::say("Otomatik düzeltme");
+            small(
+                format!(
+                    "{adjusted} · {} → {}",
+                    paint::written(num),
+                    paint::written(applied)
+                ),
+                c.fg,
+            )
+        });
         let body = column![
             grid,
             channel("R", 0, r),
             channel("G", 1, g),
             channel("B", 2, b),
             badge,
+            correction,
         ]
         .spacing(8);
         Some(
@@ -342,6 +383,12 @@ impl App {
     }
     pub(crate) fn colors_act(&mut self, act: Act) -> Task<Msg> {
         match act {
+            Act::Target(dark) => {
+                self.extra.color_target = Some(dark);
+                self.extra.typed = None;
+                self.extra.picker = None;
+                Task::none()
+            }
             Act::TogglePicker(dark, part) => {
                 self.extra.picker = if self.extra.picker == Some((dark, part)) {
                     None
@@ -355,13 +402,7 @@ impl App {
                 self.tone(dark, part, tone)
             }
             Act::Channel(dark, part, idx, val) => {
-                let ink = self.prefs.ink(dark);
-                let tone = match part {
-                    Part::Accent => ink.mint,
-                    Part::Ground => ink.bg,
-                    Part::Text => ink.fg,
-                };
-                let num = paint::number(tone);
+                let (num, _) = self.color_pair(dark, part);
                 let mut r = ((num >> 16) & 0xff) as u8;
                 let mut g = ((num >> 8) & 0xff) as u8;
                 let mut b = (num & 0xff) as u8;
@@ -422,21 +463,6 @@ fn swatch<'a>(tone: Color, edge: Color) -> El<'a> {
         .style(move |_| surface(tone, edge, DOT / 2.))
         .into()
 }
-fn rel_lum(c: Color) -> f32 {
-    let lin = |v: f32| {
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-}
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (rel_lum(a), rel_lum(b));
-    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
 fn mode_card<'a>(name: &'a str, drawn: El<'a>, chosen: bool, set: Set, c: Ink) -> El<'a> {
     let msg: Msg = set.into();
     let face = container(drawn).height(picture::HEIGHT).padding(AROUND);
@@ -478,6 +504,33 @@ mod tests {
         a.system_dark = true;
         (a.page, a.preferences) = (Page::Settings, SettingsTab::Look);
         a
+    }
+    #[test]
+    fn preset_edits_are_local_and_color_corrections_show_the_real_values() {
+        let mut a = app();
+        let _ = a.colors_act(Act::Pick(false, Part::Accent, 0x14603a));
+        let _ = a.update(Set::AccentFor(true, 1).into());
+        assert_eq!(a.prefs.paint(false).accent, Some(0x14603a));
+        assert_eq!(a.prefs.accent_for(false), 0);
+        assert_eq!(a.prefs.ink(true).mint, Ink::new(true).accent(1).mint);
+        let _ = a.update(Set::BoldScrollbars(true).into());
+        let read = crate::platform::Prefs::parse(a.prefs.encode().as_bytes());
+        assert_eq!(read.accent_for(true), 1);
+        assert_eq!(read.accent_for(false), 0);
+        assert!(read.bold_scrollbars);
+        let _ = a.colors_act(Act::Pick(true, Part::Accent, 0));
+        let (raw, applied) = a.color_pair(true, Part::Accent);
+        assert_eq!(raw, 0);
+        assert_ne!(raw, applied);
+        let _ = a.colors_act(Act::TogglePicker(true, Part::Accent));
+        let texts = Window::new().texts(&a);
+        assert!(texts.iter().any(|s| s.contains("Bağlantı ve zemin")));
+        assert!(texts.iter().any(|s| s.contains("Düğme ve etiket")));
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.contains(&format!("#000000 → {}", paint::written(applied))))
+        );
     }
     #[test]
     fn a_mode_brings_back_the_theme_that_was_chosen_for_it() {
