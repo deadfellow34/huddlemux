@@ -505,13 +505,20 @@ fn manual_disconnect_suspends_automatic_retries() {
 fn sync_details_show_only_acknowledged_sources() {
     let (mut a, host) = app(true);
     let mut w = testing::Window::of(iced::Size::new(1200., 900.));
-    assert!(sees(&a, "Eşitleme"));
-    w.settle_on(&mut a, "Eşitleme");
-    assert!(sees(&a, "Alt ajanlar · —"));
+    w.texts(&a);
+    w.settle(&mut a);
+    for msg in w.clicked(&a, "✓ Güncel") {
+        let task = a.update(msg);
+        for reply in w.carry(&a, task) {
+            let _ = a.update(reply);
+        }
+    }
+    assert!(sees(&a, "Sohbet · şimdi"));
+    assert!(!sees(&a, "Alt ajanlar ·"));
     let mut v = told("runs", &[(true, "Yeni"), (false, "Başladı")]);
     v["agents"] = agent("Çalışıyor");
     host.says(v);
     pulse(&mut a);
     assert!(sees(&a, "Alt ajanlar · şimdi"));
-    assert!(sees(&a, "İzinler · —"));
+    assert!(!sees(&a, "İzinler ·"));
 }

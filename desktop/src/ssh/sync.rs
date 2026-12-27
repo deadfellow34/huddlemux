@@ -11,13 +11,21 @@ use iced::widget::{column, row};
 
 #[derive(Default)]
 pub(crate) struct SyncStatus {
-    pub(super) expanded: bool,
     pub(super) chat: Option<Instant>,
     pub(super) agents: Option<Instant>,
     pub(super) permissions: Option<Instant>,
     pub(super) queue: Option<Instant>,
 }
 impl SyncStatus {
+    // A fresh transcript alone cannot vouch for a pending send or an older queue.
+    pub(super) fn fresh(&self) -> bool {
+        self.chat.is_some()
+            && [self.chat, self.agents, self.permissions, self.queue]
+                .into_iter()
+                .flatten()
+                .all(|at| at.elapsed().as_secs() < 30)
+    }
+
     fn available(t: &Tab, link: &Link, history: bool) -> bool {
         let Some(s) = &t.ssh else { return false };
         if t.loading
@@ -47,34 +55,33 @@ impl SyncStatus {
 
     pub(super) fn panel(&self, t: &Tab, link: &Link, c: Ink) -> Option<El<'static>> {
         let s = t.ssh.as_ref()?;
-        if !self.expanded || s.lost {
+        if s.lost || link.pipe.closed() || s.key == 0 {
             return None;
         }
         let mut labels = row![].spacing(12);
-        let mut missing = false;
-        for (name, stamp, fallback) in [
-            (pick("Sohbet", "Chat"), self.chat, false),
-            (
-                pick("Alt ajanlar", "Subagents"),
-                self.agents,
-                !s.previous_agents.is_empty(),
-            ),
-            (pick("İzinler", "Permissions"), self.permissions, false),
-            (pick("Sıra", "Queue"), self.queue, false),
+        let mut empty = true;
+        for (name, stamp) in [
+            (pick("Sohbet", "Chat"), self.chat),
+            (pick("Alt ajanlar", "Subagents"), self.agents),
+            (pick("İzinler", "Permissions"), self.permissions),
+            (pick("Sıra", "Queue"), self.queue),
         ] {
-            missing |= stamp.is_none();
-            let age = stamp.map(|i| i.elapsed().as_secs());
+            let Some(stamp) = stamp else { continue };
+            empty = false;
+            let age = stamp.elapsed().as_secs();
             let when = match age {
-                None => "—".into(),
-                Some(0..=4) => pick("şimdi", "now").to_owned(),
-                Some(n @ 5..=59) => format!("{n} {}", pick("sn önce", "s ago")),
-                Some(n) => format!("{} {}", n / 60, pick("dk önce", "min ago")),
+                0..=4 => pick("şimdi", "now").to_owned(),
+                n @ 5..=59 => format!("{n} {}", pick("sn önce", "s ago")),
+                n => format!("{} {}", n / 60, pick("dk önce", "min ago")),
             };
-            let stale = age.is_some_and(|n| n >= 30) || (stamp.is_none() && fallback);
+            let stale = age >= 30;
             labels = labels.push(small(
                 format!("{name} · {when}"),
                 if stale { c.gold } else { c.muted },
             ));
+        }
+        if empty {
+            labels = labels.push(small("Bu bağlantıda henüz veri alınmadı.", c.muted));
         }
         let refresh = |history| {
             Self::available(t, link, history).then(|| message(Ui::SyncNow(t.id, history)))
@@ -90,13 +97,6 @@ impl SyncStatus {
                 Look::Outline,
                 refresh(true)
             )),
-            missing.then(|| small(
-                pick(
-                    "— Bu bağlantıda henüz veri alınmadı.",
-                    "— No data received on this connection."
-                ),
-                c.muted
-            ))
         ]
         .spacing(8);
         if !s.previous_agents.is_empty() {
@@ -108,7 +108,11 @@ impl SyncStatus {
                 c.gold,
             ));
         }
-        Some(column![labels.wrap(), second.wrap()].spacing(6).into())
+        Some(
+            column![small("Eşitleme", c.fg), labels.wrap(), second.wrap()]
+                .spacing(10)
+                .into(),
+        )
     }
 }
 

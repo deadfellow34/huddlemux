@@ -232,14 +232,14 @@ impl App {
             let words = if f.staged {
                 "Uzağa kaydet"
             } else if f.queue.paused {
-                "Sürdür"
+                "Sırayı sürdür"
             } else {
-                "Duraklat"
+                "Sırayı duraklat"
             };
             small_press(words, Msg::Queue(Action::Toggle), c)
         });
         // Both local and remote delivery claim only the first row.
-        let force = (uncertain.is_none()
+        let mut force = (uncertain.is_none()
             && open
             && self.offers_interrupt()
             && !f.missing_files(&rows[0])
@@ -248,16 +248,13 @@ impl App {
         .then(|| {
             let msg = Msg::Queue(Action::Interrupt(t.id, t.turn, Some(rows[0].id)));
             let hint = "Çalışan yanıtı durdurur. Durunca sıradaki ilk mesajı yeni turda gönderir.";
-            if self.chat_width() >= 465. {
+            if self.chat_width() >= 560. {
                 tip(small_press(FORCE, msg, c), hint, tooltip::Position::Top)
             } else {
                 small_tool("bolt", hint, msg, false, c)
             }
         });
-        let head = row![toggle, force, pause]
-            .spacing(2)
-            .align_y(Center)
-            .height(HEAD);
+        let head = row![toggle, pause].spacing(2).align_y(Center).height(HEAD);
         let mut body = column![sent, head];
         if let Some(s) = uncertain {
             let resolve = |retry| {
@@ -364,6 +361,7 @@ impl App {
                     }),
                     pictures::line(f.pictures(entry.id), c),
                     line(&entry.text, c),
+                    force.take(),
                     end,
                 ]
                 .spacing(8)

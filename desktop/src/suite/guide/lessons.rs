@@ -137,11 +137,21 @@ pub(super) fn results(filter: &str) -> Vec<usize> {
 impl App {
     pub(super) fn lessons(&self, c: Ink) -> Column<'_, Msg> {
         let s = &self.extra.suite.guide;
-        let mut body = column![searching(
-            field("Konu ara · kota, SSH, token…", &s.filter).on_input(|q| event(Action::Search(q))),
-            c
-        )]
-        .spacing(12);
+        let compact = self.height < 600.;
+        let browse = !compact || s.topics || !LESSONS[s.lesson].matches(&s.filter);
+        let mut body = column![
+            compact.then(|| button(
+                format!("{} · {}", say("Konular"), say(LESSONS[s.lesson].title)),
+                browse,
+                event(Action::Topics)
+            )),
+            browse.then(|| searching(
+                field("Konu ara · kota, SSH, token…", &s.filter)
+                    .on_input(|q| event(Action::Search(q))),
+                c
+            ))
+        ]
+        .spacing(if compact { 8 } else { 12 });
         let mut tabs = row![].spacing(6);
         let matches = results(&s.filter);
         for &i in &matches {
@@ -155,7 +165,9 @@ impl App {
                 c.muted,
             ));
         };
-        body = body.push(tabs.wrap());
+        if browse {
+            body = body.push(tabs.wrap());
+        }
         let l = &LESSONS[s.lesson];
         body = body
             .push(small(

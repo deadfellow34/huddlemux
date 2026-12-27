@@ -484,13 +484,20 @@ impl App {
     }
 
     pub fn sidebar(&self, c: Ink) -> El<'_> {
-        let brand = row![
-            glyph("mark", c.copper, 22.),
+        // Reserve space for both controls when the native title bar is absent.
+        let name: El = if self.prefs.left < if self.extra.bar.on { 236. } else { 276. } {
+            space().width(Fill).into()
+        } else {
             fit::own("Huddlemux")
                 .size(17.)
                 .font(weight(Weight::Semibold))
                 .width(Fill)
-                .color(c.fg),
+                .color(c.fg)
+                .into()
+        };
+        let brand = row![
+            glyph("mark", c.copper, 22.),
+            name,
             crate::navigation::search_tool(c),
             // The bar on top has it as well.
             (!self.extra.bar.on).then(|| tool(
@@ -504,9 +511,23 @@ impl App {
         .spacing(if self.prefs.left < 248. { 4 } else { 8 })
         .align_y(Center)
         .padding(Padding::ZERO.left(9));
+        let destination = |sign, label: &'static str, page| {
+            let msg = Msg::Page(page);
+            if self.prefs.left >= 266. {
+                return entry(sign, label, msg, false, c);
+            }
+            let face = row![icon(sign, c.muted), small(label, c.fg)]
+                .spacing(6)
+                .align_y(Center);
+            let item = button(container(face).center_y(ROW).width(Fill))
+                .padding([0, 4])
+                .style(|theme, status| control(theme, status, false))
+                .on_press(msg.clone());
+            focusable(item.into(), msg)
+        };
         let foot = row![
-            entry("settings", "Ayarlar", Msg::Page(Page::Settings), false, c),
-            entry("bars", "Kullanım", Msg::Page(Page::Usage), false, c)
+            destination("settings", "Ayarlar", Page::Settings),
+            destination("bars", "Kullanım", Page::Usage)
         ]
         .height(FOOT_H)
         .spacing(4)

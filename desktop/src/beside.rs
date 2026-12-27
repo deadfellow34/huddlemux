@@ -84,11 +84,24 @@ fn place(at: Rectangle, menu: Size, window: Size) -> Point {
 struct Beside<'a> {
     menu: El<'a>,
     at: Option<Rectangle>,
+    prefer_above: bool,
 }
 /// Puts a menu beside this part of the window. Until the place is known, nothing of
 /// the menu is drawn.
 pub fn beside(menu: El<'_>, at: Option<Rectangle>) -> El<'_> {
-    El::new(Beside { menu, at })
+    El::new(Beside {
+        menu,
+        at,
+        prefer_above: false,
+    })
+}
+
+pub fn above(menu: El<'_>, at: Option<Rectangle>) -> El<'_> {
+    El::new(Beside {
+        menu,
+        at,
+        prefer_above: true,
+    })
 }
 impl Widget<Msg, Theme, Renderer> for Beside<'_> {
     fn children(&self) -> Vec<Tree> {
@@ -109,7 +122,11 @@ impl Widget<Msg, Theme, Renderer> for Beside<'_> {
         let limits = layout::Limits::new(Size::ZERO, room);
         let menu = self.menu.as_widget_mut();
         let menu = menu.layout(&mut tree.children[0], r, &limits);
-        let at = place(self.at.unwrap_or_default(), menu.size(), window);
+        let anchor = self.at.unwrap_or_default();
+        let mut at = place(anchor, menu.size(), window);
+        if self.prefer_above {
+            at.y = (anchor.y - GAP - menu.size().height).max(EDGE);
+        }
         layout::Node::with_children(window, vec![menu.move_to(at)])
     }
     fn draw(

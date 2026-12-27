@@ -379,6 +379,8 @@ impl Wish {
                 "file_path" | "filePath" | "path" | "old_string" | "oldString" | "new_string"
                 | "newString" | "content" | "edits"
                     if drawn => {}
+                // An omitted working directory uses the project's location.
+                "cwd" | "workdir" if matches!(value, Value::String(path) if path.is_empty()) => {}
                 "command" | "cmd" if self.command.is_empty() => self.command = command(value),
                 "kind" if value.text() == "command" => {}
                 "kind" if value.text() == "writeStdin" => {
@@ -411,6 +413,13 @@ mod tests {
         fields
             .find(|(n, _)| n == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn empty_working_directory_uses_the_project_location() {
+        let w = Wish::read(r#"{"command":"ls","cwd":""}"#);
+        assert!(w.folder().is_none());
+        assert_eq!(w.command, "ls");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use iced::{
     Alignment::Center,
     Length::Fill,
     font::Weight,
-    widget::{Column, Row, column, container, opaque, row, space, stack},
+    widget::{Column, Row, column, container, opaque, row, stack},
 };
 
 pub(crate) const BODY: &str = "dialog-body";
@@ -52,7 +52,7 @@ impl App {
             .color(c.fg)
             .width(Fill);
         let head = row![dialog.sign, title].spacing(10).align_y(Center);
-        let bar = row![space().width(Fill), dialog.bar.spacing(8).align_y(Center)];
+        let bar = container(dialog.bar.spacing(8).align_y(Center)).align_right(Fill);
         let body = scroll_beside(dialog.body.spacing(14), 6.).width(Fill);
         let body = more_below(body, BODY, 0., c.layer, c);
         let room = (self.height - AROUND).max(LOWEST);

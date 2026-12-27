@@ -280,13 +280,26 @@ impl App {
             self.ssh_link().map_or(0, |l| l.generation)
         )
     }
+    fn continuity_problem(&self) -> Option<&'static str> {
+        let s = self.current().ssh.as_ref()?;
+        match self.ssh_link() {
+            Some(l) if !s.lost && !l.pipe.closed() => {
+                if !l.knows(continuity::FEATURE) {
+                    Some("Uzak CLI bu özelliği desteklemiyor.")
+                } else if !l.write {
+                    Some("Devam etmek için sohbette Yazmayı aç düğmesini kullan.")
+                } else if !self.may_work() {
+                    Some("Bu SSH sohbeti şu anda yazmaya uygun değil.")
+                } else {
+                    None
+                }
+            }
+            _ => Some("SSH bağlantısı kapalı. Önce yeniden bağlan."),
+        }
+    }
     pub(super) fn continuity_act(&mut self, a: Action) -> Task<Msg> {
         let key = self.continuation_key();
-        let enabled = self.may_work()
-            && (self.current().ssh.is_none()
-                || self
-                    .ssh_link()
-                    .is_some_and(|l| l.knows(continuity::FEATURE)));
+        let problem = self.continuity_problem();
         if matches!(a, Action::Open) {
             let dir = &self.current().chat.cwd;
             let space = self.current().ssh.as_ref().map(|s| &s.space);
@@ -311,9 +324,9 @@ impl App {
         if s.project != key {
             return Task::none();
         }
-        if !enabled {
+        if problem.is_some() {
             s.pending = false;
-            s.error = "SSH için yazma izni ve güncel sunucu gerekir.".into();
+            s.error.clear();
             return Task::none();
         }
         if let Action::Done(origin, epoch, full, res) = a {
@@ -599,12 +612,15 @@ impl App {
     }
     pub(super) fn continuity_card(&self, c: Ink) -> El<'_> {
         let s = &self.extra.suite.continuity;
-        let ready = !s.pending && s.project == self.continuation_key() && self.may_work();
+        let problem = self.continuity_problem();
+        let ready = !s.pending && s.project == self.continuation_key() && problem.is_none();
         let send = |a| ready.then(|| msg(a));
         let mut body=column![
             small("Bu projedeki sekmeleri ve taslakları proje bilgisayarında saklar. Yazma izni olan cihazlar okuyabilir. Her kayıt ayrı tutulur.",c.fg),
             small("Çakışmalar ve düzenlenen sıra mesajları ayrı taslak olur. Hiçbir mesaj gönderilmez.",c.muted),
             small(LIMIT,c.muted),
+            problem.map(|reason| small(reason, c.gold)),
+            self.ssh_link().is_some_and(|l| !l.pipe.closed() && !l.knows(continuity::FEATURE)).then(|| press_small("Uzak CLI sürümünü denetle", Look::Outline, Some(super::guide::Page::Health.message()))),
 
             s.pending.then(||small("Bekleniyor…",c.muted)),
             (!s.error.is_empty()).then(||small(&s.error,c.red))
@@ -640,9 +656,21 @@ impl App {
             });
         let left = continuity::LIMIT as i128 - used as i128;
         let valid = (1..=24).contains(&count) && left >= 0;
-        let label = crate::lang::say("Kalan alan");
+        let label = crate::lang::say(if left < 0 {
+            "Sınır aşımı"
+        } else {
+            "Kalan alan"
+        });
+        let kb = |bytes: usize| {
+            if bytes > 0 && bytes < 11 {
+                "<0.01 KB".to_owned()
+            } else {
+                format!("{:.2} KB", bytes as f64 / 1024.)
+            }
+        };
+        let remaining = kb(left.unsigned_abs() as usize);
         body = body.push(small(
-            format!("{target} · {count}/24 · {label} {left} B"),
+            format!("{target} · {count}/24 · {label} {remaining}"),
             if valid { c.fg } else { c.red },
         ));
         body = body.push(
@@ -674,10 +702,10 @@ impl App {
             };
             body = body.push(press_small(
                 format!(
-                    "{} {} · {title} {edit} · {} B",
+                    "{} {} · {title} {edit} · {}",
                     mark(tab.selected),
                     i + 1,
-                    tab.size()
+                    kb(tab.size())
                 ),
                 Look::Outline,
                 send(Action::Select(i, None)),
@@ -686,7 +714,7 @@ impl App {
                 for (j, (picture, bytes, on)) in tab.images.iter().enumerate() {
                     let name: String = picture.name().chars().take(36).collect();
                     body = body.push(press_small(
-                        format!("   {} {name} · {bytes} B", mark(*on)),
+                        format!("   {} {name} · {}", mark(*on), kb(*bytes)),
                         Look::Outline,
                         send(Action::Select(i, Some(j))),
                     ));

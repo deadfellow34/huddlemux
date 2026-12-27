@@ -4758,3 +4758,27 @@ Doğrulama klasörü	Verification folder
 Kayıtları karşılaştırmak için uzak Huddlemux’u güncelle.	Update Huddlemux on the remote computer to compare snapshots.
 Kısmi	Partial
 Bazı alt ajan kayıtları taranamadı. Kullanım eksik olabilir.	Some subagent logs could not be scanned. Usage may be incomplete.
+Yazmayı kapatmak bağlı işleri durdurur.	Disabling writing stops attached tasks.
+{count} görev	{count} tasks
+Kalıcı	Persistent
+Bu pencerede izlenen kalıcı görevler. Projedeki tüm uzak görevleri görmek için aç.	Persistent tasks tracked in this window. Open to see all remote tasks in the project.
+SSH yazma izni	SSH write access
+✓ Güncel	✓ Up to date
+Eşitleme ayrıntıları ve yenileme	Sync details and refresh
+Bu bağlantıda henüz veri alınmadı.	No data received on this connection yet.
+Sekme sınırına ulaşıldı	Tab limit reached
+Çevrimdışı	Offline
+{name} bağlantısı kesildi	Disconnected from {name}
+Uzak görevler alınamadı.	Could not load remote tasks.
+Sırayı sürdür	Resume queue
+Aramak için Enter’a bas.	Press Enter to search.
+Semboller aranıyor…	Searching symbols…
+Boştaki asistanları otomatik kapat	Automatically close idle assistants
+Özel süre	Custom delay
+Konular	Topics
+Uzak CLI bu özelliği desteklemiyor.	The remote CLI does not support this feature.
+Devam etmek için sohbette Yazmayı aç düğmesini kullan.	Use Enable writing in the chat to continue.
+Bu SSH sohbeti şu anda yazmaya uygun değil.	Writing is currently unavailable in this SSH chat.
+Uzak CLI sürümünü denetle	Check remote CLI version
+Sınır aşımı	Over limit
+Görevleri inceleyebilirsin. Çalışan bir göreve bağlanmak için sohbette yazmayı aç.	You can review tasks. Enable writing in the chat to attach to a running task.

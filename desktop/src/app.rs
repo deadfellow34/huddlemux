@@ -1186,6 +1186,9 @@ pub(crate) const STOPPING: &str = "Durduruluyor…";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Popup {
     Chat,
+    SshSync(u64),
+    SshRuns(u64),
+    SshAccess(u64),
     /// The editors behind the arrow in the bar.
     Editors,
     /// The dots of the Git page.
@@ -2596,6 +2599,9 @@ impl App {
                 match p {
                     None => return focus(),
                     Some(Popup::Message(i)) => return crate::story::menu::find(i),
+                    Some(control @ (Popup::SshSync(_) | Popup::SshAccess(_))) => {
+                        return crate::ssh::find_control(control);
+                    }
                     Some(_) => {}
                 }
             }

@@ -2,14 +2,16 @@
 //! per send/steer. Never retry an uncertain send. Older hosts keep their path.
 use super::*;
 use crate::{
-    kit::{Look, press_small},
+    app::Popup,
+    dialog::Dialog,
+    kit::{Look, press_small, tip},
     theme::Ink,
     view::{El, cut, small},
 };
 use iced::{
     Alignment::Center,
     Length::Fill,
-    widget::{column, container, row, scrollable},
+    widget::{column, container, row, tooltip},
 };
 use std::time::Duration;
 
@@ -554,6 +556,7 @@ impl App {
                 conn,
                 session,
             };
+            self.close_popup();
             return self.ssh_visit(want, Some(id.clone()));
         }
         let gen_id = link.generation;
@@ -593,6 +596,9 @@ impl App {
             }
             if !write {
                 return Task::none();
+            }
+            if self.popup == Some(Popup::SshRuns(id)) {
+                self.popup = None;
             }
             d.runs = None;
             d.retries = 0;
@@ -638,19 +644,29 @@ impl App {
             }
             return pulse;
         }
+        if matches!(action, Action::Close) {
+            self.close_popup();
+            return Task::none();
+        }
+        let popup = Popup::SshRuns(tab_id);
+        let opening = self.popup != Some(popup);
+        // Reopening during a list refresh reuses the outstanding request.
+        if matches!(action, Action::Open) && s.delivery.pending.is_some() {
+            self.popup = Some(popup);
+            return Task::none();
+        }
         let d = &mut self.tab().ssh.as_mut().unwrap().delivery;
         let req = match action {
             Action::Toggle if !busy => {
                 d.enabled = !d.enabled;
                 return Task::none();
             }
-            Action::Close => {
-                d.pending = None;
-                d.runs = None;
-                d.retries = 0;
-                return Task::none();
+            Action::Open if d.pending.is_none() => {
+                if opening {
+                    d.runs = None;
+                }
+                String::new()
             }
-            Action::Open if d.pending.is_none() => String::new(),
             Action::Attach(id)
                 if d.pending.is_none()
                     && valid(&id)
@@ -663,6 +679,9 @@ impl App {
             _ => return Task::none(),
         };
         d.pending = Some(req.clone());
+        if req.is_empty() {
+            self.popup = Some(popup);
+        }
         let query = if req.is_empty() {
             json!({"op":"runs","project":root,"history":true})
         } else {
@@ -686,14 +705,24 @@ impl App {
         )
     }
 
-    pub(super) fn delivery_panel(&self, c: Ink) -> Option<El<'_>> {
-        let s = self.current().ssh.as_ref()?;
+    pub(crate) fn delivery_panel(&self, owner: u64, c: Ink) -> El<'_> {
+        let t = self.current();
+        let Some(s) = t.ssh.as_ref().filter(|_| t.id == owner) else {
+            return self.scrim(Msg::Escape, false);
+        };
         let d = &s.delivery;
-        let rows = d.runs.as_ref()?;
-        let write = self.ssh_link()?.write;
-        let mut list = column![].spacing(6);
+        let rows = d.runs.as_deref().unwrap_or_default();
+        let write = self.ssh_link().is_some_and(|l| l.write);
+        let mut list = column![].spacing(8);
         if rows.is_empty() {
-            list = list.push(small("Çalışan uzak görev yok.", c.muted))
+            let state = if d.pending.is_some() {
+                "Yükleniyor…"
+            } else if d.runs.is_none() {
+                "Uzak görevler alınamadı."
+            } else {
+                "Çalışan uzak görev yok."
+            };
+            list = list.push(small(state, c.muted))
         }
         for run in rows {
             let id = get(run, "delivery_id");
@@ -725,16 +754,20 @@ impl App {
             } else {
                 ""
             };
-            let title = format!(
-                "{badge}{} · {when} · {} · {} · {}",
-                crate::lang::say(label),
+            let title = [
+                format!("{badge}{}", crate::lang::say(label)),
                 get(run, "provider"),
-                cut(&session, 24),
-                &id[..8]
-            );
+                cut(&session, 36),
+                when,
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
             list = list.push(
                 row![
-                    container(small(title, c.fg)).width(Fill),
+                    container(tip(small(title, c.fg), id.clone(), tooltip::Position::Top))
+                        .width(Fill),
                     press_small(
                         if active {
                             "Bağlan"
@@ -753,21 +786,71 @@ impl App {
                 .align_y(Center),
             );
         }
-        Some(column![
-            small("Açıkken bu sekmedeki yeni görevler bağlantı kesilse de sürer. Yazma iznini kapatmak bağlı işleri durdurur.",c.muted),
-            row![
-                press_small(if d.enabled {"Kalıcı oturumları kapat"}else{"Kalıcı oturumları aç"}, Look::Outline,(write && !self.current().busy).then(||event(Action::Toggle))),
-                press_small("Yenile",Look::Outline,d.pending.is_none().then(||event(Action::Open))),
-                press_small("Kapat",Look::Outline,Some(event(Action::Close)))
-            ].spacing(6),
-            container(scrollable(list)).max_height(120.)
-        ].spacing(6).into())
+        let close = event(Action::Close);
+        let help = if write {
+            "Açıkken bu sekmedeki yeni görevler bağlantı kesilse de sürer. Yazma iznini kapatmak bağlı işleri durdurur."
+        } else {
+            "Görevleri inceleyebilirsin. Çalışan bir göreve bağlanmak için sohbette yazmayı aç."
+        };
+        let toggle = if d.enabled {
+            "Kalıcı oturumları kapat"
+        } else {
+            "Kalıcı oturumları aç"
+        };
+        self.dialog(
+            Dialog {
+                sign: crate::view::glyph("server", c.fg, 18.),
+                title: "Uzak görevler".into(),
+                body: column![small(help, c.muted), list],
+                bar: row![
+                    press_small(
+                        toggle,
+                        Look::Outline,
+                        (write && !t.busy).then(|| event(Action::Toggle))
+                    ),
+                    press_small(
+                        "Yenile",
+                        Look::Outline,
+                        d.pending.is_none().then(|| event(Action::Open))
+                    ),
+                    press_small("Kapat", Look::Outline, Some(close.clone()))
+                ],
+                width: 620.,
+                leave: close,
+            },
+            c,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_tasks_can_be_dismissed_while_loading_without_replaying() {
+        use crate::ssh::follow::tests::{app, settle};
+        let (mut a, host) = app(true);
+        let id = a.current().id;
+        a.ssh
+            .links
+            .values_mut()
+            .next()
+            .unwrap()
+            .features
+            .push("persistent-v1".into());
+        host.says(json!({"runs":[{"delivery_id":"a".repeat(32),"state":"done","provider":"codex","session":"old"}]}));
+        let task = a.delivery_event(Action::Open);
+        assert_eq!(a.popup, Some(Popup::SshRuns(id)));
+        let _ = a.update(Msg::Escape);
+        assert!(a.popup.is_none());
+        let _ = a.delivery_event(Action::Open);
+        assert_eq!(a.popup, Some(Popup::SshRuns(id)));
+        let _ = a.delivery_event(Action::Close);
+        settle(&mut a, task);
+        assert!(a.popup.is_none());
+        assert_eq!(host.asked().iter().filter(|q| q["op"] == "runs").count(), 1);
+    }
+
     #[test]
     fn opening_a_history_page_does_not_prove_the_requested_result_was_seen() {
         for scenario in ["success", "failed", "other", "unlisted"] {

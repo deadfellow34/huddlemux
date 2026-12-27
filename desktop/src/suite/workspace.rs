@@ -926,11 +926,18 @@ impl App {
 
     pub(super) fn term_card(&self, c: Ink) -> El<'_> {
         let tm = &self.extra.suite.term;
-        let tabs = tm
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.title.as_str(), i == tm.active, Act::TermSelect(i).into()));
+        let compact = self.width < 920. && tm.tabs.len() > 2;
+        let tabs = tm.tabs.iter().enumerate().map(|(i, t)| {
+            (
+                if compact {
+                    t.title.strip_prefix("Terminal ").unwrap_or(&t.title)
+                } else {
+                    &t.title
+                },
+                i == tm.active,
+                Act::TermSelect(i).into(),
+            )
+        });
         let active = tm.tabs.get(tm.active);
         let text = active.map_or("", |t| t.buffer.as_str());
         let spans = ansi_spans(
@@ -951,7 +958,7 @@ impl App {
                     .width(Fill),
             )
             .anchor_bottom()
-            .height(360),
+            .height((self.height - if tm.use_tmux { 302. } else { 254. }).clamp(48., 360.)),
         )
         .padding(12)
         .width(Fill)
@@ -977,7 +984,15 @@ impl App {
                         space().width(Fill),
                         small("Kalıcı tmux", c.muted),
                         switch(tm.use_tmux, Act::TermTmux(!tm.use_tmux).into(), c),
-                        press_small("+ Sekme", Look::Outline, Some(Act::TermNew.into())),
+                        if tm.tabs.len() < 6 {
+                            press_small("+ Sekme", Look::Outline, Some(Act::TermNew.into()))
+                        } else {
+                            crate::kit::tip(
+                                small("6/6", c.muted),
+                                "Sekme sınırına ulaşıldı",
+                                iced::widget::tooltip::Position::Top,
+                            )
+                        },
                         press_small("Temizle", Look::Outline, Some(Act::TermClear.into()))
                     ]
                     .spacing(6)
@@ -1003,10 +1018,10 @@ impl App {
                     ]
                     .spacing(6)
                     .align_y(Center)),
-                    screen,
-                    input
+                    screen
                 ],
                 bar: row![
+                    input,
                     super::back_to_hub(),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
                 ],

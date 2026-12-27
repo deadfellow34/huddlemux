@@ -1,6 +1,6 @@
 use super::{steps::Said, *};
 use crate::{
-    app::bottom,
+    app::{Popup, bottom},
     story::past,
     turn::Phase,
     worker::{Message, Output, PATIENCE, Request as Permit, Wire},
@@ -1248,6 +1248,11 @@ impl App {
             let Some(s) = t.ssh.as_mut() else { continue };
             let closed = self.ssh.links.get(&s.space).is_none_or(|l| l.pipe.closed());
             if closed {
+                if matches!(self.popup, Some(Popup::SshAccess(id) | Popup::SshSync(id) | Popup::SshRuns(id)) if id == t.id)
+                {
+                    self.popup = None;
+                    self.popup_at = None;
+                }
                 let space = s.space.clone();
                 if !s.lost {
                     s.lost = true;

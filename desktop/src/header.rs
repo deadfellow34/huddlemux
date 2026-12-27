@@ -268,18 +268,34 @@ impl App {
         }
         if let Some(there) = self.there() {
             let (name, place) = (&there.name, there.place());
-            let rtt = self
-                .ssh_latency_ms()
-                .map_or(String::new(), |ms| format!(" · {ms} ms"));
-            let health_hint = self
-                .current_health_summary()
-                .map_or(String::new(), |h| format!("\n{h}"));
+            let offline = self.current().ssh.as_ref().is_some_and(|s| s.lost)
+                || self.ssh_link().is_some_and(|l| l.pipe.closed());
+            let (rtt, health_hint) = if offline {
+                (
+                    String::new(),
+                    format!("\n{}", crate::lang::say("Çevrimdışı")),
+                )
+            } else {
+                (
+                    self.ssh_latency_ms()
+                        .map_or(String::new(), |ms| format!(" · {ms} ms")),
+                    self.current_health_summary()
+                        .map_or(String::new(), |h| format!("\n{h}")),
+                )
+            };
             let hint = format!("{name}, {place}{health_hint}\nBilgisayarı veya projeyi değiştir");
             let words = match narrow {
+                _ if offline => "Çevrimdışı".to_owned(),
                 true => "SSH".to_owned(),
                 false => format!("{} · SSH{rtt}", cut(&place, 28)),
             };
-            flags.push(flag("server", words, c.fg, hint, Msg::Projects))
+            flags.push(flag(
+                "server",
+                words,
+                if offline { c.red } else { c.fg },
+                hint,
+                Msg::Projects,
+            ))
         }
         if self.remote.hosted() {
             let (words, tone, hint) = match (self.remote.live.asked(), narrow) {

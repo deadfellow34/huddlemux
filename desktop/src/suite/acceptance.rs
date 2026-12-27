@@ -275,3 +275,55 @@ fn tools_filter_stays_visible_and_a_category_change_starts_at_the_top() {
         assert_eq!(visible(&mut w, &app, size, "Düzenle").y, edit.y);
     }
 }
+
+#[test]
+fn terminal_controls_and_last_tab_fit_above_the_command_row() {
+    for size in [
+        Size::new(608., 416.),
+        Size::new(760., 520.),
+        Size::new(900., 640.),
+    ] {
+        for (language, run, clear, tmux) in [
+            (Language::Turkish, "Çalıştır", "Temizle", "Kalıcı tmux"),
+            (Language::English, "Run", "Clean", "Persistent tmux"),
+        ] {
+            let (mut a, mut w) = screen(size, language);
+            let _ = a.suite_act(Act::Open(DialogKind::Terminal));
+            for _ in 0..5 {
+                let _ = a.suite_act(Act::TermNew);
+            }
+            for on in [false, true] {
+                let _ = a.suite_act(Act::TermTmux(on));
+                let last = visible(&mut w, &a, size, "6");
+                let toggle = visible(&mut w, &a, size, tmux);
+                let clear = visible(&mut w, &a, size, clear);
+                let run = visible(&mut w, &a, size, run);
+                assert!(last.x + last.width <= toggle.x && toggle.x + toggle.width <= clear.x);
+                assert!(clear.y + clear.height < run.y);
+            }
+        }
+    }
+}
+
+#[test]
+fn symbols_only_report_no_matches_after_the_current_search_finishes() {
+    let (mut a, mut w) = screen(Size::new(608., 416.), Language::Turkish);
+    let _ = a.suite_act(Act::Open(DialogKind::Context));
+    let _ = a.pro_act(Act::CtxTab(0));
+    let first = a.extra.suite.sym_request.as_ref().unwrap().key;
+    let empty = "Eşleşen sembol bulunamadı.";
+    assert!(w.spot(&a, "Semboller aranıyor…").is_some());
+    assert!(w.spot(&a, empty).is_none());
+    let _ = a.pro_act(Act::SymQuery("abc".into()));
+    let _ = a.pro_act(Act::SymLoaded(first, Ok(vec![])));
+    assert!(w.spot(&a, empty).is_none());
+    let _ = a.pro_act(Act::SymSearch);
+    let next = a.extra.suite.sym_request.as_ref().unwrap().key;
+    let _ = a.pro_act(Act::SymLoaded(next, Err("offline".into())));
+    assert!(w.spot(&a, "offline").is_some());
+    assert!(w.spot(&a, empty).is_none());
+    let _ = a.pro_act(Act::SymSearch);
+    let last = a.extra.suite.sym_request.as_ref().unwrap().key;
+    let _ = a.pro_act(Act::SymLoaded(last, Ok(vec![])));
+    assert!(w.spot(&a, empty).is_some());
+}

@@ -123,6 +123,11 @@ impl App {
         }
         match kind {
             Kind::Model if self.same_model(a) => step("Model değiştir", Msg::Menu(Menu::Model)),
+            Kind::Interrupted | Kind::Closed | Kind::Garbled
+                if self.current().ssh.as_ref().is_some_and(|s| s.lost) =>
+            {
+                None
+            }
             Kind::Login | Kind::Interrupted | Kind::Missing | Kind::Closed | Kind::Garbled => {
                 step("Bağlantıları aç", Msg::Page(Page::Connections))
             }

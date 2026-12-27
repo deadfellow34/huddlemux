@@ -31,6 +31,7 @@ pub struct State {
     page: Page,
     filter: String,
     lesson: usize,
+    topics: bool,
     choice: Option<usize>,
     checking: bool,
     order: Option<[Panel; Panel::ALL.len()]>,
@@ -103,6 +104,7 @@ impl Layout {
 pub enum Action {
     Page(Page),
     Search(String),
+    Topics,
     Delivery,
     SaveLayout,
     ResetLayout,
@@ -198,6 +200,10 @@ impl App {
                 Task::none()
             }
             Action::Page(page) => self.guide_page(page),
+            Action::Topics => {
+                state.topics = !state.topics;
+                top()
+            }
             Action::Search(s) => {
                 state.filter = s;
                 if !LESSONS[state.lesson].matches(&state.filter)
@@ -210,6 +216,7 @@ impl App {
             }
             Action::Delivery => {
                 state.filter.clear();
+                state.topics = false;
                 state.lesson = LESSONS
                     .iter()
                     .position(|l| l.command == "/recovery")
@@ -219,6 +226,7 @@ impl App {
             }
             Action::Lesson(i) if LESSONS.get(i).is_some_and(|l| l.matches(&state.filter)) => {
                 state.lesson = i;
+                state.topics = false;
                 state.choice = None;
                 self.prefs.guide.lesson = i;
                 Task::batch([self.save(), top()])

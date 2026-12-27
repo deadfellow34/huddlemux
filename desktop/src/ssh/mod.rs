@@ -28,6 +28,7 @@ mod sync;
 mod tests;
 mod transport;
 mod ui;
+pub(crate) use ui::find_control;
 mod way;
 pub(crate) mod window;
 mod wizard;
@@ -206,8 +207,8 @@ const DEVICE: u8 = 4;
 #[derive(Clone)]
 pub enum Ui {
     Delivery(delivery::Action),
-    SyncPanel(u64),
     SyncNow(u64, bool),
+    Revoke(u64),
     Step(Step),
     /// On to the next step, or the connection after the last one.
     Next,
@@ -626,14 +627,6 @@ impl App {
         let state = &mut self.ssh;
         match event {
             Ui::Delivery(a) => return self.delivery_event(a),
-            Ui::SyncPanel(id) => {
-                if self.current().id == id
-                    && let Some(s) = &mut self.tab().ssh
-                {
-                    s.sync.expanded = !s.sync.expanded;
-                }
-                return Task::none();
-            }
             Ui::SyncNow(id, history) => return self.sync_now(id, history),
             Ui::Step(step) if state.guide && !state.busy() => {
                 state.abort();
@@ -1078,6 +1071,13 @@ impl App {
             Ui::Refresh => {
                 self.projects = false;
                 return self.ssh_request(self.current().id, Op::List, json!({"op":"list"}));
+            }
+            Ui::Revoke(id) => {
+                if self.popup != Some(crate::app::Popup::SshAccess(id)) || self.current().id != id {
+                    return Task::none();
+                }
+                self.close_popup();
+                return self.ssh_event(Ui::Grant(false));
             }
             Ui::Grant(write) => {
                 // What the user has said counts, also when the connection breaks now.

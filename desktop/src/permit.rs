@@ -278,7 +278,7 @@ impl<'a> Card<'a> {
         let foot = column![self.lines, bar].spacing(12);
         let parts = [
             container(column![self.head, self.under].spacing(4)).padding([0., SIDE]),
-            container(body).max_height(self.height),
+            container(body).max_height(self.height).clip(true),
             container(foot).padding([0., SIDE]),
         ];
         let card = squeeze(parts.map(Into::into), 1, 12.);

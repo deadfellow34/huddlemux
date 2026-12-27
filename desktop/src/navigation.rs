@@ -210,6 +210,13 @@ impl App {
             Some(Popup::Change) => {
                 return stack![self.scrim(Msg::Escape, false), self.change_menu(c)].into();
             }
+            Some(Popup::SshRuns(id)) => {
+                return self.delivery_panel(id, c);
+            }
+            Some(control @ (Popup::SshSync(_) | Popup::SshAccess(_))) => {
+                let menu = self.ssh_control_menu(control, c);
+                return stack![self.scrim(Msg::Escape, false), menu].into();
+            }
             Some(Popup::Chat) => {
                 items = items.push(order(
                     "search",

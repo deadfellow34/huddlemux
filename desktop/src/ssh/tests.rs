@@ -515,7 +515,7 @@ fn a_far_chat_tells_how_it_stands_and_what_helps() {
     let mut a = App::new().0;
     a.far("Ofis", "/srv/proje".into());
     let writes = all(&mut a, |_, _| ());
-    assert!(has(&writes, "Ofis üzerinde çalışıyor") && has(&writes, "Yazmayı kapat"));
+    assert!(has(&writes, "Ofis · SSH") && !has(&writes, "Yazmayı kapat"));
     let reads = all(&mut a, |_, l| l.write = false);
     assert!(has(&reads, "asistan magaza klasöründe") && has(&reads, "Yazmayı aç"));
     let missing = all(&mut a, |_, l| {

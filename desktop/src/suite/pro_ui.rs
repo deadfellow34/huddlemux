@@ -36,6 +36,15 @@ pub(super) struct CouncilMember {
 }
 
 #[derive(Default)]
+pub(super) enum SymbolStatus {
+    #[default]
+    Idle,
+    Searching,
+    Complete,
+    Failed(String),
+}
+
+#[derive(Default)]
 pub struct ProState {
     // #1 Council (3-agent + referee)
     pub council_prompt: String,
@@ -72,6 +81,7 @@ pub struct ProState {
     pub ctx_tab: u8, // 0 = symbols, 1 = web url
     pub sym_query: String,
     pub sym_hits: Vec<SymbolHit>,
+    pub(super) sym_status: SymbolStatus,
     pub web_url: String,
     pub web_preview: String,
     pub web_busy: bool,
@@ -575,11 +585,18 @@ impl App {
                     return self.pro_act(Act::SymSearch);
                 }
             }
-            Act::SymQuery(s) => self.extra.suite.pro.sym_query = s,
+            Act::SymQuery(s) => {
+                let suite = &mut self.extra.suite;
+                suite.sym_request = None;
+                suite.pro.sym_query = s;
+                suite.pro.sym_hits.clear();
+                suite.pro.sym_status = SymbolStatus::Idle;
+            }
             Act::SymSearch => {
                 let request = self.panel_request();
                 let key = request.key;
                 self.extra.suite.sym_request = Some(request);
+                self.extra.suite.pro.sym_status = SymbolStatus::Searching;
                 self.extra.suite.pro.sym_hits.clear();
                 let q = self.extra.suite.pro.sym_query.trim().to_owned();
                 let q2 = q.clone();
@@ -595,8 +612,11 @@ impl App {
                     move |res| Act::SymLoaded(key, res).into(),
                 );
             }
-            Act::SymLoaded(_, Ok(hits)) => self.extra.suite.pro.sym_hits = hits,
-            Act::SymLoaded(_, Err(e)) => return self.toast(Toast::error(e)),
+            Act::SymLoaded(_, Ok(hits)) => {
+                self.extra.suite.pro.sym_hits = hits;
+                self.extra.suite.pro.sym_status = SymbolStatus::Complete;
+            }
+            Act::SymLoaded(_, Err(e)) => self.extra.suite.pro.sym_status = SymbolStatus::Failed(e),
             Act::SymInject(key, path, line) => {
                 let p2 = path.clone();
                 return self.suite_bridge_v21(
@@ -1369,9 +1389,13 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Center),
-                p.sym_hits
-                    .is_empty()
-                    .then(|| small("Eşleşen sembol bulunamadı.", c.muted)),
+                match &p.sym_status {
+                    SymbolStatus::Idle => Some(small("Aramak için Enter’a bas.", c.muted)),
+                    SymbolStatus::Searching => Some(small("Semboller aranıyor…", c.muted)),
+                    SymbolStatus::Complete if p.sym_hits.is_empty() => Some(small("Eşleşen sembol bulunamadı.", c.muted)),
+                    SymbolStatus::Failed(e) => Some(small(e, c.red)),
+                    _ => None,
+                },
                 Column::with_children(rows).spacing(5)
             ]
             .spacing(10)

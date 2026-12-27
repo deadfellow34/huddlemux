@@ -115,20 +115,35 @@ const PERFORMANCE: u8 = 253;
 const AUTO: u8 = 254;
 
 pub(crate) fn profiles<'a>(selected: u8, c: Ink) -> El<'a> {
-    kit::pills(
-        [
-            (ECONOMY, "Tasarruf"),
-            (BALANCED, "Dengeli"),
-            (PERFORMANCE, "Performans"),
-            (AUTO, "Otomatik"),
-            (1, "1 dk"),
-            (5, "5 dk"),
-            (10, "10 dk"),
-            (0, "Kapalı"),
+    let custom = matches!(selected, 1 | 5 | 10);
+    let interval = if custom { selected } else { 5 };
+    let choose = |(id, label)| (label, selected == id, Set::IdleMinutes(id).into());
+    column![
+        row![
+            small("Boştaki asistanları otomatik kapat", c.fg),
+            kit::switch(
+                selected != 0,
+                Set::IdleMinutes(if selected == 0 { BALANCED } else { 0 }).into(),
+                c
+            )
         ]
-        .map(|(id, label)| (label, selected == id, Set::IdleMinutes(id).into())),
-        c,
-    )
+        .spacing(10)
+        .align_y(Center),
+        (selected != 0).then(|| kit::pills(
+            [
+                (ECONOMY, "Tasarruf"),
+                (BALANCED, "Dengeli"),
+                (PERFORMANCE, "Performans"),
+                (AUTO, "Otomatik"),
+                (interval, "Özel süre"),
+            ]
+            .map(choose),
+            c
+        )),
+        custom.then(|| kit::pills([(1, "1 dk"), (5, "5 dk"), (10, "10 dk")].map(choose), c))
+    ]
+    .spacing(8)
+    .into()
 }
 pub(crate) fn profile_hint(mode: u8) -> String {
     match mode {

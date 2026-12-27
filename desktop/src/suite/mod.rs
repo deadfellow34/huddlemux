@@ -737,6 +737,7 @@ impl App {
                     DialogKind::Context => {
                         self.extra.suite.sym_request = None;
                         self.extra.suite.pro.sym_hits.clear();
+                        self.extra.suite.pro.sym_status = Default::default();
                         self.extra.suite.pro.ctx_tab = 2;
                         self.tab().context_pick = Default::default();
                         Task::none()

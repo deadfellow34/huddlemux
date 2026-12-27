@@ -159,6 +159,9 @@ impl App {
         let content = stack![content, latest, asked, self.find_bar(c)];
         // A long request may come close to the header, but does not touch it.
         let mut permit = self.permit(c);
+        // Keep the request readable even with a queue and an SSH status bar.
+        // The draft and pending messages stay on the tab.
+        let reviewing = permit.is_some() && self.height < 600.;
         let question = if t.wants() == Some(crate::permit::Want::Answer) {
             permit.take()
         } else {
@@ -185,7 +188,11 @@ impl App {
         let parts = [
             slot(error),
             slot(permit),
-            self.composer(c),
+            if reviewing {
+                space().into()
+            } else {
+                self.composer(c)
+            },
             space().height(below).into(),
         ];
         let footer = container(squeeze(parts, 1, 0.)).width(width);

@@ -620,3 +620,27 @@ fn a_request_behind_a_window_is_answered_by_nobody() {
         assert_eq!(given.try_recv(), Ok((1, 4, Answer::Deny)));
     }
 }
+
+#[test]
+fn small_window_keeps_command_and_decisions_visible_with_a_queue() {
+    let (mut a, _given) = app(vec![command()]);
+    let size = iced::Size::new(608., 416.);
+    let _ = a.update(Msg::Size(size));
+    let mut w = Window::of(size);
+    for words in ["first", "second"] {
+        let t = a.tab();
+        t.draft = iced::widget::text_editor::Content::with_text(words);
+        let msg = t.written();
+        t.followups.admit(msg, 1).unwrap();
+    }
+    let command = w.spot(&a, "ls -la").unwrap();
+    assert!(command.height > 0. && command.y >= 0.);
+    for label in ["Reddet", "Bir kez izin ver"] {
+        let r = w.spot(&a, label).unwrap();
+        assert!(
+            r.y >= command.y + command.height && r.height > 0. && r.y + r.height <= size.height
+        );
+    }
+    assert_eq!(a.current().followups.queue.rows().len(), 2);
+    assert_eq!(a.current().draft.text(), "second");
+}

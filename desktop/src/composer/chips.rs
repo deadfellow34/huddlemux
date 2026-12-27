@@ -220,7 +220,7 @@ impl App {
         }
         if self.gauges() && !t.docs.is_empty() && t.state.context_snapshot().percent().is_some() {
             taken += 2. * SIDE + RING + BETWEEN;
-            if width >= NARROW {
+            if width >= NARROW && self.show_context_percent() {
                 let number = |words: &str| measure(words, 12., crate::theme::face());
                 taken += APART + number("%88");
                 needs[3] = number(FULL)
@@ -395,6 +395,17 @@ impl App {
         let model = self.library.catalog.current(&t.next_chat());
         (!model.levels.is_empty()).then(|| t.effort(&model))
     }
+    // Keep the ring clickable even when Details already shows the number.
+    fn show_context_percent(&self) -> bool {
+        !self.panel_shows(crate::panel::Tab::Details)
+            || self.detail_folded("context")
+            || self
+                .current()
+                .state
+                .context_snapshot()
+                .percent()
+                .is_some_and(|used| used >= 80.)
+    }
     /// How full the context window is. It belongs to the chat, so it has no colour of
     /// an assistant.
     fn context_ring(&self, words: Words, c: Ink) -> Option<El<'_>> {
@@ -406,7 +417,7 @@ impl App {
         let used = context.percent()?;
         let tone = foot::tone(used, c);
         let ink = if tone == c.muted { c.fg } else { tone };
-        let number = (self.chat_width() >= NARROW).then(|| {
+        let number = (self.chat_width() >= NARROW && self.show_context_percent()).then(|| {
             let full = if words.full { FULL } else { "" };
             small(format!("%{used:.0}{full}"), tone)
         });

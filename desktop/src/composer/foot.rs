@@ -282,10 +282,12 @@ impl App {
         let width = self.chat_width();
         let bars = self.prefs.gauges == 0 && width >= BARS;
         let count = if width >= PAIR { 2 } else { 1 };
+        let detailed = self.panel_shows(crate::panel::Tab::Details) && !self.detail_folded("quota");
         let mut rights: Vec<_> = self
             .rights()
             .into_iter()
             .filter_map(|r| r.used.map(|used| (100. - used, r)))
+            .filter(|(left, _)| !detailed || *left <= 20.)
             .take(2)
             .collect();
         // One place goes to the quota that runs out first.
