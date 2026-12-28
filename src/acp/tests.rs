@@ -1,6 +1,8 @@
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod left;
+
 /// A program that writes down every question.
 fn program(name: &str, answers: &str) -> (PathBuf, crate::discovery::LaunchSpec) {
     let dir = std::env::temp_dir().join(format!("ortak-{name}-{}", std::process::id()));

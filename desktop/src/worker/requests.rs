@@ -53,6 +53,7 @@ impl Room {
             buffer: String::new(),
             aside: false,
             told: 0,
+            left: Left::default(),
             serial: 0,
         }
     }
@@ -65,6 +66,24 @@ impl Room {
             .map(|wire| wire.value)
             .collect()
     }
+}
+#[test]
+fn a_command_of_a_turn_that_broke_off_does_not_stay_in_the_window() {
+    let row = huddlemux_core::chores::Chore {
+        id: "b1".into(),
+        title: "npm run dev".into(),
+        since: Instant::now(),
+        ends: true,
+    };
+    let room = Room::new();
+    let mut gui = room.gui();
+    gui.event(Event::Chores(vec![row.clone()]));
+    let mut left = gui.left;
+    assert!(left.news(&[row]).is_none(), "the window knows it");
+    // Its assistant is gone, and nobody has said so during the turn.
+    let news = left.news(&[]);
+    assert!(matches!(news, Some(Output::Notice(Event::Chores(rows))) if rows.is_empty()));
+    assert!(left.news(&[]).is_none());
 }
 fn command() -> Ask {
     Ask {

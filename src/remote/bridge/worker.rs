@@ -114,11 +114,14 @@ pub(super) struct State {
     direction: Option<(String, Vec<Picture>)>,
     /// Another mode that the user picked while the answer runs.
     picked: Option<Mode>,
-    /// Sub-agents that the user ends, by the names that only this computer knows.
+    /// Sub-agents and commands that the user ends, by the names that only this computer
+    /// knows.
     ends: VecDeque<String>,
     /// The mode in force, as the assistant has told it. None inside: one without a name here.
     in_force: Option<Option<Mode>>,
     pub agents: Vec<crate::agents::Agent>,
+    /// Commands that the assistant goes on running without waiting for them.
+    left: Vec<crate::chores::Chore>,
     metrics: crate::remote::metrics::Metrics,
     /// For a window that wants to see what is in a step.
     steps: Kept,
@@ -245,20 +248,6 @@ impl Slot {
             return Err(STALE.into());
         }
         self.start(Action::Listen, root, None)
-    }
-    /// Ends one sub-agent, during an answer or after it. The rest goes on.
-    pub(super) fn end(&mut self, number: u64) -> Result<String, String> {
-        let mut s = self.progress.lock().map_err(|_| STALE)?;
-        let row = s.agents.iter().find(|a| a.number == number);
-        let row = row.filter(|a| a.status.live() && !a.id().is_empty());
-        let id = row.ok_or(STALE)?.id().to_owned();
-        if !(s.active || s.beside != Beside::Nothing) || s.ends.len() >= crate::agents::MAX {
-            return Err(STALE.into());
-        }
-        if !s.ends.contains(&id) {
-            s.ends.push_back(id)
-        }
-        Ok("{}".into())
     }
     fn start(
         &mut self,
@@ -529,6 +518,7 @@ impl Slot {
             self.chat.last_diff.as_ref().map_or(0, |p| p.count())
         };
         let agents = crate::agents::encode(&s.agents);
+        let left = left::field(&s.left, seen.map(|(_, steps)| steps));
         let mode = s.in_force.map_or(String::new(), |real| {
             format!(r#""mode":"{}","#, real.map_or("?", Mode::name))
         });
@@ -543,7 +533,7 @@ impl Slot {
             s.mark.fields() + refused + &beside.unwrap_or_default() + &commands::field(&s.commands)
         };
         Ok(format!(
-            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{live_session}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{left}{live_session}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
             reply.encode(),
             quote(self.chat.id.as_deref().unwrap_or("")),
             quote(s.failure.as_ref().map_or("", |f| f.code)),
@@ -670,6 +660,7 @@ impl Sink for Output {
         let mut p = self.progress.lock().expect("SSH turn");
         match e {
             Event::Agents(rows) => p.agents = rows,
+            Event::Chores(rows) => p.left = rows,
             Event::Limits(cards) => p.metrics.limits = Some(cards),
             Event::Failure(f) => p.failure = Some(f),
             Event::Options(opts, _) => p.settings = *opts,
@@ -866,6 +857,7 @@ fn serve(job: Job, rx: &Receiver<Job>) {
             _ => receipt = None,
         }
         sink.hud.capacity = sink.hud.capacity.or(job.way.capacity);
+        sink.event(Event::Chores(engine.chores().to_vec()));
         let result = if sink.cancelled() || !allowed(&job.project, &job.dir, &chat) {
             Err(STALE.to_owned())
         } else {
@@ -974,6 +966,7 @@ fn settle(
     } else {
         Beside::Nothing
     };
+    s.left = engine.chores().to_vec();
     s.chat = Some(chat);
     s.active = false;
     s.permits.clear();
@@ -1010,6 +1003,9 @@ fn between(
         }
         if let Ok(mut s) = sink.progress.lock() {
             s.beside = rest.beside;
+            if s.left != engine.chores() {
+                s.left = engine.chores().to_vec()
+            }
             s.idle_recoverable =
                 recoverable && rest.beside == Beside::Nothing && engine.can_release();
         }
@@ -1025,6 +1021,7 @@ fn between(
 /// How long the assistant of a chat stays when nothing works for it any more.
 const REST: Limits = Limits::resting(300);
 
+pub(super) mod left;
 #[cfg(test)]
 mod permits;
 #[cfg(test)]

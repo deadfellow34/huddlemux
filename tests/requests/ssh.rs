@@ -9,6 +9,7 @@ use std::{
 
 mod beside;
 mod follow;
+mod left;
 mod takeover;
 
 struct Client {

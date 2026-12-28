@@ -67,6 +67,9 @@ impl Engine {
     }
     /// Reads what comes between two messages. True when the sub-agents have changed.
     pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
+        if let Some(local) = &mut self.local {
+            local.look()
+        }
         let r = &mut h.progress.agents;
         if !self.works(r) && !self.attends() {
             return false;
@@ -76,9 +79,11 @@ impl Engine {
         } else if self.winding.is_some() {
             r.stopped();
             true
-        } else {
+        } else if r.running() {
             r.disconnected();
             true
+        } else {
+            false
         }
     }
     /// The chat that nobody else can go on with because of this engine.
@@ -138,11 +143,16 @@ impl Engine {
         if let Some(conn) = self.disconnect() {
             self.winding = Winding::start(conn, crew)
         }
+        // A command ends only with its program. The next message opens the session again.
+        self.local.take_if(|local| !local.left().is_empty());
         crew.stopped()
     }
     /// Something can still come before the next message.
     pub fn attends(&self) -> bool {
-        self.heeds && self.subscription.as_ref().is_some_and(Backend::attends)
+        let conn = self.subscription.as_ref();
+        let local = self.local.as_ref();
+        let left = || local.is_some_and(|local| !local.left().is_empty());
+        self.heeds && (conn.is_some_and(Backend::attends) || left())
     }
     /// The assistant has begun to answer without a message. `listen` reads it.
     pub fn speaks(&self) -> bool {
@@ -150,8 +160,11 @@ impl Engine {
     }
     /// The commands that run on without the assistant waiting for them.
     pub fn chores(&self) -> &[Chore] {
-        let conn = self.subscription.as_ref();
-        conn.map_or(&[], |conn| conn.chores.rows())
+        match (&self.subscription, &self.local) {
+            (Some(conn), _) => conn.chores.rows(),
+            (None, Some(local)) => local.left(),
+            (None, None) => &[],
+        }
     }
     /// Ends one of them, or a sub-agent of `crew`, by its name.
     pub fn end(&mut self, id: &str, crew: &Roster) -> Result<(), String> {
@@ -208,8 +221,15 @@ impl Engine {
         if self.subscription.is_some() && out.state().progress.agents.running() {
             return Err(told(CREW.into(), out));
         }
-        self.disconnect();
+        self.let_go(out);
         Ok(())
+    }
+    /// The next message gets a new process. The commands of this one end with it.
+    fn let_go(&mut self, out: &mut dyn Sink) {
+        if !self.chores().is_empty() {
+            out.event(Event::Chores(Vec::new()))
+        }
+        self.disconnect();
     }
     /// Somebody has gone on with the chat outside of this engine, as in a terminal. An
     /// assistant reads its log only when it starts, so the next message needs a new one.
@@ -493,7 +513,7 @@ impl Engine {
         }
         self.settle(chat, out)?;
         if std::mem::take(&mut self.outgrown) {
-            drop(self.disconnect())
+            self.let_go(out)
         }
         if self.lock.is_none()
             && let Some(id) = &chat.id

@@ -73,8 +73,10 @@ pub const SUBAGENT_LIMIT: &str = "subagent_limit";
 /// In the hello of a window and of a host that tell each other what still works after an
 /// answer, and what the assistant says by itself then.
 pub const OWN_TURNS: &str = "own-turns-v1";
-/// Ends one sub-agent of a chat. Whoever knows `OWN_TURNS` knows this as well.
+/// Ends one sub-agent of a chat. Whoever knows `OWN_TURNS` knows this as well. With
+/// `CHORES` it also ends a command that runs on in the background.
 pub const END_AGENT: &str = "end-agent";
+pub use worker::left::FEATURE as CHORES;
 pub const STEER_IMAGES: &str = "steer-images-v1";
 /// A separate operation prevents an old detached owner from silently
 /// forwarding the text without reserving the queue entry.
@@ -950,7 +952,7 @@ impl Project {
             }
             worker::MODES => return slot.pick(v["mode"].text()),
             "listen" => return slot.listen(&self.root),
-            END_AGENT => return slot.end(v["agent"].number().ok_or(BAD)?),
+            END_AGENT => return slot.end(v),
             "answer" => return slot.answer(v["token"].text(), ask::answer(v).ok_or(BAD)?),
             _ => (),
         }
@@ -1131,6 +1133,7 @@ pub fn features() -> Vec<&'static str> {
         "item-id-v1",
         "release-idle-v1",
         OWN_TURNS,
+        worker::left::FEATURE,
         REPLACE,
         STAGED,
         CHECKS,

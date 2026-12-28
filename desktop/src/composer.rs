@@ -171,7 +171,8 @@ impl App {
             box_
         ];
         let above = if t.ssh.is_some() {
-            Some(self.ssh_status(c))
+            let lines = column![self.ssh_status(c), self.chores_line(c)];
+            Some(lines.spacing(BLOCK_SPACING).into())
         } else {
             t.there(c).or_else(|| self.chores_line(c))
         };

@@ -2,6 +2,7 @@
 //! have independent ID spaces. No filesystem or terminal capabilities are advertised.
 mod detail;
 mod ledger;
+mod left;
 mod options;
 mod permission;
 #[cfg(all(test, unix))]
@@ -384,6 +385,9 @@ impl Client {
             }
             out.refresh();
             self.flush(false, out);
+            if prompt {
+                self.peek_transcript(out)
+            }
             if out.cancelled() && !cancelling {
                 if !prompt {
                     return Err("Durduruldu.".into());
@@ -397,7 +401,8 @@ impl Client {
                 deadline = Instant::now() + Duration::from_secs(3);
             }
             if prompt && !cancelling {
-                if heard.elapsed() > crate::patience::limit(&out.state().progress) {
+                let waits = self.ledger.left.awaited();
+                if heard.elapsed() > crate::patience::limit(&out.state().progress, waits) {
                     self.closed = true;
                     return Err(crate::patience::SILENT.into());
                 }
@@ -572,6 +577,10 @@ impl Client {
         if self.profile != Profile::Antigravity || self.remote.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        if let Some(own) = Some(self.dir.join("transcript.jsonl")).filter(|p| p.is_file()) {
+            return Some(own);
+        }
         crate::chat::antigravity_transcript(&self.remote)
     }
     /// Applies live turn token usage onto `out.state().stats` without double-counting.
@@ -584,37 +593,6 @@ impl Client {
             h.stats = base;
             h.stats.record(&model, t);
         }
-    }
-    /// Reads on in the transcript, so that the context and the tokens of the turn show after
-    /// every step. `self.usage` only changes at the end of the turn.
-    fn peek_transcript_usage(&mut self, out: &mut dyn Sink) {
-        let soon = |at: Instant| at.elapsed() < Duration::from_secs(1);
-        if self.last_peek.is_some_and(soon) {
-            return;
-        }
-        let Some(path) = self.transcript() else {
-            return;
-        };
-        self.last_peek = Some(Instant::now());
-        self.ledger.read(&path);
-        if let Some(ctx) = self.ledger.context {
-            let h = out.state();
-            self.caps.context = true;
-            h.measured = Some(time::now());
-            h.context = Some(ctx);
-        }
-        let sum = self.ledger.sum().unwrap_or_default();
-        // Preview cumulative turn tokens on HUD without clobbering official `self.usage`.
-        if sum.total > 0
-            && self.usage.is_none_or(|old| sum.total >= old.total)
-            && let Some(base) = self.base_stats
-        {
-            let model = self.settings.model.current.clone();
-            let h = out.state();
-            h.stats = base;
-            h.stats.record(&model, sum);
-        }
-        out.refresh();
     }
     /// Agents often name a chat after their answer, when nobody reads any more.
     /// Takes the name from what has come in since then.
@@ -761,7 +739,8 @@ impl Client {
             self.pieces = Default::default();
             self.base_stats = Some(out.state().stats);
             self.usage = None;
-            self.ledger = ledger::Ledger::after(self.transcript().as_deref());
+            let log = self.transcript();
+            self.ledger.next_turn(log.as_deref());
             out.state().progress.phase = "Yanıt bekleniyor".into();
             let result = self.rpc(
                 "session/prompt",
@@ -794,6 +773,7 @@ impl Client {
                         prompt = request(&text, &[], None)
                             .inspect_err(|_| out.steering(Steering::Unconfirmed))?;
                         self.steered = Some(Direction::AwaitingReceipt);
+                        self.left_after_turn(out);
                         continue;
                     }
                     // Some agents answer without streaming a single step.
@@ -807,6 +787,7 @@ impl Client {
             saved?;
             break line;
         };
+        self.left_after_turn(out);
         let r = &json::parse(&line).ok_or(BAD)?["result"];
         let status = match r["stopReason"].text() {
             "end_turn" => "Tamamlandı",
@@ -972,7 +953,7 @@ impl Client {
                     self.pieces.split()
                 }
                 self.tool(u, out);
-                self.peek_transcript_usage(out)
+                self.peek_transcript(out)
             }
             "plan" if prompt && !replay => {
                 let steps = crate::progress::plan(u["entries"].items(), "content");

@@ -152,6 +152,25 @@ fn a_command_of_claude_is_ended_between_two_turns_and_during_one() {
 }
 
 #[test]
+fn a_command_ends_with_the_program_that_the_next_message_replaces() {
+    let name = "chores::a_command_ends_with_the_program_that_the_next_message_replaces";
+    let first = [&*begun(), &lives(TASK), &asked()];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.chores, ["npm test"]);
+    // Somebody has gone on with the chat in a terminal.
+    stage.engine.outgrow();
+    stage.send("devam").unwrap();
+    assert_eq!(
+        (stage.window.chores.last(), stage.starts()),
+        (Some(&String::new()), 2)
+    );
+}
+
+#[test]
 fn a_sub_agent_of_claude_is_ended_while_the_turn_goes_on() {
     let name = "chores::a_sub_agent_of_claude_is_ended_while_the_turn_goes_on";
     let started = r#"{"type":"system","subtype":"task_started","session_id":"$session","task_id":"a1","task_type":"local_agent","description":"incele"}"#;

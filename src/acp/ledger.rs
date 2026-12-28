@@ -1,6 +1,7 @@
-//! What Antigravity writes about the tokens of a turn while it runs. Every row is read once
-//! and a step that is written again counts once, as in the usage of the whole computer.
-use crate::{json, model::Tokens};
+//! What Antigravity writes about a turn while it runs: its tokens, and the commands that go on
+//! in the background. Every row is read once and a step that is written again counts once, as
+//! in the usage of the whole computer.
+use crate::{chores::Chores, json, model::Tokens};
 use std::{
     collections::HashMap,
     fs::File,
@@ -19,6 +20,10 @@ pub(super) struct Ledger {
     loose: Tokens,
     /// How much of the context the last step has used.
     pub context: Option<u64>,
+    /// The commands that it goes on running.
+    pub left: Chores,
+    /// Nobody was told yet that they are others now.
+    news: bool,
 }
 fn add(sum: &mut Tokens, t: Tokens) {
     sum.input = sum.input.saturating_add(t.input);
@@ -27,13 +32,39 @@ fn add(sum: &mut Tokens, t: Tokens) {
     sum.total = sum.input.saturating_add(sum.output)
 }
 impl Ledger {
-    /// For a turn that begins now: what stands in the file belongs to earlier ones.
-    pub fn after(path: Option<&Path>) -> Self {
-        let len = path.and_then(|p| std::fs::metadata(p).ok());
-        Self {
-            at: len.map_or(0, |m| m.len()),
+    /// A turn begins now: what stands in the file belongs to earlier ones. Only the commands
+    /// that still run stay, and for them a row that is being written is read to its end.
+    pub fn next_turn(&mut self, path: Option<&Path>) {
+        let len = || path.and_then(|p| std::fs::metadata(p).ok());
+        let at = match path.filter(|_| !self.left.rows().is_empty()) {
+            Some(path) => {
+                while self.read(path) {}
+                self.at
+            }
+            None => len().map_or(0, |m| m.len()),
+        };
+        *self = Self {
+            at,
+            left: std::mem::take(&mut self.left),
+            news: self.news,
             ..Self::default()
         }
+    }
+    /// So far it was read.
+    pub fn at(&self) -> u64 {
+        self.at
+    }
+    /// The turn is over.
+    pub fn turn_ends(&mut self) {
+        self.news |= self.left.turn_ends()
+    }
+    pub fn forget_left(&mut self) {
+        self.news |= !self.left.rows().is_empty();
+        self.left.clear()
+    }
+    /// True once when other commands run on now.
+    pub fn news(&mut self) -> bool {
+        std::mem::take(&mut self.news)
     }
     /// Reads on. Says whether there may be more.
     pub fn read(&mut self, path: &Path) -> bool {
@@ -60,9 +91,13 @@ impl Ledger {
         full
     }
     fn row(&mut self, line: &[u8]) {
-        let Some(v) = json::parse(line).filter(|v| v["type"].text() == "PLANNER_RESPONSE") else {
+        let Some(v) = json::parse(line) else {
             return;
         };
+        self.news |= self.left.agy(&v);
+        if v["type"].text() != "PLANNER_RESPONSE" {
+            return;
+        }
         let count = |name: &str| v[name].number::<u64>().unwrap_or(0);
         let (read, output) = (count("cache_read_tokens"), count("output_tokens"));
         let input = count("input_tokens").saturating_add(read);
@@ -101,6 +136,21 @@ mod tests {
     use std::{fs, io::Write};
 
     #[test]
+    fn an_end_that_is_only_half_written_when_a_turn_begins_is_heard() {
+        let file = std::env::temp_dir().join(format!("hm-ledger-end-{}", std::process::id()));
+        let begins = r#"{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: s/task-1\nTask Description: npm run dev"}"#;
+        let ends = r#"{"type":"SYSTEM_MESSAGE","content":"[Message] sender=s/task-1 content=Task id \"s/task-1\" was canceled"}"#;
+        fs::write(&file, format!("{begins}\n{}", &ends[..40])).unwrap();
+        let mut ledger = Ledger::default();
+        while ledger.read(&file) {}
+        assert_eq!(ledger.left.rows().len(), 1);
+        ledger.next_turn(Some(&file));
+        fs::write(&file, format!("{begins}\n{ends}\n")).unwrap();
+        while ledger.read(&file) {}
+        assert!(ledger.left.rows().is_empty());
+        fs::remove_file(file).unwrap()
+    }
+    #[test]
     fn a_step_counts_once_and_a_long_turn_loses_nothing() {
         let file = std::env::temp_dir().join(format!("hm-ledger-{}", std::process::id()));
         let row = |step: u64, output: u64| {
@@ -109,7 +159,8 @@ mod tests {
             ) + "\n"
         };
         fs::write(&file, row(1, 1000)).unwrap();
-        let mut ledger = Ledger::after(Some(&file));
+        let mut ledger = Ledger::default();
+        ledger.next_turn(Some(&file));
         assert!(
             !ledger.read(&file) && ledger.sum().is_none(),
             "an earlier turn"

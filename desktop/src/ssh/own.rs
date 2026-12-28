@@ -3,7 +3,11 @@
 //! assistant for as long as that takes, if it knows of this window that it listens.
 use super::*;
 use crate::turn::Attempt;
-use huddlemux_core::remote::bridge::{END_AGENT, OWN_TURNS};
+use huddlemux_core::{
+    chores::{Chore, MAX},
+    remote::bridge::{END_AGENT, OWN_TURNS},
+};
+use std::time::{Duration, Instant};
 
 /// How the host says that the chat stands after its answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +49,23 @@ impl Target {
     pub(crate) fn keeps_crew(&self) -> bool {
         self.hears && !self.lost && self.beside != Beside::Nothing
     }
+    /// The host is asked again and again, so what it told of its commands still counts.
+    pub(crate) fn tells_of_commands(&self, busy: bool) -> bool {
+        !self.lost && (busy || self.beside != Beside::Nothing)
+    }
+}
+/// One command that runs there. The clocks of two computers differ, so only its age is told.
+fn chore(v: &Value, known: &[Chore]) -> Option<Chore> {
+    let id = get(v, "id");
+    let sound = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let old = known.iter().find(|c| c.id == id);
+    let began = Instant::now().checked_sub(Duration::from_secs(number(v, "age")));
+    sound.then(|| Chore {
+        title: get(v, "title").chars().take(300).collect(),
+        since: old.map_or(began.unwrap_or_else(Instant::now), |c| c.since),
+        ends: v["ends"] == true,
+        id,
+    })
 }
 
 impl Tab {
@@ -84,6 +105,12 @@ impl Tab {
         let live = |a: &Attempt| a.agents.iter().any(|row| row.status.live());
         last.is_some_and(|a| a.id == self.turn) && self.own_chain().any(live)
     }
+    /// The commands that run there in the background. An older host tells of none.
+    pub(super) fn left_there(&mut self, v: &Value) {
+        let rows = items(&v["chores"]).iter().take(MAX);
+        let rows = rows.filter_map(|v| chore(v, self.chores())).collect();
+        self.left_running(rows)
+    }
     /// The assistant there has begun to answer without a message. That is shown as a turn,
     /// and what is to be asked of the host is given back. None when it has to wait.
     pub(super) fn listen_there(&mut self) -> Option<Value> {
@@ -122,6 +149,10 @@ impl App {
     /// Ends one sub-agent on the other computer.
     pub(crate) fn far_ends_agent(&self, id: u64, number: u64) -> Task<Msg> {
         self.ssh_request(id, Op::EndAgent, json!({"op":END_AGENT,"agent":number}))
+    }
+    /// Ends one command there, by the name that the host has told.
+    pub(crate) fn far_ends_chore(&self, id: u64, name: &str) -> Task<Msg> {
+        self.ssh_request(id, Op::EndAgent, json!({"op":END_AGENT,"chore":name}))
     }
 }
 

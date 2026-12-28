@@ -279,7 +279,10 @@ Bir gün için	For a day
 Sınırda durdur	Stop at the limit
 Süren yanıt durur, sıradaki mesajlar bekler. Yeni mesaj yazarak sürdürebilirsin.	The running answer stops and queued messages wait. Write a new message to continue.
 Harcama sınırı	Spending limit
-Asistan bunları başlatıp beklemeden devam etti. Sohbet kapanınca durur.	The assistant started these and went on without waiting. They stop when the chat closes.
+Asistan bu komutları arkada çalıştırıyor. Sohbet kapanınca durur.	The assistant runs these commands in the background. They stop when the chat closes.
+Asistan bu komutları diğer bilgisayarda, arkada çalıştırıyor.	The assistant runs these commands in the background on the other computer.
+Arkadaki komut bekleniyor	Waiting for the command in the background
+Arkadaki komut bekleniyor…	Waiting for the command in the background…
 Arkadaki iş bitince asistan kendisi devam etti	The assistant went on by itself when the background work was done
 yeni başladı	just started
 {n} dakikadır	for {n} minutes

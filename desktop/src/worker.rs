@@ -309,8 +309,7 @@ impl Handle {
             let mut hud: Option<Hud> = None;
             let mut previous = 0;
             let mut recoverable = false;
-            // What the window knows of the commands that run on.
-            let mut told = Vec::new();
+            let mut left = Left::default();
             let mut spoke: Option<Instant> = None;
             let tell = |turn, value| {
                 let wire = Wire {
@@ -333,11 +332,10 @@ impl Handle {
                         && hud.as_ref().is_some_and(|h| !h.progress.agents.running()),
                     Ordering::Release,
                 );
-                if engine.chores() != told {
-                    told = engine.chores().to_vec();
-                    if !tell(previous, Output::Notice(Event::Chores(told.clone()))) {
-                        break;
-                    }
+                if let Some(news) = left.news(engine.chores())
+                    && !tell(previous, news)
+                {
+                    break;
                 }
                 let input = if let Some(old) = hud.as_mut()
                     && (old.progress.agents.running() || engine.attends())
@@ -444,6 +442,7 @@ impl Handle {
                     buffer: String::new(),
                     aside: false,
                     told: 0,
+                    left,
                     serial: 1 << 60,
                 };
                 let mut watch = None;
@@ -520,7 +519,7 @@ impl Handle {
                 if let Some(files) = late.and_then(|f| f.recv().ok()) {
                     sink.emit(Output::Touched(files))
                 }
-                hud = Some(sink.hud)
+                (hud, left) = (Some(sink.hud), sink.left)
             }
             drop(engine);
             let _ = done.send(());
@@ -674,7 +673,20 @@ struct Gui<'a> {
     aside: bool,
     /// End of the summary that the last snapshot brought.
     told: usize,
+    left: Left,
     serial: u64,
+}
+/// What the window knows of the commands that run on.
+#[derive(Default)]
+struct Left(Vec<huddlemux_core::chores::Chore>);
+impl Left {
+    /// What it has to be told now.
+    fn news(&mut self, now: &[huddlemux_core::chores::Chore]) -> Option<Output> {
+        (self.0 != now).then(|| {
+            self.0 = now.to_vec();
+            Output::Notice(Event::Chores(now.to_vec()))
+        })
+    }
 }
 impl Gui<'_> {
     fn emit(&self, value: Output) {
@@ -770,6 +782,9 @@ impl Sink for Gui<'_> {
             // It comes in as many small pieces as the answer.
             Event::Remark(text) if !text.is_empty() => self.write(&text, true),
             e => {
+                if let Event::Chores(rows) = &e {
+                    self.left.0.clone_from(rows)
+                }
                 self.settle();
                 self.flush();
                 self.emit(Output::Notice(e))

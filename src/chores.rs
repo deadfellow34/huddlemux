@@ -7,6 +7,8 @@ use crate::{
 };
 use std::time::Instant;
 
+mod agy;
+
 /// Nobody reads a longer list.
 pub const MAX: usize = 32;
 const TITLE: usize = 300;
@@ -49,8 +51,26 @@ impl End {
 pub(crate) struct Chores {
     rows: Vec<Chore>,
     commands: Vec<Command>,
+    asked: agy::Asked,
+}
+/// A line that only prepares the command after it. A name that begins with it says nothing.
+pub fn prepares(line: &str) -> bool {
+    let line = line.trim_start();
+    let alone = || !line.contains("&&") && !line.contains("; ");
+    let sets = || {
+        ["export ", "set -"]
+            .iter()
+            .any(|start| line.starts_with(start))
+    };
+    line.is_empty() || line.starts_with('#') || sets() && alone()
 }
 fn title(text: &str) -> String {
+    let after: Vec<_> = text.lines().skip_while(|line| prepares(line)).collect();
+    let text = if after.is_empty() {
+        text.to_owned()
+    } else {
+        after.join(" ")
+    };
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     clean(&text).chars().take(TITLE).collect()
 }
@@ -169,6 +189,20 @@ mod tests {
         assert_eq!(see(""), (true, String::new()));
         let v = json::parse(br#"{"type":"system","subtype":"init","tasks":[]}"#).unwrap();
         assert!(!chores.claude(&v));
+    }
+    #[test]
+    fn a_name_begins_with_the_command_and_not_with_what_prepares_it() {
+        for (text, name) in [
+            (
+                "export PATH=/opt/bin:$PATH\n\n# hızlı\nset -e\nnpm  test\nls",
+                "npm test ls",
+            ),
+            ("export A=1", "export A=1"),
+            ("export A=1 && make\nls", "export A=1 && make ls"),
+            ("", ""),
+        ] {
+            assert_eq!(title(text), name)
+        }
     }
     #[test]
     fn a_command_of_codex_is_a_chore_after_its_turn() {

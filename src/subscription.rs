@@ -404,7 +404,7 @@ impl Pipe {
         let start = std::time::Instant::now();
         loop {
             let limit = match (timeout, reply.as_deref_mut()) {
-                (None, Some(out)) => patience::limit(&out.state().progress),
+                (None, Some(out)) => patience::limit(&out.state().progress, false),
                 (timeout, _) => Duration::from_secs(timeout.unwrap_or(600)),
             };
             if let Some(out) = reply.as_deref_mut() {
@@ -433,6 +433,12 @@ impl Pipe {
                 Err(_) => return Err(ENDED.into()),
             }
         }
+    }
+}
+impl Pipe {
+    /// The program is gone, and with it all that it had begun.
+    pub(crate) fn ended(&mut self) -> bool {
+        self.child.try_wait().is_ok_and(|status| status.is_some())
     }
 }
 impl Drop for Pipe {

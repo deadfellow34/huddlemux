@@ -197,3 +197,97 @@ fn one_agent_there_is_stopped_from_its_sheet() {
     (s.beside, s.hears) = (Beside::Works, false);
     assert!(!a.current().may_stop(turn, &row));
 }
+
+fn with_chores(mut v: Value, rows: Value) -> Value {
+    v["chores"] = rows;
+    v
+}
+fn sees(a: &App, words: &str) -> bool {
+    let all = crate::testing::Window::new().texts(a);
+    all.iter().any(|t| t.contains(words))
+}
+#[test]
+fn the_commands_there_are_seen_and_ended_from_here() {
+    let (mut a, host) = stage();
+    a.page = Page::Chat;
+    assert!(!sees(&a, "Arkada"));
+    let row =
+        |id: &str, title: &str, age: u64| json!({"id":id,"title":title,"age":age,"ends":true});
+    let one = row("00000000000000aa", "npm run dev", 125);
+    // While the answer is written, and after it.
+    host.says(json!({"revision":2,"active":true}));
+    let live = poll(2, true, "Yan", "", &[]);
+    host.says(with_chores(live, json!([one, {"id":"x"}, {"title":"y"}])));
+    says(&mut a, "Bir de bu");
+    assert!(a.current().busy);
+    assert!(sees(&a, "Arkada çalışıyor: npm run dev") && sees(&a, "2 dakikadır"));
+    let since = a.current().chores()[0].since;
+    host.says(with_chores(
+        poll(2, false, "", "works", &[]),
+        json!([row("00000000000000aa", "npm run dev", 125)]),
+    ));
+    a.tab().ssh.as_mut().unwrap().offset = 0;
+    pulse(&mut a);
+    assert!(!a.current().busy && sees(&a, "Arkada çalışıyor: npm run dev"));
+    assert_eq!(
+        a.current().chores()[0].since,
+        since,
+        "its time does not jump"
+    );
+    host.asked();
+    let task = a.chore_act(crate::chores::Act::End("00000000000000aa".into()));
+    settle(&mut a, task);
+    let asked = host.asked();
+    assert_eq!(
+        (&asked[0]["op"], &asked[0]["chore"]),
+        (&json!("end-agent"), &json!("00000000000000aa"))
+    );
+    assert!(sees(&a, "Durduruluyor…"));
+    host.says(poll(2, false, "", "works", &[]));
+    pulse(&mut a);
+    assert!(!sees(&a, "Arkada"));
+}
+#[test]
+fn nothing_is_said_of_commands_behind_a_lost_connection() {
+    let (mut a, host) = stage();
+    let rows = json!([{"id":"00000000000000aa","title":"npm run dev","age":1,"ends":true}]);
+    host.says(with_chores(poll(1, false, "", "works", &[]), rows));
+    pulse(&mut a);
+    assert_eq!(a.current().chores().len(), 1);
+    a.ssh.links.values().next().unwrap().pipe.close();
+    pulse(&mut a);
+    assert!(a.current().chores().is_empty());
+}
+#[test]
+fn closing_a_chat_ends_what_works_there_even_in_a_session_of_its_own() {
+    for own in [false, true] {
+        let (mut a, host) = stage();
+        let s = a.tab().ssh.as_mut().unwrap();
+        s.delivery.enabled = own;
+        s.delivery.issue(&mut json!({"op":"send"}), own).unwrap();
+        let rows = json!([{"id":"00000000000000aa","title":"npm run dev","age":1,"ends":true}]);
+        host.says(with_chores(poll(1, false, "", "works", &[]), rows));
+        pulse(&mut a);
+        host.asked();
+        let id = a.current().id;
+        let task = a.update(Msg::Close(id));
+        settle(&mut a, task);
+        assert!(a.asks_stop() && asked(&host).is_empty());
+        assert!(sees(&a, "arkada bıraktığı komutlar durur"));
+        a.look_long();
+        let task = a.answered(true);
+        settle(&mut a, task);
+        assert!(a.tabs.iter().all(|t| t.id != id));
+        // The end of the connection does not end a session of its own.
+        let ends: &[&str] = if own {
+            &["cancel", "release"]
+        } else {
+            &["release"]
+        };
+        let asked = asked(&host);
+        assert!(
+            asked.starts_with(&ends.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()),
+            "{own}: {asked:?}"
+        );
+    }
+}

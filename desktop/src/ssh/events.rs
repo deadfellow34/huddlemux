@@ -383,10 +383,12 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     if !r.active {
         s.beside = own::Beside::of(v)
     }
+    t.left_there(v);
     if !t.busy {
         agents(t, v);
         return Ok(());
     }
+    let s = t.ssh.as_mut().unwrap();
     if s.offset + r.delta.len() != r.offset {
         return Err("SSH yanıt sırası değişti. Geçmişi kontrol et.".into());
     }
@@ -892,6 +894,12 @@ impl App {
                     self.ssh_request(id, Op::Release, json!({"op":"release"}))
                 } else {
                     Task::none()
+                };
+                // A session of its own does not end with its chat, and the user has said yes
+                // to the end of what works there.
+                let release = match t.works() && s.delivery.live_ticket().is_some() {
+                    true => self.ssh_interrupt(id).chain(release),
+                    false => release,
                 };
                 let space = s.space.clone();
                 let conn = t.chat.connection;

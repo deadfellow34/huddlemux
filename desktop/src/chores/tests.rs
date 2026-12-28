@@ -80,6 +80,53 @@ fn a_command_that_runs_on_stands_over_the_box_and_in_the_panel() {
     arrive(&mut a, 1, Output::Notice(Left(vec![])));
     assert!(!sees(&a, "Arkada") && a.tab().chores.ending.is_none());
 }
+/// An answer is being written, and this step of it runs.
+fn answering(a: &mut App, kind: &str, input: &str, detail: &str) {
+    let t = a.tab();
+    t.turn = 2;
+    t.busy = true;
+    t.begin_attempt("Bir de bu".into(), None);
+    let tool = huddlemux_core::stream::Tool {
+        id: "x".into(),
+        kind: kind.into(),
+        input: input.into(),
+        detail: detail.into(),
+        status: "Çalışıyor".into(),
+        ..Default::default()
+    };
+    t.apply_output(Output::Notice(huddlemux_core::stream::Event::Tool(tool)));
+}
+#[test]
+fn the_command_that_runs_stands_over_the_box_as_it_was_asked() {
+    // Codex, Claude Code and Antigravity. The core names only a few commands in `detail`.
+    for kind in ["commandExecution", "Bash", "execute"] {
+        let (mut a, _asked) = app();
+        let input = "TOKEN=$KEY ./deploy.sh --all\nls";
+        answering(&mut a, kind, input, "");
+        let line = a.busy_line().unwrap();
+        assert_eq!(line.label, "Komut çalışıyor…", "{kind}");
+        assert_eq!(line.detail, "TOKEN=$KEY ./deploy.sh --all …", "{kind}");
+        a.prefs.steps = false;
+        assert!(a.busy_line().unwrap().detail.is_empty(), "{kind}");
+    }
+    let (mut a, _asked) = app();
+    answering(&mut a, "Read", "/srv/proje/src/a.rs", "src/a.rs");
+    assert_eq!(a.busy_line().unwrap().detail, "src/a.rs");
+}
+#[test]
+fn a_command_in_the_background_is_seen_while_an_answer_is_written() {
+    let (mut a, _asked) = app();
+    answering(&mut a, "Bash", "ls", "");
+    let rows = vec![chore("b1", "npm run dev", 12)];
+    arrive(&mut a, 2, Output::Notice(Left(rows)));
+    assert!(sees(&a, "Arkada çalışıyor: npm run dev"));
+    assert!(sees(&a, "12 dakikadır"));
+    arrive(&mut a, 2, Output::Notice(Left(vec![])));
+    assert!(!sees(&a, "Arkada"));
+    // Nobody knows its words.
+    arrive(&mut a, 2, Output::Notice(Left(vec![chore("b1", "", 0)])));
+    assert!(sees(&a, "1 komut arkada çalışıyor"));
+}
 #[test]
 fn a_chat_with_a_command_is_not_closed_without_a_yes() {
     let (mut a, _asked) = app();

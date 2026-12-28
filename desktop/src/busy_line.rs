@@ -6,6 +6,7 @@ use crate::lang::text;
 use crate::{
     app::{App, Tab},
     permit::Want,
+    story::hint::about,
     theme::Ink,
     turn::{Attempt, Phase},
     view::{El, cut, glyph},
@@ -75,7 +76,7 @@ pub struct Facts<'a> {
     pub starting: bool,
     /// Attempt::stage() when summaries are shown for this provider.
     pub stage: Option<&'a str>,
-    /// Sanitised detail of the running step when summaries and steps are on.
+    /// What the running step is about when summaries and steps are on.
     pub detail: &'a str,
     pub seconds: u64,
     /// Seconds since the last provider event, None when not known.
@@ -265,6 +266,9 @@ impl App {
         } else {
             t.options.effort.current.as_str()
         };
+        // The same words as in the row of the step. They stay in this window.
+        let step = a.running().filter(|_| summary && p.steps);
+        let about = step.map(|step| about(step, &t.chat.cwd));
         let facts = Facts {
             cancelled: t.cancelled,
             waiting: t.pending.first().map(|r| Want::of(&r.ask)),
@@ -277,11 +281,7 @@ impl App {
                 && a.status != Phase::Approval
                 && matches!(a.phase.as_str(), "" | "Bağlanıyor"),
             stage: summary.then(|| a.stage()),
-            detail: if summary && p.steps {
-                a.running().map_or("", |s| s.detail.as_str())
-            } else {
-                ""
-            },
+            detail: about.as_deref().unwrap_or_default(),
             seconds: a.seconds(),
             silent: silence(t, a),
             rate_warning: a.rates.warning(None),

@@ -533,7 +533,7 @@ fn command(
         }
         MODES => slot.pick(v["mode"].text()),
         "listen" => slot.listen(root),
-        END_AGENT => slot.end(v["agent"].number().ok_or(BAD)?),
+        END_AGENT => slot.end(v),
         "cancel" => {
             slot.stop();
             Ok("{}".into())

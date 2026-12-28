@@ -22,7 +22,7 @@ mod bench;
 mod crew;
 mod deed;
 mod fold;
-mod hint;
+pub(crate) mod hint;
 pub(crate) mod menu;
 pub(crate) mod past;
 pub(crate) mod plan;

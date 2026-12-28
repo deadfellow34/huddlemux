@@ -1,6 +1,7 @@
-//! Commands that the assistant of a chat left running, such as a server: a part of the
-//! panel at the right and a line over the message box. They end with the assistant's
-//! process, so with the chat. Some assistants go on by themselves when one is done.
+//! Commands that the assistant of a chat runs in the background, such as a server: a part of
+//! the panel at the right and a line over the message box, also while it goes on with its
+//! answer. They end with the assistant's process, so with the chat. Some assistants go on by
+//! themselves when one is done. The assistant can be on another computer (`ssh::own`).
 use crate::{
     app::{App, Doc, Msg, Tab},
     details,
@@ -27,7 +28,8 @@ mod tests;
 
 /// How long the button says that the command is being ended.
 const ENDS: Duration = Duration::from_secs(10);
-const WHY: &str = "Asistan bunları başlatıp beklemeden devam etti. Sohbet kapanınca durur.";
+const WHY: &str = "Asistan bu komutları arkada çalıştırıyor. Sohbet kapanınca durur.";
+const THERE: &str = "Asistan bu komutları diğer bilgisayarda, arkada çalıştırıyor.";
 /// Over an answer that nobody has asked for.
 pub(crate) const OWN: &str = "Arkadaki iş bitince asistan kendisi devam etti";
 
@@ -79,9 +81,13 @@ impl Leaving {
 }
 
 impl Tab {
-    /// Without a worker nobody is left who would run them.
+    /// Without a worker, here or there, nobody is left who would run them.
     pub(crate) fn chores(&self) -> &[Chore] {
-        self.worker.as_ref().map_or(&[], |_| &self.chores.rows)
+        let runs = match &self.ssh {
+            Some(s) => s.tells_of_commands(self.busy),
+            None => self.worker.is_some(),
+        };
+        if runs { &self.chores.rows } else { &[] }
     }
     pub(crate) fn left_running(&mut self, rows: Vec<Chore>) {
         let runs = |id: &String| rows.iter().any(|c| c.id == *id);
@@ -267,11 +273,14 @@ impl App {
         match act {
             Act::End(id) => {
                 let t = self.tab();
-                if let Some(worker) = &t.worker {
-                    worker.end(id.clone());
-                    t.chores.ending = Some((id, Instant::now()))
+                let there = t.ssh.is_some().then_some(t.id);
+                match &t.worker {
+                    _ if there.is_some() => {}
+                    Some(worker) => worker.end(id.clone()),
+                    None => return Task::none(),
                 }
-                Task::none()
+                t.chores.ending = Some((id.clone(), Instant::now()));
+                there.map_or_else(Task::none, |tab| self.far_ends_chore(tab, &id))
             }
             Act::Show => self.detail_act(details::Act::Open),
         }
@@ -291,40 +300,48 @@ impl App {
             return None;
         }
         let rows = all.iter().map(|chore| {
-            let words = column![
-                crate::fit::own(&chore.title)
+            let title: El = match chore.title.is_empty() {
+                true => small(many(1), c.fg),
+                false => crate::fit::own(&chore.title)
                     .size(13.)
                     .color(c.fg)
-                    .width(Fill),
-                small(since(chore.since), c.muted)
-            ];
+                    .width(Fill)
+                    .into(),
+            };
+            let words = column![title, small(since(chore.since), c.muted)];
             let row = row![words.spacing(2).width(Fill), self.end_button(chore)];
             row.spacing(10).align_y(Center).into()
         });
         let rows = Column::with_children(rows).spacing(10);
         let count = small(all.len().to_string(), c.muted);
-        let body = column![rows, small(WHY, c.muted)].spacing(10);
+        let why = if self.current().ssh.is_some() {
+            THERE
+        } else {
+            WHY
+        };
+        let body = column![rows, small(why, c.muted)].spacing(10);
         self.details_section("chores", "Arkada çalışanlar", Some(count), body, c)
     }
-    /// The line over the message box while no answer is being written.
+    /// The line over the message box. An assistant can go on with its answer, or wait for
+    /// the command without a word.
     pub(crate) fn chores_line(&self, c: Ink) -> Option<El<'_>> {
-        let t = self.current();
-        let all = t.chores();
-        if all.is_empty() || t.busy {
-            return None;
-        }
-        let (words, button) = match all {
+        let (words, age, button) = match self.current().chores() {
+            [] => return None,
             [one] => {
-                let words = format!("Arkada çalışıyor: {}", one.title);
-                (words, self.end_button(one))
+                let words = match one.title.is_empty() {
+                    true => many(1),
+                    false => format!("Arkada çalışıyor: {}", one.title),
+                };
+                (words, Some(since(one.since)), self.end_button(one))
             }
             all => {
                 let show = press("Göster", Look::Outline, Some(Act::Show.into()));
-                (many(all.len()), Some(show))
+                (many(all.len()), None, Some(show))
             }
         };
         let words = container(fit(words).size(13.).color(c.muted)).width(Fill);
-        let line = row![glyph("tasks", c.muted, 15.), words, button];
+        let age = age.map(|age| small(age, c.muted));
+        let line = row![glyph("tasks", c.muted, 15.), words, age, button];
         Some(line.spacing(10).align_y(Center).into())
     }
 }
