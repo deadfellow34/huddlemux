@@ -178,6 +178,20 @@ mod tests {
         assert!(h.rows(120)[2].contains("  0%"));
     }
     #[test]
+    fn a_cache_write_for_an_hour_costs_twice_the_input() {
+        let v = crate::json::parse(br#"{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":400000,"ephemeral_1h_input_tokens":600000}}"#).unwrap();
+        let t = Tokens::read(&v, crate::model::Provider::Claude).unwrap();
+        assert_eq!((t.write, t.hour), (1_000_000, 600_000));
+        // 0.4 of a million for 5 $, 0.6 of a million for 8 $.
+        assert!((estimate("claude-opus-5-6", t).unwrap() - 6.8).abs() < 1e-9);
+        assert_eq!(
+            Tokens::read(&v, crate::model::Provider::Codex)
+                .unwrap()
+                .hour,
+            0
+        );
+    }
+    #[test]
     fn quote_subtracts_cached_tokens_once() {
         let t = Tokens {
             input: 100_000,

@@ -291,3 +291,72 @@ fn every_text_of_the_window_has_an_english_line() {
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
+/// What stands on a button or over a row may have no letter that gives it away as Turkish.
+#[test]
+fn every_label_has_an_english_line() {
+    const MAKERS: [&str; 9] = [
+        "press(",
+        "press_small(",
+        "setting(",
+        "toggle_row(",
+        "field(",
+        "Toast::info(",
+        "Toast::error(",
+        "Toast::success(",
+        "small_tool(",
+    ];
+    // Names, keys and samples are the same in every language.
+    const SAME: [&str; 10] = [
+        "Git",
+        "API",
+        "Log",
+        "Commit",
+        "Ctrl+C",
+        "SELECT * FROM … LIMIT 10",
+        "Telegram Chat ID",
+        "Telegram Bot Token (123456:ABC…)",
+        "Context X-Ray",
+        "Enter",
+    ];
+    let known: std::collections::HashSet<_> = files()
+        .into_iter()
+        .flat_map(table::lines)
+        .map(|(turkish, _)| turkish)
+        .collect();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut folders, mut missing) = (vec![source], vec![]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy().into_owned();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let aside = [
+                "test", "visual", "scene", "sample", "stub", "bench", "lang", "demo",
+            ];
+            if aside
+                .iter()
+                .any(|word| path.to_string_lossy().contains(word))
+            {
+                continue;
+            }
+            let file = std::fs::read_to_string(&path).unwrap_or_default();
+            let own = file.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+            for maker in MAKERS {
+                for (at, _) in own.match_indices(maker) {
+                    let Some(rest) = own[at + maker.len()..].trim_start().strip_prefix('"') else {
+                        continue;
+                    };
+                    let words = rest.split('"').next().unwrap_or_default();
+                    let label = words.starts_with(|c: char| c.is_uppercase());
+                    if label && !known.contains(words) && !SAME.contains(&words) {
+                        missing.push(format!("{name}: {words}"))
+                    }
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}

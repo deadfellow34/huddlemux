@@ -153,7 +153,18 @@ fn wrote(chat: &Chat, path: &str, text: &str, before: Option<i64>, over: Instant
     let times = logs.iter().filter_map(|log| search.read(log, before, over));
     times.max()
 }
+/// Whether both can name one file. Either can start further up in the folders.
+fn same(file: &str, path: &str) -> bool {
+    let file = file.trim().replace('\\', "/");
+    let file = file.trim_start_matches("./");
+    let ends = |long: &str, short: &str| {
+        let head = long.strip_suffix(short).filter(|_| !short.is_empty());
+        head.is_some_and(|head| head.is_empty() || head.ends_with('/'))
+    };
+    ends(file, path) || ends(path, file)
+}
 struct Search<'a> {
+    path: &'a str,
     name: &'a str,
     text: &'a str,
     /// As a log has the words: a text in a record, and one in a text in a record.
@@ -169,6 +180,7 @@ impl<'a> Search<'a> {
         };
         let once = inner(text);
         Self {
+            path,
             name: path.rsplit('/').next().unwrap_or(path),
             text,
             twice: inner(&once),
@@ -215,8 +227,7 @@ impl<'a> Search<'a> {
         }
         row["message"]["content"].items().iter().any(|part| {
             let input = &part["input"];
-            let file = input["file_path"].text().replace('\\', "/");
-            let own = file.rsplit('/').next() == Some(self.name);
+            let own = same(input["file_path"].text(), self.path);
             let new = |v: &Value<'_>| {
                 v["new_string"].text().contains(self.text)
                     && !v["old_string"].text().contains(self.text)
@@ -234,7 +245,7 @@ impl<'a> Search<'a> {
         patch.contains("*** ")
             && patch.lines().any(|line| {
                 if let Some((_, file)) = line.split_once("File: ") {
-                    own = file.trim().replace('\\', "/").ends_with(self.name)
+                    own = same(file, self.path)
                 }
                 own && line
                     .strip_prefix('+')
@@ -244,7 +255,8 @@ impl<'a> Search<'a> {
     /// A command that writes into the file.
     fn typed(&self, command: &str) -> bool {
         let writes = ["> ", ">>", "tee ", "write", "sed -i"];
-        command.contains(self.name)
+        let ends = |c: char| c.is_whitespace() || "'\"`()[]{}<>|&;,=:".contains(c);
+        command.split(ends).any(|word| same(word, self.path))
             && (command.contains(self.text) || command.contains(&self.once))
             && writes.iter().any(|w| command.contains(w))
             && !command.contains("*** ")
@@ -340,6 +352,33 @@ mod tests {
         ));
         let grep = quote("grep 'let havuz = \"iki\";' src/a.rs");
         assert!(!says(true, &format!(r#"{{"payload":{{"input":{grep}}}}}"#)));
+    }
+    #[test]
+    fn the_same_name_in_another_folder_is_another_file() {
+        for file in [
+            "/p/src/a/mod.rs",
+            "C:\\p\\src\\a\\mod.rs",
+            "./src/a/mod.rs",
+            "a/mod.rs",
+            "mod.rs",
+        ] {
+            assert!(same(file, "src/a/mod.rs"), "{file}")
+        }
+        for file in [
+            "/p/src/b/mod.rs",
+            "b/mod.rs",
+            "/p/src/a/xmod.rs",
+            "od.rs",
+            "",
+        ] {
+            assert!(!same(file, "src/a/mod.rs"), "{file}")
+        }
+        let other =
+            "*** Begin Patch\n*** Update File: src/b/mod.rs\n@@\n+let havuz = 2;\n*** End Patch";
+        let search = Search::new("src/a/mod.rs", "let havuz = 2;", true);
+        assert!(!search.patched(other) && search.patched(&other.replace("/b/", "/a/")));
+        assert!(!search.typed("echo 'let havuz = 2;' >> src/b/mod.rs"));
+        assert!(search.typed("echo 'let havuz = 2;' >>src/a/mod.rs"));
     }
     #[test]
     fn it_is_told_to_another_computer_and_no_file_outside_is_read() {

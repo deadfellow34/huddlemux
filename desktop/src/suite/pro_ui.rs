@@ -3,7 +3,7 @@
 //! #6 Secret/PII Guard, #9 Symbol Picker & #18 Web Docs Cache, #10 SSH File Browser,
 //! #11 Multi-SSH Fleet, #12 Docker/Services, #16 Read-Only DB Inspector,
 //! #17 Surgical Context Pruning, #19 Tags & Workspaces, #23 TTS, #25 Encrypted Backup.
-use super::Act;
+use super::{Act, place::Wrote};
 use crate::{
     app::{App, Msg, blocking},
     dialog::Dialog,
@@ -15,8 +15,9 @@ use crate::{
 };
 use huddlemux_core::{
     connection::{Connection, Profile},
+    git::leaks::{self, Staged},
     ops::{DiffHunk, FsEntry, ServiceItem},
-    secrets::{self, Finding},
+    secrets::Finding,
     symbols::SymbolHit,
     workspace_meta::{self, CustomPipeline, CustomStep, TagStore},
 };
@@ -35,12 +36,24 @@ pub(super) struct CouncilMember {
     pub run: Result<super::automation::Run, String>,
 }
 
+/// How the scan of the staged changes went. Nothing is called clean that was not read.
+#[derive(Debug, Default, PartialEq)]
+pub(super) enum StagedScan {
+    #[default]
+    Idle,
+    Runs(u64),
+    Seen(Staged),
+    Failed(String),
+}
+
 #[derive(Default)]
 pub(super) enum SymbolStatus {
     #[default]
     Idle,
     Searching,
     Complete,
+    /// Not all of the project was searched.
+    Part,
     Failed(String),
 }
 
@@ -75,6 +88,7 @@ pub struct ProState {
     hunk_tree: String,
     // #6 Secret Guard
     pub secret_findings: Vec<Finding>,
+    pub(super) staged: StagedScan,
     pub(super) pending_send: Option<super::Submission>,
     pub(super) approved: Option<super::Submission>,
     // #9 Symbols & #18 Web Docs
@@ -87,11 +101,14 @@ pub struct ProState {
     pub web_busy: bool,
     // #10 SSH / Local File Browser
     pub fs_subdir: String,
+    pub fs_shown: usize,
     pub fs_entries: Vec<FsEntry>,
     pub fs_open_path: String,
     pub fs_content: String,
     pub fs_write_path: String,
     pub fs_write_body: String,
+    /// The file that is there already, and what it holds.
+    pub fs_over: Option<(String, String)>,
     pub fs_busy: bool,
     // #11 Fleet
     pub fleet_cmd: String,
@@ -100,6 +117,10 @@ pub struct ProState {
     // #12 Services / Docker
     pub services: Vec<ServiceItem>,
     pub service_log: String,
+    /// The project of the last log, query, command and services.
+    shown_of: Option<super::automation::Project>,
+    /// Where these services run.
+    services_of: Option<super::automation::Project>,
     pub services_busy: bool,
     // #16 Read-Only DB Inspector
     pub db_target: String,
@@ -208,6 +229,42 @@ fn failed_custom_writes_preserve_draft_and_previous_record() {
     );
 }
 
+impl ProState {
+    /// It is read aloud. Nobody tells when the voice has come to its end.
+    pub(crate) fn speaks(&self) -> bool {
+        self.speaking && (cfg!(test) || workspace_meta::is_speaking())
+    }
+    /// An answer that is not shown any more. The next question may be asked.
+    pub(super) fn dropped(&mut self, answer: &Act) {
+        match answer {
+            Act::LogLoaded(_) => self.log_busy = false,
+            Act::WebLoaded(_) => self.web_busy = false,
+            Act::FleetDone(_) => self.fleet_busy = false,
+            Act::DbDone(_) => self.db_busy = false,
+            Act::ServicesLoaded(_) => self.services_busy = false,
+            _ => {}
+        }
+    }
+    /// What stands in these windows belongs to one project and goes with it.
+    pub(super) fn opens_in(&mut self, project: super::automation::Project) {
+        if self.shown_of.as_ref() == Some(&project) {
+            return;
+        }
+        self.shown_of = Some(project);
+        self.services.clear();
+        for text in [
+            &mut self.log_output,
+            &mut self.db_output,
+            &mut self.fleet_out,
+            &mut self.service_log,
+        ] {
+            text.clear()
+        }
+    }
+}
+
+const FS_PAGE: usize = 40;
+
 impl App {
     pub(super) fn council_busy(&self) -> bool {
         let pro = &self.extra.suite.pro;
@@ -239,6 +296,7 @@ impl App {
 
     pub(super) fn pro_act(&mut self, act: Act) -> Task<Msg> {
         let is_password = matches!(&act, Act::BackupPass(_));
+        let here = self.answers_here();
         match act {
             // #1 Council + #2 Custom Pipeline Builder
             Act::PipeTab(t) => {
@@ -451,7 +509,7 @@ impl App {
                     json!({"op":"logwatch","source":src}),
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::ops::scan_log_errors(&dir, &s2),
-                    |res| Act::LogLoaded(res).into(),
+                    move |res| here(Act::LogLoaded(res)),
                 );
             }
             Act::LogLoaded(Ok(out)) => {
@@ -553,18 +611,36 @@ impl App {
             Act::SecretRedactAndSend => return self.confirm_secret(true),
             Act::SecretSendAnyway => return self.confirm_secret(false),
             Act::SecretScanStaged => {
-                self.extra.suite.pro.pending_send = None;
-                let dir = self.current().chat.cwd.clone();
-                if self.current().ssh.is_some() {
-                    return self.toast(Toast::new(
-                        "Mesaj sızıntı taraması SSH’ta da otomatik çalışır.",
-                    ));
+                let pro = &mut self.extra.suite.pro;
+                pro.pending_send = None;
+                pro.secret_findings.clear();
+                let old = |l: &crate::ssh::Link| !l.knows(leaks::FEATURE);
+                if self.current().ssh.is_some() && self.ssh_link().is_some_and(old) {
+                    let why =
+                        "Uzak bilgisayardaki Huddlemux bu taramayı bilmiyor. Önce orayı güncelle.";
+                    self.extra.suite.pro.staged = StagedScan::Failed(why.into());
+                    return Task::none();
                 }
-                let found = secrets::scan_staged(&dir);
-                let count = found.len();
-                self.extra.suite.pro.secret_findings = found;
-                if count == 0 {
-                    return self.toast(Toast::new("Staged Git diff temiz: sır bulunamadı."));
+                let request = self.panel_request();
+                let key = request.key;
+                self.extra.suite.staged_request = Some(request);
+                self.extra.suite.pro.staged = StagedScan::Runs(key);
+                return self.suite_bridge(
+                    json!({"op":"staged-secrets"}),
+                    |v| {
+                        let raw = v.to_string();
+                        let v = huddlemux_core::json::parse(raw.as_bytes());
+                        Staged::decode(&v.unwrap_or(huddlemux_core::json::Value::Null))
+                    },
+                    |dir| leaks::staged(&dir),
+                    move |seen| Act::SecretStaged(key, seen).into(),
+                );
+            }
+            Act::SecretStaged(key, seen) => {
+                let here = self.panel_key(&self.extra.suite.staged_request) == Some(key);
+                let pro = &mut self.extra.suite.pro;
+                if here && pro.staged == StagedScan::Runs(key) {
+                    pro.staged = seen.map_or_else(StagedScan::Failed, StagedScan::Seen)
                 }
             }
 
@@ -612,9 +688,12 @@ impl App {
                     move |res| Act::SymLoaded(key, res).into(),
                 );
             }
-            Act::SymLoaded(_, Ok(hits)) => {
-                self.extra.suite.pro.sym_hits = hits;
-                self.extra.suite.pro.sym_status = SymbolStatus::Complete;
+            Act::SymLoaded(_, Ok(found)) => {
+                self.extra.suite.pro.sym_hits = found.hits;
+                self.extra.suite.pro.sym_status = match found.cut {
+                    true => SymbolStatus::Part,
+                    false => SymbolStatus::Complete,
+                };
             }
             Act::SymLoaded(_, Err(e)) => self.extra.suite.pro.sym_status = SymbolStatus::Failed(e),
             Act::SymInject(key, path, line) => {
@@ -647,7 +726,7 @@ impl App {
                     json!({"op":"web","url":url}),
                     |v| Ok(v["doc"].as_str().unwrap_or_default().to_owned()),
                     move |_| huddlemux_core::symbols::fetch_web_doc(&u2),
-                    |res| Act::WebLoaded(res).into(),
+                    move |res| here(Act::WebLoaded(res)),
                 );
             }
             Act::WebLoaded(Ok(doc)) => {
@@ -700,8 +779,10 @@ impl App {
                     move |res| Act::FsListed(key, res).into(),
                 );
             }
+            Act::FsMore => self.extra.suite.pro.fs_shown += FS_PAGE,
             Act::FsListed(_, Ok(list)) => {
                 self.extra.suite.pro.fs_busy = false;
+                self.extra.suite.pro.fs_shown = FS_PAGE;
                 self.extra.suite.pro.fs_entries = list;
             }
             Act::FsListed(_, Err(e)) => {
@@ -732,7 +813,10 @@ impl App {
                 self.extra.suite.pro.fs_busy = false;
                 return self.toast(Toast::error(e));
             }
-            Act::FsWritePath(s) => self.extra.suite.pro.fs_write_path = s,
+            Act::FsWritePath(s) => {
+                self.extra.suite.pro.fs_over = None;
+                self.extra.suite.pro.fs_write_path = s
+            }
             Act::FsWriteBody(s) => self.extra.suite.pro.fs_write_body = s,
             Act::FsWrite => {
                 let path = self.extra.suite.pro.fs_write_path.trim().to_owned();
@@ -740,15 +824,24 @@ impl App {
                 if path.is_empty() {
                     return self.toast(Toast::error("Hedef dosya yolu yaz."));
                 }
-                let (p2, b2) = (path.clone(), body.clone());
-                return self.suite_bridge_v21(
-                    json!({"op":"fs","action":"write","path":path,"content":body}),
-                    |_| Ok(()),
-                    move |dir| huddlemux_core::ops::fs_write(&dir, &p2, &b2),
-                    |res| Act::FsWritten(res).into(),
+                let place = match self.write_place() {
+                    Ok(place) => place,
+                    Err(why) => return self.toast(Toast::error(why)),
+                };
+                let over = self.extra.suite.pro.fs_over.take();
+                let seen = over.filter(|(at, _)| *at == path).map(|(_, old)| old);
+                let at = path.clone();
+                return crate::app::blocking(
+                    move || place.write(&path, seen.as_deref(), &body),
+                    move |res| Act::FsWritten(at.clone(), res).into(),
                 );
             }
-            Act::FsWritten(Ok(())) => {
+            Act::FsWritten(at, Ok(Wrote::Asks(old))) => {
+                if self.extra.suite.pro.fs_write_path.trim() == at {
+                    self.extra.suite.pro.fs_over = Some((at, old))
+                }
+            }
+            Act::FsWritten(_, Ok(Wrote::Done)) => {
                 let sub = self.extra.suite.pro.fs_subdir.clone();
                 self.extra.suite.pro.fs_write_path.clear();
                 self.extra.suite.pro.fs_write_body.clear();
@@ -757,17 +850,28 @@ impl App {
                     self.pro_act(Act::FsList(sub)),
                 ]);
             }
-            Act::FsWritten(Err(e)) => return self.toast(Toast::error(e)),
+            Act::FsWritten(_, Err(e)) => return self.toast(Toast::error(e)),
             Act::FsInject(_) => {
                 let p = self.extra.suite.pro.fs_open_path.clone();
                 let body = self.extra.suite.pro.fs_content.clone();
                 if p.is_empty() || body.is_empty() {
                     return Task::none();
                 }
-                let clipped: String = body.chars().take(6000).collect();
-                self.inject_into_draft(format!("`{p}`\n```\n{clipped}\n```"));
+                const MOST: usize = 6000;
+                let clipped: String = body.chars().take(MOST).collect();
+                let cut = clipped.len() < body.len();
+                let end = if cut {
+                    "… (dosyanın devamı eklenmedi)"
+                } else {
+                    ""
+                };
+                self.inject_into_draft(format!("`{p}`\n```\n{clipped}\n```{end}"));
                 self.extra.card = None;
-                return crate::app::focus();
+                let told = match cut {
+                    true => self.toast(Toast::new("Dosyanın yalnızca ilk 6000 karakteri eklendi.")),
+                    false => Task::none(),
+                };
+                return Task::batch([crate::app::focus(), told]);
             }
 
             // #11 Fleet Broadcast
@@ -790,7 +894,7 @@ impl App {
                         s.push_str(&String::from_utf8_lossy(&o.stderr));
                         Ok(s)
                     },
-                    |res| Act::FleetDone(res).into(),
+                    move |res| here(Act::FleetDone(res)),
                 );
             }
             Act::FleetDone(Ok(out)) => {
@@ -804,6 +908,8 @@ impl App {
 
             // #12 Docker / Services
             Act::ServicesRefresh => {
+                self.extra.suite.pro.services.clear();
+                self.extra.suite.pro.service_log.clear();
                 self.extra.suite.pro.services_busy = true;
                 return self.suite_bridge_v21(
                     json!({"op":"services","action":"list"}),
@@ -814,16 +920,25 @@ impl App {
                         Ok(huddlemux_core::ops::decode_services(&p))
                     },
                     |dir| Ok(huddlemux_core::ops::list_services(&dir)),
-                    |res| Act::ServicesLoaded(res).into(),
+                    move |res| here(Act::ServicesLoaded(res)),
                 );
             }
             Act::ServicesLoaded(Ok(list)) => {
+                let of = self.automation_project(self.current());
+                self.extra.suite.pro.services_of = Some(of);
                 self.extra.suite.pro.services_busy = false;
                 self.extra.suite.pro.services = list;
             }
             Act::ServicesLoaded(Err(e)) => {
                 self.extra.suite.pro.services_busy = false;
                 return self.toast(Toast::error(e));
+            }
+            // The row belongs to another computer than the one that is open now.
+            Act::ServiceOp(..) | Act::ServiceLogs(_)
+                if self.extra.suite.pro.services_of.as_ref()
+                    != Some(&self.automation_project(self.current())) =>
+            {
+                return self.pro_act(Act::ServicesRefresh);
             }
             Act::ServiceOp(name, op) => {
                 let (n2, o2) = (name.clone(), op.clone());
@@ -839,7 +954,7 @@ impl App {
                         huddlemux_core::ops::docker_action(&dir, &n2, &o2)?;
                         Ok(huddlemux_core::ops::list_services(&dir))
                     },
-                    |res| Act::ServicesLoaded(res).into(),
+                    move |res| here(Act::ServicesLoaded(res)),
                 );
             }
             Act::ServiceLogs(name) => {
@@ -848,7 +963,7 @@ impl App {
                     json!({"op":"services","action":"logs","name":name}),
                     |v| Ok(v["log"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::ops::docker_logs(&dir, &n2),
-                    |res| Act::ServiceLogLoaded(res).into(),
+                    move |res| here(Act::ServiceLogLoaded(res)),
                 );
             }
             Act::ServiceLogLoaded(Ok(log)) => self.extra.suite.pro.service_log = log,
@@ -875,7 +990,7 @@ impl App {
                     json!({"op":"db","action":"schema","target":t}),
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::ops::db_schema(&dir, &t2),
-                    |res| Act::DbDone(res).into(),
+                    move |res| here(Act::DbDone(res)),
                 );
             }
             Act::DbRun => {
@@ -887,7 +1002,7 @@ impl App {
                     json!({"op":"db","action":"query","target":t,"sql":sql}),
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::ops::db_query(&dir, &t2, &s2),
-                    |res| Act::DbDone(res).into(),
+                    move |res| here(Act::DbDone(res)),
                 );
             }
             Act::DbDone(Ok(out)) => {
@@ -971,6 +1086,10 @@ impl App {
             Act::TagInput(s) => self.extra.suite.pro.tag_input = s,
             Act::TagFilter(s) => self.extra.suite.pro.tag_filter = s,
             Act::TagToggle(tag) => {
+                if self.chat_key(self.current()).is_none() {
+                    let why = "Bu sohbet henüz etiketlenemez. Önce bir mesaj gönder.";
+                    return self.toast(Toast::error(why));
+                }
                 self.ensure_tags_loaded();
                 let key = self.current_tag_key();
                 self.extra.suite.pro.tags.toggle_tag(&key, &tag);
@@ -1247,6 +1366,63 @@ impl App {
         )
     }
 
+    /// What the scan of the next commit has read, and what it has found.
+    fn staged_scan(&self, c: Ink) -> El<'_> {
+        let here = self.panel_key(&self.extra.suite.staged_request).is_some();
+        let seen = match &self.extra.suite.pro.staged {
+            StagedScan::Failed(why) => {
+                return notice("warn", c.gold, format!("Taranamadı. {why}"), c);
+            }
+            StagedScan::Seen(seen) if here => seen,
+            StagedScan::Runs(_) if here => return small("Taranıyor…", c.muted),
+            _ => {
+                return small(
+                    "Commit’e hazırlanan değişiklikler henüz taranmadı.",
+                    c.muted,
+                );
+            }
+        };
+        let words = match (seen.leaks.len(), seen.files) {
+            (0, 0) if seen.skipped == 0 => ("Commit’e hazırlanan değişiklik yok.".into(), c.muted),
+            (0, files) if seen.cut || seen.skipped > 0 => (
+                format!("Okunan {files} dosyada gizli bilgi bulunmadı."),
+                c.muted,
+            ),
+            (0, files) => {
+                let words = format!("{files} dosyanın eklenen satırlarında gizli bilgi bulunmadı.");
+                (words, c.success)
+            }
+            (n, _) => (format!("{n} olası gizli bilgi bulundu."), c.red),
+        };
+        let skipped = (seen.skipped > 0).then(|| {
+            let words = format!("{} ikili dosyanın içine bakılmadı.", seen.skipped);
+            small(words, c.gold)
+        });
+        let cut = seen.cut.then(|| {
+            let words = "Değişiklik çok büyük olduğu için tamamı taranmadı.";
+            small(words, c.gold)
+        });
+        let rows = seen.leaks.iter().map(|l| {
+            let place = crate::lang::own(format!("{}:{}", l.file, l.line)).size(12.5);
+            let hint = (!l.hint.is_empty()).then(|| small(l.hint.clone(), c.muted));
+            let row = row![
+                lamp(c.red),
+                place.color(c.fg),
+                small(l.kind.clone(), c.muted),
+                hint
+            ];
+            container(row.spacing(8).align_y(Center).wrap())
+                .padding([7, 10])
+                .width(Fill)
+                .style(move |_| surface(c.sunken, c.line(), 8.))
+                .into()
+        });
+        let rows = Column::with_children(rows).spacing(6);
+        column![small(words.0, words.1), skipped, cut, rows]
+            .spacing(6)
+            .into()
+    }
+
     pub(super) fn secrets_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pro;
         let rows = p.secret_findings.iter().map(|f| {
@@ -1273,10 +1449,7 @@ impl App {
                 super::SendRoute::Into(_) | super::SendRoute::Interrupt(Some(_))
             )
         });
-        let empty = p
-            .secret_findings
-            .is_empty()
-            .then(|| small("Gizli anahtar veya sızıntı tespit edilmedi.", c.success));
+        let staged = (!has_pending).then(|| self.staged_scan(c));
         self.dialog(
             Dialog {
                 sign: glyph("shield", c.gold, 18.),
@@ -1288,12 +1461,12 @@ impl App {
                         "Gönderim veya commit öncesi API anahtarı, özel anahtar ve kişisel adres sızıntısını yerel olarak tarar (0 token).",
                         c
                     ),
-                    empty,
+                    staged,
                     Column::with_children(rows).spacing(6),
                     row![
                         super::back_to_hub(),
                         press(
-                            "Staged Git diff tara",
+                            "Commit’e hazırlananları tara",
                             Look::Outline,
                             Some(Act::SecretScanStaged.into())
                         ),
@@ -1378,7 +1551,7 @@ impl App {
                 });
             column![
                 small(
-                    "Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (%70’e kadar token tasarrufu, yerel ve SSH).",
+                    "Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (daha az token harcar, yerel ve SSH).",
                     c.muted
                 ),
                 row![
@@ -1392,6 +1565,7 @@ impl App {
                 match &p.sym_status {
                     SymbolStatus::Idle => Some(small("Aramak için Enter’a bas.", c.muted)),
                     SymbolStatus::Searching => Some(small("Semboller aranıyor…", c.muted)),
+                    SymbolStatus::Part => Some(small("Proje çok büyük, bir kısmı aranamadı. Sembol adını daha tam yaz.", c.gold)),
                     SymbolStatus::Complete if p.sym_hits.is_empty() => Some(small("Eşleşen sembol bulunamadı.", c.muted)),
                     SymbolStatus::Failed(e) => Some(small(e, c.red)),
                     _ => None,
@@ -1468,7 +1642,7 @@ impl App {
         let rows = p
             .fs_entries
             .iter()
-            .take(if key == 0 { 0 } else { 40 })
+            .take(if key == 0 { 0 } else { p.fs_shown })
             .map(|e| {
                 let icon = if e.is_dir { "folder" } else { "file" };
                 let msg = if e.is_dir {
@@ -1523,6 +1697,7 @@ impl App {
             .width(Fill)
             .style(move |_| surface(c.sunken, c.line(), 8.))
         });
+        let over = p.fs_over.as_ref();
         let upload = row![
             field("Yazılacak yol (ör. notes/not.txt)", &p.fs_write_path)
                 .width(200)
@@ -1530,10 +1705,26 @@ impl App {
             field("Dosya içeriği…", &p.fs_write_body)
                 .on_input(|s| Act::FsWriteBody(s).into())
                 .on_submit(Act::FsWrite.into()),
-            press("Kaydet", Look::Outline, Some(Act::FsWrite.into()))
+            match over {
+                Some(_) => press("Üzerine yaz", Look::Danger, Some(Act::FsWrite.into())),
+                None => press("Kaydet", Look::Outline, Some(Act::FsWrite.into())),
+            }
         ]
         .spacing(8)
         .align_y(Center);
+        let upload = column![
+            upload,
+            over.map(|(at, old)| {
+                let lines = old.lines().count();
+                small(
+                    format!(
+                        "{at} zaten var ({lines} satır). Üzerine yazarsan eski içeriği kaybolur."
+                    ),
+                    c.gold,
+                )
+            })
+        ]
+        .spacing(6);
         self.dialog(
             Dialog {
                 sign: glyph("folder", c.fg, 18.),
@@ -1554,6 +1745,11 @@ impl App {
                     .align_y(Center),
                     preview,
                     Column::with_children(rows).spacing(5),
+                    (key != 0 && p.fs_entries.len() > p.fs_shown).then(|| {
+                        let left = p.fs_entries.len() - p.fs_shown;
+                        let words = format!("{left} öğe daha göster");
+                        press(words, Look::Outline, Some(Act::FsMore.into()))
+                    }),
                     upload
                 ],
                 bar: row![
@@ -1586,7 +1782,11 @@ impl App {
                     .suite
                     .health
                     .iter()
-                    .find(|(k, _)| k.contains(&prof.host))
+                    .find(|(space, (_, at))| {
+                        // What was measured long ago says nothing about now.
+                        let of = space.split_once('#').map_or("", |(id, _)| id);
+                        of == prof.id() && at.elapsed() < std::time::Duration::from_secs(300)
+                    })
                     .map(|(_, (h, _))| h.summary())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| {
@@ -1667,7 +1867,12 @@ impl App {
 
     pub(super) fn services_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pro;
-        let rows = p.services.iter().map(|s| {
+        let place = match self.ssh_link() {
+            Some(link) => link.profile.name.clone(),
+            None => crate::lang::say("Bu bilgisayar").into_owned(),
+        };
+        let here = p.services_of.as_ref() == Some(&self.automation_project(self.current()));
+        let rows = p.services.iter().filter(move |_| here).map(|s| {
             let running = s.state == "running" || s.state == "listening";
             let is_docker = s.kind == "docker";
             container(
@@ -1716,7 +1921,8 @@ impl App {
                         "Yerel veya SSH sunucudaki konteynerleri ve dinleyen portları yönet, logları incele.",
                         c.muted
                     ),
-                    (!p.services_busy && p.services.is_empty())
+                    crate::lang::own(place).size(12.5).color(c.fg).font(weight(Weight::Medium)),
+                    (!p.services_busy && here && p.services.is_empty())
                         .then(|| small("Çalışan konteyner veya dinleyen port bulunamadı.", c.muted)),
                     Column::with_children(rows).spacing(6),
                     (!p.service_log.is_empty()).then(|| container(

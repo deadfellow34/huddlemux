@@ -177,6 +177,7 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: 
     let mut stats = Stats::default();
     let mut tools: HashMap<&str, u64> = HashMap::new();
     let mut seen = HashSet::new();
+    let mut called = HashSet::new();
     let subs = logs.values().filter(|log| log.sub);
     for log in std::iter::once(main).chain(subs) {
         for call in log.calls.all().iter().rev() {
@@ -189,7 +190,11 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: 
                 stats.add(call.tokens, cost, log.sub);
             }
         }
-        for &(at, name) in &log.used {
+        for &(at, name, key) in &log.used {
+            // A sub-agent can begin with a copy of the chat.
+            if key.is_some_and(|key| !called.insert(key)) {
+                continue;
+            }
             *tools.entry(&log.names[name]).or_default() += 1;
             if let Some(turn) = turn_at(&mut turns, at) {
                 turn.tools += 1
@@ -230,8 +235,8 @@ struct Log {
     at: u64,
     calls: Calls,
     names: Vec<String>,
-    /// When a tool was called, and the place of its name.
-    used: Vec<(i64, usize)>,
+    /// When a tool was called, the place of its name, and what tells one call from another.
+    used: Vec<(i64, usize, Option<u64>)>,
     /// When the user asked something.
     starts: Vec<i64>,
     /// Local dates with parent activity, including turns that run for days.
@@ -310,8 +315,10 @@ impl Log {
             }
             return;
         }
-        let row = (line.len() <= RECORD).then(|| json::parse(line.as_bytes()));
-        if let Some(row) = row.flatten() {
+        if line.len() > RECORD {
+            return self.long(line, works);
+        }
+        if let Some(row) = json::parse(line.as_bytes()) {
             if let Some(at) = chat::logged(&row) {
                 self.row(&row, at);
             } else if self.provider == Provider::Codex {
@@ -319,6 +326,26 @@ impl Log {
                 // boundaries without inventing turn times or working hours.
                 self.calls.row(&row, 0);
             }
+        }
+    }
+    /// A record with pictures or files, which is not read. A question begins its turn all the same.
+    fn long(&mut self, line: &str, works: bool) {
+        let Some(at) = stamp(line) else { return };
+        let has = |mark: &str| line.contains(mark);
+        let codex = self.provider == Provider::Codex;
+        let asked = match self.provider {
+            Provider::Codex => has("\"user_message\""),
+            Provider::Claude => {
+                let own = ["\"isMeta\":true", "\"isCompactSummary\":true"];
+                has("\"type\":\"user\"") && !own.into_iter().any(has)
+            }
+            Provider::Acp(_) => false,
+        };
+        let again = self.starts.last().is_some_and(|last| at - last <= TWICE);
+        let asked = asked && !self.sub && !(codex && again);
+        self.passes(at, works && !asked);
+        if asked {
+            self.starts.push(at)
         }
     }
     fn row(&mut self, row: &Value<'_>, at: i64) {
@@ -354,7 +381,7 @@ impl Log {
                         continue;
                     }
                     self.waits |= name == "ask_question";
-                    self.uses(name, at);
+                    self.uses(name, at, None);
                 }
             }
             return;
@@ -367,13 +394,14 @@ impl Log {
                 "web_search_call" => "web_search",
                 _ => return,
             };
-            return self.uses(name, at);
+            return self.uses(name, at, None);
         }
         for part in row["message"]["content"].items() {
             if kind == "assistant" && part["type"].text() == "tool_use" {
                 let name = part["name"].text();
                 self.waits |= WAITS.contains(&name);
-                self.uses(name, at)
+                let id = part["id"].text();
+                self.uses(name, at, (!id.is_empty()).then(|| crate::cache::hash(id)))
             }
         }
     }
@@ -395,7 +423,7 @@ impl Log {
         }
         self.last = Some(self.last.map_or(at, |last| last.max(at)))
     }
-    fn uses(&mut self, name: &str, at: i64) {
+    fn uses(&mut self, name: &str, at: i64, key: Option<u64>) {
         // A tool of an MCP server has the name of the server before its own.
         let own = name.strip_prefix("mcp__").and_then(|n| n.split_once("__"));
         let name = own.map_or(name, |(_, own)| own);
@@ -411,7 +439,7 @@ impl Log {
             }
             self.names.push(name)
         }
-        self.used.push((at, place))
+        self.used.push((at, place, key))
     }
 }
 /// The time of a record that is not read. Letters of a text have a stroke before each quote.

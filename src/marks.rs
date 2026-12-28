@@ -164,7 +164,10 @@ fn set_in(
     let file = home.join(FILE);
     // One that cannot be read is not written over.
     let mut marks = match fs::read(&file) {
-        Ok(data) => Marks::parse(&data),
+        Ok(data) => {
+            system::keep_damaged(&file, &data)?;
+            Marks::parse(&data)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Marks::default(),
         Err(e) => return Err(format!("Sohbet işaretleri okunamadı. {e}")),
     };

@@ -819,3 +819,45 @@ fn the_commands_of_a_sub_agent_are_seen_and_told_again_when_more_is_to_be_seen()
     assert_eq!(host.asked()[0]["first"], true);
     assert_eq!((sheet(&a).0, sheet(&a).2), (2, "hepsi".to_owned()));
 }
+
+#[test]
+fn async_question_in_live_answer_opens_before_the_next_tool_finishes() {
+    let (mut a, host) = far(Depth::Full);
+    own_turn(&mut a);
+    let question = "Bu işlem hizmeti durdurur. Kısa kesintiye izin veriyor musun?";
+    let text = format!("{question}\n- Kesintisiz ilerle\n- Yeniden başlat\n");
+    let rows = [
+        at(0, 0, 0, json!({"remark":"Önce inceliyorum."})),
+        at(1, text.len(), 0, step_of("t1", "ls", "")),
+    ];
+    let mut frame = poll(&a, true, json!({"entries":rows,"told":2,"left":false}));
+    frame["reply"]["delta"] = json!(text);
+    frame["reply"]["offset"] = json!(text.len());
+    host.says(frame);
+    pulse(&mut a);
+    assert!(a.current().busy);
+    let mut w = Window::new();
+    let labels = w.texts(&a);
+    for label in ["Asistanın soruları", "Kesintisiz ilerle", "Yeniden başlat"] {
+        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    }
+    assert!(a.current().draft.is_empty());
+    assert!(a.dismiss_suggestion());
+    assert!(a.suggestions(a.ink()).is_none());
+}
+
+#[test]
+fn a_first_answer_names_its_session_for_the_list_only() {
+    let (mut a, host) = far(Depth::Full);
+    a.tab().chat.id = None;
+    own_turn(&mut a);
+    host.says(poll(&a, true, json!({"live_session":"--help"})));
+    pulse(&mut a);
+    assert_eq!(a.current().listed_id(), None);
+    a.tab().ssh.as_mut().unwrap().polling = false;
+    host.says(poll(&a, true, json!({"live_session":"fresh"})));
+    pulse(&mut a);
+    let t = a.current();
+    assert!(t.busy && t.chat.id.is_none() && t.interrupt_session().is_none());
+    assert_eq!(t.listed_id(), Some("fresh"));
+}

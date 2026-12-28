@@ -14,6 +14,7 @@ pub mod copy;
 pub(crate) mod fixture;
 pub mod focus;
 mod inspect;
+pub mod leaks;
 pub mod log;
 pub mod message;
 pub mod mine;
@@ -184,6 +185,27 @@ pub fn info(dir: &Path, arg: &str) -> Result<String> {
 /// The top of the repository that a folder is in.
 pub fn top(dir: &Path) -> Result<std::path::PathBuf> {
     Ok(run::Place::find(dir)?.root)
+}
+/// Whether a folder of a project holds only what Git leaves out: nothing in it is tracked, and
+/// nothing new waits to be. None where there is no repository, or where the one around the
+/// project leaves out all of it: Git knows nothing of its folders then.
+pub fn only_ignored(dir: &Path, folder: &str) -> Option<bool> {
+    read(dir, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    let own = dir.join(".git").exists();
+    // This command refuses the literal names that all others here are given.
+    let left_out = ["--no-literal-pathspecs", "check-ignore", "-q", "."];
+    if !own && read(dir, &left_out).is_ok() {
+        return None;
+    }
+    let args = [
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        folder,
+    ];
+    Some(read(dir, &args).is_ok_and(|files| files.trim().is_empty()))
 }
 /// The first lines of the commits of a branch since this moment, the newest first.
 pub(crate) fn since(dir: &Path, at: i64) -> Result<Vec<String>> {

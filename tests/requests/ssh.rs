@@ -7,6 +7,7 @@ use std::{
     sync::mpsc,
 };
 
+mod beside;
 mod follow;
 mod takeover;
 
@@ -944,7 +945,7 @@ fn a_queued_direction_is_claimed_before_delivery_and_reconciles_without_a_client
     let program = f.0.join("bin/claude");
     fs::remove_file(&program).unwrap();
     symlink(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mode_peer.py"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mode_peer.py"),
         program,
     )
     .unwrap();

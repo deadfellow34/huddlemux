@@ -358,7 +358,10 @@ pub fn change(does: impl FnOnce(&mut Persona) -> Result<(), String>) -> Result<P
     let dir = own()?;
     let file = dir.join(FILE);
     let mut persona = match fs::read_to_string(&file) {
-        Ok(text) => Persona::read(&text),
+        Ok(text) => {
+            system::keep_damaged(&file, text.as_bytes())?;
+            Persona::read(&text)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persona::default(),
         Err(e) => return Err(format!("Kişiselleştirme okunamadı. {e}")),
     };

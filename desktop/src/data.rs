@@ -29,8 +29,9 @@ pub struct Library {
     pub warning: String,
     /// The chats that somebody may be working on now.
     pub lively: Vec<Lively>,
-    /// What all chats of this day would have cost over the API.
+    /// What all chats of `day` would have cost over the API.
     pub today: f64,
+    pub day: i64,
     /// The same for each chat up to now, by its key.
     pub spent: HashMap<String, f64>,
 }
@@ -97,6 +98,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         warning: report.warning().unwrap_or_default(),
         lively,
         today,
+        day,
         spent,
     }))
 }

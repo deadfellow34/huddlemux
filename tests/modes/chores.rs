@@ -316,3 +316,128 @@ fn a_claude_total_can_arrive_after_both_the_child_and_the_turn_ended() {
     }
     assert_eq!(hud.progress.agents.rows[0].tokens, Some(981));
 }
+
+/// What Claude Code says of a sub-agent.
+fn told(id: &str, kind: &str, more: &str) -> String {
+    format!(
+        r#"{{"type":"system","subtype":"{kind}","session_id":"$session","task_id":"{id}","task_type":"local_agent"{more}}}"#
+    )
+}
+fn calls(call: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","session_id":"$session","message":{{"content":[{{"type":"tool_use","id":"{call}","name":"Agent","input":{{"description":"incele"}}}}]}}}}"#
+    )
+}
+fn returns(call: &str, error: bool, details: &str) -> String {
+    format!(
+        r#"{{"type":"user","session_id":"$session","message":{{"content":[{{"type":"tool_result","tool_use_id":"{call}","content":"-","is_error":{error}}}]}},"tool_use_result":{details}}}"#
+    )
+}
+
+#[test]
+fn a_setting_that_needs_another_process_waits_for_the_sub_agents() {
+    let name = "chores::a_setting_that_needs_another_process_waits_for_the_sub_agents";
+    let first = [
+        &*begun(),
+        &told("a1", "task_started", ""),
+        &asked(),
+        r#"{"until":"go"}"#,
+        &told("a1", "task_notification", r#","status":"completed""#),
+    ];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    let crew = |stage: &mut Stage| {
+        stage.crew = stage.window.hud.take().unwrap().progress.agents;
+        stage.crew.move_on()
+    };
+    stage.chat.subagent_limit = std::num::NonZeroU8::new(5);
+    crew(&mut stage);
+    let why = stage.send("devam").unwrap_err();
+    assert!(
+        why.contains("alt ajan") && why.contains("gönderilmedi"),
+        "{why}"
+    );
+    assert_eq!(stage.window.told, [why]);
+    assert_eq!(
+        (stage.crew(), stage.starts()),
+        (vec![("a1", Status::Running)], 1)
+    );
+    // It goes on, and once it is done the setting counts.
+    fs::write(stage.home.join("go"), "").unwrap();
+    let start = Instant::now();
+    while stage.crew() != [("a1", Status::Complete)] {
+        assert!(start.elapsed() < LIMIT, "too long");
+        stage.engine.idle(stage.window.hud.as_mut().unwrap());
+    }
+    crew(&mut stage);
+    stage.send("devam").unwrap();
+    assert_eq!((&*stage.window.text, stage.starts()), ("Yeni", 2));
+}
+
+#[test]
+fn an_agent_that_never_began_does_not_work_for_ever() {
+    let name = "chores::an_agent_that_never_began_does_not_work_for_ever";
+    let launched = r#"{"isAsync":true,"status":"async_launched"}"#;
+    let turn = [
+        &*begun(),
+        &calls("refused"),
+        &calls("whole"),
+        &calls("aside"),
+        &returns("refused", true, r#""Error: no""#),
+        &returns("whole", false, r#"{"status":"completed"}"#),
+        &returns("aside", false, launched),
+        &asked(),
+    ];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&turn])) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    let rows = &stage.window.hud.as_ref().unwrap().progress.agents.rows;
+    let states: Vec<_> = rows.iter().map(|a| a.status).collect();
+    use Status::*;
+    assert_eq!(states, [Failed, Complete, Waiting]);
+}
+
+#[test]
+fn what_nobody_hears_is_read_and_its_sub_agents_count() {
+    let name = "chores::what_nobody_hears_is_read_and_its_sub_agents_count";
+    let first = [
+        &*begun(),
+        &asked(),
+        INIT,
+        &text("Kendi kendine."),
+        &calls("c1"),
+        &told("a1", "task_started", r#","tool_use_id":"c1""#),
+        &returns("c1", false, r#"{"status":"async_launched"}"#),
+        &result(r#""user_message_uuids":[]"#),
+        r#"{"until":"go"}"#,
+        &told("a1", "task_notification", r#","status":"completed""#),
+        &text("Bir daha."),
+        &result(r#""origin":{"kind":"task-notification"}"#),
+    ];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    stage.waits(Engine::speaks);
+    assert!(stage.engine.works(&Roster::default()));
+    stage.engine.unheard();
+    let start = Instant::now();
+    while stage.crew() != [("a1", Status::Running)] {
+        assert!(start.elapsed() < LIMIT, "too long");
+        stage.engine.idle(stage.window.hud.as_mut().unwrap());
+    }
+    // What it says next is heard again.
+    fs::write(stage.home.join("go"), "").unwrap();
+    stage.waits(Engine::speaks);
+    assert_eq!(stage.crew(), [("a1", Status::Complete)]);
+    // Nobody has listened to it, so its words stand before the answer instead of being lost.
+    stage.send("devam").unwrap();
+    let said = (&*stage.window.text, stage.starts());
+    assert_eq!(said, ("Bir daha.\n\nYeni", 1));
+}

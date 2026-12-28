@@ -3,6 +3,7 @@ use crate::lang::text;
 use crate::{
     app::{App, Doc, Msg, Page as Window, Tab, missed},
     clock,
+    earlier::Earlier,
     fade::fade,
     kit::{Look, blank, ink, mark, press, scroll, tip},
     layout::GAP,
@@ -84,7 +85,7 @@ impl Tab {
     }
     /// All messages are in view at once.
     pub(crate) fn fits(&self) -> bool {
-        let above = LIST_TOP + if self.end.is_some() { OLDER } else { 0. };
+        let above = LIST_TOP + if self.has_older() { OLDER } else { 0. };
         let below = crate::busy_line::list_bottom(self.live().is_some());
         above + self.heights.total() as f32 + below <= self.viewport
     }
@@ -324,10 +325,10 @@ impl App {
         let mut docs = Column::new().width(width).spacing(GAP).padding(padding);
         if t.docs.is_empty() {
             docs = docs.push(self.no_messages(c))
-        } else if t.end.is_some() {
-            let (title, msg) = if t.loading {
+        } else if t.has_older() {
+            let (title, msg) = if t.reads_older() {
                 ("Önceki mesajlar yükleniyor…", None)
-            } else if t.busy && t.ssh.is_none() {
+            } else if t.busy && (t.ssh.is_none() || t.end.is_none()) {
                 ("Yanıt bitince geçmiş yüklenebilir", None)
             } else {
                 ("Önceki mesajları yükle", Some(Msg::History))
@@ -387,7 +388,10 @@ impl App {
             // The heading is part of the measured message, so the height
             // window stays exact.
             let opening = i == 0 && d.user && t.end.is_none() && t.continuation.is_none();
+            // Where the earlier messages stand in this list there is nothing to open.
+            let apart = matches!(t.earlier, Earlier::Unknown | Earlier::Lost(_));
             let source = (d.continued || opening)
+                && apart
                 && self.previous_chat().is_some()
                 && t.continuation.as_ref().is_none_or(|p| i == p.through)
                 && !t.docs[i + 1..].iter().any(|later| later.continued);
@@ -454,7 +458,8 @@ impl App {
             .height(Fill)
             .width(Fill)
             .on_scroll(|v| Msg::Scrolled(v.absolute_offset_reversed().y, v.absolute_offset().y));
-        steady::steady(crate::smooth::smooth(list, self.moves()), !t.follow)
+        let list = crate::smooth::turning(list, self.moves(), Some(Msg::Wheel));
+        steady::steady(list, !t.follow)
     }
     fn answer<'a>(&'a self, i: usize, d: &'a Doc, c: Ink) -> El<'a> {
         let t = self.current();

@@ -75,6 +75,6 @@ done;
 look;
 first=;
 if [ -n "$found" ]; then
-if [ "$(version "$found")" = "$want" ]; then :; else first=$(printf %s "$found" | tr -c "A-Za-z0-9/._ -" "?" | cut -c 1-200); fi;
+if [ "$found" = "$to" ] || cmp -s "$found" "$to"; then :; else first=$(printf %s "$found" | tr -c "A-Za-z0-9/._ -" "?" | cut -c 1-200); fi;
 fi;
 echo "{\"v\":1,\"done\":true,\"first\":\"$first\"}";

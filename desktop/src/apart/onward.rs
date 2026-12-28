@@ -61,7 +61,7 @@ pub(crate) struct Card {
 /// How much of a chat goes along where the assistant cannot open it.
 struct Quotes {
     count: usize,
-    /// Messages that may hold a password, a key or an address.
+    /// Messages that hold hardly more than a password or a key.
     held: usize,
     /// Those there is no room for.
     unfit: usize,
@@ -74,7 +74,7 @@ impl Quotes {
         );
         let none = "Bu sohbetten alıntı da eklenemiyor, kopyada boş bir sohbet açılır.";
         let held = format!(
-            "{} mesaj parola, anahtar veya adres içerebilir, alınmaz.",
+            "{} mesaj yalnızca gizli bilgi içeriyor, alınmaz.",
             self.held
         );
         let unfit = format!("{} mesaj sınıra sığmıyor.", self.unfit);
@@ -231,7 +231,7 @@ impl App {
         let quotes = now.then(|| self.quotes()).flatten().map(|change| Quotes {
             count: change.plan.count,
             held: change.plan.guarded,
-            unfit: change.unfit,
+            unfit: change.plan.unfit(),
         });
         if let Some(card) = &mut self.apart.onward {
             card.quotes = quotes

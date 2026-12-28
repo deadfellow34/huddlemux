@@ -60,7 +60,7 @@ fn result(seconds: i64) -> String {
 fn says(seconds: i64, id: &str, output: u64, tool: &str) -> String {
     let part = match tool {
         "" => r#"{"type":"text","text":"Oldu."}"#.into(),
-        _ => format!(r#"{{"type":"tool_use","id":"t","name":"{tool}","input":{{}}}}"#),
+        _ => format!(r#"{{"type":"tool_use","id":"{id}-{tool}","name":"{tool}","input":{{}}}}"#),
     };
     format!(
         r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-opus-5-6","content":[{part}],"usage":{{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":{output}}}}},{},"sessionId":"a1"}}"#,
@@ -91,7 +91,13 @@ fn a_chat_of_claude_is_added_up_with_its_sub_agents() {
         ],
     );
     let sub = log.with_extension("").join("subagents/agent-x.jsonl");
-    logs.add(&sub, &[says(10, "s1", 7, "Read")]);
+    // It began with a copy of the chat, whose calls and tools count once.
+    logs.add(&sub, &[says(4, "m1", 1, "Bash"), says(10, "s1", 7, "Read")]);
+    // The journal of a workflow is no sub-agent.
+    let journal = log
+        .with_extension("")
+        .join("subagents/workflows/w/journal.jsonl");
+    logs.add(&journal, &[r#"{"type":"started"}"#.into()]);
     let mut ledgers = Ledgers::default();
     let told = ledgers.read(&log, &chat(Provider::Claude), LONG).unwrap();
     assert!(told.whole);
@@ -190,6 +196,106 @@ fn a_chat_of_codex_is_added_up() {
     assert_eq!(turns, [(1, 1), (500, 0)]);
     assert_eq!(told.turns[1].stats.tokens.output, 30);
     assert_eq!(told.seconds, 8 + 4 + 1);
+}
+
+#[test]
+fn a_question_with_large_pictures_begins_its_own_turn() {
+    let logs = Logs::new();
+    let log = logs.log();
+    let picture = asks(1000, &"x".repeat(RECORD));
+    let result = result(1010).replace(
+        "\"content\":",
+        &format!("\"data\":\"{}\",\"content\":", "y".repeat(RECORD)),
+    );
+    assert!(result.len() > RECORD);
+    logs.add(
+        &log,
+        &[
+            asks(0, "Bir"),
+            says(5, "m1", 10, ""),
+            picture,
+            says(1007, "m2", 20, "Bash"),
+            result,
+        ],
+    );
+    let told = Ledgers::default()
+        .read(&log, &chat(Provider::Claude), LONG)
+        .unwrap();
+    let turns: Vec<_> = told
+        .turns
+        .iter()
+        .map(|t| (t.at - AT, t.stats.tokens.output))
+        .collect();
+    assert_eq!(turns, [(0, 10), (1000, 20)]);
+    assert_eq!(told.seconds, 5 + 7 + 3);
+}
+
+/// What an older Codex wrote counts still, and a copy of another chat never.
+#[test]
+fn codex_counts_older_rows_and_no_copied_ones() {
+    let row = |seconds, kind: &str, payload: &str| {
+        format!(r#"{{{},"type":"{kind}","payload":{payload}}}"#, at(seconds))
+    };
+    let used = |n: u64| format!(r#"{{"input_tokens":{n},"output_tokens":0,"total_tokens":{n}}}"#);
+    let count = |seconds, all: u64, last: u64| {
+        let info = format!(
+            r#"{{"total_token_usage":{},"last_token_usage":{}}}"#,
+            used(all),
+            used(last)
+        );
+        row(
+            seconds,
+            "event_msg",
+            &format!(r#"{{"type":"token_count","info":{info}}}"#),
+        )
+    };
+    let record = |seconds, owner: &str, id: &str, n| {
+        let body = format!(
+            r#"{{"thread_id":"{owner}","response_id":"{id}","usage":{}}}"#,
+            used(n)
+        );
+        row(seconds, "token_usage_record", &body)
+    };
+    let total = |rows: &[String]| {
+        let logs = Logs::new();
+        let log = logs.log();
+        logs.add(&log, rows);
+        let told = Ledgers::default().read(&log, &chat(Provider::Codex), LONG);
+        told.unwrap().stats.tokens.total
+    };
+    let meta = row(0, "session_meta", r#"{"id":"a1","cwd":"/tmp"}"#);
+    let rows = [
+        meta,
+        count(5, 100, 100),
+        count(9, 150, 50),
+        // From here on it is another Codex, which writes both.
+        record(100, "a1", "r1", 7),
+        count(101, 157, 7),
+        record(110, "a1", "r2", 8),
+        count(111, 165, 8),
+    ];
+    assert_eq!(total(&rows), 150 + 7 + 8);
+
+    let fork = row(
+        0,
+        "session_meta",
+        r#"{"id":"b1","forked_from_id":"a1","cwd":"/tmp"}"#,
+    );
+    let copies = [fork, count(0, 100, 100), count(1, 150, 50)];
+    // Its counter goes on from that of the other chat, or it starts afresh.
+    for first in [count(30, 170, 20), count(30, 20, 20)] {
+        assert_eq!(total(&[&copies[..], &[first]].concat()), 20);
+    }
+    let both = [count(30, 170, 20), count(40, 200, 30)];
+    assert_eq!(total(&[&copies[..], &both].concat()), 50);
+    // A newer one copies records of the other chat, and its own ones count.
+    let new = [
+        record(1, "a1", "r1", 7),
+        count(20, 157, 7),
+        record(30, "b1", "r3", 9),
+        count(31, 166, 9),
+    ];
+    assert_eq!(total(&[&copies[..], &new].concat()), 9);
 }
 
 /// `ORTAK_TRY_LOG` names a real log, which is only read.

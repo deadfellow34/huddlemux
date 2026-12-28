@@ -61,6 +61,8 @@ pub struct Tokens {
     pub read: u64,
     pub write: u64,
     pub total: u64,
+    /// The part of `write` that is kept for an hour, which costs more than five minutes.
+    pub hour: u64,
 }
 impl Tokens {
     pub fn read(v: &Value<'_>, provider: Provider) -> Option<Self> {
@@ -80,6 +82,10 @@ impl Tokens {
         };
         input.or(output).or(total).or(read).or(write)?;
         let (read, write) = (read.unwrap_or(0), write.unwrap_or(0));
+        let hour = &v["cache_creation"]["ephemeral_1h_input_tokens"];
+        let hour = hour
+            .number::<u64>()
+            .filter(|_| provider == Provider::Claude);
         if provider == Provider::Claude {
             input = Some(
                 input
@@ -96,6 +102,7 @@ impl Tokens {
             read,
             write,
             total: total.unwrap_or_else(|| input.saturating_add(output)),
+            hour: hour.unwrap_or(0).min(write),
         })
     }
     pub fn delta(self, prev: Self) -> Self {
@@ -105,6 +112,7 @@ impl Tokens {
             read: self.read.saturating_sub(prev.read),
             write: self.write.saturating_sub(prev.write),
             total: self.total.saturating_sub(prev.total),
+            hour: self.hour.saturating_sub(prev.hour),
         }
     }
 }
@@ -115,6 +123,7 @@ impl AddAssign for Tokens {
         self.read = self.read.saturating_add(o.read);
         self.write = self.write.saturating_add(o.write);
         self.total = self.total.saturating_add(o.total);
+        self.hour = self.hour.saturating_add(o.hour);
     }
 }
 

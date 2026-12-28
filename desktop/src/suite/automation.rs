@@ -14,7 +14,11 @@ use crate::{
 };
 pub use flow::Flow;
 pub(super) use flow::MAX_ROWS;
-use huddlemux_core::connection::{Connection, Profile};
+use huddlemux_core::{
+    connection::{Connection, Profile},
+    jobs::wait::LONGEST,
+    remote::bridge::CHECKS,
+};
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -30,12 +34,19 @@ use std::collections::{HashMap, VecDeque};
 pub struct Project {
     pub(super) dir: String,
     pub(super) space: Option<String>,
-    generation: Option<u64>,
+    line: Option<u64>,
 }
 
 impl Project {
     pub(super) fn storage_key(&self) -> (Option<String>, String) {
         (self.space.clone(), self.dir.clone())
+    }
+    #[cfg(test)]
+    pub(super) fn on_line(&self, line: Option<u64>) -> Self {
+        Self {
+            line,
+            ..self.clone()
+        }
     }
 }
 
@@ -220,36 +231,26 @@ fn local_check(
     stop: std::sync::mpsc::Receiver<()>,
     timeout: std::time::Duration,
 ) -> Result<(bool, i32, String), String> {
-    use huddlemux_core::jobs::{Jobs, Plan};
-    use std::{sync::mpsc, time::Duration};
-    const STOPPED: &str = "Doğrulama durduruldu.";
-    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-        return Err(STOPPED.into());
+    use huddlemux_core::jobs::wait::{self, Cut};
+    // Dropping a job ends its whole process group before the queue goes on.
+    let end = wait::run(dir, command, Some(&stop), timeout).map_err(|cut| match cut {
+        Cut::Stopped => "Doğrulama durduruldu.".into(),
+        Cut::Late => "Doğrulama zaman aşımına uğradı.".into(),
+        Cut::Failed(why) => why,
+    })?;
+    let code = end.status.code().unwrap_or(-1);
+    Ok((end.status.success(), code, end.tail(6000).into()))
+}
+
+/// A hook that fails says so with its last line. Nobody would look for it otherwise.
+fn hook_told(ok: bool, code: i32, said: &str) -> Result<(), String> {
+    if ok {
+        return Ok(());
     }
-    let mut jobs = Jobs::default();
-    jobs.run(Plan::new(dir, &format!("!{command}"))?)?;
-    let job = jobs.jobs.last_mut().ok_or(STOPPED)?;
-    loop {
-        if let Some(status) = job.poll_status()? {
-            let text = job.text();
-            let start = text.char_indices().rev().nth(5999).map_or(0, |(i, _)| i);
-            return Ok((
-                status.success(),
-                status.code().unwrap_or(-1),
-                text[start..].into(),
-            ));
-        }
-        // Drop reaps the entire process group before the queue is released.
-        if job.started.elapsed() >= timeout {
-            return Err("Doğrulama zaman aşımına uğradı.".into());
-        }
-        if !matches!(
-            stop.recv_timeout(Duration::from_millis(25)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            return Err(STOPPED.into());
-        }
-    }
+    let last = said.lines().rev().find(|line| !line.trim().is_empty());
+    let last = huddlemux_core::secrets::redact(last.unwrap_or_default().trim());
+    let words = format!("Çıkış kodu {code}. {}", cut(&last, 160));
+    Err(words.trim_end().into())
 }
 
 #[derive(Default)]
@@ -275,7 +276,7 @@ impl App {
         Project {
             dir,
             space,
-            generation: link.map(|l| l.generation),
+            line: link.map(|l| l.line),
         }
     }
 
@@ -284,11 +285,26 @@ impl App {
             Some(space) => self.ssh.links.get(space).is_some_and(|l| {
                 l.write
                     && !l.pipe.closed()
-                    && Some(l.generation) == project.generation
+                    && Some(l.line) == project.line
                     && l.place() == project.dir
             }),
             None => !project.dir.is_empty(),
         }
+    }
+
+    /// A chain or a night run works there, and a lost connection would end it.
+    pub(crate) fn automation_waits_for(&self, space: &str) -> bool {
+        let suite = &self.extra.suite;
+        let chain = suite.pipeline.flow.target();
+        let chain = chain.filter(|_| suite.pipeline.running && !suite.pipeline.flow.stops());
+        let night = suite
+            .sprint
+            .current
+            .as_ref()
+            .map(|(_, _, run)| &run.project);
+        let night = night.filter(|_| !suite.sprint.stopping);
+        let there = |p: &Project| p.space.as_deref() == Some(space);
+        chain.is_some_and(there) || night.is_some_and(there)
     }
 
     fn watch_run(&self, t: &Tab) -> Run {
@@ -346,6 +362,12 @@ impl App {
         let Some(t) = self.tabs.iter().find(|t| run.matches(self, t)) else {
             return Some(Err("Sohbet kapandı veya hedef değişti.".into()));
         };
+        // The reply goes on over there, and its connection comes back by itself.
+        let suite = &self.extra.suite;
+        let stops = suite.pipeline.flow.stops() || suite.sprint.stopping;
+        if !stops && self.ssh_returns(t) {
+            return None;
+        }
         if !self.project_writable(&run.project) {
             return Some(Err("Hedef proje veya yazma izni kullanılamıyor.".into()));
         }
@@ -774,7 +796,9 @@ impl App {
         let v = &mut self.extra.suite.verify;
         match act {
             Act::VerifyCmd(s) if v.active.is_none() => {
-                v.enabled &= v.project.as_ref() == Some(&project);
+                // Half of a line must not run by itself, so it is switched on again when it is
+                // whole.
+                v.enabled &= v.project.as_ref() == Some(&project) && v.command == s;
                 v.project = Some(project);
                 v.command = s;
                 v.attempts.clear();
@@ -952,11 +976,20 @@ impl App {
             );
         }
         let (cancel, stop) = std::sync::mpsc::channel();
-        v.cancel = tab.ssh.is_none().then_some(cancel);
+        // An older host runs it to its end, whatever is said here.
+        let far = tab.ssh.as_ref().map(|s| self.ssh.links.get(&s.space));
+        let stops = |link: Option<&crate::ssh::Link>| link.is_some_and(|l| l.knows(CHECKS));
+        // Without its sender it would be stopped at once, so that lives as long as the check.
+        let (goes_on, cancel) = match far.is_none_or(stops) {
+            true => (None, Some(cancel)),
+            false => (Some(cancel), None),
+        };
+        v.cancel = cancel;
         let cmd_local = cmd_line.clone();
-        self.suite_bridge_for(
+        self.suite_check(
             tab,
             json!({"op":"verify","command":cmd_line}),
+            stop,
             |v| {
                 Ok((
                     v["ok"] == true,
@@ -965,10 +998,10 @@ impl App {
                     None,
                 ))
             },
-            move |dir| {
+            move |dir, stop| {
+                let _goes_on = goes_on;
                 let before = flow::stamp(&dir);
-                let (ok, code, tail) =
-                    local_check(&dir, &cmd_local, stop, std::time::Duration::from_secs(900))?;
+                let (ok, code, tail) = local_check(&dir, &cmd_local, stop, LONGEST)?;
                 let stamp = before.map(|before| (before, flow::stamp(&dir)));
                 Ok((ok, code, tail, stamp))
             },
@@ -1295,22 +1328,8 @@ impl App {
         // Approval waiting webhook (#14)
         let hook_on = self.extra.suite.hook.enabled && self.extra.suite.hook.configured();
         if hook_on && self.extra.suite.hook.on_approval {
-            let pending = self
-                .current()
-                .pending
-                .first()
-                .filter(|req| req.key != self.extra.suite.seen_approval)
-                .map(|req| {
-                    (
-                        req.key,
-                        self.current().title.clone(),
-                        req.ask.action.clone(),
-                    )
-                });
-            if let Some((key, tab_title, tool)) = pending {
-                self.extra.suite.seen_approval = key;
+            for (title, tool) in self.new_approvals() {
                 let hook = self.extra.suite.hook.clone();
-                let title = format!("İzin bekliyor · {tab_title}");
                 std::thread::spawn(move || {
                     let _ = hook.send(&title, &tool);
                 });
@@ -1321,6 +1340,7 @@ impl App {
             if t.turn == 0
                 || t.busy
                 || t.waiting()
+                || self.ssh_returns(t)
                 || self.extra.suite.seen_done.get(&t.id).copied() == Some(t.turn)
             {
                 continue;
@@ -1405,22 +1425,71 @@ impl App {
                 self.extra.suite.verify.queue.push_back(run);
             }
             // #24 Trusted Project Event Hooks (`on_turn_done` / `on_error`) — 0 tokens, opt-in only
-            if t.id == self.current().id
-                && let Some(cmd) = self.trusted_project_hook(ok)
-            {
-                tasks.push(self.run_trusted_hook(cmd));
-            }
+            tasks.push(self.project_hook(t, ok));
         }
         tasks.push(self.start_next_check());
         Task::batch(tasks)
     }
 
-    fn trusted_project_hook(&self, ok: bool) -> Option<String> {
-        let key = self.profile_key();
-        if !self.trusts_profile(&key) {
+    /// What waits for the user in any chat and was not told yet.
+    fn new_approvals(&mut self) -> Vec<(String, String)> {
+        let tabs = &self.tabs;
+        let seen = &mut self.extra.suite.seen_approval;
+        seen.retain(|id, _| tabs.iter().any(|t| t.id == *id));
+        let mut news = Vec::new();
+        for t in tabs {
+            if let Some(req) = t.pending.first()
+                && seen.insert(t.id, req.key) != Some(req.key)
+            {
+                let tab_title = &t.title;
+                let title = format!("İzin bekliyor · {tab_title}");
+                news.push((title, req.ask.action.clone()))
+            }
+        }
+        news
+    }
+
+    /// The hook of the project whose reply is over. Its profile is read the first time: the
+    /// permission of the user is kept, and must not wait for the window of the profile.
+    fn project_hook(&self, t: &Tab, ok: bool) -> Task<Msg> {
+        let key = Self::profile_key_of(t);
+        if self.extra.suite.profiles.contains_key(&key) {
+            return match self.trusted_project_hook(&key, ok) {
+                Some(cmd) => self.run_trusted_hook(t, cmd),
+                None => Task::none(),
+            };
+        }
+        // Nothing was ever allowed, so nothing has to be read.
+        if !huddlemux_core::workspace_meta::any_hook_trusted() {
+            return Task::none();
+        }
+        let id = t.id;
+        self.read_profile(t, move |res| match res {
+            Ok(profile) => Act::ProfileSeen(id, ok, key.clone(), Box::new(profile)).into(),
+            // An older host has no profiles.
+            Err(_) => Msg::Seen,
+        })
+    }
+    pub(super) fn profile_seen(
+        &mut self,
+        id: u64,
+        ok: bool,
+        key: String,
+        profile: huddlemux_core::profile::ProjectProfile,
+    ) -> Task<Msg> {
+        self.extra.suite.profiles.insert(key.clone(), profile);
+        let tab = self.tabs.iter().find(|t| t.id == id);
+        match tab.filter(|t| Self::profile_key_of(t) == key) {
+            Some(t) => self.project_hook(t, ok),
+            None => Task::none(),
+        }
+    }
+
+    fn trusted_project_hook(&self, key: &str, ok: bool) -> Option<String> {
+        if !self.trusts_profile(key) {
             return None;
         }
-        let prof = self.extra.suite.profiles.get(&key)?;
+        let prof = self.extra.suite.profiles.get(key)?;
         let cmd = if ok {
             &prof.on_turn_done
         } else {
@@ -1430,32 +1499,42 @@ impl App {
         (!cmd.is_empty()).then(|| cmd.to_owned())
     }
 
-    pub(super) fn run_trusted_hook(&self, cmd_line: String) -> Task<Msg> {
-        if !self.may_work() {
+    pub(super) fn run_trusted_hook(&self, t: &Tab, cmd_line: String) -> Task<Msg> {
+        if !self.project_writable(&self.automation_project(t)) {
             return Task::none();
         }
-        let Some(p) = self.extra.suite.profiles.get(&self.profile_key()) else {
+        let Some(p) = self.extra.suite.profiles.get(&Self::profile_key_of(t)) else {
             return Task::none();
         };
         let expected = p.encode();
         let cmd_local = cmd_line.clone();
-        self.suite_bridge(
+        self.suite_bridge_for(
+            t,
             json!({"op":"profile-hook","command":cmd_line,"expected":expected}),
-            |_| Ok(()),
+            |v| {
+                let code = v["code"].as_i64().unwrap_or(-1) as i32;
+                let said = v["output"].as_str().unwrap_or_default();
+                hook_told(v["ok"] == true, code, said)
+            },
             move |dir| {
                 if huddlemux_core::profile::ProjectProfile::load(&dir).encode() != expected {
                     return Err("Profil değişti. Yenileyip tekrar onayla.".into());
                 }
                 let plan = huddlemux_core::jobs::Plan::new(&dir, &format!("!{cmd_local}"))?;
+                // What it starts may go on after its end, so its output is not waited for.
                 let mut child = plan.command();
-                child
+                let status = child
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let _ = child.status();
-                Ok(())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let status = status.map_err(|e| e.to_string())?;
+                hook_told(status.success(), status.code().unwrap_or(-1), "")
             },
-            |_| Msg::Seen,
+            |end| match end {
+                Ok(()) => Msg::Seen,
+                Err(why) => Msg::Say(Toast::error(format!("Proje kancası çalışmadı. {why}"))),
+            },
         )
     }
 
@@ -1611,6 +1690,101 @@ mod tests {
                 .unwrap_err()
                 .contains("zaman")
         );
+    }
+
+    #[test]
+    fn a_step_whose_check_was_still_waiting_when_it_stopped_is_not_done() {
+        let mut a = app();
+        a.enable_verify("echo test");
+        pipeline(&mut a);
+        let other = a.watch_run(a.current());
+        a.extra.suite.verify.active = Some(other);
+        finish(&mut a.tabs[1], Ok(()));
+        let _ = a.suite_follows();
+        assert_eq!(a.extra.suite.verify.queue.len(), 1);
+        let _ = a.suite_act(Act::PipeStop);
+        let _ = a.suite_follows();
+        let step = &a.extra.suite.pipeline.steps[0];
+        assert!(!step.done && step.failed);
+    }
+
+    #[test]
+    fn half_of_a_command_never_runs_by_itself() {
+        let mut a = app();
+        a.enable_verify("cargo test");
+        let _ = a.suite_act(Act::VerifyCmd("cargo test".into()));
+        assert!(a.extra.suite.verify.enabled);
+        let _ = a.suite_act(Act::VerifyCmd("cargo tes".into()));
+        assert!(!a.extra.suite.verify.enabled);
+        let _ = a.suite_act(Act::VerifyToggle(true));
+        assert!(a.extra.suite.verify.enabled);
+        assert_eq!(a.extra.suite.verify.command, "cargo tes");
+    }
+
+    #[test]
+    fn a_run_waits_for_a_connection_that_comes_back_by_itself() {
+        let mut a = app();
+        a.far("Ofis", "/srv/site".into());
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        let t = a.tab();
+        t.turn = 1;
+        t.busy = true;
+        t.begin_attempt("iş".into(), None);
+        let run = a.watch_run(a.current());
+        a.extra.suite.sprint.current = Some((1, "iş".into(), run.clone()));
+        assert!(a.automation_waits_for(&space));
+        // The link breaks and the chat says so.
+        a.ssh.links[&space].pipe.close();
+        a.tab().busy = false;
+        a.tab().error = "kesildi".into();
+        assert!(a.run_result(&run).is_none());
+        let _ = a.turn_hooks_follow();
+        assert!(!a.extra.suite.seen_done.contains_key(&run.tab));
+        // The same connection goes on, and the reply is asked for again.
+        let link = a.ssh.links.get_mut(&space).unwrap();
+        link.pipe = crate::ssh::Pipe::to(|_| Ok(json!({})));
+        link.generation += 1;
+        a.tab().ssh.as_mut().unwrap().reattach = true;
+        assert!(a.run_result(&run).is_none());
+        a.tab().ssh.as_mut().unwrap().reattach = false;
+        a.tab().error.clear();
+        a.tab().busy = true;
+        assert!(a.run_result(&run).is_none());
+        // Whoever stops it does not wait for a link.
+        a.ssh.links[&space].pipe.close();
+        a.tab().busy = false;
+        a.extra.suite.sprint.stopping = true;
+        assert!(a.run_result(&run).unwrap().is_err());
+        // Another connection brings no permission of the one before.
+        a.extra.suite.sprint.stopping = false;
+        a.ssh.links.get_mut(&space).unwrap().line += 1;
+        assert!(a.run_result(&run).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_chat_behind_that_waits_for_the_user_is_told_once() {
+        let mut a = app();
+        let waits = |t: &mut Tab, key| {
+            let ask = crate::worker::Request::new(t.id, 1, key, "Bash".into(), "{}".into());
+            t.pending = vec![ask]
+        };
+        a.tab().title = "Öndeki".into();
+        waits(a.tab(), 1);
+        let (id, chat) = (a.current().id + 1, a.current().chat.clone());
+        let mut behind = Tab::new(id, chat, "Arkadaki".into());
+        waits(&mut behind, 1);
+        a.tabs.push(behind);
+        let names = |a: &mut App| {
+            let news = a.new_approvals().into_iter();
+            news.map(|(title, _)| title).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&mut a),
+            ["İzin bekliyor · Öndeki", "İzin bekliyor · Arkadaki"]
+        );
+        assert!(names(&mut a).is_empty());
+        waits(&mut a.tabs[1], 2);
+        assert_eq!(names(&mut a), ["İzin bekliyor · Arkadaki"]);
     }
 
     #[test]

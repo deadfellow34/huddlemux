@@ -14,6 +14,7 @@ use crate::{
     progress::Detail,
     quiet::{self, Child},
     quota::Quota,
+    rules::Rules,
     stream::{CommandInfo, Event, Sink, pieces::Pieces},
 };
 use std::{
@@ -22,7 +23,7 @@ use std::{
     process::Stdio,
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod ahead;
@@ -54,10 +55,20 @@ use claude_ask::End;
 pub(crate) use codex_compact::told as summary_told;
 pub use codex_compact::{UNSUMMED, unsummed};
 pub(crate) use codex_stop::Winding;
+#[cfg(all(test, unix))]
+pub(crate) use codex_stop::tests::scripted;
 use trace::Past;
 
 const STOPPED: &str = "İstek durduruldu.";
+/// So long one look between two turns reads. An assistant whose lines nobody takes stands
+/// still, and all of its sub-agents with it.
+const DRAIN: Duration = Duration::from_millis(60);
+/// The reader hands over a few lines at a time and needs a moment for the next ones.
+const REFILL: Duration = Duration::from_millis(2);
+/// A turn that Claude Code began by itself and never ended is forgotten after this.
+const UNENDED: Duration = Duration::from_secs(30 * 60);
 pub(crate) const CLOSED: &str = "Abonelik bağlantısı kapandı.";
+pub(crate) const TIMEOUT: &str = "Abonelik bağlantısı zaman aşımına uğradı.";
 const UNPROVEN: &str = "Claude aboneliği doğrulanamadı. API’ye geçilmedi.";
 pub(crate) const ENDED: &str = concat!(
     "Abonelik süreci sonlandı. Oturum açma durumunu, ",
@@ -65,6 +76,25 @@ pub(crate) const ENDED: &str = concat!(
 );
 /// Claude Code said that it failed before it had a session, and not why.
 pub(crate) const UNBEGUN: &str = "Claude oturumu başlamadı.";
+/// What Claude Code says about a turn that failed. Some kinds of trouble only stand in a list
+/// beside the empty result.
+fn reason(v: &Value<'_>) -> String {
+    let errors = v["errors"].items().iter().map(Value::text);
+    let words: Vec<_> = std::iter::once(v["result"].text())
+        .chain(errors)
+        .map(str::trim)
+        .filter(|words| !words.is_empty())
+        .take(4)
+        .collect();
+    clean(&words.join(" · ")).chars().take(2000).collect()
+}
+#[test]
+fn a_failed_claude_turn_says_why() {
+    let told = |v: &str| reason(&json::parse(v.as_bytes()).unwrap());
+    let gone = r#"{"subtype":"error_during_execution","errors":["No conversation found with session ID: x",""]}"#;
+    assert_eq!(told(gone), "No conversation found with session ID: x");
+    assert_eq!(told(r#"{"result":"Login expired"}"#), "Login expired");
+}
 fn claude_window(usage: &Value<'_>, model: &str) -> Option<u64> {
     fn normalized(s: &str) -> &str {
         s.get(s.len().saturating_sub(4)..)
@@ -167,8 +197,14 @@ pub(crate) struct Pipe {
     pub(crate) lines: Receiver<Result<Vec<u8>, String>>,
     ahead: ahead::Ahead,
     serial: u32,
+    /// Whose rules for commands count.
+    dir: std::path::PathBuf,
 }
 impl Pipe {
+    /// A deny rule of the user stands in the command that this input runs.
+    fn refuses(&self, input: &crate::json::Value<'_>) -> bool {
+        Rules::for_project(&self.dir).refuses_input(input)
+    }
     fn spawn(chat: &Chat, check: bool, more: &[&str]) -> Result<Self, String> {
         let spec = crate::discovery::resolve(chat.connection.provider(), &chat.cwd)?;
         Self::start(spec, chat, check, more)
@@ -230,7 +266,8 @@ impl Pipe {
                     "--permission-prompt-tool",
                     "stdio",
                 ]);
-                if let Some(settings) = claude::settings(chat, memory, check) {
+                let deny = Rules::for_project(&chat.cwd).for_claude();
+                if let Some(settings) = claude::settings(chat, memory, &deny, check) {
                     cmd.args(["--settings", &settings]);
                 }
                 if chat.background {
@@ -290,6 +327,7 @@ impl Pipe {
             )
         })?;
         let mut pipe = Self::from_child(child)?;
+        pipe.dir = chat.cwd.clone();
         #[cfg(unix)]
         {
             pipe.leads = leads;
@@ -340,6 +378,7 @@ impl Pipe {
             lines,
             ahead: Default::default(),
             serial: 0,
+            dir: Default::default(),
         })
     }
     pub(crate) fn send(&mut self, line: &str) -> Result<(), String> {
@@ -389,7 +428,7 @@ impl Pipe {
                     return Err(patience::SILENT.into());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err("Abonelik bağlantısı zaman aşımına uğradı.".into());
+                    return Err(TIMEOUT.into());
                 }
                 Err(_) => return Err(ENDED.into()),
             }
@@ -434,7 +473,7 @@ fn rpc(
     loop {
         let wait = if reply.is_none() { 6 } else { 90 };
         if deadline.elapsed().as_secs() >= wait {
-            return Err("Zaman aşımı.".into());
+            return Err(TIMEOUT.into());
         }
         let line = pipe.read(
             reply.as_deref_mut(),
@@ -636,7 +675,7 @@ fn claude_start(
     loop {
         let wait = if reply.is_none() { 6 } else { 90 };
         if deadline.elapsed().as_secs() >= wait {
-            return Err("Zaman aşımı.".into());
+            return Err(TIMEOUT.into());
         }
         let line = pipe.read(
             reply.as_deref_mut(),
@@ -684,6 +723,23 @@ pub(crate) enum Ready {
     /// Not with these settings, and why. The connection is still good.
     No(String),
 }
+/// A turn that Claude Code began by itself, between two messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Own {
+    #[default]
+    None,
+    /// Its first words are kept for `listen`.
+    Waits,
+    /// Nobody hears it. It is read and left out until its end.
+    Unheard,
+}
+/// The deny rules that only the process itself keeps, where it asks nobody.
+fn denied(chat: &Chat) -> Vec<String> {
+    match chat.connection.provider() {
+        Provider::Claude if !chat.background => Rules::for_project(&chat.cwd).for_claude(),
+        _ => Vec::new(),
+    }
+}
 pub struct Backend {
     pub(crate) reported_diff: String,
     pipe: Pipe,
@@ -705,10 +761,13 @@ pub struct Backend {
     pub(crate) chores: Chores,
     /// Somebody shows what Claude Code begins to say by itself between two turns.
     pub(crate) heeded: bool,
-    /// It has begun to.
-    speaks: bool,
+    own: Own,
+    /// When the last line between two turns was read.
+    quiet: Instant,
     /// The process has ended.
     gone: bool,
+    /// The deny rules it was started with.
+    deny: Vec<String>,
     /// The lock file of the session, for a mode that changes during a turn.
     pub(crate) lock: Option<std::sync::Arc<crate::system::Lock>>,
 }
@@ -789,9 +848,11 @@ impl Backend {
             background: chat.background,
             chores: Default::default(),
             heeded: false,
-            speaks: false,
+            own: Own::None,
+            quiet: Instant::now(),
             gone: false,
             lock: None,
+            deny: denied(chat),
         })
     }
     /// What the next connection of this session has to know.
@@ -844,6 +905,7 @@ impl Backend {
         // session with the new setting before sending the next message.
         if self.subagent_limit != chat.subagent_limit
             || self.requested_window != chat.requested_window
+            || self.deny != denied(chat)
         {
             return false;
         }
@@ -884,7 +946,19 @@ impl Backend {
     /// Claude Code answers although nobody has asked, as after a command that it left
     /// running. `listen` reads that.
     pub(crate) fn speaks(&self) -> bool {
-        self.speaks
+        self.own == Own::Waits
+    }
+    /// It answers by itself, whether anybody hears that or not. One that broke off without
+    /// an end does not count for ever.
+    pub(crate) fn talks(&self) -> bool {
+        self.own != Own::None && self.quiet.elapsed() < UNENDED
+    }
+    /// Nobody has come to listen. The rest of what it says is read and left out: it stands in
+    /// the log, and an assistant that nobody reads would stop working.
+    pub(crate) fn unheard(&mut self) {
+        if self.own == Own::Waits {
+            self.own = Own::Unheard
+        }
     }
     /// Ends a command that runs on by itself, or one of these sub-agents.
     pub(crate) fn end(&mut self, id: &str, crew: &Roster) -> Result<(), String> {
@@ -894,7 +968,7 @@ impl Backend {
     /// Reads what Claude Code has begun to say by itself, as a turn.
     pub(crate) fn listen(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
         reply.state().progress.phase = "Yanıt bekleniyor".into();
-        self.speaks = false;
+        self.own = Own::None;
         self.mail.listen();
         self.claude_lines(reply)
     }
@@ -906,22 +980,39 @@ impl Backend {
         if nested || ![own, ""].contains(&v["session_id"].text()) {
             return true;
         }
-        self.speaks = matches!(kind, "assistant" | "stream_event" | "result");
+        if !self.hears() {
+            match kind {
+                "assistant" | "stream_event" => self.own = Own::Unheard,
+                "result" => self.own = Own::None,
+                _ => (),
+            }
+            return true;
+        }
+        if matches!(kind, "assistant" | "stream_event" | "result") {
+            self.own = Own::Waits
+        }
         false
+    }
+    /// What it says by itself is kept for somebody who listens.
+    fn hears(&self) -> bool {
+        self.heeded && self.own != Own::Unheard
     }
     /// While the editor is idle this worker remains the only consumer of the pipe.
     pub fn idle(&mut self, r: &mut Roster) -> bool {
         use mpsc::TryRecvError;
         let mut changed = false;
-        for _ in 0..16 {
-            if self.speaks {
+        let begun = Instant::now();
+        let mut wait = Duration::ZERO;
+        while begun.elapsed() < DRAIN {
+            if self.own == Own::Waits {
                 break;
             }
-            let next = if self.heeded {
-                self.pipe.fresh()
+            let next = if self.hears() {
+                self.pipe.fresh(wait)
             } else {
-                self.pipe.try_next()
+                self.pipe.try_next(wait)
             };
+            wait = REFILL;
             let line = match next {
                 Ok(Ok(line)) => line,
                 Err(TryRecvError::Empty) => break,
@@ -929,10 +1020,12 @@ impl Backend {
                     let ran = r.running();
                     r.disconnected();
                     self.gone = true;
+                    self.own = Own::None;
                     self.chores.clear();
                     return ran || changed;
                 }
             };
+            self.quiet = Instant::now();
             let id = self.id.as_deref().unwrap_or_default();
             let Some(v) = json::parse(&line) else {
                 continue;
@@ -964,7 +1057,16 @@ impl Backend {
                     if [id, ""].contains(&v["session_id"].text()) {
                         let _ = self.plan.observe(&v);
                     }
-                    keep = self.heeded && !self.aside(&v)
+                    let aside = self.aside(&v);
+                    if aside {
+                        // Nobody reads it, but the agents that it starts work all the same.
+                        let known = r.rows.len();
+                        if v["type"].text() == "assistant" {
+                            r.claude(&v)
+                        }
+                        changed |= r.returned(&v) || r.rows.len() != known
+                    }
+                    keep = !aside
                 }
                 // The quota, and replies that came late.
                 Provider::Codex
@@ -1331,7 +1433,7 @@ impl Backend {
     ) -> Result<(), String> {
         let session = self.id.as_deref().unwrap_or_default();
         let line = self.mail.begin(session, text, content, self.background);
-        self.speaks = false;
+        self.own = Own::None;
         self.pipe.send(&line)?;
         if self.pipe.usage && !self.background {
             self.pipe.send(claude_usage::ASK)?
@@ -1411,6 +1513,9 @@ impl Backend {
             {
                 reply.state().progress.agents.claude(&v);
                 reply.agents();
+            }
+            if reply.state().progress.agents.returned(&v) {
+                reply.agents()
             }
             // Also from sub-agents: they share the task list of the session.
             if !other && let Some(rows) = self.plan.observe(&v) {
@@ -1561,7 +1666,7 @@ impl Backend {
                         } else {
                             "Claude yanıtı alınamadı."
                         };
-                        return Err(format!("{what} {}", clean(v["result"].text())));
+                        return Err(format!("{what} {}", reason(&v)));
                     }
                     if !streamed {
                         reply.push(&pieces.next(v["result"].text()))

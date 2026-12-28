@@ -305,7 +305,8 @@ impl App {
     fn old_there(&self) -> String {
         let version = version(&self.ssh.hello);
         // The offer to update it stands above.
-        if self.ssh.install.updates(&version) {
+        let knows = super::work::features(&self.ssh.hello);
+        if self.ssh.install.updates(&version, &knows) {
             return "Onu güncelleyince diğer klasörler burada listelenir ve açılır.".into();
         }
         format!(

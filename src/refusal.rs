@@ -80,6 +80,8 @@ pub(crate) const MANY: Why = concat!(
 );
 pub(crate) const FULL: Why =
     "Bu turda çok fazla adım olduğu için izin verilmedi. Kalanını yeni bir mesajla iste.";
+/// A deny rule of the user stands in the command.
+pub(crate) const RULE: Why = "Bu komut engelli komutlar listende olduğu için çalıştırılmadı.";
 /// Only Claude Code takes a note with a refusal. Elsewhere it must not vanish.
 pub const UNSENT: Why = "İstek reddedildi ama notun iletilemedi. Notunu mesaj olarak yaz.";
 /// Whether a notice tells that an answer of the user did not arrive whole.

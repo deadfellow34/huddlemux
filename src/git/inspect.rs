@@ -55,7 +55,7 @@ pub(super) fn likely_secret(line: &str) -> bool {
 }
 
 const CONFLICT: &str = "Çözülmemiş olabilecek birleştirme işareti";
-const SECRET: &str = "Olası gizli anahtar veya sabit parola";
+pub(super) const SECRET: &str = "Olası gizli anahtar veya sabit parola";
 const DEBUGGING: &str = "Hata ayıklama kodu";
 const BLANK: &str = "Satır sonunda boşluk";
 

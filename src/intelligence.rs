@@ -9,7 +9,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Instant,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -227,6 +226,7 @@ pub fn detect_rule_hint(prompt: &str) -> Option<String> {
     None
 }
 
+pub mod bench;
 mod rules;
 pub use rules::{append_learned_rule, rule_targets};
 
@@ -342,23 +342,26 @@ fn edit_distance_1(a: &str, b: &str) -> bool {
     diffs + (ab.len() - i) + (bb.len() - j) == 1
 }
 
-pub fn scan_dependency_diff(dir: &Path) -> Vec<DepWarning> {
+/// A file that names the packages of a project.
+fn names_packages(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        name,
+        "Cargo.toml" | "package.json" | "pyproject.toml" | "go.mod"
+    ) || name.starts_with("requirements") && name.ends_with(".txt")
+}
+
+pub fn scan_dependency_diff(dir: &Path) -> Result<Vec<DepWarning>, String> {
+    // Git takes paths here as they stand, without any patterns.
+    let changed = run_git(dir, &["diff", "--name-only", "--relative", "-z", "HEAD"])?;
+    let files: Vec<&str> = changed.split('\0').filter(|f| names_packages(f)).collect();
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
     let diff = run_git(
         dir,
-        &[
-            "diff",
-            "HEAD",
-            "--",
-            "Cargo.toml",
-            "*/Cargo.toml",
-            "package.json",
-            "*/package.json",
-            "pyproject.toml",
-            "requirements.txt",
-            "go.mod",
-        ],
-    )
-    .unwrap_or_default();
+        &[&["diff", "--relative", "HEAD", "--"], &files[..]].concat(),
+    )?;
     let mut warnings = Vec::new();
     let mut current_file = String::new();
     for line in diff.lines() {
@@ -376,7 +379,16 @@ pub fn scan_dependency_diff(dir: &Path) -> Vec<DepWarning> {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        let pkg = extract_dep_name(trimmed);
+        let name = current_file.rsplit('/').next().unwrap_or_default();
+        let pkg = match name {
+            "go.mod" => go_module(trimmed),
+            _ if name.starts_with("requirements") => python_requirement(trimmed),
+            // A list of a project says `"requests>=2",` and a table `requests = "2"`.
+            "pyproject.toml" if trimmed.starts_with(['"', '\'']) => {
+                python_requirement(trimmed.trim_start_matches(['"', '\'']))
+            }
+            _ => extract_dep_name(trimmed),
+        };
         if pkg.is_empty() {
             continue;
         }
@@ -412,7 +424,31 @@ pub fn scan_dependency_diff(dir: &Path) -> Vec<DepWarning> {
         }
     }
     warnings.truncate(40);
-    warnings
+    Ok(warnings)
+}
+
+/// `requests[socks]>=2.31 ; python_version > "3"` is about `requests`.
+fn python_requirement(line: &str) -> String {
+    let named = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let name: String = line.chars().take_while(named).collect();
+    // Lines such as `-r other.txt` are options.
+    let begins = name.starts_with(|c: char| c.is_ascii_alphanumeric());
+    if begins {
+        name.to_lowercase()
+    } else {
+        String::new()
+    }
+}
+/// `require github.com/a/b v1.2.0 // indirect`, or the same without the word in a block.
+fn go_module(line: &str) -> String {
+    let line = line.strip_prefix("require ").unwrap_or(line);
+    let mut words = line.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some(module), Some(version)) if version.starts_with('v') && module.contains('.') => {
+            module.to_lowercase()
+        }
+        _ => String::new(),
+    }
 }
 
 fn extract_dep_name(line: &str) -> String {
@@ -682,15 +718,19 @@ pub fn record_build_sample(
 }
 
 pub fn build_regression_note(samples: &[BuildSample]) -> Option<String> {
-    if samples.len() < 3 {
-        return None;
-    }
-    let latest = samples[0].duration_ms;
-    let mut prev: Vec<u64> = samples[1..]
+    let (last, before) = samples.split_first()?;
+    // Another command says nothing about this one, and one that failed ended early.
+    let same = |s: &&BuildSample| s.ok && s.command == last.command;
+    let mut prev: Vec<u64> = before
         .iter()
+        .filter(same)
         .take(10)
         .map(|s| s.duration_ms)
         .collect();
+    if !last.ok || prev.len() < 2 {
+        return None;
+    }
+    let latest = last.duration_ms;
     prev.sort_unstable();
     let median = prev[prev.len() / 2].max(1);
     if latest > median * 14 / 10 && latest.saturating_sub(median) >= 500 {
@@ -723,125 +763,6 @@ pub fn encode_build_samples(samples: &[BuildSample]) -> String {
         r#"{{"note":{},"samples":[{}]}}"#,
         quote(&note),
         rows.join(",")
-    )
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// #12 Local A/B Benchmark Arena (0 LLM tokens)
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Debug)]
-pub struct BenchSide {
-    pub avg_ms: u64,
-    pub min_ms: u64,
-    pub max_ms: u64,
-    pub ok: bool,
-    pub sample_out: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct BenchResult {
-    pub runs: u32,
-    pub a: BenchSide,
-    pub b: BenchSide,
-    pub winner: String,
-    pub same_output: bool,
-}
-
-fn run_shell_timed(dir: &Path, line: &str) -> Result<(u64, bool, String), String> {
-    let plan = crate::jobs::Plan::new(dir, &format!("!{line}"))?;
-    let t0 = Instant::now();
-    let mut cmd = Command::new(plan.program());
-    cmd.args(&plan.args()[1..])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    system::background(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Komut çalıştırılamadı: {e}"))?;
-    let ms = t0.elapsed().as_millis() as u64;
-    let text = String::from_utf8_lossy(&out.stdout)
-        .chars()
-        .take(1000)
-        .collect();
-    Ok((ms, out.status.success(), text))
-}
-
-pub fn run_ab_benchmark(
-    dir: &Path,
-    cmd_a: &str,
-    cmd_b: &str,
-    runs: u32,
-) -> Result<BenchResult, String> {
-    let runs = runs.clamp(1, 10);
-    if cmd_a.trim().is_empty() || cmd_b.trim().is_empty() {
-        return Err("İki komutu da yaz (A ve B).".into());
-    }
-    let measure = |line: &str| -> Result<BenchSide, String> {
-        let (mut sum, mut min, mut max, mut all_ok, mut sample) =
-            (0u64, u64::MAX, 0u64, true, String::new());
-        for i in 0..runs {
-            let (ms, ok, out) = run_shell_timed(dir, line)?;
-            sum += ms;
-            min = min.min(ms);
-            max = max.max(ms);
-            all_ok &= ok;
-            if i == 0 {
-                sample = out;
-            }
-        }
-        Ok(BenchSide {
-            avg_ms: sum / runs as u64,
-            min_ms: min,
-            max_ms: max,
-            ok: all_ok,
-            sample_out: sample,
-        })
-    };
-    let a = measure(cmd_a)?;
-    let b = measure(cmd_b)?;
-    let same_output = a.sample_out.trim() == b.sample_out.trim();
-    let winner = match (a.ok, b.ok) {
-        (true, false) => "A kazandı (B hata verdi)".into(),
-        (false, true) => "B kazandı (A hata verdi)".into(),
-        (false, false) => "İkisi de hata verdi".into(),
-        (true, true) if a.avg_ms < b.avg_ms => {
-            let ratio = b.avg_ms as f64 / a.avg_ms.max(1) as f64;
-            format!("A daha hızlı ({ratio:.2}×)")
-        }
-        (true, true) if b.avg_ms < a.avg_ms => {
-            let ratio = a.avg_ms as f64 / b.avg_ms.max(1) as f64;
-            format!("B daha hızlı ({ratio:.2}×)")
-        }
-        _ => "Eşit hız".into(),
-    };
-    Ok(BenchResult {
-        runs,
-        a,
-        b,
-        winner,
-        same_output,
-    })
-}
-
-pub fn encode_bench(r: &BenchResult) -> String {
-    format!(
-        r#"{{"runs":{},"winner":{},"same_output":{},"a":{{"avg_ms":{},"min_ms":{},"max_ms":{},"ok":{},"out":{}}},"b":{{"avg_ms":{},"min_ms":{},"max_ms":{},"ok":{},"out":{}}}}}"#,
-        r.runs,
-        quote(&r.winner),
-        r.same_output,
-        r.a.avg_ms,
-        r.a.min_ms,
-        r.a.max_ms,
-        r.a.ok,
-        quote(&r.a.sample_out),
-        r.b.avg_ms,
-        r.b.min_ms,
-        r.b.max_ms,
-        r.b.ok,
-        quote(&r.b.sample_out),
     )
 }
 
@@ -1031,7 +952,7 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
             let joined = files.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
             Ok(format!(r#"{{"files":[{joined}]}}"#))
         }
-        "deps" => Ok(encode_dep_warnings(&scan_dependency_diff(dir))),
+        "deps" => Ok(encode_dep_warnings(&scan_dependency_diff(dir)?)),
         "orphans" => Ok(encode_orphans(&scan_orphans(dir))),
         "orphan_preview" => {
             let revision = orphan_revision(dir, v["path"].text())?;
@@ -1043,11 +964,16 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
         }
         "metrics" => Ok(encode_build_samples(&load_build_samples(dir))),
         "bench" if writable => {
-            let runs = v["runs"].number::<u32>().unwrap_or(3);
-            let res = run_ab_benchmark(dir, v["a"].text(), v["b"].text(), runs)?;
-            Ok(encode_bench(&res))
+            let rounds = v["runs"].number().unwrap_or(bench::ROUNDS);
+            bench::run(dir, [v["a"].text(), v["b"].text()], rounds, None)
         }
         "graft" => {
+            // The right to read a project is none for the rest of the computer.
+            let place = PathBuf::from(v["path"].text().trim()).canonicalize();
+            let own = dir.canonicalize().ok().zip(place.ok());
+            if !writable && !own.is_some_and(|(dir, place)| place.starts_with(dir)) {
+                return Err("Proje dışındaki dosyalar için yazma izni gerekir.".into());
+            }
             let snippet = graft_reference(v["path"].text(), v["lines"].number().unwrap_or(80))?;
             Ok(format!(r#"{{"content":{}}}"#, quote(&snippet)))
         }
@@ -1093,6 +1019,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reader_of_a_project_reads_nothing_beside_it() {
+        let dir = std::env::temp_dir().join(format!("hm-graft-{}", std::process::id()));
+        let own = dir.join("proje");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("a.rs"), "içeride").unwrap();
+        fs::write(dir.join("b.rs"), "dışarıda").unwrap();
+        let ask = |path: &Path, writable| {
+            let v = format!(
+                r#"{{"action":"graft","path":{}}}"#,
+                quote(&path.to_string_lossy())
+            );
+            bridge_dispatch(&own, &json::parse(v.as_bytes()).unwrap(), writable)
+        };
+        assert!(ask(&own.join("a.rs"), false).unwrap().contains("içeride"));
+        for path in [dir.join("b.rs"), own.join("../b.rs"), dir.clone()] {
+            assert!(ask(&path, false).is_err(), "{path:?}");
+        }
+        assert!(ask(&dir.join("b.rs"), true).unwrap().contains("dışarıda"));
+        fs::remove_dir_all(dir).unwrap()
+    }
+
+    #[test]
     fn fingerprint_and_rule_detection_and_typosquatting() {
         let fp = fingerprint_error("error[E0308]: mismatched types at src/app.rs:42:9").unwrap();
         assert!(fp.contains("error[e]: mismatched types"));
@@ -1101,6 +1049,61 @@ mod tests {
         assert!(!edit_distance_1("sered", "serde"));
         assert!(edit_distance_1("serd", "serde"));
         assert!(edit_distance_1("axio", "axios"));
+    }
+
+    #[test]
+    fn new_packages_of_every_kind_of_project_are_seen() {
+        let repo = crate::git::fixture::Repo::new();
+        repo.write("requirements.txt", "flask==3.0\n");
+        repo.write("go.mod", "module a.b/c\n\nrequire (\n)\n");
+        repo.write("pyproject.toml", "dependencies = [\n]\n");
+        repo.commit("first");
+        assert!(scan_dependency_diff(&repo.dir).unwrap().is_empty());
+        repo.write(
+            "requirements.txt",
+            "flask==3.0\n-r other.txt\nreqests[socks]>=2 ; python_version > \"3\"\n",
+        );
+        repo.write(
+            "go.mod",
+            "module a.b/c\n\nrequire (\n\tgithub.com/x/y v1.2.0\n)\n",
+        );
+        repo.write(
+            "pyproject.toml",
+            "dependencies = [\n  \"httpx>=0.27\",\n]\n",
+        );
+        let found = scan_dependency_diff(&repo.dir).unwrap();
+        let mut found: Vec<_> = found.iter().map(|w| (&*w.package, &*w.severity)).collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("github.com/x/y", "info"),
+                ("httpx", "info"),
+                ("reqests", "high")
+            ]
+        );
+        // Nothing was looked at here, and that is not the same as nothing new.
+        assert!(scan_dependency_diff(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn only_runs_of_the_same_command_are_compared() {
+        let run = |command: &str, duration_ms, ok| BuildSample {
+            at: 0,
+            command: command.into(),
+            duration_ms,
+            ok,
+        };
+        let quick = || run("true", 10, true);
+        assert!(
+            build_regression_note(&[run("make", 9000, true), quick(), quick(), quick()]).is_none()
+        );
+        let make = || run("make", 1000, true);
+        assert!(
+            build_regression_note(&[run("make", 9000, true), quick(), make(), make()]).is_some()
+        );
+        assert!(build_regression_note(&[run("make", 9000, false), make(), make()]).is_none());
+        assert!(build_regression_note(&[make(), run("make", 5, false), make()]).is_none());
     }
 
     #[test]

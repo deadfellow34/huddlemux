@@ -80,6 +80,38 @@ pub fn session_lock(c: Connection, id: &str) -> Result<Lock, String> {
     lock.1 = key;
     Ok(lock)
 }
+/// Replaces a file of the user or of a project. It keeps its rights, a link goes on pointing
+/// to the same file, and a new one is as open to others as the user has it.
+pub fn overwrite(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let real = match fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let rights = fs::metadata(&real).ok().map(|m| m.permissions());
+    if rights.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut name = real.file_name().unwrap_or_default().to_owned();
+    let nth = crate::cache::hash((std::time::SystemTime::now(), std::process::id()));
+    name.push(format!(".tmp-{nth:x}"));
+    let tmp = real.with_file_name(name);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        // Before it holds anything: the old one may be for nobody else to read.
+        if let Some(rights) = rights {
+            f.set_permissions(rights)?
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &real)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
 pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!(
         "tmp-{}-{:x}",
@@ -97,6 +129,17 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+/// A file of ours that nobody can read any more is kept beside the new one: some of it may
+/// still be saved by hand. An empty one has nothing to keep.
+pub fn keep_damaged(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.iter().all(u8::is_ascii_whitespace) || crate::json::parse(bytes).is_some() {
+        return Ok(());
+    }
+    let beside = path.with_extension(format!("damaged-{}", crate::time::now()));
+    fs::copy(path, beside)
+        .map(|_| ())
+        .map_err(|e| format!("Bozuk dosya saklanamadı. {e}"))
 }
 pub fn valid(path: &Path) -> bool {
     if !path.is_absolute() || !path.is_file() {

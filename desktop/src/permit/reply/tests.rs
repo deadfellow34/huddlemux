@@ -270,6 +270,16 @@ fn a_command_in_the_box_is_not_an_answer() {
 }
 
 #[test]
+fn escape_that_only_took_a_selection_away_denies_nothing() {
+    let (mut a, given) = app(vec![command()]);
+    a.tab().reply.rest();
+    let escape = Msg::Shortcut(Box::new(Msg::Escape));
+    let _ = a.update(Msg::Mild(Box::new(escape.clone())));
+    assert!(given.try_recv().is_err());
+    let _ = a.update(escape);
+    assert_eq!(given.try_recv(), Ok((1, 4, Answer::Deny)));
+}
+#[test]
 fn escape_only_skips_a_question_that_nobody_began_to_answer() {
     let (mut a, given) = app(vec![asking(vec![question("Dil", &["Rust", "Go"])])]);
     a.tab().reply.rest();

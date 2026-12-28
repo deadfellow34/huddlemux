@@ -269,13 +269,24 @@ fn window_focus_syncs_ssh_and_resets_sleep_exhausted_reconnect() {
     let id = a.ssh_link().unwrap().profile.id();
     a.tab().ssh.as_mut().unwrap().lost = true;
     a.ssh.error = "Bağlantı zaman aşımına uğradı.".into();
-    a.ssh.auto_retries.insert(id.clone(), (3, Instant::now()));
+    a.ssh.form = a.ssh_link().unwrap().profile.clone();
+    a.ssh
+        .auto_retries
+        .insert(id.clone(), (TRIES, Instant::now()));
+    a.ssh.failed_reconnect("Zaman aşımı".into(), false);
+    assert!(a.ssh.retry_errors.contains_key(&id));
     // Exhausted retries keep subscription off until user returns to the window.
     assert!(a.ssh_subscription().is_none());
     let _ = a.update(Msg::Window(true));
     assert!(a.ssh.auto_retries.is_empty());
-    assert!(a.ssh.error.is_empty());
+    assert!(a.ssh.error.is_empty() && a.ssh.retry_errors.is_empty());
     assert!(a.ssh_subscription().is_some());
+    // A changed key stays a thing for the user, however often the window is looked at.
+    a.ssh.auto_retries.insert(id.clone(), (1, Instant::now()));
+    a.ssh.failed_reconnect("Anahtar değişti".into(), true);
+    let _ = a.update(Msg::Window(true));
+    assert!(a.ssh.retry_errors.contains_key(&id));
+    assert!(a.ssh_subscription().is_none());
 }
 #[test]
 fn a_chat_there_gets_a_folder_and_a_label_and_stands_beside_another() {
@@ -625,4 +636,173 @@ fn scrolling_a_thousand_remote_chats() {
         "SSH 1000 chats, 20 projects, 16 viewports: median={}us max={}us rows={shown}",
         times[8], times[15]
     );
+}
+
+#[test]
+fn reopening_a_used_ssh_session_keeps_the_host_revision() {
+    let mut a = app();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let mut row = listed(7, "original", "Existing");
+    row["revision"] = json!(11);
+    a.ssh.links.get_mut(&space).unwrap().rows = vec![row];
+    let _ = a.ssh_event(Ui::Open(7));
+    assert_eq!(a.current().ssh.as_ref().unwrap().revision, 11);
+}
+
+#[test]
+fn ssh_picker_keeps_one_row_and_returns_to_the_original_session() {
+    let mut a = app();
+    a.ssh_offers(&["claude", "codex", "agy"]);
+    lists(&mut a, &[(7, "source"), (8, "other")]);
+    let _ = a.ssh_event(Ui::Open(7));
+    let t = a.tab();
+    t.loading = false;
+    t.ssh.as_mut().unwrap().revision = 3;
+    t.add_doc(Doc::new(true, "Question".into()));
+    let _ = a.continue_with(Connection::Codex);
+    assert_eq!(a.current().chat.connection, Connection::Codex);
+    assert_eq!(a.ssh_chats().len(), 2);
+    let _ = a.continue_with(Connection::Claude);
+    let t = a.current();
+    assert_eq!(t.chat.id.as_deref(), Some("source"));
+    let s = t.ssh.as_ref().unwrap();
+    assert_eq!((s.key, s.revision), (7, 3));
+    assert_eq!(t.docs[0].raw, "Question");
+    assert!(t.carry.is_none());
+    assert_eq!(a.ssh_chats().len(), 2);
+}
+
+#[test]
+fn ssh_round_trip_reuses_both_providers_and_only_quotes_new_turns() {
+    let mut a = app();
+    a.ssh_offers(&["claude", "codex"]);
+    lists(&mut a, &[(7, "first")]);
+    let _ = a.ssh_event(Ui::Open(7));
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let first = a.chat_key(a.current()).unwrap();
+    let t = a.tab();
+    t.loading = false;
+    t.add_doc(Doc::new(true, "Start here".into()));
+    let _ = a.continue_with(Connection::Codex);
+    let t = a.tab();
+    t.chat.id = Some("second".into());
+    let s = t.ssh.as_mut().unwrap();
+    s.key = 9;
+    s.revision = 2;
+    // The quotes went along with the message that this answers.
+    let sent = t.carry.take().unwrap();
+    t.quotes_told(sent);
+    t.add_doc(Doc::new(false, "New result".into()));
+    let second = a.chat_key(a.current()).unwrap();
+    let _ = a.settle_names();
+    a.ssh
+        .links
+        .get_mut(&space)
+        .unwrap()
+        .rows
+        .push(json!({"key":9,"revision":2,"session":"second","provider":"codex","title":"Result"}));
+    assert_eq!(a.ssh_chats().len(), 1);
+    assert!(a.far_opens(&first).is_some());
+    let _ = a.continue_with(Connection::Claude);
+    assert_eq!(a.chat_key(a.current()), Some(first.clone()));
+    let carry = a.current().carry.as_ref().unwrap();
+    assert!(carry.prefix.contains("New result"));
+    assert!(!carry.prefix.contains("Start here"));
+    let _ = a.settle_names();
+    assert_eq!(a.notes.previous(&first), Some(second.as_str()));
+    assert_eq!(a.notes.previous(&second), None);
+    assert_eq!(a.ssh_chats().len(), 1);
+    a.tab().add_doc(Doc::new(true, "Next step".into()));
+    let _ = a.continue_with(Connection::Codex);
+    assert_eq!(a.chat_key(a.current()), Some(second));
+    let target = a.current().ssh.as_ref().unwrap();
+    assert_eq!((target.key, target.revision), (9, 2));
+    let plan = a.current().carry.as_ref().unwrap();
+    assert_eq!(plan.count, 1);
+    assert!(plan.prefix.contains("Next step"));
+}
+
+#[test]
+fn switching_back_after_reconnect_never_uses_a_reassigned_handle() {
+    let mut a = app();
+    a.ssh_offers(&["claude", "codex"]);
+    lists(&mut a, &[(7, "source")]);
+    let _ = a.ssh_event(Ui::Open(7));
+    a.tab().loading = false;
+    a.tab().add_doc(Doc::new(true, "Start".into()));
+    let _ = a.continue_with(Connection::Codex);
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh.links.get_mut(&space).unwrap().generation += 1;
+    lists(&mut a, &[(7, "unrelated"), (12, "source")]);
+    let _ = a.continue_with(Connection::Claude);
+    let t = a.current();
+    assert_eq!(t.chat.id.as_deref(), Some("source"));
+    let target = t.ssh.as_ref().unwrap();
+    assert_eq!((target.key, target.revision), (12, 0));
+}
+
+/// A pinned chat that went on with Codex, whose first answer still runs.
+fn handed_off_and_running() -> (App, String) {
+    let mut a = app();
+    a.ssh_offers(&["claude", "codex"]);
+    lists(&mut a, &[(7, "source")]);
+    let _ = a.ssh_event(Ui::Open(7));
+    let source = a.chat_key(a.current()).unwrap();
+    a.prefs.pinned = vec![source.clone()];
+    a.tab().loading = false;
+    a.tab().add_doc(Doc::new(true, "Start".into()));
+    let _ = a.continue_with(Connection::Codex);
+    let t = a.tab();
+    t.title = "Continued".into();
+    t.busy = true;
+    t.turn += 1;
+    let s = t.ssh.as_mut().unwrap();
+    s.key = 9;
+    s.live_session = Some((t.turn, "fresh".into()));
+    let mut rows = told(&[("proje", "fresh", 0), ("proje", "source", NOW)]);
+    rows["rows"][0]["provider"] = json!("codex");
+    rows["rows"][0]["runs"] = json!(true);
+    a.far_tells(host(), Some(rows));
+    (a, source)
+}
+
+#[test]
+fn a_first_answer_after_a_handoff_is_one_row() {
+    let (mut a, _) = handed_off_and_running();
+    let rows = a.ssh_chats();
+    assert_eq!(rows.len(), 1, "{:?}", order(&a));
+    assert_eq!(
+        (rows[0].tab, &*rows[0].title),
+        (Some(a.current().id), "Continued")
+    );
+    assert!(a.current().chat.id.is_none());
+    // An answer that ended without a name leaves the real session within reach.
+    a.tab().busy = false;
+    assert!(
+        a.ssh_chats()
+            .iter()
+            .any(|far| far.tab.is_none() && far.session == "fresh")
+    );
+}
+
+#[test]
+fn a_pin_follows_the_chat_to_the_next_assistant() {
+    let (mut a, source) = handed_off_and_running();
+    let below_pins = |a: &App| {
+        let seen = lines(a);
+        let at = seen.iter().position(|s| s == "Sabitlenenler")?;
+        Some(seen[at + 1].clone())
+    };
+    assert_eq!(below_pins(&a).as_deref(), Some("Continued"));
+    // The same once the new session has its name and the link is in the notes.
+    let t = a.tab();
+    t.busy = false;
+    t.chat.id = Some("fresh".into());
+    let _ = a.settle_names();
+    let key = a.chat_key(a.current()).unwrap();
+    a.tab().continuation = None;
+    assert_eq!(below_pins(&a).as_deref(), Some("Continued"));
+    assert_eq!(a.pinned_as(None, Some(&key)), Some(source.clone()));
+    let _ = a.update(crate::sidebar::act::Act::Pin(source).into());
+    assert_eq!(below_pins(&a), None);
 }

@@ -1,5 +1,6 @@
 //! A preview is bound to the exact project, filename and bytes read.
 use super::{EXCLUDE_END, EXCLUDE_START, TEMPLATES};
+use crate::suite::place::Place;
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -12,7 +13,10 @@ const GIT_ERROR: &str = "Git dışlaması doğrulanamadı. Şablon kurulmadı.";
 
 #[derive(Clone, Debug)]
 pub struct Edit {
+    /// The folder of the project, or what names it on another computer.
     pub project: PathBuf,
+    /// Its files are on another computer.
+    far: Option<Place>,
     pub idx: usize,
     pub before: Option<String>,
     written: Option<String>,
@@ -133,11 +137,31 @@ impl Edit {
         let before = read(&project.join(TEMPLATES[idx].rel_path))?;
         Ok(Self {
             project,
+            far: None,
             idx,
             before,
             written: None,
             exclude: None,
         })
+    }
+    /// The same for a project behind an SSH connection, which `project` only names.
+    pub fn preview_far(project: PathBuf, place: Place, idx: usize) -> Result<Self, String> {
+        let before = place.look(TEMPLATES[idx].rel_path)?;
+        Ok(Self {
+            project,
+            far: Some(place),
+            idx,
+            before,
+            written: None,
+            exclude: None,
+        })
+    }
+    fn save(&self, expected: Option<&str>, new: Option<&str>) -> Result<(), String> {
+        let rel = TEMPLATES[self.idx].rel_path;
+        match &self.far {
+            Some(place) => place.replace(rel, expected, new),
+            None => save(&self.project.join(rel), expected, new),
+        }
     }
 
     // A single replacement hunk with common prefix/suffix as context. The
@@ -181,7 +205,6 @@ impl Edit {
 
     pub fn apply(mut self, merge: bool, local: bool) -> Result<Self, String> {
         let tpl = &TEMPLATES[self.idx];
-        let path = self.project.join(tpl.rel_path);
         let new = if merge {
             let old = self.before.as_deref().unwrap_or_default();
             if old.contains(tpl.content.trim()) || tpl.rel_path.ends_with(".toml") {
@@ -191,10 +214,10 @@ impl Edit {
         } else {
             tpl.content.to_owned()
         };
-        if local {
+        if local && self.far.is_none() {
             self.exclude = protect(&self.project, tpl.rel_path)?;
         }
-        if let Err(reason) = save(&path, self.before.as_deref(), Some(&new)) {
+        if let Err(reason) = self.save(self.before.as_deref(), Some(&new)) {
             if let Some(change) = self.exclude {
                 change.undo()?;
             }
@@ -205,8 +228,7 @@ impl Edit {
     }
 
     pub fn undo(&self) -> Result<(), String> {
-        let path = self.project.join(TEMPLATES[self.idx].rel_path);
-        save(&path, self.written.as_deref(), self.before.as_deref())?;
+        self.save(self.written.as_deref(), self.before.as_deref())?;
         if let Some(change) = &self.exclude {
             change.undo()?;
         }

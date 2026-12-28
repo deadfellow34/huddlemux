@@ -318,6 +318,7 @@ pub(super) fn control(
                 refusal::CODEX_QUESTION
             })
         }
+        (Ok(_), Some(_)) if method == COMMAND && pipe.refuses(params) => why = Some(refusal::RULE),
         (Ok(ask), Some(out)) => {
             let answer = pipe.ask(out, &ask, &|line| over(event, line));
             let lost;

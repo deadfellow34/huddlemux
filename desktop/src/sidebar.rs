@@ -324,22 +324,24 @@ impl App {
     /// One lookup per archive record. Index only the small set of open sessions,
     /// preserving the first match when providers return duplicate records.
     pub(crate) fn tab_records(&self) -> Vec<Option<usize>> {
-        fn identity(
-            chat: &huddlemux_core::chat::Chat,
-        ) -> Option<(huddlemux_core::connection::Connection, &Path, &str)> {
-            Some((chat.connection, &chat.cwd, chat.id.as_deref()?))
+        fn identity<'a>(
+            chat: &'a huddlemux_core::chat::Chat,
+            id: Option<&'a str>,
+        ) -> Option<(huddlemux_core::connection::Connection, &'a Path, &'a str)> {
+            Some((chat.connection, &chat.cwd, id?))
         }
         let mut wanted: HashMap<_, Option<usize>> = self
             .tabs
             .iter()
-            .filter_map(|t| Some((identity(&t.chat)?, None)))
+            .filter_map(|t| Some((identity(&t.chat, t.listed_id())?, None)))
             .collect();
         let mut remaining = wanted.len();
         for (i, row) in self.library.rows.iter().enumerate() {
             if remaining == 0 {
                 break;
             }
-            if let Some(slot) = identity(&row.chat).and_then(|id| wanted.get_mut(&id))
+            if let Some(slot) =
+                identity(&row.chat, row.chat.id.as_deref()).and_then(|id| wanted.get_mut(&id))
                 && slot.is_none()
             {
                 *slot = Some(i);
@@ -348,7 +350,7 @@ impl App {
         }
         self.tabs
             .iter()
-            .map(|tab| identity(&tab.chat).and_then(|id| wanted[&id]))
+            .map(|tab| identity(&tab.chat, tab.listed_id()).and_then(|id| wanted[&id]))
             .collect()
     }
 
@@ -391,10 +393,12 @@ impl App {
                 Spot {
                     active,
                     waiting: t.waiting(),
-                    pinned: record
-                        .map(|(_, r)| &r.key)
-                        .or(key.as_ref())
-                        .is_some_and(|key| self.prefs.pinned.contains(key)),
+                    pinned: self
+                        .pinned_as(
+                            Some(t),
+                            record.map(|(_, r)| &r.key).or(key.as_ref()).map(|k| &**k),
+                        )
+                        .is_some(),
                     away: away.is_some_and(|k| self.notes.away(k, last.unwrap_or(now))),
                     last: last.max(logged).unwrap_or(now),
                     rank: 0,
@@ -404,15 +408,23 @@ impl App {
                 who.push((Some(t.id), key));
             }
         }
+        let sources = self.handoff_sources(self.library.rows.iter().enumerate().map(|(i, r)| {
+            let now = taken[i] || self.live.runs(&r.key);
+            let last = r.last.max(self.live.last(&r.key).unwrap_or(0));
+            (r.key.as_str(), if now { i64::MAX } else { last })
+        }));
         for (i, r) in self.library.rows.iter().enumerate() {
             if !taken[i] && self.in_scope(&r.chat.cwd, false) {
                 let active = self.live.runs(&r.key);
+                if !active && sources.contains(r.key.as_str()) {
+                    continue;
+                }
                 chats.push((
                     ArchiveRow::Session(i),
                     Spot {
                         active,
                         waiting: false,
-                        pinned: self.prefs.pinned.contains(&r.key),
+                        pinned: self.pinned_as(None, Some(&r.key)).is_some(),
                         away: self.notes.away(&r.key, r.last),
                         last: r.last.max(self.live.last(&r.key).unwrap_or(0)),
                         rank: 0,
@@ -876,9 +888,7 @@ impl App {
         let mark = key.or_else(|| self.far_key(tab?));
         let route = self.handoff_label(tab, mark.as_deref(), chat.connection);
         Some(Line {
-            pin: mark
-                .clone()
-                .map(|key| (self.pinned(&key), Act::Pin(key).into())),
+            pin: self.pin_act(tab, mark.as_deref()),
             shelf: mark
                 .filter(|_| !at_work)
                 .map(|key| match self.shelved(&key, last) {
@@ -961,7 +971,7 @@ impl App {
             entry("rename", "Yeniden adlandır", msg, false, c)
         });
         if let Some(key) = self.label_key(which) {
-            items = items.push(self.pin_row(key, c))
+            items = items.push(self.pin_row(tab, key, c))
         }
         if let (Some(i), Some(_)) = (which.row, record.filter(|r| r.chat.remote.is_some())) {
             let msg = Msg::Open(i);
@@ -1062,12 +1072,13 @@ impl App {
         }
         items
     }
-    pub(crate) fn pin_row(&self, key: String, c: Ink) -> El<'_> {
-        let name = match self.pinned(&key) {
-            true => "Sabitlemeyi kaldır",
-            false => "Sabitle",
+    pub(crate) fn pin_row(&self, tab: Option<&Tab>, key: String, c: Ink) -> El<'_> {
+        let pin = self.pinned_as(tab, Some(&key));
+        let name = match pin {
+            Some(_) => "Sabitlemeyi kaldır",
+            None => "Sabitle",
         };
-        entry("pin", name, Act::Pin(key).into(), false, c)
+        entry("pin", name, Act::Pin(pin.unwrap_or(key)).into(), false, c)
     }
     /// How the list stands, and a way to clear it up.
     fn sorting(&self, c: Ink) -> Column<'_, Msg> {

@@ -321,7 +321,7 @@ impl App {
         task
     }
     /// Ends the turn of a chat on another computer.
-    fn stop_there(&mut self, tab: usize) -> Task<Msg> {
+    pub(crate) fn stop_there(&mut self, tab: usize) -> Task<Msg> {
         // Only the chat in view can be stopped.
         let view = (self.active, self.page);
         (self.active, self.page) = (tab, Page::Chat);

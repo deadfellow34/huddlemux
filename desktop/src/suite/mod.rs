@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod intel_ui;
 pub mod launcher;
 pub mod map;
+pub(crate) mod place;
 pub mod pro_ui;
 pub mod release;
 pub mod resources;
@@ -37,7 +38,6 @@ use huddlemux_core::{
     notify_hook::NotifyHook,
     ops::{CiRun, DiffHunk, FsEntry, PrComment, ServiceItem},
     profile::{DecisionLog, ProjectProfile},
-    symbols::SymbolHit,
     sysinfo::HostHealth,
     tunnel::Tunnel,
 };
@@ -133,6 +133,12 @@ impl App {
         }
     }
 
+    /// Hands an answer on as long as the window shows the project that it is about.
+    pub(super) fn answers_here(&self) -> impl Fn(Act) -> Msg + Clone + Send + 'static {
+        let project = self.automation_project(self.current());
+        move |answer| Act::For(project.clone(), Box::new(answer)).into()
+    }
+
     fn panel_key(&self, request: &Option<PanelRequest>) -> Option<u64> {
         let request = request.as_ref()?;
         (request.tab == self.current().id
@@ -145,6 +151,7 @@ impl App {
 pub struct Suite {
     mcp_request: Option<PanelRequest>,
     sym_request: Option<PanelRequest>,
+    staged_request: Option<PanelRequest>,
     fs_request: Option<PanelRequest>,
     pub guide: guide::State,
     pub(crate) active_layout: guide::Active,
@@ -182,8 +189,11 @@ pub struct Suite {
     /// Working-tree checkpoints (#9).
     pub checkpoints: Vec<Checkpoint>,
     pub checkpoint_label: String,
-    pub auto_checkpoint: bool,
     pub checkpoint_busy: bool,
+    /// The one whose button has been pressed once.
+    pub checkpoint_sure: Option<String>,
+    /// Why the automatic one failed last. The same reason is told only once.
+    pub checkpoint_failed: String,
     /// Loaded `huddlemux.toml` profile per project key (#10 & #24).
     pub profiles: HashMap<String, ProjectProfile>,
     /// Interactive MCP & Skills inventory (#11).
@@ -208,8 +218,8 @@ pub struct Suite {
     pub intel: intel_ui::IntelState,
     /// Last finished turn ID seen per tab.
     pub seen_done: HashMap<u64, u64>,
-    /// Last approval key notified via webhook.
-    pub seen_approval: u64,
+    /// Last approval key notified via webhook, per tab.
+    pub seen_approval: HashMap<u64, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +236,8 @@ pub enum Act {
     Inbox(inbox::Action),
     History(history::Action),
     Flow(automation::Flow),
+    /// An answer about one project, which must not land in another one.
+    For(automation::Project, Box<Act>),
     Open(DialogKind),
     FilterTools(String),
     Launcher(launcher::Change),
@@ -269,6 +281,8 @@ pub enum Act {
     SprintStop,
     // #4 GitHub + #7 CI + #8 PR Comments
     GithubRefresh,
+    /// An answer about one project. The window may show another one by now.
+    GithubFor(automation::Project, Box<Act>),
     GithubLoaded(Result<GithubOverview, String>),
     GithubSolve(u64, String),
     GithubPrTitle(String),
@@ -294,6 +308,7 @@ pub enum Act {
     TermRun,
     TermDone(automation::Project, usize, Result<String, String>),
     TermClear,
+    TermStop,
     TermNew,
     TermSelect(usize),
     TermTmux(bool),
@@ -303,6 +318,7 @@ pub enum Act {
     TunnelRemote(String),
     TunnelLocal(String),
     TunnelOpen(u16, u16),
+    TunnelOpened(Result<String, String>),
     TunnelClose(usize),
     PreviewProbe(u16),
     Preview(workspace::preview::Action),
@@ -327,6 +343,8 @@ pub enum Act {
     ProfileRules(bool),
     ProfileGranted(Result<(), String>),
     ProfileTrustHooks(bool),
+    /// The profile of a chat whose reply is over, and whether that went well.
+    ProfileSeen(u64, bool, String, Box<ProjectProfile>),
     ProfileLoaded(String, Result<ProjectProfile, String>),
     // #11 MCP & Skills
     McpRefresh,
@@ -371,13 +389,14 @@ pub enum Act {
     SecretRedactAndSend,
     SecretSendAnyway,
     SecretScanStaged,
+    SecretStaged(u64, Result<huddlemux_core::git::leaks::Staged, String>),
     // #9 Symbols & #18 Web Docs
     Context(u64, context::Action),
     ContextDetails,
     CtxTab(u8),
     SymQuery(String),
     SymSearch,
-    SymLoaded(u64, Result<Vec<SymbolHit>, String>),
+    SymLoaded(u64, Result<huddlemux_core::symbols::Found, String>),
     SymInject(u64, String, usize),
     SymExtracted(u64, Result<String, String>),
     WebUrl(String),
@@ -387,12 +406,13 @@ pub enum Act {
     // #10 SSH File Browser
     FsList(String),
     FsListed(u64, Result<Vec<FsEntry>, String>),
+    FsMore,
     FsRead(String),
     FsReadDone(u64, String, Result<String, String>),
     FsWritePath(String),
     FsWriteBody(String),
     FsWrite,
-    FsWritten(Result<(), String>),
+    FsWritten(String, Result<place::Wrote, String>),
     FsInject(u64),
     // #11 Fleet
     FleetCmd(String),
@@ -527,11 +547,9 @@ impl App {
         if pro.approved.take().as_ref() == Some(&candidate) {
             return false;
         }
-        let findings = if candidate.prefix.is_empty() {
-            huddlemux_core::secrets::scan(&candidate.text)
-        } else {
-            huddlemux_core::secrets::scan(&format!("{}{}", candidate.prefix, candidate.text))
-        };
+        // The lines are those of the user. The quotes before them were looked at already.
+        let mut findings = huddlemux_core::handoff::scan(&candidate.text);
+        findings.extend(huddlemux_core::handoff::scan(&candidate.prefix));
         if findings.is_empty() {
             return false;
         }
@@ -573,7 +591,7 @@ impl App {
             }
         };
         if redact {
-            let safe = huddlemux_core::secrets::redact(&pending.text);
+            let safe = huddlemux_core::handoff::redact(&pending.text);
             let content = iced::widget::text_editor::Content::with_text(&safe);
             let t = self.tab();
             match route {
@@ -619,35 +637,58 @@ impl App {
     fn suite_bridge_for<T: Send + 'static>(
         &self,
         tab: &Tab,
-        mut req: Value,
+        req: Value,
         decode_ssh: impl FnOnce(Value) -> Result<T, String> + Send + 'static,
         local_fn: impl FnOnce(std::path::PathBuf) -> Result<T, String> + Send + 'static,
         done: impl Fn(Result<T, String>) -> Msg + Send + 'static,
     ) -> Task<Msg> {
-        if let Some(ssh) = &tab.ssh {
-            let Some(link) = self.ssh.links.get(&ssh.space).filter(|l| !l.pipe.closed()) else {
-                return Task::done(done(Err(
-                    "SSH bağlantısı kapalı. Önce yeniden bağlan.".into()
-                )));
-            };
-            if !link.knows("v20") || (req.get("item_id").is_some() && !link.knows("item-id-v1")) {
-                return Task::done(done(Err(
-                    "Uzak bilgisayardaki Huddlemux bu özelliği desteklemiyor. Önce orayı güncelle."
-                        .into(),
-                )));
-            }
-            req["project"] = json!(link.root);
-            let pipe = link.pipe.clone();
-            return blocking(
-                move || {
-                    let (_, v) = pipe.suite_request(req)?;
-                    decode_ssh(v)
-                },
-                done,
-            );
+        // Its sender lives as long as the work, so nobody stops it.
+        let (goes_on, stop) = std::sync::mpsc::channel();
+        let local = move |dir, _| {
+            drop(goes_on);
+            local_fn(dir)
+        };
+        self.suite_check(tab, req, stop, decode_ssh, local, done)
+    }
+
+    /// The same for work that takes long. It ends when the other side of `stop` is gone.
+    fn suite_check<T: Send + 'static>(
+        &self,
+        tab: &Tab,
+        mut req: Value,
+        stop: std::sync::mpsc::Receiver<()>,
+        decode_ssh: impl FnOnce(Value) -> Result<T, String> + Send + 'static,
+        local_fn: impl FnOnce(std::path::PathBuf, std::sync::mpsc::Receiver<()>) -> Result<T, String>
+        + Send
+        + 'static,
+        done: impl Fn(Result<T, String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        let Some(ssh) = &tab.ssh else {
+            let dir = tab.chat.cwd.clone();
+            return blocking(move || local_fn(dir, stop), done);
+        };
+        let Some(link) = self.ssh.links.get(&ssh.space).filter(|l| !l.pipe.closed()) else {
+            return Task::done(done(Err(
+                "SSH bağlantısı kapalı. Önce yeniden bağlan.".into()
+            )));
+        };
+        if !link.knows("v20") || (req.get("item_id").is_some() && !link.knows("item-id-v1")) {
+            return Task::done(done(Err(
+                "Uzak bilgisayardaki Huddlemux bu özelliği desteklemiyor. Önce orayı güncelle."
+                    .into(),
+            )));
         }
-        let dir = tab.chat.cwd.clone();
-        blocking(move || local_fn(dir), done)
+        req["project"] = json!(link.root);
+        let pipe = link.pipe.clone();
+        blocking(
+            move || {
+                // What was not run holds the sender of a request that nobody stops.
+                let _local = local_fn;
+                let (_, v) = pipe.checked(req, &stop)?;
+                decode_ssh(v)
+            },
+            done,
+        )
     }
 
     pub(crate) fn suite_act(&mut self, act: Act) -> Task<Msg> {
@@ -659,6 +700,13 @@ impl App {
             }
             Act::Guide(event) => self.guide_act(event),
             Act::Flow(flow) => self.flow_act(flow),
+            Act::For(project, answer) if project == self.automation_project(self.current()) => {
+                self.suite_act(*answer)
+            }
+            Act::For(_, answer) => {
+                self.extra.suite.pro.dropped(&answer);
+                Task::none()
+            }
             Act::Resources(event) => self.resources_act(event),
             Act::Timeline(event) => self.timeline_act(event),
             Act::Ghost(event) => self.ghost_act(event),
@@ -698,6 +746,8 @@ impl App {
                     }
                 }
                 self.close_popup();
+                let project = self.automation_project(self.current());
+                self.extra.suite.pro.opens_in(project);
                 self.extra.card = Some(Card::Suite(kind));
                 match kind {
                     DialogKind::Backup => {
@@ -799,6 +849,7 @@ impl App {
             | Act::CiFixInChat
             | Act::PrCommentsLoad(_)
             | Act::PrCommentsLoaded(_)
+            | Act::GithubFor(..)
             | Act::PrCommentFix(_) => self.github_act(act),
             Act::SplitMode(_) | Act::SplitPick(..) | Act::SplitSend(_) | Act::SplitDraft(..) => {
                 self.split_act(act)
@@ -807,6 +858,7 @@ impl App {
             | Act::TermRun
             | Act::TermDone(..)
             | Act::TermClear
+            | Act::TermStop
             | Act::TermNew
             | Act::TermSelect(_)
             | Act::TermTmux(_)
@@ -815,6 +867,7 @@ impl App {
             Act::TunnelRemote(_)
             | Act::TunnelLocal(_)
             | Act::TunnelOpen(..)
+            | Act::TunnelOpened(_)
             | Act::TunnelClose(_)
             | Act::PreviewProbe(_)
             | Act::Preview(_)
@@ -835,6 +888,7 @@ impl App {
             | Act::ProfileGranted(_)
             | Act::ProfileApply
             | Act::ProfileTrustHooks(_)
+            | Act::ProfileSeen(..)
             | Act::ProfileLoaded(..) => self.profile_act(act),
             Act::McpRefresh
             | Act::McpName(_)
@@ -1425,7 +1479,7 @@ impl App {
     /// Runs before a user message is sent (auto-checkpoint if enabled, silently skipping non-git/read-only).
     pub(crate) fn suite_before_send(&mut self, prompt: &str) -> Task<Msg> {
         self.maybe_suggest_rule(prompt);
-        if !self.extra.suite.auto_checkpoint || prompt.trim().is_empty() || !self.may_work() {
+        if !self.prefs.auto_checkpoint || prompt.trim().is_empty() || !self.may_work() {
             return Task::none();
         }
         if self.current().ssh.is_none() && self.repo().is_none() {
@@ -1455,6 +1509,9 @@ impl App {
         )
     }
 }
+
+#[cfg(test)]
+mod tools_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1699,6 +1756,45 @@ mod tests {
         assert_eq!(a.extra.suite.verify.max_retries, Some(5));
         let _ = a.suite_act(Act::VerifyRetries(0));
         assert_eq!(a.extra.suite.verify.max_retries, Some(0));
+    }
+
+    /// A quote is one line of the message, so the next line of a template seemed to be the
+    /// value of an empty name. The question about it would come up without end.
+    #[test]
+    fn a_template_in_a_quote_raises_no_alarm_and_stays_whole_beside_a_key() {
+        let mut a = App::new().0;
+        let t = a.tab();
+        t.chat.connection = Connection::Codex;
+        t.chat.cwd = std::env::temp_dir();
+        let template = "Şablon:\nGITHUB_TOKEN=\nDATABASE_URL=\nPORT=3000 ve diğer ayarlar";
+        t.add_doc(Doc::new(true, template.into()));
+        t.add_doc(Doc::new(false, "Tamam, ekledim.".into()));
+        let _ = a.update(Msg::Switch(Connection::Claude));
+        let id = a.current().id;
+        let _ = a.update(Msg::Transfer(id, crate::transfer::Act::Go(true)));
+        let carry = a.current().carry.clone().unwrap();
+        let quote = carry.excerpts[0].line();
+        let head = huddlemux_core::handoff::headed("Eski", "Codex");
+        let chat = format!("{head}\n{quote}");
+        a.tab().take_back(&format!("Devam et\n\n{chat}"));
+        assert!(!a.suite_check_secrets(SendRoute::Send));
+        // The line is the one of the user, whatever goes before it.
+        let own = "Devam et\nDB_PASSWORD=";
+        let words = format!("{own}cok-gizli-bir-deger");
+        a.tab().draft = iced::widget::text_editor::Content::with_text(&words);
+        let (worker, inbox) = crate::worker::Handle::idle();
+        a.tab().worker = Some(worker);
+        let _ = a.update(Msg::Send);
+        assert!(inbox.try_recv().is_err());
+        let found = &a.extra.suite.pro.secret_findings;
+        assert_eq!(found.iter().map(|f| f.line).collect::<Vec<_>>(), [2]);
+        let _ = a.suite_act(Act::SecretRedactAndSend);
+        let crate::worker::Command::Send(request) = inbox.try_recv().unwrap().cmd else {
+            panic!()
+        };
+        let safe = format!("{}{own}<REDACTED>\n\n{chat}", carry.prefix);
+        assert_eq!(request.text, safe);
+        assert!(a.extra.card.is_none());
     }
 
     #[test]

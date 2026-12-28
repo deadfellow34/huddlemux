@@ -15,7 +15,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-const MAX_FILES: usize = 600;
+/// A project with more files than that, or one that takes longer, is only searched in part, and
+/// the answer says so.
+const MAX_FILES: usize = 20_000;
+const MAX_SEARCH: std::time::Duration = std::time::Duration::from_secs(8);
+/// So many are looked at before the best ones are taken.
+const MAX_HITS: usize = 4000;
+/// How long a page that was fetched is used again.
+const WEB_FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_EXTRACT_LINES: usize = 120;
 const MAX_WEB_BYTES: usize = 12 * 1024;
@@ -29,15 +36,24 @@ pub struct SymbolHit {
     pub signature: String,
 }
 
+/// What a search has found. It is `cut` when a part of the project was not looked at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub hits: Vec<SymbolHit>,
+    pub cut: bool,
+}
+
 /// Searches source files under `dir` for matching function/struct/class/trait symbols.
-pub fn search_symbols(dir: &Path, query: &str, limit: usize) -> Vec<SymbolHit> {
+pub fn search_symbols(dir: &Path, query: &str, limit: usize) -> Found {
     let q = query.trim().to_ascii_lowercase();
     let mut hits = Vec::new();
-    let mut visited = 0usize;
-    walk_source(dir, dir, &mut visited, &mut |rel, content| {
-        if hits.len() >= limit.saturating_mul(3).max(60) {
-            return;
-        }
+    let mut walk = Walk {
+        root: dir,
+        left: MAX_FILES,
+        until: std::time::Instant::now() + MAX_SEARCH,
+        cut: false,
+    };
+    walk.source(dir, &mut |rel, content| {
         for (idx, line) in content.lines().enumerate() {
             if let Some((kind, name)) = parse_symbol_line(line) {
                 if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
@@ -52,6 +68,7 @@ pub fn search_symbols(dir: &Path, query: &str, limit: usize) -> Vec<SymbolHit> {
                 });
             }
         }
+        hits.len() < MAX_HITS
     });
     hits.sort_by(|a, b| {
         let a_exact = !q.is_empty() && a.name.to_ascii_lowercase().starts_with(&q);
@@ -62,7 +79,10 @@ pub fn search_symbols(dir: &Path, query: &str, limit: usize) -> Vec<SymbolHit> {
             .then_with(|| a.path.cmp(&b.path))
     });
     hits.truncate(limit.max(1));
-    hits
+    Found {
+        hits,
+        cut: walk.cut,
+    }
 }
 
 /// Extracts only the targeted symbol body (up to 120 lines) instead of an entire file.
@@ -86,6 +106,8 @@ pub fn extract_symbol(dir: &Path, rel_path: &str, start_line: usize) -> Result<S
     let mut end_idx = start_idx;
     let mut depth: i32 = 0;
     let mut saw_brace = false;
+    // Open round and square brackets of a head that goes over several lines.
+    let mut open: i32 = 0;
     for (i, &l) in lines
         .iter()
         .enumerate()
@@ -93,21 +115,32 @@ pub fn extract_symbol(dir: &Path, rel_path: &str, start_line: usize) -> Result<S
         .take(MAX_EXTRACT_LINES)
     {
         end_idx = i;
+        let inside = open > 0;
         for ch in l.chars() {
-            if ch == '{' {
-                depth += 1;
-                saw_brace = true;
-            } else if ch == '}' {
-                depth -= 1;
+            match ch {
+                '{' => {
+                    depth += 1;
+                    saw_brace = true;
+                }
+                '}' => depth -= 1,
+                // In the body they can stand in a text, one without the other.
+                '(' | '[' if depth <= 0 => open += 1,
+                ')' | ']' if depth <= 0 => open -= 1,
+                _ => {}
             }
         }
-        if saw_brace && depth <= 0 {
+        if saw_brace && depth <= 0 && open <= 0 {
             break;
         }
         // Python / indentation-based block end
         if !saw_brace && i > start_idx {
             let trimmed = l.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            // The head goes on: `where`, a result on its own line, or the end of its arguments.
+            let goes_on = inside
+                || ["where", "{", "->", ")", "]", ":", "=", "|"]
+                    .iter()
+                    .any(|begin| trimmed.starts_with(begin));
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !goes_on {
                 let cur_indent = l.len() - l.trim_start().len();
                 if cur_indent <= indent {
                     end_idx = i - 1;
@@ -166,44 +199,55 @@ fn parse_symbol_line(raw: &str) -> Option<(&'static str, String)> {
     None
 }
 
-fn walk_source(root: &Path, cur: &Path, visited: &mut usize, cb: &mut impl FnMut(&str, &str)) {
-    if *visited >= MAX_FILES {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(cur) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *visited >= MAX_FILES {
-            return;
-        }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.')
-            || matches!(
-                name.as_str(),
-                "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__" | ".git"
-            )
-        {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+struct Walk<'a> {
+    root: &'a Path,
+    left: usize,
+    until: std::time::Instant,
+    cut: bool,
+}
+impl Walk<'_> {
+    /// `each` says whether it wants more. False: the walk is over.
+    fn source(&mut self, dir: &Path, each: &mut impl FnMut(&str, &str) -> bool) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
         };
-        if meta.is_symlink() {
-            continue;
+        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        paths.into_iter().all(|path| self.entry(&path, each))
+    }
+    fn entry(&mut self, path: &Path, each: &mut impl FnMut(&str, &str) -> bool) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let built = [
+            "target",
+            "node_modules",
+            "dist",
+            "build",
+            "vendor",
+            "__pycache__",
+        ];
+        if name.starts_with('.') || built.contains(&&*name) {
+            return true;
         }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return true;
+        };
         if meta.is_dir() {
-            walk_source(root, &path, visited, cb);
-        } else if meta.is_file() && meta.len() <= MAX_FILE_BYTES && is_source_ext(&path) {
-            *visited += 1;
-            if let Ok(content) = fs::read_to_string(&path)
-                && let Ok(rel) = path.strip_prefix(root)
-            {
-                let rel_s = rel.to_string_lossy().replace('\\', "/");
-                cb(&rel_s, &content);
-            }
+            return self.source(path, each);
         }
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES || !is_source_ext(path) {
+            return true;
+        }
+        if self.left == 0 || std::time::Instant::now() >= self.until {
+            self.cut = true;
+            return false;
+        }
+        self.left -= 1;
+        let more = match (fs::read_to_string(path), path.strip_prefix(self.root)) {
+            (Ok(text), Ok(rel)) => each(&rel.to_string_lossy().replace('\\', "/"), &text),
+            _ => true,
+        };
+        self.cut |= !more;
+        more
     }
 }
 
@@ -231,7 +275,8 @@ fn is_source_ext(p: &Path) -> bool {
     )
 }
 
-pub fn encode_symbols(items: &[SymbolHit]) -> String {
+pub fn encode_symbols(found: &Found) -> String {
+    let items = &found.hits;
     let rows = items
         .iter()
         .map(|s| {
@@ -246,11 +291,11 @@ pub fn encode_symbols(items: &[SymbolHit]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"items":[{rows}]}}"#)
+    format!(r#"{{"cut":{},"items":[{rows}]}}"#, found.cut)
 }
 
-pub fn decode_symbols(v: &Value<'_>) -> Vec<SymbolHit> {
-    v["items"]
+pub fn decode_symbols(v: &Value<'_>) -> Found {
+    let hits = v["items"]
         .items()
         .iter()
         .take(100)
@@ -265,7 +310,11 @@ pub fn decode_symbols(v: &Value<'_>) -> Vec<SymbolHit> {
                 signature: clean(x["signature"].text()),
             })
         })
-        .collect()
+        .collect();
+    Found {
+        hits,
+        cut: v["cut"].yes(),
+    }
 }
 
 /// #18 Fetches an HTTPS URL, strips HTML/scripts/styles into clean compact text, and caches it.
@@ -276,6 +325,7 @@ pub fn fetch_web_doc(url: &str) -> Result<String, String> {
     }
     let cache_file = web_cache_path(url);
     if let Some(ref p) = cache_file
+        && fresh(p)
         && let Ok(cached) = fs::read_to_string(p)
         && !cached.is_empty()
     {
@@ -310,6 +360,10 @@ pub fn fetch_web_doc(url: &str) -> Result<String, String> {
     Ok(doc)
 }
 
+fn fresh(file: &Path) -> bool {
+    let changed = fs::metadata(file).and_then(|m| m.modified()).ok();
+    changed.is_some_and(|at| at.elapsed().is_ok_and(|age| age < WEB_FRESH))
+}
 fn web_cache_path(url: &str) -> Option<PathBuf> {
     Some(
         system::own()
@@ -434,7 +488,7 @@ mod tests {
             "pub fn helper(a: i32) -> i32 {\n    a + 1\n}\n\npub fn other() {\n    println!(\"hi\");\n}\n",
         )
         .unwrap();
-        let hits = search_symbols(&root, "helper", 10);
+        let hits = search_symbols(&root, "helper", 10).hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "helper");
         let extracted = extract_symbol(&root, &hits[0].path, hits[0].line).unwrap();
@@ -453,5 +507,62 @@ mod tests {
         let expanded =
             expand_template("Dir={{cwd}} File={{file}}", Path::new("/tmp"), Some("a.rs"));
         assert_eq!(expanded, "Dir=/tmp File=a.rs");
+    }
+
+    #[test]
+    fn a_body_is_taken_whole_when_its_head_has_several_lines() {
+        let dir = std::env::temp_dir().join(format!("hmx-heads-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body = |name: &str, text: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            let found = extract_symbol(&dir, name, 1).unwrap();
+            found.lines().skip(2).collect::<Vec<_>>().join("\n")
+        };
+        let rust = "fn eşle<T>(\n    a: T,\n) -> T\nwhere\n    T: Copy,\n{\n    a\n}";
+        assert_eq!(
+            body("a.rs", &format!("{rust}\n\nfn b() {{}}\n")),
+            format!("{rust}\n```")
+        );
+        let text = "fn yaz()\n{\n    say(\"(\");\n}";
+        assert_eq!(
+            body("c.rs", &format!("{text}\n\nfn sonra() {{}}\n")),
+            format!("{text}\n```")
+        );
+        let python = "def hesapla(\n    a,\n    b=[],\n):\n    return a";
+        assert_eq!(
+            body("a.py", &format!("{python}\n\nx = 1\n")),
+            format!("{python}\n\n```")
+        );
+        let one = "def tek(a):\n    return a";
+        assert_eq!(
+            body("b.py", &format!("{one}\nx = 1\n")),
+            format!("{one}\n```")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_big_project_is_searched_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("hmx-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for n in 0..700 {
+            fs::write(
+                dir.join(format!("m{n:03}.rs")),
+                format!("fn is_{n}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("z.rs"), "fn sonuncu() {}\n").unwrap();
+        let found = search_symbols(&dir, "sonuncu", 10);
+        assert_eq!((found.hits.len(), found.cut), (1, false));
+        let v = encode_symbols(&Found {
+            cut: true,
+            ..found.clone()
+        });
+        let v = crate::json::parse(v.as_bytes()).unwrap();
+        assert_eq!(decode_symbols(&v), Found { cut: true, ..found });
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

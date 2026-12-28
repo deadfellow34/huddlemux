@@ -29,6 +29,8 @@ use serde_json::json;
 
 #[derive(Default)]
 pub struct GithubState {
+    /// Whose data this is.
+    project: Option<super::automation::Project>,
     pub data: GithubOverview,
     pub loading: bool,
     pub error: String,
@@ -69,11 +71,25 @@ pub struct TermTab {
     pub buffer: String,
     pub grid: VtGrid,
     pub running: bool,
+    /// Ends the command. Its other side waits for as long as one runs.
+    stop: Option<std::sync::mpsc::Sender<()>>,
+}
+impl TermTab {
+    fn new(n: usize) -> Self {
+        Self {
+            title: format!("Terminal {n}"),
+            buffer: String::new(),
+            grid: VtGrid::new(huddlemux_core::vt::COLUMNS, 26),
+            running: false,
+            stop: None,
+        }
+    }
 }
 
 pub struct TermState {
     project: Option<super::automation::Project>,
-    drafts: std::collections::HashMap<(Option<String>, String), String>,
+    /// Those of the other projects. What runs in them goes on.
+    parked: std::collections::HashMap<(Option<String>, String), Parked>,
     pub tabs: Vec<TermTab>,
     pub active: usize,
     pub input: String,
@@ -83,17 +99,87 @@ pub struct TermState {
     preview: preview::Preview,
 }
 
+/// The terminals of a project that is not in view.
+struct Parked {
+    tabs: Vec<TermTab>,
+    active: usize,
+    input: String,
+}
+impl Default for Parked {
+    fn default() -> Self {
+        Self {
+            tabs: vec![TermTab::new(1)],
+            active: 0,
+            input: String::new(),
+        }
+    }
+}
+impl Parked {
+    /// There is something in them to come back to.
+    fn used(&self) -> bool {
+        let used = |t: &TermTab| t.running || !t.buffer.is_empty();
+        !self.input.is_empty() || self.tabs.len() > 1 || self.tabs.iter().any(used)
+    }
+}
+impl TermState {
+    /// The terminals of a project change places with those in view.
+    fn turn_to(&mut self, project: super::automation::Project) {
+        use std::mem::replace;
+        // Only the connection is a new one.
+        if self.shows(&project) {
+            self.project = Some(project);
+            return;
+        }
+        let next = self.parked.remove(&project.storage_key());
+        let next = next.unwrap_or_default();
+        let left = Parked {
+            tabs: replace(&mut self.tabs, next.tabs),
+            active: replace(&mut self.active, next.active),
+            input: replace(&mut self.input, next.input),
+        };
+        if let Some(previous) = self.project.replace(project)
+            && left.used()
+        {
+            self.parked.insert(previous.storage_key(), left);
+        }
+    }
+    fn shows(&self, project: &super::automation::Project) -> bool {
+        let shown = self.project.as_ref().map(|p| p.storage_key());
+        shown == Some(project.storage_key())
+    }
+    /// A command has ended, maybe in a project that is not in view.
+    fn ended(&mut self, of: &super::automation::Project, nth: usize, res: Result<String, String>) {
+        let tabs = match self.shows(of) {
+            true => Some(&mut self.tabs),
+            false => self.parked.get_mut(&of.storage_key()).map(|p| &mut p.tabs),
+        };
+        let Some(t) = tabs.and_then(|tabs| tabs.get_mut(nth)) else {
+            return;
+        };
+        t.running = false;
+        t.stop = None;
+        match res {
+            Ok(out) => {
+                if self.use_tmux {
+                    t.grid.clear();
+                }
+                t.grid.feed(&out);
+                if !out.ends_with('\n') {
+                    t.grid.feed("\r\n");
+                }
+            }
+            Err(e) => t.grid.feed(&format!("\x1b[31m{e}\x1b[0m\r\n")),
+        }
+        t.buffer = t.grid.render_ansi();
+    }
+}
+
 impl Default for TermState {
     fn default() -> Self {
         Self {
             project: None,
-            drafts: Default::default(),
-            tabs: vec![TermTab {
-                title: "Terminal 1".into(),
-                buffer: String::new(),
-                grid: VtGrid::new(96, 26),
-                running: false,
-            }],
+            parked: Default::default(),
+            tabs: vec![TermTab::new(1)],
             active: 0,
             input: String::new(),
             use_tmux: false,
@@ -162,6 +248,29 @@ pub(super) fn ansi_spans(text: &str, c: Ink) -> Vec<iced::widget::text::Span<'st
 impl App {
     // --- #4 GitHub Issues & PRs ---
     pub(super) fn github_act(&mut self, act: Act) -> Task<Msg> {
+        let project = self.automation_project(self.current());
+        let act = match act {
+            Act::GithubFor(of, answer) if self.extra.suite.github.project.as_ref() == Some(&of) => {
+                return self.github_answer(*answer);
+            }
+            Act::GithubFor(..) => return Task::none(),
+            act => act,
+        };
+        if self.extra.suite.github.project.as_ref() != Some(&project) {
+            self.extra.suite.github = GithubState {
+                project: Some(project.clone()),
+                ..GithubState::default()
+            };
+            // The row that was pressed belongs to the project before.
+            if let Act::GithubSolve(..)
+            | Act::CiFetchLog(_)
+            | Act::CiFixInChat
+            | Act::PrCommentFix(_) = act
+            {
+                return self.github_act(Act::GithubRefresh);
+            }
+        }
+        let here = move |answer| Act::GithubFor(project.clone(), Box::new(answer)).into();
         match act {
             Act::GithubRefresh => {
                 self.extra.suite.github.loading = true;
@@ -175,18 +284,8 @@ impl App {
                         Ok(huddlemux_core::github::decode(&p))
                     },
                     |dir| huddlemux_core::github::list(&dir),
-                    |res| Act::GithubLoaded(res).into(),
+                    move |res| here(Act::GithubLoaded(res)),
                 )
-            }
-            Act::GithubLoaded(Ok(data)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.data = data;
-                Task::none()
-            }
-            Act::GithubLoaded(Err(e)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.error = e;
-                Task::none()
             }
             Act::GithubSolve(num, title) => {
                 self.extra.card = None;
@@ -219,22 +318,9 @@ impl App {
                     json!({"op":"github","action":"create_pr","title":title,"body":"","draft":draft}),
                     |v| Ok(v["url"].as_str().unwrap_or_default().to_owned()),
                     move |dir| huddlemux_core::github::create_pr(&dir, &t2, "", draft),
-                    |res| Act::GithubPrCreated(res).into(),
+                    move |res| here(Act::GithubPrCreated(res)),
                 )
             }
-            Act::GithubPrCreated(Ok(url)) => {
-                self.extra.suite.github.pr_title.clear();
-                let msg = if url.is_empty() {
-                    "PR oluşturuldu.".into()
-                } else {
-                    format!("PR açıldı: {url}")
-                };
-                Task::batch([
-                    self.toast(Toast::new(msg)),
-                    self.suite_act(Act::GithubRefresh),
-                ])
-            }
-            Act::GithubPrCreated(Err(e)) => self.toast(Toast::error(e)),
             Act::GithubTab(tab) => {
                 self.extra.suite.github.tab = tab.min(2);
                 if tab == 1 {
@@ -253,30 +339,15 @@ impl App {
                         Ok(huddlemux_core::ops::decode_ci(&p))
                     },
                     |dir| huddlemux_core::ops::ci_runs(&dir),
-                    |res| Act::CiLoaded(res).into(),
+                    move |res| here(Act::CiLoaded(res)),
                 )
-            }
-            Act::CiLoaded(Ok(runs)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.ci_runs = runs;
-                Task::none()
-            }
-            Act::CiLoaded(Err(e)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.error = e;
-                Task::none()
             }
             Act::CiFetchLog(id) => self.suite_bridge_v21(
                 json!({"op":"ci","action":"log","item_id":id}),
                 |v| Ok(v["log"].as_str().unwrap_or_default().to_owned()),
                 move |dir| huddlemux_core::ops::ci_failed_log(&dir, id),
-                |res| Act::CiLogLoaded(res).into(),
+                move |res| here(Act::CiLogLoaded(res)),
             ),
-            Act::CiLogLoaded(Ok(log)) => {
-                self.extra.suite.github.ci_log = log;
-                Task::none()
-            }
-            Act::CiLogLoaded(Err(e)) => self.toast(Toast::error(e)),
             Act::CiFixInChat => {
                 let log = self.extra.suite.github.ci_log.trim().to_owned();
                 if log.is_empty() {
@@ -301,18 +372,8 @@ impl App {
                         Ok(huddlemux_core::ops::decode_pr_comments(&p))
                     },
                     move |dir| huddlemux_core::ops::pr_comments(&dir, pr),
-                    |res| Act::PrCommentsLoaded(res).into(),
+                    move |res| here(Act::PrCommentsLoaded(res)),
                 )
-            }
-            Act::PrCommentsLoaded(Ok(list)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.pr_comments = list;
-                Task::none()
-            }
-            Act::PrCommentsLoaded(Err(e)) => {
-                self.extra.suite.github.loading = false;
-                self.extra.suite.github.error = e;
-                Task::none()
             }
             Act::PrCommentFix(idx) => {
                 if let Some(cm) = self.extra.suite.github.pr_comments.get(idx).cloned() {
@@ -328,6 +389,60 @@ impl App {
                     self.extra.card = None;
                     return crate::app::focus();
                 }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn github_answer(&mut self, answer: Act) -> Task<Msg> {
+        match answer {
+            Act::GithubLoaded(Ok(data)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.data = data;
+                Task::none()
+            }
+            Act::GithubLoaded(Err(e)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.error = e;
+                Task::none()
+            }
+            Act::GithubPrCreated(Ok(url)) => {
+                self.extra.suite.github.pr_title.clear();
+                let msg = if url.is_empty() {
+                    "PR oluşturuldu.".into()
+                } else {
+                    format!("PR açıldı: {url}")
+                };
+                Task::batch([
+                    self.toast(Toast::new(msg)),
+                    self.suite_act(Act::GithubRefresh),
+                ])
+            }
+            Act::GithubPrCreated(Err(e)) => self.toast(Toast::error(e)),
+            Act::CiLoaded(Ok(runs)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.ci_runs = runs;
+                Task::none()
+            }
+            Act::CiLoaded(Err(e)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.error = e;
+                Task::none()
+            }
+            Act::CiLogLoaded(Ok(log)) => {
+                self.extra.suite.github.ci_log = log;
+                Task::none()
+            }
+            Act::CiLogLoaded(Err(e)) => self.toast(Toast::error(e)),
+            Act::PrCommentsLoaded(Ok(list)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.pr_comments = list;
+                Task::none()
+            }
+            Act::PrCommentsLoaded(Err(e)) => {
+                self.extra.suite.github.loading = false;
+                self.extra.suite.github.error = e;
                 Task::none()
             }
             _ => Task::none(),
@@ -775,26 +890,18 @@ impl App {
         if term.project.as_ref() == Some(&project) {
             return;
         }
-        let mut drafts = std::mem::take(&mut term.drafts);
-        if let Some(previous) = &term.project
-            && !term.input.is_empty()
-        {
-            drafts.insert(previous.storage_key(), std::mem::take(&mut term.input));
-        }
-        *term = TermState {
-            input: drafts.remove(&project.storage_key()).unwrap_or_default(),
-            project: Some(project),
-            drafts,
-            use_tmux: term.use_tmux,
-            preview: std::mem::take(&mut term.preview),
-            ..TermState::default()
-        };
+        term.turn_to(project)
     }
 
     pub(super) fn term_act(&mut self, act: Act) -> Task<Msg> {
+        if let Act::TermDone(origin, idx, res) = act {
+            self.extra.suite.term.ended(&origin, idx, res);
+            return Task::none();
+        }
         let target = self.automation_project(self.current());
-        if self.extra.suite.term.project.as_ref() != Some(&target) {
-            self.prepare_terminal();
+        let shown = self.extra.suite.term.shows(&target);
+        self.prepare_terminal();
+        if !shown {
             return Task::none();
         }
         match act {
@@ -809,13 +916,14 @@ impl App {
             Act::TermNew => {
                 let n = self.extra.suite.term.tabs.len() + 1;
                 if n <= 6 {
-                    self.extra.suite.term.tabs.push(TermTab {
-                        title: format!("Terminal {n}"),
-                        buffer: String::new(),
-                        grid: VtGrid::new(96, 26),
-                        running: false,
-                    });
+                    self.extra.suite.term.tabs.push(TermTab::new(n));
                     self.extra.suite.term.active = n - 1;
+                }
+            }
+            Act::TermStop => {
+                let term = &mut self.extra.suite.term;
+                if let Some(t) = term.tabs.get_mut(term.active) {
+                    t.stop = None
                 }
             }
             Act::TermTmux(on) => self.extra.suite.term.use_tmux = on,
@@ -852,6 +960,10 @@ impl App {
                     return Task::none();
                 }
                 let idx = self.extra.suite.term.active;
+                let tab = self.extra.suite.term.tabs.get(idx);
+                if tab.is_none_or(|t| t.running) {
+                    return Task::none();
+                }
                 self.extra.suite.term.input.clear();
                 if let Some(t) = self.extra.suite.term.tabs.get_mut(idx) {
                     t.running = true;
@@ -869,10 +981,14 @@ impl App {
                     );
                 }
                 let line_local = line.clone();
-                return self.suite_bridge(
+                let (goes_on, stop) = std::sync::mpsc::channel();
+                self.extra.suite.term.tabs[idx].stop = Some(goes_on);
+                return self.suite_check(
+                    self.current(),
                     json!({"op":"verify","command":line}),
+                    stop,
                     |v| Ok(v["output"].as_str().unwrap_or_default().to_owned()),
-                    move |dir| {
+                    move |dir, stop| {
                         #[cfg(unix)]
                         {
                             if huddlemux_core::pty::available() {
@@ -886,38 +1002,18 @@ impl App {
                                 );
                             }
                         }
-                        let plan =
-                            huddlemux_core::jobs::Plan::new(&dir, &format!("!{line_local}"))?;
-                        let mut cmd = plan.command();
-                        let out = cmd.output().map_err(|e| e.to_string())?;
-                        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-                        s.push_str(&String::from_utf8_lossy(&out.stderr));
-                        Ok(s)
+                        use huddlemux_core::jobs::wait::{self, Cut};
+                        match wait::run(&dir, &line_local, Some(&stop), wait::LONGEST) {
+                            Ok(end) => Ok(end.text),
+                            Err(Cut::Stopped) => Err("Durduruldu.".into()),
+                            Err(Cut::Late) => {
+                                Err("Komut 15 dakikada bitmedi ve durduruldu.".into())
+                            }
+                            Err(Cut::Failed(why)) => Err(why),
+                        }
                     },
                     move |res| Act::TermDone(target.clone(), idx, res).into(),
                 );
-            }
-            Act::TermDone(origin, idx, res) if origin == target => {
-                let tmux_mode = self.extra.suite.term.use_tmux;
-                if let Some(t) = self.extra.suite.term.tabs.get_mut(idx) {
-                    t.running = false;
-                    match res {
-                        Ok(out) => {
-                            if tmux_mode {
-                                t.grid.clear();
-                            }
-                            t.grid.feed(&out);
-                            if !out.ends_with('\n') {
-                                t.grid.feed("\r\n");
-                            }
-                            t.buffer = t.grid.render_ansi();
-                        }
-                        Err(e) => {
-                            t.grid.feed(&format!("\x1b[31m{e}\x1b[0m\r\n"));
-                            t.buffer = t.grid.render_ansi();
-                        }
-                    }
-                }
             }
             _ => {}
         }
@@ -942,7 +1038,7 @@ impl App {
         let text = active.map_or("", |t| t.buffer.as_str());
         let spans = ansi_spans(
             if text.is_empty() {
-                "Gömülü PTY terminal hazır. Komut yazıp Enter'a bas (yerel ve SSH)."
+                "Komut yazıp Enter'a bas. Çıktı, komut bitince görünür. Yazı bekleyen programlar için Kalıcı tmux'u aç."
             } else {
                 text
             },
@@ -970,14 +1066,21 @@ impl App {
             )
             .on_input(|s| Act::TermInput(s).into())
             .on_submit(Act::TermRun.into()),
-            press("Çalıştır", Look::Primary, Some(Act::TermRun.into()))
+            match active {
+                Some(t) if t.running && t.stop.is_some() =>
+                    press("Durdur", Look::Danger, Some(Act::TermStop.into())),
+                _ => {
+                    let free = active.is_some_and(|t| !t.running);
+                    press("Çalıştır", Look::Primary, free.then(|| Act::TermRun.into()))
+                }
+            }
         ]
         .spacing(8)
         .align_y(Center);
         self.dialog(
             Dialog {
                 sign: glyph("shell", c.fg, 18.),
-                title: "Gömülü terminal (PTY)".into(),
+                title: "Proje terminali".into(),
                 body: column![
                     row![
                         segmented(tabs, c),
@@ -1033,6 +1136,12 @@ impl App {
     }
 
     // --- #7 SSH Port Tunnels ---
+    /// The connection to this computer was closed by the user, and its tunnels go with it.
+    pub(crate) fn close_tunnels(&self, computer: &str) {
+        if let Ok(mut list) = self.extra.suite.tunnels.lock() {
+            list.retain(|t| t.of != computer)
+        }
+    }
     pub(super) fn detected_ports(&self) -> Vec<u16> {
         let mut ports = Vec::new();
         for d in self.current().docs.iter().rev().take(12) {
@@ -1056,20 +1165,44 @@ impl App {
                     ));
                 };
                 let p = link.profile.clone();
-                match Tunnel::open(p.name.clone(), &p.user, &p.host, &p.port, local_p, remote_p) {
-                    Ok(t) => {
-                        let url = t.url();
-                        if let Ok(mut list) = self.extra.suite.tunnels.lock() {
-                            list.push(t);
-                        }
-                        return Task::batch([
-                            self.toast(Toast::new(format!("Tünel açıldı: {url}"))),
-                            self.update(Msg::OpenLink(url)),
-                        ]);
-                    }
-                    Err(e) => return self.toast(Toast::error(e)),
+                let tunnels = self.extra.suite.tunnels.clone();
+                let pipe = std::sync::Arc::downgrade(&link.pipe);
+                // The same one again only shows its page.
+                let known = tunnels.lock().ok().and_then(|mut list| {
+                    let same = |t: &&mut Tunnel| {
+                        (&t.of, t.local_port, t.remote_port) == (&p.id(), local_p, remote_p)
+                    };
+                    let known = list.iter_mut().find(same)?;
+                    known.alive().then(|| known.url())
+                });
+                if let Some(url) = known {
+                    return self.update(Msg::OpenLink(url));
                 }
+                let opens = move || {
+                    let cmd = p.tunnel(local_p, remote_p)?;
+                    let tunnel = Tunnel::open(p.id(), p.name.clone(), cmd, local_p, remote_p)?;
+                    let url = tunnel.url();
+                    let mut list = tunnels.lock().map_err(|e| e.to_string())?;
+                    // The user may have disconnected while it was opening.
+                    if pipe.upgrade().is_none_or(|p| p.closed()) {
+                        return Err(super::place::CLOSED.into());
+                    }
+                    list.retain_mut(Tunnel::alive);
+                    list.push(tunnel);
+                    Ok(url)
+                };
+                return Task::batch([
+                    self.toast(Toast::new("Tünel açılıyor…")),
+                    crate::app::blocking(opens, |res| Act::TunnelOpened(res).into()),
+                ]);
             }
+            Act::TunnelOpened(Ok(url)) => {
+                return Task::batch([
+                    self.toast(Toast::new(format!("Tünel açıldı: {url}"))),
+                    self.update(Msg::OpenLink(url)),
+                ]);
+            }
+            Act::TunnelOpened(Err(e)) => return self.toast(Toast::error(e)),
             Act::TunnelClose(i) => {
                 if let Ok(mut list) = self.extra.suite.tunnels.lock()
                     && i < list.len()
@@ -1290,8 +1423,61 @@ mod tests {
         a.tab().chat.cwd = "/first/example".into();
         a.prepare_terminal();
         assert_eq!(a.extra.suite.term.input, "ilk komut");
+        assert!(a.extra.suite.term.tabs[0].buffer.contains("önceki çıktı"));
         assert_eq!(first, a.tmux_session(0));
         assert!(first.len() <= 40);
+    }
+
+    #[test]
+    fn terminals_stay_when_only_the_connection_is_a_new_one() {
+        let mut a = App::new().0;
+        a.tab().chat.cwd = "/first/example".into();
+        a.prepare_terminal();
+        let _ = a.term_act(Act::TermInput("taslak".into()));
+        let here = a.automation_project(a.current());
+        let (goes_on, _stop) = std::sync::mpsc::channel();
+        let term = &mut a.extra.suite.term;
+        term.tabs[0].grid.feed("eski çıktı");
+        term.tabs[0].buffer = "eski çıktı".into();
+        (term.tabs[0].running, term.tabs[0].stop) = (true, Some(goes_on));
+        for line in [Some(1), None, Some(2)] {
+            term.turn_to(here.on_line(line));
+            assert_eq!(
+                (term.input.as_str(), term.tabs[0].running),
+                ("taslak", true)
+            );
+            assert!(term.tabs[0].buffer.contains("eski çıktı") && term.parked.is_empty());
+        }
+        // What the old connection still had to say.
+        term.ended(&here.on_line(Some(1)), 0, Err("koptu".into()));
+        assert!(!term.tabs[0].running && term.tabs[0].buffer.contains("koptu"));
+    }
+
+    #[test]
+    fn a_command_goes_on_while_another_project_is_in_view() {
+        let mut a = App::new().0;
+        a.tab().chat.cwd = "/first/example".into();
+        a.prepare_terminal();
+        let _ = a.term_act(Act::TermNew);
+        let (goes_on, stop) = std::sync::mpsc::channel();
+        let t = &mut a.extra.suite.term.tabs[1];
+        (t.running, t.stop) = (true, Some(goes_on));
+        let old = a.automation_project(a.current());
+        let ends = || stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected);
+        // It is looked at with the first key press, or when its page opens.
+        a.tab().chat.cwd = "/second/example".into();
+        let _ = a.term_act(Act::TermInput("başka".into()));
+        assert_eq!(a.extra.suite.term.tabs.len(), 1);
+        assert!(!ends());
+        a.tab().chat.cwd = "/first/example".into();
+        a.prepare_terminal();
+        let term = &a.extra.suite.term;
+        assert!(term.active == 1 && term.tabs[1].running && !ends());
+        // Its end comes before anybody has looked at the terminals of the other project.
+        a.tab().chat.cwd = "/second/example".into();
+        let _ = a.term_act(Act::TermDone(old, 1, Ok("bitti".into())));
+        let t = &a.extra.suite.term.tabs[1];
+        assert!(!t.running && t.buffer.contains("bitti") && ends());
     }
 
     #[test]

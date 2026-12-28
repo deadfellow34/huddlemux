@@ -91,7 +91,7 @@ try {
     if (-not $DesktopOnly) {
         $phase = 'CLI surumu'
         $version = & $cli --version
-        if ($LASTEXITCODE -ne 0 -or "$version".Trim().Split('+')[0] -ne 'huddlemux 0.23.1') { throw 'VERIFY' }
+        if ($LASTEXITCODE -ne 0 -or "$version".Trim().Split('+')[0] -ne 'huddlemux 0.23.2') { throw 'VERIFY' }
         $phase = 'Kullanici PATH'
         $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         $opt = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
@@ -119,9 +119,28 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, S
     if (-not $CliOnly) {
         Remove-Item -LiteralPath (Join-Path $programs 'Ortak Desktop\ortak-desktop.exe') -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Ortak Desktop.lnk') -Force -ErrorAction SilentlyContinue
+        # The entries of the earlier name would start a program that is gone.
+        try {
+            foreach ($menu in @('Software\Classes\Directory\shell\Ortak','Software\Classes\Directory\Background\shell\Ortak')) {
+                Remove-Item -LiteralPath "HKCU:\$menu" -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            $said = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+            $names = (Get-Item -LiteralPath $run -ErrorAction SilentlyContinue).Property
+            if ($names -contains 'Ortak') {
+                if ($names -notcontains 'Huddlemux') {
+                    # The user can have switched it off in the task manager. It stays off.
+                    $state = (Get-ItemProperty -LiteralPath $said -ErrorAction SilentlyContinue).Ortak
+                    if ($state -is [byte[]]) { Set-ItemProperty -LiteralPath $said -Name 'Huddlemux' -Value $state -Type Binary }
+                    Set-ItemProperty -LiteralPath $run -Name 'Huddlemux' -Value "`"$desktop`" --startup"
+                }
+                Remove-ItemProperty -LiteralPath $run -Name 'Ortak' -ErrorAction SilentlyContinue
+                Remove-ItemProperty -LiteralPath $said -Name 'Ortak' -ErrorAction SilentlyContinue
+            }
+        } catch { Write-Warning 'Windows baslangic tercihi tasinamadi.' }
     }
     $code = 0
-    Write-Host "Huddlemux 0.23.1 kuruldu. $programs"
+    Write-Host "Huddlemux 0.23.2 kuruldu. $programs"
     Write-HuddlemuxResult 'Kurulum tamamlandi. Kod 0'
 } catch {
     $reason = switch ($_.Exception.Message) {

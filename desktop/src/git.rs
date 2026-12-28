@@ -411,10 +411,14 @@ impl App {
     pub(crate) fn leave_git(&mut self) -> Task<Msg> {
         let t = self.current();
         if let Some((key, _)) = t.approval.as_ref().filter(|_| t.pending.is_empty()) {
-            return self.update(Msg::Decide(t.id, *key, false));
+            return match self.mild {
+                true => Task::none(),
+                false => self.update(Msg::Decide(t.id, *key, false)),
+            };
         }
         match self.git_leaves() {
             Some(call) => self.git(call),
+            None if self.mild => Task::none(),
             None => self.activate(),
         }
     }

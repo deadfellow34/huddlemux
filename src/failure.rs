@@ -14,6 +14,7 @@ pub enum Kind {
     Refused,
     /// Nothing was heard for too long, and Ortak gave up.
     Silent,
+    Timeout,
     /// The program of the assistant ended before its answer did.
     Closed,
     /// What came was not in the language of the protocol.
@@ -27,6 +28,16 @@ pub struct Failure {
     pub retry_after: Option<u64>,
     /// The number the provider gave its error. Its words stay out.
     pub number: Option<i64>,
+}
+/// "You've hit your weekly limit", "5-hour limit reached" and the like. A server that is
+/// busy speaks of limits too, but says "rate limit" or "not your usage limit".
+pub fn says_full(words: &str) -> bool {
+    let words = words.to_lowercase();
+    let own = words
+        .split_once("hit your ")
+        .is_some_and(|(_, rest)| rest.contains("limit"));
+    let reached = words.contains("limit reached") && !words.contains("rate limit");
+    own || reached || words.contains("out of extra usage")
 }
 impl Failure {
     pub fn of(kind: Kind) -> Self {
@@ -46,6 +57,7 @@ impl Failure {
                 Interrupted => "interrupted",
                 Refused => "refused",
                 Silent => "no_sign",
+                Timeout => "connection_timeout",
                 Closed => "program_closed",
                 Garbled => "bad_reply",
                 Unknown => "request_failed",
@@ -66,6 +78,7 @@ impl Failure {
             Interrupted,
             Refused,
             Silent,
+            Timeout,
             Closed,
             Garbled,
         ]
@@ -76,10 +89,15 @@ impl Failure {
     }
     /// What the own words of Ortak say about the end of a turn. None for all other words:
     /// they can hold text of a provider.
+    /// The assistant was never asked: it is not there, or nobody is logged in.
+    pub fn unasked(&self) -> bool {
+        matches!(self.kind, Kind::Missing | Kind::Login)
+    }
     pub fn told(why: &str) -> Option<Self> {
         use crate::{acp, patience, subscription};
         let kind = match why {
             patience::SILENT => Kind::Silent,
+            acp::TIMEOUT | subscription::TIMEOUT => Kind::Timeout,
             acp::EOF | subscription::CLOSED | subscription::ENDED => Kind::Closed,
             acp::BAD => Kind::Garbled,
             _ => return None,
@@ -133,6 +151,9 @@ impl Failure {
         }
         if failure.kind == Unknown {
             failure = Self::of(match v["code"].number::<i32>() {
+                Some(-32603) if v["message"].text() == "workspace routing discovery timed out" => {
+                    Timeout
+                }
                 Some(-32000 | 401) => Login,
                 Some(429) => Limit,
                 Some(403) => Refused,
@@ -158,6 +179,7 @@ impl Failure {
             Interrupted => "Bağlantı kesildi. Şu ana kadarki yanıt korundu.",
             Refused => "Asistan isteği reddetti.",
             Silent => "Asistandan uzun süre ses çıkmadı, Huddlemux beklemeyi bıraktı.",
+            Timeout => "Asistan bağlantısı zaman aşımına uğradı.",
             Closed => "Asistanın programı yanıtı bitirmeden kapandı.",
             Garbled => "Asistanın programından anlaşılmayan bir yanıt geldi.",
             Unknown => "Yanıt alınamadı. Tekrar göndermeden önce durumu kontrol et.",
@@ -195,6 +217,24 @@ mod tests {
             let f = Failure::provider(&crate::json::parse(raw.as_bytes()).unwrap());
             assert_eq!(f.kind, kind);
             assert!(!format!("{f:?}").contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn setup_timeouts_survive_ssh_without_exposing_provider_text() {
+        let raw = crate::json::parse(br#"{"code":-32603,"message":"workspace routing discovery timed out","data":{"detail":"SECRET"}}"#).unwrap();
+        let failure = Failure::provider(&raw);
+        assert_eq!(failure.code, "connection_timeout");
+        assert_eq!(failure.number, Some(-32603));
+        assert!(!failure.message().contains("SECRET"));
+        for timeout in [
+            "Zaman aşımı. Programı ve bağlantıyı denetle.",
+            "Abonelik bağlantısı zaman aşımına uğradı.",
+        ] {
+            assert_eq!(
+                Failure::told(timeout).unwrap().kind,
+                Failure::from_code("connection_timeout").kind
+            );
         }
     }
 }

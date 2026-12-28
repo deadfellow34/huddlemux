@@ -50,6 +50,8 @@ const ANEW: u32 = WM_APP + 1;
 /// The icon beside the clock was used. The second one comes from `hear`.
 const USED: u32 = WM_APP + 2;
 const HEARD: u32 = WM_APP + 3;
+/// Setup wants the program to end.
+const LEAVE: u32 = WM_APP + 4;
 const AGAIN: usize = 1;
 const RETRY: usize = 2;
 /// The only key, among those of this window.
@@ -91,6 +93,14 @@ fn post(window: isize, message: u32) {
     // SAFETY: a window that is gone is an error, which changes nothing.
     let _ = unsafe { PostMessageW(window, message, WPARAM(0), LPARAM(0)) };
 }
+/// What setup asks before it replaces the program, and the answer of a version that hears it.
+/// The same names stand in `desktop/installer/src/install/processes.rs`.
+fn quits() -> u32 {
+    static NUMBER: OnceLock<u32> = OnceLock::new();
+    // SAFETY: only a text goes in.
+    *NUMBER.get_or_init(|| unsafe { RegisterWindowMessageW(w!("HuddlemuxQuit")) })
+}
+const KNOWN: isize = 0x4855;
 /// Windows sends this to all windows when the task bar has started.
 fn created() -> u32 {
     static NUMBER: OnceLock<u32> = OnceLock::new();
@@ -119,6 +129,7 @@ fn run(orders: &Receiver<Order>, place: &OnceLock<isize>, tells: &dyn Fn(Event))
         match message.message {
             WAKE => desk.work(orders),
             ANEW => desk.anew(),
+            LEAVE => tells(Event::Quit),
             WM_TIMER if message.wParam.0 == AGAIN => desk.again(),
             WM_TIMER if message.wParam.0 == RETRY => desk.retry(),
             WM_HOTKEY => desk.summon(),
@@ -178,6 +189,10 @@ unsafe extern "system" fn hear(window: HWND, message: u32, wide: WPARAM, long: L
     if message == WM_CLOSE {
         // Only the window that the user sees can be closed.
         return LRESULT(0);
+    }
+    if message == quits() && message != 0 {
+        post(window.0 as isize, LEAVE);
+        return LRESULT(KNOWN);
     }
     if message == created() && message != 0 {
         post(window.0 as isize, ANEW)

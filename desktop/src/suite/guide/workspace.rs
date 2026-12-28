@@ -221,7 +221,9 @@ impl App {
                         .is_some_and(|k| k.0 == s.project && k.1 == s.screen)
                 })
             {
-                self.standard_workspace(Layout::Code);
+                // At the start it is the one that the user has chosen, saved for no project.
+                let chosen = self.prefs.layout.filter(|_| previous.is_none());
+                self.standard_workspace(chosen.unwrap_or(Layout::Code));
             }
             return;
         };

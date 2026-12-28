@@ -156,12 +156,11 @@ fn the_card_says_how_much_the_assistant_will_know() {
         "Kopyadaki ilk mesajına bu sohbetten 2 alıntı eklenir."
     ));
     let _ = a.update(Msg::Escape);
-    a.tab()
-        .add_doc(Doc::new(true, "password: a ile bağlan".into()));
+    a.tab().add_doc(Doc::new(true, "password=PRIVATE".into()));
     ask(&mut a, false);
     assert!(sees(
         &a,
-        "2 alıntı eklenir. 1 mesaj parola, anahtar veya adres içerebilir, alınmaz."
+        "2 alıntı eklenir. 1 mesaj yalnızca gizli bilgi içeriyor, alınmaz."
     ));
     // The chat of the list is still being read when its card opens.
     let _ = a.update(Msg::Escape);
@@ -178,15 +177,12 @@ fn the_card_says_how_much_the_assistant_will_know() {
     let t = a.tab();
     t.docs.clear();
     t.heights.clear();
-    t.add_doc(Doc::new(
-        true,
-        "https://ornek.invalid sorununu düzelt".into(),
-    ));
-    t.add_doc(Doc::new(false, "https://ornek.invalid düzeldi".into()));
+    t.add_doc(Doc::new(true, "API_KEY=PRIVATE".into()));
+    t.add_doc(Doc::new(false, "password=PRIVATE".into()));
     ask(&mut a, false);
     assert!(sees(
         &a,
-        "Bu sohbetten alıntı da eklenemiyor, kopyada boş bir sohbet açılır. 2 mesaj parola"
+        "Bu sohbetten alıntı da eklenemiyor, kopyada boş bir sohbet açılır. 2 mesaj yalnızca"
     ));
     go(&mut a);
     assert!(a.current().carry.is_none() && a.current().docs.is_empty());

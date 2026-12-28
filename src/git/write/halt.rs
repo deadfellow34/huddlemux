@@ -13,6 +13,8 @@ const OVER: &str = "Yarım kalan işlem bu arada bitti ya da değişti. Listeyi 
 pub(super) struct Files {
     pub torn: Vec<String>,
     pub staged: Vec<String>,
+    /// Changed, and nobody has staged it.
+    pub loose: Vec<String>,
 }
 pub(super) fn files(place: &Place) -> Result<Files> {
     let mut found = Files::default();
@@ -22,6 +24,8 @@ pub(super) fn files(place: &Place) -> Result<Files> {
             found.torn.push(name)
         } else if row.change.staged {
             found.staged.push(name)
+        } else {
+            found.loose.push(name)
         }
         Take::Skip
     })?
@@ -97,6 +101,14 @@ impl Finish {
         }
         if operation == Operation::Rebase && asks(&place) {
             return Err("Bu rebase kalan adımlarda commit mesajı yazmanı istiyor. Terminalde git rebase --continue ile sürdür.".into());
+        }
+        // `git am` leaves nothing staged also when the patch did not fit at all. Going on would
+        // drop it, and say that it is applied.
+        if operation == Operation::Am && files.staged.is_empty() {
+            return Err(match files.loose.is_empty() {
+                true => "Yama bu dosyalara uygulanamadı. İptal et ya da yalnızca bu yamayı atlamak için terminalde git am --skip çalıştır.".into(),
+                false => format!("Önce yamanın değişikliklerini commit’e hazırla: {}.", names(&files.loose)),
+            });
         }
         Ok(Self {
             // A merge is a commit of its own also without any change.
@@ -195,7 +207,14 @@ impl GiveUp {
     }
     /// The files whose present content goes away.
     pub fn files(&self) -> impl Iterator<Item = &str> {
+        // Only a rebase also takes what is not staged. The others keep it, or stop before it.
+        let loose = &self.files.loose[..];
+        let loose = match self.operation {
+            Operation::Rebase => loose,
+            _ => &[],
+        };
         let all = self.files.torn.iter().chain(&self.files.staged);
+        let all = all.chain(loose);
         all.map(String::as_str)
     }
     pub fn run(self, report: &mut dyn FnMut(Step), cancel: &AtomicBool) -> Outcome {

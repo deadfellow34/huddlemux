@@ -150,6 +150,10 @@ pub(super) fn answer(
                 refusal::CLAUDE_QUESTION
             })
         }
+        (Ok(_), Some(_)) if pipe.refuses(&event["request"]["input"]) => {
+            response = deny(refusal::RULE, &Answer::Deny);
+            end = End::Refused(refusal::RULE)
+        }
         (Ok(ask), Some(out)) => {
             let answer = pipe.ask(out, &ask, &|line| over(event, line));
             let edits = || rules::offer(&event["request"]).is_some_and(|offer| offer.edits);

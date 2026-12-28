@@ -1,10 +1,10 @@
 //! #6 Secret & PII Guard: local zero-token scanner for API keys, private keys,
 //! tokens, and sensitive endpoints before messages or Git commits leave the machine.
-use crate::{model::clean, system};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use crate::model::clean;
+
+mod mask;
+pub use mask::{MARK, mask};
+pub(crate) use mask::{agreed, boundary};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
@@ -41,8 +41,7 @@ pub fn scan(text: &str) -> Vec<Finding> {
             let ku = k.trim().to_ascii_uppercase();
             let val = v.trim().trim_matches(|c| matches!(c, '"' | '\''));
             if val.len() >= 14
-                && val != "<REDACTED>"
-                && !val.starts_with('$')
+                && !settled(val)
                 && (ku.ends_with("_API_KEY")
                     || ku.ends_with("_SECRET")
                     || ku.ends_with("_TOKEN")
@@ -92,8 +91,7 @@ pub fn redact(text: &str) -> String {
             let ku = k.trim().to_ascii_uppercase();
             let val = v.trim().trim_matches(|c| matches!(c, '"' | '\''));
             if val.len() >= 14
-                && val != "<REDACTED>"
-                && !val.starts_with('$')
+                && !settled(val)
                 && (ku.ends_with("_API_KEY")
                     || ku.ends_with("_SECRET")
                     || ku.ends_with("_TOKEN")
@@ -108,28 +106,9 @@ pub fn redact(text: &str) -> String {
     lines.join("\n")
 }
 
-/// Scans staged Git diff in `dir` for accidental secret leaks before commit/push.
-pub fn scan_staged(dir: &Path) -> Vec<Finding> {
-    let mut cmd = Command::new("git");
-    system::background(&mut cmd)
-        .current_dir(dir)
-        .args(["diff", "--cached", "--unified=0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(out) = cmd.output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let added: String = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-        .map(|l| &l[1..])
-        .collect::<Vec<_>>()
-        .join("\n");
-    scan(&added)
+/// Whether the value behind a name is hidden already, or only the name of a variable.
+fn settled(value: &str) -> bool {
+    value == "<REDACTED>" || value.starts_with('$') || mask::hidden(value)
 }
 
 fn classify_token(t: &str) -> Option<&'static str> {

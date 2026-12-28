@@ -135,7 +135,16 @@ struct Codex {
     fallback_title: String,
     meta: bool,
     own_from: u64,
+    /// When a chat began with the history of another one and no number tells where its own
+    /// rows start. The copies are written all at once.
+    forked: Option<i64>,
+    /// The next cumulative counter is the first one of its own.
+    afresh: bool,
+    /// The log has a record of its own for each response. Then no counter is needed.
+    modern: bool,
 }
+/// Seconds in which the rows of another chat are copied into a new one.
+const COPIED: i64 = 2;
 
 /// The first session header establishes the same accounting owner in the
 /// full usage index and the incrementally read chat ledger.
@@ -187,6 +196,9 @@ impl Codex {
                     self.own_from = p["subagent_history_start_ordinal"].number().unwrap_or(0);
                     log.parent = Some(parent.to_owned());
                 }
+                if self.own_from == 0 && !p["forked_from_id"].text().is_empty() {
+                    self.forked = Some(at)
+                }
                 update_model(log, p["model"].text());
             }
             "turn_context" => {
@@ -196,12 +208,19 @@ impl Codex {
                 update_model(log, p["model"].text());
             }
             "token_usage_record" => {
+                self.modern = true;
                 let owner = p["thread_id"].text();
                 if !owner.is_empty() && owner != log.id {
                     return;
                 }
                 if let Some(tokens) = Tokens::read(&p["usage"], Provider::Codex) {
                     update_model(log, p["model"].text());
+                    if log.calls.is_empty() {
+                        // An older Codex wrote what stands before it, without such records. The
+                        // counter can also come before the record of the same response.
+                        self.legacy.pop_if(|call| call.tokens == tokens);
+                        log.calls.append(&mut self.legacy)
+                    }
                     log.calls.push(Call {
                         at,
                         model: log.model.clone(),
@@ -211,26 +230,37 @@ impl Codex {
                 }
             }
             "event_msg" if kind == "token_count" => {
+                let info = &p["info"];
+                if self.forked.is_some_and(|began| at <= began + COPIED) {
+                    self.afresh = true;
+                    return;
+                }
                 if let Some(q) = Quota::codex(&p["rate_limits"], at)
                     && log.quota.as_ref().is_none_or(|old| old.rank() <= q.rank())
                 {
                     log.quota = Some(q);
                     log.positions[3] = pos;
                 }
-                if !log.calls.is_empty() {
+                if self.modern {
                     return;
                 }
-                let info = &p["info"];
+                let last = Tokens::read(&info["last_token_usage"], Provider::Codex);
                 let tokens = if let Some(total) =
                     Tokens::read(&info["total_token_usage"], Provider::Codex)
                 {
+                    if std::mem::take(&mut self.afresh)
+                        && let Some(last) = last
+                    {
+                        // The counter can go on from that of the other chat.
+                        self.previous = total.delta(last)
+                    }
                     if total.total <= self.previous.total {
                         return;
                     }
                     let delta = total.delta(self.previous);
                     self.previous = total;
                     delta
-                } else if let Some(t) = Tokens::read(&info["last_token_usage"], Provider::Codex) {
+                } else if let Some(t) = last {
                     t
                 } else {
                     return;
@@ -337,6 +367,7 @@ pub(crate) fn antigravity_call(row: &Value<'_>, at: i64, default_model: &str) ->
             read,
             write: 0,
             total,
+            hour: 0,
         },
     })
 }

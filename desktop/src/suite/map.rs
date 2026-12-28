@@ -54,7 +54,7 @@ pub enum Action {
     Line(usize),
     Back,
     Visit(usize),
-    Indexed(u64, Result<Vec<SymbolHit>, String>),
+    Indexed(u64, Result<symbols::Found, String>),
     Read(u64, Result<String, String>),
 }
 fn msg(a: Action) -> Msg {
@@ -180,8 +180,11 @@ impl App {
             Action::Indexed(rev, res) if rev == s.revision => {
                 s.busy = false;
                 match res {
-                    Ok(hits) => {
-                        for hit in hits {
+                    Ok(found) => {
+                        if found.cut {
+                            s.error = "Proje çok büyük, haritada bir kısmı var.".into()
+                        }
+                        for hit in found.hits {
                             s.index.entry(hit.path.clone()).or_default().push(hit);
                         }
                         for list in s.index.values_mut() {

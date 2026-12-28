@@ -46,6 +46,11 @@ pub(in crate::ssh) fn app(follows: bool) -> (App, Host) {
     let peer = host.clone();
     let link = a.ssh.links.values_mut().next().unwrap();
     link.pipe = Pipe::to(move |v| {
+        // What a long chat began with is looked for at any time (goal.rs). That is not one
+        // of the questions that a test has an answer for.
+        if v["op"] == "read" && v["before"].as_str().is_some_and(near_the_start) {
+            return Ok(page(&[], 0));
+        }
         let mut both = peer.0.lock().unwrap();
         both.0.push(v.clone());
         match both.1.is_empty() {
@@ -72,6 +77,10 @@ pub(in crate::ssh) fn app(follows: bool) -> (App, Host) {
     settle(&mut a, read);
     assert_eq!(host.asked()[0]["follow"], true);
     (a, host)
+}
+fn near_the_start(place: &str) -> bool {
+    let rooms = huddlemux_core::archive::goal::ROOMS;
+    rooms.iter().any(|room| place == format!("{room}.0"))
 }
 /// Runs what was asked until its answer was taken.
 pub(in crate::ssh) fn settle(a: &mut App, task: Task<Msg>) {

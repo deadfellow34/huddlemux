@@ -123,5 +123,6 @@ pub(crate) fn sample_report(now: i64, days: u32) -> Dashboard {
         warning: String::new(),
         cost: total as f64 / 1e6 * 1.15,
         unpriced: vec!["gemini-4-pro".into()],
+        chats: 0,
     }
 }

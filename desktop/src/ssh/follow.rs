@@ -196,17 +196,18 @@ impl Tab {
     /// turn would make the answer to an open question void.
     pub(super) fn rests(&self) -> bool {
         let Some(s) = &self.ssh else { return false };
-        let turn = self.docs.last().and_then(|d| d.attempt.as_ref());
-        let turn = turn.filter(|_| s.follow.behind);
+        let turns = self.own_chain().filter(|_| s.follow.behind);
         let over = |a: &crate::turn::Attempt| {
             let settled = a.end.is_none_or(|at| at.elapsed() >= SETTLED);
             settled && !a.agents.iter().any(|a| a.status.live())
         };
-        let idle = !self.busy && !self.loading && !s.polling && !s.working && !s.lost;
+        // The host tells what goes on beside the chat, and its log would tell that again.
+        let beside = s.beside != own::Beside::Nothing;
+        let idle = !self.busy && !self.loading && !s.polling && !s.working && !s.lost && !beside;
         idle && self.approval.is_none()
             && s.key != 0
             && s.terminal.is_empty()
-            && turn.is_none_or(|a| over(a))
+            && turns.into_iter().all(over)
     }
 }
 
@@ -262,8 +263,9 @@ impl App {
         let space = s.space.clone();
         s.follow.waits = false;
         match answer {
-            Ok(v) if v["pending"] == true => {
-                // Log file is not on disk yet; keep `behind` intact and retry slowly.
+            // The log is not on the disk yet, or something still works there that is told
+            // apart from it: `behind` stays, and it is asked again after a while.
+            Ok(v) if v["pending"] == true || v["beside"].is_string() => {
                 s.follow.calm = CALM;
                 s.follow.misses = 0;
             }

@@ -35,6 +35,8 @@ pub(crate) struct Delivery {
     // Remember what was actually requested, independently of the switch
     // for the next message and any later steering receipt.
     persistent_run: bool,
+    /// The host has turned the last message down.
+    pub(crate) refused: bool,
     pub(super) recover: Option<crate::worker::Message>,
     // The host has reserved the head. Keep the exact row and its local files
     // independently of the transcript, which can be replaced on reconnect.
@@ -210,6 +212,7 @@ impl Delivery {
         self.stage = SENDING;
         self.outcome = None;
         self.reading = false;
+        self.refused = false;
         self.retries = 0;
         self.next = None;
         Ok(())

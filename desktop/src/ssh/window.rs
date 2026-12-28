@@ -436,6 +436,19 @@ mod tests {
         drop(other);
         assert_eq!((free(new), free(office())), (Some(SILENT), None));
     }
+    #[test]
+    fn a_field_that_lets_go_of_the_caret_does_not_end_the_connecting() {
+        let home = Home::new("escape");
+        let (mut a, _) = App::new();
+        let own = enter(&home.0, office(), false, LOOK).ok().unwrap();
+        let _ = a.ssh_enter(own);
+        let tries = a.ssh.generation;
+        assert!(a.arriving());
+        let _ = a.update(Msg::Mild(Box::new(Msg::Escape)));
+        assert_eq!(a.ssh.generation, tries);
+        let _ = a.update(Msg::Escape);
+        assert_ne!(a.ssh.generation, tries);
+    }
     /// It still shows what was written there, and it comes along when it is called.
     #[test]
     fn a_window_from_before_a_correction_is_called_and_no_second_one_opens() {

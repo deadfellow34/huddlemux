@@ -132,10 +132,25 @@ fn an_older_ortak_is_updated_from_its_projects() {
         a.ssh_hello();
         a.ssh.testing = false;
         a.ssh.hello["version"] = json!(version);
+        a.ssh.hello["features"] = json!(features());
         let texts = w.texts(&a);
         assert!(has(&texts, "Hangi projede"), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "Güncelle"), "{version}");
     }
+    // A build from before this one can have the same number.
+    let rest: Vec<_> = features().into_iter().skip(1).collect();
+    a.ssh.hello["version"] = json!(ours());
+    a.ssh.hello["features"] = json!(rest);
+    let texts = w.texts(&a);
+    assert!(has(&texts, "daha eski bir derlemesi var"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Güncelle"));
+    // A computer with another system does not know everything, and is none.
+    let rest: Vec<_> = features()
+        .into_iter()
+        .filter(|f| *f != PERSISTENT)
+        .collect();
+    a.ssh.hello["features"] = json!(rest);
+    assert!(!w.texts(&a).iter().any(|t| t == "Güncelle"));
     // One that cannot talk to this window at all.
     a.ssh.abort();
     a.ssh_trying();

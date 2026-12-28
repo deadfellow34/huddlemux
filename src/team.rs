@@ -174,16 +174,19 @@ fn git_summary_line(dir: &Path, branch: &str, count: usize) -> String {
 }
 
 // Read the newest comments in chronological order. A single query also resolves
-// the account, Issue number and visibility shown in the confirmation.
+// the account, Issue number and visibility shown in the confirmation. The search of GitHub
+// learns about an Issue some time after it was made, so the newest ones are read as well:
+// without them a second message would open a second channel.
 const QUERY: &str = r#"query($owner:String!, $name:String!, $search:String!, $before:String) {
   viewer { login }
-  repository(owner:$owner, name:$name) { nameWithOwner visibility }
-  search(query:$search, type:ISSUE, first:5) {
-    nodes { ... on Issue {
-      number title repository { nameWithOwner }
-      comments(last:40, before:$before) { pageInfo { hasPreviousPage startCursor } nodes { id author { login } body createdAt } }
-    } }
+  repository(owner:$owner, name:$name) { nameWithOwner visibility
+    issues(first:10, states:OPEN, orderBy:{field:CREATED_AT, direction:DESC}) { nodes { ...channel } }
   }
+  search(query:$search, type:ISSUE, first:5) { nodes { ...channel } }
+}
+fragment channel on Issue {
+  number title repository { nameWithOwner }
+  comments(last:40, before:$before) { pageInfo { hasPreviousPage startCursor } nodes { id author { login } body createdAt } }
 }"#;
 fn github_channel(
     dir: &Path,
@@ -231,7 +234,9 @@ fn parse_channel(raw: &str, repo: &str) -> Result<(TeamStatus, Vec<TeamMessage>)
         ..Default::default()
     };
     let mut messages = Vec::new();
-    if let Some(channel) = data["search"]["nodes"].items().iter().find(|i| {
+    let found = data["search"]["nodes"].items().iter();
+    let newest = data["repository"]["issues"]["nodes"].items().iter();
+    if let Some(channel) = found.chain(newest).find(|i| {
         i["title"].text() == CHANNEL_TITLE
             && i["repository"]["nameWithOwner"]
                 .text()

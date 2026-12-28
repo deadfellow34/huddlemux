@@ -144,16 +144,13 @@ impl App {
                         (home.to_string_lossy().into_owned(), None)
                     }
                 };
-                let agy = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
                 self.timed.open = Some(Window::Form(Form {
                     old: None,
                     dir,
                     far,
-                    connection: if own == Connection::Claude || own == agy {
-                        own
-                    } else {
-                        Connection::Codex
-                    },
+                    connection: Some(own)
+                        .filter(|c| file::sends(*c))
+                        .unwrap_or(file::WHOM[0]),
                     text: Content::with_text(t.draft.text().trim_end()),
                     at: "09:00".into(),
                     days: ALL_DAYS,
@@ -396,9 +393,7 @@ impl App {
             ))
             .height(96)
             .on_action(|a| Act::Text(a).into());
-        let agy = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
-        let whom = [Connection::Codex, Connection::Claude, agy];
-        let whom = whom.map(|conn| {
+        let whom = file::WHOM.map(|conn| {
             let msg = Act::To(conn).into();
             (short_name(conn), conn == f.connection, msg)
         });

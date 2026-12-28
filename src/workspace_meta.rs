@@ -217,6 +217,18 @@ impl TagStore {
 
 static SPEAKER: Mutex<Option<Child>> = Mutex::new(None);
 
+/// The voice has not come to its end.
+pub fn is_speaking() -> bool {
+    let Ok(mut speaker) = SPEAKER.lock() else {
+        return false;
+    };
+    let runs = |child: &mut Child| matches!(child.try_wait(), Ok(None));
+    let speaks = speaker.as_mut().is_some_and(runs);
+    if !speaks {
+        *speaker = None
+    }
+    speaks
+}
 pub fn stop_speaking() {
     if let Ok(mut guard) = SPEAKER.lock()
         && let Some(mut child) = guard.take()
@@ -280,6 +292,14 @@ pub fn speak(text: &str) -> Result<(), String> {
 }
 
 // --- #24 Trusted Project Event Hooks ---
+
+/// The user has allowed the hooks of some project.
+pub fn any_hook_trusted() -> bool {
+    let all = system::own()
+        .and_then(|base| fs::read(base.join("trusted-hooks.json")).map_err(|e| e.to_string()));
+    let some = |v: json::Value| !v["trusted"].items().is_empty();
+    all.is_ok_and(|bytes| json::parse(&bytes).is_some_and(some))
+}
 
 pub fn is_hook_trusted(project_key: &str) -> bool {
     let Ok(base) = system::own() else {

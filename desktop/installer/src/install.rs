@@ -24,6 +24,7 @@ const CLI: &[u8] = include_bytes!(env!("HUDDLEMUX_CLI"));
 const GUI: &[u8] = include_bytes!(env!("HUDDLEMUX_DESKTOP"));
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+mod closing;
 mod processes;
 mod selection;
 pub use selection::Mode;

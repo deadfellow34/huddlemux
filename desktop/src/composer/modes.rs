@@ -313,9 +313,14 @@ impl App {
             }
         }
     }
+    /// A chat that begins now takes over a yes to full access that was to be remembered. One
+    /// that goes on keeps its own mode.
     pub(crate) fn apply_bypass_policy(&self, tab: &mut Tab) {
+        if tab.chat.id.is_some() || tab.chat.source.is_some() {
+            return;
+        }
         let remember = match self.prefs.bypass_policy {
-            1 => self.extra.bypass_session,
+            1 => self.extra.bypass_session.contains(&computer_of(tab)),
             2 => self
                 .extra
                 .bypass_projects
@@ -347,16 +352,24 @@ impl App {
                 return Task::none();
             }
             Act::Pick(mode) if !offered(t.chat.connection).contains(&mode) => {}
-            Act::Pick(mode) => t.set_mode(mode),
+            Act::Pick(mode) => {
+                t.set_mode(mode);
+                // Whoever wants to be asked here again takes the yes back.
+                let (computer, project) = (computer_of(t), project_bypass_key(t));
+                self.extra.bypass_session.remove(&computer);
+                self.extra.bypass_projects.remove(&project);
+            }
             Act::Full(yes) => {
                 if std::mem::take(&mut t.rights.asks) && yes {
                     if t.can_upgrade() {
                         t.rights.full_turn = Some(t.turn);
                     }
                     t.set_mode(Mode::Full);
-                    let key = project_bypass_key(t);
+                    let (computer, key) = (computer_of(t), project_bypass_key(t));
                     match self.prefs.bypass_policy {
-                        1 => self.extra.bypass_session = true,
+                        1 => {
+                            self.extra.bypass_session.insert(computer);
+                        }
                         2 => {
                             self.extra.bypass_projects.insert(key);
                         }
@@ -453,6 +466,11 @@ impl Tab {
             self.chat.mode = mode
         }
     }
+}
+/// A yes for this computer is none for another one.
+fn computer_of(t: &Tab) -> String {
+    let space = t.ssh.as_ref().map(|far| &*far.space);
+    space.map_or("", crate::ssh::list::computer_of).to_owned()
 }
 fn project_bypass_key(t: &Tab) -> String {
     match &t.ssh {

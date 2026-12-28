@@ -237,7 +237,7 @@ impl App {
             let words = if let Some(why) = self.ssh.retry_errors.get(&l.profile.id()) {
                 format!("{name} · {why}")
             } else if let Some((n, _)) = self.ssh.auto_retries.get(&l.profile.id()) {
-                format!("{words} · {n}/3")
+                format!("{words} · {}/3", n.min(&3))
             } else {
                 words
             };

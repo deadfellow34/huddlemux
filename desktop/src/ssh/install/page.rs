@@ -8,6 +8,7 @@ use crate::{
     theme::Ink,
     view::{El, glyph, small},
 };
+use huddlemux_core::remote::bridge::{PERSISTENT, features};
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -110,14 +111,22 @@ impl Install {
             Some(_) => String::new(),
         }
     }
-    /// Whether an Ortak of this version can be brought up to date from here.
-    pub(in crate::ssh) fn updates(&self, version: &str) -> bool {
-        !self.stock.is_empty() && older(version, OURS)
+    /// Whether an Ortak of this version can be brought up to date from here. `knows`: what it
+    /// says that it can do.
+    pub(in crate::ssh) fn updates<S: AsRef<str>>(&self, version: &str, knows: &[S]) -> bool {
+        !self.stock.is_empty() && (older(version, OURS) || earlier(version, knows))
     }
     /// There is something to install at all.
     pub(in crate::ssh) fn stocked(&self) -> bool {
         !self.stock.is_empty()
     }
+}
+/// A build before this one with the same number. It does not know something that the program
+/// in this window does.
+fn earlier<S: AsRef<str>>(version: &str, knows: &[S]) -> bool {
+    let known = |word: &str| word == PERSISTENT || knows.iter().any(|k| k.as_ref() == word);
+    let same = number(version).is_some() && number(version) == number(OURS);
+    same && !features().into_iter().all(known)
 }
 /// What helps where an older Ortak there does not know something.
 pub(in crate::ssh) fn hint() -> &'static str {
@@ -264,13 +273,19 @@ impl App {
     pub(in crate::ssh) fn update_offer<'a>(&self, c: Ink) -> Option<El<'a>> {
         let s = &self.ssh;
         let there = chats::version(&s.hello);
-        if !s.install.updates(&there) {
+        if !s.install.updates(&there, &work::features(&s.hello)) {
             return None;
         }
-        let words = format!(
-            "Orada Huddlemux {there} var, bu pencere {}. Yenisi oradaki kullanıcı klasörüne kopyalanır, başka bir şey değişmez.",
-            ours()
-        );
+        let words = if older(&there, OURS) {
+            format!(
+                "Orada Huddlemux {there} var, bu pencere {}. Yenisi oradaki kullanıcı klasörüne kopyalanır, başka bir şey değişmez.",
+                ours()
+            )
+        } else {
+            format!(
+                "Orada Huddlemux {there} sürümünün daha eski bir derlemesi var. Yenisi oradaki kullanıcı klasörüne kopyalanır, başka bir şey değişmez."
+            )
+        };
         let go = (!s.busy()).then(|| message(Ui::Install(Event::Go)));
         let line = row![
             container(notice("info", c.gold, words, c)).width(Fill),
@@ -290,7 +305,8 @@ impl App {
     }
     fn outdated(&self, link: &Link) -> Option<Msg> {
         let come = || message(Ui::Install(Event::Come(link.profile.clone())));
-        self.ssh.install.updates(&link.version).then(come)
+        let updates = self.ssh.install.updates(&link.version, &link.features);
+        updates.then(come)
     }
 }
 fn by_hand<'a>(busy: bool, c: Ink) -> El<'a> {

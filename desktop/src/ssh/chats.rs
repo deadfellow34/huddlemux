@@ -51,7 +51,7 @@ impl Want {
     /// The tab has this chat open.
     pub(super) fn is(&self, t: &Tab, space: &str) -> bool {
         let there = t.ssh.as_ref().is_some_and(|s| s.space == space);
-        there && t.chat.connection == self.conn && t.chat.id.as_ref() == Some(&self.session)
+        there && t.chat.connection == self.conn && t.listed_id() == Some(&self.session)
     }
 }
 /// What one computer has told.
@@ -250,9 +250,11 @@ impl App {
                 .iter()
                 .any(|t| t.ssh.as_ref().is_some_and(|s| s.lost));
         if any_lost && !self.ssh.testing {
-            self.ssh
-                .auto_retries
-                .retain(|id, _| self.ssh.retry_errors.contains_key(id));
+            // What only the user can mend, such as a changed key, is not tried again.
+            let ssh = &mut self.ssh;
+            ssh.auto_retries.retain(|_, (n, _)| *n == super::GIVEN_UP);
+            let given_up = |id: &String| ssh.auto_retries.contains_key(id);
+            ssh.retry_errors.retain(|id, _| given_up(id));
             if self.ssh.flaw.is_none() && self.ssh.retry_errors.is_empty() {
                 self.ssh.settle();
             }
@@ -302,6 +304,10 @@ impl App {
     pub(crate) fn marks_there(&self, key: &str) -> bool {
         self.marker(key).is_some()
     }
+    /// The other computer keeps a mark of this chat, and nobody can change it there now.
+    pub(crate) fn marked_out_of_reach(&self, key: &str) -> bool {
+        self.told(key).is_some_and(|r| r.pin || r.away) && !self.marks_there(key)
+    }
     fn told(&self, key: &str) -> Option<&Row> {
         let (id, own) = key.rsplit_once('/')?;
         let host = self.ssh.chats.of.get(id)?;
@@ -310,6 +316,35 @@ impl App {
     /// The chat stands on top of its list. A pin on another computer is one here as well.
     pub(crate) fn pinned(&self, key: &str) -> bool {
         self.prefs.pinned.iter().any(|k| k == key) || self.told(key).is_some_and(|r| r.pin)
+    }
+    /// The pin that lifts a chat: its own, or that of the chat it goes on with after a
+    /// change of the assistant. The row of the earlier one is folded into it.
+    pub(crate) fn pinned_as(&self, tab: Option<&Tab>, key: Option<&str>) -> Option<String> {
+        let source = tab
+            .and_then(|t| t.continuation.as_ref())
+            .and_then(|p| p.source.as_deref());
+        let before = |key: &str| self.notes.previous(key);
+        let mut next = key.or(source);
+        // Old notes may hold a circle.
+        for _ in 0..32 {
+            let this = next?;
+            if self.pinned(this) {
+                return Some(this.to_owned());
+            }
+            next = match key == Some(this) {
+                true => source.or_else(|| before(this)),
+                false => before(this),
+            };
+        }
+        None
+    }
+    /// Whether a row is pinned, and what a press on its pin does.
+    pub(crate) fn pin_act(&self, tab: Option<&Tab>, key: Option<&str>) -> Option<(bool, Msg)> {
+        use crate::sidebar::act::Act;
+        match self.pinned_as(tab, key) {
+            Some(pin) => Some((true, Act::Pin(pin).into())),
+            None => Some((false, Act::Pin(key?.to_owned()).into())),
+        }
     }
     /// The chat was put away, here or on its computer.
     pub(crate) fn shelved(&self, key: &str, last: i64) -> bool {
@@ -611,7 +646,7 @@ impl App {
         let device = &link.profile.name;
         if let Some(others) = self.ssh.chats.of.get(&link.profile.id()) {
             if let Some(version) = &others.old {
-                let then = match self.ssh.install.updates(version) {
+                let then = match self.ssh.install.updates(version, &link.features) {
                     true => "Diğer klasörlerin sohbetleri, onu güncelleyince burada görünür.",
                     false => {
                         "Diğer klasörlerin sohbetleri, orada Huddlemux’u güncelleyip yeniden bağlanınca burada görünür."

@@ -17,7 +17,6 @@ pub(super) fn turn(provider: Provider, asks: bool) -> (Slot, Output) {
         dir: slot.chat.cwd.clone(),
         hud: Hud::new(&slot.chat, &Default::default()),
         progress: slot.progress.clone(),
-        start: Instant::now(),
         asks,
     };
     (slot, out)

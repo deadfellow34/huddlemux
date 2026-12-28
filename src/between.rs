@@ -1,0 +1,112 @@
+//! What goes on between two messages of a chat whose window is on another computer: the
+//! sub-agents and commands that the last answer left running, and what the assistant says by
+//! itself when one of them is done. All of it belongs to the process of the assistant, so
+//! that is never ended while something works.
+use crate::{engine::Engine, hud::Hud};
+use std::time::{Duration, Instant};
+
+/// How often somebody looks at it.
+pub(crate) const LOOK: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Beside {
+    #[default]
+    Nothing,
+    /// Something still works, or the assistant may be about to speak of it.
+    Works,
+    /// The assistant has begun to say something and waits for `Engine::listen`.
+    Speaks,
+}
+impl Beside {
+    /// How a window is told.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Nothing => None,
+            Self::Works => Some("works"),
+            Self::Speaks => Some("speaks"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// So long a chat in which nothing works any more keeps its assistant.
+    pub rest: Duration,
+    /// So soon after the end of a sub-agent its assistant goes on by itself.
+    pub wakes: Duration,
+    /// So long the assistant waits for a window that listens to it.
+    pub heard: Duration,
+    /// A sub-agent without any sign of life for so long is given up.
+    pub silent: Duration,
+}
+impl Limits {
+    pub const fn resting(seconds: u64) -> Self {
+        Self {
+            rest: Duration::from_secs(seconds),
+            wakes: Duration::from_secs(60),
+            heard: Duration::from_secs(20),
+            silent: Duration::from_secs(6 * 60 * 60),
+        }
+    }
+    /// For a window that never listens. What the assistant says by itself is read all the
+    /// same, because it would stand still otherwise, and stands in the log.
+    pub const fn deaf(self) -> Self {
+        Self {
+            heard: Duration::ZERO,
+            ..self
+        }
+    }
+}
+
+pub(crate) struct Between {
+    limits: Limits,
+    pub beside: Beside,
+    /// Since when nothing works.
+    quiet: Instant,
+    worked: bool,
+    /// Since when the assistant waits for somebody who listens.
+    spoke: Option<Instant>,
+}
+impl Between {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            beside: Beside::Nothing,
+            quiet: Instant::now(),
+            worked: false,
+            spoke: None,
+        }
+    }
+    /// Reads what has come since the last look. True when the sub-agents have changed.
+    pub fn look(&mut self, engine: &mut Engine, hud: &mut Hud) -> bool {
+        let mut changed = engine.idle(hud);
+        let crew = &mut hud.progress.agents;
+        if crew.running() && crew.silent(self.limits.silent) {
+            crew.disconnected();
+            changed = true
+        }
+        if !engine.speaks() {
+            self.spoke = None
+        } else if self.spoke.get_or_insert_with(Instant::now).elapsed() >= self.limits.heard {
+            engine.unheard()
+        }
+        if engine.works(crew) {
+            (self.quiet, self.worked) = (Instant::now(), true)
+        }
+        self.beside = if engine.speaks() {
+            Beside::Speaks
+        } else if self.worked && self.quiet.elapsed() < self.limits.wakes {
+            Beside::Works
+        } else {
+            Beside::Nothing
+        };
+        changed
+    }
+    /// Nothing works, and nobody has written for a while.
+    pub fn over(&self) -> bool {
+        self.beside == Beside::Nothing && self.quiet.elapsed() >= self.limits.rest
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -147,6 +147,9 @@ pub enum Msg {
     Do(crate::shortcuts::Do),
     NextFocus(bool),
     Escape,
+    /// The same key press when a field or marked words have taken it. It closes what is in
+    /// front, but gives no answer and leaves no page.
+    Mild(Box<Msg>),
     Tick,
     Size(iced::Size),
     Drag(Drag),
@@ -252,7 +255,13 @@ pub enum Msg {
     Start(Command),
     History,
     Loaded(u64, u64, Result<Box<History>, String>),
+    /// A page of the chat that this one goes on with: the tab and the request.
+    Earlier(u64, u64, Result<crate::earlier::Part, String>),
+    /// What a long chat began with: the tab, the request and the words.
+    Goal(u64, u64, Result<Option<String>, String>),
     Scrolled(f32, f32),
+    /// The wheel turns over the chat, upwards or down.
+    Wheel(bool),
     Measure(u64, usize, usize, f32),
     Latest,
     Find(crate::find::Ask),
@@ -356,6 +365,8 @@ pub struct History {
 }
 /// The list follows its end again when it is scrolled this close to it.
 const NEAR_END: f32 = 40.;
+/// So long after a turn of the wheel the list is still on its way up.
+const LIFTS: Duration = Duration::from_millis(400);
 /// Older messages are fetched when this much is left above the reader, so they
 /// are there before the first one is reached.
 const AHEAD: f32 = 600.;
@@ -390,6 +401,11 @@ pub struct Doc {
     pub user: bool,
     /// First real user message after continuing with quoted history.
     pub(crate) continued: bool,
+    /// Told to this assistant about the chat before, not said to it.
+    pub(crate) quote: bool,
+    /// Read from the log of another assistant. It is shown, never offered to the next one:
+    /// what the user kept back once would go out with it.
+    pub(crate) lent: bool,
     /// Claude Code wrote it in the place of the user: what was said before it, summed up.
     pub recap: bool,
     /// What went with a message of the user.
@@ -428,6 +444,12 @@ impl Doc {
             ..Default::default()
         })
     }
+    pub(crate) fn quote(user: bool, raw: String) -> Self {
+        Self {
+            quote: true,
+            ..Self::new(user, raw)
+        }
+    }
     /// The estimate includes the clock line. Tab::add_doc fits it to the tab's setting.
     pub fn from_message(m: Message) -> Self {
         static NEXT: atomic::AtomicU64 = atomic::AtomicU64::new(1);
@@ -439,6 +461,8 @@ impl Doc {
             height: 68. + line_count(&m.text).max(1) as f32 * 21.,
             user: m.user,
             continued: false,
+            quote: false,
+            lent: false,
             recap: m.user && huddlemux_core::chat::recap(&m.text),
             pictures: Vec::new(),
             unseen: m.pictures,
@@ -568,6 +592,12 @@ pub struct Tab {
     pub carry: Option<huddlemux_core::handoff::Transfer>,
     /// The visible transcript belongs to the chat, independently of the excerpts.
     pub(crate) continuation: Option<crate::transfer::Continuation>,
+    /// What was said with the assistant before this one.
+    pub(crate) earlier: crate::earlier::Earlier,
+    /// Its first request, while only later pages are open.
+    pub(crate) goal: crate::goal::Goal,
+    /// What this assistant was told of it, once the messages themselves stand there.
+    pub(crate) quoted: Vec<(bool, String)>,
     /// The quotes that went out with a message, until the assistant is known to have them.
     pub(crate) spent: Option<huddlemux_core::handoff::Transfer>,
     /// The quotes the user took out, until the next message is sent.
@@ -607,6 +637,8 @@ pub struct Tab {
     /// The open search bar.
     pub find: Option<Box<crate::find::Find>>,
     pub history_gen: u64,
+    /// When the wheel was turned upwards last.
+    lifted: Option<Instant>,
     /// Its log, which a terminal may write to.
     pub log: Option<crate::elsewhere::Log>,
     /// A terminal wrote to it after the assistant of this window has read it.
@@ -694,6 +726,9 @@ impl Tab {
             rounds: None,
             carry: None,
             continuation: None,
+            earlier: Default::default(),
+            goal: Default::default(),
+            quoted: Vec::new(),
             spent: None,
             laid_aside: None,
             origin: None,
@@ -724,6 +759,7 @@ impl Tab {
             loading: false,
             find: None,
             history_gen: 0,
+            lifted: None,
             log: None,
             outgrown: false,
             reload_after_share: false,
@@ -1102,6 +1138,8 @@ impl Tab {
                     self.notice.clear()
                 }
                 self.duration = self.start.take().map_or(0, |t| t.elapsed().as_secs());
+                // Nobody has read the message, whatever session it was for.
+                let mut unread = self.ssh.as_ref().is_some_and(|s| s.delivery.refused);
                 if let Some(i) = self.response.take() {
                     let d = &mut self.docs[i];
                     let partial = d.answered();
@@ -1112,12 +1150,16 @@ impl Tab {
                         {
                             a.failure = huddlemux_core::failure::Failure::told(why)
                         }
+                        let unasked = a.failure.as_ref().is_none_or(|f| f.unasked());
                         a.finish(result.is_err(), partial, self.cancelled);
                         // Nothing was sent, and Ortak has said why.
                         let told = |why: &String| !why.is_empty() && *why == self.notice;
                         if result.as_ref().is_err_and(told) {
                             a.refusal = Some(std::mem::take(&mut self.notice))
                         }
+                        let begun = partial || !a.steps.is_empty();
+                        unread |= a.refusal.is_some()
+                            || self.ssh.is_none() && !begun && !self.cancelled && unasked;
                         a.held = !self.follow;
                         // A stop request is not a receipt. Only this turn's
                         // terminal event in the same session may start the head.
@@ -1152,16 +1194,16 @@ impl Tab {
                     self.order = None
                 }
                 let detail = self.chat.thinking;
+                unread &= self.chat.id == chat.id;
                 self.chat = *chat;
                 self.chat.thinking = detail;
                 // A chat without a name begins anew with the next message.
                 let lost = (result.is_err() || self.cancelled) && self.chat.id.is_none();
                 if let Some(sent) = self.spent.take() {
-                    if lost {
+                    if lost || result.is_err() && unread {
                         self.carry = Some(sent);
-                    } else if let Some(previous) = &mut self.continuation {
-                        previous.shared =
-                            sent.excerpts.into_iter().filter(|e| e.selected).collect();
+                    } else {
+                        self.quotes_told(sent)
                     }
                 }
             }
@@ -1286,6 +1328,8 @@ pub struct App {
     pub settings_error: String,
     pub preferences: SettingsTab,
     pub rekey: Option<crate::shortcuts::Waiting>,
+    /// See `Msg::Mild`.
+    pub(crate) mild: bool,
     pub asked: crate::usage::Asked,
     pub diagnostics: crate::probes::Probes,
     pub(crate) about: crate::preferences::About,
@@ -1424,6 +1468,7 @@ impl App {
             settings_error: String::new(),
             preferences: SettingsTab::General,
             rekey: None,
+            mild: false,
             desk: Default::default(),
             records: Default::default(),
             tasks: false,
@@ -1821,7 +1866,16 @@ impl App {
         self.menu = None;
         Task::batch([focus(), bottom()])
     }
+    /// A menu names its message by the place that it has. That changes with older messages.
+    pub(crate) fn leave_menu(&mut self, id: u64) {
+        if self.current().id == id && matches!(self.popup, Some(Popup::Message(_))) {
+            self.close_popup()
+        }
+    }
     pub(crate) fn load(&mut self, reset: bool) -> Task<Msg> {
+        if !reset && self.current().end.is_none() {
+            return self.load_earlier();
+        }
         if self.current().ssh.is_some() {
             return self.ssh_read(self.current().id, !reset);
         }
@@ -1846,6 +1900,8 @@ impl App {
         if reset {
             let waited = t.waits_with();
             t.continuation = None;
+            t.earlier = Default::default();
+            t.quoted.clear();
             t.docs.clear();
             t.skipped_pages.clear();
             t.heights.clear();
@@ -2313,7 +2369,7 @@ impl App {
             "/team" => self.panel_act(crate::panel::Act::Show(crate::panel::Tab::Team)),
             "/failover" => self.suite_act(crate::suite::Act::FailoverNow),
             "/speak" => {
-                if self.extra.suite.pro.speaking {
+                if self.extra.suite.pro.speaks() {
                     self.suite_act(crate::suite::Act::SpeakStop)
                 } else if let Some(idx) = self.current().docs.iter().rposition(|d| !d.user) {
                     self.suite_act(crate::suite::Act::SpeakMessage(idx))
@@ -2445,6 +2501,8 @@ impl App {
             self.mini_follows(),
             read,
             self.settle_names(),
+            self.looks_back(),
+            self.looks_for_goal(),
             self.find_on(),
             self.own_on(),
             self.commands_here(),
@@ -2479,6 +2537,12 @@ impl App {
         task
     }
     pub(crate) fn apply(&mut self, msg: Msg) -> Task<Msg> {
+        if let Msg::Mild(msg) = msg {
+            self.mild = true;
+            let task = self.apply(*msg);
+            self.mild = false;
+            return task;
+        }
         if let Msg::Dropped(_) = &msg {
             // Whatever becomes of the files, nothing hangs over the window any more.
             self.held = false;
@@ -2492,6 +2556,7 @@ impl App {
         }
         if self.arriving() {
             match msg {
+                Msg::Escape if self.mild => return Task::none(),
                 Msg::Escape | Msg::SettingsDone => return self.ssh_event(crate::ssh::Ui::Abort),
                 // There is no chat yet for what is typed or dropped here.
                 Msg::TypeOn(_) | Msg::Dropped(_) => return Task::none(),
@@ -2956,7 +3021,7 @@ impl App {
                 }
                 if self.settings_open() {
                     // First it says no to what the page asks.
-                    if self.unask() {
+                    if self.unask() || self.mild {
                         return Task::none();
                     }
                     return self.update(Msg::SettingsDone);
@@ -3026,10 +3091,16 @@ impl App {
                 }
                 let t = self.current();
                 if let Some((k, _)) = &t.approval {
-                    return self.update(Msg::Decide(t.id, *k, false));
+                    return match self.mild {
+                        true => Task::none(),
+                        false => self.update(Msg::Decide(t.id, *k, false)),
+                    };
                 }
                 if self.page != Page::Chat {
-                    return self.activate();
+                    return match self.mild {
+                        true => Task::none(),
+                        false => self.activate(),
+                    };
                 } else if self.tasks {
                     self.tasks = false
                 } else if self.right && (!self.docked() || self.panel_tab().wide()) {
@@ -3534,7 +3605,10 @@ impl App {
             }
             Msg::Permit(key, act) => return self.permit_act(key, act),
             Msg::History => return self.load(false),
+            Msg::Earlier(id, serial, r) => return self.earlier_came(id, serial, r),
+            Msg::Goal(id, serial, r) => self.goal_came(id, serial, r),
             Msg::Loaded(id, seq, r) => {
+                self.leave_menu(id);
                 if let Some(t) = self
                     .tabs
                     .iter_mut()
@@ -3605,11 +3679,18 @@ impl App {
                     }
                 }
             }
+            Msg::Wheel(up) => {
+                let t = self.tab();
+                t.lifted = (up && !t.fits()).then(Instant::now);
+                t.follow &= t.lifted.is_none()
+            }
             Msg::Scrolled(y, remaining) => {
                 let t = self.tab();
                 t.scroll = remaining;
-                t.follow = remaining <= NEAR_END;
-                if y < AHEAD && remaining > 50. && !t.loading && !t.busy && t.end.is_some() {
+                // The way up is covered in small parts, and the first ones are still at the end.
+                let lifts = t.lifted.is_some_and(|at| at.elapsed() < LIFTS);
+                t.follow = remaining <= NEAR_END && !(lifts && remaining > 0.);
+                if y < AHEAD && remaining > 50. && !t.reads_older() && !t.busy && t.has_older() {
                     return self.load(false);
                 }
             }
@@ -4361,6 +4442,26 @@ mod tests {
         let _ = a.update(Msg::Held(Default::default()));
         crate::testing::run(&mut a, task, |_| true);
         assert_eq!(shown(&mut w, &a), [false; 3]);
+    }
+    #[test]
+    fn a_slow_wheel_leaves_the_end_while_an_answer_grows() {
+        let (mut a, _) = App::new();
+        let t = a.tab();
+        t.add_doc(Doc::new(false, "uzun".into()));
+        t.docs[0].height = 5000.;
+        t.heights.adjust(0, 5000.);
+        (t.viewport, t.follow) = (600., true);
+        let _ = a.update(Msg::Wheel(true));
+        assert!(!a.current().follow);
+        // The first part of the way, before the next words come.
+        let _ = a.update(Msg::Scrolled(4390., 10.));
+        assert!(!a.current().follow);
+        let _ = a.update(Msg::Wheel(false));
+        let _ = a.update(Msg::Scrolled(4400., 0.));
+        assert!(a.current().follow);
+        // Without a wheel, as with the bar at the side, only the distance counts.
+        let _ = a.update(Msg::Scrolled(4300., 100.));
+        assert!(!a.current().follow);
     }
     #[test]
     fn older_messages_come_before_the_reader_reaches_the_first_one() {

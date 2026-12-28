@@ -71,7 +71,7 @@ pub(super) fn reply(v: &Value) -> Result<Reply, String> {
 }
 /// The SSH extensions are decoded directly from the original Value. Avoid
 /// serializing and parsing the full tool log and queued attachments a second time.
-fn history_reply(v: &Value) -> Result<Reply, String> {
+pub(super) fn history_reply(v: &Value) -> Result<Reply, String> {
     let Some(fields) = v.as_object() else {
         return reply(v);
     };
@@ -104,24 +104,41 @@ fn agent_state(rows: &[huddlemux_core::agents::Agent]) -> Vec<(AgentState, Optio
         .collect()
 }
 fn agents(t: &mut Tab, v: &Value) {
-    if let Some(d) = t.docs.last_mut()
-        && let Some(a) = d.attempt.as_mut()
-        && a.id == t.turn
-        && let Some(rows) = follow::crew(v)
-    {
-        if a.end.is_none() && agent_state(&a.agents) != agent_state(&rows) {
-            a.heard();
+    let last = t.docs.last().and_then(|d| d.attempt.as_deref());
+    let (true, Some(rows)) = (last.is_some_and(|a| a.id == t.turn), follow::crew(v)) else {
+        return;
+    };
+    // Those of an answer that the assistant went on from stand in that one.
+    let mut known: Vec<_> = t.own_chain().flat_map(|a| a.agents.clone()).collect();
+    known.sort_by_key(|row| row.number);
+    let news = agent_state(&known) != agent_state(&rows);
+    if let Some(s) = t.ssh.as_mut() {
+        s.sync.agents = Some(Instant::now());
+        if !rows.is_empty() {
+            s.previous_agents.clear();
         }
-        if let Some(s) = t.ssh.as_mut() {
-            s.sync.agents = Some(Instant::now());
-            if !rows.is_empty() {
-                s.previous_agents.clear();
-            }
-        }
-        d.agents(rows)
+    }
+    match news {
+        true => t.crewed(t.turn, rows),
+        false => t.share_crew(t.turn, rows),
+    }
+}
+/// So often a session of its own may leave a question open before it counts as gone.
+const MISSES: u8 = 4;
+/// The link broke before the host could say that it has the message for the queue. It does have
+/// it, so it does not stay in the box a second time.
+fn added_after_all(t: &mut Tab) {
+    let text = std::mem::take(&mut t.followups.unsure);
+    let text = text.trim();
+    let row = t.followups.queue.rows().last();
+    let there = !text.is_empty() && row.is_some_and(|row| row.text.trim() == text);
+    if there && t.pictures.is_empty() && t.draft.text().trim() == text {
+        t.draft = Content::new();
+        t.notice = "Mesajın uzaktaki sırada duruyor.".into()
     }
 }
 fn lost(t: &mut Tab) {
+    use crate::follow::Action;
     if matches!(t.followups.pending, Some(crate::follow::Action::Handoff)) {
         t.transfer = None;
         if let Some(s) = &mut t.ssh {
@@ -131,6 +148,7 @@ fn lost(t: &mut Tab) {
     t.leave_terminal();
     if let Some(s) = &mut t.ssh {
         s.accepted_entry = None;
+        s.beside = Default::default();
         s.follow.unsure()
     }
     t.limits_known = true;
@@ -143,6 +161,9 @@ fn lost(t: &mut Tab) {
     t.state.summary.clear();
     t.state.thinking = false;
     t.followups.halt();
+    if matches!(t.followups.pending, Some(Action::Add | Action::AddLive)) {
+        t.followups.unsure = std::mem::take(&mut t.followups.submitted)
+    }
     t.followups.pending = None;
     t.followups.submitted.clear();
     t.followups.restored.clear();
@@ -157,25 +178,21 @@ fn lost(t: &mut Tab) {
         a.end = Some(Instant::now());
         a.status = Phase::Interrupted;
     }
-    if let Some(a) = t.docs.last_mut().and_then(|d| d.attempt.as_mut()) {
-        for agent in &mut a.agents {
-            agent.lost()
-        }
+    for a in t.crews() {
+        a.agents.iter_mut().for_each(|agent| agent.lost())
     }
 }
 fn fail(t: &mut Tab, reason: &str, uncertain: bool) {
-    let following = t
-        .docs
-        .last()
-        .and_then(|d| d.attempt.as_ref())
-        .is_some_and(|a| a.agents.iter().any(|r| r.status.live()));
+    let following = t.crew_goes_on();
+    // What the assistant said by itself stands in the log, and no message is in doubt.
+    let sent = t.busy && !t.open_attempt().is_some_and(|a| a.own);
     lost(t);
     t.loading = false;
     if let Some(s) = &mut t.ssh {
         s.polling = false;
         s.cache_pending = false;
         s.tokens.clear();
-        s.uncertain |= uncertain && (t.busy || following && s.delivery.live_ticket().is_some());
+        s.uncertain |= uncertain && (sent || following && s.delivery.live_ticket().is_some());
         if std::mem::take(&mut s.replay_pending) {
             s.replay_pages.clear();
             t.busy = false;
@@ -245,6 +262,10 @@ fn resume_worker(t: &mut Tab, v: &Value) -> bool {
     }
     s.replay_pending = true;
     t.busy = true;
+    // The host has the message, and with it the quotes that came back with the drop.
+    if let Some(sent) = t.carry.take() {
+        t.quotes_told(sent)
+    }
     // Clear the disconnect here. The attach snapshot can report a queue
     // failure before the first replay page arrives.
     t.error.clear();
@@ -258,12 +279,13 @@ fn begin_replay(t: &mut Tab) -> Result<(), String> {
         .and_then(|d| d.attempt.as_ref())
         .filter(|a| a.id == t.turn)
         .ok_or("SSH yanıt sırası değişti. Geçmişi kontrol et.")?;
-    let (input, start, started, roster_open, selected) = (
+    let (input, start, started, roster_open, selected, own) = (
         last.input,
         last.start,
         last.started,
         last.roster_open,
         last.selected,
+        last.own,
     );
     t.docs.pop();
     t.reflow();
@@ -279,6 +301,7 @@ fn begin_replay(t: &mut Tab) -> Result<(), String> {
         turn.start = start;
         turn.roster_open = roster_open;
         turn.selected = selected;
+        turn.own = own;
     }
     if let Some(sheet) = t.aides.open.as_mut().filter(|a| a.turn == t.turn) {
         sheet.far = Default::default();
@@ -305,6 +328,8 @@ fn history(t: &mut Tab, r: Reply, older: bool) {
         t.put_before(page);
     } else {
         t.continuation = None;
+        t.earlier = Default::default();
+        t.quoted.clear();
         t.docs.clear();
         t.heights.clear();
         for d in page {
@@ -314,7 +339,7 @@ fn history(t: &mut Tab, r: Reply, older: bool) {
 }
 /// The bridge sends each ACP chunk as a separate row. Join the opening
 /// chunks only for a complete handoff, never ordinary messages or attachments.
-fn join_handoff(rows: &mut Vec<huddlemux_core::chat::Message>) {
+pub(super) fn join_handoff(rows: &mut Vec<huddlemux_core::chat::Message>) {
     let chunks = rows
         .iter()
         .take_while(|m| m.user && m.mark.is_none() && m.at.is_none() && m.pictures == 0)
@@ -355,6 +380,9 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     if s.revision != r.revision {
         return Ok(());
     }
+    if !r.active {
+        s.beside = own::Beside::of(v)
+    }
     if !t.busy {
         agents(t, v);
         return Ok(());
@@ -368,6 +396,10 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
             return Err("Uzak oturum kimliği değişti.".into());
         }
         (t.chat.id, t.chat.fork) = (Some(id), None);
+    }
+    let live = get(v, "live_session");
+    if safe_id(&live) {
+        s.live_session = Some((t.turn, live));
     }
     if s.replay_pending {
         // Replay can paginate on tool boundaries before reaching the old text.
@@ -467,6 +499,11 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     let mut requests = vec![];
     s.tokens
         .retain(|_, tok| active.iter().any(|p| p["token"] == *tok));
+    // Nobody has answered it, and the host turned it down.
+    let over = |p: &Permit| p.left() == 0 && !s.tokens.contains_key(&p.key);
+    if !t.cancelled && t.pending.iter().any(over) {
+        t.error = "İzin isteği 2 dakika yanıtsız kaldığı için reddedildi.".into()
+    }
     t.pending.retain(|p| s.tokens.contains_key(&p.key));
     if !t.cancelled {
         for p in active {
@@ -613,6 +650,7 @@ fn metrics(t: &mut Tab, v: &Value, said: &mut Said<'_>) {
                     read: st["read"].as_u64().unwrap_or(0),
                     write: st["write"].as_u64().unwrap_or(0),
                     total,
+                    hour: 0,
                 },
                 usd: st["usd"].as_f64().unwrap_or(0.),
                 unpriced: st["unpriced"] == true,
@@ -715,7 +753,7 @@ fn watch(t: &mut Tab, v: &Value) {
             prompt = words;
             if t.docs.is_empty() {
                 for (user, text) in quotes {
-                    t.add_doc(crate::app::Doc::new(user, text));
+                    t.add_doc(crate::app::Doc::quote(user, text));
                 }
                 continued = true;
             }
@@ -913,7 +951,7 @@ impl App {
                         .ssh
                         .auto_retries
                         .get(&link.profile.id())
-                        .is_none_or(|(tries, _)| *tries < 3)
+                        .is_none_or(|(tries, _)| *tries < self.ssh_most(&s.space))
                 {
                     need = true;
                 }
@@ -1157,6 +1195,7 @@ impl App {
             t.arm()
         }
         t.leave_terminal();
+        t.rest_begins();
         t.steps_begin();
         let s = t.ssh.as_mut().unwrap();
         // Keep the local files until agent acceptance. A server receipt
@@ -1241,10 +1280,15 @@ impl App {
         let look = self.ssh_look_again();
         let mut queue = Vec::new();
         let mut reconnect_profile: Option<Profile> = None;
+        let spaces = self.ssh.links.keys();
+        let waited = spaces.filter(|space| self.automation_waits_for(space));
+        let waited: Vec<String> = waited.cloned().collect();
+        let [free, patient] = [false, true].map(|waited| self.ssh_may_return(waited));
         for t in &mut self.tabs {
             let watched = t.shows_crew(t.turn);
             // The end of the turn is known, so the next one can be told.
             let over = t.open_attempt().is_none();
+            let crew = !watched && t.crew_goes_on();
             let Some(s) = t.ssh.as_mut() else { continue };
             let closed = self.ssh.links.get(&s.space).is_none_or(|l| l.pipe.closed());
             if closed {
@@ -1259,11 +1303,10 @@ impl App {
                     t.approval = None;
                     fail(t, "", true);
                 }
+                let waited = waited.contains(&space);
                 if !cfg!(test)
-                    && !self.ssh.testing
-                    && self.page == crate::app::Page::Chat
-                    && self.popup.is_none()
-                    && self.extra.card.is_none()
+                    && !self.ssh.busy()
+                    && if waited { patient } else { free }
                     && self.ssh.edit.is_none()
                     && self.ssh.candidate.is_none()
                     && reconnect_profile.is_none()
@@ -1276,12 +1319,8 @@ impl App {
                         .auto_retries
                         .entry(key)
                         .or_insert((0, Instant::now() - Duration::from_secs(60)));
-                    let backoff = Duration::from_secs(match entry.0 {
-                        0 => 2,
-                        1 => 6,
-                        _ => 15,
-                    });
-                    if entry.0 < 3 && entry.1.elapsed() >= backoff {
+                    let most = super::returns::most(waited);
+                    if entry.0 < most && entry.1.elapsed() >= super::returns::backoff(entry.0) {
                         entry.0 += 1;
                         entry.1 = Instant::now();
                         reconnect_profile = Some(profile);
@@ -1327,13 +1366,7 @@ impl App {
                     "op":"watch","turn":s.live_turn,"terminal":s.terminal,"offset":s.offset,"over":over
                 });
                 queue.push((t.id, Op::Watch, ask))
-            } else if t.busy
-                || !watched
-                    && t.docs
-                        .last()
-                        .and_then(|d| d.attempt.as_ref())
-                        .is_some_and(|a| a.id == t.turn && a.agents.iter().any(|r| r.status.live()))
-            {
+            } else if t.busy || crew || s.beside != own::Beside::Nothing {
                 s.polling = true;
                 queue.push((
                     t.id,
@@ -1343,8 +1376,7 @@ impl App {
             }
         }
         let recovery = if let Some(profile) = reconnect_profile {
-            let reconnect = self.ssh_test(Some(profile), true);
-            self.ssh.automatic = true;
+            let reconnect = self.ssh_reconnect(profile);
             let note = self.toast(Toast::new(
                 "SSH bağlantısı koptu, otomatik yeniden bağlanılıyor…",
             ));
@@ -1476,6 +1508,7 @@ impl App {
         };
         match restore_queue(t, queue, true) {
             Ok(deferred) => {
+                added_after_all(t);
                 self.keep.defer_queue_edits(t, deferred);
                 self.keep.queue_read(id);
             }
@@ -1507,6 +1540,7 @@ impl App {
         else {
             return self.ssh_pulse();
         };
+        link.write_asked &= op != Op::Grant;
         if op == Op::Grant
             && let Ok((seq, reply)) = &result
         {
@@ -1552,6 +1586,13 @@ impl App {
         let front = self.tabs[self.active].id == id;
         let active = front && self.page == Page::Chat;
         let differs = front && on_git;
+        if matches!(op, Op::Read(_))
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.turn != turn)
+            && t.ssh.as_ref().is_some_and(|s| s.space == space)
+        {
+            // Another turn has begun meanwhile. This page is dropped, and nobody waits for it.
+            t.loading = false
+        }
         let Some(t) = self.tabs.iter_mut().find(|t| {
             // A terminal there may have begun a turn since Git was asked about.
             t.id == id
@@ -1669,6 +1710,7 @@ impl App {
                             }
                             if s.key == 0 && number(row, "key") != 0 {
                                 s.key = number(row, "key");
+                                s.revision = number(row, "revision");
                                 s.terminal = get(row, "terminal");
                                 t.chat.id = Some(session);
                                 read_session = true;
@@ -1765,6 +1807,25 @@ impl App {
         if op == Op::Mode {
             return Task::none();
         }
+        // Whether it has ended is told by the rows of the sub-agents.
+        if op == Op::EndAgent {
+            return Task::none();
+        }
+        if op == Op::Listen {
+            let begun = t.listens(result.as_ref().map(|(_, v)| v).map_err(String::as_str));
+            if !begun {
+                return Task::none();
+            }
+            let s = t.ssh.as_mut().unwrap();
+            if let Some(row) = link.rows.iter_mut().find(|r| number(r, "key") == s.key) {
+                row["revision"] = json!(s.revision);
+            }
+            if t.cancelled {
+                let req = wire(Request::Cancel(s.key, s.revision));
+                return self.ssh_request(id, Op::Cancel, req);
+            }
+            return self.ssh_pulse();
+        }
         if let Op::Steer(expected) = op {
             let s = t.ssh.as_mut().unwrap();
             if s.steer_serial != expected || t.followups.direction.is_none() {
@@ -1845,9 +1906,26 @@ impl App {
                     let s = t.ssh.as_mut().unwrap();
                     s.starting = false;
                     s.delivery.acknowledged(false);
+                    // The host has said no itself, so nothing is in doubt.
+                    s.delivery.refused = !link.pipe.closed();
+                }
+                // A session of its own can be slow once. It goes on, whether it answers or not.
+                let s = t.ssh.as_mut().unwrap();
+                if op == Op::Poll
+                    && !link.pipe.closed()
+                    && s.delivery.live_ticket().is_some()
+                    && s.missed < MISSES
+                {
+                    s.missed += 1;
+                    s.polling = false;
+                    return Task::none();
                 }
                 if matches!(op, Op::Run | Op::Read(false) | Op::Poll | Op::Watch) {
-                    fail(t, &e, op == Op::Poll);
+                    if op == Op::Run && !link.pipe.closed() {
+                        t.rest_goes_on(|t| fail(t, &e, false))
+                    } else {
+                        fail(t, &e, op == Op::Poll)
+                    }
                     if op == Op::Run && t.ssh.as_ref().is_some_and(|s| s.delivery.claimed.is_some())
                     {
                         // Launch can fail after the CAS commit. A fresh read
@@ -1869,6 +1947,11 @@ impl App {
         {
             s.cache_pending = false;
         }
+        if op == Op::Poll
+            && let Some(s) = t.ssh.as_mut()
+        {
+            s.missed = 0
+        }
         if matches!(op, Op::Run | Op::Read(_) | Op::Poll | Op::Watch)
             && t.ssh.as_ref().is_some_and(|s| seq <= s.seq)
         {
@@ -1877,6 +1960,7 @@ impl App {
         if matches!(op, Op::Read(false) | Op::Run) && link.queue && v.get("queue").is_some() {
             match restore_queue(t, &v["queue"], op == Op::Read(false)) {
                 Ok(deferred) if op == Op::Read(false) => {
+                    added_after_all(t);
                     self.keep.defer_queue_edits(t, deferred);
                     self.keep.queue_read(t.id);
                 }
@@ -1959,6 +2043,10 @@ impl App {
                     return Task::none();
                 }
                 s.revision += 1;
+                // The tab may be closed or handed off before the next list arrives.
+                if let Some(row) = link.rows.iter_mut().find(|r| number(r, "key") == s.key) {
+                    row["revision"] = json!(s.revision);
+                }
                 if t.cancelled {
                     let req = wire(Request::Cancel(s.key, s.revision));
                     return self.ssh_request(id, Op::Cancel, req);
@@ -2051,6 +2139,14 @@ impl App {
                         return Task::batch([task, self.far_again()]);
                     }
                     return Task::batch([task, scroll]);
+                } else if writable(t, link)
+                    && let Some(req) = t.listen_there()
+                {
+                    let scroll = match active && t.follow {
+                        true => bottom(),
+                        false => Task::none(),
+                    };
+                    return Task::batch([self.ssh_request(id, Op::Listen, req), scroll]);
                 }
             }
             Op::Cancel if t.busy => {
@@ -2070,6 +2166,8 @@ impl App {
             | Op::Ledger
             | Op::Cancel
             | Op::Mode
+            | Op::Listen
+            | Op::EndAgent
             | Op::Decision => {
                 return Task::none();
             }
@@ -2312,6 +2410,8 @@ fn restore_delivery(t: &mut Tab, draft: Message) {
     t.comes_back(draft);
     t.notice = if stopped {
         "Yanıt durduruldu. Teslim doğrulanamadığı için mesaj taslağa geri alındı.".into()
+    } else if t.ssh.as_ref().is_some_and(|s| s.delivery.refused) {
+        "Mesaj gönderilmedi, kutuda duruyor.".into()
     } else {
         UNCONFIRMED.into()
     };
@@ -3672,6 +3772,78 @@ mod tests {
         assert!(t.error.is_empty());
         assert_eq!(t.followups.queue.rows()[0].text, "later");
         assert_eq!(t.followups.pictures(1)[0].file.name(), "later.png");
+    }
+    #[test]
+    fn a_message_that_reached_the_queue_does_not_stay_in_the_box() {
+        let shown = |row: &str, draft: &str| {
+            let mut t = busy_tab();
+            t.draft = Content::with_text(draft);
+            t.followups.pending = Some(crate::follow::Action::Add);
+            t.followups.submitted = "Sonra bunu da yap".into();
+            fail(&mut t, "", true);
+            let rows = json!([{"id":1,"turn":t.turn,"text":row}]);
+            let queue = json!({"version":"new","serial":1,"rows":rows});
+            restore_queue(&mut t, &queue, true).unwrap();
+            added_after_all(&mut t);
+            t.draft.text().trim().to_owned()
+        };
+        assert_eq!(shown("Sonra bunu da yap", "Sonra bunu da yap"), "");
+        assert_eq!(shown("Başka", "Sonra bunu da yap"), "Sonra bunu da yap");
+        assert_eq!(shown("Sonra bunu da yap", "Yeni yazı"), "Yeni yazı");
+    }
+    #[test]
+    fn a_permission_that_ran_out_says_so() {
+        let mut t = busy_tab();
+        let permit = json!([{"token":"a".repeat(24),"action":"Komut","detail":"cargo test"}]);
+        update(&mut t, &frame(2, "ok", permit.clone())).unwrap();
+        assert_eq!(t.pending.len(), 1);
+        t.pending[0].limit = Some(Duration::ZERO);
+        update(&mut t, &frame(4, "ok", json!([]))).unwrap();
+        assert!(t.pending.is_empty() && t.error.contains("2 dakika"));
+        // An answer from another window needs no words.
+        let mut t = busy_tab();
+        update(&mut t, &frame(2, "ok", permit)).unwrap();
+        update(&mut t, &frame(4, "ok", json!([]))).unwrap();
+        assert!(t.pending.is_empty() && t.error.is_empty());
+    }
+    #[test]
+    fn a_session_of_its_own_may_be_slow_once_and_a_refusal_is_no_lost_link() {
+        let mut a = App::new().0;
+        a.far("Ofis", "/srv/site".into());
+        let g = a.ssh_link().unwrap().generation;
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        let id = a.current().id;
+        let begin = |a: &mut App, persistent| {
+            let t = a.tab();
+            t.turn += 1;
+            t.busy = true;
+            t.begin_attempt("prompt".into(), None);
+            let s = t.ssh.as_mut().unwrap();
+            s.delivery.enabled = true;
+            s.delivery
+                .issue(&mut json!({"op":"send"}), persistent)
+                .unwrap();
+            t.turn
+        };
+        let turn = begin(&mut a, true);
+        let slow = |a: &mut App, turn| {
+            let late = Err("Kalıcı göreve erişilemiyor.".to_owned());
+            let _ = a.ssh_reply(g, &space, id, turn, Op::Poll, late);
+            a.current().busy
+        };
+        for _ in 0..MISSES {
+            assert!(slow(&mut a, turn));
+        }
+        assert!(!slow(&mut a, turn), "it is not there any more");
+        let turn = begin(&mut a, false);
+        assert!(!slow(&mut a, turn));
+        let turn = begin(&mut a, false);
+        let no = Err("Bu oturum kullanılıyor.".to_owned());
+        let _ = a.ssh_reply(g, &space, id, turn, Op::Run, no);
+        let t = a.tab();
+        assert_eq!(t.error, "Bu oturum kullanılıyor.");
+        restore_delivery(t, "prompt".into());
+        assert!(t.notice.starts_with("Mesaj gönderilmedi"), "{}", t.notice);
     }
     #[test]
     fn staged_queue_warning_clears_only_after_a_fresh_read() {

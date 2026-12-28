@@ -22,6 +22,8 @@ pub(super) struct Ticket {
     pub provider: String,
     pub revision: u64,
     pub session: String,
+    /// Its assistant has gone on by itself since the message was answered.
+    pub own: bool,
 }
 pub(super) fn valid(id: &str) -> bool {
     id.len() == 32
@@ -75,13 +77,13 @@ impl Ticket {
         chat: &Chat,
         revision: u64,
         v: &Value<'_>,
+        persistent: bool,
     ) -> Result<Option<Self>, String> {
-        let persistent = v["persistent"].yes();
         // A client predating delivery-v1 still needs a durable receipt for
         // a queue claim. It can recover that row through an ordinary read.
         let generated;
-        let id = if !v["delivery_id"].exists() && !persistent {
-            if v["op"].text() != "send" || !v["entry"].exists() {
+        let id = if !v["delivery_id"].exists() && !v["persistent"].yes() {
+            if v["op"].text() != "send" || !v["entry"].exists() && !persistent {
                 return Ok(None);
             }
             generated = format!("{}{}", super::random_code()?, &super::random_code()?[..8]);
@@ -115,6 +117,7 @@ impl Ticket {
             provider: chat.connection.provider().bin().into(),
             revision,
             session: chat.id.clone().unwrap_or_default(),
+            own: false,
         };
         this.record("starting", "received", None)?;
         drop(guard);
@@ -127,8 +130,9 @@ impl Ticket {
         )
     }
     pub fn record(&self, state: &str, delivery: &str, session: Option<&str>) -> Result<(), String> {
+        let own = if self.own { r#""own":true,"# } else { "" };
         let wire = format!(
-            r#"{{"delivery_id":"{}","persistent":{},"provider":{},"revision":{},"session":{},"state":"{state}","delivery":"{delivery}","at":{}}}"#,
+            r#"{{{own}"delivery_id":"{}","persistent":{},"provider":{},"revision":{},"session":{},"state":"{state}","delivery":"{delivery}","at":{}}}"#,
             self.id,
             self.persistent,
             quote(&self.provider),
@@ -143,14 +147,24 @@ impl Ticket {
             && self.path.join("active").is_file()
             && self.lock().is_err_and(|e| e == system::HELD)
     }
+    /// The answer is there, and something still works for it in its own process.
+    pub fn rests(&self) -> bool {
+        let over = |raw: Vec<u8>| {
+            json::parse(&raw).is_some_and(|v| !matches!(v["state"].text(), "running" | "starting"))
+        };
+        self.following() && fs::read(self.path.join("status")).is_ok_and(over)
+    }
     pub fn lock(&self) -> Result<system::Lock, String> {
         system::lock(&self.path.join("live"), false)
     }
     pub fn read(root: &Root, id: &str) -> Result<(Self, String), String> {
+        Self::read_in(&store(root)?, id)
+    }
+    fn read_in(dir: &Path, id: &str) -> Result<(Self, String), String> {
         if !valid(id) {
             return Err(BAD.into());
         }
-        let path = store(root)?.join(id);
+        let path = dir.join(id);
         if path.is_symlink() {
             return Err(STALE.into());
         }
@@ -170,6 +184,7 @@ impl Ticket {
             provider: v["provider"].text().into(),
             revision: v["revision"].number().ok_or(STALE)?,
             session: v["session"].text().into(),
+            own: v["own"].yes(),
         };
         let suspect = match v["state"].text() {
             "starting" => old(&file, 10),
@@ -195,6 +210,35 @@ impl Ticket {
         }
         Ok((this, raw))
     }
+}
+
+/// The run of this chat that still has something to do, although the connection that began it is
+/// gone. Nothing else can take its next message: the chat belongs to that process.
+pub(super) fn owner(root: &Root, chat: &Chat) -> Option<Ticket> {
+    owner_in(&store(root).ok()?, chat)
+}
+fn owner_in(dir: &Path, chat: &Chat) -> Option<Ticket> {
+    let session = chat.id.as_deref().filter(|id| !id.is_empty())?;
+    let provider = chat.connection.provider().bin();
+    let entries = fs::read_dir(dir).ok()?.flatten();
+    let active = entries.filter(|e| e.path().join("active").exists());
+    active
+        .filter_map(|e| Ticket::read_in(dir, &e.file_name().to_string_lossy()).ok())
+        .map(|(ticket, _)| ticket)
+        .find(|t| t.session == session && t.provider == provider && t.following())
+}
+/// A message of any connection is being answered on the files of the repository that this
+/// folder is in, or something still works for its answer. More than one project can have them.
+pub(super) fn busy(folder: &Path) -> bool {
+    let near = super::live::near(folder);
+    let all = super::roots().unwrap_or_default().into_iter();
+    let mut near = all.filter(|root| near(&root.dir));
+    near.any(|root| store(&root).is_ok_and(|dir| busy_in(&dir)))
+}
+fn busy_in(dir: &Path) -> bool {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut locks = entries.map(|e| e.path().join("live"));
+    locks.any(|lock| lock.exists() && system::lock(&lock, false).is_err_and(|e| e == system::HELD))
 }
 
 impl Project {
@@ -254,7 +298,10 @@ impl Project {
                     return Err(READ_ONLY.into());
                 }
                 let (ticket, status) = Ticket::read(&self.root, id)?;
+                // The answer that the window has is not the last one there any more. All of
+                // them stand in the log.
                 if !ticket.persistent
+                    || ticket.own
                     || (!status.contains(r#""state":"running""#) && !ticket.following())
                 {
                     return Err(STALE.into());
@@ -323,6 +370,12 @@ impl Tracker {
     pub fn persistent(&self) -> bool {
         self.ticket.persistent
     }
+    /// The assistant says something by itself after the answer.
+    pub fn goes_on(&mut self) {
+        self.ticket.revision += 1;
+        self.ticket.own = true;
+        let _ = self.ticket.record("running", "accepted", None);
+    }
     pub fn session(&mut self, id: &str) {
         self.ticket.session = id.to_owned();
         let delivery = if self.accepted {
@@ -346,6 +399,42 @@ impl Tracker {
 }
 
 #[test]
+fn the_run_of_a_chat_is_found_by_its_session_for_as_long_as_it_goes_on() {
+    use crate::connection::Connection;
+    let dir = std::env::temp_dir().join(super::random_code().unwrap());
+    let ticket = |n: &str, session: &str| {
+        let ticket = Ticket {
+            id: n.repeat(32),
+            path: dir.join(n.repeat(32)),
+            persistent: true,
+            provider: "codex".into(),
+            revision: 1,
+            session: session.into(),
+            own: false,
+        };
+        fs::create_dir_all(&ticket.path).unwrap();
+        fs::write(ticket.path.join("active"), b"").unwrap();
+        ticket
+    };
+    let (mine, other) = (ticket("a", "s1"), ticket("b", "s2"));
+    let mut chat = Chat::at(Connection::Codex, std::env::temp_dir(), None).unwrap();
+    assert!(owner_in(&dir, &chat).is_none() && !busy_in(&dir));
+    let guards = [mine, other].map(|t| Tracker::begin(t).unwrap());
+    guards[0].finish("done", "accepted", Some("s1"));
+    guards[1].finish("done", "accepted", Some("s2"));
+    assert!(owner_in(&dir, &chat).is_none(), "a chat without a session");
+    chat.id = Some("s1".into());
+    let found = owner_in(&dir, &chat).unwrap();
+    assert!(found.id == "a".repeat(32) && found.rests());
+    chat.connection = Connection::Claude;
+    assert!(owner_in(&dir, &chat).is_none());
+    chat.connection = Connection::Codex;
+    assert!(busy_in(&dir));
+    drop(guards);
+    assert!(owner_in(&dir, &chat).is_none() && !busy_in(&dir));
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
 fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard() {
     let path = std::env::temp_dir().join(super::random_code().unwrap());
     fs::create_dir(&path).unwrap();
@@ -356,11 +445,22 @@ fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard(
         provider: "codex".into(),
         revision: 1,
         session: "s1".into(),
+        own: false,
     };
-    let guard = Tracker::begin(ticket.clone()).unwrap();
+    let mut guard = Tracker::begin(ticket.clone()).unwrap();
     fs::write(path.join("active"), b"").unwrap();
+    assert!(ticket.following() && !ticket.rests());
     guard.finish("done", "accepted", None);
-    assert!(ticket.following());
+    assert!(ticket.following() && ticket.rests());
+    // The assistant speaks by itself: no message may come between now.
+    guard.goes_on();
+    assert!(ticket.following() && !ticket.rests());
+    let status = fs::read(path.join("status")).unwrap();
+    let status = json::parse(&status).unwrap();
+    assert_eq!(status["revision"].number(), Some(2u64));
+    assert!(status["own"].yes() && status["delivery"].text() == "accepted");
+    guard.finish("done", "accepted", None);
+    assert!(ticket.rests());
     assert!(
         fs::read_to_string(path.join("status"))
             .unwrap()

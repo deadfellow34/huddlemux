@@ -35,6 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod rules;
 mod template;
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,10 @@ pub enum Finds {
     RuleAdd(bool),
     RulePreset(bool, String),
     RuleRemove(bool, usize),
-    RulesLoaded(huddlemux_core::rules::Rules),
+    /// The rules of a computer, or why they could not be read.
+    RulesLoaded(String, Result<huddlemux_core::rules::Rules, String>),
+    /// They could not be written, so the list shows again what is there.
+    RulesUnsaved(String),
     SelectTemplate(usize),
     ToggleTemplateLocal,
     InstallTemplate(usize),
@@ -172,7 +176,9 @@ pub struct Tools {
     kind_filter: Option<Kind>,
     rules: huddlemux_core::rules::Rules,
     rule_input: String,
-    rules_loaded: bool,
+    /// Whose rules these are. Only those may be changed and written back.
+    rules_of: Option<String>,
+    rules_failed: Option<String>,
     preview: Option<Arc<template::Edit>>,
     undo: Option<Arc<template::Edit>>,
     template_idx: usize,
@@ -196,7 +202,8 @@ impl Default for Tools {
             kind_filter: None,
             rules: Default::default(),
             rule_input: String::new(),
-            rules_loaded: false,
+            rules_of: None,
+            rules_failed: None,
             preview: None,
             undo: None,
             template_idx: 0,
@@ -390,6 +397,15 @@ fn valid_artifact(root: &Path, path: &Path) -> bool {
     })
 }
 
+/// The name alone does not say that a folder can be made again. Git knows what is only built.
+fn disposable(root: &Path, path: &Path) -> bool {
+    let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let named = !matches!(rel, "build" | "dist");
+    valid_artifact(root, path) && huddlemux_core::git::only_ignored(root, rel).unwrap_or(named)
+}
+
 /// Read-only scan of Huddlemux cache and common regenerable build directories.
 fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
     let mut out = Vec::new();
@@ -415,7 +431,7 @@ fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
     };
     for (rel, kind, note) in ARTIFACTS {
         let full = root.join(rel);
-        if !valid_artifact(&root, &full) {
+        if !disposable(&root, &full) {
             continue;
         }
         let mut budget = 25_000;
@@ -438,8 +454,10 @@ fn scan_cleanup(project: Option<PathBuf>) -> Vec<CleanCandidate> {
 impl App {
     pub(crate) fn find_tools(&mut self, what: Finds) -> Task<Msg> {
         let active = self.tools_project();
+        let at = self.template_project();
+        let place = self.rules_place();
         let page = &mut self.tools;
-        if page.project != active {
+        if page.project != active || page.preview.as_ref().is_some_and(|e| e.project != at) {
             page.project = active.clone();
             page.preview = None;
             page.tries += 1;
@@ -505,17 +523,35 @@ impl App {
             }
             Finds::FilterKind(kind) => page.kind_filter = kind,
             Finds::RuleTyped(text) => page.rule_input = text,
-            Finds::RulesLoaded(rules) => {
+            Finds::RulesLoaded(of, _) if of != place => {}
+            Finds::RulesLoaded(of, Ok(rules)) => {
+                let page = &mut self.tools;
                 page.rules = rules;
-                page.rules_loaded = true;
+                page.rules_of = Some(of);
+                page.rules_failed = None;
+            }
+            Finds::RulesLoaded(_, Err(why)) => {
+                let page = &mut self.tools;
+                page.rules = Default::default();
+                page.rules_of = None;
+                page.rules_failed = Some(why);
+            }
+            Finds::RulesUnsaved(why) => {
+                let toast = self.toast(crate::toast::Toast::error(why));
+                return Task::batch([toast, self.load_rules()]);
             }
             Finds::RuleAdd(allow) => {
                 let pat = page.rule_input.trim().to_owned();
                 if pat.is_empty() {
                     return Task::none();
                 }
+                if !huddlemux_core::rules::Rules::fits(&pat) {
+                    return self.toast(crate::toast::Toast::error(
+                        "Kural en fazla 200 bayt olabilir ve tek satır olmalı.",
+                    ));
+                }
                 if let Some(why) = self.rules_write_blocked() {
-                    return self.toast(crate::toast::Toast::error(why));
+                    return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
                 page.rule_input.clear();
@@ -531,7 +567,7 @@ impl App {
             }
             Finds::RulePreset(allow, pat) => {
                 if let Some(why) = self.rules_write_blocked() {
-                    return self.toast(crate::toast::Toast::error(why));
+                    return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
                 let list = if allow {
@@ -546,7 +582,7 @@ impl App {
             }
             Finds::RuleRemove(allow, idx) => {
                 if let Some(why) = self.rules_write_blocked() {
-                    return self.toast(crate::toast::Toast::error(why));
+                    return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
                 let list = if allow {
@@ -567,47 +603,22 @@ impl App {
                 page.template_local_only = !page.template_local_only;
             }
             Finds::InstallTemplate(idx) => {
-                let Some(tpl) = TEMPLATES.get(idx) else {
+                if idx >= TEMPLATES.len() {
                     return Task::none();
-                };
-                let rel = tpl.rel_path.to_owned();
-                let content = tpl.content.to_owned();
-                let local_only = page.template_local_only;
-                if self.current().ssh.is_some() {
-                    let Some(link) = self.ssh_link().filter(|l| !l.pipe.closed()) else {
-                        return self.toast(crate::toast::Toast::error(
-                            "SSH bağlantısı kapalı. Önce yeniden bağlan.",
-                        ));
-                    };
-                    if !link.write {
-                        return self.toast(crate::toast::Toast::error(
-                            "Uzak projeye dosya yazmak için önce yazmayı aç.",
-                        ));
-                    }
-                    let pipe = link.pipe.clone();
-                    let project = link.root.clone();
-                    return blocking(
-                        move || {
-                            use crate::remote::Channel;
-                            let req = serde_json::json!({
-                                "op": "fs",
-                                "action": "write",
-                                "project": project,
-                                "path": rel,
-                                "content": content,
-                            });
-                            pipe.exchange(req)
-                                .map(|_| format!("{rel} uzak projeye kuruldu."))
-                        },
-                        |res| Finds::TemplateDone(res).into(),
-                    );
                 }
-                let Some(project) = active else {
-                    return self.toast(crate::toast::Toast::error("Önce bir proje klasörü aç."));
+                let local_only = page.template_local_only;
+                let far = self.current().ssh.is_some();
+                let place = match self.write_place() {
+                    Ok(place) => place,
+                    Err(why) => return self.toast(crate::toast::Toast::error(why)),
                 };
+                let project = self.template_project();
                 return blocking(
                     move || {
-                        let edit = template::Edit::preview(project, idx)?;
+                        let edit = match far {
+                            true => template::Edit::preview_far(project, place, idx)?,
+                            false => template::Edit::preview(project, idx)?,
+                        };
                         let edit = if edit.before.is_some() {
                             edit
                         } else {
@@ -622,7 +633,7 @@ impl App {
                 let Some(edit) = page
                     .preview
                     .take()
-                    .filter(|e| Some(&e.project) == active.as_ref() && e.idx == page.template_idx)
+                    .filter(|e| e.project == at && e.idx == page.template_idx)
                 else {
                     return Task::none();
                 };
@@ -641,7 +652,7 @@ impl App {
                 let Some(edit) = page
                     .undo
                     .clone()
-                    .filter(|e| Some(&e.project) == active.as_ref() && e.idx == page.template_idx)
+                    .filter(|e| e.project == at && e.idx == page.template_idx)
                 else {
                     return Task::none();
                 };
@@ -651,7 +662,7 @@ impl App {
                 );
             }
             Finds::LocalTemplate(Ok(Some(edit))) if !edit.applied() => {
-                if Some(&edit.project) == active.as_ref() && edit.idx == page.template_idx {
+                if edit.project == at && edit.idx == page.template_idx {
                     page.preview = Some(edit);
                 }
             }
@@ -719,7 +730,7 @@ impl App {
                             }
                         } else {
                             let root = active.and_then(|p| p.canonicalize().ok());
-                            if !root.is_some_and(|root| valid_artifact(&root, &item.path)) {
+                            if !root.is_some_and(|root| disposable(&root, &item.path)) {
                                 return Err("Temizlik hedefi değişti. Yeniden tara.".into());
                             }
                             fs::remove_dir_all(&item.path).map_err(|e| e.to_string())?;
@@ -744,87 +755,22 @@ impl App {
         }
         Task::none()
     }
-    fn rules_write_blocked(&self) -> Option<&'static str> {
-        self.current().ssh.as_ref()?;
-        let Some(link) = self.ssh_link().filter(|l| !l.pipe.closed()) else {
-            return Some("SSH bağlantısı kapalı. Önce yeniden bağlan.");
-        };
-        if !link.knows(huddlemux_core::rules::FEATURE) {
-            return Some(
-                "Uzak bilgisayardaki Huddlemux komut kurallarını desteklemiyor. Önce orayı güncelle.",
-            );
-        }
-        if !link.write {
-            return Some("Komut kurallarını uzak bilgisayarda değiştirmek için önce yazmayı aç.");
-        }
-        None
+    #[cfg(test)]
+    pub(crate) fn tools_open_templates(&mut self) {
+        self.tools.section = ToolsSection::Templates;
+        self.tools.template_local_only = false;
     }
-    fn load_rules(&self) -> Task<Msg> {
-        if self.current().ssh.is_some() {
-            let Some(link) = self
-                .ssh_link()
-                .filter(|l| !l.pipe.closed() && l.knows(huddlemux_core::rules::FEATURE))
-            else {
-                return Task::done(Finds::RulesLoaded(Default::default()).into());
-            };
-            let pipe = link.pipe.clone();
-            let project = link.root.clone();
-            return blocking(
-                move || {
-                    use crate::remote::Channel;
-                    let req = serde_json::json!({"op": huddlemux_core::rules::FEATURE, "project": project});
-                    let (_, val) = pipe.exchange(req).ok()?;
-                    let raw = val.to_string();
-                    Some(huddlemux_core::rules::Rules::parse(raw.as_bytes()))
-                },
-                |res| match res {
-                    Some(r) => Finds::RulesLoaded(r).into(),
-                    None => Msg::Seen,
-                },
-            );
-        }
-        blocking(huddlemux_core::rules::Rules::read, |r| {
-            Finds::RulesLoaded(r).into()
-        })
+    #[cfg(test)]
+    pub(crate) fn tools_preview(&self) -> Option<String> {
+        self.tools.preview.as_ref().map(|edit| edit.diff())
     }
-    fn save_rules(&self) -> Task<Msg> {
-        let rules = self.tools.rules.clone();
-        if self.current().ssh.is_some() {
-            let Some(link) = self
-                .ssh_link()
-                .filter(|l| !l.pipe.closed() && l.write && l.knows(huddlemux_core::rules::FEATURE))
-            else {
-                return Task::none();
-            };
-            let pipe = link.pipe.clone();
-            let project = link.root.clone();
-            return blocking(
-                move || {
-                    use crate::remote::Channel;
-                    let req = serde_json::json!({
-                        "op": huddlemux_core::rules::FEATURE,
-                        "project": project,
-                        "set": true,
-                        "rules": {"allow": rules.allow, "deny": rules.deny}
-                    });
-                    pipe.exchange(req).map(|_| ())
-                },
-                |res| match res {
-                    Ok(()) => Msg::Seen,
-                    Err(e) => Msg::Say(crate::toast::Toast::error(e)),
-                },
-            );
+    /// Names the project of the chat in view, wherever it is.
+    fn template_project(&self) -> PathBuf {
+        let t = self.current();
+        match &t.ssh {
+            Some(s) => format!("ssh:{}", s.space).into(),
+            None => t.chat.cwd.clone(),
         }
-        if !crate::platform::keeps() {
-            return Task::none();
-        }
-        blocking(
-            move || rules.save(),
-            |res| match res {
-                Ok(()) => Msg::Seen,
-                Err(e) => Msg::Say(crate::toast::Toast::error(e)),
-            },
-        )
     }
     /// The project of the chat in view, when it is on this computer.
     fn tools_project(&self) -> Option<PathBuf> {
@@ -1043,151 +989,13 @@ impl App {
         .into()
     }
 
-    /// Tab 2: Spacious Allowlist / Denylist command rules with 1-click presets (local & SSH).
-    fn tools_rules_tab(&self, c: Ink) -> El<'_> {
-        let input = field("Örn: git status veya rm -rf", &self.tools.rule_input)
-            .on_input(|s| Finds::RuleTyped(s).into())
-            .on_submit(Finds::RuleAdd(true).into());
-        let has_input = !self.tools.rule_input.trim().is_empty();
-        let allow_btn = press(
-            "İzin ver",
-            Look::Outline,
-            has_input.then(|| Finds::RuleAdd(true).into()),
-        );
-        let deny_btn = press(
-            "Engelle",
-            Look::Danger,
-            has_input.then(|| Finds::RuleAdd(false).into()),
-        );
-        let controls = row![input, allow_btn, deny_btn].spacing(8).align_y(Center);
-
-        // Quick-add preset pills inspired by Timujaponya/araclar.
-        let safe_presets = ["git status", "git diff", "cargo test", "npm test"];
-        let block_presets = ["rm -rf", "git push --force", "git reset --hard", "sudo"];
-        let preset_pill = |allow: bool, pat: &'static str| {
-            let tone = if allow { c.mint } else { c.red };
-            let txt = format!("+ {pat}");
-            El::from(
-                button(
-                    iced_selection::text(txt)
-                        .size(11.5)
-                        .font(mono())
-                        .style(crate::kit::ink(tone)),
-                )
-                .padding([3, 8])
-                .style(move |theme, status| {
-                    let c = colors(theme);
-                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: Some(if hot { c.active } else { c.sunken }.into()),
-                        text_color: tone,
-                        border: Border::default().rounded(6.).width(1).color(if hot {
-                            tone
-                        } else {
-                            c.edge
-                        }),
-                        ..Default::default()
-                    }
-                })
-                .on_press(Finds::RulePreset(allow, pat.to_owned()).into()),
-            )
-        };
-        let presets_row = UiRow::with_children(
-            safe_presets
-                .into_iter()
-                .map(|p| preset_pill(true, p))
-                .chain(block_presets.into_iter().map(|p| preset_pill(false, p)))
-                .collect::<Vec<_>>(),
-        )
-        .spacing(6)
-        .wrap()
-        .vertical_spacing(6);
-
-        let top_card = sheet(
-            vec![
-                small(
-                    "Engel kuralları her zaman önceliklidir. Yerel ve SSH izinlerinde geçerlidir.",
-                    c.muted,
-                ),
-                controls.into(),
-                column![small("Hızlı kurallar", c.muted), presets_row]
-                    .spacing(6)
-                    .into(),
-            ],
-            Padding::from([12, 14]),
-            c,
-        );
-
-        let rule_box = |title_str: &'static str,
-                        subtitle: &'static str,
-                        tone: Color,
-                        allow: bool,
-                        items: &[String]| {
-            let head = row![
-                text(title_str)
-                    .size(13.5)
-                    .font(weight(Weight::Semibold))
-                    .color(c.fg),
-                badge(items.len().to_string(), tone),
-            ]
-            .spacing(8)
-            .align_y(Center);
-            let content: El<'_> = if items.is_empty() {
-                small("Henüz kural eklenmedi.", c.muted)
-            } else {
-                let chips = items.iter().enumerate().map(|(i, pat)| {
-                    let rm = tool("close", "Kaldır", Finds::RuleRemove(allow, i).into(), c);
-                    let chip = row![
-                        iced_selection::text(pat.clone())
-                            .size(12)
-                            .font(mono())
-                            .style(crate::kit::ink(tone)),
-                        rm
-                    ]
-                    .spacing(4)
-                    .align_y(Center);
-                    El::from(
-                        container(chip)
-                            .padding([3, 7])
-                            .style(move |_| surface(c.sunken, c.edge, 7.)),
-                    )
-                });
-                UiRow::with_children(chips)
-                    .spacing(6)
-                    .wrap()
-                    .vertical_spacing(6)
-                    .into()
-            };
-            container(column![head, small(subtitle, c.muted), content].spacing(8))
-                .padding([12, 14])
-                .width(Fill)
-                .style(move |_| surface(c.layer, c.line(), 10.))
-        };
-
-        let allow_card = rule_box(
-            "İzinli komutlar",
-            "Onay sormadan çalışmasına izin verilen komut desenleri",
-            c.mint,
-            true,
-            &self.tools.rules.allow,
-        );
-        let deny_card = rule_box(
-            "Engelli komutlar",
-            "Her modda ve her asistanda otomatik reddedilen komutlar",
-            c.red,
-            false,
-            &self.tools.rules.deny,
-        );
-        let columns = row![allow_card, deny_card].spacing(12);
-        column![top_card, columns].spacing(14).into()
-    }
-
     /// Tab 3: Project instruction templates (AGENTS.md, CLAUDE.md, GEMINI.md, huddlemux.toml).
     fn tools_templates_tab(&self, c: Ink) -> El<'_> {
         let project = self.tools_project();
         let selected = self.tools.template_idx.min(TEMPLATES.len() - 1);
         let tpl = &TEMPLATES[selected];
 
+        let at = self.template_project();
         let mut selector: Vec<El<'_>> = Vec::new();
         for (i, item) in TEMPLATES.iter().enumerate() {
             let on = i == selected;
@@ -1282,13 +1090,13 @@ impl App {
             .tools
             .undo
             .as_ref()
-            .filter(|edit| edit.idx == selected && Some(&edit.project) == project.as_ref())
+            .filter(|edit| edit.idx == selected && edit.project == at)
             .map(|_| press_small("Geri al", Look::Outline, Some(Finds::UndoTemplate.into())));
         let review = self
             .tools
             .preview
             .as_ref()
-            .filter(|edit| edit.idx == selected && Some(&edit.project) == project.as_ref())
+            .filter(|edit| edit.idx == selected && edit.project == at)
             .map(|edit| {
                 let old = edit.before.as_deref().unwrap_or_default();
                 let merge = (!tpl.rel_path.ends_with(".toml") && !old.contains(tpl.content.trim()))
@@ -1346,7 +1154,7 @@ impl App {
 
         column![
             small(
-                "Yerel dosyaları değiştirmeden önce karşılaştır. SSH kurulumu dosyanın üzerine yazar.",
+                "Var olan bir dosyayı değiştirmeden önce karşılaştır. SSH’ta da önce önizleme açılır.",
                 c.muted
             ),
             row1,

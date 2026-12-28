@@ -525,7 +525,7 @@ impl App {
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".into());
         body = body.push(small(
-            format!("{} · {latency}", say("Son gecikme")),
+            format!("{} · {latency}", say("Son yanıt süresi")),
             c.muted,
         ));
         if let Some((queue, response, at)) = link.pipe.timing() {

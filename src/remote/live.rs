@@ -78,9 +78,10 @@ impl Current {
         )
     }
     fn decode(v: &Value<'_>) -> Option<Self> {
-        if !safe_id(v["session"].text()) {
-            return None;
-        }
+        Self::any(v).filter(|c| safe_id(&c.id))
+    }
+    /// Also one that has no name yet: the assistant gives it in the first turn.
+    fn any(v: &Value<'_>) -> Option<Self> {
         Some(Self {
             metrics: super::metrics::Metrics::decode(v),
             agents: v["agents"]
@@ -99,6 +100,10 @@ impl Current {
             ok: v["ok"].yes(),
             ..Self::default()
         })
+    }
+    /// An answer is being written, or a helper goes on after it.
+    fn works(&self) -> bool {
+        self.turn > 0 && (!self.done || self.agents.iter().any(|a| a.status.live()))
     }
 }
 /// The turn that runs or ran last, and the one before it, whose end a reader may have missed.
@@ -256,10 +261,13 @@ fn valid(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn record(live: &Path, tag: &str) -> Option<Current> {
+    any(live, tag).filter(|c| safe_id(&c.id))
+}
+fn any(live: &Path, tag: &str) -> Option<Current> {
     if !valid(tag) {
         return None;
     }
-    Current::decode(&json::parse(&channel::read(live, tag)?)?)
+    Current::any(&json::parse(&channel::read(live, tag)?)?)
 }
 /// What the second channel of a terminal has to say.
 enum Word {
@@ -274,19 +282,34 @@ pub(super) fn list(root: &Path) -> Vec<Terminal> {
     all.filter_map(|(dir, t)| (dir == root).then_some(t))
         .collect()
 }
+/// An assistant is at work in a terminal on the files of the repository that this folder is in,
+/// or a helper of its last answer.
+pub(super) fn works_in(folder: &Path) -> bool {
+    dir().is_ok_and(|live| at_work(&live, folder))
+}
+fn at_work(live: &Path, folder: &Path) -> bool {
+    let near = near(folder);
+    let mut all = tags(live).filter_map(|tag| any(live, &tag));
+    all.any(|c| c.works() && near(Path::new(&c.dir)))
+}
+/// Whether another folder has files of the repository that this one is in.
+pub(super) fn near(folder: &Path) -> impl Fn(&Path) -> bool + use<> {
+    let top = crate::git::top(folder).unwrap_or_else(|_| folder.into());
+    // Git on Windows writes `C:/x`, and all the others here are canonical.
+    let top = top.canonicalize().unwrap_or(top);
+    move |at| at.starts_with(&top) || top.starts_with(at)
+}
 /// All of them, each with its folder.
 pub(super) fn everywhere() -> Vec<(PathBuf, Terminal)> {
     dir().map(|live| open(&live)).unwrap_or_default()
 }
+fn tags(live: &Path) -> impl Iterator<Item = String> + use<> {
+    let records = fs::read_dir(live).into_iter().flatten().flatten();
+    let names = records.filter_map(|item| item.file_name().into_string().ok());
+    names.filter(|tag| valid(tag)).take(64)
+}
 fn open(live: &Path) -> Vec<(PathBuf, Terminal)> {
-    let Ok(records) = fs::read_dir(live) else {
-        return vec![];
-    };
-    records
-        .flatten()
-        .filter_map(|item| item.file_name().into_string().ok())
-        .filter(|tag| valid(tag))
-        .take(64)
+    tags(live)
         .filter_map(|tag| {
             let v = record(live, &tag)?;
             let terminal = Terminal {

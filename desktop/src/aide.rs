@@ -144,6 +144,7 @@ pub(crate) struct Sheet {
 }
 /// One that the user has told to stop.
 struct Ending {
+    /// What it is called where it runs, or its number on another computer.
     id: String,
     title: String,
     at: Instant,
@@ -392,11 +393,26 @@ impl Tab {
     }
     /// The assistant of this window runs it, and can be told to end only this one.
     pub(crate) fn may_stop(&self, turn: u64, row: &Agent) -> bool {
-        let ours = self.ssh.is_none() && self.worker.is_some() && !self.shows_crew(turn);
-        ours && self.chat.connection.subscription() && row.status.live() && !row.id().is_empty()
+        let ours = match &self.ssh {
+            Some(s) => {
+                let told = self.busy && turn == self.turn;
+                s.hears && !s.lost && (told || s.keeps_crew())
+            }
+            None => self.worker.is_some() && !row.id().is_empty(),
+        };
+        let ours = ours && !self.shows_crew(turn);
+        ours && self.chat.connection.subscription() && row.status.live()
+    }
+    /// The other computer does not say what it calls its sub-agents.
+    fn name_of(&self, row: &Agent) -> String {
+        match self.ssh {
+            Some(_) => format!("#{}", row.number),
+            None => row.id().to_owned(),
+        }
     }
     pub(crate) fn stopping(&self, row: &Agent) -> bool {
-        self.aides.endings.iter().any(|e| e.id == row.id())
+        let name = self.name_of(row);
+        self.aides.endings.iter().any(|e| e.id == name)
     }
     /// The chat for the search of a log, by the name it has got in the turn that runs.
     fn named_chat(&self) -> Chat {
@@ -434,7 +450,12 @@ impl Tab {
         let rows = || turns.clone().flat_map(|a| &a.agents);
         self.aides.endings.retain(|e| {
             // Of a chat that shows other messages now there is nothing to say.
-            let Some(row) = rows().find(|row| row.id() == e.id) else {
+            let there = e.id.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+            let named = |row: &&Agent| match there {
+                Some(n) => row.number == n,
+                None => row.id() == e.id,
+            };
+            let Some(row) = rows().find(named) else {
                 return false;
             };
             let words = match row.status {
@@ -643,18 +664,23 @@ impl App {
         if !t.may_stop(sheet.turn, &sheet.row) || t.stopping(&sheet.row) {
             return Task::none();
         }
-        let (tab, id) = (t.id, sheet.row.id().to_owned());
+        let (tab, id, number) = (t.id, t.name_of(&sheet.row), sheet.row.number);
         let title = sheet.row.title.clone();
         if let Some(worker) = &t.worker {
             worker.end(id.clone())
         }
+        let far = t.ssh.is_some();
         t.aides.endings.push(Ending {
             id: id.clone(),
             title,
             at: Instant::now(),
         });
         let late = move |()| Act::Late(tab, id.clone()).into();
-        Task::perform(async { tokio::time::sleep(ENDS).await }, late)
+        let late = Task::perform(async { tokio::time::sleep(ENDS).await }, late);
+        match far {
+            true => Task::batch([self.far_ends_agent(tab, number), late]),
+            false => late,
+        }
     }
     /// The rows of the chats go on; the sheets go with them.
     pub(crate) fn follow_aides(&mut self) -> Task<Msg> {

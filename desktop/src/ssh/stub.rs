@@ -83,6 +83,16 @@ impl Host {
             )?;
             return Ok(serde_json::from_str(&told).unwrap());
         }
+        if words("op") == "fs" {
+            let v = v.to_string();
+            let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
+            let told = huddlemux_core::ops::fs_answer(&self.dir, &v)?;
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == "staged-secrets" {
+            let told = huddlemux_core::git::leaks::staged(&self.dir)?.encode();
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
         let conn = provider(words("provider")).ok_or("Asistan yok.")?;
         let project = self.dir.clone();
         let mut chat = Chat::at(conn, project.clone(), None)?;
@@ -322,6 +332,7 @@ impl App {
                     huddlemux_core::remote::bridge::QUEUE_STEER.into(),
                     huddlemux_core::remote::bridge::QUEUE_FILES.into(),
                     huddlemux_core::mode::AGENTS.into(),
+                    huddlemux_core::remote::bridge::OWN_TURNS.into(),
                     huddlemux_core::jobs::shells::FEATURE.into(),
                     huddlemux_core::persona::FEATURE.into(),
                     huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),
@@ -338,6 +349,9 @@ impl App {
                     huddlemux_core::archive::author::FEATURE.into(),
                     huddlemux_core::remote::bridge::keeper::FEATURE.into(),
                     huddlemux_core::archive::week::FEATURE.into(),
+                    huddlemux_core::ops::REPLACE.into(),
+                    huddlemux_core::git::leaks::FEATURE.into(),
+                    "v20".into(),
                 ]
             },
             profile,
@@ -347,6 +361,8 @@ impl App {
             rows: Vec::new(),
             pipe: Pipe::to(move |v| host.answer(&v)),
             generation: 0,
+            line: 0,
+            write_asked: false,
             write: true,
             grant_seq: 0,
             list: Default::default(),

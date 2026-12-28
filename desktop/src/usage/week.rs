@@ -89,7 +89,7 @@ fn written(form: &Form, week: &Week) -> String {
         String::new(),
         said(format!("- Harcama (API karşılığı): {}", dollars(used.cost))),
         said(format!("- Token: {}", amount(used.split[0].unwrap_or(0)))),
-        said(format!("- Çalışılan sohbet: {}", used.parts[2].len())),
+        said(format!("- Çalışılan sohbet: {}", used.worked())),
         said(format!("- Commit: {}", week.count)),
     ];
     let list = |all: &mut Vec<String>, head: &str, rows: Vec<String>| {
@@ -221,7 +221,7 @@ impl App {
                 crate::busy_line::tokens(used.split[0].unwrap_or(0)),
                 "token"
             ),
-            figure(amount(used.parts[2].len() as u64), "sohbet"),
+            figure(amount(used.worked() as u64), "sohbet"),
             figure(amount(week.count as u64), "commit")
         ];
         let against = against(used.cost, week.before);
@@ -278,11 +278,7 @@ impl App {
             unpriced,
             space().height(2),
             chart::chart(&days, -1, used.at, c),
-            part(
-                "En çok harcayan sohbetler",
-                chats.collect(),
-                used.parts[2].len()
-            ),
+            part("En çok harcayan sohbetler", chats.collect(), used.worked()),
             commits
         ]
         .spacing(14)

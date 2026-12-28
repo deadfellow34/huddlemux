@@ -223,7 +223,57 @@ pub fn quote(text: &str) -> String {
     s
 }
 
+impl<'a> Value<'a> {
+    /// The entry of an object, which is there afterwards. None when this is no object.
+    pub fn entry(&mut self, key: &str) -> Option<&mut Value<'a>> {
+        let Self::Object(all) = self else {
+            return None;
+        };
+        let at = all.iter().position(|(k, _)| k == key).unwrap_or_else(|| {
+            all.push((key.to_owned().into(), Self::Null));
+            all.len() - 1
+        });
+        Some(&mut all[at].1)
+    }
+}
 impl Value<'_> {
+    /// For a file that people read and keep in Git: one entry in a line.
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        self.lines(&mut out, 0);
+        out.push('\n');
+        out
+    }
+    fn lines(&self, out: &mut String, depth: usize) {
+        fn all<T>(
+            out: &mut String,
+            depth: usize,
+            ends: [char; 2],
+            rows: &[T],
+            one: impl Fn(&mut String, &T),
+        ) {
+            out.push(ends[0]);
+            for (i, row) in rows.iter().enumerate() {
+                out.push_str(if i == 0 { "\n" } else { ",\n" });
+                out.push_str(&"  ".repeat(depth + 1));
+                one(out, row)
+            }
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+            out.push(ends[1])
+        }
+        match self {
+            Self::Array(a) if !a.is_empty() => {
+                all(out, depth, ['[', ']'], a, |out, v| v.lines(out, depth + 1))
+            }
+            Self::Object(o) if !o.is_empty() => all(out, depth, ['{', '}'], o, |out, (k, v)| {
+                out.push_str(&quote(k));
+                out.push_str(": ");
+                v.lines(out, depth + 1)
+            }),
+            _ => out.push_str(&self.encode()),
+        }
+    }
     pub fn encode(&self) -> String {
         match self {
             Self::Null => "null".into(),
@@ -256,6 +306,17 @@ mod tests {
         assert_eq!(first["s"].text(), "Türkçe 🌍 \n \" \\");
         assert_eq!(first["n"].number::<f64>(), Some(100.0));
         assert!(!obj["b"]["missing"].exists());
+    }
+    #[test]
+    fn a_file_for_people_has_one_entry_in_a_line() {
+        let mut v = parse(br#"{"a":[1,{"b":"x"}],"c":{},"d":[]}"#).unwrap();
+        *v.entry("e").unwrap() = Value::Bool(true);
+        *v.entry("c").unwrap() = Value::Null;
+        let text = v.pretty();
+        let told = "{\n  \"a\": [\n    1,\n    {\n      \"b\": \"x\"\n    }\n  ],\n  \"c\": null,\n  \"d\": [],\n  \"e\": true\n}\n";
+        assert_eq!(text, told);
+        assert_eq!(parse(text.as_bytes()).unwrap().encode(), v.encode());
+        assert!(Value::Null.entry("x").is_none());
     }
     #[test]
     fn invalid_records_are_rejected() {

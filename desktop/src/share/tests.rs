@@ -646,6 +646,15 @@ fn a_turn_in_a_terminal_is_shown_to_its_last_word() {
     assert_eq!(last, "Testler geçti, hata yok.");
 }
 
+/// What is hidden leaves the lines as they are, or a list and a code block fall apart.
+#[test]
+fn a_hidden_word_keeps_the_end_of_its_line() {
+    let text = "- /etc/hosts\n- iki\n```sh\ncd /Users/a\n```\nsonra /tmp";
+    let safe = "- [gizli]\n- iki\n```sh\ncd [gizli]\n```\nsonra [gizli]";
+    assert_eq!(safe_text(text), safe);
+    assert_eq!(safe_text("düz\tmetin "), "düz\tmetin ");
+}
+
 /// The numbers of the details go along, but no folder and nothing that a tool was given.
 #[test]
 fn a_page_learns_how_its_chat_stands_without_a_path_or_a_secret() {
@@ -686,6 +695,7 @@ fn a_page_learns_how_its_chat_stands_without_a_path_or_a_secret() {
         json!({"used":84_000,"size":200_000,"estimated":true})
     );
     assert_eq!(facts["book"]["stats"][4], 3_860_200);
+    assert_eq!(facts["book"]["partial_coverage"], false);
     let tools = facts["book"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 25);
     assert_eq!(tools[24][0], "Diğer");

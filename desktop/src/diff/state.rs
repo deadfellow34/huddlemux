@@ -572,7 +572,11 @@ impl State {
                 self.turn_end(self.end())
             }
             Key::Character("n" | "N") if self.takes && keys.is_empty() => self.chosen = self.span(),
-            Key::Named(Named::Escape) => self.let_go(),
+            Key::Named(Named::Escape) => {
+                // That is all it does then.
+                crate::layer::take_escape();
+                self.let_go()
+            }
             Key::Named(named) if keys.shift() => return self.step(named, keys),
             _ => return false,
         }

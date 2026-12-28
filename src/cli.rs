@@ -66,7 +66,8 @@ const HELP: &str = r#"
   /usage --quota          Abonelik kotaları ve yenilenme
   /usage [--all] [--api | --subscription]   Son 7 günün kullanımı
   /ask codex|claude [@dosya:ilk-son] SORU   Yan soru · API onaylı
-  /ask codex|claude @output:N:ilk-son SORU   Görevden alıntı\n  /agent codex|claude [--api] GÖREV    Bağımsız ajan başlat
+  /ask codex|claude @output:N:ilk-son SORU   Görevden alıntı
+  /agent codex|claude [--api] GÖREV    Bağımsız ajan başlat
   /subagents              Alt ajanları izle · Ctrl+B   İşlem ayrıntısı · Ctrl+T
   /agents                 Canlı görevler · Enter büyüt · x durdur
   /run [--writes DOSYA] PROGRAM [ARG...]   Onayla ve arka planda çalıştır
@@ -350,6 +351,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
     if rich {
         transcript::open()
     }
+    let mut leaves = false;
     loop {
         // Codex rewrites its model cache as new models and levels arrive.
         cat.refresh();
@@ -386,9 +388,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                     );
                 }
                 let items = excerpt(path, chat.connection.api(), chat.connection.provider());
-                for (user, text) in &items {
-                    history.add(*user, text)
-                }
+                history.open(path, &chat, &items);
                 let deep = rich && chat.thinking == crate::progress::Detail::Full;
                 let story = deep.then(|| huddlemux_core::archive::story::story(path, &chat, None));
                 // A log that cannot be read that way still has its messages.
@@ -421,8 +421,16 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         };
         let line = line.trim();
         if matches!(line, "/exit" | "/q" | "/quit") {
-            break;
+            if !tty || leaves || queue.rows().is_empty() {
+                break;
+            }
+            leaves = true;
+            transcript::warning(
+                "Sırada bekleyen mesajlar var, çıkarsan gönderilmezler. Yine de çıkmak için komutu tekrarla.",
+            );
+            continue;
         }
+        leaves = false;
         if line != "/review auto off" {
             work.after(&chat, false);
         }
@@ -554,8 +562,8 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 "/model" | "/effort" | "/connect" | "/thinking" | "/options"
             ) {
                 match change(line, &mut chat, &cat, &mut hud) {
-                    Ok(true) => engine.reconfigure(&chat),
-                    Ok(false) => {}
+                    // The next message brings it to the assistant.
+                    Ok(_) => {}
                     Err(e) if tty => transcript::warning(&e),
                     Err(e) => return Err(e),
                 }

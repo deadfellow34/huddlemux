@@ -146,3 +146,20 @@ fn chats_at_work_keep_their_places() {
     assert_eq!(live.ranks(&[(Some(7), None), c, opened]), [1, 2, 0]);
     assert_eq!(live.ranks(&[who(None, "a")]), [0]);
 }
+
+#[test]
+fn a_first_answer_here_is_not_listed_beside_its_own_chat() {
+    let mut a = app(&["bir", "iki"]);
+    let t = a.tab();
+    t.chat = Chat::at(Connection::Claude, "/proje".into(), None).unwrap();
+    t.add_doc(crate::app::Doc::new(true, "Soru".into()));
+    t.busy = true;
+    t.aides.named = Some((t.turn, "iki".into()));
+    a.arrange();
+    let own = a.rows.iter().filter(|r| matches!(r, ArchiveRow::Open(..)));
+    let logs = a
+        .rows
+        .iter()
+        .filter(|r| matches!(r, ArchiveRow::Session(_)));
+    assert_eq!((own.count(), logs.count()), (1, 1));
+}

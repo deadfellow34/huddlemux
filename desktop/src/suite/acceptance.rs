@@ -315,7 +315,7 @@ fn symbols_only_report_no_matches_after_the_current_search_finishes() {
     assert!(w.spot(&a, "Semboller aranıyor…").is_some());
     assert!(w.spot(&a, empty).is_none());
     let _ = a.pro_act(Act::SymQuery("abc".into()));
-    let _ = a.pro_act(Act::SymLoaded(first, Ok(vec![])));
+    let _ = a.pro_act(Act::SymLoaded(first, Ok(Default::default())));
     assert!(w.spot(&a, empty).is_none());
     let _ = a.pro_act(Act::SymSearch);
     let next = a.extra.suite.sym_request.as_ref().unwrap().key;
@@ -324,6 +324,6 @@ fn symbols_only_report_no_matches_after_the_current_search_finishes() {
     assert!(w.spot(&a, empty).is_none());
     let _ = a.pro_act(Act::SymSearch);
     let last = a.extra.suite.sym_request.as_ref().unwrap().key;
-    let _ = a.pro_act(Act::SymLoaded(last, Ok(vec![])));
+    let _ = a.pro_act(Act::SymLoaded(last, Ok(Default::default())));
     assert!(w.spot(&a, empty).is_some());
 }

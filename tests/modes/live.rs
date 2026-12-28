@@ -7,11 +7,10 @@ fn play(more: &str) -> String {
     let scenes = [scene; 6].join(",");
     format!(r#"{{{more}"scenes":[{scenes}]}}"#)
 }
-/// Sends with this model and effort. The terminal tells the engine beforehand.
+/// Sends with this model and effort.
 fn send(stage: &mut Stage, model: Option<&str>, effort: Option<&str>) {
     let own = |pick: Option<&str>| pick.map(str::to_owned);
     (stage.chat.model, stage.chat.effort) = (own(model), own(effort));
-    stage.engine.reconfigure(&stage.chat);
     stage.send("dene").unwrap();
     assert_eq!(stage.window.text, "tamam");
 }

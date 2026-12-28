@@ -345,6 +345,7 @@ impl App {
                 read,
                 write: 0,
                 total: input + read + output,
+                hour: 0,
             },
             sub: read / 3,
             count: 40,

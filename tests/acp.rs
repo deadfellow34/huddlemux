@@ -323,13 +323,15 @@ fn released_acp_session_recovers_its_selected_model() {
     engine
         .configure(&mut chat, "model", "flash", &mut out)
         .unwrap();
-    chat.remember_acp_options(&engine.local.as_ref().unwrap().settings);
     drop(engine);
     // The test server reports "pro" again at every resume.
-    let mut resumed = Engine::default();
-    resumed.open(&mut chat, false, &mut out).unwrap();
-    assert_eq!(chat.model.as_deref(), Some("flash"));
-    assert_eq!(out.0.model, "flash");
+    for _ in 0..2 {
+        let mut resumed = Engine::default();
+        resumed.open(&mut chat, false, &mut out).unwrap();
+        assert_eq!(chat.model.as_deref(), Some("flash"));
+        assert_eq!(out.0.model, "flash");
+        out.0.model.clear();
+    }
 }
 
 #[test]

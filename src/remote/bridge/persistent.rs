@@ -2,13 +2,13 @@
 //! process owns the engine/session lock. A dropped SSH connection drops a proxy,
 //! not the owner. The private local socket never listens on a network interface.
 use super::{
-    Action, BAD, Chat, IO, MAX_FRAME, MAX_REQUEST, Mode, Persona, QUEUE_STEER, READ_ONLY, Root,
-    STALE, STEER_IMAGES, Slot, Value, aide, ask, connection,
+    Action, BAD, Chat, END_AGENT, IO, MAX_FRAME, MAX_REQUEST, Mode, Persona, QUEUE_STEER,
+    READ_ONLY, Root, STALE, STEER_IMAGES, Slot, Value, aide, ask, connection,
     delivery::Ticket,
     frame, fs, json, quote, roots, seen, system,
-    worker::{MODES, Rights},
+    worker::{Able, MODES, Rights},
 };
-use crate::picture::Picture;
+use crate::{agents::Agent, between::Beside, git::opinion::Proof, picture::Picture};
 use std::{
     collections::VecDeque,
     io::{BufReader, Write},
@@ -19,12 +19,17 @@ use std::{
     },
     path::PathBuf,
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 const LOST: &str = "Kalıcı göreve erişilemiyor. Teslim kaydını denetle. Mesaj tekrar gönderilmedi.";
 const LIMIT: Duration = Duration::from_secs(3);
+/// So long the owner stays after everything is done.
+const LINGER: Duration = Duration::from_secs(30);
+/// A command that was left running keeps the owner for so long without any window.
+const ALONE: Duration = Duration::from_secs(12 * 60 * 60);
 
 fn socket(t: &Ticket) -> Result<PathBuf, String> {
     // Unix socket names have a small fixed limit, particularly on Darwin.
@@ -134,7 +139,7 @@ pub(super) fn launch(
     root: &Root,
     action: Action,
     capacity: Option<u64>,
-    asks: bool,
+    able: Able,
     rights: Rights,
     ticket: Ticket,
 ) -> Result<String, String> {
@@ -148,18 +153,31 @@ pub(super) fn launch(
         .as_ref()
         .map_or("null".into(), |p| p.encode());
     let input = format!(
-        r#"{{"project":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{asks},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
+        r#"{{"project":{},"provider":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{},"hears":{},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
         quote(&root.id),
+        quote(&ticket.provider),
         quote(&ticket.id),
         wire(&slot.chat),
         quote(&text),
         capacity.unwrap_or_default(),
+        able.asks,
+        able.hears,
         quote(rights.0.name()),
         rights.1,
         crate::lang::english()
     );
     if input.len() >= MAX_FRAME {
         return Err(BAD.into());
+    }
+    let begun = format!(r#"{{"revision":{},"active":true}}"#, ticket.revision);
+    if let Some(owner) = slot.detached.as_ref().filter(|t| t.rests()) {
+        // What still works there would end with another owner.
+        let taken = hand_on(owner, &input);
+        if taken.is_ok() || ticket.path.join("started").exists() {
+            slot.revision = ticket.revision;
+            slot.detached = Some(ticket);
+            return taken.map(|()| begun);
+        }
     }
     let path = socket(&ticket)?;
     let program = std::env::current_exe().map_err(|_| IO)?;
@@ -194,7 +212,24 @@ pub(super) fn launch(
     }
     slot.revision = ticket.revision;
     slot.detached = Some(ticket);
-    Ok(format!(r#"{{"revision":{},"active":true}}"#, slot.revision))
+    Ok(begun)
+}
+/// Gives the next message to the owner of the last one, whose helpers still work.
+fn hand_on(owner: &Ticket, order: &str) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket(owner)?).map_err(|_| LOST)?;
+    settings(&stream)?;
+    let run = quote(&owner.id);
+    writeln!(
+        stream,
+        r#"{{"run":{run},"request":{{"op":"send","order":{order}}}}}"#
+    )
+    .map_err(|_| IO)?;
+    let data = frame(&mut BufReader::new(stream), MAX_REQUEST)?.ok_or(LOST)?;
+    let reply = json::parse(&data).ok_or(BAD)?;
+    if reply["error"].exists() {
+        return Err(reply["error"].text().to_owned());
+    }
+    Ok(())
 }
 
 fn settings(stream: &UnixStream) -> Result<(), String> {
@@ -207,7 +242,31 @@ pub(super) fn proxy(slot: &mut Slot, v: &Value<'_>, write: bool) -> Result<Strin
     if !write && !matches!(v["op"].text(), "poll" | aide::FEATURE) {
         return Err(READ_ONLY.into());
     }
-    forward(slot, &v.encode(), &mut false)
+    let body = match forward(slot, &v.encode(), &mut false) {
+        // It ended with its last helper. Their logs are still there.
+        Err(_) if v["op"].text() == aide::FEATURE && !slot.active() => return left(slot, v),
+        body => body?,
+    };
+    if v["op"].text() == "listen" {
+        // The owner counts the turns that its assistant begins by itself as well.
+        let told = json::parse(body.as_bytes()).ok_or(BAD)?;
+        slot.revision = told["revision"].number().ok_or(BAD)?;
+    }
+    Ok(body)
+}
+
+/// What the logs of the helpers are called. A window is never told.
+fn names(rows: &[Agent]) -> String {
+    let rows: Vec<_> = rows.iter().map(|a| quote(a.id())).collect();
+    rows.join(",")
+}
+/// The page of a helper whose owner is gone, from the row that the last poll has told.
+fn left(slot: &mut Slot, v: &Value<'_>) -> Result<String, String> {
+    if slot.aide.is_none() && matches!(v["first"], Value::Bool(false)) {
+        // The window has what the owner has told. Another reader begins at the start.
+        return Ok(r#"{"anew":true}"#.into());
+    }
+    slot.tell_aide(v)
 }
 
 /// Rebuild this request from the resolved uploads. Keep the versioned operation
@@ -308,21 +367,79 @@ fn exchange(
     }
     if reply["chat"].exists() {
         restore(&mut slot.chat, &reply["chat"])?;
+        slot.chat.last_diff = Proof::read(&reply["proof"]).map(Arc::new);
+        let rows = reply["body"]["agents"].items().iter();
+        let mut rows: Vec<_> = rows.filter_map(Agent::decode).collect();
+        for (row, name) in rows.iter_mut().zip(reply["names"].items()) {
+            row.call(name.text())
+        }
+        if let Ok(mut state) = slot.progress.lock() {
+            state.agents = rows
+        }
     }
     Ok(reply["body"].encode())
 }
 
 #[test]
-fn an_owner_refusal_releases_images_but_a_lost_reply_does_not() {
-    let (mut slot, _) = super::worker::ready(crate::model::Provider::Codex);
-    slot.detached = Some(Ticket {
+fn the_page_of_a_helper_outlives_its_owner() {
+    use crate::{agents::Roster, model::Provider};
+    let mut roster = Roster::default();
+    let start = br#"{"threadId":"root","item":{"type":"subAgentActivity","kind":"started","agentThreadId":"child","task":"Bak"}} "#;
+    roster.codex("root", &json::parse(start).unwrap());
+    let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
+    slot.detached = Some(gone());
+    let (mut client, mut owner) = UnixStream::pair().unwrap();
+    let (chat, rows) = (wire(&slot.chat), crate::agents::encode(&roster.rows));
+    let names = names(&roster.rows);
+    writeln!(
+        owner,
+        r#"{{"body":{{"agents":[{rows}]}},"chat":{chat},"names":[{names}]}}"#
+    )
+    .unwrap();
+    exchange(&mut slot, &mut client, "{}", &mut false).unwrap();
+    assert_eq!(slot.progress.lock().unwrap().agents[0].id(), "child");
+    let ask = |slot: &mut Slot, first: bool| {
+        let v = format!(r#"{{"op":"aide","agent":1,"first":{first}}}"#);
+        proxy(slot, &json::parse(v.as_bytes()).unwrap(), false).unwrap()
+    };
+    assert!(ask(&mut slot, true).contains(r#""none":true"#));
+    assert_eq!(ask(&mut slot, false), r#"{"anew":true}"#);
+}
+
+#[cfg(test)]
+fn gone() -> Ticket {
+    let path = std::env::temp_dir().join(super::random_code().unwrap());
+    fs::create_dir(&path).unwrap();
+    Ticket {
         id: "a".repeat(32),
-        path: PathBuf::new(),
+        path,
         persistent: true,
         provider: "codex".into(),
         revision: 1,
         session: "s1".into(),
-    });
+        own: false,
+    }
+}
+
+#[test]
+fn the_changes_of_a_turn_come_back_from_its_owner() {
+    let (mut slot, _) = super::worker::ready(crate::model::Provider::Codex);
+    slot.detached = Some(gone());
+    let proof =
+        r#"{"root":"/p","scope":"--all","branch":"","patch":"x","lines":[["a.rs","+",3,"bir"]]}"#;
+    for (proof, files) in [(proof, 1), ("null", 0)] {
+        let (mut client, mut owner) = UnixStream::pair().unwrap();
+        let chat = wire(&slot.chat);
+        writeln!(owner, r#"{{"body":{{}},"chat":{chat},"proof":{proof}}}"#).unwrap();
+        exchange(&mut slot, &mut client, "{}", &mut false).unwrap();
+        assert_eq!(slot.chat.last_diff.as_ref().map_or(0, |p| p.count()), files);
+    }
+}
+
+#[test]
+fn an_owner_refusal_releases_images_but_a_lost_reply_does_not() {
+    let (mut slot, _) = super::worker::ready(crate::model::Provider::Codex);
+    slot.detached = Some(gone());
     for (response, retained) in [(r#"{"error":"stale"}"#, false), ("", true)] {
         let (mut client, mut owner) = UnixStream::pair().unwrap();
         if !response.is_empty() {
@@ -415,6 +532,8 @@ fn command(
             })
         }
         MODES => slot.pick(v["mode"].text()),
+        "listen" => slot.listen(root),
+        END_AGENT => slot.end(v["agent"].number().ok_or(BAD)?),
         "cancel" => {
             slot.stop();
             Ok("{}".into())
@@ -423,13 +542,15 @@ fn command(
     }
 }
 
+/// Answers one request. Gives the place at which the next message is asked about when that
+/// has come to this owner.
 fn handle(
     root: &Root,
     ticket: &Ticket,
     slot: &mut Slot,
     readers: &mut Readers,
     mut stream: UnixStream,
-) -> Result<(), String> {
+) -> Result<Option<Door>, String> {
     settings(&stream)?;
     let input = frame(&mut BufReader::new(&stream), MAX_REQUEST * 2)?.ok_or(BAD)?;
     let request = json::parse(&input).ok_or(BAD)?;
@@ -437,18 +558,38 @@ fn handle(
         return Err(STALE.into());
     }
     let v = &request["request"];
-    let response = match command(root, slot, readers, v) {
+    let mut door = None;
+    let body = match v["op"].text() {
+        "send" => begin(root, slot, &v["order"]).map(|new| {
+            door = Some(new);
+            "{}".to_owned()
+        }),
+        _ => command(root, slot, readers, v),
+    };
+    let response = match body {
         Ok(body) => {
-            let chat = if v["op"].text() == "poll" {
-                wire(&slot.chat)
-            } else {
-                "null".into()
-            };
-            format!(r#"{{"body":{body},"chat":{chat}}}"#)
+            let polls = v["op"].text() == "poll";
+            let chat = polls.then(|| wire(&slot.chat));
+            let chat = chat.as_deref().unwrap_or("null");
+            // What the turn has changed, for a second opinion once this process is gone.
+            let proof = slot
+                .chat
+                .last_diff
+                .as_ref()
+                .filter(|_| polls && !slot.active());
+            let proof = proof.map_or_else(|| "null".into(), |p| p.wire());
+            let names = slot.progress.lock().map(|s| names(&s.agents));
+            let names = names.ok().filter(|_| polls).unwrap_or_default();
+            format!(r#"{{"body":{body},"chat":{chat},"proof":{proof},"names":[{names}]}}"#)
         }
         Err(error) => format!(r#"{{"error":{}}}"#, quote(&error)),
     };
-    writeln!(stream, "{response}").map_err(|_| IO.to_owned())
+    // Whoever asked may be gone by now. The message is here all the same.
+    let told = writeln!(stream, "{response}").map_err(|_| IO.to_owned());
+    if door.is_none() {
+        told?
+    }
+    Ok(door)
 }
 
 struct Bound(PathBuf, PathBuf);
@@ -458,37 +599,77 @@ impl Drop for Bound {
         let _ = fs::remove_file(&self.1);
     }
 }
+/// The place at which a window asks about one message.
+struct Door {
+    ticket: Ticket,
+    listener: UnixListener,
+    _bound: Bound,
+}
+impl Door {
+    fn open(ticket: Ticket) -> Result<Self, String> {
+        let path = socket(&ticket)?;
+        let listener = UnixListener::bind(&path).map_err(|_| IO)?;
+        let bound = Bound(path, ticket.path.join("active"));
+        listener.set_nonblocking(true).map_err(|_| IO)?;
+        Ok(Self {
+            ticket,
+            listener,
+            _bound: bound,
+        })
+    }
+}
 
-fn owner(root: Root, ticket: &Ticket, v: &Value<'_>) -> Result<(), String> {
-    let path = socket(ticket)?;
-    let listener = UnixListener::bind(&path).map_err(|_| IO)?;
-    let _guard = Bound(path, ticket.path.join("active"));
-    listener.set_nonblocking(true).map_err(|_| IO)?;
-    crate::lang::choose(v["english"].yes());
+/// Starts the message of an order. A second process cannot do that again.
+fn begin(root: &Root, slot: &mut Slot, v: &Value<'_>) -> Result<Door, String> {
+    let (ticket, status) = Ticket::read(root, v["delivery_id"].text())?;
+    if !ticket.persistent || !status.contains(r#""state":"starting""#) {
+        return Err(STALE.into());
+    }
+    fs::File::create_new(ticket.path.join("started")).map_err(|_| STALE)?;
+    let path = ticket.path.clone();
+    let door = start(root, slot, ticket, v);
+    if door.is_err() {
+        let _ = fs::File::create_new(path.join("aborted"));
+    }
+    door
+}
+fn start(root: &Root, slot: &mut Slot, ticket: Ticket, v: &Value<'_>) -> Result<Door, String> {
+    let door = Door::open(ticket)?;
+    let ticket = &door.ticket;
     let mut chat = Chat::at(connection(&ticket.provider)?, root.dir.clone(), None)?;
     restore(&mut chat, &v["chat"])?;
     if v["persona"].exists() {
         chat.persona = Some(Persona::parse(&v["persona"]).into())
     }
-    let mut slot = Slot::new(chat);
-    slot.revision = ticket.revision.checked_sub(1).ok_or(BAD)?;
     let rights = (Mode::picked(v["mode"].text()).ok_or(BAD)?, v["plan"].yes());
-    let paths = v["files"]
-        .items()
-        .iter()
-        .map(|p| PathBuf::from(p.text()))
-        .collect();
+    let paths = v["files"].items().iter();
+    let paths = paths.map(|p| PathBuf::from(p.text())).collect();
     let action = Action::Send(v["text"].text().into(), paths);
     let window = v["capacity"].number::<u64>().filter(|&n| n > 0);
-    slot.launch(
-        action,
-        &root,
-        window,
-        v["asks"].yes(),
-        rights,
-        Some(ticket.clone()),
-    )?;
+    let able = Able {
+        asks: v["asks"].yes(),
+        hears: v["hears"].yes(),
+    };
+    slot.chat = chat;
+    slot.revision = ticket.revision.checked_sub(1).ok_or(BAD)?;
+    slot.launch(action, root, window, able, rights, Some(ticket.clone()))?;
     system::atomic(&ticket.path.join("active"), b"").map_err(|_| IO)?;
+    Ok(door)
+}
+/// Nothing works any more for this owner. A command that was left running alone does not
+/// keep it for ever once nobody comes by.
+fn over(slot: &Slot, last_client: Instant) -> bool {
+    let crew = |s: &super::worker::State| s.agents.iter().any(|a| a.status.live());
+    !slot.active()
+        && !slot.progress.lock().is_ok_and(|s| crew(&s))
+        && (slot.beside() == Beside::Nothing || last_client.elapsed() > ALONE)
+}
+
+fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
+    crate::lang::choose(v["english"].yes());
+    let connection = connection(v["provider"].text())?;
+    let mut slot = Slot::new(Chat::at(connection, root.dir.clone(), None)?);
+    let mut door = begin(&root, &mut slot, v)?;
     let mut checked = Instant::now();
     let mut last_client = Instant::now();
     let mut finished = None;
@@ -506,18 +687,17 @@ fn owner(root: Root, ticket: &Ticket, v: &Value<'_>) -> Result<(), String> {
             readers.expire();
             checked = Instant::now();
         }
-        if !slot.active()
-            && !slot
-                .progress
-                .lock()
-                .is_ok_and(|s| s.agents.iter().any(|a| a.status.live()))
-            && finished.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(30)
-        {
+        if !over(&slot, last_client) {
+            finished = None
+        } else if finished.get_or_insert_with(Instant::now).elapsed() > LINGER {
             break;
         }
-        match listener.accept() {
+        match door.listener.accept() {
             Ok((stream, _)) => {
-                let _ = handle(&root, ticket, &mut slot, &mut readers, stream);
+                let next = handle(&root, &door.ticket, &mut slot, &mut readers, stream);
+                if let Ok(Some(next)) = next {
+                    door = next
+                }
                 last_client = Instant::now();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -542,15 +722,5 @@ pub fn serve() -> Result<(), String> {
         .into_iter()
         .find(|r| r.id == v["project"].text() && r.valid())
         .ok_or(super::DENIED)?;
-    let (ticket, status) = Ticket::read(&root, v["delivery_id"].text())?;
-    if !ticket.persistent || !status.contains(r#""state":"starting""#) {
-        return Err(STALE.into());
-    }
-    // A second process cannot replay a previously started delivery.
-    fs::File::create_new(ticket.path.join("started")).map_err(|_| STALE)?;
-    let result = owner(root, &ticket, &v);
-    if result.is_err() {
-        let _ = fs::File::create_new(ticket.path.join("aborted"));
-    }
-    result
+    owner(root, &v)
 }

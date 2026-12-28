@@ -154,6 +154,34 @@ fn the_facts_of_a_chat_name_its_model_and_what_it_used() {
 }
 
 #[test]
+fn an_ended_turn_does_not_tell_how_full_a_chat_is_that_went_on_elsewhere() {
+    let of = |used, capacity| Context {
+        used,
+        capacity,
+        ..Default::default()
+    };
+    let turn = Some(of(Some(90), Some(200)));
+    let both = |c: Context| (c.used, c.capacity);
+    // While it runs the turn knows best, and the log may not know the size.
+    assert_eq!(
+        both(filled(turn, true, of(Some(20), None))),
+        (Some(90), Some(200))
+    );
+    assert_eq!(
+        both(filled(turn, false, of(Some(20), None))),
+        (Some(20), Some(200))
+    );
+    assert_eq!(
+        both(filled(turn, false, of(None, None))),
+        (Some(90), Some(200))
+    );
+    assert_eq!(
+        both(filled(None, false, of(Some(20), Some(100)))),
+        (Some(20), Some(100))
+    );
+}
+
+#[test]
 fn only_a_share_that_may_write_begins_and_changes_chats() {
     let new =
         |name: &str, more: &str| format!("{{'page':true,'op':'new','connection':'{name}'{more}}}");

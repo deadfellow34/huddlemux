@@ -125,7 +125,11 @@ fn earlier(docs: &mut Vec<Doc>, quotes: Vec<(bool, String)>) -> bool {
     if !docs.is_empty() {
         return false;
     }
-    docs.extend(quotes.into_iter().map(|(user, text)| Doc::new(user, text)));
+    docs.extend(
+        quotes
+            .into_iter()
+            .map(|(user, text)| Doc::quote(user, text)),
+    );
     true
 }
 impl Tab {

@@ -31,7 +31,11 @@ pub struct Pipe {
     queue: Arc<Dispatcher>,
 }
 
-pub(super) const FULL: &str = "SSH istek sırası dolu. Birazdan yeniden dene.";
+pub(crate) const FULL: &str = "SSH istek sırası dolu. Birazdan yeniden dene.";
+/// Nothing is wrong over there, only too much was asked at the same time.
+pub(crate) fn crowded(why: &str) -> bool {
+    why == FULL
+}
 type Reply = Result<Value, String>;
 struct Job {
     request: Value,
@@ -334,6 +338,27 @@ pub(super) fn command(p: &Profile, line: &str) -> Result<Command, String> {
         .stderr(Stdio::piped());
     Ok(cmd)
 }
+impl Profile {
+    /// OpenSSH with a port of this computer that leads to one over there, on the same way as
+    /// the connection itself.
+    pub(crate) fn tunnel(&self, local: u16, remote: u16) -> Result<Command, String> {
+        let mut args = arguments(self, "")?;
+        // There is no line for the shell over there, and this forwarding is meant.
+        args.pop();
+        let none = args
+            .iter_mut()
+            .find(|arg| *arg == "ClearAllForwardings=yes");
+        *none.ok_or("Geçersiz tünel bağlantısı veya port.")? = "ExitOnForwardFailure=yes".into();
+        let way = format!("127.0.0.1:{local}:127.0.0.1:{remote}");
+        args.splice(0..0, ["-N".into(), "-L".into(), way]);
+        let mut cmd = Command::new(executable()?);
+        cmd.args(args)
+            .env_remove("SSH_ASKPASS")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("LC_ALL", "C");
+        Ok(cmd)
+    }
+}
 fn arguments(p: &Profile, line: &str) -> Result<Vec<String>, String> {
     p.validate()?;
     let mut args = [
@@ -609,7 +634,7 @@ impl Pipe {
 #[cfg(any(test, feature = "visual-test"))]
 impl Pipe {
     /// A pipe that ends in this process.
-    pub(super) fn to(
+    pub(crate) fn to(
         mut answer: impl FnMut(Value) -> Result<Value, String> + Send + 'static,
     ) -> Arc<Self> {
         let queue = Arc::new(Dispatcher::default());
@@ -643,8 +668,24 @@ impl Channel for Pipe {
 impl Pipe {
     /// Release our strong reference while a remote verification runs. Idle
     /// follow and history polls only run when the link owns the pipe alone.
-    pub(crate) fn suite_request(self: Arc<Self>, mut req: Value) -> Result<(u64, Value), String> {
-        if req["op"] != "verify" {
+    pub(crate) fn suite_request(self: Arc<Self>, req: Value) -> Result<(u64, Value), String> {
+        // Its sender lives as long as the request, so nobody stops it.
+        let (_goes_on, stop) = mpsc::channel();
+        self.checked(req, &stop)
+    }
+    /// What may take minutes runs beside the other requests over there: an answer that is
+    /// late would end the connection. `stop` ends it with a word, or when its sender is gone.
+    pub(crate) fn checked(
+        self: Arc<Self>,
+        mut req: Value,
+        stop: &mpsc::Receiver<()>,
+    ) -> Result<(u64, Value), String> {
+        let long = match req["op"].as_str() {
+            Some("verify" | "profile-hook") => true,
+            Some("intel") => req["action"] == "bench",
+            _ => false,
+        };
+        if !long {
             return self.round_trip(req);
         }
         let project = req["project"].clone();
@@ -655,15 +696,20 @@ impl Pipe {
         };
         let weak = Arc::downgrade(&self);
         drop(self);
-        loop {
+        let ask = |op: &str| {
             let pipe = weak.upgrade().filter(|p| !p.closed()).ok_or(LOST)?;
-            let next =
-                pipe.round_trip(json!({"op":"verify_poll","project":project,"check":check}))?;
-            drop(pipe);
+            pipe.round_trip(json!({"op":op,"project":project,"check":check}))
+        };
+        loop {
+            let next = ask("verify_poll")?;
             if next.1["pending"] != true {
                 return Ok(next);
             }
-            thread::sleep(Duration::from_millis(400));
+            let pause = stop.recv_timeout(Duration::from_millis(400));
+            if !matches!(pause, Err(mpsc::RecvTimeoutError::Timeout)) {
+                ask("verify_stop")?;
+                return Err("Doğrulama durduruldu.".into());
+            }
         }
     }
 }
@@ -702,6 +748,25 @@ impl Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tunnel_goes_the_same_way_as_the_connection() {
+        let p = Profile {
+            name: "Ofis".into(),
+            host: "ofis.local".into(),
+            user: "ali".into(),
+            port: "2222".into(),
+            ..Profile::default()
+        };
+        let cmd = p.tunnel(5173, 3000).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[..3], ["-N", "-L", "127.0.0.1:5173:127.0.0.1:3000"]);
+        assert!(args.contains(&"ExitOnForwardFailure=yes") && args.contains(&"BatchMode=yes"));
+        assert!(!args.iter().any(|a| a.contains("ClearAllForwardings")));
+        assert_eq!(
+            args[args.len() - 5..],
+            ["-p", "2222", "-l", "ali", "ofis.local"]
+        );
+    }
     #[test]
     fn pending_reads_share_a_slot_and_controls_have_reserved_capacity() {
         let queue = Dispatcher::default();
@@ -780,6 +845,41 @@ mod tests {
             .unwrap();
         assert_eq!(sequence, 3);
         assert_eq!(result["ok"], true);
+    }
+
+    #[test]
+    fn hooks_and_comparisons_do_not_hold_the_channel_and_can_be_stopped() {
+        for req in [
+            json!({"op":"profile-hook","command":"x"}),
+            json!({"op":"intel","action":"bench"}),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let pipe = Pipe::to(move |v| match v["op"].as_str().unwrap() {
+                "verify_poll" => Ok(json!({"pending":true})),
+                "verify_stop" => {
+                    tx.send(v["check"].clone()).unwrap();
+                    Ok(json!({}))
+                }
+                _ => {
+                    assert_eq!(v["background"], true);
+                    Ok(json!({"check":"ticket"}))
+                }
+            });
+            let (goes_on, stop) = mpsc::channel();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                drop(goes_on)
+            });
+            assert!(pipe.clone().checked(req, &stop).is_err());
+            assert_eq!(rx.try_recv().unwrap(), "ticket");
+        }
+        // Everything else is answered at once.
+        let pipe = Pipe::to(|v| {
+            assert!(v["background"].is_null());
+            Ok(json!({"ok":true}))
+        });
+        let quick = json!({"op":"intel","action":"deps"});
+        assert_eq!(pipe.clone().suite_request(quick).unwrap().1["ok"], true);
     }
 
     #[test]

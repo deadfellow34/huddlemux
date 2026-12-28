@@ -146,7 +146,8 @@ pub fn log_of(chat: &Chat) -> Option<PathBuf> {
     let index = Index::new().ok()?;
     index.transcript(chat.connection.provider(), id, &chat.cwd)
 }
-/// The logs of the sub-agents, also of those that a workflow started. A link is none.
+/// The logs of the sub-agents, also of those that a workflow started. A link is none, nor is
+/// the journal of the workflow.
 pub(super) fn crew(folder: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut folders = vec![(folder.to_owned(), 0)];
@@ -156,7 +157,10 @@ pub(super) fn crew(folder: &Path) -> Vec<PathBuf> {
             let path = item.path();
             if kind.is_dir() && depth < 2 {
                 folders.push((path, depth + 1))
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && item.file_name().to_string_lossy().starts_with("agent-")
+            {
                 found.push(path)
             }
             if found.len() + folders.len() >= LOGS {

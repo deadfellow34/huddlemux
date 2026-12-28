@@ -130,6 +130,16 @@ pub struct Find {
     /// Tells a worker that what it looks for is no longer wanted.
     turn: Arc<AtomicUsize>,
 }
+impl Find {
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> bool {
+        self.looking || self.coming
+    }
+    /// The chat before this one was read. `find_on` goes on from there.
+    pub(crate) fn told(&mut self) {
+        self.coming |= std::mem::take(&mut self.looking)
+    }
+}
 struct Read {
     key: u64,
     /// Changes with what the message shows.
@@ -190,9 +200,11 @@ pub struct Older {
     docs: past::Page,
     end: Option<u64>,
     skipped: Vec<u64>,
+    /// The words stand in these messages. Else in none, down to the first one.
+    found: bool,
 }
 
-/// Reads back until the words stand in a message. None: in none of them.
+/// Reads back until the words stand in a message. None if that is not wanted any more.
 fn look_back(
     chat: &Chat,
     mut end: u64,
@@ -215,6 +227,7 @@ fn look_back(
                 docs: past::Page::new(docs),
                 end: page.1,
                 skipped,
+                found: true,
             }));
         }
         if !page.0.is_empty()
@@ -224,7 +237,16 @@ fn look_back(
         }
         match page.1.filter(|next| *next < end) {
             Some(next) => end = next,
-            None => break,
+            None => {
+                // The nearest ones were kept for the view beside a place.
+                skipped.extend(neighbour.map(|(offset, _)| offset));
+                return Ok(Some(Older {
+                    docs: past::Page::new(Vec::new()),
+                    end: None,
+                    skipped,
+                    found: false,
+                }));
+            }
         }
     }
     Ok(None)
@@ -514,6 +536,8 @@ impl App {
             Ask::In(key, text) => self.find_in(&key, text),
             Ask::Step(older) => self.go_to_next(older),
             Ask::Older(id, turn, end, older) => {
+                self.leave_menu(id);
+                let shown = self.current().id == id;
                 let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
                     return Task::none();
                 };
@@ -529,8 +553,30 @@ impl App {
                         t.error = e
                     }
                     Ok(None) => (find.looking, find.done) = (false, true),
+                    Ok(Some(older)) if !older.found => {
+                        find.looking = false;
+                        let before = matches!(t.earlier, crate::earlier::Earlier::Next(_));
+                        find.done = !before;
+                        if !before {
+                            return Task::none();
+                        }
+                        // The words may stand in the chat that this one goes on from.
+                        t.end = None;
+                        t.history_gen += 1;
+                        t.loading = false;
+                        find.inspected.extend(older.skipped.iter().copied());
+                        if let Some(first) = t.docs.first().filter(|_| !older.skipped.is_empty()) {
+                            t.skipped_pages.insert(first.key, older.skipped);
+                        }
+                        if shown {
+                            return self.look(Duration::ZERO);
+                        }
+                    }
                     // The chat is read again after every message (find_on).
                     Ok(Some(older)) => {
+                        // A page that is still on its way begins at the old end.
+                        t.history_gen += 1;
+                        t.loading = false;
                         t.end = older.end;
                         if !older.skipped.is_empty()
                             && let Some(first) = t.docs.first()
@@ -636,7 +682,7 @@ impl App {
         if let Some(place) = find.next(older) {
             return self.lead(place);
         }
-        if older && (t.end.is_some() || !t.skipped_pages.is_empty()) && !find.done {
+        if older && (t.has_older() || !t.skipped_pages.is_empty()) && !find.done {
             return self.look(Duration::ZERO);
         }
         // Behind the last place comes the first one again.
@@ -698,6 +744,7 @@ impl App {
     fn look(&mut self, pause: Duration) -> Task<Msg> {
         let far = self.current().ssh.is_some();
         let t = self.tab();
+        let more = t.has_older();
         let Some(find) = &mut t.find else {
             return Task::none();
         };
@@ -711,14 +758,15 @@ impl App {
         if let Some((key, end)) = gap {
             return self.fill_pages(key, end, true);
         }
-        if t.end.is_none() {
+        if !more {
             find.done = true;
             return Task::none();
         }
-        if far {
-            // One page at a time comes over the link; find_on goes on.
+        if far || t.end.is_none() {
+            // One page at a time comes over the link, or from the chat before this one;
+            // find_on goes on.
             let task = self.load(false);
-            let loads = self.current().loading;
+            let loads = self.current().reads_older();
             if let Some(find) = &mut self.tab().find {
                 (find.looking, find.done) = (loads, !loads)
             }
@@ -853,7 +901,7 @@ impl App {
         let Some(find) = &t.find else {
             return space().into();
         };
-        let more = (t.end.is_some() || !t.skipped_pages.is_empty()) && !find.done;
+        let more = (t.has_older() || !t.skipped_pages.is_empty()) && !find.done;
         let total = find.total();
         let note = match find.number() {
             _ if find.words.none() => String::new(),
@@ -903,7 +951,7 @@ fn keys(key: &Key, held: Modifiers) -> Option<Msg> {
     Some(Ask::Step(older).into())
 }
 impl Tab {
-    fn fill_gap(&mut self, key: u64, index: usize, mut docs: Vec<Doc>) -> Option<usize> {
+    fn fill_gap(&mut self, key: u64, index: usize, docs: Vec<Doc>) -> Option<usize> {
         let at = self.docs.iter().position(|d| d.key == key)?;
         let first = docs.first()?.key;
         let mut pages = self.skipped_pages.remove(&key)?;
@@ -915,19 +963,27 @@ impl Tab {
         if !older.is_empty() {
             self.skipped_pages.insert(first, older);
         }
+        let last = at + docs.len() - 1;
+        self.put_at(at, docs);
+        Some(last)
+    }
+    /// Puts messages before that one.
+    pub(crate) fn put_at(&mut self, at: usize, mut docs: Vec<Doc>) {
         let n = docs.len();
         for d in &mut docs {
             d.fit_clock(self.clocks());
         }
-        let shift = |i: usize| if i >= at { i + n } else { i };
-        self.response = self.response.map(shift);
-        if let Some(c) = &mut self.continuation {
-            c.through = shift(c.through);
-        }
-        self.markdown_window = shift(self.markdown_window.start)..shift(self.markdown_window.end);
+        self.moves(|i| if i >= at { i + n } else { i });
         self.docs.splice(at..at, docs);
-        self.reflow();
-        Some(at + n - 1)
+        self.reflow()
+    }
+    /// Everything that names a message by its place, after messages came in or went.
+    pub(crate) fn moves(&mut self, to: impl Fn(usize) -> usize) {
+        self.response = self.response.map(&to);
+        if let Some(c) = &mut self.continuation {
+            c.moves(&to)
+        }
+        self.markdown_window = to(self.markdown_window.start)..to(self.markdown_window.end)
     }
     /// Puts older messages before the others.
     pub(crate) fn put_before(&mut self, mut docs: Vec<Doc>) {
@@ -936,12 +992,7 @@ impl Tab {
         let removed = before - self.docs.len();
         let n = docs.len();
         let move_by = |i: usize| i.saturating_sub(removed) + n;
-        self.response = self.response.map(move_by);
-        if let Some(c) = &mut self.continuation {
-            c.through = move_by(c.through);
-        }
-        self.markdown_window =
-            move_by(self.markdown_window.start)..move_by(self.markdown_window.end);
+        self.moves(move_by);
         for doc in &mut docs {
             doc.fit_clock(self.clocks())
         }

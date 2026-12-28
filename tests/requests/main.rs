@@ -23,6 +23,7 @@ mod acp;
 mod claude;
 mod codex;
 mod pictures;
+mod rules;
 mod ssh;
 
 /// Far more than any step here takes, also on a busy computer.
@@ -56,6 +57,18 @@ impl Fixture {
             symlink(peer, home.join("bin").join(p)).unwrap()
         }
         Self(home)
+    }
+    /// The programs play one scene of a test for each message instead.
+    fn scenes(play: &str) -> Self {
+        let f = Self::new("");
+        fs::write(f.0.join("play"), play).unwrap();
+        let peer = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mode_peer.py");
+        for p in ["codex", "claude"] {
+            let place = f.0.join("bin").join(p);
+            fs::remove_file(&place).unwrap();
+            symlink(peer, place).unwrap()
+        }
+        f
     }
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);

@@ -24,12 +24,122 @@ pub(crate) struct Continuation {
     /// Only previously shared quotes may travel again. The full prior transcript
     /// remains visible, even if some of its rows were excluded during review.
     pub(crate) shared: Vec<huddlemux_core::handoff::Excerpt>,
+    sessions: Vec<Resume>,
     delta: Option<Delta>,
+    /// The messages in view that were put forward for this assistant. What was left out for an
+    /// earlier one is not among them.
+    offered: Keys,
+}
+type Keys = std::collections::HashSet<u64>;
+
+impl Continuation {
+    pub(crate) fn moves(&mut self, to: impl Fn(usize) -> usize) {
+        self.through = to(self.through);
+        for r in &mut self.sessions {
+            r.through = to(r.through)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> impl Iterator<Item = usize> {
+        let sessions = self.sessions.iter().map(|r| r.through);
+        std::iter::once(self.through).chain(sessions)
+    }
+    /// The sessions whose messages stand in this tab, as the notes call them.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = String> {
+        self.sessions.iter().filter_map(|r| match &r.remote {
+            Some(s) => {
+                let id = r.chat.id.as_deref()?;
+                crate::ssh::list::note_key(&s.space, r.chat.connection, id)
+            }
+            None => crate::notes::key(&r.chat),
+        })
+    }
+}
+
+/// One native session per assistant in this tab. Never send a provider
+/// another provider's ID or use a handle on a different SSH connection.
+struct Resume {
+    chat: Chat,
+    through: usize,
+    generation: Option<u64>,
+    remote: Option<Box<crate::ssh::Target>>,
+}
+
+impl Resume {
+    fn remember(t: &Tab, generation: Option<u64>) -> Self {
+        let mut chat = t.chat.clone();
+        // A permission decision belongs to the active assistant.
+        chat.mode = Default::default();
+        chat.plan = false;
+        let remote = t.ssh.as_ref().map(|s| {
+            Box::new(crate::ssh::Target {
+                space: s.space.clone(),
+                key: s.key,
+                revision: s.revision,
+                queue_version: s.queue_version.clone(),
+                steer_serial: s.steer_serial,
+                terminal: s.terminal.clone(),
+                uncertain: s.uncertain,
+                modes: s.modes,
+                frees: s.frees,
+                ..Default::default()
+            })
+        });
+        // It has not read what still waits to go along with its next message.
+        let waits = t.carry.iter().flat_map(|p| &p.excerpts);
+        let waits = waits.filter(|e| e.selected).filter_map(|e| e.source);
+        let waits: std::collections::HashSet<_> = waits.collect();
+        let unread = t.docs.iter().position(|d| waits.contains(&d.key));
+        Self {
+            chat,
+            through: unread.unwrap_or(t.docs.len()),
+            generation,
+            remote,
+        }
+    }
+
+    fn available(&mut self, app: &App, to: Connection) -> bool {
+        let here = app.current();
+        let space = self.remote.as_ref().map(|s| &s.space);
+        if self.chat.connection != to
+            || self.chat.cwd != here.chat.cwd
+            || space != here.ssh.as_ref().map(|s| &s.space)
+            || app.tabs.iter().any(|t| {
+                t.chat.connection == to
+                    && t.chat.id == self.chat.id
+                    && t.ssh.as_ref().map(|s| &s.space) == space
+            })
+        {
+            return false;
+        }
+        let Some(s) = &mut self.remote else {
+            return true;
+        };
+        let Some(link) = app.ssh_link() else {
+            return false;
+        };
+        if self.generation != Some(link.generation) {
+            // Handles may have been reassigned. Resolve only the original provider and ID.
+            let row = link.rows.iter().find(|r| {
+                r["provider"] == to.provider().bin()
+                    && r["session"].as_str() == self.chat.id.as_deref()
+            });
+            **s = crate::ssh::Target {
+                uncertain: s.uncertain,
+                modes: link.knows("modes"),
+                frees: link.knows(huddlemux_core::mode::AGENTS),
+                ..crate::ssh::Target::listed(&s.space, row)
+            };
+        }
+        s.key != 0
+    }
 }
 
 /// What the form shows before a chat goes on with another assistant.
 pub struct Change {
     pub plan: Transfer,
+    /// See `Continuation`.
+    offered: Keys,
     delta: Option<Delta>,
     /// Edit the outgoing selection without replacing the current session.
     review: bool,
@@ -37,8 +147,6 @@ pub struct Change {
     pub(crate) dir: Option<PathBuf>,
     /// The exact text that is added, instead of the messages.
     exact: bool,
-    /// Messages there was no room for.
-    pub(crate) unfit: usize,
     /// The new chat begins at an earlier message, with the same assistant (branch.rs).
     start: Option<Start>,
     /// The form has put the message that failed into the box.
@@ -101,6 +209,10 @@ impl Doc {
         }
     }
 }
+/// How many of them have words. Nobody misses the others.
+fn said<'a>(docs: impl Iterator<Item = &'a Doc>) -> usize {
+    docs.filter(|d| !d.handed().trim().is_empty()).count()
+}
 impl Tab {
     /// Only an unanswered final quota failure is a draft. A partial response or a
     /// draft the user is editing takes precedence over the failed request.
@@ -147,6 +259,14 @@ impl Tab {
         delta
     }
 
+    /// The assistant has read them. Another one after it may be told them again.
+    pub(crate) fn quotes_told(&mut self, sent: Transfer) {
+        if let Some(previous) = &mut self.continuation {
+            let told = sent.excerpts.into_iter().filter(|e| e.selected);
+            previous.shared.extend(told)
+        }
+    }
+
     fn live_helpers(&self) -> bool {
         !self.chores().is_empty()
             || self.docs.iter().any(|d| {
@@ -172,6 +292,31 @@ impl Tab {
     }
 }
 impl App {
+    /// Only collapse predecessors of chats still present in this view. `listed` tells when each
+    /// was used last: an earlier one that somebody went on with by itself stands in the list.
+    pub(crate) fn handoff_sources<'a>(
+        &'a self,
+        listed: impl Iterator<Item = (&'a str, i64)>,
+    ) -> std::collections::HashSet<&'a str> {
+        // The assistant may still have written its last lines after the change.
+        const SLACK: i64 = 60;
+        let listed: std::collections::HashMap<_, _> = listed.collect();
+        let open = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.continuation.as_ref()?.source.as_deref());
+        listed
+            .iter()
+            .filter_map(|(key, last)| Some((self.notes.previous(key)?, *last)))
+            .filter(|(before, last)| {
+                let used = listed.get(before).copied().unwrap_or(0);
+                used <= last.saturating_add(SLACK)
+            })
+            .map(|(before, _)| before)
+            .chain(open)
+            .collect()
+    }
+
     /// Different sessions can have the same title and folder after a handoff.
     /// Identify the route on the existing secondary line, without a second title.
     pub(crate) fn handoff_label(
@@ -180,13 +325,18 @@ impl App {
         key: Option<&str>,
         to: Connection,
     ) -> Option<String> {
+        // After a change that was taken back the chat still goes on from the one before.
         let from = tab
             .and_then(|t| t.continuation.as_ref().map(|p| p.from))
+            .filter(|from| *from != to)
             .or_else(|| {
                 let previous = self.notes.previous(key?)?;
                 let (label, _) = previous.rsplit('/').next()?.split_once(':')?;
                 Connection::ALL.iter().copied().find(|c| c.label() == label)
             })?;
+        if from == to {
+            return None;
+        }
         Some(format!(
             "{} → {}",
             crate::view::short_name(from),
@@ -275,7 +425,8 @@ impl App {
 
     fn continue_now(&mut self, to: Connection) -> Task<Msg> {
         let recorded = self.tab().prepare_transcript();
-        let task = self.hand_on(to, None);
+        let known = self.known_there(to);
+        let task = self.offer(to, None, None, None, known);
         let Some(change) = self.tab().transfer.as_mut() else {
             return task;
         };
@@ -284,6 +435,15 @@ impl App {
         }
         let include = change.plan.count > 0;
         self.finish_transfer(include, true)
+    }
+
+    /// How many messages an assistant knows that can go on with its own session.
+    fn known_there(&mut self, to: Connection) -> Option<usize> {
+        let mut previous = self.tab().continuation.take()?;
+        let mut sessions = previous.sessions.iter_mut();
+        let known = sessions.find_map(|r| r.available(self, to).then_some(r.through));
+        self.tab().continuation = Some(previous);
+        known
     }
 
     pub fn switch_provider(&mut self, to: Connection) -> Task<Msg> {
@@ -315,32 +475,40 @@ impl App {
             t.pictures = t.docs[i].pictures.clone()
         }
         self.menu = None;
-        self.offer(to, dir, left, None)
+        self.offer(to, dir, left, None, None)
     }
     /// Offers a new chat that goes on with this one, with another assistant or in another
     /// folder.
     pub(crate) fn hand_on(&mut self, to: Connection, dir: Option<PathBuf>) -> Task<Msg> {
-        self.offer(to, dir, None, None)
+        self.offer(to, dir, None, None, None)
     }
     /// What the same assistant gets to read of this chat where it cannot open it.
     pub(crate) fn quotes(&mut self) -> Option<Change> {
         if self.current().docs.is_empty() {
             return None;
         }
-        let _ = self.offer(self.current().chat.connection, None, None, None);
+        let _ = self.offer(self.current().chat.connection, None, None, None, None);
         self.tab().transfer.take()
     }
     /// Offers the messages before a point of this chat to a new one.
     pub(crate) fn quote_before(&mut self, start: Start) -> Task<Msg> {
-        self.offer(self.current().chat.connection, None, None, Some(start))
+        self.offer(
+            self.current().chat.connection,
+            None,
+            None,
+            Some(start),
+            None,
+        )
     }
-    /// `left` is a message that does not go along.
+    /// `left` is a message that does not go along. An assistant that comes back knows the
+    /// first `known` messages itself: they must not take the room of the others.
     fn offer(
         &mut self,
         to: Connection,
         dir: Option<PathBuf>,
         left: Option<usize>,
         start: Option<Start>,
+        known: Option<usize>,
     ) -> Task<Msg> {
         let t = self.current();
         if t.busy || t.loading || t.waiting() {
@@ -376,21 +544,57 @@ impl App {
             .continuation
             .as_ref()
             .filter(|_| start.is_none() && to != t.chat.connection);
-        if let Some(previous) = previous {
-            let shared = t.carry.as_ref().map_or(&previous.shared, |p| &p.excerpts);
+        // The second one was never asked, so a third one takes its place: it gets what has room
+        // with it, and not just what had room with the other. What the user left out stays out.
+        let unasked = previous
+            .filter(|p| known.is_none() && p.shared.is_empty() && p.through == t.docs.len())
+            .and(t.carry.as_ref());
+        let again: Option<Keys> = previous.zip(unasked).map(|(previous, plan)| {
+            let out = plan.excerpts.iter().filter(|e| !e.selected);
+            let out: Keys = out.filter_map(|e| e.source).collect();
+            previous.offered.difference(&out).copied().collect()
+        });
+        if let Some(plan) = unasked {
+            // The messages themselves follow below.
+            let others = plan.excerpts.iter().filter(|e| e.selected);
+            let others = others.filter(|e| e.source.is_none());
+            texts.extend(others.map(|e| (e.user, Cow::Borrowed(e.text.as_str()), None)));
+        } else if let Some(previous) = previous {
+            let missing = known.map(|n| t.docs.iter().skip(n).map(|d| d.key).collect());
+            let misses = |e: &&huddlemux_core::handoff::Excerpt| {
+                let keys: Option<&std::collections::HashSet<_>> = missing.as_ref();
+                keys.is_none_or(|keys| e.source.is_some_and(|key| keys.contains(&key)))
+            };
+            let along = t.carry.iter().flat_map(|p| &p.excerpts);
+            let shared = previous.shared.iter().chain(along);
             texts.extend(
                 shared
-                    .iter()
                     .filter(|e| e.selected)
+                    .filter(misses)
                     .map(|e| (e.user, Cow::Borrowed(e.text.as_str()), e.source)),
             );
         }
-        let skip = previous.map_or(0, |p| p.through);
+        let through = previous.map_or(0, |p| p.through);
+        let skip = if unasked.is_some() { 0 } else { through };
+        // What only stands here to be read stays here. This assistant was told a part of
+        // it, and just that goes on. Whoever starts from such a message means the messages.
+        let own =
+            previous.is_some() && unasked.is_none() || t.docs.iter().take(most).any(|d| !d.lent);
+        if previous.is_none() && own {
+            let told = t.quoted.iter();
+            texts.extend(told.map(|(user, text)| (*user, Cow::Borrowed(text.as_str()), None)));
+        }
+        // The first request, when only the end of a long chat is open.
+        let goal = t.began().filter(|_| previous.is_none());
+        texts.splice(0..0, goal.map(|text| (true, Cow::Borrowed(text), None)));
         let mut delta = previous.map(|_| Delta::default());
         let carried = texts.len();
         for (i, d) in t.docs.iter().take(most).enumerate().skip(skip) {
-            if left != Some(i) {
-                if let Some(summary) = delta.as_mut() {
+            if left != Some(i)
+                && !(own && d.lent)
+                && again.as_ref().is_none_or(|keys| keys.contains(&d.key))
+            {
+                if let Some(summary) = delta.as_mut().filter(|_| i >= through) {
                     summary.record_files(d);
                     if !d.raw.trim().is_empty() {
                         summary.fresh += 1;
@@ -431,16 +635,20 @@ impl App {
         for excerpt in &mut plan.excerpts {
             excerpt.source = texts[excerpt.index].2;
         }
-        let written = texts.iter().filter(|(_, text, _)| !text.trim().is_empty());
-        let taken = plan.excerpts.len() + plan.guarded;
-        let unfit = written.count().saturating_sub(taken);
+        let offered = texts.iter().filter_map(|(_, _, key)| *key).collect();
+        // What an earlier assistant was not told stays out as well.
+        let all = t.docs.iter().take(most).enumerate();
+        let all = all.filter(|(i, _)| left != Some(*i)).map(|(_, d)| d);
+        let all = said(all) + usize::from(goal.is_some());
+        plan.missed = plan.omitted.max(all.saturating_sub(plan.excerpts.len()));
+        plan.older = t.end.is_some() || t.lacks_earlier();
         t.transfer = Some(Change {
             plan,
+            offered,
             delta,
             review: false,
             dir,
             exact: false,
-            unfit,
             start,
             brought: left.is_some(),
             waiting: None,
@@ -501,8 +709,8 @@ impl App {
                     && let Some(plan) = t.carry.clone()
                 {
                     t.transfer = Some(Change {
-                        unfit: plan.omitted.saturating_sub(plan.guarded),
                         plan,
+                        offered: Keys::new(),
                         delta: t.continuation.as_ref().and_then(|prev| prev.delta.clone()),
                         review: true,
                         dir: None,
@@ -550,6 +758,7 @@ impl App {
     }
     fn finish_transfer(&mut self, include: bool, automatic: bool) -> Task<Msg> {
         let source = self.chat_key(self.current());
+        let generation = self.ssh_link().map(|l| l.generation);
         let old = self.tab();
         if old.busy || old.loading || old.waiting() {
             return Task::none();
@@ -571,8 +780,7 @@ impl App {
         // The other assistant takes over what waited for the quota.
         old.due = None;
         let dir = change.dir.unwrap_or_else(|| old.chat.cwd.clone());
-        let unfit = change.unfit;
-        let delta = change.delta;
+        let (delta, offered) = (change.delta, change.offered);
         let mut change = change.plan;
         let (far, thinking) = (old.ssh.is_some(), old.chat.thinking);
         let release = if automatic && old.ssh.as_ref().is_some_and(|s| s.key != 0) {
@@ -585,9 +793,58 @@ impl App {
         } else {
             Task::none()
         };
-        let mut chat = match far {
-            true => Chat::at(change.to, dir, None).expect("new chat"),
-            false => self.fresh_chat(change.to, dir),
+        let earlier = if automatic {
+            self.hands_earlier_on(source.as_deref())
+        } else {
+            Default::default()
+        };
+        let mut prior = if automatic {
+            self.tab().continuation.take()
+        } else {
+            None
+        };
+        let mut sessions = prior
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.sessions))
+            .unwrap_or_default();
+        let returning = sessions
+            .iter_mut()
+            .position(|r| r.available(self, change.to))
+            .map(|i| sessions.swap_remove(i));
+        let resumed = returning.is_some();
+        let back =
+            resumed && source.is_none() && prior.as_ref().is_some_and(|p| p.from == change.to);
+        // A message that the other one never answered has reached nobody.
+        let since = returning.as_ref().map_or(0, |r| r.through);
+        let undo = back && said(self.current().docs.iter().skip(since)) == 0;
+        let mut kept = Vec::new();
+        let (mut chat, remote) = match returning {
+            Some(r) => {
+                // Filter the reviewed selection, never rebuild it from unshared text.
+                let docs = self.current().docs.iter().skip(r.through);
+                let recent: std::collections::HashSet<_> = docs.clone().map(|d| d.key).collect();
+                // Not for this one, but for a third one after it. The one that is left may
+                // not have read its quotes either.
+                let told = prior.iter_mut().flat_map(|p| std::mem::take(&mut p.shared));
+                let waits = self.current().carry.iter().flat_map(|p| &p.excerpts);
+                kept.extend(
+                    told.chain(waits.cloned()).filter(|e| {
+                        e.selected && e.source.is_none_or(|key| !recent.contains(&key))
+                    }),
+                );
+                change
+                    .excerpts
+                    .retain(|e| e.source.is_some_and(|k| recent.contains(&k)));
+                // It knows itself what was said before.
+                change.missed = said(docs).saturating_sub(change.excerpts.len());
+                change.omitted = change.omitted.min(change.missed);
+                change.guarded = change.guarded.min(change.missed);
+                change.older = false;
+                change.rebuild();
+                (r.chat, r.remote.map(|s| *s))
+            }
+            None if far => (Chat::at(change.to, dir, None).expect("new chat"), None),
+            None => (self.fresh_chat(change.to, dir), None),
         };
         chat.thinking = thinking;
         self.serial += 1;
@@ -598,11 +855,13 @@ impl App {
             next.options = options;
         }
         let old = self.tab();
-        next.ssh = old.ssh.as_ref().map(|s| crate::ssh::Target {
-            space: s.space.clone(),
-            modes: s.modes,
-            frees: s.frees,
-            ..Default::default()
+        next.ssh = remote.or_else(|| {
+            old.ssh.as_ref().map(|s| crate::ssh::Target {
+                space: s.space.clone(),
+                modes: s.modes,
+                frees: s.frees,
+                ..Default::default()
+            })
         });
         std::mem::swap(&mut next.draft, &mut old.draft);
         (next.pictures, next.along) = old.unload();
@@ -616,23 +875,32 @@ impl App {
         if automatic {
             next.title = old.title.clone();
             next.named = true;
-            let prior = old.continuation.take().filter(|_| source.is_none());
+            if source.is_some() {
+                sessions.retain(|r| r.chat.connection != old.chat.connection);
+                sessions.push(Resume::remember(old, generation));
+                prior = None;
+            }
+            let from = prior.as_ref().filter(|_| undo || !back).map(|p| p.from);
             next.continuation = Some(Continuation {
-                from: prior.as_ref().map_or(old.chat.connection, |p| p.from),
-                source: source.or_else(|| prior.and_then(|p| p.source)),
+                from: from.unwrap_or(old.chat.connection),
+                source: source
+                    .or_else(|| prior.and_then(|p| p.source))
+                    .filter(|_| !back),
                 through: old.docs.len(),
-                shared: Vec::new(),
+                shared: kept,
+                sessions,
                 delta,
+                offered,
             });
+            next.earlier = earlier;
             next.turn = old.turn;
             next.follow = old.follow;
             next.scroll = old.scroll;
             next.docs = std::mem::take(&mut old.docs);
             next.reflow();
-            if include {
-                change.omitted = change.guarded + unfit;
+            if include && change.count > 0 {
                 next.carry = Some(change);
-            } else {
+            } else if !resumed {
                 next.notice = "Aktarılabilecek metin yok. Sohbet geçmişi burada kalır.".into();
             }
         } else if include {
@@ -641,7 +909,7 @@ impl App {
             next.title = old.title.clone();
             next.named = true;
             for e in change.excerpts.iter().filter(|e| e.selected) {
-                next.add_doc(Doc::new(e.user, e.text.clone()));
+                next.add_doc(Doc::quote(e.user, e.text.clone()));
             }
             next.carry = Some(change);
         }

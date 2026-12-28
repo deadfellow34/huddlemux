@@ -146,7 +146,10 @@ CLI’da proje klasöründe aşağıdaki komutlardan birini çalıştır. Enter 
 huddlemux remote serve                 # Bu proje, salt okunur
 huddlemux remote serve --write         # Bu proje, mesaj gönderebilir
 huddlemux remote serve --write --all   # Tüm projeler, mesaj gönderebilir
+huddlemux remote serve --hours 2       # 2 saat sonra kendiliğinden kapanır
 ```
+
+Süre verilmezse paylaşım 8 saat sonra kapanır. `--hours` en çok 168 alır, `0` süreyi kaldırır. Bilgisayarın uykuda geçirdiği zaman da sayılır.
 
 Telefonda açılan sayfa bağlamı, kalan kotayı, tokenları, API fiyatını, süren adımları ve alt ajanları gösterir. `--write` ile açıldıysa modeli ve çabayı mesaj kutusunun içinden, yeni sohbetin asistanını listedeki **+** ile seçersin. Yeni sohbet, açık olanın klasöründe başlar. Doğrudan API ile yeni sohbet ve izin modu buradan seçilmez, yeni izin istekleri reddedilir.
 
@@ -174,7 +177,7 @@ CLI’da `/ara METİN` ile filtrele ve satır numarasını gir. `/önceki` eski 
 İndirdiğin sürümün **`Huddlemux-Setup-<sürüm>-x64.exe`** dosyasına çift tıkla. Hedef dizini ve bileşenleri kontrol et. Masaüstü + CLI, yalnızca masaüstü veya yalnızca CLI seçip **Kur / Güncelle**’ye bas. Yönetici izni ve PowerShell gerekmez. Bu paket Authenticode imzası taşımaz. Yalnızca kaynağını doğruladığın dosyayı kullan. SHA-256 özeti aynı dosyayı kontrol etmeye yarar.
 
 - Başlat menüsünde **Huddlemux Desktop**’ı aç. Uygulama `%LOCALAPPDATA%\Programs\Huddlemux Desktop` altındadır. CLI `%LOCALAPPDATA%\Programs\Huddlemux CLI\bin` dizinine kurulur ve kullanıcı PATH’ine eklenir. Yeni bir terminalde `huddlemux --version` çalıştır.
-- Güncellemeden önce açık çalışmalarını kaydet. Kurucu, Huddlemux pencerelerini otomatik kapatmayı dener. Çalışan işleri zorla sonlandırmaz. Hata olursa işlem adını, kodu ve günlük konumunu incele. **Ayrıntıları kopyala**, **Klasörü aç** ve **Yeniden dene** seçenekleri bulunur. Günlük `%LOCALAPPDATA%\Huddlemux\Logs\setup.log` altına, yazılamazsa geçici dizindeki `Huddlemux\Logs` altına yazılır.
+- Güncellemeden önce açık çalışmalarını kaydet. Kurucu, Huddlemux pencerelerini otomatik kapatmayı dener. Çalışan işleri zorla sonlandırmaz. Hata olursa işlem adını, kodu ve günlük konumunu incele. **Günlüğü kopyala**, **Klasörü aç** ve **Yeniden dene** seçenekleri bulunur. Günlük `%LOCALAPPDATA%\Huddlemux\Logs\setup.log` altına, yazılamazsa geçici dizindeki `Huddlemux\Logs` altına yazılır.
 - Onarım veya kaldırma için aynı kurucuyu yeniden aç. Kaldırma `.huddlemux` verilerini ve proje klasörlerini korur. Eksik bir bileşeni tekrar eklemek için ilgili kurulum türünü seç.
 - Kurulum, Explorer’da klasörlerin sağ tık menüsüne **Huddlemux’ta aç** satırını ekler. İstemiyorsan kurulumda işaretini kaldır; sessiz kurulumda `--quiet` yanına `--no-menu` ekle. Windows 11’de satır **Daha fazla seçenek göster** altındadır. Klasörü boş başlangıç sayfasına bırakmak da onu proje yapar.
 - **Ayarlar → Genel → Arka plan** altında pencere kapanınca Huddlemux’un saatin yanında çalışmasını, Windows ile başlamasını ve seçtiğin tuşla her yerden öne gelmesini açarsın. Üçü de başta kapalıdır. Birden çok Huddlemux penceresi açıksa tuş ilk açtığın pencereyi çağırır.
@@ -253,7 +256,7 @@ Huddlemux’u kapatıp açtığında kaldığın yerden devam edersin: açık so
 2. `/connect` veya model menüsünden bir asistan seç. Menüde oklarla ilerle ve Enter ile seç. Bir sohbeti başka asistanla sürdürürken önceki mesajları aynı sekmede okuyabilirsin. Yeni asistana gidecek alıntıları ve varsa bekleyen mesajlarını [göndermeden önce gözden geçir](#mesaj-sırası-geçiş-ve-ikinci-görüş). `/model`, `/effort` ve desteklendiğinde `/mode` asistan seçeneklerini kullanır. `/thinking` ekranda gösterilen ayrıntıyı değiştirir. Ham düşünceler gösterilmez. `//` ile başlayan mesajın ilk eğik çizgisi çıkarılır.
 3. Enter gönderir, Shift+Enter yeni satır ekler. Yanıt sürerken Enter mesajı sıraya ekler, Ctrl/Cmd+Enter çalışan yanıta iletir. Asistan bunu desteklemiyorsa mesaj sıraya girer. Desteklenen sohbetlerde yazarken **Çalışan yanıta ilet** düğmesini de kullanabilirsin. İlk mesajın kabulünü beklerken bir sonrakini iletirsen aynı turda sırayla gönderilir. **Kabul bekleniyor** sayacı mesajın ne kadar beklediğini gösterir. Kabulden sonra çalışan komut devam edebilir. Enter’ın ne yapacağını ve yanıt sürerken yazdığın mesajın nereye gideceğini **Ayarlar → Sohbet**’ten seçersin. Metni doğrudan seçip Ctrl/Cmd+C ile kopyala. Seçince çıkan çubuk seçimi mesajına alıntılar, onun için yan soru sorar veya kopyalar. `Kaynak` ham Markdown metnini açar. `Kopyala` tüm metni alır. Kod blokları dillerinin renkleriyle çizilir; başlığındaki düğmeler kodu kopyalar, uzun satırları böler ya da kaydırır ve bloğu bütün pencerede, satır numaralarıyla açar. Uzun bloklar 160 satırlık sayfalara ayrılır. Yanıtta geçen proje dosyasına tıklamak onu düzenleyicide, belirtilmişse o satırda açar. Yanıttaki tam bir yol (`E:\Raporlar\hafta.md` gibi) da tıklayınca açılır; dosya burada yoksa bunu söyler. SSH sohbetinde dosya bu bilgisayara getirilir ve geçici, salt okunur bir kopyası açılır; projenin dışındaki bir dosya için sohbette tam yolunun geçmiş olması gerekir. Anahtar ve giriş dosyaları ile Windows kısayolları getirilmez. Diğer bağlantılara tıklamak adresi panoya kopyalar; çıkan bildirimdeki `Tarayıcıda aç` yalnızca `http` ve `https` adreslerini açar.
 
-   `@` yazınca projenin dosyaları açılır: adının bir parçasını yaz, Enter veya Tab ile mesaja ekle. `.gitignore` içindeki dosyalar listeye girmez. Dosyaların altında **Sohbetler** durur: adının bir parçasını yazıp eski bir sohbeti seçince kutunun üstünde etiket olarak bekler ve mesajınla alıntı olarak gider. Etikete basınca gidecek metni görürsün. Parola, anahtar veya adres içerebilecek mesajlar alınmaz. Bir mesaja en çok 5 sohbet eklenir. Proje dışındaki dosyayı `+` düğmesiyle seç ya da pencereye bırak. `/` ya da `+` yanındaki **Komutlar** düğmesi hem Huddlemux’un hem de asistanın kendi komutlarını gösterir; asistan komutları oturum başladıktan sonra gelir. Aynı adı taşıyan asistan komutu iki eğik çizgiyle gider (`//review`). Bilinmeyen bir komut gönderilmez, metin kutuda kalır. Kutu boşken ↑ önceki mesajlarını getirir. Uzak sohbette dosya ve sohbet listesi yoktur.
+   `@` yazınca projenin dosyaları açılır: adının bir parçasını yaz, Enter veya Tab ile mesaja ekle. `.gitignore` içindeki dosyalar listeye girmez. Dosyaların altında **Sohbetler** durur: adının bir parçasını yazıp eski bir sohbeti seçince kutunun üstünde etiket olarak bekler ve mesajınla alıntı olarak gider. Etikete basınca gidecek metni görürsün. İçlerindeki parola ve anahtarlar `[REDACTED]` olarak gizlenir, bağlantılar ve dosya yolları olduğu gibi gider. Yalnızca gizli bilgi içeren mesajlar alınmaz. Bir mesaja en çok 5 sohbet eklenir. Proje dışındaki dosyayı `+` düğmesiyle seç ya da pencereye bırak. `/` ya da `+` yanındaki **Komutlar** düğmesi hem Huddlemux’un hem de asistanın kendi komutlarını gösterir; asistan komutları oturum başladıktan sonra gelir. Aynı adı taşıyan asistan komutu iki eğik çizgiyle gider (`//review`). Bilinmeyen bir komut gönderilmez, metin kutuda kalır. Kutu boşken ↑ önceki mesajlarını getirir. Uzak sohbette dosya ve sohbet listesi yoktur.
 
    8 KiB’tan ya da 120 satırdan uzun bir metin yapıştırınca kutunun üstünde etiket olarak bekler ve mesajınla gider. Etikete basınca metni görür, **Kutuya yaz** ile kutuya alırsın. Tek seferde en fazla 1 MiB yapıştırılır, mesajın tamamı 96 KiB’ı geçemez.
 
@@ -601,9 +604,9 @@ Canlı akışı yenileyebilir veya boştaki sohbeti sırasıyla birlikte yeniden
 
 ### Asistan değişimi ve bekleyen mesajlar
 
-Masaüstünde model menüsünden veya `/connect` ile başka bir asistan seç. Mevcut sohbetin geçmişi ve taslağın sekmede kalır. Yeni asistan kendi oturumunu başlatır. Hazırlanan alıntılar ancak sen mesajı gönderince ilk isteğe eklenir.
+Masaüstünde model menüsünden veya `/connect` ile başka bir asistan seç. Mevcut sohbetin geçmişi ve taslağın sekmede kalır. Sohbeti sonradan yeniden açtığında önceki asistanla yazışmaların da aynı listede, üstte görünür. Daha eskisi için yukarı kaydır veya **Önceki mesajları yükle**’ye tıkla. Her asistan ilk kullanımda kendi oturumunu başlatır. Aynı açık sekmede önceki asistana döndüğünde oturumu hâlâ erişilebilirse kaldığın yerden devam eder. Yalnızca arada eklenen mesajlardan alıntılar hazırlanır. Alıntılar ancak sen mesajı gönderince isteğe eklenir.
 
-**İncele** ile seçimi değiştir. **Eklenecek metin** yeni asistanın okuyacağı alıntıları gösterir. En çok 24 mesaj ve 48 KiB aktarılabilir. Sınıra sığmayan veya parola ve adres içerebilen mesajlar dışarıda kalabilir. Göndermeden önce içeriği kendin de kontrol et. **Alıntıları çıkar** ile geçmişi paylaşmadan devam edebilirsin. Elle aktarım penceresinde **N mesajla geç** seçili mesajları, **Mesajsız geç** yalnızca taslağı taşır.
+**İncele** ile seçimi değiştir. **Eklenecek metin** yeni asistanın okuyacağı alıntıları gösterir. En çok 24 mesaj ve 48 KiB aktarılabilir. Uzun bir sohbetin yalnızca son bölümü açıksa ilk isteğin de eklenir. Mesajlardaki parola ve anahtarlar `[REDACTED]` olarak gizlenir. Bağlantılar ve dosya yolları olduğu gibi gider, yani yeni asistanın sağlayıcısı onları da görür. Sınıra sığmayan ve yalnızca gizli bilgi içeren mesajlar dışarıda kalır. Kaç mesajın dışarıda kaldığı mesaj kutusunun üstünde yazar. Gizleme her parolayı tanıyamayabilir, göndermeden önce içeriği kendin de kontrol et. **Alıntıları çıkar** ile geçmişi paylaşmadan devam edebilirsin. Elle aktarım penceresinde **N mesajla geç** seçili mesajları, **Mesajsız geç** yalnızca taslağı taşır.
 
 İnceleme ekranında hedefi, kararları, metinde geçen test hatalarını ve açık işleri gruplar halinde seçebilirsin. Gruplama, Türkçe ve İngilizce mesajlardaki ifadelerden yararlanır. Komut çıktıları aktarılmaz. Kaynak mesaj hâlâ açıksa **Kaydet ve git** seni o mesaja götürür. Tahmini metin bütçesinde her görsel için 1.536 bayt ayrılır. Gerçek token kullanımı modele ve görsele bağlıdır.
 
@@ -838,6 +841,18 @@ Asistanın zaten izin verdiği işlemler kendi kurallarına tabidir. Başlatıla
 huddlemux new codex -- --profile is
 huddlemux resume --all KİMLİK -- --agent denetci
 ```
+
+### Engelli komutlar
+
+**Ayarlar → Araçlar → Komut kuralları** sayfasındaki **Engelli komutlar** listesine `git push --force`, `rm -rf` veya `curl | sh` gibi satırlar yaz. Huddlemux kuralı kelime kelime karşılaştırır:
+
+- Seçenekler satırın herhangi bir yerinde olabilir. `rm -rf` kuralı `rm -r -f`, `rm -fr` ve `rm --recursive --force` için de geçerlidir. `git push --force` kuralı `-f`, `--force-with-lease` ve `+dal` yazımlarını da durdurur.
+- Program ile yapacağı iş arasında yalnızca seçenekler bulunabilir. `git push` kuralı `git -C klasör push` komutunu durdurur, `git stash push` komutunu durdurmaz. `make` gibi birkaç işi arka arkaya yapan programlarda `make deploy` kuralı `make clean deploy` için de geçerlidir.
+- Büyük yazılan kısa seçenek küçüğünden ayrılır. `git branch -D` kuralı `git branch -d` komutuna izin verir.
+- Boru işaretiyle yazılan kural, aynı boru hattındaki iki komutu arar. `curl | sh` kuralı `bash` için ve `sh -c "$(curl …)"` yazımında da geçerlidir.
+- Kural yazıldığı biçimiyle bir metnin içinde geçerse komut yine durur. `git push --force` kuralı, commit mesajında aynen bu yazı bulunan komutu da durdurur.
+
+Claude Code kuralları kendisi de uygular, bu yüzden tam yetkide de geçerlidir. Boru işaretli bir kural orada yalnızca izin sorulan komutlarda çalışır. Codex ve ACP ajanlarında yalnızca izin istedikleri komutlar durdurulur. Bu liste yanlışlıklara karşıdır. Değişken veya başka bir betik içine gizlenen komutu bulmaz.
 
 ## Kullanım ve kota
 

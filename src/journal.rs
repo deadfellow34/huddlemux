@@ -456,6 +456,7 @@ mod tests {
             write: 1,
             output: 4,
             total: 22,
+            hour: 0,
         };
         first
             .save(&root, "model", "Soru\n1", "Cevap \"1\"", Some(usage))

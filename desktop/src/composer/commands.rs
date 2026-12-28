@@ -72,7 +72,7 @@ const LOCAL: &[Local] = &[
     ("/intel", "Akıllı araçları aç", "tools"),
     ("/standup", "Çalışma raporunu aç", "list"),
     ("/split", "Çoklu bölünmüş ekran (2×1 / 2×2)", "columns"),
-    ("/term", "Gömülü gerçek terminal (PTY)", "shell"),
+    ("/term", "Projede komut çalıştır", "shell"),
     ("/verify", "Otomatik doğrulama döngüsü", "check"),
     ("/checkpoints", "Dosya anlık görüntüleri", "undo"),
     ("/api ", "API ile yeni sohbet", "link"),

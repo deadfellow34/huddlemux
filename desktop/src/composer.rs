@@ -208,13 +208,27 @@ impl App {
                 carry.count
             ),
         };
+        // Also what the user took out of the list.
+        let missed = carry.missed + carry.excerpts.len().saturating_sub(carry.count);
+        let missed = match (missed, carry.older) {
+            (0, false) => None,
+            (0, true) => Some("daha eski mesajlar dışarıda kalıyor".to_owned()),
+            (n, false) => Some(format!("{} mesaj dışarıda kalıyor", n)),
+            (n, true) => Some(format!("en az {} mesaj dışarıda kalıyor", n)),
+        };
+        // Goes below the words before one of the two is cut.
+        let words = row![
+            fit(words).size(13.).color(c.fg),
+            missed.map(|missed| fit(missed).size(13.).color(c.muted))
+        ];
+        let words = words.width(Fill).spacing(8).wrap().vertical_spacing(2);
         let review = t.continuation.as_ref().map(|_| {
             let msg = Msg::Transfer(t.id, crate::transfer::Act::Review);
             press("İncele", Look::Outline, Some(msg))
         });
         let line = row![
             glyph("chat", c.muted, 14.),
-            fit(words).size(13.).color(c.fg).width(Fill),
+            words,
             review,
             press("Alıntıları çıkar", Look::Outline, Some(Msg::RemoveContext))
         ]

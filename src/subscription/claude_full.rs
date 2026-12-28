@@ -2,7 +2,7 @@
 //! line has no code for it. What it said about the quota before tells them apart, or the
 //! words of that line, because it only reports a quota when something about it changes.
 use crate::{
-    failure::{Failure, Kind},
+    failure::{Failure, Kind, says_full},
     json::Value,
 };
 
@@ -20,17 +20,6 @@ pub(super) fn judge(line: &Value<'_>, refused: bool) -> Failure {
     }
     told
 }
-/// "You've hit your weekly limit", "5-hour limit reached" and the like. A server that is
-/// busy speaks of limits too, but says "rate limit" or "not your usage limit".
-fn says_full(words: &str) -> bool {
-    let words = words.to_lowercase();
-    let own = words
-        .split_once("hit your ")
-        .is_some_and(|(_, rest)| rest.contains("limit"));
-    let reached = words.contains("limit reached") && !words.contains("rate limit");
-    own || reached || words.contains("out of extra usage")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

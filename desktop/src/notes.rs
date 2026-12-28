@@ -77,6 +77,10 @@ pub(crate) fn key_of(connection: Connection, id: &str) -> String {
 fn store(home: &Path, all: &[Changed]) -> Result<(), String> {
     system::private(home).map_err(|e| e.to_string())?;
     let _lock = shared::hold(home, "desktop-chats")?;
+    let file = home.join(FILE);
+    if let Ok(old) = std::fs::read(&file) {
+        system::keep_damaged(&file, &old)?;
+    }
     let mut notes = Notes::read_in(home)?;
     for (key, note) in all.iter().flatten().cloned() {
         match note {
@@ -84,7 +88,7 @@ fn store(home: &Path, all: &[Changed]) -> Result<(), String> {
             None => notes.chats.remove(&key),
         };
     }
-    system::atomic(&home.join(FILE), notes.encode().as_bytes()).map_err(|e| e.to_string())
+    system::atomic(&file, notes.encode().as_bytes()).map_err(|e| e.to_string())
 }
 /// Writes what was handed over.
 pub(crate) fn save() -> Result<(), String> {
@@ -180,10 +184,62 @@ impl Notes {
             self.chats.insert(key.to_owned(), note);
         }
     }
-    pub(crate) fn link(&mut self, key: &str, previous: &str) {
-        if key != previous {
-            self.edit(key, |note| previous.clone_into(&mut note.previous));
+    /// A computer has another address now. What is noted there about its chats stays with them.
+    pub(crate) fn relocate(&mut self, from: &str, to: &str) {
+        let moved = |key: &str| {
+            let rest = key.strip_prefix(from)?.strip_prefix('/')?;
+            Some(format!("{to}/{rest}"))
+        };
+        let all: Vec<_> = self
+            .chats
+            .iter()
+            .map(|(k, n)| (k.clone(), n.clone()))
+            .collect();
+        for (key, mut old) in all {
+            if let Some(previous) = moved(&old.previous) {
+                old.previous.clone_from(&previous);
+                self.edit(&key, |note| note.previous = previous)
+            }
+            let Some(new) = moved(&key) else { continue };
+            // What was noted at the new address already is younger.
+            self.edit(&new, |note| {
+                let fill = |to: &mut String, from: String| {
+                    if to.is_empty() {
+                        *to = from
+                    }
+                };
+                fill(&mut note.name, old.name);
+                fill(&mut note.previous, old.previous);
+                fill(&mut note.folder, old.folder);
+                note.away = note.away.max(old.away);
+                note.later |= old.later;
+                if note.tint == 0 {
+                    note.tint = old.tint
+                }
+            });
+            self.edit(&key, |note| *note = Note::default())
         }
+    }
+    pub(crate) fn link(&mut self, key: &str, previous: &str) {
+        if key == previous || self.previous(key) == Some(previous) {
+            return;
+        }
+        // Returning to an earlier assistant moves that session to the front.
+        // Splice out its old position so "previous" cannot loop back to it.
+        let mut cursor = previous;
+        for _ in 0..self.chats.len() {
+            let Some(parent) = self.previous(cursor) else {
+                break;
+            };
+            if parent == key {
+                let before = self.previous(key).unwrap_or_default().to_owned();
+                let child = cursor.to_owned();
+                self.edit(&child, |note| note.previous = before);
+                break;
+            }
+            cursor = parent;
+        }
+        self.edit(key, |note| previous.clone_into(&mut note.previous));
     }
     pub(crate) fn previous(&self, key: &str) -> Option<&str> {
         let prior = &self.chats.get(key)?.previous;
@@ -270,6 +326,31 @@ pub fn tidy(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notes_of_a_computer_go_along_to_its_new_address() {
+        let mut notes = Notes::default();
+        notes.rename("ali@10.0.0.1:22/Claude:a", "Kargo");
+        notes.file("ali@10.0.0.1:22/Claude:a", "İş", 3);
+        notes.rename("ali@10.0.0.1:22/Codex:b", "Rapor");
+        notes.link("ali@10.0.0.1:22/Codex:b", "ali@10.0.0.1:22/Claude:a");
+        notes.rename("ali@10.0.0.10:22/Claude:a", "Başka");
+        notes.rename("ali@ofis:22/Codex:b", "Yeni ad");
+        notes.relocate("ali@10.0.0.1:22", "ali@ofis:22");
+        assert_eq!(notes.name("ali@ofis:22/Claude:a"), Some("Kargo"));
+        assert_eq!(notes.folder("ali@ofis:22/Claude:a"), Some("İş"));
+        assert_eq!(notes.name("ali@ofis:22/Codex:b"), Some("Yeni ad"));
+        assert_eq!(
+            notes.previous("ali@ofis:22/Codex:b"),
+            Some("ali@ofis:22/Claude:a")
+        );
+        assert_eq!(notes.name("ali@10.0.0.10:22/Claude:a"), Some("Başka"));
+        assert_eq!(notes.chats.len(), 3);
+        // Another window reads the same list of computers and does it again.
+        let before = notes.clone();
+        notes.relocate("ali@10.0.0.1:22", "ali@ofis:22");
+        assert!(notes == before);
+    }
 
     #[test]
     fn two_windows_keep_the_notes_of_each_other() {

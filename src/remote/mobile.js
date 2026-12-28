@@ -53,6 +53,7 @@ async function rpc(op, args = {}) {
 /** Forgets the code and everything that was shown, and says why. */
 function logout(words = "") {
   leave()
+  const lost = [...drafts.values()].some((text) => text.trim())
   // A list that is still on its way must not come back.
   listed++
   code = ""
@@ -64,7 +65,7 @@ function logout(words = "") {
   for (const id of ["rows", "more", "title", "info", "activity", "nothing"]) $(id).replaceChildren()
   peek(false)
   show("gate")
-  problem(words)
+  problem([words, lost ? "Göndermediğin metin bu cihazdan silindi." : ""].filter(Boolean).join(" "))
   if (fine()) $("code").focus()
   else $("lead").focus()
 }

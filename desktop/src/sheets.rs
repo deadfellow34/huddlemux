@@ -137,29 +137,49 @@ fn plain(cell: &str) -> String {
     }
     (out + rest).replace("**", "").replace('`', "")
 }
+/// How deep a line is quoted, and what stands in it.
+fn unquoted(mut line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    while let Some(rest) = line.trim_start_matches(' ').strip_prefix('>') {
+        line = rest.strip_prefix(' ').unwrap_or(rest);
+        depth += 1
+    }
+    (depth, line)
+}
 /// Every table of a text in Markdown, the head first, all rows of one length.
 pub(crate) fn tables(text: &str) -> Vec<Table> {
     let mut all = Vec::new();
-    let mut fence: Option<&str> = None;
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
+    let mut fence: Option<(char, usize)> = None;
+    // The window draws the tables of a quotation as well.
+    let mut lines = text.lines().map(unquoted).peekable();
+    while let Some((depth, line)) = lines.next() {
         let body = line.trim_start();
-        let sign = ["```", "~~~"].into_iter().find(|s| body.starts_with(s));
+        let sign = ['`', '~'].into_iter().find_map(|sign| {
+            let long = body.chars().take_while(|c| *c == sign).count();
+            (long >= 3).then_some((sign, long))
+        });
         match (fence, sign) {
-            (Some(open), Some(sign)) if open == sign => fence = None,
+            // Only as many signs as at the beginning end it, and nothing after them.
+            (Some((open, least)), Some((sign, long)))
+                if open == sign && long >= least && body[long..].trim().is_empty() =>
+            {
+                fence = None
+            }
             (None, Some(sign)) => fence = Some(sign),
             _ => {}
         }
-        if fence.is_some() || !line.contains('|') || !lines.peek().is_some_and(|l| ruler(l)) {
+        let under = |(deep, l): &(usize, &str)| *deep == depth && ruler(l);
+        if fence.is_some() || !line.contains('|') || !lines.peek().is_some_and(under) {
             continue;
         }
         let head = cells(line);
-        if head.len() != cells(lines.next().unwrap_or_default()).len() {
+        if head.len() != cells(lines.next().unwrap_or_default().1).len() {
             continue;
         }
         let wide = head.len();
         let mut table = vec![head];
-        while let Some(row) = lines.next_if(|l| !l.trim().is_empty() && l.contains('|')) {
+        let row = |(deep, l): &(usize, &str)| *deep == depth && l.contains('|');
+        while let Some((_, row)) = lines.next_if(row) {
             table.push(cells(row))
         }
         for row in &mut table {
@@ -323,6 +343,13 @@ mod tests {
             [0, 25, 26, 701, 702].map(column),
             ["A", "Z", "AA", "ZZ", "AAA"]
         );
+    }
+    #[test]
+    fn a_quoted_table_counts_and_one_in_a_long_fence_does_not() {
+        let text = "> | a | b |\n> |---|---|\n> | 1 | 2 |\n\n````\n```\n| x |\n|---|\n```\n````\n\n| Ad |\n|---|\n| Çay |\n";
+        let all = tables(text);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!((&*all[0][1][1], &*all[1][1][0]), ("2", "Çay"))
     }
     #[test]
     fn other_programs_can_read_the_file() {

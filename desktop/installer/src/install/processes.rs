@@ -1,6 +1,10 @@
 //! Graceful shutdown is scoped to the selected installation. Never kill by image
 //! name or walk a process tree: a CLI may be serving an active SSH session.
-use super::{LogLevel, Reporter, selection::matches_image};
+use super::{
+    LogLevel, Reporter,
+    closing::{Asked, Window},
+    selection::matches_image,
+};
 use std::{
     ffi::OsString,
     fs, io,
@@ -22,10 +26,17 @@ use windows::{
                 PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId,
+            IsWindowVisible, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
+            SendMessageTimeoutW, WM_CLOSE, WS_EX_TOOLWINDOW,
+        },
     },
-    core::{BOOL, Owned, PWSTR},
+    core::{BOOL, Owned, PWSTR, w},
 };
+
+/// Long enough to read a question of the program and to answer it.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Running {
     path: PathBuf,
@@ -108,16 +119,70 @@ pub(super) fn images(targets: &[PathBuf]) -> Vec<PathBuf> {
     images
 }
 
-unsafe extern "system" fn request_close(window: HWND, expected: LPARAM) -> BOOL {
-    let mut owner = 0;
-    // SAFETY: EnumWindows supplied the HWND. No pointers cross the process boundary.
+/// The window that hears for the program, and what it answers when it knows the question. The
+/// same names stand in `desktop/src/shell/windows.rs`.
+const SHELL: &str = "HuddlemuxShell";
+const HEARD: usize = 0x4855;
+
+struct Found {
+    pid: u32,
+    windows: Vec<Window>,
+}
+
+unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
+    // SAFETY: `windows_of` waits for the enumeration, so its value is alive and not used
+    // elsewhere. The buffer is written up to its length.
     unsafe {
+        let found = &mut *(found.0 as *mut Found);
+        let mut owner = 0;
         GetWindowThreadProcessId(window, Some(&mut owner));
-        if owner != 0 && owner == expected.0 as u32 {
-            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if owner == found.pid {
+            let mut name = [0u16; 256];
+            let length = GetClassNameW(window, &mut name).max(0) as usize;
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            found.windows.push(Window {
+                id: window.0 as isize,
+                class: String::from_utf16_lossy(&name[..length]),
+                tool: style & WS_EX_TOOLWINDOW.0 != 0,
+                visible: IsWindowVisible(window).as_bool(),
+            })
         }
     }
     BOOL(1)
+}
+fn windows_of(pid: u32) -> io::Result<Vec<Window>> {
+    let mut found = Found {
+        pid,
+        windows: Vec::new(),
+    };
+    // SAFETY: see `collect`. EnumWindows returns when all windows were told.
+    unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize))? };
+    Ok(found.windows)
+}
+/// Asks the program itself to end. It saves, and asks its user when something still runs.
+/// False: this version does not know the question.
+fn heard(windows: &[Window]) -> bool {
+    windows.iter().filter(|w| w.class == SHELL).any(|w| {
+        let mut answer = 0;
+        // SAFETY: only numbers go over, and the answer has a place for as long as it waits.
+        unsafe {
+            let question = RegisterWindowMessageW(w!("HuddlemuxQuit"));
+            SendMessageTimeoutW(
+                HWND(w.id as *mut _),
+                question,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut answer),
+            );
+        }
+        answer == HEARD
+    })
+}
+fn cross(id: isize) {
+    // SAFETY: a window that is gone is an error, which changes nothing.
+    let _ = unsafe { PostMessageW(Some(HWND(id as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
 fn unlocked(target: &Path) -> bool {
@@ -143,13 +208,16 @@ pub(super) fn close(targets: &[PathBuf], rep: &Reporter) -> io::Result<()> {
                 process.pid
             ),
         );
-        // SAFETY: Keep the verified handle alive through enumeration. The callback
-        // receives only the PID of an executable at the selected absolute path.
-        unsafe {
-            EnumWindows(Some(request_close), LPARAM(process.pid as isize))?;
-        }
+    }
+    let mut asked = Vec::new();
+    for process in &processes {
+        // `running` holds the handle, so the number still belongs to this program.
+        let knows = heard(&windows_of(process.pid)?);
+        asked.push((process.pid, (!knows).then(Asked::default)))
     }
     let started = Instant::now();
+    let mut looked: Option<Instant> = None;
+    let mut told = false;
     loop {
         // SAFETY: Each owned handle is open and has PROCESS_SYNCHRONIZE access.
         let busy = processes
@@ -165,7 +233,25 @@ pub(super) fn close(targets: &[PathBuf], rep: &Reporter) -> io::Result<()> {
             );
             return Ok(());
         }
-        if started.elapsed() >= Duration::from_secs(15) {
+        // A window needs a moment to go away before it is looked at again.
+        if looked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3)) {
+            looked = Some(Instant::now());
+            for (pid, asked) in &mut asked {
+                let windows = windows_of(*pid)?;
+                let Some(asked) = asked else {
+                    continue;
+                };
+                asked.due(&windows).into_iter().for_each(cross);
+                if !told && started.elapsed() >= Duration::from_secs(3) && asked.waits(&windows) {
+                    told = true;
+                    rep.log(
+                        LogLevel::Info,
+                        "Huddlemux bir soru soruyor olabilir. Penceresine bak.",
+                    )
+                }
+            }
+        }
+        if started.elapsed() >= PATIENCE {
             rep.log(
                 LogLevel::Warn,
                 "Açık görevler korunuyor. Kilitli dosyalar değiştirilmedi.",

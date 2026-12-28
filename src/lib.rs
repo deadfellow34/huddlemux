@@ -6,6 +6,7 @@ pub mod agents;
 pub mod allowance;
 pub mod api;
 pub mod archive;
+pub(crate) mod between;
 pub mod cache;
 pub mod catalog;
 pub mod chat;

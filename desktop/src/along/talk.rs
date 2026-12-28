@@ -14,12 +14,13 @@ use crate::{
     view::{El, cut, short_name, small, to_name},
 };
 use huddlemux_core::{
-    archive::Archive,
-    chat::{Chat, recap},
+    archive::goal,
+    chat::Chat,
     connection::Connection,
     handoff::{self, Transfer},
     json::{Value, quote},
     model,
+    secrets::mask,
 };
 use iced::{
     Color,
@@ -27,7 +28,7 @@ use iced::{
     Task,
     widget::{column, container, row, text_editor::Content},
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// What it is called where one chooses the chat.
 pub(crate) const TITLE: &str = "Mesaja eski bir sohbet ekle…";
@@ -38,12 +39,11 @@ const QUOTES: usize = 24;
 const LONGEST: usize = 9 * 1024;
 /// The last messages of a chat are looked at, and the question that it began with.
 const RECENT: usize = 48;
-const START: u64 = 1024 * 1024;
 /// About so many bytes make a token.
 const TOKEN: usize = 3;
 /// Letters of a title over the box.
 const LETTERS: usize = 34;
-/// Stands for a title that may hold a password, a key or an address.
+/// Stands for a title that would tell a password or a key.
 const NAMELESS: &str = "Adsız sohbet";
 /// Stands in the message when the user wrote nothing.
 pub(super) const LOOK: &str = "Ekteki sohbete bak.";
@@ -63,7 +63,7 @@ pub struct Talk {
 pub struct Gist {
     /// Each quote as a line of the message, the oldest first.
     lines: Arc<[String]>,
-    /// Messages that may hold a password, a key or an address.
+    /// Messages that hold hardly more than a password or a key.
     held: usize,
     /// There was no room for all the others.
     more: bool,
@@ -103,9 +103,8 @@ impl Source {
         let (docs, older) = past::read(path, &chat, None).map_err(fail)?;
         let mut said: Vec<_> = docs.iter().map(|d| words(d.user, &d.handed())).collect();
         if older.is_some() {
-            let (first, _) = Archive::page(path, &chat, "", Some(START)).map_err(fail)?;
-            let first = first.iter().find(|m| m.user && !recap(&m.text));
-            said.splice(0..0, first.map(|m| words(true, &m.text)));
+            let first = goal::of(path, &chat).map_err(fail)?;
+            said.splice(0..0, first.map(|text| (true, text)));
         }
         Ok((said, older.is_some()))
     }
@@ -124,7 +123,7 @@ impl Source {
         if plan.excerpts.is_empty() {
             return Err(match plan.guarded {
                 0 => "Bu sohbette eklenebilecek mesaj yok.",
-                _ => "Bu sohbetin mesajları parola, anahtar veya adres içerebilir, eklenmedi.",
+                _ => "Bu sohbetin mesajları yalnızca gizli bilgi içeriyor, eklenmedi.",
             }
             .into());
         }
@@ -137,14 +136,15 @@ impl Source {
         Ok((told(title, &said).to_owned(), gist))
     }
 }
-/// A chat without a name of its own is called as its first message begins, so its title is
-/// held back together with that message.
+/// A chat without a name of its own is called as its first message begins, so its title can
+/// hold what is hidden there.
 fn told<'a>(title: &'a str, said: &[(bool, String)]) -> &'a str {
     let first = said.iter().find(|(user, _)| *user);
-    let held = first.is_some_and(|(_, text)| {
-        handoff::guarded(text) && model::title(text).starts_with(title.trim_end_matches('…'))
+    let named = |text: &str| model::title(text).starts_with(title.trim_end_matches('…'));
+    let hidden = first.is_some_and(|(_, text)| {
+        named(text) && !handoff::shared(text).is_some_and(|safe| named(&safe))
     });
-    match held || handoff::guarded(title) {
+    match hidden || matches!(mask(title), Cow::Owned(_)) {
         true => NAMELESS,
         false => title,
     }
@@ -273,7 +273,7 @@ impl Talk {
         };
         let cut = format!("Mesaj sınırı aşılmasın diye baştaki {without} alıntı çıkarıldı.");
         let held = format!(
-            "{} mesaj parola, anahtar veya adres içerebilir, alınmadı.",
+            "{} mesaj yalnızca gizli bilgi içeriyor, alınmadı.",
             said.held
         );
         let more = "Hepsi sığmadığı için ilk soru ve son mesajlar seçildi.";
@@ -341,9 +341,12 @@ impl Tab {
     fn source(&self) -> Source {
         let n = self.docs.len().saturating_sub(RECENT);
         let first = self.docs[..n].iter().find(|d| d.asked());
-        let said = first.into_iter().chain(&self.docs[n..]);
-        let said = said.map(|d| words(d.user, &d.handed())).collect();
-        Source::Said(said, n > 0)
+        let goal = self.began().map(|text| (true, text.to_owned()));
+        let said = first.filter(|_| goal.is_none()).into_iter();
+        let said = said.chain(&self.docs[n..]);
+        let said = said.map(|d| words(d.user, &d.handed()));
+        let said = goal.into_iter().chain(said).collect();
+        Source::Said(said, n > 0 || self.end.is_some())
     }
 }
 impl App {

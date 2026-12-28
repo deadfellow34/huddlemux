@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -157,22 +158,21 @@ impl NotifyHook {
         }
         let mut cmd = Command::new("curl");
         system::background(&mut cmd)
-            .args([
-                "-fsS",
-                "--max-time",
-                "8",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &json_body,
-                &url,
-            ])
-            .stdin(Stdio::null())
+            .args(["-fsS", "--max-time", "8", "--config", "-"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Webhook gönderilemedi: {e}"))?;
+        let failed = |e: std::io::Error| format!("Webhook gönderilemedi: {e}");
+        let mut child = cmd.spawn().map_err(failed)?;
+        let input = config(&url, &json_body);
+        let told = child
+            .stdin
+            .take()
+            .map(|mut pipe| pipe.write_all(input.as_bytes()));
+        let out = child.wait_with_output().map_err(failed)?;
+        if out.status.success() {
+            told.transpose().map_err(failed)?;
+        }
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(format!("Webhook hatası: {}", clean(&err)));
@@ -181,9 +181,50 @@ impl NotifyHook {
     }
 }
 
+/// What curl reads from its input. Its command line can be seen by every program, and the
+/// address holds the key of the channel.
+fn config(url: &str, body: &str) -> String {
+    let quoted = |text: &str| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        let text = text.replace('\n', "\\n").replace('\r', "\\r");
+        format!("\"{}\"", text.replace('\t', "\\t"))
+    };
+    format!(
+        "globoff\nurl = {}\nheader = \"Content-Type: application/json\"\ndata-raw = {}\n",
+        quoted(url),
+        quoted(body)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_of_a_channel_is_told_to_curl_alone() {
+        let told = config("https://x.example/bot1:A", "{\"m\":\"a\\nb \\\"c\\\"\"}");
+        let lines: Vec<_> = told.lines().collect();
+        assert_eq!(lines[1], r#"url = "https://x.example/bot1:A""#);
+        assert_eq!(lines[3], r#"data-raw = "{\"m\":\"a\\nb \\\"c\\\"\"}""#);
+        assert_eq!(lines.len(), 4);
+        // curl itself reads it back as it was.
+        let dir = std::env::temp_dir().join(format!("hm-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "yanıt").unwrap();
+        let url = format!("file://{}/a.json", dir.display());
+        let mut cmd = Command::new("curl");
+        cmd.args(["-fsS", "--config", "-"]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let input = config(&url, "x").replace("data-raw", "# data-raw");
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(input.as_bytes()).unwrap();
+            drop(pipe);
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "yanıt");
+        }
+        std::fs::remove_dir_all(dir).unwrap()
+    }
 
     #[test]
     fn builds_telegram_discord_and_webhook_payloads() {

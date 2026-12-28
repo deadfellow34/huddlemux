@@ -93,7 +93,8 @@ fn args(exe: &Path, line: &str, id: Option<&str>, windows: bool) -> Vec<String> 
             all.extend(own(&["/d", "/s", "/c"]));
             all.push(format!("chcp 65001>nul & {line}"))
         }
-        Some("wsl") => all.extend(own(&["--", "sh", "-c", line])),
+        // With `--` the shell of the distribution would read the line first and fill in `$1`.
+        Some("wsl") => all.extend(own(&["-e", "sh", "-c", line])),
         Some("bash") => all.extend(own(&["-c", line])),
         _ if windows => {
             all.extend(own(&["-NoLogo", "-NoProfile"]));
@@ -193,7 +194,7 @@ mod tests {
         let line = "chcp 65001>nul & a && b";
         assert_eq!(cmd, ["cmd.exe", "/d", "/s", "/c", line]);
         assert_eq!(of("C:/x/bash.exe", "bash"), ["bash.exe", "-c", "a && b"]);
-        let wsl = ["wsl.exe", "--", "sh", "-c", "a && b"];
+        let wsl = ["wsl.exe", "-e", "sh", "-c", "a && b"];
         assert_eq!(of("C:/x/wsl.exe", "wsl"), wsl);
         assert_eq!(of("C:/x/pwsh.exe", "pwsh")[..2], ["pwsh.exe", "-NoLogo"]);
     }

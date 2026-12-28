@@ -52,6 +52,7 @@ pub(super) fn of(app: &App, t: &Tab, summary: bool) -> Value {
     }
     let book = json!({
         "whole": told.is_none_or(|told| told.whole),
+        "partial_coverage": told.is_some_and(|told| told.partial_coverage),
         "stats": row(told.map_or(&t.state.stats, |told| &told.stats)),
         "agents": told.map_or(0, |told| told.agents),
         "seconds": told.map_or(0, |told| told.seconds),

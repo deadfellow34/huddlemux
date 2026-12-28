@@ -122,6 +122,43 @@ fn a_rebase_stops_at_every_conflict_and_can_be_given_up() {
 }
 
 #[test]
+fn giving_up_a_rebase_names_every_file_that_goes_back() {
+    let r = apart(1);
+    r.write("b.txt", "eski\n");
+    r.commit("b");
+    r.git(&["switch", "-q", "yan"]);
+    r.write("c.txt", "eski\n");
+    r.commit("c");
+    stopped(&r, &["rebase", "main"]);
+    r.write("b.txt", "sonradan\n");
+    r.write("yeni.txt", "kalır\n");
+    let quit = GiveUp::prepare(&r.dir).unwrap();
+    let names: Vec<_> = quit.files().collect();
+    assert_eq!(names, ["a.txt", "yan1.txt", "b.txt"]);
+    assert!(give_up(&r).is_ok());
+    assert!(!r.path("b.txt").exists() && r.path("yeni.txt").exists());
+}
+
+#[test]
+fn a_mailed_patch_that_did_not_fit_is_never_called_applied() {
+    let r = apart(1);
+    let patch = r.git(&["format-patch", "-1", "yan", "-o", "../yama-iki"]);
+    r.write("a.txt", "hiç benzemez\n");
+    r.commit("başka");
+    stopped(&r, &["am", &patch]);
+    assert!(finish(&r).unwrap_err().message.contains("git am --skip"));
+    r.write("a.txt", "elle\n");
+    let why = finish(&r).unwrap_err().message;
+    assert!(
+        why.contains("a.txt") && halted(&r) == Some(Operation::Am),
+        "{why}"
+    );
+    r.git(&["add", "a.txt"]);
+    assert_eq!(finish(&r).unwrap().message, "Yama uygulandı.");
+    assert_eq!(r.git(&["log", "-1", "--format=%s"]), "yan 1");
+}
+
+#[test]
 fn a_rebase_that_wants_a_message_is_left_to_the_terminal() {
     let r = apart(2);
     r.git(&["switch", "-q", "yan"]);

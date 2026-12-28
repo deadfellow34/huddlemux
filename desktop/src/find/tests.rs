@@ -232,11 +232,9 @@ fn older_messages_are_read_until_the_words_stand_in_one() {
     let id = a.current().id;
     let turn = bar(&a).turn.load(Ordering::Relaxed);
     let found = look_back(&chat, end, &words, || true).unwrap();
-    assert!(
-        look_back(&chat, end, &Words::new("samanlık"), || true)
-            .unwrap()
-            .is_none()
-    );
+    let none = look_back(&chat, end, &Words::new("samanlık"), || true);
+    let none = none.unwrap().unwrap();
+    assert!(!none.found && none.end.is_none() && !none.skipped.is_empty());
     assert!(look_back(&chat, end, &words, || false).unwrap().is_none());
     std::fs::remove_file(&file).unwrap();
     // One that is no longer wanted changes nothing.
@@ -408,4 +406,29 @@ fn loading_a_skipped_page_splits_the_remaining_offsets() {
     assert_eq!(t.skipped_pages[&key], [900]);
     assert_eq!(t.skipped_pages[&t.docs[1].key], [500]);
     assert_eq!(t.docs[1].raw, "middle");
+}
+
+#[test]
+fn a_search_goes_on_in_the_chat_before_this_one() {
+    let mut a = app(&[(true, "soru"), (false, "yanıt")]);
+    let t = a.tab();
+    t.end = Some(500);
+    t.chat.source = Some("/proje/yok.jsonl".into());
+    t.earlier = crate::earlier::Earlier::Next(Default::default());
+    let id = t.id;
+    look_for(&mut a, "iğne");
+    let turn = bar(&a).turn.load(Ordering::Relaxed);
+    a.popup = Some(crate::app::Popup::Message(0));
+    let none = Older {
+        docs: past::Page::new(Vec::new()),
+        end: None,
+        skipped: vec![500, 300],
+        found: false,
+    };
+    let _ = a.update(Ask::Older(id, turn, 500, Ok(Some(none))).into());
+    let t = a.current();
+    assert!(t.end.is_none());
+    assert_eq!(t.skipped_pages.get(&t.docs[0].key), Some(&vec![500, 300]));
+    // The place of a message is another one now.
+    assert!(a.popup.is_none());
 }

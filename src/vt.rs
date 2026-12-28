@@ -3,9 +3,13 @@
 //! inside the embedded terminal, with persistent local & SSH `tmux` sessions.
 use crate::{model::clean, system};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+/// How wide the screen of a terminal is, and with it a session of `tmux`: a line that is wider
+/// there would be broken here.
+pub const COLUMNS: usize = 96;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnsiColor {
@@ -108,7 +112,9 @@ impl VtGrid {
                     }
                     continue;
                 }
-                i += 2;
+                // The one after ESC can take several bytes.
+                let next = input[i + 1..].chars().next();
+                i += 1 + next.map_or(0, char::len_utf8);
                 continue;
             }
             let slice = &input[i..];
@@ -118,7 +124,11 @@ impl VtGrid {
             i += ch.len_utf8();
             match ch {
                 '\r' => self.cur_c = 0,
-                '\n' => self.newline(),
+                // What comes through a pipe or from tmux has no CR before it.
+                '\n' => {
+                    self.cur_c = 0;
+                    self.newline()
+                }
                 '\x08' => self.cur_c = self.cur_c.saturating_sub(1),
                 '\t' => {
                     let next = ((self.cur_c / 8) + 1) * 8;
@@ -278,8 +288,24 @@ fn safe_session(name: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// A host that was started over SSH has a short PATH, without the folders of Homebrew.
+fn tmux() -> Command {
+    static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let find = || {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let usual = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from);
+        let all = std::env::split_paths(&path).chain(usual);
+        let all = all
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("tmux"));
+        let found = all.into_iter().find(|file| system::valid(file));
+        found.unwrap_or_else(|| "tmux".into())
+    };
+    Command::new(FOUND.get_or_init(find))
+}
+
 pub fn tmux_available() -> bool {
-    let mut cmd = Command::new("tmux");
+    let mut cmd = tmux();
     system::background(&mut cmd)
         .arg("-V")
         .stdin(Stdio::null())
@@ -298,14 +324,14 @@ pub fn tmux_run(session: &str, dir: &Path, command: &str) -> Result<String, Stri
         );
     }
     // Create session if absent
-    let mut has = Command::new("tmux");
+    let mut has = tmux();
     system::background(&mut has)
         .args(["has-session", "-t", &sess])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if !has.status().is_ok_and(|s| s.success()) {
-        let mut new = Command::new("tmux");
+        let mut new = tmux();
         system::background(&mut new)
             .args([
                 "new-session",
@@ -313,7 +339,7 @@ pub fn tmux_run(session: &str, dir: &Path, command: &str) -> Result<String, Stri
                 "-s",
                 &sess,
                 "-x",
-                "100",
+                &COLUMNS.to_string(),
                 "-y",
                 "30",
                 "-c",
@@ -328,14 +354,14 @@ pub fn tmux_run(session: &str, dir: &Path, command: &str) -> Result<String, Stri
         }
     }
     if !command.is_empty() {
-        let mut send = Command::new("tmux");
+        let mut send = tmux();
         system::background(&mut send)
             .args(["send-keys", "-t", &sess, "-l", command])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let _ = send.status();
-        let mut enter = Command::new("tmux");
+        let mut enter = tmux();
         system::background(&mut enter)
             .args(["send-keys", "-t", &sess, "Enter"])
             .stdin(Stdio::null())
@@ -356,7 +382,7 @@ pub fn tmux_send_key(session: &str, key: &str) -> Result<String, String> {
     ) {
         return Err("Desteklenmeyen tuş.".into());
     }
-    let mut send = Command::new("tmux");
+    let mut send = tmux();
     system::background(&mut send)
         .args(["send-keys", "-t", &sess, key])
         .stdin(Stdio::null())
@@ -370,7 +396,7 @@ pub fn tmux_send_key(session: &str, key: &str) -> Result<String, String> {
 /// Captures the live ANSI pane content of a `tmux` session (preserving colors for `VtGrid`).
 pub fn tmux_capture(session: &str) -> Result<String, String> {
     let sess = safe_session(session)?;
-    let mut cap = Command::new("tmux");
+    let mut cap = tmux();
     system::background(&mut cap)
         .args(["capture-pane", "-e", "-p", "-S", "-120", "-t", &sess])
         .stdin(Stdio::null())
@@ -386,6 +412,13 @@ pub fn tmux_capture(session: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_begins_at_the_left_and_an_odd_sign_after_esc_is_skipped() {
+        let mut g = VtGrid::new(20, 5);
+        g.feed("bir\niki\n\u{1b}ışık\n");
+        assert_eq!(g.render_ansi().trim_end(), "bir\niki\nşık");
+    }
 
     #[test]
     fn vt_grid_handles_cursor_overwrite_and_colors() {

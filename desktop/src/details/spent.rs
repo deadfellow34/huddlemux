@@ -487,6 +487,7 @@ mod tests {
                 read: 1_000_000,
                 write: 100_000,
                 total: 1_118_000,
+                hour: 0,
             },
             sub: 5_000,
             usd,

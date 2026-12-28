@@ -13,6 +13,7 @@ pub mod author;
 mod crew;
 pub mod deeds;
 pub mod follow;
+pub mod goal;
 pub mod ledger;
 mod lines;
 pub mod named;

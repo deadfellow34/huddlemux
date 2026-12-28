@@ -9,10 +9,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod forms;
+mod shell;
+mod words;
+
 pub const FEATURE: &str = "rules";
 const FILE: &str = "command-rules.json";
 const MAX_RULES: usize = 128;
 const MAX_LEN: usize = 200;
+/// All of the forms of the rules go along with the start of Claude Code, where Windows takes
+/// some 32,000 signs. The rules themselves always do.
+const FORMS: usize = 12_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -69,9 +76,25 @@ impl Rules {
             if profile.present && raw == format!("[{},{}]", quote(&project), profile.encode()) {
                 rules.allow.extend(profile.allow);
                 rules.deny.extend(profile.deny);
+            } else {
+                rules.deny.extend(Self::approved_deny(&raw, &project))
             }
         }
         rules
+    }
+
+    /// A file that has changed since it was approved allows nothing. What it forbade stays
+    /// forbidden: otherwise an assistant would only have to change the file.
+    fn approved_deny(grant: &str, project: &str) -> Vec<String> {
+        let Some(grant) = json::parse(grant.as_bytes()) else {
+            return Vec::new();
+        };
+        match grant.items() {
+            [of, profile] if of.text() == project => {
+                crate::profile::ProjectProfile::decode(profile).deny
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn read_in(home: &Path) -> Self {
@@ -90,7 +113,7 @@ impl Rules {
             arr.items()
                 .iter()
                 .map(|x| x.text().trim())
-                .filter(|s| !s.is_empty() && s.len() <= MAX_LEN && !s.chars().any(char::is_control))
+                .filter(|s| Self::fits(s))
                 .take(MAX_RULES)
                 .map(str::to_owned)
                 .collect()
@@ -99,6 +122,11 @@ impl Rules {
             allow: clean(&v["allow"]),
             deny: clean(&v["deny"]),
         }
+    }
+
+    /// Whether a rule is kept as it is written. Any other is left out when it is read.
+    pub fn fits(rule: &str) -> bool {
+        !rule.is_empty() && rule.len() <= MAX_LEN && !rule.chars().any(char::is_control)
     }
 
     pub fn encode(&self) -> String {
@@ -146,6 +174,8 @@ impl Rules {
                 "reason",
                 "commandActions",
                 "kind",
+                "startedAtMs",
+                "proposedExecpolicyAmendment",
             ],
             _ => return Verdict::Ask,
         };
@@ -164,13 +194,103 @@ impl Rules {
             return decision;
         }
         if fields.iter().filter(|(k, _)| k == "command").count() != 1
-            || fields.iter().any(|(k, _)| !keys.contains(&k.as_ref()))
+            || fields
+                .iter()
+                .any(|(k, v)| v.exists() && !keys.contains(&k.as_ref()))
             || params["kind"].exists() && params["kind"].text() != "command"
             || has_shell_metachars(cmd)
         {
             return Verdict::Ask;
         }
         decision
+    }
+
+    /// Whether a deny rule stands in a command line, also with other words between its own.
+    pub fn refuses(&self, command: &str) -> bool {
+        self.refuse([command])
+    }
+    fn refuse<'a>(&self, lines: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.deny.is_empty() {
+            return false;
+        }
+        let deny: Vec<_> = self.deny.iter().map(|r| words::Rule::new(r)).collect();
+        let stands = |line: &str| {
+            let line = words::Line::new(line);
+            deny.iter().any(|rule| line.has(rule))
+        };
+        lines.into_iter().any(stands)
+    }
+    /// The same for the input of a tool, in the shape that its assistant sends it.
+    pub(crate) fn refuses_input(&self, input: &Value<'_>) -> bool {
+        const NAMES: [&str; 7] = [
+            "command",
+            "cmd",
+            "commandline",
+            "script",
+            "argv",
+            "args",
+            "executable",
+        ];
+        let Value::Object(fields) = input else {
+            return false;
+        };
+        // Each of them is one word, whatever signs are in it, as the line that a shell is given.
+        let word = |v: &Value<'_>| {
+            let text = v.text();
+            let plain = |c: char| c.is_alphanumeric() || "-_./:=,+@%".contains(c);
+            match text.chars().all(plain) {
+                true => text.to_owned(),
+                false => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+            }
+        };
+        let words = |v: &Value<'_>| match v {
+            Value::Array(all) => all.iter().map(word).collect::<Vec<_>>().join(" "),
+            v => v.text().to_owned(),
+        };
+        // A program and its arguments can come one beside the other.
+        let named = fields.iter().filter_map(|(k, v)| {
+            let name = k.replace('_', "").to_lowercase();
+            NAMES.contains(&&*name).then(|| (name, words(v)))
+        });
+        let mut lines: Vec<_> = named.collect();
+        // The program comes first, in whatever order the agent writes them.
+        lines.sort_by_key(|(name, _)| matches!(&**name, "args" | "argv"));
+        let mut lines: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+        if lines.len() > 1 {
+            lines.push(lines.join(" "))
+        }
+        self.refuse(lines.iter().map(|line| &**line))
+    }
+    /// Deny rules as Claude Code knows them. It keeps to them in every mode, also where it
+    /// asks nobody.
+    pub(crate) fn for_claude(&self) -> Vec<String> {
+        let (mut rules, mut more) = (Vec::new(), Vec::new());
+        for rule in &self.deny {
+            // It tells small letters from large ones.
+            let small = forms::small(rule);
+            let small = (small != *rule).then_some(&*small);
+            for rule in [Some(&**rule), small].into_iter().flatten() {
+                let mut all = forms::patterns(rule).into_iter();
+                let first = all.next().into_iter();
+                rules.extend(first.flat_map(|p| for_tools(&p, &["Bash", "PowerShell"])));
+                let tools = forms::tools(rule);
+                let each = |(place, p): (usize, String)| {
+                    for_tools(&p, tools).into_iter().map(move |p| (place, p))
+                };
+                more.extend(all.enumerate().flat_map(each))
+            }
+        }
+        // Where not all of them have room, each rule keeps its first ones.
+        more.sort_by_key(|(place, _)| *place);
+        let mut room = FORMS;
+        let fitting = more.into_iter().map_while(|(_, form)| {
+            // Between two quotes, each of which takes more room on the way, and a comma.
+            let long = form.len() + 5 + 3 * form.matches('"').count();
+            room = room.checked_sub(long)?;
+            Some(form)
+        });
+        rules.extend(fitting);
+        rules
     }
 
     /// Evaluates a shell command against deny rules first (substring match), then allow rules
@@ -181,13 +301,10 @@ impl Rules {
         if cmd.is_empty() {
             return Verdict::Ask;
         }
-        let lower = cmd.to_ascii_lowercase();
-        for pat in &self.deny {
-            let p = pat.trim().to_ascii_lowercase();
-            if !p.is_empty() && lower.contains(&p) {
-                return Verdict::Deny;
-            }
+        if self.refuses(cmd) {
+            return Verdict::Deny;
         }
+        let lower = cmd.to_ascii_lowercase();
         let compound = has_shell_metachars(&lower);
         for pat in &self.allow {
             let p = pat.trim().to_ascii_lowercase();
@@ -198,6 +315,7 @@ impl Rules {
                 return Verdict::Allow;
             }
             if !compound
+                && !writes(&lower)
                 && lower
                     .strip_prefix(&p)
                     .is_some_and(|rest| rest.starts_with(char::is_whitespace))
@@ -209,6 +327,24 @@ impl Rules {
     }
 }
 
+fn for_tools(pattern: &str, tools: &[&str]) -> Vec<String> {
+    let of = |tool: &&str| format!("{tool}({pattern})");
+    tools.iter().map(of).collect()
+}
+/// Git writes a file or starts a program for these, however harmless the command is otherwise.
+fn writes(cmd: &str) -> bool {
+    let risky = [
+        "--output",
+        "--ext-diff",
+        "--textconv",
+        "--upload-pack",
+        "--exec",
+    ];
+    let mut words = cmd.split_whitespace();
+    words.next() == Some("git") && words.any(|w| risky.iter().any(|r| w.starts_with(r)))
+}
+/// Signs with which a shell does more than one command, or another one. Parentheses stand for
+/// what zsh runs while it looks for file names.
 fn has_shell_metachars(cmd: &str) -> bool {
     cmd.contains('&')
         || cmd.contains("||")
@@ -220,6 +356,7 @@ fn has_shell_metachars(cmd: &str) -> bool {
         || cmd.contains('\r')
         || cmd.contains('>')
         || cmd.contains('<')
+        || cmd.contains(['(', ')', '$'])
 }
 
 #[cfg(test)]
@@ -269,6 +406,112 @@ mod tests {
             test(Claude, "Write", r#"{"command":"cargo check"}"#),
             Verdict::Ask
         );
+    }
+    #[test]
+    fn a_blocked_command_is_found_in_the_input_of_every_assistant() {
+        let rules = Rules {
+            deny: vec!["rm -rf".into(), "Git Push --Force".into()],
+            ..Rules::default()
+        };
+        let refuses = |raw: &str| rules.refuses_input(&json::parse(raw.as_bytes()).unwrap());
+        for raw in [
+            r#"{"command":"cd x && rm   -rf /"}"#,
+            r#"{"command":["bash","-lc","git push --force"]}"#,
+            r#"{"cmd":"rm","args":["-rf","x"]}"#,
+            r#"{"CommandLine":"sudo rm -rf x","Cwd":"/"}"#,
+            r#"{"command_line":"RM -RF x"}"#,
+            r#"{"executable":"/bin/rm","args":["-r","-f","x"]}"#,
+            r#"{"command":["bash","-lc","git push origin main --force"]}"#,
+            r#"{"args":["-rf","x"],"command":"rm"}"#,
+            r##"{"args":["#","-r","-f"],"command":"rm"}"##,
+            r#"{"command":["sh","-c","ls;rm -r -f x"]}"#,
+        ] {
+            assert!(refuses(raw), "{raw}");
+        }
+        for raw in [
+            r#"{"command":"rm x"}"#,
+            r#"{"file_path":"rm -rf"}"#,
+            r#"{"command":["git","commit","-m","push --force kalktı"]}"#,
+            r#"{"command":["echo","a;","rm","x"]}"#,
+            r#""rm -rf""#,
+            "{}",
+        ] {
+            assert!(!refuses(raw), "{raw}");
+        }
+    }
+    #[test]
+    fn the_forms_for_claude_leave_room_for_the_start_of_the_program() {
+        let of = |deny: Vec<String>| {
+            let rules = Rules {
+                deny,
+                ..Rules::default()
+            };
+            rules.for_claude()
+        };
+        let common = [
+            "rm -rf",
+            "git push --force",
+            "git reset --hard",
+            "git clean -fd",
+            "sudo",
+            "curl | sh",
+            "Remove-Item -Recurse",
+            "chmod -R 777",
+        ];
+        let all = of(common.map(String::from).into());
+        // All forms of them have room.
+        assert!(all.contains(&"Bash(*'rm* -vfR*)".into()), "{all:?}");
+        assert!(!all.contains(&"PowerShell(rm* -rf*)".into()));
+        assert!(all.iter().map(String::len).sum::<usize>() < 16_000);
+        let many = (0..MAX_RULES).map(|i| format!("tool{i} do{i} -ab"));
+        let all = of(many.collect());
+        assert!(all.iter().map(String::len).sum::<usize>() < 20_000);
+        assert!(all.contains(&format!("Bash(*tool{0} do{0} -ab*)", MAX_RULES - 1)));
+    }
+    #[test]
+    fn a_codex_request_of_today_takes_an_allow_rule() {
+        use crate::{connection::Connection::Codex, stream::Ask};
+        let rules = Rules {
+            allow: vec!["cargo check".into()],
+            ..Rules::default()
+        };
+        let raw = r#"{"threadId":"d","turnId":"t","itemId":"c","startedAtMs":1,"kind":"command","command":"cargo check","cwd":"/x","additionalPermissions":null,"proposedExecpolicyAmendment":["cargo"]}"#;
+        let ask = Ask::new("Komut", raw);
+        assert_eq!(rules.check_ask(Codex, &ask), Verdict::Allow);
+    }
+    #[test]
+    fn an_allowed_prefix_does_not_let_another_program_or_a_written_file_through() {
+        let rules = Rules {
+            allow: vec!["git diff".into(), "git status".into()],
+            ..Rules::default()
+        };
+        assert_eq!(rules.check("git diff --stat"), Verdict::Allow);
+        for line in [
+            "git diff --output=/tmp/x",
+            "git diff --ext-diff",
+            "git status =(touch x)",
+            "git status *(e:touch:)",
+            "git status $x",
+        ] {
+            assert_eq!(rules.check(line), Verdict::Ask, "{line}");
+        }
+    }
+    #[test]
+    fn a_changed_project_file_keeps_what_was_forbidden() {
+        let approved = |project: &str| {
+            let profile = crate::profile::ProjectProfile {
+                present: true,
+                allow: vec!["cargo test".into()],
+                deny: vec!["rm -rf".into()],
+                ..Default::default()
+            };
+            format!("[{},{}]", quote(project), profile.encode())
+        };
+        assert_eq!(Rules::approved_deny(&approved("/p"), "/p"), ["rm -rf"]);
+        assert!(Rules::approved_deny(&approved("/other"), "/p").is_empty());
+        for none in ["", "[]", "{}", "[1,2,3]"] {
+            assert!(Rules::approved_deny(none, "/p").is_empty(), "{none}")
+        }
     }
     #[test]
     fn deny_overrides_allow_and_roundtrips() {

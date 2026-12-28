@@ -138,8 +138,11 @@ function tale(entries) {
     if (user) list.push({ user, at, text: entry.text ?? "" })
     else {
       if (list.at(-1)?.user !== false) list.push({ user: false, parts: [] })
-      join(list.at(-1).parts, entry)
-      list.at(-1).at = at ?? list.at(-1).at
+      const answer = list.at(-1)
+      join(answer.parts, entry)
+      // A part of an answer must not look like all of it.
+      if (entry.stopped) answer.error = "Durduruldu"
+      answer.at = at ?? answer.at
     }
   }
   return list.map((message) => (message.user ? message : { ...message, text: said(message.parts) }))

@@ -66,15 +66,18 @@ impl Pipe {
         let answered = self.ahead.answered.unwrap_or(since);
         since.max(answered).elapsed()
     }
-    pub(super) fn try_next(&mut self) -> Result<Line, TryRecvError> {
+    pub(super) fn try_next(&mut self, wait: Duration) -> Result<Line, TryRecvError> {
         match self.ahead.pop() {
             Some(line) => Ok(line),
-            None => self.lines.try_recv(),
+            None => self.fresh(wait),
         }
     }
     /// A line that has just come. Those that were read ahead stay for the turn.
-    pub(super) fn fresh(&mut self) -> Result<Line, TryRecvError> {
-        self.lines.try_recv()
+    pub(super) fn fresh(&mut self, wait: Duration) -> Result<Line, TryRecvError> {
+        self.lines.recv_timeout(wait).map_err(|e| match e {
+            RecvTimeoutError::Timeout => TryRecvError::Empty,
+            RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+        })
     }
     /// Keeps a line for the next turn, as long as there is room.
     pub(super) fn keep(&mut self, line: Vec<u8>) {

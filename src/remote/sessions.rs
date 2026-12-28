@@ -4,7 +4,7 @@ use super::{
     metrics::Metrics,
 };
 use crate::{
-    agents::Agent,
+    agents::{Agent, Roster},
     allowance::Card,
     archive::{
         Archive,
@@ -12,6 +12,7 @@ use crate::{
         fold,
         story::{Entry, Story, story},
     },
+    between::{Beside, Between, LOOK, Limits},
     catalog::Catalog,
     chat::{Chat, Message},
     engine::Engine,
@@ -21,7 +22,7 @@ use crate::{
     marks::Marks,
     model::{clean, safe},
     stream::{Event, Settings, Sink},
-    system, takeover, time,
+    system, time,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -152,11 +153,17 @@ struct Progress {
     bytes: usize,
     notice: String,
     done: bool,
+    /// The answer is there, and something that it left running still works.
+    beside: bool,
     denied: bool,
 }
 impl Turn {
     fn running(&self) -> bool {
         !self.output.lock().expect("turn").done
+    }
+    /// Its assistant can go without ending anything.
+    fn over(&self) -> bool {
+        self.output.lock().is_ok_and(|p| p.done && !p.beside)
     }
     fn read(&self, offset: usize, reply: &mut Reply) -> Result<(), String> {
         let p = self.output.lock().map_err(|_| STALE)?;
@@ -553,7 +560,7 @@ impl Board {
             && let Some(i) = state
                 .recent
                 .iter()
-                .position(|k| state.slots[k].turn.is_some() && !state.slots[k].works())
+                .position(|k| state.slots[k].turn.as_ref().is_some_and(|t| t.over()))
             && let Some(k) = state.recent.remove(i)
             && let Some(s) = state.slots.get_mut(&k)
         {
@@ -672,6 +679,69 @@ impl Sink for RemoteSink<'_> {
         false
     }
 }
+/// What the assistant of a chat keeps from one message to the next.
+struct Last {
+    model: String,
+    context: Context,
+    limits: Vec<Card>,
+    crew: Roster,
+}
+impl Last {
+    fn of(hud: &Hud) -> Self {
+        Self {
+            model: hud.model.clone(),
+            context: hud.snapshot(),
+            limits: hud.limits.clone(),
+            crew: hud.progress.agents.clone(),
+        }
+    }
+    fn give(mut self, hud: &mut Hud) {
+        hud.limits = self.limits;
+        if hud.model == self.model {
+            (hud.context, hud.capacity) = (self.context.used, self.context.capacity);
+            (hud.estimated, hud.measured) = (self.context.estimated, self.context.at)
+        }
+        // Those that still work go on beside the next answer.
+        self.crew.move_on();
+        hud.progress.agents = self.crew
+    }
+}
+/// Waits for the next message as long as the assistant may stay. What the last answer left
+/// running would end with the assistant, so that goes on for as long as it takes.
+fn between(
+    rx: &mpsc::Receiver<Job>,
+    engine: &mut Engine,
+    sink: &mut RemoteSink<'_>,
+) -> Option<Job> {
+    let mut rest = Between::new(REST);
+    loop {
+        match rx.recv_timeout(LOOK) {
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            next => return next.ok(),
+        }
+        if sink.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let crew = &mut sink.hud.progress.agents;
+        if engine.works(crew) && sink.turn.cancel.load(Ordering::Acquire) {
+            engine.stop(crew);
+            sink.agents()
+        }
+        engine.hand_over(sink.hud.progress.agents.running());
+        if rest.look(engine, &mut sink.hud) {
+            sink.agents()
+        }
+        if let Ok(mut p) = sink.turn.output.lock() {
+            p.beside = rest.beside != Beside::Nothing
+        }
+        if rest.over() {
+            return None;
+        }
+    }
+}
+/// How long the assistant of a chat stays when nothing works for it any more.
+const REST: Limits = Limits::resting(45).deaf();
+
 fn worker(
     mut chat: Chat,
     base: PathBuf,
@@ -683,10 +753,11 @@ fn worker(
     let create = || {
         let mut engine = Engine::default();
         engine.transport = transport;
+        engine.heeds = true;
         engine
     };
     let mut engine = create();
-    let mut before: Option<(String, Context, Vec<Card>)> = None;
+    let mut last: Option<Last> = None;
     loop {
         let restored = chat.clone().restore().and_then(|mut restored| {
             if let Some((model, effort)) = job.picked.take() {
@@ -696,12 +767,8 @@ fn worker(
             Ok(restored)
         });
         let mut hud = Hud::new(restored.as_ref().unwrap_or(&chat), &Default::default());
-        if let Some((model, context, limits)) = before.take() {
-            hud.limits = limits;
-            if hud.model == model {
-                (hud.context, hud.capacity) = (context.used, context.capacity);
-                (hud.estimated, hud.measured) = (context.estimated, context.at)
-            }
+        if let Some(last) = last.take() {
+            last.give(&mut hud)
         }
         hud.capacity = hud.capacity.or(job.capacity);
         let mut sink = RemoteSink {
@@ -709,6 +776,7 @@ fn worker(
             stop: &stop,
             hud,
         };
+        sink.agents();
         let res = restored.and_then(|restored| {
             chat = restored;
             if sink.cancelled() {
@@ -730,7 +798,6 @@ fn worker(
         });
         sink.refresh();
         let hud = &sink.hud;
-        before = Some((hud.model.clone(), hud.snapshot(), hud.limits.clone()));
         if !hud.limits.is_empty() {
             crate::allowance::kept::keep(hud.connection.provider(), &hud.limits)
         }
@@ -748,16 +815,12 @@ fn worker(
             p.notice = "Durduruldu. Yapılmış değişiklikler korunur.".into()
         }
         p.done = true;
+        p.beside = engine.works(&sink.hud.progress.agents);
         drop(p);
-        let rests = Instant::now();
-        job = loop {
-            match rx.recv_timeout(takeover::LOOK) {
-                Ok(next) => break next,
-                Err(mpsc::RecvTimeoutError::Timeout) if rests.elapsed().as_secs() < 45 => {
-                    engine.hand_over(sink.hud.progress.agents.running());
-                }
-                Err(_) => return,
-            }
+        let Some(next) = between(&rx, &mut engine, &mut sink) else {
+            return;
         };
+        last = Some(Last::of(&sink.hud));
+        job = next;
     }
 }

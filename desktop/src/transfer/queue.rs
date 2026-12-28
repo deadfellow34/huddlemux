@@ -324,6 +324,11 @@ impl App {
         waiting.ready = false;
         waiting.show = true;
         waiting.staged = t.ssh.is_some();
+        // A moved queue must land in a fresh session. A previous session
+        // could already own remote entries with the same IDs.
+        if let Some(previous) = &mut t.continuation {
+            previous.sessions.clear();
+        }
         let task = self.continue_now(to);
         self.tab().followups = waiting;
         task

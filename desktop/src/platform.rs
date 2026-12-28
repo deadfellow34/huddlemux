@@ -73,6 +73,8 @@ pub struct Prefs {
     pub quota_warn_at: u8,
     /// Check for new Huddlemux releases automatically on startup.
     pub auto_update: bool,
+    /// Keep the files of the project before every message.
+    pub auto_checkpoint: bool,
     pub quota_mode: QuotaMode,
     /// Zero keeps the worker until the user releases it or closes the tab.
     pub idle_minutes: u8,
@@ -189,6 +191,7 @@ impl Default for Prefs {
             bypass_policy: 0,
             quota_warn_at: 85,
             auto_update: true,
+            auto_checkpoint: false,
             quota_mode: QuotaMode::Usage,
             idle_minutes: 1,
             left: 256.,
@@ -313,6 +316,7 @@ impl Prefs {
                     .unwrap_or(1)
             };
             p.auto_update = !v["auto_update"].exists() || v["auto_update"].yes();
+            p.auto_checkpoint = v["auto_checkpoint"].yes();
             p.cap = crate::cap::Cap::read(&v["cap"]);
             p.subagents = !v["subagents"].exists() || v["subagents"].yes();
             p.agent_limits = limits::AgentLimits::parse(&v["agent_limits"]);
@@ -485,7 +489,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"simple":{},"layout":{},"read_news":{},"guide":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"day_accent":{},"bold_scrollbars":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"simple":{},"layout":{},"read_news":{},"guide":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_checkpoint":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"day_accent":{},"bold_scrollbars":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -504,6 +508,7 @@ impl Prefs {
             self.bypass_policy,
             self.quota_warn_at,
             self.auto_update,
+            self.auto_checkpoint,
             self.quota_mode != QuotaMode::Manual,
             self.quota_mode == QuotaMode::Background,
             self.idle_minutes != 0,

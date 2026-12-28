@@ -90,6 +90,18 @@ pub(super) fn preview(
     preview
 }
 
+/// The file lies in the project itself, not behind a link. Its name is not compared: a disk can
+/// write the same letters in another way than Git does.
+fn plain(dir: &Path, name: &str) -> bool {
+    let mut at = dir.to_path_buf();
+    let parts = Path::new(name).components().all(|part| {
+        at.push(part);
+        matches!(part, std::path::Component::Normal(_))
+            && fs::symlink_metadata(&at).is_ok_and(|m| !m.is_symlink())
+    });
+    parts && dir.canonicalize().is_ok_and(|real| real == dir)
+}
+
 impl Archive {
     fn revisions(&self, id: &str) -> Result<BTreeMap<String, (String, String)>> {
         let b = read(&self.find(id)?.path, MAX_POINT)?;
@@ -127,7 +139,7 @@ impl Archive {
         let dir = Path::new(&self.project);
         let target = dir.join(name);
         let (before, after) = self.revisions(id)?.remove(name).ok_or(BAD)?;
-        if target.canonicalize().map_err(error)? != target {
+        if !plain(dir, name) {
             return Err(BAD.into());
         }
         let observed = replace::Look::at(&target).ok_or(BAD)?;
@@ -304,4 +316,26 @@ fn selected_inverse_ignores_other_conflicts_and_empty_files_restore_crlf() {
     assert_eq!(fs::read_to_string(&empty).unwrap(), "one\r\ntwo\r\n");
     drop((before, after, store, a));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_known_by_its_place_and_not_by_the_letters_of_its_name() {
+        let base = std::env::temp_dir().join(format!("hmx-plain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("alt")).unwrap();
+        let base = base.canonicalize().unwrap();
+        fs::write(base.join("alt/dag\u{306}.txt"), "x").unwrap();
+        assert!(plain(&base, "alt/dag\u{306}.txt"));
+        // The disk of macOS finds it under the other spelling too.
+        let found = base.join("alt/da\u{11f}.txt").exists();
+        assert_eq!(plain(&base, "alt/da\u{11f}.txt"), found);
+        std::os::unix::fs::symlink(base.join("alt"), base.join("bağ")).unwrap();
+        assert!(!plain(&base, "bağ/dag\u{306}.txt"));
+        assert!(!plain(&base, "../alt") && !plain(&base, "yok.txt"));
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

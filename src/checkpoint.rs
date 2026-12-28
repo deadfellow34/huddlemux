@@ -9,11 +9,18 @@ use crate::{
 };
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
 };
 
 const MAX_CHECKPOINTS: usize = 30;
+/// Its files would change under the hands of an assistant, or it would write over them.
+pub const AT_WORK: &str = "Bu klasörde bir asistan ya da alt ajan çalışıyor. Bitince veya onu durdurunca geri alabilirsin.";
+/// Label of the state that a restore has replaced.
+const BEFORE: &str = "Geri almadan önceki hal";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -58,40 +65,46 @@ impl Checkpoint {
 
     pub fn capture_in(base: &Path, dir: &Path, label: &str) -> Result<Self, String> {
         let top = git_root(dir)?;
-        let cp_dir = base.join("checkpoints");
-        system::private(&cp_dir).map_err(|e| e.to_string())?;
-        let now = time::now();
-        let id = format!("cp-{now}-{:08x}", hash((&top, label, now)) as u32);
-        let tmp_index = cp_dir.join(format!("{id}.idx"));
+        let index = Index::new(base, &top)?;
+        let tree = index.work_tree()?;
+        Self::keep(base, dir, label, tree, None)
+    }
 
-        // Populate private index from HEAD (if any), then stage working tree files.
-        let _ = git_cmd(&top, &tmp_index, &["read-tree", "HEAD"]);
-        let add = git_cmd(&top, &tmp_index, &["add", "-A"]);
-        let tree_res = if add.is_ok() {
-            git_cmd(&top, &tmp_index, &["write-tree"])
-        } else {
-            add
-        };
-        let _ = fs::remove_file(&tmp_index);
-        let tree = tree_res?.trim().to_owned();
-        if tree.len() < 7 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Geçersiz anlık görüntü ağacı.".into());
-        }
+    /// Puts a state at the top of the list. The oldest falls out, but never `spare`.
+    fn keep(
+        base: &Path,
+        dir: &Path,
+        label: &str,
+        tree: String,
+        spare: Option<&str>,
+    ) -> Result<Self, String> {
+        let now = time::now();
+        let mut all = Self::list_in(base, dir);
+        let nth = all.len();
         let cp = Self {
-            id,
+            id: format!(
+                "cp-{now}-{:08x}",
+                hash((dir, label, &tree, nth, now)) as u32
+            ),
             at: now,
             label: clean(label).chars().take(120).collect(),
             tree,
         };
-        let mut all = Self::list_in(base, dir);
+        all.retain(|c| c.id != cp.id);
         all.insert(0, cp.clone());
-        all.truncate(MAX_CHECKPOINTS);
+        while all.len() > MAX_CHECKPOINTS {
+            let oldest = all.iter().rposition(|c| Some(&*c.id) != spare);
+            all.remove(oldest.unwrap_or(MAX_CHECKPOINTS));
+        }
         system::atomic(&Self::store_path(base, dir), encode_list(&all).as_bytes())
             .map_err(|e| e.to_string())?;
         Ok(cp)
     }
 
     /// Restores working tree files back to the captured checkpoint tree (without changing HEAD).
+    ///
+    /// The state before it becomes a checkpoint of its own, so nothing is lost by it. Files that
+    /// are newer than the checkpoint stay, and nothing is touched when a file could be lost.
     pub fn restore(dir: &Path, id: &str) -> Result<Checkpoint, String> {
         let base = system::own()?;
         Self::restore_in(&base, dir, id)
@@ -107,14 +120,211 @@ impl Checkpoint {
             .find(|c| c.id == id)
             .ok_or_else(|| "Anlık görüntü bulunamadı.".to_owned())?;
         let top = git_root(dir)?;
-        let cp_dir = base.join("checkpoints");
-        system::private(&cp_dir).map_err(|e| e.to_string())?;
-        let tmp_index = cp_dir.join(format!("restore-{id}.idx"));
-        let res = git_cmd(&top, &tmp_index, &["read-tree", &cp.tree])
-            .and_then(|_| git_cmd(&top, &tmp_index, &["checkout-index", "-a", "-f"]));
-        let _ = fs::remove_file(&tmp_index);
-        res?;
+        let index = Index::new(base, &top)?;
+        let now = index.work_tree()?;
+        let moves = index.moves(&now, &cp.tree)?;
+        let moves = index.changed(moves);
+        if moves.is_empty() {
+            return Err("Dosyalar zaten bu anlık görüntüdeki gibi.".into());
+        }
+        if let Some(why) = moves.iter().find_map(|m| m.obstacle(&top)) {
+            return Err(why);
+        }
+        index.complete(&moves)?;
+        let label = format!("{BEFORE} · {}", cp.label);
+        Self::keep(base, dir, &label, now, Some(id))?;
+        index.git(&["read-tree", &cp.tree], None)?;
+        let names = moves.iter().flat_map(|m| [m.path.as_bytes(), &[0]]);
+        let names = names.flatten().copied().collect::<Vec<_>>();
+        index
+            .git(&["checkout-index", "-f", "-z", "--stdin"], Some(&names))
+            .map_err(|why| {
+                format!("Bazı dosyalar geri alınamadı. Önceki halin listenin başında. {why}")
+            })?;
         Ok(cp)
+    }
+}
+
+/// A private index of the repository, which is gone with this value.
+struct Index<'a> {
+    top: &'a Path,
+    path: PathBuf,
+}
+impl Drop for Index<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// One file that a checkpoint would write.
+struct Move {
+    path: String,
+    /// Mode in the working tree now. All zeros: Git does not see a file there.
+    old: String,
+    /// Mode in the checkpoint.
+    new: String,
+    blob: String,
+}
+const NOTHING: &str = "000000";
+const MODULE: &str = "160000";
+const PROGRAM: &str = "100755";
+/// Whether a file can be run as a program. None where files say nothing of it.
+fn runs(file: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(file).ok()?.permissions().mode();
+        Some(mode & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+impl Move {
+    /// Why this one would cost a file that nobody has saved.
+    fn obstacle(&self, top: &Path) -> Option<String> {
+        let name = clean(&self.path);
+        let mut above = PathBuf::from(top);
+        let mut parts = Path::new(&self.path).components().peekable();
+        while let Some(part) = parts.next() {
+            above.push(part);
+            let Ok(there) = fs::symlink_metadata(&above) else {
+                return None;
+            };
+            if parts.peek().is_some() {
+                if !there.is_dir() {
+                    let there = above.strip_prefix(top).unwrap_or(&above);
+                    return Some(format!(
+                        "Geri alınmadı: {name} için klasör gerekiyor ama yerinde bir dosya var ({}). Hiçbir dosyaya dokunulmadı.",
+                        clean(&there.to_string_lossy())
+                    ));
+                }
+            } else if there.is_dir() {
+                return Some(format!(
+                    "Geri alınmadı: {name} dosyasının yerinde artık bir klasör var. Hiçbir dosyaya dokunulmadı."
+                ));
+            } else if self.old == NOTHING {
+                return Some(format!(
+                    "Geri alınmadı: {name} şu an Git’in yok saydığı bir dosya, üzerine yazılırsa geri gelmez. Hiçbir dosyaya dokunulmadı."
+                ));
+            }
+        }
+        None
+    }
+}
+
+impl<'a> Index<'a> {
+    fn new(base: &Path, top: &'a Path) -> Result<Self, String> {
+        static NTH: AtomicU64 = AtomicU64::new(0);
+        let folder = base.join("checkpoints");
+        system::private(&folder).map_err(|e| e.to_string())?;
+        let nth = NTH.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{nth}-{:x}.idx", std::process::id(), time::now());
+        let path = folder.join(name);
+        Ok(Self { top, path })
+    }
+    fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        git_cmd(self.top, &self.path, args, input)
+    }
+    /// The tree of what lies in the folder now, without the files that Git ignores.
+    fn work_tree(&self) -> Result<String, String> {
+        // A repository without a commit has no HEAD, and then the index begins empty.
+        let _ = self.git(&["read-tree", "HEAD"], None);
+        self.git(&["add", "-A"], None)?;
+        let tree = String::from_utf8_lossy(&self.git(&["write-tree"], None)?)
+            .trim()
+            .to_owned();
+        if tree.len() < 7 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Geçersiz anlık görüntü ağacı.".into());
+        }
+        Ok(tree)
+    }
+    /// What differs, without the files that are only there now.
+    fn moves(&self, now: &str, then: &str) -> Result<Vec<Move>, String> {
+        let out = self.git(
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                now,
+                then,
+            ],
+            None,
+        )?;
+        let mut words = out.split(|b| *b == 0);
+        let mut moves = Vec::new();
+        while let (Some(head), Some(path)) = (words.next(), words.next()) {
+            let head = String::from_utf8_lossy(head);
+            let mut head = head.trim_start_matches(':').split(' ');
+            let mut word = || head.next().unwrap_or_default().to_owned();
+            let (old, new, _, blob, kind) = (word(), word(), word(), word(), word());
+            // Git keeps the files of a submodule in its own repository.
+            if kind == "D" || new == MODULE {
+                continue;
+            }
+            let path = String::from_utf8(path.to_vec())
+                .map_err(|_| "Geri alınmadı: bir dosyanın adı okunamıyor.".to_owned())?;
+            moves.push(Move {
+                path,
+                old,
+                new,
+                blob,
+            });
+        }
+        Ok(moves)
+    }
+    /// Without the files that Git ignores by now and that still are as in the checkpoint.
+    fn changed(&self, mut moves: Vec<Move>) -> Vec<Move> {
+        let file = |m: &Move| {
+            // One name in each line, and one that begins with this sign is read in another way.
+            let plain = !m.path.contains('\n') && !m.path.starts_with('"');
+            let there = || fs::symlink_metadata(self.top.join(&m.path));
+            m.old == NOTHING && plain && there().is_ok_and(|f| f.is_file())
+        };
+        let names: String = moves
+            .iter()
+            .filter(|m| file(m))
+            .fold(String::new(), |names, m| names + &m.path + "\n");
+        if names.is_empty() {
+            return moves;
+        }
+        // Who cannot tell takes them for changed, and then nothing is written over them.
+        let out = self.git(&["hash-object", "--stdin-paths"], Some(names.as_bytes()));
+        let out = String::from_utf8(out.unwrap_or_default()).unwrap_or_default();
+        let same: std::collections::HashSet<_> = names.lines().zip(out.lines()).collect();
+        // Where files say nothing of it, Git has written the same for all of them.
+        let modes = self.git(&["config", "--bool", "core.fileMode"], None);
+        let modes = modes.map_or(true, |told| told.trim_ascii() != b"false");
+        moves.retain_mut(|m| {
+            if m.old != NOTHING || !same.contains(&(&*m.path, &*m.blob)) {
+                return true;
+            }
+            // Nothing is lost when only the right to run it comes back.
+            m.old.clone_from(&m.new);
+            let runs = runs(&self.top.join(&m.path)).filter(|_| modes);
+            runs.is_some_and(|runs| runs != (m.new == PROGRAM))
+        });
+        moves
+    }
+    /// Git cleans up what nothing points to. Then an old checkpoint has lost files, and that
+    /// has to be known before the first one is written.
+    fn complete(&self, moves: &[Move]) -> Result<(), String> {
+        let names = moves.iter().map(|m| format!("{}\n", m.blob));
+        let asked = names.collect::<String>();
+        let out = self.git(&["cat-file", "--batch-check"], Some(asked.as_bytes()))?;
+        match String::from_utf8_lossy(&out).contains(" missing") {
+            false => Ok(()),
+            true => Err(
+                "Bu anlık görüntünün bazı dosyalarını Git temizlemiş. Hiçbir dosyaya dokunulmadı."
+                    .into(),
+            ),
+        }
     }
 }
 
@@ -136,23 +346,41 @@ fn git_root(dir: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(root))
 }
 
-fn git_cmd(root: &Path, index: &Path, args: &[&str]) -> Result<String, String> {
+fn git_cmd(
+    root: &Path,
+    index: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let failed = |e: std::io::Error| format!("Git çalıştırılamadı: {e}");
     let mut cmd = Command::new("git");
     system::background(&mut cmd)
         .current_dir(root)
         .env("GIT_INDEX_FILE", index)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Git çalıştırılamadı: {e}"))?;
+    let mut child = cmd.spawn().map_err(failed)?;
+    let pipe = child.stdin.take().zip(input);
+    let out = thread::scope(|scope| {
+        // Git answers while it still reads, so both have to go on at the same time.
+        let feed = pipe.map(|(mut pipe, input)| scope.spawn(move || pipe.write_all(input)));
+        let out = child.wait_with_output();
+        if let Some(feed) = feed {
+            let _ = feed.join();
+        }
+        out
+    });
+    let out = out.map_err(failed)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Git hatası: {}", clean(&err)));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub fn encode_list(items: &[Checkpoint]) -> String {
@@ -191,44 +419,4 @@ pub fn decode_list(v: &Value<'_>) -> Vec<Checkpoint> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn captures_and_restores_working_tree_without_touching_head() {
-        let root = std::env::temp_dir().join(format!("huddlemux-cp-{}", std::process::id()));
-        let base = root.join("store");
-        let repo = root.join("repo");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&repo).unwrap();
-
-        let run = |args: &[&str]| {
-            let s = Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .status()
-                .unwrap();
-            assert!(s.success());
-        };
-        run(&["init", "-q"]);
-        // Keep this LF fixture independent of Git for Windows' checkout defaults.
-        run(&["config", "core.autocrlf", "false"]);
-        fs::write(repo.join("a.txt"), "v1\n").unwrap();
-        run(&["add", "a.txt"]);
-        run(&["commit", "-q", "-m", "init"]);
-
-        fs::write(repo.join("a.txt"), "v2\n").unwrap();
-        let cp = Checkpoint::capture_in(&base, &repo, "Önceki hal").unwrap();
-        assert_eq!(Checkpoint::list_in(&base, &repo).len(), 1);
-
-        fs::write(repo.join("a.txt"), "v3 broken\n").unwrap();
-        Checkpoint::restore_in(&base, &repo, &cp.id).unwrap();
-        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v2\n");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+mod tests;

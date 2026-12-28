@@ -16,6 +16,7 @@ use crate::{
     system, time, timetable,
 };
 use std::{
+    cell::Cell,
     fs,
     path::Path,
     process::{Command, Stdio},
@@ -27,6 +28,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+const LOCK: &str = "remote-keeper.lock";
+/// The version of the program that keeps them now.
+const KEEPER: &str = "remote-keeper.version";
 /// The word in the answer to hello, and that of the request.
 pub const FEATURE: &str = "timed";
 const FILE: &str = "remote-timed.json";
@@ -255,7 +259,7 @@ pub(super) fn wake(home: &Path, new: bool) {
     let Ok((old, true)) = old else {
         return;
     };
-    let kept = || system::lock(&home.join("remote-keeper.lock"), false).is_err();
+    let kept = || system::lock(&home.join(LOCK), false).is_err();
     if !new && old == VERSION && kept() {
         return;
     }
@@ -311,6 +315,15 @@ struct Quiet {
     /// So many requests got a no.
     denied: usize,
     stop: Arc<AtomicBool>,
+    /// Whether the project may still be worked in, and when that was asked.
+    open: fn(&Root) -> bool,
+    root: Root,
+    asked: Cell<Instant>,
+}
+/// The user of this computer still lets others work in it.
+fn is_open(root: &Root) -> bool {
+    root.valid()
+        && roots().is_ok_and(|all| all.iter().any(|r| r.id == root.id && r.dir == root.dir))
 }
 impl Sink for Quiet {
     fn state(&mut self) -> &mut Hud {
@@ -322,6 +335,12 @@ impl Sink for Quiet {
         }
     }
     fn cancelled(&self) -> bool {
+        if self.asked.get().elapsed() >= Duration::from_secs(1) {
+            self.asked.set(Instant::now());
+            if !(self.open)(&self.root) {
+                self.stop.store(true, Ordering::Release)
+            }
+        }
         self.stop.load(Ordering::Acquire)
     }
     fn session(&mut self, chat: &Chat) {
@@ -355,7 +374,7 @@ fn send(home: &Path, order: &Order, stop: Arc<AtomicBool>) -> End {
     let chat = connection(&order.provider)
         .ok()
         .filter(|c| available(*c, &root.dir))
-        .and_then(|c| Chat::at(c, root.dir, None).ok());
+        .and_then(|c| Chat::at(c, root.dir.clone(), None).ok());
     let Some(mut chat) = chat else {
         return failed("Asistan bu bilgisayarda bulunamadı.");
     };
@@ -369,6 +388,9 @@ fn send(home: &Path, order: &Order, stop: Arc<AtomicBool>) -> End {
         failure: None,
         denied: 0,
         stop,
+        open: is_open,
+        root,
+        asked: Cell::new(Instant::now()),
     };
     let sent = Engine::default().send(&mut chat, home, &order.text, &mut sink);
     let mut words = sink.text;
@@ -418,13 +440,17 @@ fn keep_in(
     system::private(home).map_err(|e| e.to_string())?;
     let start = Instant::now();
     let _lock = loop {
-        match system::lock(&home.join("remote-keeper.lock"), false) {
+        let same = || fs::read(home.join(KEEPER)).is_ok_and(|v| v == VERSION.as_bytes());
+        match system::lock(&home.join(LOCK), false) {
             Ok(lock) => break lock,
             Err(_) if start.elapsed() < look * 3 => thread::sleep(look / 20),
             // Somebody else keeps them.
-            Err(_) => return Ok(()),
+            Err(_) if same() || start.elapsed() > LONGEST * 2 => return Ok(()),
+            // Another version ends with its last message, which may take long.
+            Err(_) => thread::sleep(look / 4),
         }
     };
+    system::atomic(&home.join(KEEPER), VERSION.as_bytes()).map_err(|e| e.to_string())?;
     edit(home, |book| {
         let lost = book.runs.iter_mut().filter(|r| r.state == "runs");
         lost.for_each(|r| {
@@ -453,12 +479,19 @@ fn keep_in(
         let free = AT_ONCE - works.len();
         let now = time::now();
         let (begun, leave) = edit(home, |book| {
+            for work in &works {
+                // Somebody at this computer has taken all of them away.
+                let runs = |r: &Run| r.id == work.run && r.state == "runs";
+                if !book.runs.iter().any(runs) {
+                    work.stop.store(true, Ordering::Release)
+                }
+            }
             let own = book.keeper.is_empty() || book.keeper == VERSION;
             let mut begun = Vec::new();
-            let due = |o: &&mut Order| o.on && timetable::due(now, o.at, o.days, o.last);
-            let due = book.orders.iter_mut().filter(due);
-            for order in due.take(if own { free } else { 0 }) {
-                order.last = timetable::moment(now).0;
+            let day = |o: &Order| timetable::due(now, o.at, o.days, o.last).filter(|_| o.on);
+            let due = book.orders.iter_mut().filter_map(|o| Some((day(o)?, o)));
+            for (day, order) in due.take(if own { free } else { 0 }) {
+                order.last = day;
                 let last = book.runs.last().map_or(0, |r| r.id);
                 let title = clean(order.text.trim().lines().next().unwrap_or(""));
                 let run = Run {
@@ -511,9 +544,20 @@ pub fn told() -> Result<Vec<String>, String> {
         book.orders.iter().map(line).collect()
     })
 }
-/// Takes all of them away. The program ends by itself then.
+/// Takes all of them away and stops what runs. The program ends by itself then.
 pub fn clear() -> Result<(), String> {
-    edit(&system::own()?, |book| book.orders.clear())
+    clear_in(&system::own()?)
+}
+fn clear_in(home: &Path) -> Result<(), String> {
+    edit(home, |book| {
+        book.orders.clear();
+        for run in book.runs.iter_mut().filter(|r| r.state == "runs") {
+            run.ends(End {
+                state: "stopped",
+                ..End::default()
+            })
+        }
+    })
 }
 
 #[cfg(test)]
@@ -603,6 +647,77 @@ mod tests {
         );
         let left = ask(&home, "a", r#"{"action":"clear"}"#).unwrap().runs;
         assert!(left.is_empty())
+    }
+    #[test]
+    fn a_running_one_ends_with_the_list_or_with_its_project() {
+        let home = Home::new("clear");
+        ask(&home, "a", PUT).unwrap();
+        let now = timetable::moment(time::now()).2;
+        edit(&home.0, |book| {
+            (book.orders[0].last, book.orders[0].at) = (0, now)
+        })
+        .unwrap();
+        fn send(home: &Path, _: &Order, stop: Arc<AtomicBool>) -> End {
+            clear_in(home).unwrap();
+            let start = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(20), "it goes on");
+                thread::sleep(Duration::from_millis(5))
+            }
+            End {
+                state: "stopped",
+                ..End::default()
+            }
+        }
+        keep_in(&home.0, Duration::from_millis(40), send).unwrap();
+        let book = ask(&home, "a", r#"{"action":"list"}"#).unwrap();
+        assert_eq!((book.orders.len(), &*book.runs[0].state), (0, "stopped"));
+
+        let chat = Chat::new(crate::model::Provider::Claude, None).unwrap();
+        let sink = |open| Quiet {
+            hud: Hud::new(&chat, &Default::default()),
+            text: String::new(),
+            session: String::new(),
+            failure: None,
+            denied: 0,
+            stop: Default::default(),
+            open,
+            root: Root {
+                id: "a".into(),
+                dir: home.0.clone(),
+            },
+            asked: Cell::new(Instant::now() - Duration::from_secs(2)),
+        };
+        assert!(!sink(|_| true).cancelled());
+        assert!(sink(|_| false).cancelled())
+    }
+    #[test]
+    fn a_new_version_waits_for_the_last_message_of_the_old_one() {
+        let home = Home::new("update");
+        ask(&home, "a", PUT).unwrap();
+        let now = timetable::moment(time::now()).2;
+        edit(&home.0, |book| {
+            (book.orders[0].last, book.orders[0].at) = (0, now)
+        })
+        .unwrap();
+        fn send(home: &Path, _: &Order, _: Arc<AtomicBool>) -> End {
+            clear_in(home).unwrap();
+            End::default()
+        }
+        let look = Duration::from_millis(20);
+        let keeps = |version: &str| {
+            fs::write(home.0.join(KEEPER), version).unwrap();
+            let lock = system::lock(&home.0.join(LOCK), false).unwrap();
+            thread::scope(|s| {
+                let new = s.spawn(|| keep_in(&home.0, look, send));
+                thread::sleep(look * 12);
+                drop(lock);
+                new.join().unwrap().unwrap()
+            });
+            ask(&home, "a", r#"{"action":"list"}"#).unwrap().runs.len()
+        };
+        assert_eq!(keeps(VERSION), 0, "this version keeps them already");
+        assert_eq!(keeps("0.1.0"), 1)
     }
     #[test]
     fn another_version_takes_over() {

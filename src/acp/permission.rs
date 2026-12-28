@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     refusal,
+    rules::Rules,
     stream::{Answer, Ask, visible},
 };
 /// Characters in the name of a lasting yes. Nobody would read more of them.
@@ -116,6 +117,11 @@ impl Client {
         why: refusal::Why,
         out: &mut dyn Sink,
     ) -> Result<()> {
+        self.refused(call, why, out);
+        self.respond(id, None)
+    }
+    /// The step says why it was turned down.
+    fn refused(&mut self, call: &Value<'_>, why: refusal::Why, out: &mut dyn Sink) {
         let tool = call["toolCallId"].text();
         if let Some(t) = self.tools.get_mut(tool) {
             t.status = "Reddedildi".into();
@@ -134,7 +140,12 @@ impl Client {
             detail::fill(&mut step, call);
             out.event(Event::Tool(step))
         }
-        self.respond(id, None)
+    }
+    /// A deny rule of the user stands in what the step would run.
+    fn blocked(&self, call: &Value<'_>) -> bool {
+        let rules = Rules::for_project(&self.dir);
+        let known = self.tools.get(call["toolCallId"].text());
+        forbids(&rules, known, call)
     }
     pub(super) fn request(
         &mut self,
@@ -163,6 +174,11 @@ impl Client {
         let always = always(p);
         let reject = pick(p, "reject_once");
         self.tool(t, out);
+        if self.blocked(t) {
+            self.refused(t, refusal::RULE, out);
+            let no = reject.map(|no| no.id);
+            return self.respond(&id, no.as_deref());
+        }
         // Nobody has to read what is allowed anyway.
         if self.free
             && let Some(yes) = allow.as_ref().or(always.as_ref())
@@ -213,4 +229,47 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// Some agents name the command only in the title of the step, or only when it begins.
+fn forbids(rules: &Rules, known: Option<&Tool>, call: &Value<'_>) -> bool {
+    let runs = match known {
+        Some(t) => {
+            matches!(&*t.kind, "execute" | "")
+                && [&t.name, &t.input].iter().any(|s| rules.refuses(s))
+        }
+        // Too many steps are open to follow this one.
+        None => {
+            matches!(call["kind"].text(), "execute" | "") && rules.refuses(call["title"].text())
+        }
+    };
+    runs || rules.refuses_input(&call["rawInput"])
+}
+
+#[test]
+fn a_forbidden_command_is_found_wherever_the_agent_names_it() {
+    let rules = Rules {
+        deny: vec!["rm -rf".into()],
+        ..Default::default()
+    };
+    let step = |kind: &str, name: &str, input: &str| Tool {
+        kind: kind.into(),
+        name: name.into(),
+        input: input.into(),
+        ..Default::default()
+    };
+    let test = |known: Option<Tool>, call: &str| {
+        let call = crate::json::parse(call.as_bytes()).unwrap();
+        forbids(&rules, known.as_ref(), &call)
+    };
+    let bare = r#"{"toolCallId":"a"}"#;
+    assert!(test(Some(step("execute", "rm -r -f x", "")), bare));
+    assert!(test(Some(step("execute", "Temizle", "rm -rf x")), bare));
+    assert!(test(Some(step("", "rm -rf x", "")), bare));
+    assert!(!test(Some(step("read", "rm -rf.md", "")), bare));
+    let unknown = r#"{"toolCallId":"b","kind":"execute","title":"rm -rf x"}"#;
+    assert!(test(None, unknown));
+    assert!(!test(None, r#"{"kind":"read","title":"rm -rf.md"}"#));
+    let raw = r#"{"kind":"execute","rawInput":{"executable":"rm","args":["-rf","x"]}}"#;
+    assert!(test(None, raw));
 }

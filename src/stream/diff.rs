@@ -61,7 +61,8 @@ impl Diff {
         self.render(old, new, place, rows, false)
     }
 
-    pub(crate) fn compare(&mut self, old: &str, new: &str) {
+    /// Two texts that have so many lines of the file above them.
+    pub(crate) fn compare(&mut self, above: u64, old: &str, new: &str) {
         let mut simplified = false;
         let hunks = compare_text(old, new, &mut simplified);
         let note = if simplified {
@@ -70,7 +71,7 @@ impl Diff {
             ""
         };
         for (a, b, rows) in hunks {
-            self.render(a, b, note, rows, true);
+            self.render(a + above, b + above, note, rows, true);
         }
     }
 
@@ -325,7 +326,7 @@ mod tests {
             Some("/p/window.txt"),
             64 * 1024,
         );
-        diff.compare(&old, &new);
+        diff.compare(0, &old, &new);
         assert_eq!(diff.counts(), (1, 1));
         let text = diff.text();
         assert!(text.contains("@@ -3878,7 +3878,7 @@"), "{text}");
@@ -366,14 +367,14 @@ mod tests {
     fn final_line_breaks_and_large_edits_remain_visible() {
         let make = || Diff::new(Path::new("/p"), Some("file"), Some("file"), 64 * 1024);
         let mut diff = make();
-        diff.compare("abc", "abc\n");
+        diff.compare(0, "abc", "abc\n");
         assert_eq!(diff.counts(), (1, 1));
         assert!(
             diff.text()
                 .contains("-abc\n\\ No newline at end of file\n+abc")
         );
         let mut diff = make();
-        diff.compare(&"a\n".repeat(250), &"b\n".repeat(250));
+        diff.compare(0, &"a\n".repeat(250), &"b\n".repeat(250));
         assert!(diff.text().contains("yaklaşık satır"));
     }
 

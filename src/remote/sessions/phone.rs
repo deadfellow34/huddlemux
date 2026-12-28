@@ -9,7 +9,7 @@ use crate::{
     allowance::{self, Dashboard, kept},
     archive::story::Part,
     connection::Connection,
-    indicators::rights_for,
+    indicators::{Context, rights_for},
     json::{self, Value, quote},
     marks::{self, Change},
     model::Provider,
@@ -57,6 +57,18 @@ fn options(list: &OptionList) -> String {
         quote(&list.current),
         rows.join(",")
     )
+}
+/// How full a chat is, from its last turn here and from its log. Once the turn has ended the
+/// chat can go on elsewhere, and then the log knows better. Not every assistant keeps one.
+fn filled(turn: Option<Context>, works: bool, log: Context) -> Context {
+    match turn.filter(|turn| turn.used.is_some()) {
+        Some(turn) if works || log.used.is_none() => turn,
+        Some(turn) => Context {
+            capacity: log.capacity.or(turn.capacity),
+            ..log
+        },
+        None => log,
+    }
 }
 /// What was picked, or nothing for what the chat has.
 fn picks<'a>(v: &'a Value<'a>) -> Option<(&'a str, &'a str)> {
@@ -307,14 +319,15 @@ impl Board {
         // The log knows the effort of Codex and how full the chat is.
         let logged = chat.clone().restore().unwrap_or_else(|_| chat.clone());
         let hud = Hud::new(&logged, &catalog);
-        let (context, settings) = {
+        let (context, works, settings) = {
             let state = self.state.lock().map_err(|_| GONE)?;
             let slot = state.slots.get(&key).ok_or(GONE)?;
             let turn = slot.turn.as_ref().and_then(|turn| turn.output.lock().ok());
             let context = turn.as_ref().and_then(|p| p.metrics.context());
-            (context, slot.settings.clone())
+            let works = turn.as_ref().is_some_and(|p| !p.done);
+            (context, works, slot.settings.clone())
         };
-        let context = context.filter(|c| c.used.is_some());
+        let context = filled(context, works, hud.snapshot());
         let cards = self.cards()?;
         let own = cards.iter().filter(|c| c.provider == provider);
         let told = own.filter(|c| !c.windows.is_empty()).map(|c| c.at).max();
@@ -350,7 +363,7 @@ impl Board {
             quote(&hud.effort),
             chat.model.is_some(),
             quote(&clean(&chat.cwd.to_string_lossy())),
-            gauge(context.unwrap_or_else(|| hud.snapshot())),
+            gauge(context),
             quota.join(","),
             told.unwrap_or(0),
             self.write && allowance::ASKED.contains(&provider) && !chat.connection.api(),

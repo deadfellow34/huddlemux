@@ -157,7 +157,14 @@ impl Project {
         let resolved = needs_log.then(|| self.log(key)).flatten();
         let slot = self.slots.get_mut(&key).ok_or(STALE)?;
         if slot.active() {
-            return Ok("{}".into());
+            // The end of that turn is not in the log yet.
+            return Ok(if behind { r#"{"pending":true}"# } else { "{}" }.into());
+        }
+        // What the assistant itself still does and says is told by "poll". The log would tell
+        // the same a second time.
+        if let Some(word) = slot.beside().word().filter(|_| slot.hears()) {
+            let pending = if behind { r#""pending":true,"# } else { "" };
+            return Ok(format!(r#"{{{pending}"beside":"{word}"}}"#));
         }
         if behind {
             if let Some(log) = resolved {

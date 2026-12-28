@@ -252,6 +252,13 @@ impl Remote {
                     {
                         d.append(&reply.delta)
                     } else {
+                        // The log can have a part of this answer already. All of it comes now.
+                        while let Some(d) = self.docs.last()
+                            && !d.user
+                            && reply.delta.contains(d.raw.trim())
+                        {
+                            self.docs.pop();
+                        }
                         self.docs.push(Doc::new(false, reply.delta));
                         self.receiving = true
                     }
@@ -532,6 +539,49 @@ mod tests {
         assert_eq!(r.docs.len(), 2);
         assert_eq!(r.docs[1].raw, "Türkçe metin");
         assert_eq!(r.draft.text(), "Sıradaki");
+    }
+    #[test]
+    fn an_answer_that_is_read_again_while_it_comes_stands_there_once() {
+        let mut r = Remote::default();
+        r.choose(Some(Session {
+            key: 1,
+            ..Default::default()
+        }));
+        let row = |user, text: &str| huddlemux_core::chat::Message {
+            user,
+            text: text.into(),
+            ..Default::default()
+        };
+        let _ = r.receive(
+            Request::Read(1, String::new()),
+            data(Reply {
+                messages: vec![
+                    row(true, "ilk"),
+                    row(false, "Eski yanıt"),
+                    row(true, "soru"),
+                    row(false, "Bakıyorum."),
+                ],
+                active: true,
+                revision: 1,
+                ..Default::default()
+            }),
+        );
+        for chunk in ["Bakıyorum.\n\nBuldum", " onu."] {
+            let _ = r.receive(
+                Request::Poll(1, 1, r.offset),
+                data(Reply {
+                    delta: chunk.into(),
+                    active: true,
+                    revision: 1,
+                    ..Default::default()
+                }),
+            );
+        }
+        let all: Vec<_> = r.docs.iter().map(|d| d.raw.as_str()).collect();
+        assert_eq!(
+            all,
+            ["ilk", "Eski yanıt", "soru", "Bakıyorum.\n\nBuldum onu."]
+        );
     }
     #[test]
     fn host_scope_requires_an_explicit_choice() {

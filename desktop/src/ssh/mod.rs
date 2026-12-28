@@ -8,6 +8,7 @@ mod chats;
 mod computers;
 mod delivery;
 pub(crate) mod devices;
+mod earlier;
 mod events;
 pub(crate) mod fetch;
 pub(crate) mod files;
@@ -18,7 +19,9 @@ mod ledger;
 pub(crate) mod list;
 mod moved;
 mod once;
+mod own;
 mod place;
+mod returns;
 mod rounds;
 mod steps;
 #[cfg(any(test, feature = "visual-test"))]
@@ -58,9 +61,13 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
+use transport::Cancel;
+#[cfg(test)]
+pub(crate) use transport::FULL;
+pub(crate) use transport::Pipe;
 #[cfg(any(test, feature = "visual-test"))]
 pub(crate) use transport::Trouble;
-use transport::{Cancel, Pipe};
+pub(crate) use transport::crowded;
 
 #[derive(Clone, PartialEq)]
 pub struct Profile {
@@ -197,6 +204,10 @@ pub(crate) fn message(event: Ui) -> Msg {
     Msg::Ssh(Arc::new(event))
 }
 /// The fields of the form.
+/// How often a lost connection is tried again by itself.
+const TRIES: u8 = 3;
+/// It is not tried any more, because only the user can mend what is wrong.
+const GIVEN_UP: u8 = u8::MAX;
 const NAME: u8 = 0;
 const HOST: u8 = 1;
 const USER: u8 = 2;
@@ -292,6 +303,9 @@ pub enum Op {
     Read(bool),
     Run,
     Poll,
+    /// Reads what the assistant says by itself.
+    Listen,
+    EndAgent,
     Cancel,
     Decision,
     Watch,
@@ -389,7 +403,12 @@ pub struct Link {
     pub rows: Vec<Value>,
     pub pipe: Arc<Pipe>,
     pub generation: u64,
+    /// The first connection of those that came back by themselves. What was allowed there
+    /// goes on with this one.
+    pub(crate) line: u64,
     pub write: bool,
+    /// The permission of the connection before was asked for again.
+    write_asked: bool,
     grant_seq: u64,
     pub list: crate::work::TaskList,
     pub input: String,
@@ -420,6 +439,8 @@ pub struct Target {
     pub revision: u64,
     pub before: String,
     pub offset: usize,
+    /// The turn whose first answer runs, and its session as the host lists it.
+    pub(crate) live_session: Option<(u64, String)>,
     pub terminal: String,
     /// The terminal that this window takes the chat from.
     pub taken: String,
@@ -437,6 +458,8 @@ pub struct Target {
     pub told: String,
     pub serial: u64,
     pub uncertain: bool,
+    /// Questions about the running turn in a row that were not answered.
+    pub missed: u8,
     pub lost: bool,
     pub starting: bool,
     /// The connection was lost before the host said that it has the last message.
@@ -458,10 +481,27 @@ pub struct Target {
     pub(crate) modes: bool,
     /// It gives an ACP agent full access when it is asked to.
     pub(crate) frees: bool,
+    /// It keeps sub-agents when the next message comes, and tells what the assistant says by
+    /// itself.
+    pub(crate) hears: bool,
+    pub(crate) beside: own::Beside,
+    /// The same as it was before the message that the host has not taken yet.
+    pub(super) resting: Option<own::Resting>,
     /// Remote file stamp (`len:mtime`) of the page currently displayed from cache.
     pub(super) cached_stamp: String,
     pub(super) cache_look: Option<steps::Look>,
     pub(super) cache_pending: bool,
+}
+impl Target {
+    pub(crate) fn listed(space: &str, row: Option<&Value>) -> Self {
+        Self {
+            space: space.into(),
+            key: row.map_or(0, |v| number(v, "key")),
+            revision: row.map_or(0, |v| number(v, "revision")),
+            terminal: row.map_or_else(String::new, |v| get(v, "terminal")),
+            ..Default::default()
+        }
+    }
 }
 impl State {
     /// Closes the form of a computer that was opened to be changed.
@@ -542,9 +582,9 @@ impl State {
         let id = self.form.id();
         if let Some((tries, _)) = self.auto_retries.get_mut(&id) {
             if permanent {
-                *tries = 3;
+                *tries = GIVEN_UP;
             }
-            if *tries >= 3 {
+            if *tries >= TRIES {
                 self.retry_errors.insert(id, error);
             }
         }
@@ -584,6 +624,31 @@ impl App {
     /// Connects to a computer that is known, or with what the form says.
     /// `direct` goes on to the project of the last time.
     fn ssh_test(&mut self, known: Option<Profile>, direct: bool) -> Task<Msg> {
+        self.projects = false;
+        self.popup = None;
+        if !self.settings_open() {
+            self.return_page = Page::Chat
+        }
+        self.page = Page::Remote;
+        self.settings_index = false;
+        self.ssh_dial(known, direct)
+    }
+    /// A lost connection comes back by itself. The user goes on with what is in view,
+    /// so neither the page nor the chat changes for it.
+    pub(super) fn ssh_reconnect(&mut self, profile: Profile) -> Task<Msg> {
+        let id = profile.id();
+        if let Some((_, why)) = profile.flaw() {
+            self.ssh.retry_errors.insert(id.clone(), why.into());
+            self.ssh.auto_retries.insert(id, (GIVEN_UP, Instant::now()));
+            return Task::none();
+        }
+        let phone = self.ssh.access == Access::Code;
+        let dial = self.ssh_dial(Some(profile), true);
+        self.ssh.automatic = true;
+        self.ssh.access = if phone { Access::Code } else { Access::Connect };
+        dial
+    }
+    fn ssh_dial(&mut self, known: Option<Profile>, direct: bool) -> Task<Msg> {
         let s = &mut self.ssh;
         s.abort();
         s.direct = direct;
@@ -603,13 +668,6 @@ impl App {
         }
         s.form.named();
         let form = s.form.clone();
-        self.projects = false;
-        self.popup = None;
-        if !self.settings_open() {
-            self.return_page = Page::Chat
-        }
-        self.page = Page::Remote;
-        self.settings_index = false;
         if let Some(flaw) = form.flaw() {
             self.ssh.access = Access::Ssh;
             return self.ssh.refuse(flaw);
@@ -624,6 +682,11 @@ impl App {
         )
     }
     pub fn ssh_event(&mut self, event: Ui) -> Task<Msg> {
+        match &event {
+            Ui::Forget(p) => self.close_tunnels(&p.id()),
+            Ui::Disconnect(id) => self.close_tunnels(id),
+            _ => {}
+        }
         let state = &mut self.ssh;
         match event {
             Ui::Delivery(a) => return self.delivery_event(a),
@@ -842,7 +905,7 @@ impl App {
                         if state.automatic {
                             let permanent = transport::help_step(&e) != Step::Device;
                             state.failed_reconnect(e, permanent);
-                            return self.update(Msg::Page(Page::Chat));
+                            return Task::none();
                         }
                         state.moved = false;
                         state.step = transport::help_step(&e);
@@ -870,7 +933,7 @@ impl App {
                         }
                         if state.automatic {
                             state.failed_reconnect("Proje değişti. Yeniden bağlan.".into(), true);
-                            return self.update(Msg::Page(Page::Chat));
+                            return Task::none();
                         }
                         state.access = Access::Ssh;
                         return self.ssh_reached();
@@ -902,7 +965,7 @@ impl App {
                     Err(e) => {
                         if state.automatic {
                             state.failed_reconnect(e, false);
-                            return self.update(Msg::Page(Page::Chat));
+                            return Task::none();
                         }
                         state.error = e;
                         return Task::none();
@@ -916,7 +979,7 @@ impl App {
                 {
                     if state.automatic {
                         state.failed_reconnect("Proje değişti. Yeniden bağlan.".into(), true);
-                        return self.update(Msg::Page(Page::Chat));
+                        return Task::none();
                     }
                     state.error = "Proje değişti. Yeniden bağlan.".into();
                     state.abort();
@@ -926,11 +989,13 @@ impl App {
                     return Task::none();
                 };
                 state.cancel = None;
-                state.automatic = false;
+                let quiet = std::mem::take(&mut state.automatic);
                 let mut profile = state.form.clone();
                 profile.last = root.clone();
                 let space = format!("{}#{}", profile.id(), root);
-                state.access = Access::Connect;
+                if !quiet || state.access != Access::Code {
+                    state.access = Access::Connect
+                }
                 let edit = Edit::Front(profile.clone(), state.edit.take());
                 // It listens for as long as the window is there, so nothing waits for its end.
                 let [save, listen] = self.ssh_put(edit);
@@ -947,10 +1012,20 @@ impl App {
                 let there = self.tabs.iter().find(there).map(|t| t.id);
                 if let Some(id) = there.filter(|_| self.ssh_serves(&space)) {
                     pipe.close();
-                    return Task::batch([save, listen, self.update(Msg::Focus(id))]);
+                    let focus = match quiet {
+                        true => Task::none(),
+                        false => self.update(Msg::Focus(id)),
+                    };
+                    return Task::batch([save, listen, focus]);
                 }
+                let granted = self.ssh.granted.contains(&space);
+                let before = self.ssh.links.get(&space).filter(|_| granted);
+                let line = before.map_or(g, |link| link.line);
+                // Another lost connection must not begin before this one is in its place.
+                self.ssh.testing = true;
                 let save = Task::batch([save, self.ssh_leave(&space)]);
                 let state = &mut self.ssh;
+                state.testing = false;
                 state.disconnected.remove(&profile.id());
                 state.auto_retries.remove(&profile.id());
                 state.retry_errors.remove(&profile.id());
@@ -976,6 +1051,8 @@ impl App {
                         dir,
                         pipe,
                         generation: g,
+                        line,
+                        write_asked: granted,
                         providers: data["providers"].clone(),
                         rows: rows.clone(),
                         write: false,
@@ -985,7 +1062,7 @@ impl App {
                         last_check: Instant::now(),
                     },
                 );
-                self.tasks = false;
+                self.tasks &= quiet;
                 let look = self.ssh_meet(&space);
                 let active = self.tabs[self.active].id;
                 let mut focus_id = None;
@@ -1021,8 +1098,15 @@ impl App {
                         }
                     }
                 }
+                if quiet {
+                    focus_id = Some(active)
+                }
                 if let Some(id) = focus_id {
-                    let mut tasks = vec![save, self.update(Msg::Focus(id))];
+                    let show = match quiet {
+                        true => self.ssh_wake_tab(id),
+                        false => self.update(Msg::Focus(id)),
+                    };
+                    let mut tasks = vec![save, show];
                     reload.sort_by_key(|tab| *tab != id);
                     for tab in reload {
                         tasks.push(self.ssh_read(tab, false));
@@ -1158,12 +1242,10 @@ impl App {
         );
         let knows = |word| self.ssh.links.get(space).is_some_and(|l| l.knows(word));
         tab.ssh = Some(Target {
-            space: space.into(),
-            key: row.map_or(0, |v| number(v, "key")),
-            terminal: row.map_or_else(String::new, |v| get(v, "terminal")),
             modes: knows("modes"),
             frees: knows(huddlemux_core::mode::AGENTS),
-            ..Default::default()
+            hears: knows(huddlemux_core::remote::bridge::OWN_TURNS),
+            ..Target::listed(space, row)
         });
         self.apply_bypass_policy(&mut tab);
         if let Some(opts) = self.cached_acp_options(conn, Some(space), tab.chat.model.as_deref()) {

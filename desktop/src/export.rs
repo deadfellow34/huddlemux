@@ -220,6 +220,10 @@ impl Sheet {
 
 impl App {
     /// The open chat as it would be written now.
+    #[cfg(test)]
+    pub(crate) fn exports_a_part(&self) -> bool {
+        self.to_file().cut
+    }
     fn to_file(&self) -> Sheet {
         let t = self.current();
         let far = t.ssh.is_some();
@@ -231,7 +235,7 @@ impl App {
             model: titles::model(&t.state.model),
             said: t.docs.iter().map(Said::from).collect(),
             older: older.map(|end| (t.chat.clone(), end)),
-            cut: far && t.end.is_some(),
+            cut: far && t.end.is_some() || t.lacks_earlier(),
         }
     }
     pub(crate) fn export_act(&mut self, act: Act) -> Task<Msg> {

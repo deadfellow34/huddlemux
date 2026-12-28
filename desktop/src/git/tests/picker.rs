@@ -111,9 +111,20 @@ fn escape_in_the_field_of_a_question_stays_on_the_page() {
     for msg in w.key(&a, Named::Escape, Default::default()) {
         let _ = a.update(msg);
     }
-    let _ = a.update(Msg::Shortcut(Box::new(Msg::Escape)));
+    let escape = Msg::Shortcut(Box::new(Msg::Escape));
+    let _ = a.update(escape.clone());
     assert!(a.page == Page::Git && asked(&a).is_empty() && !sees(&a, "Vazgeç"));
     assert!(sees(&a, "Codex için satır seç"));
+    // One that only took marks away does not leave the page.
+    let mild = Msg::Mild(Box::new(escape.clone()));
+    for _ in 0..4 {
+        let _ = a.update(mild.clone());
+    }
+    assert!(a.page == Page::Git);
+    for _ in 0..4 {
+        let _ = a.update(escape.clone());
+    }
+    assert!(a.page == Page::Chat);
 }
 
 #[test]

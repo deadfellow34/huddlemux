@@ -16,6 +16,7 @@ pub mod history;
 mod hunt;
 pub mod keeper;
 pub mod ledger;
+mod line;
 #[cfg(unix)]
 pub mod persistent;
 mod queue;
@@ -32,10 +33,12 @@ use crate::{
     chat::Chat,
     connection::Connection,
     git::focus,
+    git::leaks::FEATURE as STAGED,
     index::Index,
     json::{self, Value, quote},
     mode::Mode,
     model::{clean, safe_id},
+    ops::REPLACE,
     persona::{self, Persona},
     system, time,
 };
@@ -46,6 +49,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use story::{Room, Steps};
+pub use verify::FEATURE as CHECKS;
 use worker::{Action, Slot};
 
 pub const CONTEXT_WINDOW: &str = "context_window";
@@ -66,6 +70,11 @@ fn requested_window(
 }
 
 pub const SUBAGENT_LIMIT: &str = "subagent_limit";
+/// In the hello of a window and of a host that tell each other what still works after an
+/// answer, and what the assistant says by itself then.
+pub const OWN_TURNS: &str = "own-turns-v1";
+/// Ends one sub-agent of a chat. Whoever knows `OWN_TURNS` knows this as well.
+pub const END_AGENT: &str = "end-agent";
 pub const STEER_IMAGES: &str = "steer-images-v1";
 /// A separate operation prevents an old detached owner from silently
 /// forwarding the text without reserving the queue entry.
@@ -214,8 +223,7 @@ struct Project {
     catalog: Catalog,
     slots: HashMap<u64, Slot>,
     write: bool,
-    /// The client shows questions and plans and sends more than yes or no.
-    asks: bool,
+    able: worker::Able,
     next: u64,
 }
 pub(super) fn available(c: Connection, dir: &Path) -> bool {
@@ -324,14 +332,14 @@ impl Project {
                 .unwrap_or(s.key);
             let terminal = terminals.iter().find(|v| v.matches(&chat));
             listed.push(k);
-            entries.push(row(k, &s.title, &chat, terminal.map_or("", |v| &v.tag)));
             let slot = self.slots.entry(k).or_insert_with(|| Slot::new(chat));
+            entries.push(row(k, &s.title, slot, terminal.map_or("", |v| &v.tag)));
             slot.record = Some(s.key);
         }
         for live in &terminals {
             if let Some((&key, _)) = self.slots.iter().find(|(_, s)| live.matches(&s.chat)) {
                 if !listed.contains(&key) {
-                    entries.push(row(key, &live.title, &self.slots[&key].chat, &live.tag))
+                    entries.push(row(key, &live.title, &self.slots[&key], &live.tag))
                 }
                 continue;
             }
@@ -342,8 +350,9 @@ impl Project {
                 }
                 chat.id = Some(live.session.clone());
                 self.next += 1;
-                entries.push(row(self.next, &live.title, &chat, &live.tag));
-                self.slots.insert(self.next, Slot::new(chat));
+                let slot = Slot::new(chat);
+                entries.push(row(self.next, &live.title, &slot, &live.tag));
+                self.slots.insert(self.next, slot);
             }
         }
         Ok(format!(
@@ -519,6 +528,9 @@ impl Project {
                 {
                     return Err(BAD.into());
                 }
+                if v["background"].yes() {
+                    return self.checks.start(self.root.dir.clone(), cmd.to_owned());
+                }
                 return verify::run(&self.root.dir, cmd);
             }
             "profile" => match v["action"].text() {
@@ -570,6 +582,13 @@ impl Project {
                     return Ok(crate::checkpoint::encode_list(&all));
                 }
                 "restore" if self.write => {
+                    // Other windows and terminals work on the same files.
+                    if self.slots.values().any(|s| s.active() || s.works())
+                        || delivery::busy(&self.root.dir)
+                        || live::works_in(&self.root.dir)
+                    {
+                        return Err(crate::checkpoint::AT_WORK.into());
+                    }
                     crate::checkpoint::Checkpoint::restore(&self.root.dir, v["item_id"].text())?;
                     let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
                     return Ok(crate::checkpoint::encode_list(&all));
@@ -637,22 +656,18 @@ impl Project {
                 return verify::run(&self.root.dir, cmd);
             }
             "verify_poll" if self.write => return self.checks.poll(v["check"].text()),
-            "verify" | "verify_poll" => return Err(READ_ONLY.into()),
-            "fs" => match v["action"].text() {
-                "read" => {
-                    let text = crate::ops::fs_read(&self.root.dir, v["path"].text())?;
-                    return Ok(format!(r#"{{"content":{}}}"#, quote(&text)));
-                }
-                "write" if self.write => {
-                    crate::ops::fs_write(&self.root.dir, v["path"].text(), v["content"].text())?;
-                    return Ok(r#"{"ok":true}"#.into());
-                }
-                "write" => return Err(READ_ONLY.into()),
-                _ => {
-                    let entries = crate::ops::fs_list(&self.root.dir, v["subdir"].text())?;
-                    return Ok(crate::ops::encode_fs(&entries));
-                }
-            },
+            "verify_stop" if self.write => {
+                self.checks.stop(v["check"].text());
+                return Ok("{}".into());
+            }
+            "verify" | "verify_poll" | "verify_stop" => return Err(READ_ONLY.into()),
+            "fs" if !self.write && matches!(v["action"].text(), "write" | "replace") => {
+                return Err(READ_ONLY.into());
+            }
+            "fs" => return crate::ops::fs_answer(&self.root.dir, v),
+            "staged-secrets" => {
+                return crate::git::leaks::staged(&self.root.dir).map(|seen| seen.encode());
+            }
             "symbols" => match v["action"].text() {
                 "extract" => {
                     let line = v["line"].number::<usize>().unwrap_or(1);
@@ -759,6 +774,12 @@ impl Project {
                 let doc = crate::symbols::fetch_web_doc(v["url"].text())?;
                 return Ok(format!(r#"{{"doc":{}}}"#, quote(&doc)));
             }
+            "intel" if self.write && v["action"].text() == "bench" && v["background"].yes() => {
+                let lines = ["a", "b"].map(|key| v[key].text().to_owned());
+                let rounds = v["runs"].number();
+                let rounds = rounds.unwrap_or(crate::intelligence::bench::ROUNDS);
+                return self.checks.compare(self.root.dir.clone(), lines, rounds);
+            }
             "intel" => return crate::intelligence::bridge_dispatch(&self.root.dir, v, self.write),
             "team" => return crate::team::bridge_dispatch(&self.root.dir, v, self.write),
             "file" if self.write => return self.files.request(v),
@@ -775,8 +796,9 @@ impl Project {
                 let mut chat = Chat::at(c, self.root.dir.clone(), None)?;
                 chat.fork = branch::origin(self, v, c)?;
                 self.next += 1;
-                let result = row(self.next, "Yeni sohbet", &chat, "");
-                self.slots.insert(self.next, Slot::new(chat));
+                let slot = Slot::new(chat);
+                let result = row(self.next, "Yeni sohbet", &slot, "");
+                self.slots.insert(self.next, slot);
                 return Ok(result);
             }
             _ => (),
@@ -784,7 +806,14 @@ impl Project {
         let key = v["key"].number::<u64>().ok_or(BAD)?;
         let first = op == "read" && v["before"].text().is_empty() && v["follow"].yes();
         let follows = first.then(|| self.begin_to_follow(key)).flatten();
-        let running = self.slots.values().filter(|s| s.active()).count();
+        let begins = matches!(op, "send" | "load" | "configure");
+        // One whose answer is there does not count, whatever still runs for it.
+        let works =
+            |s: &&Slot| s.active() && !s.detached.as_ref().is_some_and(delivery::Ticket::rests);
+        let running = match begins {
+            true => self.slots.values().filter(works).count(),
+            false => 0,
+        };
         let slot = self.slots.get_mut(&key).ok_or(STALE)?;
         if slot.chat.cwd.canonicalize().ok().as_ref() != Some(&self.root.dir) {
             return Err(DENIED.into());
@@ -801,8 +830,10 @@ impl Project {
         }
         #[cfg(unix)]
         if slot.detached.is_some()
-            && (matches!(op, "poll" | "cancel" | "answer" | worker::MODES)
-                || op == aide::FEATURE && !v["there"].yes())
+            && (matches!(
+                op,
+                "poll" | "cancel" | "answer" | "listen" | END_AGENT | worker::MODES
+            ) || op == aide::FEATURE && !v["there"].yes())
         {
             return persistent::proxy(slot, v, self.write);
         }
@@ -918,10 +949,25 @@ impl Project {
                 return queue::transact(&self.root, &slot.chat, Some(v), None);
             }
             worker::MODES => return slot.pick(v["mode"].text()),
+            "listen" => return slot.listen(&self.root),
+            END_AGENT => return slot.end(v["agent"].number().ok_or(BAD)?),
             "answer" => return slot.answer(v["token"].text(), ask::answer(v).ok_or(BAD)?),
             _ => (),
         }
-        if running >= 6 || slot.active() {
+        // After a reconnect nobody here knows yet of the process that the chat belongs to.
+        let owner = match op == "send" && !slot.active() {
+            true => delivery::owner(&self.root, &slot.chat),
+            false => None,
+        };
+        // It still answers. The message would wait for all that goes on there afterwards.
+        if owner.as_ref().is_some_and(|t| !t.rests()) {
+            return Err("Oturum kullanımda.".into());
+        }
+        // Its answer is there, and only its helpers still work in a process of their own.
+        // That takes the next message as well.
+        let known = slot.detached.as_ref().is_some_and(delivery::Ticket::rests);
+        let rests = op == "send" && (known || owner.is_some());
+        if !rests && (running >= 6 || slot.active()) {
             return Err("Oturum kullanımda.".into());
         }
         // A terminal with this Ortak lets go as soon as nothing runs there.
@@ -975,7 +1021,10 @@ impl Project {
         // Reserve before binding the queue head to its receipt. A claim
         // survives launch failure and never authorizes an automatic retry.
         let ticket = if op == "send" {
-            delivery::Ticket::reserve(&self.root, &slot.chat, slot.revision + 1, v)?
+            // Whoever runs the helpers of the last answer goes on with the chat. Another
+            // process would end them.
+            let persistent = rests || v["persistent"].yes() && !slot.works();
+            delivery::Ticket::reserve(&self.root, &slot.chat, slot.revision + 1, v, persistent)?
         } else {
             None
         };
@@ -996,9 +1045,21 @@ impl Project {
         let mut result = match ticket {
             #[cfg(unix)]
             Some(t) if t.persistent => {
-                persistent::launch(slot, &self.root, action, window, self.asks, rights, t)?
+                let before = slot.detached.clone();
+                let found = owner.as_ref().map(|t| t.id.clone());
+                if owner.is_some() {
+                    slot.detached = owner
+                }
+                let begun =
+                    persistent::launch(slot, &self.root, action, window, self.able, rights, t);
+                // It has not taken the message, and this chat was not asked about there.
+                let bound = slot.detached.as_ref().map(|t| &t.id);
+                if begun.is_err() && found.is_some() && found.as_ref() == bound {
+                    slot.detached = before
+                }
+                begun?
             }
-            ordinary => slot.launch(action, &self.root, window, self.asks, rights, ordinary)?,
+            ordinary => slot.launch(action, &self.root, window, self.able, rights, ordinary)?,
         };
         if let Some(fields) = fields {
             result.pop();
@@ -1015,9 +1076,11 @@ impl Project {
 fn seen(v: &Value<'_>) -> Option<(u64, Steps)> {
     Some((v["seen"].number().unwrap_or(0), Steps::asked(v)?))
 }
-fn row(key: u64, title: &str, chat: &Chat, tag: &str) -> String {
+fn row(key: u64, title: &str, slot: &Slot, tag: &str) -> String {
+    let chat = &slot.chat;
+    let revision = slot.revision;
     format!(
-        r#"{{"key":{key},"title":{},"provider":{},"session":{},"model":{},"terminal":{}}}"#,
+        r#"{{"key":{key},"revision":{revision},"title":{},"provider":{},"session":{},"model":{},"terminal":{}}}"#,
         quote(title),
         quote(chat.connection.provider().bin()),
         quote(chat.id.as_deref().unwrap_or("")),
@@ -1028,10 +1091,86 @@ fn row(key: u64, title: &str, chat: &Chat, tag: &str) -> String {
 #[derive(Default)]
 struct Server {
     nonce: String,
-    asks: bool,
+    able: worker::Able,
     chats: chats::Look,
     project: Option<Project>,
 }
+/// The words for all that a window may ask of this host.
+pub fn features() -> Vec<&'static str> {
+    let mut all = vec![
+        CONTEXT_WINDOW,
+        SUBAGENT_LIMIT,
+        "delivery-v1",
+        "queue-claims-v1",
+        QUEUE_STEER,
+        QUEUE_FILES,
+        "queue-resolution-v1",
+        "queue-handoff-v1",
+        "list",
+        "read",
+        "search-log-v1",
+        "send",
+        "load",
+        "configure",
+        "poll",
+        "cancel",
+        "answer",
+        "watch",
+        "work",
+        "release",
+        "usage",
+        "queue",
+        "steer",
+        STEER_IMAGES,
+        "selected-review",
+        "v20",
+        "v21",
+        "continuity-v1",
+        "history-v1",
+        "history-range-v1",
+        "item-id-v1",
+        "release-idle-v1",
+        OWN_TURNS,
+        REPLACE,
+        STAGED,
+        CHECKS,
+        worker::MODES,
+        crate::mode::AGENTS,
+        crate::marks::FEATURE,
+        crate::rules::FEATURE,
+        crate::jobs::shells::FEATURE,
+        persona::FEATURE,
+        crate::takeover::FEATURE,
+        roads::FEATURE,
+        roads::COMMITS,
+        author::FEATURE,
+        keeper::FEATURE,
+        week::FEATURE,
+        rounds::FEATURE,
+        rounds::ASKS,
+        ask::FEATURE,
+        focus::FEATURE,
+        chats::FEATURE,
+        files::FEATURE,
+        fetch::FEATURE,
+        follow::FEATURE,
+        ledger::FEATURE,
+        commands::FEATURE,
+        branch::FEATURE,
+        aide::FEATURE,
+        work::LOOKS,
+        work::COMMITS,
+        work::MINE,
+        work::NESTED,
+        story::FEATURE,
+    ];
+    if cfg!(unix) {
+        all.push(PERSISTENT)
+    }
+    all
+}
+/// Only some systems can do this, so a host without it need not be an older one.
+pub const PERSISTENT: &str = "persistent-v1";
 impl Server {
     fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
         if self.nonce.is_empty() {
@@ -1039,8 +1178,11 @@ impl Server {
                 return Err(BAD.into());
             }
             self.nonce = random_code()?;
-            let can = |f: &Value<'_>| f.text() == ask::FEATURE;
-            self.asks = v["features"].items().iter().any(can);
+            let can = |name: &str| v["features"].items().iter().any(|f| f.text() == name);
+            self.able = worker::Able {
+                asks: can(ask::FEATURE),
+                hears: can(OWN_TURNS),
+            };
             // An older window says none.
             crate::lang::choose(v[crate::lang::FEATURE].text() == "en");
             let projects = roots()?
@@ -1053,46 +1195,14 @@ impl Server {
             let index = Index::new().map_err(|_| STORE)?;
             let user =
                 std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
+            let features = features().into_iter().map(quote);
+            let features = features.collect::<Vec<_>>().join(",");
             return Ok(format!(
-                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":["{CONTEXT_WINDOW}","{SUBAGENT_LIMIT}","delivery-v1","queue-claims-v1","{QUEUE_STEER}","{QUEUE_FILES}","queue-resolution-v1","queue-handoff-v1",{}"list","read","search-log-v1","send","load","configure","poll","cancel","answer","watch","work","release","usage","queue","steer","{STEER_IMAGES}","selected-review","v20","v21","continuity-v1","history-v1","history-range-v1","item-id-v1","release-idle-v1","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}","{}"],"providers":{}}}"#,
+                r#"{{"version":"{}","os":"{}","user":{},"projects":[{}],"scope":"read","features":[{features}],"providers":{}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 quote(&clean(&user)),
                 projects,
-                if cfg!(unix) {
-                    r#""persistent-v1","#
-                } else {
-                    ""
-                },
-                worker::MODES,
-                crate::mode::AGENTS,
-                crate::marks::FEATURE,
-                crate::rules::FEATURE,
-                crate::jobs::shells::FEATURE,
-                persona::FEATURE,
-                crate::takeover::FEATURE,
-                roads::FEATURE,
-                roads::COMMITS,
-                author::FEATURE,
-                keeper::FEATURE,
-                week::FEATURE,
-                rounds::FEATURE,
-                rounds::ASKS,
-                ask::FEATURE,
-                focus::FEATURE,
-                chats::FEATURE,
-                files::FEATURE,
-                fetch::FEATURE,
-                follow::FEATURE,
-                ledger::FEATURE,
-                commands::FEATURE,
-                branch::FEATURE,
-                aide::FEATURE,
-                work::LOOKS,
-                work::COMMITS,
-                work::MINE,
-                work::NESTED,
-                story::FEATURE,
                 providers(&system::own()?, &Catalog::load(&index))
             ));
         }
@@ -1130,7 +1240,7 @@ impl Server {
                 slots: Default::default(),
                 catalog,
                 write: false,
-                asks: self.asks,
+                able: self.able,
                 next: 1_000_000,
             };
             let list = project.sessions("")?;

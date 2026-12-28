@@ -132,7 +132,8 @@ function spentPart({ book }) {
   const used = tally(book.stats)
   if (!used.total) return ""
   const split = `${many(Math.max(0, used.input - used.cache))} giren, ${many(used.cache)} önbellek, ${many(used.output)} çıkan`
-  const all = [line(`${many(used.total)} token`, book.whole ? "" : "Hesaplanıyor…"), small(split)]
+  const known = !book.whole ? "Hesaplanıyor…" : book.partial_coverage ? "Kısmi" : ""
+  const all = [line(`${many(used.total)} token`, known), small(split)]
   if (price(used)) all.push(fact("API fiyatı", price(used)))
   if (book.agents) all.push(fact("Alt ajanlar", `${dotted(book.agents)} ajan, ${many(used.sub)} token`))
   if (book.seconds) all.push(fact("Çalışma", elapsed(book.seconds)))

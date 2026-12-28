@@ -1,14 +1,21 @@
 //! Keep the SSH request loop responsive during a build. Jobs belong to this
 //! connection and project. Polls only collect a result and never start a command.
 use super::{HashMap, Path, PathBuf, quote, random_code};
-use crate::jobs::{Job, Jobs, Plan};
+use crate::{
+    intelligence::{bench, record_build_sample},
+    jobs::wait::{self, Cut, Ended},
+};
 use std::{
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
+/// Hooks and comparisons run beside the requests as well, and `verify_stop` ends one.
+pub const FEATURE: &str = "background-checks-v1";
+
 type Outcome = Result<String, String>;
+type Stop = mpsc::Receiver<()>;
 
 struct Pending {
     last: Instant,
@@ -27,24 +34,20 @@ impl Drop for Pending {
 }
 
 impl Pending {
-    fn spawn(job: Job, command: String) -> Result<Self, String> {
+    /// `after` keeps what only this computer wants to know. Its lock must not delay the end of
+    /// a check or the collection of its result.
+    fn spawn<T: 'static>(
+        work: impl FnOnce(&Stop) -> (Outcome, T) + Send + 'static,
+        after: impl FnOnce(T) + Send + 'static,
+    ) -> Result<Self, String> {
         let (cancel, stop) = mpsc::channel();
         let (tx, result) = mpsc::channel();
         thread::Builder::new()
             .spawn(move || {
-                let dir = job.dir.clone();
-                let outcome = wait(job, Some(&stop));
+                let (outcome, rest) = work(&stop);
                 drop(stop);
-                // A metrics lock must not delay revocation or result collection.
-                match outcome {
-                    Ok((body, ms, ok)) => {
-                        let _ = tx.send(Ok(body));
-                        let _ = crate::intelligence::record_build_sample(&dir, &command, ms, ok);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
+                let _ = tx.send(outcome);
+                after(rest)
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -52,6 +55,31 @@ impl Pending {
             cancel,
             result,
         })
+    }
+    fn check(dir: PathBuf, command: String) -> Result<Self, String> {
+        let place = dir.clone();
+        let line = command.clone();
+        Self::spawn(
+            move |stop| told(wait::run(&place, &line, Some(stop), wait::LONGEST)),
+            move |sample| keep(&dir, &command, sample),
+        )
+    }
+}
+/// The answer, and how long the command took if it came to its end.
+fn told(end: Result<Ended, Cut>) -> (Outcome, Option<(u64, bool)>) {
+    match end {
+        Ok(end) => {
+            let sample = (end.took.as_millis() as u64, end.status.success());
+            (Ok(end.encode()), Some(sample))
+        }
+        Err(Cut::Stopped) => (Err("Doğrulama durduruldu.".into()), None),
+        Err(Cut::Late) => (Err("Komut 15 dakikada bitmedi ve durduruldu.".into()), None),
+        Err(Cut::Failed(why)) => (Err(why), None),
+    }
+}
+fn keep(dir: &Path, command: &str, sample: Option<(u64, bool)>) {
+    if let Some((ms, ok)) = sample {
+        let _ = record_build_sample(dir, command, ms, ok);
     }
 }
 
@@ -64,15 +92,30 @@ impl Checks {
     }
 
     pub(super) fn start(&mut self, dir: PathBuf, command: String) -> Outcome {
+        self.begin(|| Pending::check(dir, command))
+    }
+    pub(super) fn compare(&mut self, dir: PathBuf, lines: [String; 2], rounds: u32) -> Outcome {
+        self.begin(|| {
+            let work = move |stop: &Stop| {
+                let lines = lines.each_ref().map(String::as_str);
+                (bench::run(&dir, lines, rounds, Some(stop)), ())
+            };
+            Pending::spawn(work, |()| ())
+        })
+    }
+    fn begin(&mut self, pending: impl FnOnce() -> Result<Pending, String>) -> Outcome {
         self.0
             .retain(|_, check| check.last.elapsed() < Duration::from_secs(3600));
         if self.0.len() >= 4 {
             return Err("Doğrulama sırası dolu.".into());
         }
         let key = random_code()?;
-        let job = launch(&dir, &command)?;
-        self.0.insert(key.clone(), Pending::spawn(job, command)?);
+        self.0.insert(key.clone(), pending()?);
         Ok(format!(r#"{{"check":{}}}"#, quote(&key)))
+    }
+    /// The command and all it has started are gone when this returns.
+    pub(super) fn stop(&mut self, key: &str) {
+        self.0.remove(key);
     }
 
     pub(super) fn poll(&mut self, key: &str) -> Outcome {
@@ -88,49 +131,11 @@ impl Checks {
     }
 }
 
-fn launch(dir: &Path, cmd_line: &str) -> Result<Job, String> {
-    let mut jobs = Jobs::default();
-    jobs.run(Plan::new(dir, &format!("!{cmd_line}"))?)?;
-    jobs.jobs
-        .pop()
-        .ok_or_else(|| "Doğrulama işlemi kapandı.".into())
-}
-
-fn wait(mut job: Job, stop: Option<&mpsc::Receiver<()>>) -> Result<(String, u64, bool), String> {
-    let interval = Duration::from_millis(25);
-    let status = loop {
-        if let Some(status) = job.poll_status()? {
-            break status;
-        }
-        if let Some(stop) = stop {
-            if !matches!(
-                stop.recv_timeout(interval),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                // Dropping the still-running Job terminates its process group.
-                return Err("Doğrulama işlemi kapandı.".into());
-            }
-        } else {
-            thread::sleep(interval);
-        }
-    };
-    let ms = job.started.elapsed().as_millis() as u64;
-    let ok = status.success();
-    let code = status.code().unwrap_or(-1);
-    // Job keeps only the most recent 128 KiB of stdout and stderr combined.
-    let text = job.text();
-    let start = text.char_indices().rev().nth(7999).map_or(0, |(i, _)| i);
-    let body = format!(
-        r#"{{"ok":{ok},"code":{code},"output":{}}}"#,
-        quote(&crate::stream::visible(&text[start..]))
-    );
-    Ok((body, ms, ok))
-}
-
-pub(super) fn run(dir: &Path, cmd_line: &str) -> Outcome {
-    let (body, ms, ok) = wait(launch(dir, cmd_line)?, None)?;
-    let _ = crate::intelligence::record_build_sample(dir, cmd_line, ms, ok);
-    Ok(body)
+/// For windows that wait for the whole check themselves.
+pub(super) fn run(dir: &Path, line: &str) -> Outcome {
+    let (outcome, sample) = told(wait::run(dir, line, None, wait::LONGEST));
+    keep(dir, line, sample);
+    outcome
 }
 
 #[cfg(test)]
@@ -158,46 +163,66 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn output_is_bounded_and_the_real_exit_code_is_preserved() {
-        let dir = std::env::temp_dir();
-        let job = launch(&dir, "printf '%200000sTAIL' x; exit 37").unwrap();
-        let (body, _, ok) = wait(job, None).unwrap();
-        let response = crate::json::parse(body.as_bytes()).unwrap();
-        assert!(!ok && !response["ok"].yes());
-        assert_eq!(response["code"].number::<i32>(), Some(37));
-        let output = response["output"].text();
-        assert_eq!(output.chars().count(), 8000);
-        assert!(output.ends_with("TAIL"));
-        let (body, _, ok) = wait(launch(&dir, "exit 0").unwrap(), None).unwrap();
-        assert!(ok);
-        assert_eq!(body, r#"{"ok":true,"code":0,"output":""}"#);
+    fn alive(pid: &str) -> bool {
+        let mut kill = std::process::Command::new("/bin/kill");
+        let kill = kill.args(["-0", pid]).stderr(std::process::Stdio::null());
+        kill.status().unwrap().success()
+    }
+    #[cfg(unix)]
+    fn soon<T>(mut look: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn revoking_or_dropping_a_connection_reaps_the_running_check() {
-        for revoke in [true, false] {
+    fn revoking_stopping_or_dropping_a_connection_reaps_the_running_check() {
+        for how in ["revoke", "stop", "drop"] {
+            let id = std::process::id();
+            let note = std::env::temp_dir().join(format!("huddlemux-check-{how}-{id}"));
+            let line = format!("echo $$ > '{}'; exec sleep 30", note.display());
             let mut checks = Checks::default();
-            let dir = std::env::temp_dir();
-            let cmd = "exec sleep 30";
-            let job = launch(&dir, cmd).unwrap();
-            let pid = job.child.as_ref().unwrap().id();
-            checks
-                .0
-                .insert("job".into(), Pending::spawn(job, cmd.into()).unwrap());
-            if revoke {
-                checks.revoke();
-                assert!(checks.poll("job").is_err());
-            } else {
-                drop(checks);
+            let work = move |stop: &Stop| {
+                let dir = std::env::temp_dir();
+                told(wait::run(&dir, &line, Some(stop), wait::LONGEST))
+            };
+            let job = Pending::spawn(work, |_| ()).unwrap();
+            checks.0.insert("job".into(), job);
+            let pid = soon(|| {
+                let pid = std::fs::read_to_string(&note).ok()?;
+                pid.ends_with('\n').then(|| pid.trim().to_owned())
+            });
+            assert!(alive(&pid));
+            match how {
+                "revoke" => checks.revoke(),
+                "stop" => checks.stop("job"),
+                _ => drop(std::mem::take(&mut checks)),
             }
-            let status = std::process::Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(!status.success());
+            assert!(checks.poll("job").is_err());
+            assert!(!alive(&pid), "{how}");
+            let _ = std::fs::remove_file(note);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_comparison_runs_beside_the_requests() {
+        let mut checks = Checks::default();
+        let lines = ["echo a".to_owned(), "echo a".to_owned()];
+        let told = checks.compare(std::env::temp_dir(), lines, 2).unwrap();
+        let key = crate::json::parse(told.as_bytes()).unwrap()["check"]
+            .text()
+            .to_owned();
+        let done = soon(|| {
+            let told = checks.poll(&key).unwrap();
+            (!told.contains("pending")).then_some(told)
+        });
+        assert!(done.contains(r#""runs":2"#) && done.contains(r#""same_output":true"#));
     }
 }

@@ -62,6 +62,7 @@ pub(super) type Shelves = Arc<ShelfList>;
 #[derive(Default)]
 pub(super) struct ShelfList {
     shelves: Vec<Shelf>,
+    sources: HashMap<String, Msg>,
     parts: Vec<Part>,
     heights: Heights,
 }
@@ -170,7 +171,8 @@ impl App {
                 && let Some(link) = self.ssh.links.get(&s.space)
             {
                 s.modes = link.knows("modes");
-                s.frees = link.knows(huddlemux_core::mode::AGENTS)
+                s.frees = link.knows(huddlemux_core::mode::AGENTS);
+                s.hears = link.keeps_crews()
             }
             let key = tab_key(t);
             if let Some(name) = key.as_deref().and_then(|key| self.notes.name(key))
@@ -183,11 +185,13 @@ impl App {
     /// What opens the chat of the connected computer that the notes keep under this key.
     pub(crate) fn far_opens(&self, key: &str) -> Option<Msg> {
         let space = &self.current().ssh.as_ref()?.space;
-        self.shelves()
+        let shelves = self.shelves();
+        shelves
             .iter()
             .flat_map(|shelf| &shelf.chats)
             .find(|far| note_key(space, far.conn, &far.session).as_deref() == Some(key))
             .map(|far| far.msg.clone())
+            .or_else(|| shelves.sources.get(key).cloned())
     }
     /// Both are on the same computer.
     pub(crate) fn neighbours(&self, one: &Tab, two: &Tab) -> bool {
@@ -205,7 +209,7 @@ impl App {
         if let Some(key) = chosen.key.clone() {
             let name = Act::NameFar(key.clone(), chosen.title.clone()).into();
             items = items.push(entry("rename", "Yeniden adlandır", name, false, c));
-            items = items.push(self.pin_row(key.clone(), c));
+            items = items.push(self.pin_row(None, key.clone(), c));
             items = items.push(if self.shelved(&key, chosen.last) {
                 let msg = Act::BringBack(key.clone()).into();
                 entry("restore", "Arşivden çıkar", msg, false, c)
@@ -242,7 +246,7 @@ impl App {
             terminal: t.ssh.as_ref().is_some_and(|s| !s.terminal.is_empty()),
             current: self.current().id == t.id,
             msg: Msg::Focus(t.id),
-            session: t.chat.id.clone().unwrap_or_default(),
+            session: t.listed_id().unwrap_or_default().to_owned(),
             runs: false,
             news: false,
             last,
@@ -300,7 +304,7 @@ impl App {
                 let far = t.ssh.as_ref().filter(|s| s.space == space);
                 let same = t.chat.connection == conn
                     && !session.is_empty()
-                    && t.chat.id.as_ref() == Some(&session);
+                    && t.listed_id() == Some(&session);
                 far.is_some_and(|s| s.key == key || same)
             };
             let known = told.get(&(conn, session.as_str())).copied();
@@ -368,10 +372,14 @@ impl App {
                     remote.key,
                     remote.terminal.is_empty(),
                     t.chat.connection,
-                    &t.chat.id,
+                    t.listed_id(),
                 )
                     .hash(&mut h);
                 t.last_used().hash(&mut h);
+                t.continuation
+                    .as_ref()
+                    .and_then(|p| p.source.as_ref())
+                    .hash(&mut h);
                 t.docs.is_empty().hash(&mut h);
                 t.draft.is_empty().hash(&mut h);
             }
@@ -480,12 +488,38 @@ impl App {
     /// Classify rows only when the shelf cache changes. Scrolling and status
     /// updates just look up the visible range and rebuild its widgets.
     fn layout_shelves(&self, mut shelves: Vec<Shelf>, own: &str) -> ShelfList {
+        let keys = shelves
+            .iter()
+            .flat_map(|s| &s.chats)
+            .filter_map(|far| {
+                // One that is open or at work has no time of its own yet.
+                let now = far.tab.is_some() || far.runs || far.terminal;
+                let last = if now { i64::MAX } else { far.last };
+                Some((note_key(own, far.conn, &far.session)?, last))
+            })
+            .collect::<Vec<_>>();
+        let previous = self.handoff_sources(keys.iter().map(|(key, last)| (&**key, *last)));
+        let mut sources = HashMap::new();
         let mut parts = Vec::new();
         let mut filed: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
         let mut normal = Vec::with_capacity(shelves.len());
         let mut away = Vec::new();
         let mut top = Vec::new();
         for (i, shelf) in shelves.iter_mut().enumerate() {
+            shelf.chats.retain(|far| {
+                if far.tab.is_none()
+                    && !far.terminal
+                    && !far.runs
+                    && !far.news
+                    && let Some(key) = note_key(own, far.conn, &far.session)
+                    && previous.contains(key.as_str())
+                {
+                    // Keep "previous chat" working even when its row is folded.
+                    sources.insert(key, far.msg.clone());
+                    return false;
+                }
+                true
+            });
             let mut lifted = false;
             let mut ordinary = Vec::with_capacity(shelf.chats.len());
             for (j, far) in shelf.chats.iter_mut().enumerate() {
@@ -495,9 +529,10 @@ impl App {
                     name.clone_into(&mut far.title);
                 }
                 let row = (i, j);
+                let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
                 if !far.current && key.is_some_and(|k| self.shelved(k, far.last)) {
                     away.push(row);
-                } else if key.is_some_and(|k| self.pinned(k)) {
+                } else if self.pinned_as(tab, key).is_some() {
                     top.push(row);
                     lifted = true;
                 } else if let Some(folder) = key.and_then(|k| self.chat_folder(k)) {
@@ -534,6 +569,7 @@ impl App {
         heights.rebuild(parts.iter().map(Part::height));
         ShelfList {
             shelves,
+            sources,
             parts,
             heights,
         }
@@ -588,9 +624,7 @@ impl App {
         let route = self.handoff_label(tab, key.as_deref(), far.conn);
         let tint = key.as_ref().map_or(0, |key| self.chat_tint(key));
         let y = y.min(self.height - MENU_H).max(12.) as u32;
-        let pin = key
-            .clone()
-            .map(|key| (self.pinned(&key), Act::Pin(key).into()));
+        let pin = self.pin_act(tab, key.as_deref());
         let works = far.runs || tab.is_some_and(|t| t.busy || t.waiting());
         let put = key.clone().filter(|_| !works).map(|key| {
             match (self.shelved(&key, far.last), far.tab) {

@@ -140,6 +140,7 @@ Bağlantı kesildi. Şu ana kadarki yanıt korundu.	The connection was lost. The
 Asistandan uzun süre ses çıkmadı, Huddlemux beklemeyi bıraktı.	The assistant was silent for a long time, Huddlemux stopped waiting.
 Asistanın programı yanıtı bitirmeden kapandı.	The assistant’s program closed before finishing the answer.
 Asistanın programından anlaşılmayan bir yanıt geldi.	The assistant’s program sent an answer that could not be understood.
+Asistan bağlantısı zaman aşımına uğradı.	The assistant connection timed out.
 Yanıt alınamadı. Tekrar göndermeden önce durumu kontrol et.	No answer was received. Check the state before you send it again.
 Bu yol bir klasör değil. Proje klasörünü yeniden seç.	This path is not a folder. Choose the project folder again.
 Proje klasörü okunamıyor. Huddlemux’un bu klasöre izni olduğunu kontrol et, sonra tekrar dene.	The project folder cannot be read. Check that Huddlemux may use this folder, then try again.
@@ -1151,3 +1152,37 @@ Geçmiş kaydı geçersiz veya eksik.	The history entry is invalid or missing.
 Geçmiş sınırı doldu. Korunan noktaları veya disk sınırını denetle.	History is full. Check your pinned snapshots or storage limit.
 Geçersiz geçmiş sınırı.	Invalid history limit.
 Zaman Makinesi: {e}	Time Machine: {e}
+Bu klasörde bir asistan ya da alt ajan çalışıyor. Bitince veya onu durdurunca geri alabilirsin.	An assistant or a sub-agent is working in this folder. You can restore once it is done or stopped.
+Geri almadan önceki hal · {}	State before the restore · {}
+Dosyalar zaten bu anlık görüntüdeki gibi.	The files are already as in this snapshot.
+Bazı dosyalar geri alınamadı. Önceki halin listenin başında. {why}	Some files could not be restored. The state before it is at the top of the list. {why}
+Geri alınmadı: {name} için klasör gerekiyor ama yerinde bir dosya var ({}). Hiçbir dosyaya dokunulmadı.	Not restored: {name} needs a folder, but a file is in its place ({}). No file was touched.
+Geri alınmadı: {name} dosyasının yerinde artık bir klasör var. Hiçbir dosyaya dokunulmadı.	Not restored: a folder now stands in the place of the file {name}. No file was touched.
+Geri alınmadı: {name} şu an Git’in yok saydığı bir dosya, üzerine yazılırsa geri gelmez. Hiçbir dosyaya dokunulmadı.	Not restored: Git now ignores the file {name}, so it could not be brought back once overwritten. No file was touched.
+Geri alınmadı: bir dosyanın adı okunamıyor.	Not restored: the name of a file cannot be read.
+Bu anlık görüntünün bazı dosyalarını Git temizlemiş. Hiçbir dosyaya dokunulmadı.	Git has cleaned up some files of this snapshot. No file was touched.
+{} okunamadı. {e}	{} could not be read. {e}
+{} geçerli bir JSON nesnesi değil. Dosyaya dokunulmadı, önce onu düzelt.	{} is no valid JSON object. The file was not touched, fix it first.
+{} yazılamadı. {e}	{} could not be written. {e}
+MCP komutunu denetle: tırnaklar eşleşmeli.	Check the MCP command: the quotes must match.
+.mcp.json içindeki mcpServers bir nesne değil. Dosyaya dokunulmadı.	mcpServers in .mcp.json is no object. The file was not touched.
+Bu sunucu artık .mcp.json içinde yok. Listeyi yenile.	This server is no longer in .mcp.json. Refresh the list.
+{name} şu ayar dosyasında kapatılmış, orada aç: {path}	{name} is switched off in this settings file, switch it on there: {path}
+Ayar klasörü açılamadı. {e}	The settings folder could not be created. {e}
+Beceri klasörü bulunamadı. Listeyi yenile.	The skill folder was not found. Refresh the list.
+{name} iki klasörde de var. Birini elle sil: skills veya {OFF}.	{name} is in both folders. Delete one of them by hand: skills or {OFF}.
+Dosya bu arada değişti. Yeniden bak.	The file has changed in the meantime. Look again.
+Bu komut engelli komutlar listende olduğu için çalıştırılmadı.	This command was not run because it is on your list of blocked commands.
+Tarama yanıtı okunamadı.	The answer of the scan could not be read.
+Komut 15 dakikada bitmedi ve durduruldu.	The command did not end within 15 minutes and was stopped.
+Karşılaştırma durduruldu.	The comparison was stopped.
+Karşılaştırma 15 dakikada bitmedi ve durduruldu.	The comparison did not end within 15 minutes and was stopped.
+Bu sorgu dosyalara erişen bir işlev kullanıyor, çalıştırılmadı.	This query uses a function that reaches files, so it was not run.
+Bozuk dosya saklanamadı. {e}	The damaged file could not be kept. {e}
+Yama bu dosyalara uygulanamadı. İptal et ya da yalnızca bu yamayı atlamak için terminalde git am --skip çalıştır.	The patch could not be applied to these files. Cancel it, or run git am --skip in the terminal to skip only this patch.
+Önce yamanın değişikliklerini commit’e hazırla: {}.	Stage the changes of the patch first: {}.
+Bu bilgisayarda {local_port} portu kullanılıyor. Başka bir yerel port seç.	Port {local_port} is in use on this computer. Choose another local port.
+SSH tüneli açılamadı: karşı bilgisayar yanıt vermedi.	The SSH tunnel could not be opened: the other computer did not answer.
+SSH tüneli açılamadı: {why}	The SSH tunnel could not be opened: {why}
+Proje dışındaki dosyalar için yazma izni gerekir.	Files outside the project need the right to write.
+PostgreSQL sorgusunda noktalı virgül yalnızca sonda durabilir.	In a PostgreSQL query a semicolon can only stand at the end.

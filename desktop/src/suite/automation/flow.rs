@@ -258,6 +258,10 @@ impl Graph {
         self.project = None;
         self.answers.clear();
     }
+    /// Its end was asked for.
+    pub(super) fn stops(&self) -> bool {
+        self.stop
+    }
     pub(super) fn target(&self) -> Option<&Project> {
         self.project.as_ref()
     }
@@ -604,7 +608,12 @@ impl App {
             return Task::none();
         };
         let v = &mut self.extra.suite.verify;
+        let waiting = v.queue.len();
         v.queue.retain(|x| x != run);
+        if v.queue.len() < waiting {
+            // It was not checked, so it does not count as done.
+            v.failed.insert(run.tab, run.turn);
+        }
         if v.active.as_ref() == Some(run) {
             v.stop_active();
         }
@@ -2039,7 +2048,9 @@ mod tests {
         let saved = a.extra.suite.pipeline.encode(&project);
         a.prefs.cap.day = 5;
         a.prefs.cap.stop = true;
-        std::sync::Arc::make_mut(&mut a.library).today = 5.;
+        let library = std::sync::Arc::make_mut(&mut a.library);
+        library.today = 5.;
+        library.day = huddlemux_core::time::day(huddlemux_core::time::now());
         for action in [Act::PipeStart, Act::Flow(Flow::Resume)] {
             let _ = a.suite_act(action);
             let p = &a.extra.suite.pipeline;
@@ -2071,7 +2082,9 @@ mod tests {
         a.extra.suite.pipeline.steps[1].conn = Connection::LocalAcp(Profile::OpenCode);
         a.prefs.cap.day = 5;
         a.prefs.cap.stop = true;
-        std::sync::Arc::make_mut(&mut a.library).today = 5.;
+        let library = std::sync::Arc::make_mut(&mut a.library);
+        library.today = 5.;
+        library.day = huddlemux_core::time::day(huddlemux_core::time::now());
         let _ = a.flow_act(Flow::Resume);
         let p = &a.extra.suite.pipeline;
         assert!(!p.running && p.flow.project.is_none() && p.flow.blockers.is_empty());

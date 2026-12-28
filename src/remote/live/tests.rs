@@ -29,6 +29,33 @@ fn a_watched_terminal_shares_only_the_outline_of_a_step() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_new_chat_and_a_helper_after_the_answer_work_in_their_folder() {
+    let dir = Folder::new();
+    let place = dir.0.canonicalize().unwrap();
+    let mut chat = Chat::new(crate::model::Provider::Codex, None).unwrap();
+    chat.cwd = place.clone();
+    let terminal = Monitor::at(&dir.0).unwrap();
+    let works = || at_work(&dir.0, &place.join("a"));
+    assert!(!works());
+    // Nobody knows yet how its assistant names the chat.
+    terminal.begin(&chat, "dene");
+    assert!(works());
+    assert!(!at_work(&dir.0, &std::env::temp_dir().join("other")));
+    chat.id = Some("s".into());
+    terminal.finish(&chat, true);
+    assert!(!works());
+    let helper = |status: &str| {
+        let row = format!(r#"{{"number":1,"ms":1,"status":"{status}"}}"#);
+        crate::agents::Agent::decode(&json::parse(row.as_bytes()).unwrap()).unwrap()
+    };
+    terminal.agents(&[helper("Çalışıyor")]);
+    assert!(works());
+    terminal.agents(&[helper(crate::agents::Status::Complete.label())]);
+    assert!(!works());
+}
+
 /// A folder for the channels of one test, with a short name: a socket has no room for a
 /// long one.
 struct Folder(PathBuf);

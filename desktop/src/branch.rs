@@ -299,7 +299,7 @@ impl App {
             "Geçmiş yükleniyor, birazdan yeniden dene."
         } else if !anew && last && (t.busy || t.runs_there()) {
             "Bu mesajın yanıtı sürüyor. Bitince yeniden dene."
-        } else if start.count == 0 && t.end.is_some() {
+        } else if start.count == 0 && t.has_older() {
             "Bundan önceki mesajlar henüz yüklenmedi. Yukarı kaydırıp yeniden dene."
         } else {
             ""

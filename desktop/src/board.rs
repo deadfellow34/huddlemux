@@ -307,7 +307,8 @@ impl App {
         Some(match () {
             _ if t.waiting() => ("Senden yanıt bekliyor", c.gold),
             _ if t.busy => ("Çalışıyor", c.copper),
-            _ if !t.error.is_empty() => ("Hata oldu", c.red),
+            _ if t.cancelled => ("Durduruldu", c.muted),
+            _ if crate::jobs::failed(t).is_some() => ("Hata oldu", c.red),
             _ => ("Yanıt hazır", c.success),
         })
     }

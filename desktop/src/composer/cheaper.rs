@@ -142,6 +142,7 @@ fn price(id: &str) -> Option<f64> {
         read: 40_000,
         write: 0,
         total: 53_000,
+        hour: 0,
     };
     estimate(id, common)
 }

@@ -42,6 +42,8 @@ async function learn(fresh = false) {
   if (own !== visit) return
   if (fresh) asks = false
   facts = result?.facts ?? facts
+  // After an answer the chat can go on elsewhere. Then only the computer knows how full it is.
+  if (result?.facts && !busy && live) live = { ...live, context: null }
   if (!facts) return
   redraw()
   const { book, now, asks: may } = facts

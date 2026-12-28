@@ -79,6 +79,16 @@ pub struct Known {
     place: Option<(usize, bool)>,
 }
 
+impl Known {
+    pub(super) fn so_far(&self) -> (u64, bool) {
+        (self.seen, self.told)
+    }
+    /// The message that began the next answer was not taken.
+    pub(super) fn go_back(&mut self, (seen, told): (u64, bool)) {
+        (self.seen, self.told) = (seen, told)
+    }
+}
+
 /// The clocks of two computers differ. A time from there is told by the one here.
 pub(super) struct Clock(i64);
 impl Clock {
@@ -424,7 +434,9 @@ impl App {
             };
             let link = self.ssh.links.get(&s.space);
             let idle = |l: &Link| Arc::strong_count(&l.pipe) == 1 && !l.pipe.closed();
-            link.is_some_and(idle) && t.rests() && !t.runs_there()
+            // Someone reads what was said before this assistant. That is not in what comes.
+            let before = t.stands_at().is_some_and(|i| t.docs[i].lent);
+            link.is_some_and(idle) && t.rests() && !t.runs_there() && !before
         });
         match due.map(|t| t.id) {
             Some(id) => self.ssh_read(id, false),

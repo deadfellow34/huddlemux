@@ -11,7 +11,10 @@ use crate::{
     theme::{Ink, control, surface, weight},
     view::{El, PRICE, short_name, small, to_name},
 };
-use huddlemux_core::{connection::Connection, handoff::Excerpt};
+use huddlemux_core::{
+    connection::Connection,
+    handoff::{Excerpt, Transfer},
+};
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -52,19 +55,25 @@ fn shortened(e: &Excerpt, c: Ink) -> String {
     }
     line(&e.text, SHOWN)
 }
-/// Why some messages are not in the list.
-fn missing(change: &Change) -> Option<String> {
-    let unfit = format!("{} mesaj sınıra sığmadı.", change.unfit);
+/// Why some messages are not in the list, and what is hidden in the others.
+fn missing(plan: &Transfer) -> Option<String> {
+    let unfit = format!("{} mesaj sınıra sığmadı.", plan.unfit());
     let guarded = format!(
-        "{} mesaj parola veya adres içerebilir, listeye alınmadı.",
-        change.plan.guarded
+        "{} mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.",
+        plan.guarded
     );
-    match (change.unfit > 0, change.plan.guarded > 0) {
-        (false, false) => None,
-        (true, false) => Some(unfit),
-        (false, true) => Some(guarded),
-        (true, true) => Some(format!("{unfit} {guarded}")),
-    }
+    let masked = format!(
+        "{} alıntıdaki parola ve anahtarlar [REDACTED] olarak gizlendi.",
+        plan.masked()
+    );
+    let all = [
+        (plan.unfit() > 0, unfit),
+        (plan.guarded > 0, guarded),
+        (plan.masked() > 0, masked),
+    ];
+    let all = all.into_iter().filter(|(on, _)| *on);
+    let all: Vec<_> = all.map(|(_, words)| words).collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 impl App {
@@ -168,7 +177,7 @@ impl App {
             }
             small(details, c.muted)
         });
-        let missing = missing(change);
+        let missing = missing(plan);
         let narrow = self.width < 580.;
         let used = AROUND
             + if narrow { LINE } else { 0. }

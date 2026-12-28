@@ -72,6 +72,8 @@ pub struct State {
     /// A local stop overrides an outstanding SSH resume or add.
     pub(crate) halted_pending: bool,
     pub(crate) submitted: String,
+    /// It was on its way to the queue of another computer when the connection broke.
+    pub unsure: String,
     /// What was typed of it, without the notes and texts beside the box.
     pub(crate) typing: String,
     /// A previous, unconfirmed draft restored ahead of an SSH queue addition.
@@ -514,6 +516,18 @@ pub enum Action {
 impl Tab {
     pub(crate) fn has_ssh_agent_limit(&self, prefs: &crate::platform::Prefs) -> bool {
         self.agent_limit.is_some() || prefs.agent_limits.get(self.chat.connection, true).is_some()
+    }
+    /// The session under which the chat lists have this chat. During a first answer
+    /// it is not the identity of the chat yet, only the row that belongs to it.
+    pub(crate) fn listed_id(&self) -> Option<&str> {
+        self.chat.id.as_deref().or_else(|| {
+            let named = match &self.ssh {
+                Some(s) => &s.live_session,
+                None => &self.aides.named,
+            };
+            let (turn, id) = named.as_ref()?;
+            (self.busy && *turn == self.turn).then_some(id.as_str())
+        })
     }
     pub(crate) fn interrupt_session(&self) -> Option<&str> {
         self.chat.id.as_deref().or_else(|| {

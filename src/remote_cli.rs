@@ -15,7 +15,7 @@ use std::{
 };
 
 const HELP: &str =
-    "huddlemux remote allow [KLASÖR]      Bu hesabın SSH proje listesine ekle\nhuddlemux remote remove [KLASÖR]     Proje erişimini kaldır\nhuddlemux remote folders              Sohbeti olan klasörler, açık olan ve olmayan\nhuddlemux remote allow --id KİMLİK…   O listeden klasör aç\nhuddlemux remote timed [--clear]      SSH penceresinin buraya bıraktığı zamanlanmış işler\nhuddlemux remote stdio                SSH makine protokolü (-T)\nhuddlemux remote serve [--write] [--all]   Bu projeyi paylaş (varsayılan salt okunur)
+    "huddlemux remote allow [KLASÖR]      Bu hesabın SSH proje listesine ekle\nhuddlemux remote remove [KLASÖR]     Proje erişimini kaldır\nhuddlemux remote folders              Sohbeti olan klasörler, açık olan ve olmayan\nhuddlemux remote allow --id KİMLİK…   O listeden klasör aç\nhuddlemux remote timed [--clear]      SSH penceresinin buraya bıraktığı zamanlanmış işler\nhuddlemux remote stdio                SSH makine protokolü (-T)\nhuddlemux remote serve [--write] [--all] [--hours SAAT]   Bu projeyi paylaş (varsayılan salt okunur, 8 saat, en çok 168, 0 süresiz)
 huddlemux remote connect https://cihaz.ornek.ts.net:8743   Kodu terminalde gir
 Telefon için aynı adresi Tailscale açıkken tarayıcıda aç.
 SSH ile bağlıysan ana bilgisayarda doğrudan huddlemux --all kullan.";
@@ -56,6 +56,10 @@ fn secret() -> Result<String, String> {
             }
         }
     }
+}
+/// Whether the keys end a share. An arrow key begins with the byte of Escape as well.
+fn closes(keys: &[u8]) -> bool {
+    keys == [27] || !keys.starts_with(&[27]) && keys.iter().any(|b| matches!(b, 3 | 4 | 10 | 13))
 }
 fn messages(r: &Reply) {
     for m in &r.messages {
@@ -360,7 +364,7 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
             let mut buf = [0; 64];
             while host.active() {
                 let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-                if buf[..n].iter().any(|b| matches!(b, 3 | 4 | 10 | 13 | 27)) {
+                if closes(&buf[..n]) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(100))
@@ -376,4 +380,19 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
         _ => return Err(HELP.into()),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closes;
+
+    #[test]
+    fn an_arrow_key_does_not_end_a_share() {
+        for keys in [&b"\x1b[A"[..], b"\x1bOP", b"\x1b[5~", b"a", b""] {
+            assert!(!closes(keys), "{keys:?}")
+        }
+        for keys in [&b"\x1b"[..], b"\r", b"\n", b"\x03", b"\x04", b"a\r"] {
+            assert!(closes(keys), "{keys:?}")
+        }
+    }
 }

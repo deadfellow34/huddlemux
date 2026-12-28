@@ -8,7 +8,8 @@ use crate::{
     quota::Quota,
 };
 
-// Standard USD / million tokens: uncached, read, five-minute write, output.
+// Standard USD / million tokens: uncached, read, five-minute write, output. A write that is
+// kept for an hour costs twice as much as uncached input.
 pub fn estimate(model: &str, t: Tokens) -> Option<f64> {
     if t.read.saturating_add(t.write) > t.input || t.input.saturating_add(t.output) != t.total {
         return None;
@@ -31,10 +32,12 @@ pub fn estimate(model: &str, t: Tokens) -> Option<f64> {
         "claude-haiku-5-5" => (0.1, 0.01, 0.125, 0.5),
         _ => return None,
     };
+    let hour = t.hour.min(t.write);
     Some(
         ((t.input - t.read - t.write) as f64 * i
             + t.read as f64 * r
-            + t.write as f64 * w
+            + (t.write - hour) as f64 * w
+            + hour as f64 * i * 2.
             + t.output as f64 * o)
             / 1e6,
     )
@@ -54,6 +57,7 @@ fn breakdown(t: &Value<'_>) -> Option<Tokens> {
         write: t["cacheWriteInputTokens"].number().unwrap_or(0),
         output: t["outputTokens"].number().unwrap_or(0),
         total: t["totalTokens"].number()?,
+        hour: 0,
     })
 }
 pub struct Hud {

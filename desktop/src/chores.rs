@@ -105,7 +105,11 @@ impl Tab {
     /// A new message begins. What still works for this window goes on beside it; of what
     /// works anywhere else nobody will hear any more.
     pub(crate) fn crew_leaves(&mut self) -> Leaving {
-        let ours = self.worker.is_some() && self.ssh.is_none() && self.log.is_none();
+        let ours = match &self.ssh {
+            Some(s) => s.keeps_crew(),
+            None => self.worker.is_some(),
+        };
+        let ours = ours && self.log.is_none();
         let (mut leaving, mut moved) = (Leaving::default(), Vec::new());
         for a in self.crews() {
             if !ours {
@@ -150,7 +154,14 @@ impl Tab {
     }
     /// The list of sub-agents. Each stays with the turn that has begun it, until a message
     /// takes it along.
-    pub(crate) fn crewed(&mut self, turn: u64, mut rows: Vec<Agent>) {
+    pub(crate) fn crewed(&mut self, turn: u64, rows: Vec<Agent>) {
+        self.share_crew(turn, rows);
+        if let Some(a) = self.turn(turn).filter(|a| a.end.is_none()) {
+            a.heard();
+        }
+    }
+    /// The same without a sign of life of the turn.
+    pub(crate) fn share_crew(&mut self, turn: u64, mut rows: Vec<Agent>) {
         let of = |d: &Doc| d.attempt.as_ref().is_some_and(|a| a.id == turn);
         let Some(last) = self.docs.iter().rposition(of) else {
             return;
@@ -173,11 +184,7 @@ impl Tab {
                 d.agents(own)
             }
         }
-        let d = &mut self.docs[last];
-        d.agents(rows);
-        if let Some(a) = d.attempt.as_mut().filter(|a| a.end.is_none()) {
-            a.heard();
-        }
+        self.docs[last].agents(rows)
     }
     /// What came to the log is from the assistant of this window, which goes on by itself.
     /// Whoever writes in a terminal begins with a message.
@@ -188,27 +195,11 @@ impl Tab {
     /// The assistant has begun to answer without a message. That is shown as a turn. False
     /// when it has to wait; the worker tells again.
     pub(crate) fn listen(&mut self, catalog: &Arc<Catalog>) -> bool {
-        let held = self.busy || self.loading || self.transfer.is_some() || self.approval.is_some();
-        if held || self.outgrown || self.worker.is_none() {
+        if self.own_waits() || self.outgrown || self.worker.is_none() {
             return false;
         }
         self.leave_terminal();
-        // Its sub-agents go on, and stay where they stand.
-        let crews: Vec<_> = self
-            .crews()
-            .map(|a| std::mem::take(&mut a.agents))
-            .collect();
-        self.turn += 1;
-        self.busy = true;
-        self.streaming = false;
-        self.start = Some(Instant::now());
-        self.notice.clear();
-        self.begin_turn(Message::default(), Some(self.turn), Some(time::now()));
-        if let Some(a) = self.attempt() {
-            a.own = true
-        }
-        let before = self.crews().skip(1);
-        before.zip(crews).for_each(|(a, rows)| a.agents = rows);
+        self.begin_own();
         let input = Input {
             chat: self.chat.clone(),
             turn: self.turn,
@@ -226,6 +217,48 @@ impl Tab {
             self.response = None
         }
         true
+    }
+    /// What the assistant says by itself has to wait for something else in the chat.
+    pub(crate) fn own_waits(&self) -> bool {
+        self.busy || self.loading || self.transfer.is_some() || self.approval.is_some()
+    }
+    /// A turn that nobody has asked for begins.
+    pub(crate) fn begin_own(&mut self) {
+        // Its sub-agents go on, and stay where they stand.
+        let crews: Vec<_> = self
+            .crews()
+            .map(|a| std::mem::take(&mut a.agents))
+            .collect();
+        self.turn += 1;
+        self.busy = true;
+        self.streaming = false;
+        self.start = Some(Instant::now());
+        self.notice.clear();
+        self.begin_turn(Message::default(), Some(self.turn), Some(time::now()));
+        if let Some(a) = self.attempt() {
+            a.own = true
+        }
+        let before = self.crews().skip(1);
+        before.zip(crews).for_each(|(a, rows)| a.agents = rows);
+    }
+    /// There was nothing to hear: the chat is as it was before `begin_own`.
+    pub(crate) fn take_own_back(&mut self) {
+        let empty = |d: &Doc| {
+            let a = d.attempt.as_ref();
+            a.is_some_and(|a| a.own && a.id == self.turn) && d.raw.is_empty()
+        };
+        if !self.busy || !self.docs.last().is_some_and(empty) {
+            return;
+        }
+        self.docs.pop();
+        self.reflow();
+        self.turn -= 1;
+        (self.busy, self.start, self.response) = (false, None, None);
+        // A stop that was asked for meanwhile has nothing left to end.
+        if std::mem::take(&mut self.cancelled) {
+            self.notice.clear();
+            self.state.phase.clear()
+        }
     }
 }
 

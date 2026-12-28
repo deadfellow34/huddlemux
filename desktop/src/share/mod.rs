@@ -39,7 +39,7 @@ fn secret() -> Result<String, String> {
 }
 fn safe_text(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
-        .map(|token| {
+        .flat_map(|token| {
             let word = token.trim_end();
             let lower = word.to_ascii_lowercase();
             if word.contains('\\')
@@ -59,13 +59,10 @@ fn safe_text(text: &str) -> String {
                 || lower.contains("api_key=")
                 || lower.starts_with("ghp_")
             {
-                if word.len() == token.len() {
-                    "[gizli]"
-                } else {
-                    "[gizli] "
-                }
+                // The line goes on or ends as it did. A list and a code block need that.
+                ["[gizli]", &token[word.len()..]]
             } else {
-                token
+                [token, ""]
             }
         })
         .collect()

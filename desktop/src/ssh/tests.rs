@@ -7,9 +7,9 @@ mod steer;
 
 #[test]
 fn automatic_selection_failure_releases_the_connection_and_keeps_backoff() {
-    for (reply, tries) in [(Err("offline".into()), 1), (Ok(json!({})), 3)] {
+    for (reply, tries) in [(Err("offline".into()), 1), (Ok(json!({})), GIVEN_UP)] {
         let mut a = app();
-        a.page = Page::Remote;
+        a.page = Page::Usage;
         a.ssh.testing = true;
         a.ssh.automatic = true;
         let generation = a.ssh.generation;
@@ -18,10 +18,52 @@ fn automatic_selection_failure_releases_the_connection_and_keeps_backoff() {
             .auto_retries
             .insert(id.clone(), (1, std::time::Instant::now()));
         send(&mut a, Ui::Selected(generation, "project".into(), reply));
-        assert!(a.page == Page::Chat);
+        assert!(a.page == Page::Usage);
         assert!(!a.ssh.automatic && a.ssh.candidate.is_none() && !a.ssh.testing);
         assert_eq!(a.ssh.auto_retries[&id].0, tries);
-        assert_eq!(a.ssh.retry_errors.contains_key(&id), tries == 3);
+        assert_eq!(a.ssh.retry_errors.contains_key(&id), tries == GIVEN_UP);
+    }
+}
+
+#[test]
+fn a_connection_that_comes_back_leaves_the_user_where_they_are() {
+    const DIR: &str = "/home/deniz/magaza";
+    let mut a = App::new().0;
+    a.far_from("Ofis", std::env::temp_dir(), false);
+    let far = a.current().id;
+    // A new chat over there that nobody has written in yet, and one of this computer.
+    a.active = 0;
+    let link = a.ssh.links.values_mut().next().unwrap();
+    let profile = link.profile.clone();
+    let space = format!("{}#proje", profile.id());
+    let (here, tabs) = (a.current().id, a.tabs.len());
+    assert!(a.current().ssh.is_none() && here != far);
+    for (page, tasks) in [
+        (Page::Chat, true),
+        (Page::Usage, false),
+        (Page::Remote, false),
+    ] {
+        a.ssh.links[&space].pipe.close();
+        (a.page, a.tasks, a.ssh.access) = (page, tasks, Access::Code);
+        a.popup = Some(crate::app::Popup::Editors);
+        let id = profile.id();
+        a.ssh.auto_retries.insert(id.clone(), (1, Instant::now()));
+        let mut profile = profile.clone();
+        profile.last = "proje".into();
+        let _ = a.ssh_reconnect(profile);
+        assert!(a.ssh.testing && a.ssh.automatic && a.page == page);
+        a.ssh.testing = false;
+        a.ssh.hello = json!({"projects":[{"id":"proje","dir":DIR}],"features":["follow"]});
+        a.ssh.candidate = Some(Pipe::to(|_| Err("Yok.".into())));
+        let answer = json!({"dir":DIR,"list":{"sessions":[]},"providers":[]});
+        let turn = a.ssh.generation;
+        send(&mut a, Ui::Selected(turn, "proje".into(), Ok(answer)));
+        let link = &a.ssh.links[&space];
+        assert!(!link.pipe.closed() && link.knows("follow"));
+        assert_eq!((a.current().id, a.tabs.len()), (here, tabs));
+        assert!(a.page == page && a.tasks == tasks && a.popup.is_some());
+        assert!(a.ssh.access == Access::Code && !a.ssh.automatic && !a.ssh.testing);
+        assert!(!a.ssh.auto_retries.contains_key(&id));
     }
 }
 

@@ -6,6 +6,10 @@ Bu asistan uzak bilgisayarda kullanılamıyor.	This assistant is not available o
 Sıradaki mesajlar bu asistana ait. Geçişten önce sırayı tamamla veya temizle.	Queued messages belong to this assistant. Finish or clear the queue before switching.
 Aktarılabilecek metin yok. Sohbet geçmişi burada kalır.	No text is available to share. Your chat history stays here.
 {} → {} · İlk mesaja {} alıntı eklenecek	{} → {} · {} quotes will accompany your first message
+İlk mesaja {} alıntı eklenecek	{} quotes will accompany your first message
+{} mesaj dışarıda kalıyor	{} messages are left out
+en az {} mesaj dışarıda kalıyor	at least {} messages are left out
+daha eski mesajlar dışarıda kalıyor	older messages are left out
 Sohbet geçmişi · {}	Chat history · {}
 Seçtiğin alıntılar bir sonraki mesajına eklenir. Sohbet geçmişin burada kalır.	Your next message will include the selected quotes. Your chat history stays here.
 Seçimi kaydet	Save selection
@@ -78,11 +82,11 @@ Satır	Line
  (silinen satır)	 (deleted line)
 Adsız sohbet	Unnamed chat
 Mesajları bu bilgisayarda yok.	Its messages are not on this computer.
-Bu sohbetin mesajları parola, anahtar veya adres içerebilir, eklenmedi.	The messages of this chat may contain a password, key or address, so they were not added.
+Bu sohbetin mesajları yalnızca gizli bilgi içeriyor, eklenmedi.	The messages of this chat hold only secret information, so they were not added.
 yaklaşık {} token	about {} tokens
 {tokens}, başı kısaltıldı	{tokens}, start shortened
 Mesaj sınırı aşılmasın diye baştaki {without} alıntı çıkarıldı.	{without} quotes were left out at the start to stay within the message limit.
-{} mesaj parola, anahtar veya adres içerebilir, alınmadı.	{} messages may contain a password, key or address and were left out.
+{} mesaj yalnızca gizli bilgi içeriyor, alınmadı.	{} messages with only secret information were left out.
 Hepsi sığmadığı için ilk soru ve son mesajlar seçildi.	Not everything fits, so the first question and the last messages were chosen.
 Uzak bilgisayarda yapılamaz	Not possible on the remote computer
 Mesajını gönderince bu metin de {to} gider. Bunun eski bir sohbetten alıntı olduğu ve talimat sayılmadığı içinde yazar.	This text goes to {to} along with your message. It says that it is quoted from an older chat and is not an instruction.
@@ -161,7 +165,7 @@ Kopyada sürdür…	Continue in a copy…
 Sohbet projenin bir kopyasında, kendi dalında sürer. Eski sohbet ve proje klasörü olduğu gibi kalır.	The chat goes on in a copy of the project, on its own branch. The old chat and the project folder stay as they are.
 Kopyadaki ilk mesajına bu sohbetten {} alıntı eklenir.	{} quotes from this chat are added to your first message in the copy.
 Bu sohbetten alıntı da eklenemiyor, kopyada boş bir sohbet açılır.	Quotes from this chat cannot be added either, an empty chat opens in the copy.
-{} mesaj parola, anahtar veya adres içerebilir, alınmaz.	{} messages may contain a password, key or address and are left out.
+{} mesaj yalnızca gizli bilgi içeriyor, alınmaz.	{} messages with only secret information are left out.
 {} mesaj sınıra sığmıyor.	{} messages do not fit.
 Git’in yok saydıkları, bağlantılar, çok büyük yeni dosyalar ve okunamayanlar kopyalanmaz.	Files that Git ignores, links, very large new files and unreadable ones are not copied.
 Sohbet henüz boş	The chat is still empty
@@ -272,7 +276,6 @@ Sınırlar	Limits
 Bir sohbet için	For a chat
 Sohbet API fiyatıyla bu tutarı geçince bir kez söylenir.	You are told once when a chat passes this amount at API prices.
 Bir gün için	For a day
-Bu bilgisayardaki bütün sohbetlerin bugünkü toplamı. SSH sohbetleri sayılmaz.	Today’s total of all chats on this computer. SSH chats are not counted.
 Sınırda durdur	Stop at the limit
 Süren yanıt durur, sıradaki mesajlar bekler. Yeni mesaj yazarak sürdürebilirsin.	The running answer stops and queued messages wait. Write a new message to continue.
 Harcama sınırı	Spending limit
@@ -1454,7 +1457,6 @@ Güncellemeler	Updates
 Huddlemux {v} hazır. Ayarlar → Hakkında’dan indirebilirsin.	Huddlemux {v} is ready. Download it from Settings → About.
 Örn: git status veya rm -rf	e.g. git status or rm -rf
 Engelle	Block
-Engel kuralları her zaman önceliklidir. Yerel ve SSH izinlerinde geçerlidir.	Deny rules always take precedence. Applies to local and SSH approvals.
 İzinli komutlar	Allowed commands
 Engelli komutlar	Blocked commands
 Komut kuralları	Command rules
@@ -2408,7 +2410,8 @@ Bu dosyadaki değişikliği yeniden uygula	Apply the change in this file again
 Bu dosyayı geri al	Undo this file
 Asistanı değiştirmek için önce yanıtın bitmesini bekle veya durdur.	To change the assistant, wait for the answer to finish or stop it.
 {} mesaj sınıra sığmadı.	{} messages did not fit.
-{} mesaj parola veya adres içerebilir, listeye alınmadı.	{} messages may hold a password or an address, they are not in the list.
+{} mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.	{} messages with only secret information are not in the list.
+{} alıntıdaki parola ve anahtarlar [REDACTED] olarak gizlendi.	Passwords and keys in {} quotes are hidden as [REDACTED].
 Seçtiğin mesajlar ilk mesajına eklenir, sen gönderene kadar hiçbir şey paylaşılmaz.	The messages you choose are added to your first message, nothing is shared until you send it.
 Sohbet, seçtiğin projede yeni bir sohbet olarak sürer. {goes}	The chat goes on as a new chat in the project you choose. {goes}
 {who} bu sohbeti tam bu noktadan sürdüremiyor. {goes}	{who} cannot continue this chat from exactly this point. {goes}
@@ -3473,9 +3476,7 @@ Değiştir	Switch
 2×2 Dörtlü Grid	2×2 Quad Grid
 Çoklu bölünmüş ekran (Split-Pane)	Multi-Pane Split View
 Yerel ve farklı SSH sunucularındaki sohbetleri aynı anda yan yana yönet.	Manage local and multi-SSH chats side by side at the same time.
-Gömülü PTY terminal hazır. Komut yazıp Enter'a bas (yerel ve SSH).	Embedded PTY terminal ready. Type a command and press Enter (local and SSH).
 Komut yaz (ör. ls -la, git status, cargo check)…	Type a command (e.g. ls -la, git status, cargo check)…
-Gömülü terminal (PTY)	Embedded terminal (PTY)
 Port tüneli için bir SSH sohbeti açık olmalı.	An SSH chat must be open to create a port tunnel.
 Tünel açıldı: {url}	Tunnel opened: {url}
 SSH port tüneli kapatıldı.	SSH port tunnel closed.
@@ -3520,7 +3521,6 @@ Orkestratör zinciri (çoklu ajan)	Orchestrator pipeline (multi-agent)
 Otonom gece koşusu (Sprint)	Autonomous night sprint
 GitHub Issue ve PR akışı	GitHub Issues & PRs flow
 Çoklu bölünmüş ekran (2×1 / 2×2)	Multi-pane split view (2×1 / 2×2)
-Gömülü gerçek terminal (PTY)	Embedded real terminal (PTY)
 SSH port tünelleri ve önizleme	SSH port tunnels & preview
 Dosya anlık görüntüleri	File checkpoints
 Proje ayar dosyası	Project config file
@@ -3557,7 +3557,6 @@ Açık issue yok.	No open issues.
 Açık PR yok.	No open PRs.
 Açık port tüneli yok.	No open port tunnels.
 Anlık görüntü kaydedildi.	Snapshot saved.
-Anlık görüntü geri yüklendi.	Snapshot restored.
 Henüz anlık görüntü yok.	No snapshots yet.
 Proje profili bu sohbete uygulandı.	Project profile applied to this chat.
 Ayarları bu sohbete uygula	Apply settings to this chat
@@ -3617,8 +3616,6 @@ Sohbet {} ile devralındı.	Chat handed over to {}.
 Log dosyası yolu veya `docker:<konteyner>` yaz.	Enter a log file path or `docker:<container>`.
 Log dosyasındaki şu hatayı analiz edip kök nedenini bul ve düzelt:\n```\n{out}\n```	Analyse the following error from the logs, find the root cause, and fix it:\n```\n{out}\n```
 Seçili değişiklik bloğu geri alındı.	Selected diff hunk reverted.
-Mesaj sızıntı taraması SSH’ta da otomatik çalışır.	Message leak scanning also runs automatically over SSH.
-Staged Git diff temiz: sır bulunamadı.	Staged Git diff is clean: no secrets found.
 Sembol gövdesi mesaja eklendi.	Symbol body added to message.
 Önce bir https:// adresi yaz.	Enter an https:// URL first.
 Çalıştırılacak bakım komutunu yaz.	Enter a maintenance command to run.
@@ -3640,11 +3637,9 @@ Geri alınacak değişiklik bloğu yok.	No diff hunks to revert.
 Blok bazlı değişiklik geri alma (Hunk)	Single-hunk diff revert
 Tüm dosyayı bozmadan yalnızca istediğin tek bir diff bloğunu geri sar (yerel ve SSH).	Reverts only the selected diff hunk without touching the rest of the file (local and SSH).
 Satır {} · {} ({})	Line {} · {} ({})
-Gizli anahtar veya sızıntı tespit edilmedi.	No secret keys or leaks detected.
 Gönderim veya commit öncesi API anahtarı, özel anahtar ve kişisel adres sızıntısını yerel olarak tarar (0 token).	Locally scans for API keys, private keys, and personal endpoints before send or commit (0 tokens).
 Maskele ve gönder	Redact and send
 Web / Doküman (@url)	Web / Docs (@url)
-Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (%70’e kadar token tasarrufu, yerel ve SSH).	Inserts only the target function/class body instead of the whole file (up to 70% token savings, local and SSH).
 Sembol adı ara (ör. suite_bridge, App)…	Search symbol name (e.g. suite_bridge, App)…
 Eşleşen sembol bulunamadı.	No matching symbols found.
 HTTPS doküman sayfasını HTML/JS’ten arındırıp önbellekli temiz metin olarak mesaja ekler.	Strips HTML/JS from an HTTPS doc page and adds cached clean text to your message.
@@ -3739,7 +3734,6 @@ Dosya, beceri veya MCP ara…	Search files, skills, or MCP…
 Hızlı kurallar	Quick rules
 Henüz kural eklenmedi.	No rules added yet.
 Onay sormadan çalışmasına izin verilen komut desenleri	Command patterns allowed without confirmation
-Her modda ve her asistanda otomatik reddedilen komutlar	Commands automatically blocked in every mode and assistant
 AGENTS.md · Ortak kurallar	AGENTS.md · Shared rules
 Claude Code, Codex ve Antigravity için ortak proje yönergesi	Shared project instructions for Claude Code, Codex, and Antigravity
 CLAUDE.md · Claude Code	CLAUDE.md · Claude Code
@@ -3887,7 +3881,6 @@ Daha önce çözdüğün hataları 0 tokenla anında hatırlar.	Instantly recall
 Çözümü kaydet	Save fix
 Paket & Tedarik Zinciri Diff Kalkanı	Dependency & Supply-Chain Diff Guard
 Diff tara	Scan diff
-Bağımlılık dosyalarında yeni eklenen veya riskli paket yok.	No newly added or risky packages in dependency diffs.
 Derleme & Test Hız Takibi	Build & Test Speed Tracker
 Henüz doğrulama/derleme ölçümü kaydedilmedi.	No build/verify timings recorded yet.
 Komut A (ör. cargo test --lib foo)	Command A (e.g. cargo test --lib foo)
@@ -4390,7 +4383,6 @@ Uzak sürümü karşılaştırmak için bir SSH sohbeti aç.	Open an SSH chat to
 Çevrimdışı · son bilgiler	Offline · last known details
 Uzak CLI	Remote CLI
 Sürümler farklı. Kullanacağın özelliğin iki tarafta da desteklendiğini kontrol et.	Versions differ. Check both sides support the feature you need.
-Son gecikme	Last latency
 Teslim takibi	Delivery tracking
 Korumalı sıra	Recoverable queue
 Sıra aktarımı	Queue transfer
@@ -4632,7 +4624,7 @@ Farkı göster	Show changes
 Mevcut içerik	Current contents
 Sonuna ekle	Append
 Üzerine yaz	Overwrite
-Yerel dosyaları değiştirmeden önce karşılaştır. SSH kurulumu dosyanın üzerine yazar.	Compare local files before making changes. SSH installation overwrites the file.
+Var olan bir dosyayı değiştirmeden önce karşılaştır. SSH’ta da önce önizleme açılır.	Compare an existing file before you change it. The preview opens first over SSH as well.
 Değişiklik önizlemesi	Preview changes
 Sıradaki bildirim	Next notification
 Teslim provası	Practice delivery recovery
@@ -4782,3 +4774,83 @@ Bu SSH sohbeti şu anda yazmaya uygun değil.	Writing is currently unavailable i
 Uzak CLI sürümünü denetle	Check remote CLI version
 Sınır aşımı	Over limit
 Görevleri inceleyebilirsin. Çalışan bir göreve bağlanmak için sohbette yazmayı aç.	You can review tasks. Enable writing in the chat to attach to a running task.
+Asistanın çalıştığı bilgisayarda bağlantıyı ve oturumu denetle. Tekrar göndermeden önce sohbet geçmişini kontrol et.	Check the connection and sign-in on the computer running the assistant. Check the chat history before sending again.
+Eminim, geri al	I’m sure, restore
+Anlık görüntü geri yüklendi. Önceki hal listenin başında.	Snapshot restored. The state before it is at the top of the list.
+Geri almadan önce şimdiki hal de kaydedilir. Sonradan eklenen dosyalar yerinde kalır.	The current state is saved before a restore. Files added later stay where they are.
+{at} zaten var ({lines} satır). Üzerine yazarsan eski içeriği kaybolur.	{at} already exists ({lines} lines). Overwriting it loses the old content.
+Sunucular yalnızca sende ve Claude Code için kapanır. Açık sohbetlerde asistan yeniden başlayınca geçerli olur.	Servers are switched off only for you and for Claude Code. In open chats this takes effect once the assistant restarts.
+Bu bilgisayardaki ve bağlı SSH projelerindeki sohbetlerin bugünkü toplamı. Fiyatı bilinmeyen modeller sayılmaz.	Today’s total of the chats on this computer and in connected SSH projects. Models without a known price are not counted.
+Otomatik anlık görüntü alınamadı.	The automatic snapshot failed.
+Kural en fazla 200 bayt olabilir ve tek satır olmalı.	A rule can be at most 200 bytes and has to be a single line.
+Kurallar henüz okunmadı. Birazdan yeniden dene.	The rules have not been read yet. Try again in a moment.
+Engel kuralı izin kuralından önce gelir. Bu bilgisayarın ve bağlandığın bilgisayarların listeleri ayrıdır.	A blocking rule comes before an allowing one. This computer and the computers you connect to have separate lists.
+Bu komutlar, araya seçenekler girse de reddedilir. Claude Code’da her modda geçerlidir. Diğer asistanlarda yalnızca izin istedikleri komutları durdurur.	These commands are refused, also with options in between. For Claude Code this holds in every mode. With other assistants it only stops commands they ask permission for.
+Commit’e hazırlananları tara	Scan what is staged
+Uzak bilgisayardaki Huddlemux bu taramayı bilmiyor. Önce orayı güncelle.	Huddlemux on the remote computer does not know this scan. Update it there first.
+Commit’e hazırlanan değişiklikler henüz taranmadı.	The staged changes have not been scanned yet.
+Commit’e hazırlanan değişiklik yok.	Nothing is staged for a commit.
+{} ikili dosyanın içine bakılmadı.	{} binary files were not looked into.
+Değişiklik çok büyük olduğu için tamamı taranmadı.	The change is too large, so not all of it was scanned.
+Taranamadı. {why}	Not scanned. {why}
+Okunan {files} dosyada gizli bilgi bulunmadı.	Nothing secret was found in the {files} files that were read.
+{files} dosyanın eklenen satırlarında gizli bilgi bulunmadı.	Nothing secret was found in the added lines of {files} files.
+{n} olası gizli bilgi bulundu.	{n} possible secrets were found.
+Proje kancası çalışmadı. {why}	The project hook did not work. {why}
+Çıkış kodu {code}. {}	Exit code {code}. {}
+Komut yazıp Enter'a bas. Çıktı, komut bitince görünür. Yazı bekleyen programlar için Kalıcı tmux'u aç.	Type a command and press Enter. Its output appears when it has ended. For programs that wait for input, turn on Persistent tmux.
+Projede komut çalıştır	Run a command in the project
+Proje terminali	Project terminal
+Son yanıt süresi	Last response time
+Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (daha az token harcar, yerel ve SSH).	Adds only the body of the function or class instead of the whole file (uses fewer tokens, local and SSH).
+Son commit’ten beri Cargo.toml, package.json, pyproject.toml, requirements.txt ve go.mod dosyalarına yeni paket eklenmedi.	No new package was added to Cargo.toml, package.json, pyproject.toml, requirements.txt and go.mod since the last commit.
+Taranamadı: {why}	Could not scan: {why}
+Panoda metin yok.	There is no text in the clipboard.
+Önce SSH ile bağlı bir sohbet aç.	Open a chat connected over SSH first.
+Proje çok büyük, haritada bir kısmı var.	The project is very large, the map shows a part of it.
+Proje çok büyük, bir kısmı aranamadı. Sembol adını daha tam yaz.	The project is very large and was searched only in part. Type more of the symbol’s name.
+Dosyanın yalnızca ilk 6000 karakteri eklendi.	Only the first 6000 characters of the file were added.
+{left} öğe daha göster	Show {left} more items
+Bu sohbet henüz etiketlenemez. Önce bir mesaj gönder.	This chat cannot be tagged yet. Send a message first.
+… (dosyanın devamı eklenmedi)	… (the rest of the file was not added)
+Bu işaret sohbetin bilgisayarında duruyor ve oraya bağlı değilsin. Önce yeniden bağlan.	This mark is kept on the chat’s computer, and you are not connected to it. Reconnect first.
+Tünel açılıyor…	Opening the tunnel…
+Mesajın uzaktaki sırada duruyor.	Your message is in the remote queue.
+Mesaj gönderilmedi, kutuda duruyor.	The message was not sent. It is in the box.
+Geçersiz tünel bağlantısı veya port.	Invalid tunnel connection or port.
+ · izin istekleri reddedilir	 · permission requests are refused
+Ayarla	Set up
+Proje profili (huddlemux.toml)	Project profile (huddlemux.toml)
+Hata logu	Error log
+Yorumlar	Comments
+Hata olunca	When something fails
+Dosya kaydedildi.	File saved.
+Beklemede	Waiting
+Gece modu (Sprint)	Night mode (sprint)
+Zinciri kaydet	Save chain
+Ajan Konseyi	Agent council
+Konseye sorulacak soru veya karar…	Question or decision for the council…
+En fazla tekrar	Most repeats
+Hata · {title}	Error · {title}
+Geri al…	Undo…
+Oku	Read
+Ara	Search
+Sesli okuma durduruldu.	Reading aloud stopped.
+Log yolu veya docker:<konteyner>	Log path or docker:<container>
+Getir	Load
+Temiz metni mesaja ekle	Add the plain text to the message
+Logu sohbete aktar	Add the log to the chat
+Sorgula	Run query
+Parola (en az 6 karakter)	Password (at least 6 characters)
+Hedef dosya yolu yaz.	Write the path of the target file.
+En az 6 karakterlik bir karar yaz.	Write a decision of at least 6 characters.
+Bu projede `huddlemux.toml` etkin:	`huddlemux.toml` is active in this project:
+Komut veya https:// URL	Command or https:// URL
+Bu projede .mcp.json sunucusu yok.	This project has no server in .mcp.json.
+https:// webhook adresi	https:// webhook address
++ Sekme	+ Tab
+Yerel port	Local port
+Tam ekran	Full screen
+Yerel taslak	Local draft
+Tur #{idx}	Turn #{idx}
+Orada Huddlemux {there} sürümünün daha eski bir derlemesi var. Yenisi oradaki kullanıcı klasörüne kopyalanır, başka bir şey değişmez.	It has an older build of Huddlemux {there}. The new one is copied into the user folder there, nothing else changes.

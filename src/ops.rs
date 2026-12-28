@@ -18,8 +18,23 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod data;
+mod files;
+pub use data::{db_query, db_schema, is_readonly_sql};
+pub use files::*;
+
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
+    Ok(run_both(dir, bin, args, &[])?.0)
+}
+/// Both streams of a command that went well.
+fn run_both(
+    dir: &Path,
+    bin: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(String, String), String> {
     let mut cmd = Command::new(bin);
+    cmd.envs(env.iter().copied());
     system::background(&mut cmd)
         .current_dir(dir)
         .args(args)
@@ -37,7 +52,8 @@ fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
             err
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Ok((text(&out.stdout), text(&out.stderr)))
 }
 
 // --- #7 GitHub Actions CI ---
@@ -232,7 +248,7 @@ pub fn list_services(dir: &Path) -> Vec<ServiceItem> {
     #[cfg(target_os = "linux")]
     let port_out = run_cmd(dir, "ss", &["-tlnp"]);
     #[cfg(windows)]
-    let port_out = run_cmd(dir, "netstat", &["-ano", "-p", "TCP"]);
+    let port_out = run_cmd(dir, "netstat", &["-ano", "-p", "TCP"]).map(|out| waiting(&out));
     if let Ok(out) = port_out {
         let mut seen = Vec::new();
         for line in out.lines().skip(1).take(60) {
@@ -250,6 +266,19 @@ pub fn list_services(dir: &Path) -> Vec<ServiceItem> {
         }
     }
     items
+}
+
+/// `netstat` translates its states, so the ports that wait are known by the other side: they
+/// have none.
+#[cfg(any(windows, test))]
+fn waiting(all: &str) -> String {
+    let none = |line: &&str| {
+        let other = line.split_whitespace().nth(2).unwrap_or_default();
+        matches!(other, "0.0.0.0:0" | "[::]:0")
+    };
+    let mut rows = vec!["TCP"];
+    rows.extend(all.lines().filter(none));
+    rows.join("\n")
 }
 
 fn parse_listening_line(line: &str) -> Option<(String, u16)> {
@@ -270,28 +299,32 @@ fn parse_listening_line(line: &str) -> Option<(String, u16)> {
     None
 }
 
+/// A name that Docker gives. One that begins with `-` would be an option.
+fn names_container(name: &str) -> bool {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(fits)
+}
 pub fn docker_action(dir: &Path, name: &str, action: &str) -> Result<String, String> {
-    if !matches!(action, "start" | "stop" | "restart")
-        || name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if !matches!(action, "start" | "stop" | "restart") || !names_container(name) {
         return Err("Geçersiz konteyner adı veya işlem.".into());
     }
     run_cmd(dir, "docker", &[action, name])
 }
 
 pub fn docker_logs(dir: &Path, name: &str) -> Result<String, String> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if !names_container(name) {
         return Err("Geçersiz konteyner adı.".into());
     }
-    let out = run_cmd(dir, "docker", &["logs", "--tail", "80", name])?;
-    Ok(tail_chars(&out, 6000))
+    // A program writes its errors to the other stream, which Docker hands on as it is.
+    let (out, err) = run_both(dir, "docker", &["logs", "--tail", "80", name], &[])?;
+    let half = if err.trim().is_empty() { 6000 } else { 3000 };
+    let (out, err) = (tail_chars(&out, half), tail_chars(&err, half));
+    let gap = if out.is_empty() || out.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    Ok(format!("{out}{gap}{err}"))
 }
 
 pub fn encode_services(items: &[ServiceItem]) -> String {
@@ -397,7 +430,9 @@ pub fn parse_hunks(diff: &str) -> Vec<DiffHunk> {
         cur_hunk.clear();
     };
 
-    for line in diff.lines() {
+    // A line keeps its CR: without it the block would not fit the file any more. An empty one
+    // is an empty line of the file, for whoever has told Git to write it without a blank.
+    for line in diff.strip_suffix('\n').unwrap_or(diff).split('\n') {
         if line.starts_with("diff --git ") {
             flush(&mut out, &cur_file, &file_header, &cur_head, &mut cur_hunk);
             file_header.clear();
@@ -533,73 +568,6 @@ pub fn scan_log_errors(dir: &Path, source: &str) -> Result<String, String> {
 
 // --- #16 Strictly Read-Only DB Schema & Query Inspector ---
 
-pub fn is_readonly_sql(sql: &str) -> bool {
-    let cleaned = sql.trim();
-    if cleaned.is_empty() || cleaned.contains(';') && cleaned.trim_end_matches(';').contains(';') {
-        return false;
-    }
-    let first = cleaned
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(
-        first.as_str(),
-        "SELECT" | "EXPLAIN" | "PRAGMA" | "SHOW" | "WITH"
-    ) {
-        return false;
-    }
-    let upper = cleaned.to_ascii_uppercase();
-    for forbidden in [
-        "INSERT ",
-        "UPDATE ",
-        "DELETE ",
-        "DROP ",
-        "ALTER ",
-        "CREATE ",
-        "TRUNCATE ",
-        "REPLACE ",
-        "ATTACH ",
-        "DETACH ",
-        "VACUUM",
-        "GRANT ",
-        "REVOKE ",
-    ] {
-        if upper.contains(forbidden) {
-            return false;
-        }
-    }
-    true
-}
-
-pub fn db_schema(dir: &Path, target: &str) -> Result<String, String> {
-    let target = target.trim();
-    if target.starts_with("postgres://") || target.starts_with("postgresql://") {
-        return run_cmd(dir, "psql", &[target, "-c", "\\dt+"]).map(|s| tail_chars(&s, 8000));
-    }
-    let path = resolve_db_file(dir, target)?;
-    let p_str = path.to_string_lossy().into_owned();
-    run_cmd(dir, "sqlite3", &[&p_str, ".schema"]).map(|s| tail_chars(&s, 8000))
-}
-
-pub fn db_query(dir: &Path, target: &str, sql: &str) -> Result<String, String> {
-    if !is_readonly_sql(sql) {
-        return Err("Yalnızca tek satırlık salt-okunur SELECT / EXPLAIN / PRAGMA / SHOW sorgularına izin verilir.".into());
-    }
-    let target = target.trim();
-    if target.starts_with("postgres://") || target.starts_with("postgresql://") {
-        return run_cmd(dir, "psql", &[target, "-c", sql]).map(|s| tail_chars(&s, 8000));
-    }
-    let path = resolve_db_file(dir, target)?;
-    let p_str = path.to_string_lossy().into_owned();
-    run_cmd(
-        dir,
-        "sqlite3",
-        &["-readonly", "-header", "-column", &p_str, sql],
-    )
-    .map(|s| tail_chars(&s, 8000))
-}
-
 fn resolve_db_file(dir: &Path, target: &str) -> Result<PathBuf, String> {
     let canon_root = dir
         .canonicalize()
@@ -631,127 +599,6 @@ fn resolve_db_file(dir: &Path, target: &str) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-// --- #10 Safe Project File Browser & Read/Write (SSH Parity) ---
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FsEntry {
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-}
-
-pub fn fs_list(dir: &Path, subdir: &str) -> Result<Vec<FsEntry>, String> {
-    let canon_root = dir
-        .canonicalize()
-        .map_err(|_| "Proje klasörü bulunamadı.")?;
-    let target = if subdir.trim().is_empty() {
-        canon_root.clone()
-    } else {
-        canon_root
-            .join(subdir.trim().trim_start_matches('/'))
-            .canonicalize()
-            .map_err(|_| "Klasör bulunamadı.")?
-    };
-    if !target.starts_with(&canon_root) || !target.is_dir() {
-        return Err("Klasör proje sınırları dışında.".into());
-    }
-    let mut out = Vec::new();
-    let entries = fs::read_dir(&target).map_err(|e| e.to_string())?;
-    for entry in entries.flatten().take(300) {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" || name == "node_modules" || name == "target" {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_symlink() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&canon_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        out.push(FsEntry {
-            path: rel,
-            is_dir: meta.is_dir(),
-            size: if meta.is_dir() { 0 } else { meta.len() },
-        });
-    }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
-    Ok(out)
-}
-
-pub fn fs_read(dir: &Path, rel: &str) -> Result<String, String> {
-    let canon_root = dir
-        .canonicalize()
-        .map_err(|_| "Proje klasörü bulunamadı.")?;
-    let full = canon_root
-        .join(rel.trim().trim_start_matches('/'))
-        .canonicalize()
-        .map_err(|_| "Dosya bulunamadı.")?;
-    if !full.starts_with(&canon_root) || !full.is_file() {
-        return Err("Dosya proje klasörü dışında.".into());
-    }
-    let meta = fs::metadata(&full).map_err(|e| e.to_string())?;
-    if meta.len() > 256 * 1024 {
-        return Err("Dosya burada göstermek için çok büyük (256 KB sınırı).".into());
-    }
-    let bytes = fs::read(&full).map_err(|e| e.to_string())?;
-    String::from_utf8(bytes).map_err(|_| "Bu dosya metin dosyası değil.".into())
-}
-
-pub fn fs_write(dir: &Path, rel: &str, content: &str) -> Result<(), String> {
-    let rel_clean = rel.trim().trim_start_matches('/');
-    if rel_clean.is_empty() || rel_clean.contains("..") || content.len() > 256 * 1024 {
-        return Err("Geçersiz dosya yolu veya boyut.".into());
-    }
-    let canon_root = dir
-        .canonicalize()
-        .map_err(|_| "Proje klasörü bulunamadı.")?;
-    let full = canon_root.join(rel_clean);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err("Hedef yol proje klasörü dışında.".into());
-        }
-    }
-    system::atomic(&full, content.as_bytes()).map_err(|e| e.to_string())
-}
-
-pub fn encode_fs(items: &[FsEntry]) -> String {
-    let rows = items
-        .iter()
-        .map(|e| {
-            format!(
-                r#"{{"path":{},"is_dir":{},"size":{}}}"#,
-                quote(&e.path),
-                e.is_dir,
-                e.size
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(r#"{{"entries":[{rows}]}}"#)
-}
-
-pub fn decode_fs(v: &Value<'_>) -> Vec<FsEntry> {
-    v["entries"]
-        .items()
-        .iter()
-        .take(300)
-        .map(|x| FsEntry {
-            path: clean(x["path"].text()),
-            is_dir: x["is_dir"].yes(),
-            size: x["size"].number().unwrap_or(0),
-        })
-        .filter(|e| !e.path.is_empty())
-        .collect()
-}
-
 fn tail_chars(text: &str, max: usize) -> String {
     text.chars()
         .rev()
@@ -767,33 +614,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enforces_strict_readonly_sql_and_parses_hunks() {
-        assert!(is_readonly_sql("SELECT * FROM users LIMIT 10"));
-        assert!(is_readonly_sql("PRAGMA table_info(users)"));
-        assert!(!is_readonly_sql("DELETE FROM users"));
-        assert!(!is_readonly_sql("SELECT 1; DROP TABLE users"));
-        assert!(!is_readonly_sql(
-            "WITH x AS (DELETE FROM a) SELECT * FROM x"
-        ));
+    fn a_block_of_a_file_with_crlf_is_reverted() {
+        let r = crate::git::fixture::Repo::new();
+        r.git(&["config", "core.autocrlf", "false"]);
+        r.write("w.txt", "bir\r\niki\r\nüç\r\n");
+        r.commit("crlf");
+        r.write("w.txt", "bir\r\niki!\r\nüç\r\n");
+        let blocks = list_hunks(&r.dir).unwrap();
+        assert_eq!(blocks.len(), 1);
+        revert_hunk(&r.dir, &blocks[0].patch).unwrap();
+        assert_eq!(r.read("w.txt"), "bir\r\niki\r\nüç\r\n");
+    }
 
+    #[test]
+    fn only_ports_that_wait_are_listed_on_windows() {
+        let all = "\nEtkin Bağlantılar\n\n  Proto  Yerel Adres  Yabancı Adres  Durum  PID\n\
+                     TCP    0.0.0.0:3000    0.0.0.0:0    DİNLENİYOR    12\n\
+                     TCP    10.0.0.2:51000  1.1.1.1:443  KURULDU       13\n\
+                     TCP    [::]:8080       [::]:0       DİNLENİYOR    14\n";
+        let rows = waiting(all);
+        let ports: Vec<_> = rows
+            .lines()
+            .skip(1)
+            .filter_map(parse_listening_line)
+            .collect();
+        let ports: Vec<_> = ports.into_iter().map(|(_, port)| port).collect();
+        assert_eq!(ports, [3000, 8080]);
+    }
+
+    #[test]
+    fn hunks_of_a_patch_are_told_apart() {
         let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n@@ -10,2 +10,2 @@\n-x\n+y\n";
         let hunks = parse_hunks(diff);
         assert_eq!(hunks.len(), 2);
         assert_eq!(hunks[0].file, "src/a.rs");
         assert!(hunks[1].patch.contains("+y"));
-    }
-
-    #[test]
-    fn fs_browser_blocks_parent_escape() {
-        let root = std::env::temp_dir().join(format!("huddlemux-fs-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs_write(&root, "notes/a.txt", "merhaba").unwrap();
-        assert_eq!(fs_read(&root, "notes/a.txt").unwrap(), "merhaba");
-        assert!(fs_write(&root, "../escape.txt", "bad").is_err());
-        let list = fs_list(&root, "").unwrap();
-        assert_eq!(list.len(), 1);
-        assert!(list[0].is_dir);
-        let _ = fs::remove_dir_all(&root);
+        // Git can be told to write an empty line of the file as one without a blank.
+        let bare = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n x\n\n-y\n+z\n";
+        assert_eq!(parse_hunks(bare)[0].patch, bare);
+        assert!(parse_hunks("").is_empty());
     }
 }

@@ -154,7 +154,12 @@ impl App {
                 days(o.days),
                 o.at / 60,
                 o.at % 60,
-                if o.edits { "" } else { " · yalnızca okur" }
+                match crate::ssh::provider(&o.provider) {
+                    _ if o.edits => "",
+                    // Nothing tells what such an agent does without asking.
+                    Some(who) if who.profile().is_some() => " · izin istekleri reddedilir",
+                    _ => " · yalnızca okur",
+                }
             );
             let title = o.text.trim().lines().next().unwrap_or("");
             let words = column![

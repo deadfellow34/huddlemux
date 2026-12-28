@@ -422,7 +422,7 @@ const ORDERS: &[Order] = &[
     ),
     says(
         "shell",
-        "Gömülü terminal (PTY)",
+        "Proje terminali",
         |_| crate::suite::Act::Open(crate::suite::DialogKind::Terminal).into(),
         "term pty ansi kabuk shell",
     ),
@@ -538,7 +538,7 @@ const ORDERS: &[Order] = &[
         "bell",
         "Son yanıtı sesli oku (TTS)",
         |a| {
-            if a.extra.suite.pro.speaking {
+            if a.extra.suite.pro.speaks() {
                 crate::suite::Act::SpeakStop.into()
             } else if let Some(idx) = a.current().docs.iter().rposition(|d| !d.user) {
                 crate::suite::Act::SpeakMessage(idx).into()

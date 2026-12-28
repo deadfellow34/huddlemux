@@ -63,7 +63,13 @@ fn a_menu_opens_under_its_name_and_does_what_it_says() {
     let _ = a.update(Act::Run(Box::new(Msg::Do(Do::Settings))).into());
     assert!(!a.bar_open() && a.settings_open());
     let _ = a.update(Act::Open(0).into());
-    assert!(!a.bar_open(), "the settings stand in front")
+    assert!(!a.bar_open(), "the settings stand in front");
+    // A field that lets go of the caret does not leave the page as well.
+    let mild = Msg::Mild(Box::new(Msg::Shortcut(Box::new(Msg::Escape))));
+    let _ = a.update(mild);
+    assert!(a.settings_open());
+    let _ = a.update(Msg::Escape);
+    assert!(!a.settings_open());
 }
 #[test]
 fn the_way_back_knows_the_chats_that_were_open() {

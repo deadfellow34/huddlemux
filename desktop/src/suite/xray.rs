@@ -1,7 +1,7 @@
 //! Local budget inspection. Read file contents only on explicit excerpt requests.
 use super::{Act, App, Dialog, El, Ink, Look, Msg, Task, blocking, extra, glyph, press, small};
 use crate::{app::Tab, lang::pick, view::cut};
-use huddlemux_core::{model::clean, secrets};
+use huddlemux_core::{handoff, model::clean};
 use iced::widget::{column, row};
 use std::collections::{HashMap, HashSet};
 
@@ -356,7 +356,7 @@ impl State {
             .iter()
             .map(|p| (clean(&p.file.name()), !names.insert(&p.file.path), None))
             .collect();
-        let risks = secrets::scan(&message)
+        let risks = handoff::scan(&message)
             .into_iter()
             .map(|f| f.line)
             .take(10)
@@ -373,7 +373,7 @@ impl State {
             reading: t.along.reads(),
             rules: None,
             draft: Draft::capture(t),
-            preview: cut(&secrets::redact(&message), 1200),
+            preview: cut(&handoff::redact(&message), 1200),
             sources,
             ..Self::default()
         }
@@ -831,7 +831,8 @@ mod tests {
         let reduced = app.current().written().text;
         assert!(reduced.len() < message.len());
         assert_eq!(app.extra.suite.xray.bytes, reduced.len());
-        assert_eq!(app.extra.suite.xray.preview, secrets::redact(&reduced));
+        let shown = huddlemux_core::secrets::redact(&reduced);
+        assert_eq!(app.extra.suite.xray.preview, shown);
         let _ = app.xray_act(Action::Edit(2, Change::Lines(None, true)));
         assert_eq!(app.current().written().text.trim(), "error: no\nsonra");
         let _ = app.xray_act(Action::Edit(3, Change::Undo));

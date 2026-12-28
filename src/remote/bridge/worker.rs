@@ -5,13 +5,16 @@ use super::{
     delivery::{Ticket, Tracker},
     files,
     follow::Watched,
+    line::{self, Receiver, Refused},
     random_code, roots,
     story::{Kept, Steps},
 };
 use crate::{
+    agents::Roster,
+    between::{Beside, Between, LOOK, Limits},
     chat::{Chat, Message},
     connection::Connection,
-    engine::Engine,
+    engine::{Engine, crew_kept},
     failure::{Failure, Kind},
     fork,
     hud::Hud,
@@ -22,12 +25,11 @@ use crate::{
     refusal,
     stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink, Steering},
     subscription::summary_told,
-    takeover,
 };
 use std::{
     collections::VecDeque,
-    path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -36,6 +38,23 @@ pub(super) enum Action {
     Send(String, Vec<PathBuf>),
     Load,
     Configure(String, String),
+    /// Reads what the assistant has begun to say by itself.
+    Listen,
+}
+/// What the window at the other end can do.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Able {
+    /// It shows questions and plans, and sends more than yes or no.
+    pub asks: bool,
+    /// It listens to what an assistant says by itself.
+    pub hears: bool,
+}
+/// How the last message went out. What the assistant adds by itself goes the same way.
+#[derive(Clone, Copy, Default)]
+struct Way {
+    capacity: Option<u64>,
+    able: Able,
+    rights: Rights,
 }
 pub(super) struct Slot {
     pub chat: Chat,
@@ -47,18 +66,17 @@ pub(super) struct Slot {
     pub aide: Option<super::aide::Opened>,
     pub progress: Shared,
     pub detached: Option<Ticket>,
-    worker: Option<(mpsc::SyncSender<Job>, thread::JoinHandle<()>)>,
+    way: Way,
+    worker: Option<(line::Sender<Job>, thread::JoinHandle<()>)>,
 }
 pub(super) type Shared = Arc<Mutex<State>>;
 struct Job {
-    capacity: Option<u64>,
-    asks: bool,
+    way: Way,
     action: Action,
     chat: Chat,
     state: Shared,
     dir: PathBuf,
     project: String,
-    rights: Rights,
 }
 /// The mode and the plan that go with one message.
 pub(super) type Rights = (Mode, bool);
@@ -96,6 +114,8 @@ pub(super) struct State {
     direction: Option<(String, Vec<Picture>)>,
     /// Another mode that the user picked while the answer runs.
     picked: Option<Mode>,
+    /// Sub-agents that the user ends, by the names that only this computer knows.
+    ends: VecDeque<String>,
     /// The mode in force, as the assistant has told it. None inside: one without a name here.
     in_force: Option<Option<Mode>>,
     pub agents: Vec<crate::agents::Agent>,
@@ -103,6 +123,8 @@ pub(super) struct State {
     /// For a window that wants to see what is in a step.
     steps: Kept,
     idle_recoverable: bool,
+    /// What goes on beside the chat since the answer is there.
+    beside: Beside,
     active: bool,
     cancelled: bool,
     pub chat: Option<Chat>,
@@ -146,6 +168,7 @@ impl Slot {
             progress: Default::default(),
             worker: None,
             detached: None,
+            way: Way::default(),
         }
     }
     pub fn matches(&self, c: &Chat) -> bool {
@@ -154,6 +177,18 @@ impl Slot {
     pub fn active(&self) -> bool {
         self.detached.as_ref().is_some_and(|t| t.lock().is_err())
             || self.progress.lock().is_ok_and(|s| s.active)
+    }
+    /// What still works after the last answer. Nothing while another one is written.
+    pub(super) fn beside(&self) -> Beside {
+        self.progress.lock().map_or(Beside::Nothing, |s| s.beside)
+    }
+    /// The assistant is here, and a new one would end what still works for the chat.
+    pub(super) fn works(&self) -> bool {
+        self.worker.is_some() && self.beside() != Beside::Nothing
+    }
+    /// The window that sent the last message listens to what an assistant says by itself.
+    pub(super) fn hears(&self) -> bool {
+        self.way.able.hears
     }
     pub fn merge_limits(&self, report: &mut crate::allowance::Dashboard) {
         if let Ok(state) = self.progress.lock()
@@ -193,8 +228,42 @@ impl Slot {
         action: Action,
         root: &Root,
         capacity: Option<u64>,
-        asks: bool,
+        able: Able,
         rights: Rights,
+        ticket: Option<Ticket>,
+    ) -> Result<String, String> {
+        self.way = Way {
+            capacity,
+            able,
+            rights,
+        };
+        self.start(action, root, ticket)
+    }
+    /// The window has heard that the assistant says something by itself and wants to read it.
+    pub(super) fn listen(&mut self, root: &Root) -> Result<String, String> {
+        if self.beside() != Beside::Speaks {
+            return Err(STALE.into());
+        }
+        self.start(Action::Listen, root, None)
+    }
+    /// Ends one sub-agent, during an answer or after it. The rest goes on.
+    pub(super) fn end(&mut self, number: u64) -> Result<String, String> {
+        let mut s = self.progress.lock().map_err(|_| STALE)?;
+        let row = s.agents.iter().find(|a| a.number == number);
+        let row = row.filter(|a| a.status.live() && !a.id().is_empty());
+        let id = row.ok_or(STALE)?.id().to_owned();
+        if !(s.active || s.beside != Beside::Nothing) || s.ends.len() >= crate::agents::MAX {
+            return Err(STALE.into());
+        }
+        if !s.ends.contains(&id) {
+            s.ends.push_back(id)
+        }
+        Ok("{}".into())
+    }
+    fn start(
+        &mut self,
+        action: Action,
+        root: &Root,
         ticket: Option<Ticket>,
     ) -> Result<String, String> {
         self.detached = None;
@@ -204,27 +273,25 @@ impl Slot {
             ..State::default()
         }));
         let job = Job {
-            capacity,
-            asks,
+            way: self.way,
             action,
             chat: self.chat.clone(),
             state: state.clone(),
             dir: root.dir.clone(),
             project: root.id.clone(),
-            rights,
         };
         let launch = if let Some((tx, _)) = &self.worker {
-            match tx.try_send(job) {
+            match tx.hand(job) {
                 Ok(()) => None,
-                Err(mpsc::TrySendError::Disconnected(j)) => Some(j),
-                Err(mpsc::TrySendError::Full(_)) => return Err(STALE.into()),
+                Err(Refused::Shut(job)) => Some(job),
+                Err(Refused::Full) => return Err(STALE.into()),
             }
         } else {
             Some(job)
         };
         if let Some(job) = launch {
-            let (tx, rx) = mpsc::sync_channel(1);
-            tx.send(job).map_err(|_| BAD)?;
+            let (tx, rx) = line::line();
+            tx.hand(job).map_err(|_| BAD)?;
             let handle = thread::Builder::new()
                 .name("huddlemux-ssh".into())
                 .spawn(move || run(rx))
@@ -308,7 +375,8 @@ impl Slot {
         if self.detached.is_some() {
             return super::persistent::steer(self, v, &pictures, forwarded);
         }
-        let ticket = Ticket::reserve(root, &self.chat, self.revision, v)?;
+        let persistent = v["persistent"].yes();
+        let ticket = Ticket::reserve(root, &self.chat, self.revision, v, persistent)?;
         self.steer_tracked(text, pictures, serial, ticket, queued.then_some((root, v)))
     }
     fn steer_tracked(
@@ -391,6 +459,15 @@ impl Slot {
         {
             self.chat.id = Some(id.to_owned());
         }
+        // The chat lists read the log and show this session at once. A window has
+        // to know that it is its own chat. It takes the identity at the end.
+        let live_session = s
+            .session
+            .as_deref()
+            .filter(|id| s.active && self.chat.id.is_none() && crate::model::safe_id(id))
+            .map_or(String::new(), |id| {
+                format!(r#""live_session":{},"#, quote(id))
+            });
         let (steps, (until, next_row)) = seen.map_or(
             (String::new(), (usize::MAX, usize::MAX)),
             |(seen, steps)| s.steps.since(seen, steps),
@@ -461,10 +538,12 @@ impl Slot {
             String::new()
         } else {
             let refused = if s.refused { r#""refused":true,"# } else { "" };
-            s.mark.fields() + refused + &commands::field(&s.commands)
+            let beside = s.beside.word();
+            let beside = beside.map(|word| format!(r#""beside":"{word}","#));
+            s.mark.fields() + refused + &beside.unwrap_or_default() + &commands::field(&s.commands)
         };
         Ok(format!(
-            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{live_session}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
             reply.encode(),
             quote(self.chat.id.as_deref().unwrap_or("")),
             quote(s.failure.as_ref().map_or("", |f| f.code)),
@@ -493,7 +572,6 @@ struct Output {
     dir: PathBuf,
     hud: Hud,
     progress: Shared,
-    start: Instant,
     /// The client can show questions and plans, and send more than yes or no.
     asks: bool,
 }
@@ -536,6 +614,9 @@ impl Sink for Output {
     }
     fn take_mode(&mut self) -> Option<Mode> {
         self.progress.lock().ok()?.picked.take()
+    }
+    fn take_end(&mut self) -> Option<String> {
+        self.progress.lock().ok()?.ends.pop_front()
     }
     fn take_direction(&mut self) -> Option<String> {
         self.direction(false).map(|(text, _)| text)
@@ -710,162 +791,239 @@ impl Sink for Output {
 }
 /// What a client is told in words. Anything else is only for whoever sits here.
 fn known(notice: &str) -> bool {
-    refusal::lost(notice) || fork::told(notice) || summary_told(notice)
+    refusal::lost(notice) || fork::told(notice) || summary_told(notice) || crew_kept(notice)
 }
-fn rx_is_idle(rx: &mpsc::Receiver<Job>, next: &mut Option<Job>) -> bool {
-    match rx.recv_timeout(Duration::from_millis(200)) {
-        Ok(j) => {
-            *next = Some(j);
-            false
+/// What the chat keeps from one message to the next while its assistant stays.
+#[derive(Default)]
+struct Last {
+    model: String,
+    context: crate::indicators::Context,
+    limits: Vec<crate::allowance::Card>,
+    crew: Roster,
+}
+impl Last {
+    /// The sub-agents of the last answer that still work go on beside the next one. What the
+    /// assistant says by itself belongs to them, so there all of them stay.
+    fn give(self, sink: &mut Output, all: bool) {
+        sink.hud.limits = self.limits;
+        if sink.hud.model == self.model {
+            sink.hud.context = self.context.used;
+            sink.hud.capacity = self.context.capacity;
+            sink.hud.estimated = self.context.estimated;
+            sink.hud.measured = self.context.at;
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => true,
-        Err(_) => false,
+        let mut crew = self.crew;
+        if !all {
+            crew.move_on()
+        }
+        sink.hud.progress.agents = crew;
+        sink.agents()
+    }
+    fn of(hud: &Hud) -> Self {
+        Self {
+            model: hud.model.clone(),
+            context: hud.snapshot(),
+            limits: hud.limits.clone(),
+            crew: hud.progress.agents.clone(),
+        }
     }
 }
-/// The next message. None after a while without one. Until then the chat goes to whoever
-/// has a message for it.
-fn rest(rx: &mpsc::Receiver<Job>, engine: &mut Engine) -> Option<Job> {
-    let since = Instant::now();
-    loop {
-        match rx.recv_timeout(takeover::LOOK) {
-            Err(mpsc::RecvTimeoutError::Timeout) if since.elapsed().as_secs() < 300 => {
-                engine.hand_over(false);
-            }
-            next => return next.ok(),
-        }
-    }
-}
-fn run(rx: mpsc::Receiver<Job>) {
+fn assistant() -> Engine {
     let mut engine = Engine::default();
-    let mut next = None;
-    let mut previous = None;
-    while let Some(job) = next.take().or_else(|| rest(&rx, &mut engine)) {
+    engine.heeds = true;
+    engine
+}
+fn run(rx: Receiver<Job>) {
+    let mut next = rx.next();
+    while let Some(job) = next {
+        serve(job, &rx);
+        // Its assistant has ended by now, which takes a while.
+        next = rx.last()
+    }
+}
+/// The messages for one assistant, from the first one until it has rested for a while.
+fn serve(job: Job, rx: &Receiver<Job>) {
+    let mut engine = assistant();
+    let mut last: Option<Last> = None;
+    // Whoever holds the receipt of the last message says that something still works for it.
+    let mut receipt: Option<Tracker> = None;
+    let mut next = Some(job);
+    while let Some(job) = next.take() {
         let mut chat = job.chat;
-        (chat.mode, chat.plan) = job.rights;
+        (chat.mode, chat.plan) = job.way.rights;
         let mut sink = Output {
             dir: chat.cwd.clone(),
             hud: Hud::new(&chat, &Default::default()),
             progress: job.state.clone(),
-            start: Instant::now(),
-            asks: job.asks,
+            asks: job.way.able.asks,
         };
-        if let Some((model, ctx, limits)) = previous.take() {
-            let ctx: crate::indicators::Context = ctx;
-            sink.hud.limits = limits;
-            if sink.hud.model == model {
-                sink.hud.context = ctx.used;
-                sink.hud.capacity = ctx.capacity;
-                sink.hud.estimated = ctx.estimated;
-                sink.hud.measured = ctx.at;
-            }
+        let own = matches!(job.action, Action::Listen);
+        if let Some(last) = last.take() {
+            last.give(&mut sink, own)
         }
-        sink.hud.capacity = sink.hud.capacity.or(job.capacity);
-        let result = (|| {
-            if sink.cancelled()
-                || !roots()?
-                    .iter()
-                    .any(|r| r.id == job.project && r.dir == job.dir && r.valid())
-                || chat.cwd.canonicalize().ok() != Some(job.dir)
-            {
-                return Err(STALE.to_owned());
-            }
-            match job.action {
-                Action::Send(text, paths) => {
-                    let point = super::history::before(&chat.cwd);
-                    let result = files::send(&mut engine, &mut chat, (&text, &paths), &mut sink);
-                    if let Some(point) = point
-                        && let Err(why) = super::history::finish(&chat.cwd, point)
-                    {
-                        job.state.lock().expect("SSH result").notice = why;
-                    }
-                    result
-                }
-                Action::Load => {
-                    engine = Engine::default();
-                    engine.open(&mut chat, true, &mut sink)
-                }
-                Action::Configure(k, v) => engine.configure(&mut chat, &k, &v, &mut sink),
-            }
-        })();
+        match &mut receipt {
+            Some(receipt) if own => receipt.goes_on(),
+            _ => receipt = None,
+        }
+        sink.hud.capacity = sink.hud.capacity.or(job.way.capacity);
+        let result = if sink.cancelled() || !allowed(&job.project, &job.dir, &chat) {
+            Err(STALE.to_owned())
+        } else {
+            perform(&mut engine, &mut chat, job.action, &mut sink)
+        };
         sink.refresh();
-        previous = Some((
-            sink.hud.model.clone(),
-            sink.hud.snapshot(),
-            sink.hud.limits.clone(),
-        ));
-        let mut s = job.state.lock().expect("SSH result");
-        s.refused = result.as_ref().is_err_and(|why| *why == s.notice);
-        if s.failure.is_none() {
-            if s.cancelled {
-                s.failure = Some(Failure::of(Kind::Cancelled))
-            } else if let Err(e) = result {
-                s.locked = e.starts_with("Oturum kilitli");
-                let kind = if s.text.is_empty() {
-                    Kind::Unknown
-                } else {
-                    Kind::Interrupted
-                };
-                s.failure = Failure::told(&e).or(Some(Failure::of(kind)))
-            }
+        let recoverable = settle(chat, result, &engine, &mut sink, &mut receipt);
+        let rest = job.way.able.hears.then_some(REST);
+        let rest = Between::new(rest.unwrap_or(REST.deaf()));
+        next = between(rx, &mut engine, rest, &mut sink, &mut receipt, recoverable);
+        last = Some(Last::of(&sink.hud));
+    }
+}
+/// The project is still one that the user has opened to other computers.
+fn allowed(project: &str, dir: &Path, chat: &Chat) -> bool {
+    let known = |r: &Root| r.id == project && r.dir == dir && r.valid();
+    roots().is_ok_and(|all| all.iter().any(known))
+        && chat.cwd.canonicalize().is_ok_and(|cwd| cwd == dir)
+}
+fn perform(
+    engine: &mut Engine,
+    chat: &mut Chat,
+    action: Action,
+    sink: &mut Output,
+) -> Result<(), String> {
+    // The files as they were, to go back to.
+    let point = matches!(action, Action::Send(..) | Action::Listen)
+        .then(|| super::history::before(&chat.cwd))
+        .flatten();
+    let result = match action {
+        Action::Send(text, paths) => files::send(engine, chat, (&text, &paths), sink),
+        Action::Listen => engine.listen(chat, sink),
+        Action::Load => {
+            *engine = assistant();
+            engine.open(chat, true, sink)
         }
-        if let Some(acp) = &engine.local {
-            s.settings = acp.settings.clone()
-        }
-        chat.restrain();
-        if let Some(receipt) = s.direction_delivery.take() {
-            receipt.finish("interrupted", "unknown", chat.id.as_deref());
-        }
-        // Publish the main result immediately, but keep the ticket lock while agents run.
-        let watching = s.delivery.take();
-        if let Some(receipt) = &watching {
-            let (outcome, delivery) = if s.cancelled {
-                ("cancelled", "unknown")
-            } else if s.failure.is_some() {
-                ("failed", "unknown")
+        Action::Configure(k, v) => engine.configure(chat, &k, &v, sink),
+    };
+    if let Some(point) = point
+        && let Err(why) = super::history::finish(&chat.cwd, point)
+    {
+        sink.progress.lock().expect("SSH result").notice = why
+    }
+    result
+}
+/// Publishes the answer at once, whatever still works for the chat. Gives whether another
+/// process could go on with the chat.
+fn settle(
+    mut chat: Chat,
+    result: Result<(), String>,
+    engine: &Engine,
+    sink: &mut Output,
+    held: &mut Option<Tracker>,
+) -> bool {
+    let mut s = sink.progress.lock().expect("SSH result");
+    s.refused = result.as_ref().is_err_and(|why| *why == s.notice);
+    if s.failure.is_none() {
+        if s.cancelled {
+            s.failure = Some(Failure::of(Kind::Cancelled))
+        } else if let Err(e) = result {
+            s.locked = e.starts_with("Oturum kilitli");
+            let kind = if s.text.is_empty() {
+                Kind::Unknown
             } else {
-                ("done", "accepted")
+                Kind::Interrupted
             };
-            receipt.finish(
-                outcome,
-                delivery,
-                chat.id.as_deref().or(s.session.as_deref()),
-            );
+            s.failure = Failure::told(&e).or(Some(Failure::of(kind)))
         }
-        s.idle_recoverable = chat.id.is_some()
-            && (chat.connection.subscription()
-                || chat.remote.is_some()
-                    && engine
-                        .local
-                        .as_ref()
-                        .is_some_and(|c| c.can_resume_after_idle()))
-            && !engine.attends()
-            && engine.can_release()
-            && !sink.hud.progress.agents.running();
-        s.chat = Some(chat);
-        s.active = false;
-        s.permits.clear();
-        drop(s);
-        while sink.hud.progress.agents.running() {
-            if !rx_is_idle(&rx, &mut next) {
-                break;
-            }
-            if sink.cancelled()
-                || !watching
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.persistent())
-                    && sink.start.elapsed() > Duration::from_secs(300)
-            {
-                sink.hud.progress.agents.disconnected();
-                sink.agents();
-                break;
-            }
-            engine.hand_over(true);
-            if engine.idle(&mut sink.hud) {
-                sink.agents()
-            }
+    }
+    if let Some(acp) = &engine.local {
+        s.settings = acp.settings.clone()
+    }
+    chat.restrain();
+    if let Some(receipt) = s.direction_delivery.take() {
+        receipt.finish("interrupted", "unknown", chat.id.as_deref());
+    }
+    let own = s.delivery.is_none();
+    if let Some(receipt) = s.delivery.take() {
+        *held = Some(receipt)
+    }
+    if let Some(receipt) = held {
+        let (outcome, delivery) = if own {
+            // The message itself was answered before.
+            ("done", "accepted")
+        } else if s.cancelled {
+            ("cancelled", "unknown")
+        } else if s.failure.is_some() {
+            ("failed", "unknown")
+        } else {
+            ("done", "accepted")
+        };
+        receipt.finish(
+            outcome,
+            delivery,
+            chat.id.as_deref().or(s.session.as_deref()),
+        );
+    }
+    let acp = |c: &crate::acp::Client| c.can_resume_after_idle();
+    let recoverable = chat.id.is_some()
+        && (chat.connection.subscription()
+            || chat.remote.is_some() && engine.local.as_ref().is_some_and(acp));
+    let works = engine.works(&sink.hud.progress.agents);
+    s.idle_recoverable = recoverable && !works && engine.can_release();
+    s.beside = if works {
+        Beside::Works
+    } else {
+        Beside::Nothing
+    };
+    s.chat = Some(chat);
+    s.active = false;
+    s.permits.clear();
+    recoverable
+}
+/// Waits for the next message. None when nobody will send one any more, or when the chat has
+/// rested for a while. What the last answer left running goes on meanwhile, for as long as it
+/// takes: it would end with the assistant.
+fn between(
+    rx: &Receiver<Job>,
+    engine: &mut Engine,
+    mut rest: Between,
+    sink: &mut Output,
+    held: &mut Option<Tracker>,
+    recoverable: bool,
+) -> Option<Job> {
+    loop {
+        if let Some(next) = rx.within(LOOK) {
+            return next;
+        }
+        let crew = &mut sink.hud.progress.agents;
+        if engine.works(crew) && sink.progress.lock().is_ok_and(|s| s.cancelled) {
+            // Stopped just when the answer was there.
+            engine.stop(crew);
+            sink.agents()
+        }
+        while let Some(id) = sink.take_end() {
+            // An assistant that is gone is noticed by the look.
+            let _ = engine.end(&id, &sink.hud.progress.agents);
+        }
+        engine.hand_over(sink.hud.progress.agents.running());
+        if rest.look(engine, &mut sink.hud) {
+            sink.agents()
+        }
+        if let Ok(mut s) = sink.progress.lock() {
+            s.beside = rest.beside;
+            s.idle_recoverable =
+                recoverable && rest.beside == Beside::Nothing && engine.can_release();
+        }
+        if rest.beside == Beside::Nothing {
+            *held = None
+        }
+        if rest.over() {
+            // One that came in this moment was taken for good by whoever sent it.
+            return rx.within(Duration::ZERO).flatten();
         }
     }
 }
+/// How long the assistant of a chat stays when nothing works for it any more.
+const REST: Limits = Limits::resting(300);
 
 #[cfg(test)]
 mod permits;
@@ -886,7 +1044,6 @@ mod tests {
             dir: chat.cwd.clone(),
             hud: Hud::new(&chat, &Default::default()),
             progress: Shared::default(),
-            start: Instant::now(),
             asks: true,
         }
     }
@@ -913,7 +1070,12 @@ mod tests {
         let text = slot.poll(0, None).unwrap();
         let data = crate::json::parse(text.as_bytes()).unwrap();
         assert_eq!(data["session"].text(), "");
+        assert_eq!(data["live_session"].text(), "first-session");
         assert!(slot.chat.id.is_none());
+        out.event(Event::Session("--help".into()));
+        let text = slot.poll(0, None).unwrap();
+        let data = crate::json::parse(text.as_bytes()).unwrap();
+        assert!(!data["live_session"].exists());
     }
 
     #[test]
@@ -996,6 +1158,7 @@ mod tests {
             provider: "codex".into(),
             revision: 1,
             session: "s1".into(),
+            own: false,
         };
         let shot = path.join("shot");
         std::fs::write(&shot, b"GIF89a").unwrap();

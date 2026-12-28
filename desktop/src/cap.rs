@@ -94,7 +94,11 @@ impl App {
     pub(crate) fn spent_today(&self) -> f64 {
         let today = time::day(time::now());
         let far = self.capped.far.values().filter(|far| far.day == today);
-        self.library.today + far.map(|far| far.cost).sum::<f64>()
+        let here = match self.library.day == today {
+            true => self.library.today,
+            false => 0.,
+        };
+        here + far.map(|far| far.cost).sum::<f64>()
     }
     fn ask_far(&mut self) -> Task<Msg> {
         let spaces = self.far_spaces(|t| t.busy || t.runs_there());
@@ -135,10 +139,9 @@ impl App {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return Task::none();
         };
-        let open = std::mem::replace(&mut self.active, i);
-        let behind = std::mem::replace(&mut self.behind, i != open);
-        let task = self.update(Msg::Cancel);
-        (self.active, self.behind) = (open, behind);
+        let behind = std::mem::replace(&mut self.behind, i != self.active);
+        let task = self.stop_there(i);
+        self.behind = behind;
         task
     }
     /// After every message.
@@ -188,10 +191,10 @@ impl App {
         let far =
             |t: &&Tab| cap.stop && t.busy && t.ssh.is_some() && (day || chats.contains(&t.id));
         let far: Vec<_> = self.tabs.iter().filter(far).map(|t| t.id).collect();
-        stopped |= !far.is_empty();
-        let far = far.into_iter().map(|id| self.stop_behind(id));
-        let far: Vec<_> = far.collect();
-        let far = Task::batch(far);
+        let tasks: Vec<_> = far.iter().map(|id| self.stop_behind(*id)).collect();
+        // Only what has really been told to stop is said to have stopped.
+        stopped |= self.tabs.iter().any(|t| far.contains(&t.id) && t.cancelled);
+        let far = Task::batch(tasks);
         let what = match day {
             true => format!("Bugünkü harcama {} $ sınırını geçti.", cap.day),
             false => {
@@ -243,7 +246,7 @@ impl App {
             )),
             Some(setting(
                 "Bir gün için",
-                "Bu bilgisayardaki bütün sohbetlerin bugünkü toplamı. SSH sohbetleri sayılmaz.",
+                "Bu bilgisayardaki ve bağlı SSH projelerindeki sohbetlerin bugünkü toplamı. Fiyatı bilinmeyen modeller sayılmaz.",
                 choose(cap.day, |cap, day| Cap { day, ..cap }),
                 c,
             )),

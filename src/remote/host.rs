@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 pub fn random_code() -> Result<String, String> {
     let mut raw = [0u8; 12];
@@ -182,6 +182,8 @@ impl Host {
             patience: PATIENCE,
         });
         let end = Instant::now() + life;
+        // `Instant` stands still while a Mac or a Linux computer sleeps. The clock on the wall does not.
+        let wall = SystemTime::now().checked_add(life);
         if let Some(web) = &service.web {
             web.deadline(end);
         }
@@ -189,7 +191,9 @@ impl Host {
             .name("huddlemux-serve".into())
             .spawn(move || {
                 let mut last_check = Instant::now();
-                while !service.stop.load(Ordering::Acquire) && Instant::now() < end && proxy.alive()
+                while !service.stop.load(Ordering::Acquire)
+                    && !over(end, wall, Instant::now(), SystemTime::now())
+                    && proxy.alive()
                 {
                     if let Some(plan) = &plan
                         && last_check.elapsed() > Duration::from_secs(60)
@@ -603,10 +607,25 @@ impl Service {
     }
 }
 
+/// Whether the time of a share is up, by either clock.
+fn over(end: Instant, wall: Option<SystemTime>, now: Instant, there: SystemTime) -> bool {
+    now >= end || wall.is_some_and(|wall| there >= wall)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    #[test]
+    fn a_share_ends_on_time_although_the_computer_slept() {
+        let (now, there) = (Instant::now(), SystemTime::now());
+        let hour = Duration::from_secs(3600);
+        let (end, wall) = (now + hour * 2, Some(there + hour * 2));
+        assert!(!over(end, wall, now + hour, there + hour));
+        assert!(over(end, wall, now + hour, there + hour * 9));
+        assert!(over(end, wall, now + hour * 2, there));
+    }
 
     const LONG: usize = 3 * 1024 * 1024;
     /// Answers like the desktop app: a long page, a stream with long news, one

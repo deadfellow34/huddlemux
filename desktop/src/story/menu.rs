@@ -75,7 +75,7 @@ impl App {
         }
         if d.answered() {
             rows = rows.push(entry("copy", "Kopyala", Msg::Copy(i), false, c));
-            if self.extra.suite.pro.speaking {
+            if self.extra.suite.pro.speaks() {
                 rows = rows.push(entry(
                     "stop",
                     "Sesli okumayı durdur",

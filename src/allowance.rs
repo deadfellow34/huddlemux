@@ -646,6 +646,8 @@ pub struct Dashboard {
     pub unpriced: Vec<String>,
     /// Where it went: by project, by model and by chat, the dearest first.
     pub parts: [Vec<Part>; 3],
+    /// How many chats there were. `parts` does not name them all.
+    pub chats: usize,
 }
 /// One project, model or chat in a report.
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -734,6 +736,10 @@ fn parts(report: &crate::index::Report<'_>) -> [Vec<Part>; 3] {
     [projects.into_values().collect(), models.collect(), chats].map(dearest)
 }
 impl Dashboard {
+    /// Hosts up to 0.23.1 do not tell the number.
+    pub fn worked(&self) -> usize {
+        self.chats.max(self.parts[2].len())
+    }
     pub fn read(index: &Index, filter: &crate::index::Filter, days: u32) -> Self {
         let at = time::now();
         let report = index.snapshot(filter, days, at);
@@ -769,6 +775,10 @@ impl Dashboard {
                 .map(|((_, m), _)| public(m))
                 .collect(),
             parts: parts(&report),
+            chats: {
+                let all = report.sessions.iter();
+                all.filter(|s| s.period.tokens.total > 0).count()
+            },
         }
     }
     pub fn merge(&mut self, cards: &[Card]) {
@@ -819,8 +829,8 @@ impl Dashboard {
         });
         let parts = parts.collect::<Vec<_>>().join(",");
         format!(
-            r#"{{"cards":[{cards}],"at":{},"daily":[{daily}],"split":[{split}],"models":[{models}],"cost":{},"unpriced":[{unpriced}],"parts":[{parts}]}}"#,
-            self.at, self.cost
+            r#"{{"cards":[{cards}],"at":{},"daily":[{daily}],"split":[{split}],"models":[{models}],"cost":{},"unpriced":[{unpriced}],"parts":[{parts}],"chats":{}}}"#,
+            self.at, self.cost, self.chats
         )
     }
     pub fn decode(data: &[u8]) -> Option<Self> {
@@ -828,6 +838,7 @@ impl Dashboard {
         let mut out = Self {
             at: v["at"].number()?,
             cost: v["cost"].number()?,
+            chats: v["chats"].number().unwrap_or(0),
             ..Default::default()
         };
         out.cards = v["cards"]
@@ -1026,8 +1037,11 @@ mod tests {
         let report = Dashboard {
             at: 90,
             cards: c,
+            chats: 57,
             ..Default::default()
         };
+        let told = Dashboard::decode(report.encode().as_bytes()).unwrap();
+        assert_eq!((told.worked(), told.parts[2].len()), (57, 0));
         assert_eq!(
             Dashboard::decode(report.encode().as_bytes()).unwrap().cards[0].windows[0].remaining,
             Some(13.)

@@ -33,13 +33,13 @@ fn a_program_is_asked_once_for_what_only_changes_with_it() {
 }
 #[test]
 fn an_answer_counts_although_another_process_holds_its_pipe() {
-    let (dir, spec) = program("held", "echo tam; echo uyarı >&2; sleep 3 & exit 0");
+    let (dir, spec) = program("held", "echo tam; echo uyarı >&2; sleep 30 & exit 0");
     let start = Instant::now();
     let all = run_probe(&spec, &dir, &["x"], false).unwrap();
     let only = run_probe(&spec, &dir, &["x"], true).unwrap();
     fs::remove_dir_all(dir).unwrap();
     assert_eq!((all.trim(), only.trim()), ("tam uyarı", "tam"));
-    assert!(start.elapsed() < Duration::from_secs(3))
+    assert!(start.elapsed() < Duration::from_secs(20))
 }
 
 fn client(name: &str, script: &str) -> (PathBuf, Client) {
@@ -70,13 +70,14 @@ fn client(name: &str, script: &str) -> (PathBuf, Client) {
         version: String::new(),
         next: 0,
         tools: HashMap::new(),
+        order: Default::default(),
         live: Default::default(),
         pending: HashMap::new(),
         seen: HashSet::new(),
         pieces: Default::default(),
         usage: None,
         base_stats: None,
-        turn_log_offset: 0,
+        ledger: Default::default(),
         last_peek: None,
         steered: None,
         closed: false,
@@ -86,6 +87,39 @@ fn client(name: &str, script: &str) -> (PathBuf, Client) {
     };
     (dir, client)
 }
+#[test]
+fn a_long_turn_shows_its_last_steps_and_the_true_lines() {
+    let (dir, mut agent) = client("many-steps", "read end");
+    let mut out = crate::subscription::window::Window::new();
+    let mut step = |agent: &mut Client, n: usize, rest: &str| {
+        let v = format!(r#"{{"toolCallId":"t{n}","title":"Adım {n}"{rest}}}"#);
+        agent.tool(&json::parse(v.as_bytes()).unwrap(), &mut out)
+    };
+    step(&mut agent, 0, "");
+    for n in 1..300 {
+        step(&mut agent, n, r#","status":"completed""#)
+    }
+    assert!(agent.tools.len() <= STEPS && agent.order.len() == agent.tools.len());
+    assert!(agent.tools.contains_key("t0"), "it still runs");
+    assert!(agent.tools.contains_key("t299"));
+
+    let lines: String = (1..=50).map(|n| format!("satır {n};\n")).collect();
+    fs::write(dir.join("a.rs"), &lines).unwrap();
+    let edit =
+        r#","content":[{"type":"diff","path":"a.rs","oldText":"satır 40;\n","newText":"kırk;\n"}]"#;
+    step(&mut agent, 300, edit);
+    assert!(agent.tools["t300"].patch.contains("@@ -40,1 +40,1 @@"));
+    // The same after it was written, and a passage that stands there twice.
+    fs::write(dir.join("a.rs"), lines.replace("satır 40;", "kırk;")).unwrap();
+    step(&mut agent, 301, edit);
+    assert!(agent.tools["t301"].patch.contains("@@ -40,1 +40,1 @@"));
+    fs::write(dir.join("a.rs"), lines.clone() + &lines).unwrap();
+    step(&mut agent, 302, edit);
+    assert!(agent.tools["t302"].patch.contains("@@ -1,1 +1,1 @@"));
+    drop(agent);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn idle_release_needs_a_way_back_and_no_unsent_instructions() {
     let (dir, mut agent) = client("idle-release", "read end");

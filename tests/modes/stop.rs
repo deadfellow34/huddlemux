@@ -139,10 +139,10 @@ fn agents_and_commands_of_the_turn_are_stopped_with_it() {
         return;
     };
     stage.stopped();
+    // The user has ended it, so that is certain at once.
     let hud = stage.window.state();
-    assert!(hud.progress.agents.running());
-    assert!(stage.engine.idle(hud));
     assert_eq!(hud.progress.agents.rows[0].status.label(), "Durduruldu");
+    assert!(!stage.engine.idle(hud));
     stage.next();
     let mut stops: Vec<_> = stage.wire("turn/interrupt");
     stops.sort();

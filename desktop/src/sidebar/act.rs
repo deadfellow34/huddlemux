@@ -93,6 +93,9 @@ fn leaves(msg: &Msg) -> bool {
     )
 }
 
+const OUT_OF_REACH: &str =
+    "Bu işaret sohbetin bilgisayarında duruyor ve oraya bağlı değilsin. Önce yeniden bağlan.";
+
 impl App {
     pub(crate) fn act(&mut self, act: Act) -> Task<Msg> {
         match act {
@@ -133,6 +136,9 @@ impl App {
             Act::BringBack(key) => {
                 self.popup = None;
                 self.toast = None;
+                if self.marked_out_of_reach(&key) {
+                    return self.toast(Toast::error(OUT_OF_REACH));
+                }
                 self.notes.put_away(&key, None);
                 let there = self.mark_there(&key, "away", false);
                 self.arrange();
@@ -141,6 +147,9 @@ impl App {
             Act::Pin(key) => {
                 self.popup = None;
                 let on = !self.pinned(&key);
+                if !on && self.marked_out_of_reach(&key) {
+                    return self.toast(Toast::error(OUT_OF_REACH));
+                }
                 self.prefs.pinned.retain(|k| *k != key);
                 let there = self.mark_there(&key, "pin", on);
                 if on && !self.marks_there(&key) {
@@ -392,6 +401,7 @@ impl App {
     /// as soon as the assistant tells its identity.
     pub(crate) fn settle_names(&mut self) -> Task<Msg> {
         let mut changed = false;
+        let mut heirs = Vec::new();
         for t in self.tabs.iter_mut().filter(|t| t.named) {
             let key = match t.ssh.is_some() {
                 true => crate::ssh::list::tab_key(t),
@@ -401,16 +411,30 @@ impl App {
                 self.notes.rename(&key, &t.title);
                 if let Some(previous) = t.continuation.as_ref().and_then(|p| p.source.as_deref()) {
                     self.notes.link(&key, previous);
+                    heirs.push((key, previous.to_owned()));
                 }
                 t.named = false;
                 changed = true;
             }
         }
         if changed {
-            self.save_notes()
+            let labels = heirs.iter().map(|(to, from)| self.label_along(to, from));
+            let labels = Task::batch(labels.collect::<Vec<_>>());
+            Task::batch([labels, self.save_notes()])
         } else {
             Task::none()
         }
+    }
+    /// A chat that goes on with another assistant stays in its folder and keeps its colour.
+    fn label_along(&mut self, to: &str, from: &str) -> Task<Msg> {
+        let folder = self.chat_folder(from).unwrap_or_default().to_owned();
+        let tint = self.chat_tint(from);
+        let own = self.chat_folder(to).is_some() || self.chat_tint(to) != 0;
+        if own || folder.is_empty() && tint == 0 {
+            return Task::none();
+        }
+        self.notes.file(to, &folder, tint);
+        self.label_there(to, tint, &folder)
     }
     /// The task that keeps a half typed name before `msg` leads elsewhere.
     pub(crate) fn leave_name(&mut self, msg: &Msg) -> Task<Msg> {

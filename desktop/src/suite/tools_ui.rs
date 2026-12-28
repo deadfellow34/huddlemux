@@ -120,9 +120,15 @@ impl App {
             {
                 self.extra.suite.checkpoint_busy = false;
             }
+            Act::CpRestore(_) | Act::CpCapture if self.extra.suite.checkpoint_busy => {}
             Act::CpLabel(s) => self.extra.suite.checkpoint_label = s,
-            Act::CpAuto(on) => self.extra.suite.auto_checkpoint = on,
+            Act::CpAuto(on) => {
+                self.prefs.auto_checkpoint = on;
+                self.extra.suite.checkpoint_failed.clear();
+                return self.save();
+            }
             Act::CpRefresh => {
+                self.extra.suite.checkpoint_sure = None;
                 self.extra.suite.checkpoint_busy = true;
                 return self.suite_bridge(
                     json!({"op":"checkpoint","action":"list"}),
@@ -161,6 +167,30 @@ impl App {
                 );
             }
             Act::CpRestore(id) => {
+                let t = self.current();
+                let works = match &t.ssh {
+                    // Every chat of that project works on the same files.
+                    Some(far) => self.tabs.iter().any(|t| {
+                        let there = t.ssh.as_ref().is_some_and(|s| s.space == far.space);
+                        there && (t.busy || t.helpers() > 0)
+                    }),
+                    // A checkpoint is of the whole repository, whatever folder is open.
+                    None => {
+                        let dir = &t.chat.cwd;
+                        let top = huddlemux_core::git::top(dir);
+                        self.at_work(dir) || top.is_ok_and(|top| self.at_work(&top))
+                    }
+                };
+                if works {
+                    self.extra.suite.checkpoint_sure = None;
+                    let why = huddlemux_core::checkpoint::AT_WORK;
+                    return self.toast(Toast::error(why));
+                }
+                if self.extra.suite.checkpoint_sure.as_ref() != Some(&id) {
+                    self.extra.suite.checkpoint_sure = Some(id);
+                    return Task::none();
+                }
+                self.extra.suite.checkpoint_sure = None;
                 self.extra.suite.checkpoint_busy = true;
                 let id2 = id.clone();
                 return self.suite_bridge(
@@ -193,13 +223,22 @@ impl App {
             Act::CpRestored(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
                 self.extra.suite.checkpoints = list;
-                return self.toast(Toast::new("Anlık görüntü geri yüklendi."));
+                return self.toast(Toast::new(
+                    "Anlık görüntü geri yüklendi. Önceki hal listenin başında.",
+                ));
             }
             Act::CpSilentLoaded(_, Ok(list)) => {
                 self.extra.suite.checkpoints = list;
+                self.extra.suite.checkpoint_failed.clear();
                 return self.checkpoint_hook();
             }
-            Act::CpSilentLoaded(_, Err(_)) => {}
+            Act::CpSilentLoaded(_, Err(e)) => {
+                if self.extra.suite.checkpoint_failed != e {
+                    self.extra.suite.checkpoint_failed = e.clone();
+                    let title = "Otomatik anlık görüntü alınamadı.";
+                    return self.toast(Toast::error(format!("{title} {e}")));
+                }
+            }
             Act::CpLoaded(_, Err(e)) | Act::CpCaptured(_, Err(e)) | Act::CpRestored(_, Err(e)) => {
                 self.extra.suite.checkpoint_busy = false;
                 return self.toast(Toast::error(e));
@@ -213,6 +252,8 @@ impl App {
         let now = time::now();
         let rows = self.extra.suite.checkpoints.iter().map(|cp| {
             let when = time::ago(now.saturating_sub(cp.at));
+            let sure = self.extra.suite.checkpoint_sure.as_ref() == Some(&cp.id);
+            let press = Some(Act::CpRestore(cp.id.clone()).into());
             container(
                 row![
                     column![
@@ -228,9 +269,9 @@ impl App {
                     .spacing(2)
                     .width(Fill),
                     press_small(
-                        "Geri al",
-                        Look::Danger,
-                        Some(Act::CpRestore(cp.id.clone()).into())
+                        if sure { "Eminim, geri al" } else { "Geri al" },
+                        if sure { Look::Danger } else { Look::Outline },
+                        press.filter(|_| !self.extra.suite.checkpoint_busy)
                     )
                 ]
                 .spacing(8)
@@ -271,12 +312,16 @@ impl App {
                         "Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).",
                         c.muted
                     ),
+                    small(
+                        "Geri almadan önce şimdiki hal de kaydedilir. Sonradan eklenen dosyalar yerinde kalır.",
+                        c.muted
+                    ),
                     row![
                         small("Her mesajdan önce otomatik anlık görüntü al", c.fg),
                         space().width(Fill),
                         switch(
-                            self.extra.suite.auto_checkpoint,
-                            Act::CpAuto(!self.extra.suite.auto_checkpoint).into(),
+                            self.prefs.auto_checkpoint,
+                            Act::CpAuto(!self.prefs.auto_checkpoint).into(),
                             c
                         )
                     ]
@@ -299,10 +344,31 @@ impl App {
 
     // --- #10 Project Profile (`huddlemux.toml`) ---
     pub(super) fn profile_key(&self) -> String {
-        match &self.current().ssh {
-            Some(s) => format!("ssh:{}:{}", s.space, self.current().chat.cwd.display()),
-            None => self.current().chat.cwd.to_string_lossy().into_owned(),
+        Self::profile_key_of(self.current())
+    }
+    pub(super) fn profile_key_of(t: &super::Tab) -> String {
+        match &t.ssh {
+            Some(s) => format!("ssh:{}:{}", s.space, t.chat.cwd.display()),
+            None => t.chat.cwd.to_string_lossy().into_owned(),
         }
+    }
+    pub(super) fn read_profile(
+        &self,
+        t: &super::Tab,
+        done: impl Fn(Result<ProjectProfile, String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        self.suite_bridge_for(
+            t,
+            json!({"op":"profile","action":"read"}),
+            |v| {
+                let raw = v.to_string();
+                let p = huddlemux_core::json::parse(raw.as_bytes())
+                    .unwrap_or(huddlemux_core::json::Value::Null);
+                Ok(ProjectProfile::decode(&p))
+            },
+            |dir| Ok(ProjectProfile::load(&dir)),
+            done,
+        )
     }
 
     fn consent(&self, key: &str) -> Option<String> {
@@ -319,24 +385,17 @@ impl App {
             && let Some(p) = self.extra.suite.profiles.get(&key)
             && !p.on_checkpoint.trim().is_empty()
         {
-            return self.run_trusted_hook(p.on_checkpoint.trim().to_owned());
+            return self.run_trusted_hook(self.current(), p.on_checkpoint.trim().to_owned());
         }
         Task::none()
     }
     pub(super) fn profile_act(&mut self, act: Act) -> Task<Msg> {
         let key = self.profile_key();
         match act {
-            Act::ProfileLoad => self.suite_bridge(
-                json!({"op":"profile","action":"read"}),
-                |v| {
-                    let raw = v.to_string();
-                    let p = huddlemux_core::json::parse(raw.as_bytes())
-                        .unwrap_or(huddlemux_core::json::Value::Null);
-                    Ok(ProjectProfile::decode(&p))
-                },
-                |dir| Ok(ProjectProfile::load(&dir)),
-                move |res| Act::ProfileLoaded(key.clone(), res).into(),
-            ),
+            Act::ProfileLoad => self.read_profile(self.current(), move |res| {
+                Act::ProfileLoaded(key.clone(), res).into()
+            }),
+            Act::ProfileSeen(id, ok, key, profile) => self.profile_seen(id, ok, key, *profile),
             Act::ProfileInit => {
                 let assistant = self.current().chat.connection.provider().bin().to_owned();
                 let verify = self
@@ -573,8 +632,6 @@ impl App {
                 if name.is_empty() || target.is_empty() {
                     return self.toast(Toast::error("MCP adı ve komut/URL gerekli."));
                 }
-                self.extra.suite.mcp_name.clear();
-                self.extra.suite.mcp_target.clear();
                 let (n2, t2) = (name.clone(), target.clone());
                 return self.suite_bridge(
                     json!({"op":"mcp","action":"add","name":name,"target":target}),
@@ -616,8 +673,14 @@ impl App {
                 );
             }
             Act::McpLoaded(_, Ok(inv)) => {
-                self.extra.suite.mcp_busy = false;
-                self.extra.suite.mcp = inv;
+                let suite = &mut self.extra.suite;
+                suite.mcp_busy = false;
+                // What was typed is only gone once it stands in the list.
+                if inv.servers.iter().any(|s| s.name == suite.mcp_name.trim()) {
+                    suite.mcp_name.clear();
+                    suite.mcp_target.clear();
+                }
+                suite.mcp = inv;
             }
             Act::McpLoaded(_, Err(e)) => {
                 self.extra.suite.mcp_busy = false;
@@ -714,6 +777,10 @@ impl App {
                 body: column![
                     small(
                         "Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).",
+                        c.muted
+                    ),
+                    small(
+                        "Sunucular yalnızca sende ve Claude Code için kapanır. Açık sohbetlerde asistan yeniden başlayınca geçerli olur.",
                         c.muted
                     ),
                     add,

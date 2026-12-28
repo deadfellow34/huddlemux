@@ -636,3 +636,30 @@ fn slash_commands_accept_english_and_turkish_arguments() {
     let _ = a.slash("/model automatic");
     assert_eq!(a.current().chat.model, None);
 }
+
+#[test]
+fn a_remembered_yes_is_for_new_chats_of_this_computer_until_it_is_taken_back() {
+    let (mut a, _asked) = app(Connection::Claude);
+    let new = |a: &App, id: Option<&str>, space: Option<&str>| {
+        let mut chat = a.current().chat.clone();
+        (chat.id, chat.mode) = (id.map(Into::into), Mode::Ask);
+        let mut tab = Tab::new(99, chat, String::new());
+        tab.rights.mode = Mode::Ask;
+        tab.ssh = space.map(|space| crate::ssh::Target {
+            space: space.into(),
+            ..Default::default()
+        });
+        a.apply_bypass_policy(&mut tab);
+        tab.rights.mode
+    };
+    for policy in [1, 2] {
+        a.prefs.bypass_policy = policy;
+        let _ = a.mode_act(Act::Pick(Mode::Full));
+        let _ = a.mode_act(Act::Full(true));
+        assert_eq!(new(&a, None, None), Mode::Full);
+        assert_eq!(new(&a, Some("eski"), None), Mode::Ask);
+        assert_eq!(new(&a, None, Some("ofis#p1")), Mode::Ask);
+        let _ = a.mode_act(Act::Pick(Mode::Ask));
+        assert_eq!(new(&a, None, None), Mode::Ask, "{policy}");
+    }
+}

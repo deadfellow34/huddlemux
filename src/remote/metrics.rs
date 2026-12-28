@@ -158,6 +158,7 @@ impl Metrics {
                     read: st["read"].number().unwrap_or(0),
                     write: st["write"].number().unwrap_or(0),
                     total: st["total"].number().unwrap_or(0),
+                    hour: 0,
                 },
                 usd: st["usd"].number::<f64>().unwrap_or(0.),
                 unpriced: st["unpriced"].yes(),

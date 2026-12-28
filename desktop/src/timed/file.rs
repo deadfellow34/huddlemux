@@ -3,10 +3,9 @@
 use crate::{platform::keeps, shared};
 pub use huddlemux_core::timetable::{ALL_DAYS, minutes};
 use huddlemux_core::{
-    connection::Connection,
+    connection::{Connection, Profile},
     json::{self, quote},
-    system,
-    timetable::{self, moment},
+    system, timetable,
 };
 use std::path::Path;
 
@@ -32,7 +31,11 @@ pub struct Timed {
 }
 impl Timed {
     pub fn due(&self, now: i64) -> bool {
-        self.on && timetable::due(now, self.at, self.days, self.last)
+        self.slot(now).is_some()
+    }
+    /// The day whose message has to go out.
+    fn slot(&self, now: i64) -> Option<i64> {
+        timetable::due(now, self.at, self.days, self.last).filter(|_| self.on)
     }
     /// A time that has gone by today is meant for the next day.
     pub fn begin(&mut self, now: i64) {
@@ -62,6 +65,16 @@ fn encode(all: &[Timed]) -> String {
     let all: Vec<_> = all.iter().map(Timed::write).collect();
     format!(r#"{{"timed":[{}]}}"#, all.join(","))
 }
+/// The assistants that the form offers.
+pub(super) const WHOM: [Connection; 3] = [
+    Connection::Codex,
+    Connection::Claude,
+    Connection::LocalAcp(Profile::Antigravity),
+];
+/// An order is only for an assistant that costs nothing beyond its account.
+pub(super) fn sends(c: Connection) -> bool {
+    WHOM.contains(&c)
+}
 fn parse(data: &[u8]) -> Vec<Timed> {
     let Some(v) = json::parse(data) else {
         return Vec::new();
@@ -74,7 +87,7 @@ fn parse(data: &[u8]) -> Vec<Timed> {
             dir: v["dir"].text().into(),
             far: Some((v["far"].text().into(), v["computer"].text().into()))
                 .filter(|(space, _): &(String, String)| !space.is_empty()),
-            connection: known.find(|c| c.command() == name && c.subscription())?,
+            connection: known.find(|c| c.command() == name && sends(*c))?,
             text: v["text"].text().into(),
             at: v["at"].number().filter(|n| *n < 24 * 60)?,
             days: v["days"].number::<u8>()? & ALL_DAYS,
@@ -123,14 +136,12 @@ pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
         },
         Edit::Drop(id) => all.retain(|t| t.id != *id),
         Edit::Take(now, reach) => {
-            let today = moment(*now).0;
-            let due = all.iter_mut().filter(|t| t.due(*now) && reach.has(t));
-            return due
-                .map(|t| {
-                    t.last = today;
-                    t.clone()
-                })
-                .collect();
+            let due = all.iter_mut().filter(|t| reach.has(t));
+            let taken = due.filter_map(|t| {
+                t.last = t.slot(*now)?;
+                Some(t.clone())
+            });
+            return taken.collect();
         }
     }
     Vec::new()
@@ -227,6 +238,17 @@ mod tests {
         assert_eq!(take(false, "ben@ev:22#a"), 0);
         assert_eq!(take(false, "ben@ofis:22#a"), 1);
         assert_eq!((take(true, "ben@ofis:22#a"), take(true, "")), (1, 0));
+    }
+    #[test]
+    fn whoever_the_form_offers_is_still_there_after_a_restart() {
+        for connection in WHOM {
+            let order = Timed {
+                connection,
+                ..order("10:40")
+            };
+            let text = encode(std::slice::from_ref(&order));
+            assert_eq!(parse(text.as_bytes()), [order]);
+        }
     }
     #[test]
     fn two_windows_share_one_file() {

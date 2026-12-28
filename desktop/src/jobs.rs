@@ -164,10 +164,67 @@ impl App {
 }
 fn end(t: &Tab) -> End {
     let answer = crate::compare::answer(t).unwrap_or_default();
-    let (state, words) = match () {
+    let (state, words) = match failed(t) {
         _ if t.cancelled => ("stopped", answer),
-        _ if !t.error.is_empty() => ("failed", t.error.clone()),
-        _ => ("done", answer),
+        Some(why) => ("failed", why),
+        None => ("done", answer),
     };
     End { state, words }
+}
+/// Why the last turn of a chat has not brought what was asked for.
+pub(crate) fn failed(t: &Tab) -> Option<String> {
+    if !t.error.is_empty() {
+        return Some(t.error.clone());
+    }
+    let last = t.docs.iter().rev().find_map(|d| d.attempt.as_ref())?;
+    let why = last.failure.as_ref()?;
+    let own = last.refusal.clone();
+    Some(own.unwrap_or_else(|| why.message().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huddlemux_core::failure::Kind;
+
+    fn ended(how: impl Fn(&mut Tab)) -> End {
+        let mut a = App::new().0;
+        let t = a.tab();
+        t.turn = 1;
+        t.begin_turn(Message::from("dene"), Some(1), None);
+        t.add_doc(crate::app::Doc::new(false, "Yarım yanıt".into()));
+        how(t);
+        end(t)
+    }
+
+    #[test]
+    fn a_job_that_failed_is_not_said_to_be_done() {
+        let done = ended(|_| ());
+        assert_eq!((done.state, &*done.words), ("done", "Yarım yanıt"));
+        // The reason stands in the turn, and the chat itself has no error.
+        let broke = ended(|t| {
+            let a = t.docs.iter_mut().rev().find_map(|d| d.attempt.as_mut());
+            a.unwrap().failure = Some(huddlemux_core::failure::Failure::of(Kind::Quota));
+        });
+        assert_eq!(
+            (broke.state, &*broke.words),
+            ("failed", "Bu hesabın kotası doldu.")
+        );
+        let refused = ended(|t| {
+            let a = t
+                .docs
+                .iter_mut()
+                .rev()
+                .find_map(|d| d.attempt.as_mut())
+                .unwrap();
+            a.failure = Some(huddlemux_core::failure::Failure::of(Kind::Unknown));
+            a.refusal = Some("Mesajın gönderilmedi.".into());
+        });
+        assert_eq!(
+            (refused.state, &*refused.words),
+            ("failed", "Mesajın gönderilmedi.")
+        );
+        let stopped = ended(|t| t.cancelled = true);
+        assert_eq!(stopped.state, "stopped");
+    }
 }

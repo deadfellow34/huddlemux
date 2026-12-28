@@ -92,7 +92,13 @@ impl Tab {
         }
         let doc = self.docs.last()?;
         let turn = doc.attempt.as_ref()?;
-        if doc.user || turn.id != self.turn || turn.failure.is_some() || turn.started.is_none() {
+        // An SSH turn attached in progress has no observed start time.
+        // Keep historical documents silent once that turn is no longer live.
+        if doc.user
+            || turn.id != self.turn
+            || turn.failure.is_some()
+            || (!self.busy && turn.started.is_none())
+        {
             return None;
         }
         let (i, p) = doc.pieces.iter().enumerate().rev().find(|(_, p)| {
@@ -103,7 +109,16 @@ impl Tab {
         })?;
         let text = match p.kind {
             Kind::Remark => p.text.as_str(),
-            Kind::Answer if !self.busy => p.source(&doc.raw),
+            // Codex sends asynchronous questions as final-answer items while
+            // tools are still running. A completed item ends with a newline.
+            // Some SSH snapshots trim that newline but keep the choice list.
+            Kind::Answer => {
+                let answer = p.source(&doc.raw);
+                if self.busy && !answer.contains('\n') {
+                    return None;
+                }
+                answer
+            }
             _ => return None,
         };
         let key = (doc.key, i);

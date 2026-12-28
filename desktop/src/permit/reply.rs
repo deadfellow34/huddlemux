@@ -257,7 +257,7 @@ impl App {
         let key = (t.id, r.turn, r.key);
         Some(if t.reply.note.is_some() {
             Task::batch([self.permit_act(key, Act::Note(None)), focus()])
-        } else if t.reply.begun() {
+        } else if t.reply.begun() || self.mild {
             Task::none()
         } else {
             self.permit_act(key, Act::Give(Answer::Deny))

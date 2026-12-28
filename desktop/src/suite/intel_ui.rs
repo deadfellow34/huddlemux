@@ -13,6 +13,7 @@ use crate::{
     toast::Toast,
     view::{El, glyph, small},
 };
+use huddlemux_core::intelligence::bench;
 use iced::{
     Alignment::Center,
     Border, Color,
@@ -75,13 +76,14 @@ pub struct IntelState {
     pub recalled_fixes: Vec<(String, String, String)>,
     // #6 Dependency Guard
     pub dep_warnings: Vec<(String, String, String, String)>,
+    /// How the last look at the packages ended.
+    dep_seen: Option<Result<(), String>>,
     // #10 Build Speed
     pub build_note: String,
     pub build_samples: Vec<(String, u64, bool)>,
     // #12 A/B Arena
     pub bench_a: String,
     pub bench_b: String,
-    pub bench_runs: u32,
     pub bench_summary: String,
     // #13 Cross-Repo Graft
     pub graft_path: String,
@@ -479,6 +481,7 @@ impl App {
                 IntelAct::DepsLoaded,
             ),
             IntelAct::DepsLoaded(Ok(v)) => {
+                self.extra.suite.intel.dep_seen = Some(Ok(()));
                 self.extra.suite.intel.dep_warnings = v["warnings"]
                     .as_array()
                     .map(|a| {
@@ -496,7 +499,11 @@ impl App {
                     .unwrap_or_default();
                 Task::none()
             }
-            IntelAct::DepsLoaded(Err(e)) => self.toast(Toast::error(e)),
+            IntelAct::DepsLoaded(Err(e)) => {
+                self.extra.suite.intel.dep_warnings.clear();
+                self.extra.suite.intel.dep_seen = Some(Err(e));
+                Task::none()
+            }
             IntelAct::MetricsLoad => self.intel_call(
                 json!({"op": "intel", "action": "metrics"}),
                 IntelAct::MetricsLoaded,
@@ -532,10 +539,9 @@ impl App {
             IntelAct::BenchRun => {
                 let a = self.extra.suite.intel.bench_a.clone();
                 let b = self.extra.suite.intel.bench_b.clone();
-                let runs = self.extra.suite.intel.bench_runs.clamp(1, 10);
                 self.extra.suite.intel.busy = true;
                 self.intel_call(
-                    json!({"op": "intel", "action": "bench", "a": a, "b": b, "runs": runs}),
+                    json!({"op": "intel", "action": "bench", "a": a, "b": b, "runs": bench::ROUNDS}),
                     IntelAct::BenchDone,
                 )
             }
@@ -627,18 +633,24 @@ impl App {
                 ])
             }
             IntelAct::ClipPulled(Err(e)) => self.toast(Toast::error(e)),
-            IntelAct::ClipPush => {
-                let local_clip = huddlemux_core::intelligence::clipboard_read();
-                match local_clip {
-                    Ok(text) => {
-                        self.extra.suite.intel.clip_preview = text.chars().take(400).collect();
-                        self.intel_call(
-                            json!({"op": "intel", "action": "clip_set", "text": text}),
-                            IntelAct::ClipPushed,
-                        )
-                    }
-                    Err(e) => self.toast(Toast::error(e)),
-                }
+            // Both sides of a local chat have the same clipboard.
+            IntelAct::ClipPush if self.is_far() => {
+                let epoch = self.extra.suite.intel.epoch;
+                iced::clipboard::read().map(move |text| {
+                    let read = IntelAct::ClipRead(text.unwrap_or_default());
+                    Act::Intel(IntelAct::Response(epoch, Box::new(read))).into()
+                })
+            }
+            IntelAct::ClipPush => Task::none(),
+            IntelAct::ClipRead(text) if text.is_empty() => {
+                self.toast(Toast::error("Panoda metin yok."))
+            }
+            IntelAct::ClipRead(text) => {
+                self.extra.suite.intel.clip_preview = text.chars().take(400).collect();
+                self.intel_call(
+                    json!({"op": "intel", "action": "clip_set", "text": text}),
+                    IntelAct::ClipPushed,
+                )
             }
             IntelAct::ClipPushed(Ok(_)) => {
                 self.toast(Toast::new("Pano uzak bilgisayara ışınlandı."))
@@ -1153,10 +1165,14 @@ impl App {
             .align_y(Center),
         );
         if st.dep_warnings.is_empty() {
-            dep_col = dep_col.push(small(
-                "Bağımlılık dosyalarında yeni eklenen veya riskli paket yok.",
-                c.muted,
-            ));
+            dep_col = dep_col.push(match &st.dep_seen {
+                None => small("Taranıyor…", c.muted),
+                Some(Err(why)) => small(format!("Taranamadı: {why}"), c.red),
+                Some(Ok(())) => small(
+                    "Son commit’ten beri Cargo.toml, package.json, pyproject.toml, requirements.txt ve go.mod dosyalarına yeni paket eklenmedi.",
+                    c.muted,
+                ),
+            });
         } else {
             for (file, pkg, sev, reason) in &st.dep_warnings {
                 let tone = match sev.as_str() {
@@ -1357,14 +1373,18 @@ impl App {
         }
 
         // #16 SSH Clipboard Beam
+        let far = self.is_far();
         let mut clip_col = column![
             text("SSH Pano Işınlayıcı").size(13.5).font(weight(Weight::Semibold)).color(c.fg),
             small("Windows panonu doğrudan uzak Mac/Linux sistem panosuna (pbcopy/xclip) gönder veya tersini çek.", c.muted),
             row![
-                press("Uzak panoya gönder", Look::Primary, Some(Act::Intel(IntelAct::ClipPush).into())),
-                press("Uzak panodan çek", Look::Outline, Some(Act::Intel(IntelAct::ClipPull).into())),
+                press("Uzak panoya gönder", Look::Primary, far.then(|| Act::Intel(IntelAct::ClipPush).into())),
+                press("Uzak panodan çek", Look::Outline, far.then(|| Act::Intel(IntelAct::ClipPull).into())),
             ].spacing(8).align_y(Center),
         ].spacing(8);
+        if !far {
+            clip_col = clip_col.push(small("Önce SSH ile bağlı bir sohbet aç.", c.muted));
+        }
         if !st.clip_preview.is_empty() {
             clip_col = clip_col.push(small(format!("Önizleme: {}", st.clip_preview), c.muted));
         }
@@ -1436,6 +1456,8 @@ pub enum IntelAct {
     ClipPull,
     ClipPulled(Result<Value, String>),
     ClipPush,
+    /// What the clipboard of this computer holds.
+    ClipRead(String),
     ClipPushed(Result<Value, String>),
     OpenSuggestedRule,
 }

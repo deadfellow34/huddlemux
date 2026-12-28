@@ -167,6 +167,24 @@ fn upgrade_notes_exclude_seen_versions_even_after_reopening() {
 }
 
 #[test]
+fn a_chosen_layout_is_still_there_after_a_restart_in_a_project_without_its_own() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    let _ = a.update(Msg::Size(iced::Size::new(1800., 1000.)));
+    a.tab().chat.cwd = "/project-a".into();
+    let _ = a.guide_act(Action::Arrange(Layout::Agents));
+    let _ = a.guide_act(Action::SaveLayout);
+    a.tab().chat.cwd = "/project-b".into();
+    let _ = a.guide_act(Action::Arrange(Layout::Review));
+    let mut b = App::new().0;
+    b.prefs = Prefs::parse(a.prefs.encode().as_bytes());
+    b.tab().chat.cwd = "/project-b".into();
+    let _ = b.update(Msg::Size(iced::Size::new(1800., 1000.)));
+    b.restore_panel_layout();
+    assert_eq!(b.prefs.layout, Some(Layout::Review));
+}
+
+#[test]
 fn project_layouts_restore_only_in_the_matching_window_and_reset_independently() {
     let _profile = crate::platform::memory_profile();
     let mut a = App::new().0;

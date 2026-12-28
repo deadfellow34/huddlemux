@@ -41,8 +41,8 @@ pub struct Extra {
     pub typed: crate::preferences::Typed,
     pub picker: crate::preferences::Picker,
     pub color_target: Option<bool>,
-    /// Full-access (bypass) remembered for the current window session (policy = 1).
-    pub bypass_session: bool,
+    /// The computers with full access (bypass) for the current window session (policy = 1).
+    pub bypass_session: std::collections::HashSet<String>,
     /// Project keys where full-access (bypass) is remembered (policy = 2).
     pub bypass_projects: std::collections::HashSet<String>,
     pub persona: crate::preferences::Own,

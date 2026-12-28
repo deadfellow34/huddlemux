@@ -147,6 +147,8 @@ fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
     );
     fs::create_dir_all(dir.join("dist")).unwrap();
     fs::write(dir.join("dist").join("out.bin"), vec![1u8; 4096]).unwrap();
+    // A folder that Git keeps is not offered.
+    fs::write(dir.join(".gitignore"), "/dist/\n").unwrap();
 
     let mut a = app();
     a.tab().chat.cwd = dir.clone();
@@ -156,6 +158,7 @@ fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
     let _ = a.update(Finds::Section(ToolsSection::Rules).into());
     let texts = w.texts(&a);
     assert!(has(&texts, "İzinli komutlar") && has(&texts, "Engelli komutlar"));
+    let _ = a.update(Finds::RulesLoaded(String::new(), Ok(Default::default())).into());
     let _ = a.update(Finds::RulePreset(false, "rm -rf".into()).into());
     assert!(a.tools.rules.deny.iter().any(|r| r == "rm -rf"));
 
@@ -264,6 +267,44 @@ fn local_templates_refuse_tracked_files_and_failed_exclusions() {
     assert!(!root.path().join("CLAUDE.md").exists());
 }
 
+#[test]
+fn cleanup_offers_only_what_git_leaves_out() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    for name in ["build", "dist", "target"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("a.txt"), "elle yazıldı").unwrap();
+    }
+    let offered = || {
+        let all = ["build", "dist", "target"].into_iter();
+        let all = all.filter(|name| disposable(&root, &root.join(name)));
+        all.collect::<Vec<_>>()
+    };
+    // Without a repository nobody knows who has made the first two.
+    assert_eq!(offered(), ["target"]);
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        assert!(
+            git.current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        )
+    };
+    git(&["init"]);
+    fs::write(root.join(".gitignore"), "/dist\n/target\n/build/out\n").unwrap();
+    assert_eq!(offered(), ["dist", "target"]);
+    // Tracked although the name is on the list.
+    git(&["add", "-f", "dist/a.txt"]);
+    assert_eq!(offered(), ["target"]);
+    // A project in a folder that the repository around it leaves out: nobody knows either.
+    let inner = root.join("target/iç");
+    fs::create_dir_all(inner.join("build")).unwrap();
+    assert!(!disposable(&inner, &inner.join("build")));
+}
+
 #[cfg(unix)]
 #[test]
 fn cleanup_never_follows_a_replaced_parent() {
@@ -275,4 +316,73 @@ fn cleanup_never_follows_a_replaced_parent() {
         root.path(),
         &root.path().join("desktop/target")
     ));
+}
+
+/// Tasks are dropped here: running them would write to the rules of this computer.
+#[test]
+fn only_rules_that_were_read_from_that_computer_are_written_back() {
+    let rules = |deny: &str| huddlemux_core::rules::Rules {
+        allow: Vec::new(),
+        deny: vec![deny.into()],
+    };
+    let mut a = app();
+    let mut w = Window::of(Size::new(1366., 768.));
+    let _ = a.update(Finds::Section(ToolsSection::Rules).into());
+    let block = |a: &mut App| {
+        let _ = a.update(Finds::RuleTyped("sudo".into()).into());
+        let _ = a.update(Finds::RuleAdd(false).into());
+        a.tools.rules.deny.clone()
+    };
+    // Nothing was read, so a whole new list would replace the one that is there.
+    assert!(block(&mut a).is_empty());
+    assert_eq!(a.tools.rule_input, "sudo");
+    let _ = a.update(Finds::RulesLoaded(String::new(), Ok(rules("rm -rf"))).into());
+    assert_eq!(block(&mut a), ["rm -rf", "sudo"]);
+    // The list of another computer is not that of this one, and the other way round.
+    let _ = a.update(Finds::RulesLoaded("ssh:uzak".into(), Ok(rules("uzak"))).into());
+    assert_eq!(a.tools.rules.deny, ["rm -rf", "sudo"]);
+    a.far_from("Ofis", std::env::temp_dir(), false);
+    let of = a.rules_place();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.features.push(huddlemux_core::rules::FEATURE.into());
+    assert_eq!(a.rules_write_blocked(), Some(super::rules::RULES_UNREAD));
+    // The link is lost while the page is open.
+    let why = "Bağlantı koptu".to_owned();
+    let _ = a.update(Finds::RulesLoaded(of.clone(), Err(why.clone())).into());
+    let _ = a.update(Msg::Preferences(SettingsTab::Tools));
+    let _ = a.update(Finds::RulesLoaded(of.clone(), Err(why.clone())).into());
+    assert!(has(&w.texts(&a), &why), "{:?}", w.texts(&a));
+    assert!(block(&mut a).is_empty());
+    let _ = a.update(Finds::RulesLoaded(of, Ok(rules("uzak"))).into());
+    assert_eq!(block(&mut a), ["uzak", "sudo"]);
+}
+
+#[test]
+fn enter_neither_allows_nor_blocks_and_a_rule_too_long_is_told() {
+    let mut a = app();
+    let _ = a.update(Finds::Section(ToolsSection::Rules).into());
+    let _ = a.update(Finds::RulesLoaded(String::new(), Ok(Default::default())).into());
+    let mut w = Window::of(Size::new(1366., 768.));
+    // The field is left of the two buttons.
+    let mut at = w.spot(&a, "İzin ver").unwrap().center();
+    at.x -= 200.;
+    let over = iced::mouse::Cursor::Available(at);
+    let down = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+    w.send(&a, &iced::Event::Mouse(down), over);
+    let typed = w.press(&a, "x", Default::default());
+    assert!(
+        matches!(&typed[..], [Msg::Tools(Finds::RuleTyped(t))] if t == "x"),
+        "{typed:?}"
+    );
+    let _ = a.update(Finds::RuleTyped("rm -rf".into()).into());
+    let enter = iced::keyboard::key::Named::Enter;
+    for msg in w.key(&a, enter, Default::default()) {
+        let _ = a.update(msg);
+    }
+    assert_eq!(a.tools.rules, Default::default());
+    let _ = a.update(Finds::RuleTyped("x".repeat(201)).into());
+    let _ = a.update(Finds::RuleAdd(false).into());
+    assert_eq!(a.tools.rules, Default::default());
+    assert!(format!("{:?}", a.toast).contains("200 bayt"));
 }

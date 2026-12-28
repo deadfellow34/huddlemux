@@ -24,7 +24,9 @@ mod aside;
 mod bare;
 mod brief;
 mod shell;
+pub mod wait;
 pub use aside::KNOWS;
+pub(crate) use bare::bare;
 pub use brief::{Brief, State};
 pub use shell::{
     NAME as SHELL, SIGN as SHELL_SIGN, choice as shells, reader as shell_reader,
@@ -57,7 +59,7 @@ impl Buffer {
             String::new()
         };
         text.push_str(
-            &safe(&bare::bare(&String::from_utf8_lossy(
+            &safe(&bare(&String::from_utf8_lossy(
                 self.bytes.make_contiguous(),
             )))
             .replace('\t', "    "),
@@ -543,7 +545,7 @@ fn starts(path: &Path, windows: bool) -> bool {
     });
     crate::system::valid(path) || windows && batch && path.is_absolute() && path.is_file()
 }
-fn words(s: &str) -> Result<Vec<String>, String> {
+pub(crate) fn words(s: &str) -> Result<Vec<String>, String> {
     let (mut args, mut word, mut quote, mut escape, mut active) =
         (Vec::new(), String::new(), None, false, false);
     for c in s.chars() {

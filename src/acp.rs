@@ -1,6 +1,7 @@
 //! One persistent JSON-RPC peer per foreground chat. Requests in the two directions
 //! have independent ID spaces. No filesystem or terminal capabilities are advertised.
 mod detail;
+mod ledger;
 mod options;
 mod permission;
 #[cfg(all(test, unix))]
@@ -19,7 +20,7 @@ use crate::{
     system, takeover, time,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
@@ -29,7 +30,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const BAD: &str = "Geçersiz ACP JSON-RPC iletisi.";
-const TIMEOUT: &str = "Zaman aşımı. Programı ve bağlantıyı denetle.";
+pub(crate) const TIMEOUT: &str = "Zaman aşımı. Programı ve bağlantıyı denetle.";
 pub(crate) const EOF: &str =
     "ACP bağlantısı kapandı. Gönderim durumunu denetle. Otomatik tekrar yapılmadı.";
 const INIT: &str = concat!(
@@ -37,6 +38,33 @@ const INIT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     r#""}}"#
 );
+/// So many steps of a turn are followed at once.
+const STEPS: usize = 128;
+/// Longer files are not searched for the place of a change.
+const SEARCHED: u64 = 2 * 1024 * 1024;
+
+fn works(t: &Tool) -> bool {
+    matches!(&*t.status, "Çalışıyor" | "İzin bekliyor" | "İzin verildi")
+}
+/// How many lines stand above a change. Some agents send only the passage, before or after
+/// it is written. Nothing when it stands there twice, or is the whole file.
+fn place(dir: &Path, path: &str, old: &str, new: &str) -> u64 {
+    if old.is_empty() || crate::stream::diff::name(dir, path).is_none() {
+        return 0;
+    }
+    let file = dir.join(path);
+    let fits = |m: std::fs::Metadata| m.is_file() && m.len() <= SEARCHED;
+    if !file.symlink_metadata().is_ok_and(fits) {
+        return 0;
+    }
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let once = |part: &str| {
+        let mut found = text.match_indices(part).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let at = once(old).or_else(|| Some(new).filter(|n| !n.is_empty()).and_then(once));
+    at.map_or(0, |at| text[..at].matches('\n').count() as u64)
+}
 pub(crate) fn probe(
     path: &crate::discovery::LaunchSpec,
     cwd: &Path,
@@ -179,6 +207,8 @@ pub struct Client {
     pub version: String,
     next: u64,
     tools: HashMap<String, Tool>,
+    /// Their names, the oldest first.
+    order: VecDeque<String>,
     live: detail::Live,
     pending: HashMap<u64, permission::Pending>,
     seen: HashSet<String>,
@@ -186,9 +216,7 @@ pub struct Client {
     usage: Option<Tokens>,
     /// Stats snapshot at the start of the current turn so live updates never double-count.
     base_stats: Option<crate::index::Stats>,
-    /// Byte offset of Antigravity's `transcript.jsonl` at the start of the current turn so
-    /// live peeking only counts records written during this turn (never previous turns).
-    turn_log_offset: u64,
+    ledger: ledger::Ledger,
     /// Throttle for peeking Antigravity's on-disk transcript for live token/context usage.
     last_peek: Option<Instant>,
     steered: Option<Direction>,
@@ -252,13 +280,14 @@ impl Client {
             version,
             next: 0,
             tools: HashMap::new(),
+            order: VecDeque::new(),
             live: Default::default(),
             pending: HashMap::new(),
             seen: HashSet::new(),
             pieces: Default::default(),
             usage: None,
             base_stats: None,
-            turn_log_offset: 0,
+            ledger: Default::default(),
             last_peek: None,
             steered: None,
             closed: false,
@@ -377,12 +406,7 @@ impl Client {
                 return Err(TIMEOUT.into());
             }
             if prompt && !cancelling && self.steered.is_none() && self.pending.is_empty() {
-                let busy_tool = self.tools.values().any(|t| {
-                    matches!(
-                        t.status.as_str(),
-                        "Çalışıyor" | "İzin bekliyor" | "İzin verildi"
-                    )
-                });
+                let busy_tool = self.tools.values().any(works);
                 if !busy_tool && let Some(dir) = out.take_direction() {
                     self.steered = Some(Direction::Cancelling(dir));
                     self.pipe.send(&format!(
@@ -537,42 +561,18 @@ impl Client {
         }
         registry::merge(&self.base, vec![e])
     }
-    /// Summarizes Antigravity `transcript.jsonl` token delta since `self.turn_log_offset`
-    /// as a fallback when ACP `session/prompt` completes without a usage payload.
-    fn turn_transcript_usage(&self) -> Option<Tokens> {
+    /// What Antigravity has written about the tokens of this turn, for an answer that comes
+    /// without a report about them.
+    fn turn_transcript_usage(&mut self) -> Option<Tokens> {
+        let path = self.transcript()?;
+        while self.ledger.read(&path) {}
+        self.ledger.sum()
+    }
+    fn transcript(&self) -> Option<PathBuf> {
         if self.profile != Profile::Antigravity || self.remote.is_empty() {
             return None;
         }
-        let path = crate::chat::antigravity_transcript(&self.remote)?;
-        let mut file = std::fs::File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        if len <= self.turn_log_offset {
-            return None;
-        }
-        let start = self
-            .turn_log_offset
-            .max(len.saturating_sub(2 * 1024 * 1024));
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).ok()?;
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
-        let mut sum = Tokens::default();
-        for line in buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let Some(v) = json::parse(line) else {
-                continue;
-            };
-            if v["type"].text() != "PLANNER_RESPONSE" {
-                continue;
-            }
-            let input = v["input_tokens"].number::<u64>().unwrap_or(0);
-            let read = v["cache_read_tokens"].number::<u64>().unwrap_or(0);
-            let output = v["output_tokens"].number::<u64>().unwrap_or(0);
-            let ctx = input.saturating_add(read);
-            sum.input = sum.input.saturating_add(ctx);
-            sum.read = sum.read.saturating_add(read);
-            sum.output = sum.output.saturating_add(output);
-            sum.total = sum.input.saturating_add(sum.output);
-        }
-        (sum.total > 0).then_some(sum)
+        crate::chat::antigravity_transcript(&self.remote)
     }
     /// Applies live turn token usage onto `out.state().stats` without double-counting.
     fn apply_live_usage(&mut self, t: Tokens, out: &mut dyn Sink) {
@@ -585,68 +585,25 @@ impl Client {
             h.stats.record(&model, t);
         }
     }
-    /// Reads records appended to Antigravity's `transcript.jsonl` since the start of the
-    /// current turn so live context and cumulative turn tokens update after every tool step
-    /// without double-counting previous turns or mutating `self.usage` before the turn ends.
+    /// Reads on in the transcript, so that the context and the tokens of the turn show after
+    /// every step. `self.usage` only changes at the end of the turn.
     fn peek_transcript_usage(&mut self, out: &mut dyn Sink) {
-        if self.profile != Profile::Antigravity || self.remote.is_empty() {
+        let soon = |at: Instant| at.elapsed() < Duration::from_secs(1);
+        if self.last_peek.is_some_and(soon) {
             return;
         }
-        if self
-            .last_peek
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+        let Some(path) = self.transcript() else {
             return;
-        }
+        };
         self.last_peek = Some(Instant::now());
-        let Some(path) = crate::chat::antigravity_transcript(&self.remote) else {
-            return;
-        };
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return;
-        };
-        let Ok(len) = file.metadata().map(|m| m.len()) else {
-            return;
-        };
-        if len <= self.turn_log_offset {
-            return;
-        }
-        // Cap read to last 512 KiB of the current turn so large turns stay fast.
-        let start = self.turn_log_offset.max(len.saturating_sub(512 * 1024));
-        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
-            return;
-        }
-        let mut last_ctx: Option<u64> = None;
-        let mut sum = Tokens::default();
-        for line in buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let Some(v) = json::parse(line) else {
-                continue;
-            };
-            if v["type"].text() != "PLANNER_RESPONSE" {
-                continue;
-            }
-            let input = v["input_tokens"].number::<u64>().unwrap_or(0);
-            let read = v["cache_read_tokens"].number::<u64>().unwrap_or(0);
-            let output = v["output_tokens"].number::<u64>().unwrap_or(0);
-            let ctx = input.saturating_add(read);
-            if ctx > 0 {
-                last_ctx = Some(ctx);
-            }
-            sum.input = sum.input.saturating_add(ctx);
-            sum.read = sum.read.saturating_add(read);
-            sum.output = sum.output.saturating_add(output);
-            sum.total = sum.input.saturating_add(sum.output);
-        }
-        if let Some(ctx) = last_ctx {
+        self.ledger.read(&path);
+        if let Some(ctx) = self.ledger.context {
             let h = out.state();
             self.caps.context = true;
             h.measured = Some(time::now());
             h.context = Some(ctx);
         }
+        let sum = self.ledger.sum().unwrap_or_default();
         // Preview cumulative turn tokens on HUD without clobbering official `self.usage`.
         if sum.total > 0
             && self.usage.is_none_or(|old| sum.total >= old.total)
@@ -800,16 +757,11 @@ impl Client {
         let mut prompt = request(text, pictures, words)?;
         let line = loop {
             self.tools.clear();
+            self.order.clear();
             self.pieces = Default::default();
             self.base_stats = Some(out.state().stats);
             self.usage = None;
-            self.turn_log_offset = if self.profile == Profile::Antigravity {
-                crate::chat::antigravity_transcript(&self.remote)
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map_or(0, |m| m.len())
-            } else {
-                0
-            };
+            self.ledger = ledger::Ledger::after(self.transcript().as_deref());
             out.state().progress.phase = "Yanıt bekleniyor".into();
             let result = self.rpc(
                 "session/prompt",
@@ -877,10 +829,27 @@ impl Client {
         Ok(())
     }
 
+    /// Whether a step can be followed. The oldest one that is over makes room for a new one:
+    /// a card must show the latest change, however long the turn is.
+    fn room(&mut self, id: &str) -> bool {
+        if self.tools.contains_key(id) {
+            return true;
+        }
+        if self.tools.len() >= STEPS {
+            let over = |id: &String| !self.tools.get(id).is_some_and(works);
+            let Some(old) = self.order.iter().position(over) else {
+                return false;
+            };
+            if let Some(id) = self.order.remove(old) {
+                self.tools.remove(&id);
+            }
+        }
+        self.order.push_back(id.into());
+        true
+    }
     fn tool(&mut self, u: &Value<'_>, out: &mut dyn Sink) {
         let id = u["toolCallId"].text();
-        // Known steps are followed past the limit: a card must show the latest change.
-        if id.is_empty() || (self.tools.len() > 128 && !self.tools.contains_key(id)) {
+        if id.is_empty() || !self.room(id) {
             return;
         }
         let t = self.tools.entry(id.into()).or_insert_with(|| Tool {
@@ -937,7 +906,8 @@ impl Client {
                     Some(path),
                     256 * 1024,
                 );
-                diff.compare(old_text, new_text);
+                let before = place(&self.dir, path, old_text, new_text);
+                diff.compare(before, old_text, new_text);
                 let part = if has_old { diff.text() } else { diff.named() };
                 if !part.is_empty() {
                     if !t.patch.is_empty() {
@@ -1048,6 +1018,7 @@ fn usage(v: &Value<'_>) -> Option<Tokens> {
         output: output.unwrap_or_default(),
         read,
         write: 0,
+        hour: 0,
     })
 }
 impl Drop for Client {

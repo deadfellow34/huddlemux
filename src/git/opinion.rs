@@ -1,6 +1,10 @@
 //! Local, bounded evidence for a selected-lines review. No index or worktree writes.
 use super::{Path, PathBuf, Result, diff, fingerprint, read};
-use crate::{chat::Chat, json::quote, model::Provider};
+use crate::{
+    chat::Chat,
+    json::{Value, quote},
+    model::Provider,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 mod doubt;
@@ -208,6 +212,53 @@ impl Proof {
             .map(|x| &x.path)
             .collect::<std::collections::BTreeSet<_>>()
             .len()
+    }
+    /// For another process of this program on the same computer.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn wire(&self) -> String {
+        let s = &self.snapshot;
+        let row = |l: &Line| {
+            let side = quote(&l.side.to_string());
+            format!(
+                "[{},{side},{},{}]",
+                quote(&l.path),
+                l.number,
+                quote(&l.body)
+            )
+        };
+        let lines: Vec<_> = self.lines.iter().map(row).collect();
+        format!(
+            r#"{{"root":{},"scope":{},"branch":{},"patch":{},"lines":[{}]}}"#,
+            quote(&s.root.to_string_lossy()),
+            quote(&s.scope),
+            quote(&s.branch),
+            quote(&s.patch),
+            lines.join(",")
+        )
+    }
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn read(v: &Value<'_>) -> Option<Self> {
+        let line = |v: &Value<'_>| {
+            let [path, side, number, body] = v.items() else {
+                return None;
+            };
+            Some(Line {
+                path: path.text().into(),
+                side: side.text().chars().next().filter(|c| "+-".contains(*c))?,
+                number: number.number()?,
+                body: body.text().into(),
+            })
+        };
+        let lines: Vec<_> = v["lines"].items().iter().map(line).collect::<Option<_>>()?;
+        (!lines.is_empty() && lines.len() <= LINES).then(|| Self {
+            snapshot: Snapshot {
+                root: v["root"].text().into(),
+                scope: v["scope"].text().into(),
+                branch: v["branch"].text().into(),
+                patch: v["patch"].text().into(),
+            },
+            lines,
+        })
     }
 }
 #[derive(Debug, Clone)]
@@ -647,7 +698,10 @@ mod tests {
         let reported = "diff --git a/demo.rs b/demo.rs\n--- a/demo.rs\n+++ b/demo.rs\n@@ -2,0 +3,2 @@\n+bir\n+iki\n";
         assert!(before.finish(&reported.replace("iki", "üç")).is_none());
         let mut chat = Chat::at(crate::connection::Connection::Codex, dir.clone(), None).unwrap();
-        chat.last_diff = before.finish(reported);
+        let proof = before.finish(reported).unwrap().wire();
+        // The process that wrote the answer hands it to the one that is asked about it.
+        let proof = Proof::read(&crate::json::parse(proof.as_bytes()).unwrap());
+        chat.last_diff = proof.map(Arc::new);
         let mut s = Selection::open(&chat, Provider::Claude, "--turn").unwrap();
         assert_eq!(s.lines.len(), 2);
         s.notes.insert(0, String::new());

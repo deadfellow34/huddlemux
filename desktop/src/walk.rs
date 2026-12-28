@@ -193,7 +193,7 @@ impl App {
         let now = Own {
             docs: t.docs.len(),
             asked: t.docs.iter().map(|d| d.own_words().len()).sum(),
-            loading: t.loading,
+            loading: t.reads_older(),
             busy: t.busy,
             seeks: was.seeks,
         };
@@ -204,13 +204,13 @@ impl App {
         // A part of the chat can hold nothing but the work of the assistant. When not even
         // that has come, something went wrong.
         let on = came && now.seeks && now.asked == was.asked && now.docs != was.docs;
-        let on = on && t.end.is_some();
+        let on = on && t.has_older();
         self.palette.own = Own {
             seeks: now.seeks && (on || !came),
             ..now
         };
         let more = if on { self.load(false) } else { Task::none() };
-        self.palette.own.loading = self.current().loading;
+        self.palette.own.loading = self.current().reads_older();
         let at = self.palette.at;
         let row = self.palette.items.get(at);
         let older = row.is_some_and(|row| row.id == OLDER);
@@ -246,8 +246,10 @@ impl App {
     /// The last row while only the end of a long chat was read.
     pub(crate) fn older_own(&self) -> Option<Item> {
         let t = self.current();
-        t.end?;
-        let (title, go) = match (t.loading, t.busy) {
+        if !t.has_older() {
+            return None;
+        }
+        let (title, go) = match (t.reads_older(), t.busy) {
             (true, _) => ("Önceki mesajlar yükleniyor…", Go::Not("")),
             (_, true) => (LOAD, Go::Not("Yanıt bitince yüklenebilir")),
             _ => (LOAD, Go::Stay(Box::new(Act::Older.into()))),
@@ -260,7 +262,7 @@ impl App {
     }
     pub(crate) fn no_own(&self) -> Option<&'static str> {
         let t = self.current();
-        let none = t.end.is_none() && t.docs.iter().all(|d| d.own_words().is_empty());
+        let none = !t.has_older() && t.docs.iter().all(|d| d.own_words().is_empty());
         none.then_some("Sohbet henüz boş")
     }
 }

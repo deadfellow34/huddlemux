@@ -36,6 +36,8 @@ impl From<Change> for Msg {
 struct Heard {
     press: Press,
     text: Option<String>,
+    /// Something in view has taken it for itself already: a field, or marked words.
+    taken: bool,
 }
 fn hear(event: Event, status: Status, _: iced::window::Id) -> Option<Heard> {
     let Event::Keyboard(keyboard::Event::KeyPressed {
@@ -43,28 +45,33 @@ fn hear(event: Event, status: Status, _: iced::window::Id) -> Option<Heard> {
         modified_key: typed,
         modifiers: held,
         text,
-        repeat: false,
+        repeat,
         ..
     }) = event
     else {
         return None;
     };
-    // Escape may already have cancelled a keyboard preview in a picker.
-    if status == Status::Captured && key == Key::Named(Named::Escape) {
+    // Escape may already have cancelled a keyboard preview in a picker. A field takes it as
+    // well, but only to lose its caret: what it stands in still has to close.
+    let taken = status == Status::Captured && key == Key::Named(Named::Escape);
+    if taken && crate::layer::took_escape() || repeat {
         return None;
     }
     let text = text.filter(|_| status == Status::Ignored).map(Into::into);
     let press = Press { key, typed, held };
-    Some(Heard { press, text })
+    Some(Heard { press, text, taken })
 }
 /// What a press means. While a row waits it is for that row alone.
 fn meant(own: &Own, waits: bool, heard: Heard) -> Option<Msg> {
-    let Heard { press, text } = heard;
+    let Heard { press, text, taken } = heard;
     if waits {
         return Some(Change::Pressed(Box::new(press)).into());
     }
     match pressed(own, &press.key, &press.typed, press.held) {
-        Some(msg) => Some(Msg::Shortcut(Box::new(msg))),
+        Some(msg) => {
+            let msg = Msg::Shortcut(Box::new(msg));
+            Some(if taken { Msg::Mild(Box::new(msg)) } else { msg })
+        }
         // No field took the letter.
         None if types(press.held) => text.map(Msg::TypeOn),
         None => None,

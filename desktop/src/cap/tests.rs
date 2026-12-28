@@ -11,7 +11,8 @@ fn app(cap: Cap) -> App {
     a
 }
 fn today(a: &mut App, usd: f64) {
-    std::sync::Arc::make_mut(&mut a.library).today = usd
+    let library = std::sync::Arc::make_mut(&mut a.library);
+    (library.today, library.day) = (usd, time::day(time::now()))
 }
 
 /// The words of the toast, which is gone after that.
@@ -52,6 +53,19 @@ fn a_limit_is_said_once_and_stops_only_who_wants_that() {
     a.tab().cancelled = false;
     let _ = a.watch_cap();
     assert!(!a.current().cancelled, "a new message goes on");
+}
+#[test]
+fn what_was_spent_yesterday_does_not_stop_the_work_of_today() {
+    let mut a = app(Cap {
+        day: 20,
+        stop: true,
+        ..Cap::default()
+    });
+    today(&mut a, 25.);
+    std::sync::Arc::make_mut(&mut a.library).day -= 1;
+    let _ = a.watch_cap();
+    assert_eq!(a.spent_today(), 0.);
+    assert!(a.toast.is_none() && !a.current().cancelled);
 }
 #[test]
 fn without_a_limit_nothing_is_said() {
@@ -96,4 +110,26 @@ fn what_was_spent_over_ssh_counts_for_the_day_and_is_stopped_there() {
         "{words}"
     );
     assert!(a.current().cancelled);
+}
+
+#[test]
+fn an_answer_over_ssh_is_stopped_from_any_page() {
+    let mut a = App::new().0;
+    a.far("Ofis", std::env::temp_dir());
+    a.prefs.cap = Cap {
+        day: 5,
+        stop: true,
+        ..Cap::default()
+    };
+    a.tab().busy = true;
+    let far = a.active;
+    // The user looks at the settings of another chat meanwhile.
+    let _ = a.update(Msg::New(huddlemux_core::connection::Connection::Claude));
+    let _ = a.update(Msg::Page(Page::Settings));
+    let view = a.current().id;
+    today(&mut a, 6.);
+    let _ = a.watch_cap();
+    assert!(a.tabs[far].cancelled);
+    assert!(a.toast.as_ref().unwrap().words().contains("durduruldu"));
+    assert_eq!((a.current().id, a.page), (view, Page::Settings));
 }

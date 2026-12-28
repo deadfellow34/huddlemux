@@ -19,6 +19,7 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         r["provider"] == tab.chat.connection.provider().bin()
             && tab.chat.id.as_ref().is_some_and(|id| r["session"] == *id)
     });
+    tab.earlier.again();
     let same_space = old.space == space;
     if let Some((entry, pictures)) = old.cancel_bringing() {
         tab.followups.put_back(entry, pictures);
@@ -39,9 +40,6 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         // answer a new card for the same tab and turn.
         serial: old.serial,
         previous_agents,
-        key: row.map_or(0, |row| number(row, "key")),
-        space: space.into(),
-        terminal: row.map_or_else(String::new, |row| get(row, "terminal")),
         uncertain: old.uncertain,
         unsure: !old.delivery.tracked()
             && old.delivery.claimed.is_none()
@@ -51,7 +49,7 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         } else {
             Default::default()
         },
-        ..Default::default()
+        ..Target::listed(space, row)
     };
     // The queue there is read again. What is being written anew for it is only here.
     match row {
@@ -178,7 +176,17 @@ impl App {
             .iter()
             .map(|(from, to)| self.ssh_rehang(from, to, new));
         let links = Task::batch(links.collect::<Vec<_>>());
-        Task::batch([links, self.keep_follows(old, &id)])
+        self.notes.relocate(old, &id);
+        let mut pins = false;
+        for pin in &mut self.prefs.pinned {
+            if let Some(chat) = pin.strip_prefix(old).filter(|rest| rest.starts_with('/')) {
+                *pin = format!("{id}{chat}");
+                pins = true
+            }
+        }
+        let pins = if pins { self.save() } else { Task::none() };
+        self.close_tunnels(old);
+        Task::batch([links, pins, self.save_notes(), self.keep_follows(old, &id)])
     }
     /// Something would be lost if this connection ended now.
     fn ssh_uses(&self, space: &str) -> bool {

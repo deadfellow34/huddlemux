@@ -84,6 +84,9 @@ impl App {
             }
             Kind::Length => "Sohbeti özetlemek yer açar. Yeni bir sohbet de açabilirsin.",
             Kind::Refused => "Mesajını değiştirip yeniden gönderebilirsin.",
+            Kind::Timeout => {
+                "Asistanın çalıştığı bilgisayarda bağlantıyı ve oturumu denetle. Tekrar göndermeden önce sohbet geçmişini kontrol et."
+            }
             Kind::Silent => {
                 "Yapılanlar yerinde duruyor. Uzun bir komut çalışıyorduysa bittiğini denetle, sonra “devam et” yazabilirsin."
             }

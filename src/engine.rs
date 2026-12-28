@@ -19,6 +19,11 @@ use crate::{
 };
 use std::{env, path::Path, sync::Arc, thread, time::Duration};
 
+const CREW: &str = "Bu ayar için asistanın yeniden başlaması gerekiyor, bu da çalışan alt ajanları durdurur. Mesajın gönderilmedi. Bitmelerini bekle, onları durdur ya da ayarı eski haline getir.";
+/// Nothing was sent, because that would have ended sub-agents.
+pub(crate) fn crew_kept(notice: &str) -> bool {
+    notice == CREW
+}
 /// The user reads why nothing was sent.
 fn told(why: String, out: &mut dyn Sink) -> String {
     out.event(Event::Notice(why.clone()));
@@ -52,9 +57,18 @@ pub struct Engine {
     busy: Option<system::Lock>,
 }
 impl Engine {
+    #[cfg(all(test, unix))]
+    pub(crate) fn with(conn: Backend) -> Self {
+        Self {
+            subscription: Some(conn),
+            heeds: true,
+            ..Self::default()
+        }
+    }
+    /// Reads what comes between two messages. True when the sub-agents have changed.
     pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
         let r = &mut h.progress.agents;
-        if !r.running() && !self.attends() {
+        if !self.works(r) && !self.attends() {
             return false;
         }
         if let Some(b) = &mut self.subscription {
@@ -102,7 +116,29 @@ impl Engine {
     }
     /// A stopped turn may still be waiting for its process to finish.
     pub fn can_release(&self) -> bool {
-        self.winding.as_ref().is_none_or(|w| w.over()) && !self.speaks() && self.chores().is_empty()
+        self.winding.as_ref().is_none_or(|w| w.over()) && !self.talks() && self.chores().is_empty()
+    }
+    /// Something of the last answer still works: a sub-agent of `crew`, a command that was
+    /// left running, or the assistant itself without having been asked. All of that ends
+    /// with this engine.
+    pub fn works(&self, crew: &Roster) -> bool {
+        crew.running() || self.talks() || !self.chores().is_empty()
+    }
+    fn talks(&self) -> bool {
+        self.subscription.as_ref().is_some_and(Backend::talks)
+    }
+    /// Nobody listens to what the assistant has begun to say by itself.
+    pub fn unheard(&mut self) {
+        if let Some(conn) = &mut self.subscription {
+            conn.unheard()
+        }
+    }
+    /// Ends everything that still works beside the chat.
+    pub(crate) fn stop(&mut self, crew: &mut Roster) {
+        if let Some(conn) = self.disconnect() {
+            self.winding = Winding::start(conn, crew)
+        }
+        crew.stopped()
     }
     /// Something can still come before the next message.
     pub fn attends(&self) -> bool {
@@ -124,7 +160,7 @@ impl Engine {
     }
     /// A turn that the assistant began by itself, as after a command it left running.
     pub fn listen(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
-        let Some(conn) = self.subscription.as_mut().filter(|conn| conn.speaks()) else {
+        let Some(conn) = self.subscription.as_mut().filter(|conn| conn.talks()) else {
             return Ok(());
         };
         out.session(chat);
@@ -141,19 +177,39 @@ impl Engine {
         }
         if result.is_ok() {
             out.event(Event::Stop("Tamamlandı".into()))
-        } else if let Some(conn) = self.disconnect()
-            && out.cancelled()
-        {
-            self.winding = Winding::start(conn, &out.state().progress.agents)
+        } else {
+            self.broke_off(out, true)
         }
         result
     }
-    pub fn reconfigure(&mut self, chat: &Chat) {
-        if let Some(conn) = &mut self.subscription
-            && !conn.reconfigure(chat)
-        {
-            self.disconnect();
+    /// A turn without a good end takes the connection with it, and that takes the sub-agents.
+    fn broke_off(&mut self, out: &mut dyn Sink, winds: bool) {
+        let Some(conn) = self.disconnect().filter(|_| out.cancelled()) else {
+            return;
+        };
+        let crew = &mut out.state().progress.agents;
+        if winds {
+            self.winding = Winding::start(conn, crew)
         }
+        if crew.running() {
+            // The user has ended them, so nobody has to wonder what became of them.
+            crew.stopped();
+            out.agents()
+        }
+    }
+    /// False when only a new process can do what the chat asks for now.
+    fn adapts(&mut self, chat: &Chat) -> bool {
+        let conn = self.subscription.as_mut();
+        conn.is_none_or(|conn| conn.reconfigure(chat))
+    }
+    /// Another process does it. That never ends a sub-agent: it works for something that the
+    /// user has asked for, and a setting that has changed since does not take that back.
+    fn restart(&mut self, out: &mut dyn Sink) -> Result<(), String> {
+        if self.subscription.is_some() && out.state().progress.agents.running() {
+            return Err(told(CREW.into(), out));
+        }
+        self.disconnect();
+        Ok(())
     }
     /// Somebody has gone on with the chat outside of this engine, as in a terminal. An
     /// assistant reads its log only when it starts, so the next message needs a new one.
@@ -233,7 +289,7 @@ impl Engine {
                 .ok_or("Abonelik bağlantısı bulunamadı.")?;
             match conn.prepare(chat, out) {
                 Ok(Ready::Yes) => return Ok(()),
-                Ok(Ready::Restart) => drop(self.disconnect()),
+                Ok(Ready::Restart) => self.restart(out)?,
                 Ok(Ready::No(why)) => {
                     out.event(Event::Notice(why.clone()));
                     return Err(why);
@@ -268,16 +324,17 @@ impl Engine {
             // Do not retain a partially configured client on failure. A retry
             // must never silently send with the provider's default settings.
             for (kind, choice) in [
-                ("mode", choices.mode),
-                ("model", choices.model),
-                ("effort", choices.effort),
+                ("mode", &choices.mode),
+                ("model", &choices.model),
+                ("effort", &choices.effort),
             ] {
                 if let Some(value) = choice {
-                    client.configure(kind, &value, out)?;
+                    client.configure(kind, value, out)?;
                 }
             }
             self.local = Some(client);
-            opening.acp_choice = Default::default();
+            // The next connection begins with the defaults of the agent again.
+            opening.acp_choice = choices;
             *chat = opening;
         }
         self.sync(chat);
@@ -287,7 +344,16 @@ impl Engine {
         if let Some(c) = &self.local {
             let current = |s: &str| (!s.is_empty()).then(|| s.to_owned());
             chat.model = current(&c.settings.model.current);
-            chat.effort = current(&c.settings.effort.current)
+            chat.effort = current(&c.settings.effort.current);
+            // What was chosen may have changed since, as a mode does with the plan.
+            let keep = &mut chat.acp_choice;
+            for (choice, now) in [
+                (&mut keep.model, &c.settings.model.current),
+                (&mut keep.effort, &c.settings.effort.current),
+                (&mut keep.mode, &c.settings.mode.current),
+            ] {
+                *choice = choice.take().and_then(|_| current(now))
+            }
         }
     }
     pub fn configure(
@@ -327,6 +393,12 @@ impl Engine {
             .as_mut()
             .ok_or("Önce modelleri yükle.")?
             .configure(kind, value, out)?;
+        let choice = &mut chat.acp_choice;
+        match kind {
+            "model" => choice.model = Some(value.into()),
+            "effort" => choice.effort = Some(value.into()),
+            _ => choice.mode = Some(value.into()),
+        }
         self.sync(chat);
         Ok(())
     }
@@ -429,7 +501,9 @@ impl Engine {
             self.lock = Some(Arc::new(claim(chat.connection, id, out)?))
         }
         let _busy = self.holds().and_then(takeover::busy);
-        self.reconfigure(chat);
+        if !self.adapts(chat) {
+            self.restart(out)?
+        }
         self.ready(chat, out)?;
         let conn = self
             .subscription
@@ -482,15 +556,12 @@ impl Engine {
         }
         if result.is_ok() {
             out.event(Event::Stop("Tamamlandı".into()));
-            if loose {
+            if loose && !self.works(&out.state().progress.agents) {
                 // Nobody would see what it still does.
                 self.disconnect();
             }
-        } else if let Some(conn) = self.disconnect()
-            && out.cancelled()
-            && !chat.background
-        {
-            self.winding = Winding::start(conn, &out.state().progress.agents)
+        } else {
+            self.broke_off(out, !chat.background)
         }
         result
     }

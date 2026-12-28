@@ -13,7 +13,19 @@ use iced::{
     },
     keyboard::{self, Key, key::Named},
 };
-use std::any::Any;
+use std::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Escape has ended the preview of a picker, and means nothing else then.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+pub(crate) fn take_escape() {
+    TAKEN.store(true, Ordering::Release)
+}
+pub(crate) fn took_escape() -> bool {
+    TAKEN.swap(false, Ordering::AcqRel)
+}
 
 #[derive(Default)]
 struct Focus(bool, Option<usize>);
@@ -378,7 +390,10 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
                 }
                 Named::Home => focus.1 = Some(0),
                 Named::End => focus.1 = Some(len - 1),
-                Named::Escape if focus.1.is_some() => focus.1 = None,
+                Named::Escape if focus.1.is_some() => {
+                    focus.1 = None;
+                    take_escape()
+                }
                 Named::Enter | Named::Space => {
                     if !*repeat {
                         if let Some(i) = focus.1.take().filter(|i| *i < len) {

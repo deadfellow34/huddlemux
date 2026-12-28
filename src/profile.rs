@@ -57,8 +57,8 @@ impl ProjectProfile {
             verify_retries: 1,
             ..Self::default()
         };
-        for raw in text.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
+        for line in statements(text) {
+            let line = line.trim();
             if line.is_empty() || line.starts_with('[') {
                 continue;
             }
@@ -187,14 +187,55 @@ fn unquote(raw: &str) -> String {
     s.to_owned()
 }
 
+/// The parts between `mark`, wherever that does not stand in quotes.
+fn pieces(text: &str, mark: char) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quote = None;
+    let mut escaped = false;
+    for c in text.chars() {
+        if quote.is_none() && c == mark {
+            parts.push(String::new());
+            continue;
+        }
+        if escaped {
+            escaped = false
+        } else if c == '\\' && quote == Some('"') {
+            escaped = true
+        } else if quote == Some(c) {
+            quote = None
+        } else if quote.is_none() && matches!(c, '"' | '\'') {
+            quote = Some(c)
+        }
+        parts.last_mut().expect("one is always there").push(c)
+    }
+    parts
+}
+/// The lines without their comments. A list can go on over several of them.
+fn statements(text: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut open = false;
+    for raw in text.lines() {
+        let line = pieces(raw, '#').swap_remove(0);
+        let line = line.trim();
+        match all.last_mut().filter(|_| open) {
+            Some(list) => list.push_str(line),
+            None => all.push(line.to_owned()),
+        }
+        let whole = all.last().map_or("", |line| line);
+        let list = whole.split_once('=').map(|(_, v)| v.trim());
+        open = list.is_some_and(|v| v.starts_with('[') && !v.ends_with(']'));
+    }
+    all
+}
+
 fn parse_array(raw: &str) -> Vec<String> {
     let s = raw.trim();
     let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Vec::new();
     };
-    inner
-        .split(',')
-        .map(|part| clean(&unquote(part)))
+    pieces(inner, ',')
+        .into_iter()
+        .map(|part| clean(&unquote(&part)))
         .filter(|item| !item.is_empty())
         .take(32)
         .collect()
@@ -262,6 +303,9 @@ impl DecisionLog {
         let path = Self::path_in(base, dir);
         if let Some(parent) = path.parent() {
             system::private(parent).map_err(|e| e.to_string())?;
+        }
+        if let Ok(old) = fs::read(&path) {
+            system::keep_damaged(&path, &old)?;
         }
         system::atomic(&path, self.encode().as_bytes()).map_err(|e| e.to_string())
     }
@@ -385,6 +429,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_damaged_log_is_kept_beside_the_new_one() {
+        let base = std::env::temp_dir().join(format!("hmx-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = DecisionLog::path_in(&base, &base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let kept = || {
+            let all = fs::read_dir(path.parent().unwrap()).unwrap().flatten();
+            let all = all.map(|e| e.path()).filter(|p| *p != path);
+            all.map(|p| fs::read(p).unwrap()).collect::<Vec<_>>()
+        };
+        fs::write(&path, r#"{"items":[{"id":1,"text":"Yarım"#).unwrap();
+        let mut log = DecisionLog::load_in(&base, &base);
+        assert!(log.add("SQLite kullanılacak", false));
+        log.save_in(&base, &base).unwrap();
+        assert_eq!(kept().len(), 1);
+        assert!(String::from_utf8_lossy(&kept()[0]).contains("Yarım"));
+        // One that is whole needs no copy.
+        log.save_in(&base, &base).unwrap();
+        assert_eq!(kept().len(), 1);
+        assert_eq!(DecisionLog::load_in(&base, &base), log);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn parses_project_profile_and_blocks_full_mode() {
         let toml = r#"
 # comment
@@ -414,6 +483,15 @@ deny = ["rm -rf"]
         assert_eq!(p.deny, ["rm -rf"]);
         let decoded = ProjectProfile::decode(&json::parse(p.encode().as_bytes()).unwrap());
         assert_eq!(decoded, p);
+    }
+
+    #[test]
+    fn a_list_over_several_lines_is_read_whole() {
+        let toml = "deny = [ # hiç biri\n  \"rm -rf\",\n  \"echo a, b # c\", # neden\n  'sudo',\n]\nmodel = \"m\"\nallow = []\n";
+        let p = ProjectProfile::parse(toml);
+        assert_eq!(p.deny, ["rm -rf", "echo a, b # c", "sudo"]);
+        assert_eq!(p.model, "m");
+        assert!(p.allow.is_empty());
     }
 
     #[test]

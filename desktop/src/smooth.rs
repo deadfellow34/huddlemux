@@ -27,6 +27,7 @@ struct State {
     pending_x: f32,
     pending_y: f32,
     last: Option<Instant>,
+    shift: bool,
 }
 
 impl State {
@@ -37,6 +38,13 @@ impl State {
         self.pending_x = 0.0;
         self.pending_y = 0.0;
         self.last = None;
+    }
+    /// With Shift the wheel goes sideways. A Mac turns the lines itself.
+    fn turned(&self, x: f32, y: f32) -> (f32, f32) {
+        match self.shift && !cfg!(target_os = "macos") {
+            true => (y, x),
+            false => (x, y),
+        }
     }
     fn add_lines(&mut self, x: f32, y: f32) {
         // Flipping scroll direction cancels opposite momentum immediately for snappy feel.
@@ -86,15 +94,30 @@ impl State {
 struct Smooth<'a> {
     content: El<'a>,
     enabled: bool,
+    /// Hears at once that the wheel turns, and whether upwards.
+    turns: Option<fn(bool) -> Msg>,
 }
 
 /// Wraps a scrollable element with smooth momentum wheel scrolling when `enabled` is true.
 pub fn smooth<'a>(content: impl Into<El<'a>>, enabled: bool) -> El<'a> {
+    turning(content, enabled, None)
+}
+/// The same, and says at the first turn of the wheel where it goes: the way itself is covered
+/// a little later, and what grows meanwhile would take the reader back.
+pub fn turning<'a>(
+    content: impl Into<El<'a>>,
+    enabled: bool,
+    turns: Option<fn(bool) -> Msg>,
+) -> El<'a> {
     let content = content.into();
     if !enabled {
         return content;
     }
-    El::new(Smooth { content, enabled })
+    El::new(Smooth {
+        content,
+        enabled,
+        turns,
+    })
 }
 
 impl Widget<Msg, Theme, Renderer> for Smooth<'_> {
@@ -163,13 +186,20 @@ impl Widget<Msg, Theme, Renderer> for Smooth<'_> {
                 Event::Mouse(mouse::Event::WheelScrolled {
                     delta: mouse::ScrollDelta::Lines { x, y },
                 }) if cursor.is_over(layout.bounds()) => {
-                    state.add_lines(*x, *y);
+                    let (x, y) = state.turned(*x, *y);
+                    state.add_lines(x, y);
+                    if let Some(turns) = self.turns.filter(|_| y != 0.0) {
+                        shell.publish(turns(y > 0.0))
+                    }
                     shell.capture_event();
                     shell.request_redraw();
                     return;
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                     state.reset();
+                }
+                Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => {
+                    state.shift = held.shift()
                 }
                 Event::Window(window::Event::RedrawRequested(now)) if state.active() => {
                     let (dx, dy) = state.step(*now);
@@ -262,5 +292,8 @@ mod tests {
         s.add_lines(0.0, -3.0);
         s.add_lines(0.0, 1.0);
         assert!(s.pending_y > 0.0);
+        s.shift = true;
+        let sideways = !cfg!(target_os = "macos");
+        assert_eq!(s.turned(0.0, 2.0) == (2.0, 0.0), sideways);
     }
 }

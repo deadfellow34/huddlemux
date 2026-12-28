@@ -20,8 +20,8 @@ pub fn path(cx: &Path, cl: &Path) -> Option<PathBuf> {
     if env::var_os("HUDDLEMUX_NO_CACHE").is_some() || env::var_os("ORTAK_NO_CACHE").is_some() {
         return None;
     }
-    // Earlier indexes could include a parent's history in a Codex child's usage.
-    Some(crate::system::cache_dir()?.join(format!("v2-{:016x}.idx", hash((cx, cl)))))
+    // Earlier indexes did not know which cache writes are kept for an hour.
+    Some(crate::system::cache_dir()?.join(format!("v3-{:016x}.idx", hash((cx, cl)))))
 }
 
 #[derive(Default)]
@@ -72,6 +72,7 @@ pub fn load(path: &Path, preview: bool) -> Option<HashMap<u64, Cached>> {
                 read: c.next()?.parse().ok()?,
                 write: c.next()?.parse().ok()?,
                 total: c.next()?.parse().ok()?,
+                hour: c.next()?.parse().ok()?,
             };
             item.calls.push(Call {
                 at,
@@ -110,8 +111,8 @@ pub fn save<'a>(path: &Path, items: impl Iterator<Item = (u64, &'a Log)>) -> io:
             }
             let _ = writeln!(
                 body,
-                "\t{}\t{}\t{}\t{}\t{}",
-                t.input, t.output, t.read, t.write, t.total
+                "\t{}\t{}\t{}\t{}\t{}\t{}",
+                t.input, t.output, t.read, t.write, t.total, t.hour
             );
         }
         if body.len() as u64 > LIMIT - 64 {

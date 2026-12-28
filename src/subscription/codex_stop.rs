@@ -315,6 +315,12 @@ pub(super) mod tests {
 
     const AGES: Duration = Duration::from_secs(60);
 
+    /// The same for an engine whose owner looks at it between two messages.
+    pub(crate) fn scripted(provider: Provider, script: &str) -> Backend {
+        let mut conn = conn(script);
+        (conn.provider, conn.heeded) = (provider, true);
+        conn
+    }
     /// A turn "t1" on the thread "d", and a program that says what the script says.
     pub(in crate::subscription) fn conn(script: &str) -> Backend {
         let mut sh = Command::new("sh");
@@ -342,9 +348,11 @@ pub(super) mod tests {
             background: false,
             chores: Default::default(),
             heeded: false,
-            speaks: false,
+            own: Default::default(),
+            quiet: Instant::now(),
             gone: false,
             lock: None,
+            deny: Vec::new(),
             commands: Default::default(),
             turns,
         }

@@ -27,7 +27,11 @@ fn press(a: &mut App, key: Key, held: Modifiers) {
         key,
         held,
     };
-    let heard = Heard { press, text: None };
+    let heard = Heard {
+        press,
+        text: None,
+        taken: false,
+    };
     let waits = a.awaiting().is_some();
     if let Some(msg) = meant(&a.prefs.keys, waits, heard) {
         let _ = a.update(msg);
@@ -137,6 +141,7 @@ fn a_letter_types_only_while_nothing_waits() {
             held: Modifiers::default(),
         },
         text: Some("a".into()),
+        taken: false,
     };
     let own = Own::default();
     assert!(matches!(meant(&own, false, heard()), Some(Msg::TypeOn(text)) if text == "a"));
@@ -158,4 +163,31 @@ fn the_keys_go_through_the_file_of_the_settings() {
     assert_eq!(read.keys, a.prefs.keys);
     let old = crate::platform::Prefs::parse(br#"{"theme":2}"#);
     assert_eq!(old.keys, Own::default());
+}
+
+#[test]
+fn escape_closes_what_a_field_stands_in_but_not_after_a_picker() {
+    let escape = |repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let hears = |repeat| hear(escape(repeat), Status::Captured, iced::window::Id::unique());
+    let heard = || hears(false).is_some();
+    crate::layer::took_escape();
+    assert!(heard(), "a field with the caret has taken it");
+    crate::layer::take_escape();
+    assert!(!heard() && heard());
+    // A key that is held down belongs to the same picker.
+    crate::layer::take_escape();
+    assert!(hears(true).is_none() && heard());
+    let own = Own::default();
+    let said = meant(&own, false, hears(false).unwrap());
+    assert!(matches!(said, Some(Msg::Mild(_))));
 }

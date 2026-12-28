@@ -107,6 +107,7 @@ fn handoff_links_the_previous_session_after_the_new_id_arrives() {
     let mut a = app(&TALK);
     a.tab().chat.id = Some("first".into());
     let source = a.chat_key(a.current()).unwrap();
+    a.notes.file(&source, "İş", 2);
     continue_with(&mut a, Connection::Claude);
     assert_eq!(a.previous_chat(), Some(source.as_str()));
     let _ = a.update(Msg::RemoveContext);
@@ -120,6 +121,24 @@ fn handoff_links_the_previous_session_after_the_new_id_arrives() {
     assert_eq!(a.previous_chat(), Some(source.as_str()));
     let label = a.handoff_label(None, Some(&key), Connection::Claude);
     assert_eq!(label.as_deref(), Some("Codex → Claude"));
+    // Its folder and its colour go along.
+    assert_eq!((a.chat_folder(&key), a.chat_tint(&key)), (Some("İş"), 2));
+}
+
+#[test]
+fn an_earlier_session_that_was_used_again_stands_in_the_list() {
+    let mut a = App::new().0;
+    a.notes.link("Codex:b", "Claude:a");
+    let folds = |first: i64, second: i64| {
+        let listed = [("Claude:a", first), ("Codex:b", second)];
+        a.handoff_sources(listed.into_iter()).contains("Claude:a")
+    };
+    assert!(folds(1000, 2000) && folds(1000, i64::MAX));
+    // Its last lines may be written just after the change.
+    assert!(folds(2030, 2000));
+    assert!(!folds(9000, 2000));
+    // One that is not listed takes no row away.
+    assert!(a.handoff_sources([("Claude:a", 1)].into_iter()).is_empty());
 }
 
 #[test]
@@ -345,8 +364,203 @@ fn the_form_says_why_messages_are_missing() {
     let mut a = app(&rows);
     let _ = a.update(Msg::Switch(Connection::Claude));
     let texts = Window::new().texts(&a);
-    let why = "16 mesaj sınıra sığmadı. 1 mesaj parola veya adres içerebilir, listeye alınmadı.";
+    let why = "16 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
     assert!(texts.contains(&why.into()), "{texts:?}");
+}
+#[test]
+fn the_form_says_that_a_password_in_a_quote_is_hidden() {
+    let mut a = app(&TALK);
+    let words = "Şifre: hunter2. Sonra https://docs.rs/iced sayfasına bak.";
+    a.tab().add_doc(Doc::new(true, words.into()));
+    let _ = a.update(Msg::Switch(Connection::Claude));
+    let mut w = Window::new();
+    let note = "1 alıntıdaki parola ve anahtarlar [REDACTED] olarak gizlendi.";
+    assert!(w.texts(&a).contains(&note.into()));
+    let shown = "Şifre: [REDACTED]. Sonra https://docs.rs/iced sayfasına bak.";
+    assert!(w.texts(&a).contains(&shown.into()), "{:?}", w.texts(&a));
+    // It says so of the list, whatever is picked in it.
+    act(&mut a, Act::All(false));
+    assert!(w.texts(&a).contains(&note.into()));
+}
+#[test]
+fn all_reasons_leave_room_for_the_buttons() {
+    let mut rows: Vec<_> = (0..40)
+        .map(|n| (n % 2 == 0, format!("Mesaj {n}")))
+        .collect();
+    rows.push((true, "password=PRIVATE".into()));
+    rows.push((true, "Şifre: hunter2. Sonra devam et.".into()));
+    let rows: Vec<_> = rows.iter().map(|(u, t)| (*u, t.as_str())).collect();
+    let mut a = app(&rows);
+    let _ = a.update(Msg::Switch(Connection::Claude));
+    for zoom in [100, 125] {
+        a.prefs.zoom = zoom;
+        let size = crate::preferences::minimum_size(a.prefs.zoomed());
+        let _ = a.update(Msg::Size(size));
+        for language in [
+            crate::lang::Language::Turkish,
+            crate::lang::Language::English,
+        ] {
+            a.prefs.language = language;
+            let mut w = Window::of(size);
+            let (last, leave) = match language {
+                crate::lang::Language::Turkish => ("[REDACTED] olarak gizlendi.", "Vazgeç"),
+                crate::lang::Language::English => ("hidden as [REDACTED].", "Cancel"),
+            };
+            let reasons = w.spot(&a, last).unwrap();
+            let bar = w.spot(&a, leave).unwrap();
+            assert!(reasons.y + reasons.height <= bar.y, "{reasons:?} {bar:?}");
+            assert!(bar.y + bar.height <= size.height, "{bar:?} {size:?}");
+        }
+    }
+    crate::lang::choose(crate::lang::Language::Turkish);
+}
+#[test]
+fn the_line_over_the_box_counts_what_stays_out() {
+    // What goes along, and beside it what does not.
+    let line = |a: &App| {
+        let texts = Window::new().texts(a);
+        let mut texts = texts.into_iter();
+        let goes = texts.find(|t| t.contains("alıntı eklenecek"))?;
+        let stays = texts.next().filter(|t| t.contains("dışarıda kalıyor"));
+        Some(
+            [Some(goes), stays]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut a = app(&TALK);
+    continue_with(&mut a, Connection::Claude);
+    let all = "Codex → Claude · İlk mesaja 3 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [all]);
+    let rows: Vec<_> = (0..30)
+        .map(|n| (n % 2 == 0, format!("Mesaj {n}")))
+        .collect();
+    let mut rows: Vec<_> = rows.iter().map(|(u, t)| (*u, t.as_str())).collect();
+    rows.push((false, "password=PRIVATE"));
+    // A turn without any text is nobody's loss.
+    rows.push((false, " "));
+    let mut a = app(&rows);
+    continue_with(&mut a, Connection::Claude);
+    let goes = "Codex → Claude · İlk mesaja 24 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "7 mesaj dışarıda kalıyor"]);
+    a.prefs.language = crate::lang::Language::English;
+    let english = Window::new().texts(&a);
+    a.prefs.language = crate::lang::Language::Turkish;
+    for most in [
+        "Codex → Claude · 24 quotes will accompany your first message",
+        "7 messages are left out",
+    ] {
+        assert!(english.contains(&most.into()), "{english:?}");
+    }
+    act(&mut a, Act::Review);
+    let why = "6 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
+    assert!(Window::new().texts(&a).contains(&why.into()));
+    // What the user leaves out stays out as well.
+    act(&mut a, Act::Toggle(3));
+    act(&mut a, Act::Go(true));
+    let goes = "Codex → Claude · İlk mesaja 23 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "8 mesaj dışarıda kalıyor"]);
+    // The next assistant only gets what this one was told, and what came after it.
+    a.tab().add_doc(Doc::new(true, "Yeni soru".into()));
+    a.tab().add_doc(Doc::new(false, "Yeni yanıt".into()));
+    continue_with(&mut a, Connection::LocalAcp(Profile::OpenCode));
+    let now = line(&a).unwrap();
+    let goes = "İlk mesaja 24 alıntı eklenecek";
+    assert!(now[0].ends_with(goes), "{now:?}");
+    assert_eq!(now[1..], ["9 mesaj dışarıda kalıyor"]);
+    act(&mut a, Act::Review);
+    assert!(
+        Window::new()
+            .texts(&a)
+            .contains(&"1 mesaj sınıra sığmadı.".into())
+    );
+    // The quotes of a copy or a branch have no such change.
+    let mut a = app(&rows);
+    let _ = a.update(Msg::Switch(Connection::Claude));
+    act(&mut a, Act::Go(true));
+    let goes = "İlk mesaja önceki sohbetten 24 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "7 mesaj dışarıda kalıyor"]);
+    // Nobody knows how many there are over the page that was read.
+    for (rows, most) in [
+        (&rows[..], "en az 7 mesaj dışarıda kalıyor"),
+        (&TALK, "daha eski mesajlar dışarıda kalıyor"),
+    ] {
+        let mut a = app(rows);
+        a.tab().chat.id = Some("original".into());
+        a.tab().end = Some(2048);
+        continue_with(&mut a, Connection::Claude);
+        assert_eq!(line(&a).unwrap()[1..], [most]);
+    }
+}
+#[test]
+fn the_number_over_the_box_is_whole_in_the_smallest_window() {
+    use crate::lang::Language::{English, Turkish};
+    let rows: Vec<_> = (0..40)
+        .map(|n| (n % 2 == 0, format!("Mesaj {n}")))
+        .collect();
+    let rows: Vec<_> = rows.iter().map(|(u, t)| (*u, t.as_str())).collect();
+    let mut a = app(&rows);
+    a.tab().chat.id = Some("original".into());
+    a.tab().end = Some(2048);
+    continue_with(&mut a, Connection::Claude);
+    for (zoom, language) in [
+        (100, Turkish),
+        (100, English),
+        (125, Turkish),
+        (125, English),
+    ] {
+        a.prefs.zoom = zoom;
+        a.prefs.language = language;
+        let size = crate::preferences::minimum_size(a.prefs.zoomed());
+        let _ = a.update(Msg::Size(size));
+        let mut w = Window::of(size);
+        let (goes, stays, remove) = match language {
+            Turkish => (
+                "Codex → Claude",
+                "en az 16 mesaj dışarıda",
+                "Alıntıları çıkar",
+            ),
+            English => ("Codex → Claude", "at least 16 messages", "Remove quotes"),
+        };
+        let goes = w.spot(&a, goes).unwrap();
+        let words = w.texts(&a);
+        let words = words.iter().find(|t| t.contains(stays)).unwrap();
+        let stays = w.spot(&a, stays).unwrap();
+        let remove = w.spot(&a, remove).unwrap();
+        let whole = crate::fit::measure_raw(words, 13., crate::theme::weight(Default::default()));
+        assert!(stays.width >= whole - 1., "{stays:?} {whole}");
+        assert!(stays.x + stays.width <= remove.x, "{stays:?} {remove:?}");
+        // On a line of its own where both have no room, never one over the other.
+        let below = stays.y >= goes.y + goes.height;
+        assert!(
+            below || stays.x >= goes.x + goes.width,
+            "{goes:?} {stays:?}"
+        );
+    }
+    crate::lang::choose(Turkish);
+}
+#[test]
+fn an_assistant_that_comes_back_only_misses_what_was_said_since() {
+    let long: Vec<_> = (0..40).map(|n| (n % 2 == 0, format!("Eski {n}"))).collect();
+    let long: Vec<_> = long.iter().map(|(u, t)| (*u, t.as_str())).collect();
+    let mut a = app(&long);
+    a.tab().chat.id = Some("original".into());
+    a.tab().end = Some(2048);
+    continue_with(&mut a, Connection::Claude);
+    let carry = a.current().carry.as_ref().unwrap();
+    assert_eq!((carry.missed, carry.older), (16, true));
+    a.tab().chat.id = Some("second".into());
+    a.tab().carry = None;
+    a.tab().add_doc(Doc::new(true, "Yeni soru".into()));
+    a.tab().add_doc(Doc::new(false, "Yeni yanıt".into()));
+    a.tab().add_doc(Doc::new(true, "password=PRIVATE".into()));
+    continue_with(&mut a, Connection::Codex);
+    assert_eq!(a.current().chat.id.as_deref(), Some("original"));
+    // It knows the older messages itself.
+    let carry = a.current().carry.as_ref().unwrap();
+    assert_eq!((carry.count, carry.missed, carry.older), (2, 1, false));
+    assert_eq!((carry.guarded, carry.unfit()), (1, 0));
 }
 #[test]
 fn the_form_warns_of_a_paid_connection_and_of_a_missing_program() {
@@ -804,4 +1018,241 @@ fn groups_leave_out_removed_decisions_and_keep_a_local_source() {
     assert!(!outgoing.contains("UTF-8"));
     continue_with(&mut a, Connection::Codex);
     assert!(!a.current().carry.as_ref().unwrap().prefix.contains("UTF-8"));
+}
+
+#[test]
+fn switching_back_before_a_reply_reuses_the_local_session_without_quoting_it() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    continue_with(&mut a, Connection::Codex);
+    assert_eq!(a.current().chat.id.as_deref(), Some("original"));
+    assert_eq!(a.current().docs.len(), TALK.len());
+    assert!(a.current().carry.is_none());
+    assert_eq!(a.tabs.len(), 1);
+}
+
+fn sends(a: &mut App, words: &str) -> String {
+    use crate::worker::{Command, Handle};
+    let (worker, inbox) = Handle::idle();
+    let t = a.tab();
+    t.worker = Some(worker);
+    t.chat.cwd = std::env::temp_dir();
+    let _ = a.dispatch(Command::Send(words.into()), None);
+    match inbox.try_recv().unwrap().cmd {
+        Command::Send(message) => message.text,
+        _ => String::new(),
+    }
+}
+fn ends(a: &mut App, id: &str, result: Result<(), String>) {
+    let mut chat = a.current().chat.clone();
+    chat.id = Some(id.into());
+    let done = crate::worker::Output::Done(Box::new(chat), result);
+    a.tab().apply_output(done)
+}
+
+#[test]
+fn a_returning_assistant_gets_all_answers_it_has_missed_and_a_third_one_the_rest() {
+    let old: Vec<_> = (0..24).map(|n| (n % 2 == 0, format!("Eski {n}"))).collect();
+    let old: Vec<_> = old.iter().map(|(u, t)| (*u, t.as_str())).collect();
+    let mut a = app(&old);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    assert!(sends(&mut a, "Yeni soru 0").contains("Eski 23"));
+    ends(&mut a, "second", Ok(()));
+    a.tab().chat.cwd = "/proje".into();
+    for n in 1..10 {
+        a.tab().add_doc(Doc::new(true, format!("Yeni soru {n}")));
+        a.tab().add_doc(Doc::new(false, format!("Yeni yanıt {n}")));
+    }
+    a.tab().continuation.as_mut().unwrap().sessions[0].chat.cwd = "/proje".into();
+    continue_with(&mut a, Connection::Codex);
+    assert_eq!(a.current().chat.id.as_deref(), Some("original"));
+    let carry = a.current().carry.as_ref().unwrap();
+    for n in 1..10 {
+        assert!(carry.prefix.contains(&format!("Yeni yanıt {n}\"")), "{n}")
+    }
+    assert!(!carry.prefix.contains("Eski") && carry.omitted == 0);
+    // The third one knows nothing of either.
+    continue_with(&mut a, Connection::LocalAcp(Profile::OpenCode));
+    let prefix = &a.current().carry.as_ref().unwrap().prefix;
+    assert!(prefix.contains("Eski 0") && prefix.contains("Yeni yanıt 9"));
+}
+
+#[test]
+fn quotes_stay_when_the_returning_assistant_was_never_asked() {
+    use huddlemux_core::failure::{Failure, Kind};
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    a.tab().chat.id = Some("second".into());
+    a.tab().carry = None;
+    a.tab().add_doc(Doc::new(false, "Claude yaptı.".into()));
+    continue_with(&mut a, Connection::Codex);
+    assert!(sends(&mut a, "Devam").contains("Claude yaptı."));
+    ends(&mut a, "original", Err("Proje dizini bulunamadı.".into()));
+    assert!(a.current().carry.is_some());
+    let _ = sends(&mut a, "Devam");
+    a.tab().apply_output(crate::worker::Output::Notice(
+        huddlemux_core::stream::Event::Failure(Failure::of(Kind::Interrupted)),
+    ));
+    ends(&mut a, "original", Err(String::new()));
+    assert!(a.current().carry.is_none(), "it may have read them");
+}
+
+#[test]
+fn a_message_that_nobody_answered_goes_along_when_switching_back() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    a.tab().add_doc(Doc::new(true, "Sunucuyu kapat".into()));
+    continue_with(&mut a, Connection::Codex);
+    let t = a.current();
+    assert_eq!(t.chat.id.as_deref(), Some("original"));
+    let carry = t.carry.as_ref().unwrap();
+    assert!(carry.count == 1 && carry.prefix.contains("Sunucuyu kapat"));
+    let previous = t.continuation.as_ref().unwrap();
+    assert_eq!(
+        (previous.from, &previous.source),
+        (Connection::Claude, &None)
+    );
+}
+
+#[test]
+fn a_third_assistant_gets_the_history_after_a_switch_there_and_back() {
+    let third = Connection::LocalAcp(Profile::OpenCode);
+    // Nothing was sent to the second one, or it failed before it had a session.
+    for asked in [false, true] {
+        let mut a = app(&TALK);
+        a.tab().chat.id = Some("original".into());
+        continue_with(&mut a, Connection::Claude);
+        act(&mut a, Act::Review);
+        let hidden = a.current().transfer.as_ref().unwrap().plan.excerpts[1]
+            .text
+            .clone();
+        act(&mut a, Act::Toggle(1));
+        act(&mut a, Act::Go(true));
+        if asked {
+            a.tab().add_doc(Doc::new(true, "Sunucuyu kapat".into()));
+        }
+        continue_with(&mut a, Connection::Codex);
+        assert_eq!(a.current().carry.is_some(), asked);
+        continue_with(&mut a, third);
+        let prefix = &a.current().carry.as_ref().unwrap().prefix;
+        assert!(
+            prefix.contains(TALK[2].1) && !prefix.contains(&hidden),
+            "{asked}"
+        );
+        assert_eq!(prefix.contains("Sunucuyu kapat"), asked);
+    }
+}
+
+#[test]
+fn a_third_assistant_is_not_held_to_the_room_of_one_that_was_never_asked() {
+    let third = Connection::LocalAcp(Profile::OpenCode);
+    let mut a = app(&TALK);
+    a.tab().add_doc(Doc::new(false, "Gizli yanıt".into()));
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    act(&mut a, Act::Review);
+    act(&mut a, Act::Toggle(3));
+    act(&mut a, Act::Go(true));
+    // Only the end had room there.
+    let carry = a.tab().carry.as_mut().unwrap();
+    carry.excerpts.drain(..2);
+    carry.rebuild();
+    assert!(!carry.prefix.contains(TALK[1].1));
+    continue_with(&mut a, third);
+    let carry = a.current().carry.as_ref().unwrap();
+    for (_, text) in &TALK[1..] {
+        assert_eq!(carry.prefix.matches(text).count(), 1, "{text}");
+    }
+    assert!(!carry.prefix.contains("Gizli yanıt"));
+    // Without any of it the user has said no to all of them.
+    let _ = a.update(Msg::RemoveContext);
+    continue_with(&mut a, Connection::Claude);
+    let carry = a.current().carry.as_ref();
+    assert!(carry.is_none_or(|c| !c.prefix.contains(TALK[1].1)));
+}
+
+#[test]
+fn what_was_left_out_once_stays_out_for_every_later_assistant() {
+    let (third, fourth) = (
+        Connection::LocalAcp(Profile::OpenCode),
+        Connection::LocalAcp(Profile::Antigravity),
+    );
+    for (asked, all) in [(true, false), (false, false), (true, true)] {
+        let mut a = app(&TALK);
+        a.tab().add_doc(Doc::new(false, "Gizli yanıt".into()));
+        a.tab().chat.id = Some("original".into());
+        continue_with(&mut a, Connection::Claude);
+        if all {
+            let _ = a.update(Msg::RemoveContext);
+        } else {
+            act(&mut a, Act::Review);
+            act(&mut a, Act::Toggle(3));
+            act(&mut a, Act::Go(true));
+        }
+        if asked {
+            if let Some(sent) = a.tab().carry.take() {
+                a.tab().quotes_told(sent)
+            }
+            a.tab().chat.id = Some("second".into());
+            a.tab().add_doc(Doc::new(true, "Soru".into()));
+            a.tab().add_doc(Doc::new(false, "İkincinin yanıtı".into()));
+        }
+        // Neither of these two is asked anything.
+        for to in [third, fourth] {
+            continue_with(&mut a, to);
+            let carry = a.current().carry.as_ref();
+            let text = carry.map(|c| c.prefix.as_str()).unwrap_or_default();
+            assert!(!text.contains("Gizli yanıt"), "{asked} {all}: {text}");
+            assert_eq!(text.contains(TALK[2].1), !all, "{asked} {all}: {text}");
+            assert_eq!(text.contains("İkincinin yanıtı"), asked);
+        }
+    }
+}
+
+#[test]
+fn quotes_that_were_never_sent_are_not_taken_for_known() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    let answers = |a: &mut App, id: &str, text: &str| {
+        let t = a.tab();
+        t.chat.id = Some(id.into());
+        // What waited went along with the message.
+        if let Some(sent) = t.carry.take() {
+            t.quotes_told(sent)
+        }
+        t.add_doc(Doc::new(true, format!("{text}?")));
+        t.add_doc(Doc::new(false, text.into()));
+    };
+    continue_with(&mut a, Connection::Claude);
+    answers(&mut a, "second", "İlk yanıt");
+    continue_with(&mut a, Connection::Codex);
+    assert!(
+        a.current()
+            .carry
+            .as_ref()
+            .unwrap()
+            .prefix
+            .contains("İlk yanıt")
+    );
+    // Codex is asked nothing.
+    continue_with(&mut a, Connection::Claude);
+    assert!(a.current().carry.is_none(), "it said that itself");
+    answers(&mut a, "second", "Son yanıt");
+    continue_with(&mut a, Connection::Codex);
+    let prefix = &a.current().carry.as_ref().unwrap().prefix;
+    assert!(prefix.contains("İlk yanıt") && prefix.contains("Son yanıt"));
+    assert!(!prefix.contains(TALK[2].1), "it knows its own messages");
+    continue_with(&mut a, Connection::LocalAcp(Profile::OpenCode));
+    let prefix = &a.current().carry.as_ref().unwrap().prefix;
+    for text in [TALK[2].1, "İlk yanıt", "Son yanıt"] {
+        assert_eq!(
+            prefix.matches(text).count(),
+            1 + usize::from(text != TALK[2].1),
+            "{text}"
+        );
+    }
 }

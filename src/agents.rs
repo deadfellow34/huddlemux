@@ -291,6 +291,11 @@ impl Agent {
             assignment: None,
         }
     }
+    /// Another process of this program on the same computer knows the name of its log.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn call(&mut self, id: &str) {
+        self.id = id.into()
+    }
     pub fn encode(&self) -> String {
         let history = self
             .history
@@ -467,6 +472,11 @@ impl Roster {
     pub fn running(&self) -> bool {
         self.rows.iter().any(|a| a.status.live())
     }
+    /// None of those that work has given a sign of life for so long.
+    pub(crate) fn silent(&self, limit: Duration) -> bool {
+        let mut live = self.rows.iter().filter(|a| a.status.live());
+        live.all(|a| a.updated.elapsed() >= limit)
+    }
     pub fn disconnected(&mut self) {
         for a in &mut self.rows {
             if a.status.live() {
@@ -486,6 +496,31 @@ impl Roster {
         for a in self.rows.iter_mut().filter(|a| a.status.live()) {
             a.set(Status::Stopped, None)
         }
+    }
+    /// The call that began an agent has come back. Nobody else tells of one that never
+    /// started, and a row that works for ever would keep its assistant. True when that is new.
+    pub(crate) fn returned(&mut self, v: &Value<'_>) -> bool {
+        if v["type"].text() != "user" {
+            return false;
+        }
+        let whole = v["tool_use_result"]["status"].text() == "completed";
+        let mut new = false;
+        for part in v["message"]["content"].items() {
+            let result = part["type"].text() == "tool_result";
+            let to = match part["is_error"].yes() {
+                true => Status::Failed,
+                false if whole => Status::Complete,
+                // Those in the background have only been launched by it.
+                false => continue,
+            };
+            let row = self.find(part["tool_use_id"].text()).filter(|_| result);
+            let row = row.map(|i| &mut self.rows[i]);
+            if let Some(a) = row.filter(|a| a.status.live()) {
+                a.set(to, None);
+                new = true
+            }
+        }
+        new
     }
     /// Codex ended the turn of a sub-agent because it was told to. True when that is new.
     pub(crate) fn interrupted(&mut self, v: &Value<'_>) -> bool {
