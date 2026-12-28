@@ -44,7 +44,10 @@ fn a_request_is_shown_completely_or_explained() {
         assert!(shown.known());
         assert_eq!((shown.action.as_str(), shown.detail), (name, full));
         assert_eq!(ask(name, r#"{"also":1}"#), Err(EMPTY), "{name}");
-        let long = format!(r#"{{"{key}":"x","also":{}}}"#, quote(&"x".repeat(8192)));
+        let long = format!(
+            r#"{{"{key}":"x","also":{}}}"#,
+            quote(&"x".repeat(crate::stream::ROOM))
+        );
         assert_eq!(ask(name, &long), Err(LONG), "{name}");
     }
     assert_eq!(ask("Bash", r#"{"command":" \n"}"#), Err(EMPTY));
@@ -55,7 +58,7 @@ fn a_request_is_shown_completely_or_explained() {
         assert_eq!((shown.action.as_str(), shown.known()), (name, false));
         assert_eq!(shown.detail, r#"{"a":[1,{"b":null}],"gizli<U+202E>":"x"}"#);
         assert_eq!(ask(name, "{}").unwrap().detail, "{}");
-        let long = format!(r#"{{"x":{}}}"#, quote(&"x".repeat(8192)));
+        let long = format!(r#"{{"x":{}}}"#, quote(&"x".repeat(crate::stream::ROOM)));
         assert_eq!(ask(name, &long), Err(LONG));
     }
     let long = "a".repeat(201);
@@ -188,7 +191,7 @@ fn a_question_that_cannot_be_shown_whole_is_refused() {
         &one.replace(r#""a""#, r#"" ""#),
         &one.replace(r#""c""#, r#""""#),
         &one.replace(r#"[{"label":"c","description":"d"}]"#, r#""c""#),
-        &one.replace(r#""d""#, &quote(&"x".repeat(8192))),
+        &one.replace(r#""d""#, &quote(&"x".repeat(crate::stream::ROOM))),
     ] {
         assert_eq!(ask(list), Err(QUESTION), "{list}");
     }
@@ -243,4 +246,11 @@ fn the_wait_ends_with_the_request_or_its_turn() {
     ] {
         assert_eq!(over(line), ends, "{line}");
     }
+    // Recorded: a sub-agent in the background waits on when the answer of the chat has ended.
+    let theirs = parse(br#"{"request_id":"r","request":{"agent_id":"a1"}}"#).unwrap();
+    let over = |line: &str| super::over(&theirs, &parse(line.as_bytes()).unwrap());
+    assert!(!over(r#"{"type":"result","subtype":"success"}"#));
+    assert!(over(
+        r#"{"type":"control_cancel_request","request_id":"r"}"#
+    ));
 }

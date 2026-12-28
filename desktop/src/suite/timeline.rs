@@ -404,7 +404,7 @@ impl App {
                 ),
                 space().width(Fill),
                 press_small(
-                    "Zaman Makinesi",
+                    DialogKind::History.title(),
                     Look::Outline,
                     Some(Act::Open(DialogKind::History).into())
                 )
@@ -519,7 +519,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Proje zaman çizelgesi".into(),
+                title: super::DialogKind::Timeline.title().into(),
                 sign: glyph("clock", c.fg, 18.),
                 body,
                 bar: row![

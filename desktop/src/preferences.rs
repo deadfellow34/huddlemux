@@ -187,10 +187,10 @@ pub(crate) static PAGES: [Leaf; 11] = [
     Leaf::tab("Kişiselleştirme", "person", SettingsTab::Persona)
         .words("ayar üslup ton samimi coşku emoji uzunluk yanıt dili özel talimat custom instructions hakkında bellek hafıza hatırla memory not"),
     Leaf::tab("Kısayollar", "key", SettingsTab::Keys).words("ayar tuş klavye"),
-    Leaf::tab("Kopyalar", "branch", SettingsTab::Copies)
-        .words("ayar worktree çalışma ağacı klasör boyut yer sil kaldır temizle"),
-    Leaf::tab("Araçlar", "tools", SettingsTab::Tools)
-        .words("ayar mcp sunucu beceri skill talimat claude.md agents.md gemini.md şablon kural kalıcı izin komut alt ajan eklenti bakım temizlik önbellek"),
+    Leaf::tab("Çalışma kopyaları", "branch", SettingsTab::Copies)
+        .words("ayar kopyalar worktree çalışma ağacı klasör boyut yer sil kaldır temizle"),
+    Leaf::tab("Talimatlar ve bakım", "shield", SettingsTab::Tools)
+        .words("ayar araçlar mcp sunucu beceri skill talimat claude.md agents.md gemini.md şablon kural kalıcı izin komut alt ajan eklenti bakım temizlik önbellek"),
     Leaf::page("Bağlantılar", "link", Page::Connections)
         .words("ayar sağlayıcı kurulum giriş hesap program api anahtar")
         .apart(),

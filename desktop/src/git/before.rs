@@ -146,6 +146,9 @@ impl App {
         {
             return Task::none();
         }
+        if matches!(act, Act::Go | Act::Preview | Act::Commit) {
+            self.leave_gone()
+        }
         match act {
             Act::Always => {
                 self.prefs.checks = !self.prefs.checks;
@@ -158,18 +161,26 @@ impl App {
                 }
                 let status = self.current().far.status.clone();
                 let paths = status.iter().flat_map(|s| &s.changes);
-                let paths: Vec<_> = paths.map(|c| c.path.clone()).collect();
+                let mut paths: Vec<_> = paths.map(|c| c.path.clone()).collect();
                 if paths.is_empty() {
                     return self.toast(Toast::new("Commit edilecek değişiklik yok."));
+                }
+                let mut message = Content::new();
+                if let Some(form) = self.extra.roads.unsent.take_if(|f| f.target == target) {
+                    let chosen = form.far.unwrap_or_default();
+                    if paths.iter().any(|p| chosen.contains(p)) {
+                        paths.retain(|p| chosen.contains(p))
+                    }
+                    message = form.message
                 }
                 self.extra.card = Some(Card::Before(Form {
                     chat: self.current().id,
                     far: Some(paths),
-                    target: self.commit_target(),
+                    target,
                     reviewed: None,
                     preview: String::new(),
                     previewing: false,
-                    message: Content::new(),
+                    message,
                     stage: Stage::Writes,
                     try_: 0,
                 }));
@@ -297,7 +308,9 @@ impl App {
                 if let Some(why) = self.road_shut() {
                     return self.toast(Toast::error(why));
                 }
-                self.extra.card = None;
+                if let Some(Card::Before(form)) = self.extra.card.take() {
+                    self.extra.roads.unsent = Some(form)
+                }
                 return self.road_works(ask);
             }
             Act::Hand => {
@@ -309,12 +322,41 @@ impl App {
                 };
                 let head = crate::lang::say("Commit’ten önceki inceleme şunları buldu, düzelt:");
                 let words = format!("{head}\n\n{said}\n");
-                self.extra.card = None;
+                if let Some(Card::Before(mut form)) = self.extra.card.take()
+                    && let Some(chosen) = &mut form.far
+                {
+                    // The message stays. What the assistant changes now belongs to it as well.
+                    chosen.clear();
+                    self.extra.roads.unsent = Some(form)
+                }
                 let page = self.update(Msg::Page(crate::app::Page::Chat));
                 return Task::batch([page, self.add_to_message(&words), focus()]);
             }
         }
         Task::none()
+    }
+    /// A file that is no change any more has no row in the box, so nobody could take it out.
+    fn leave_gone(&mut self) {
+        let status = self.current().far.status.clone();
+        if let Some(form) = self.before().filter(|f| f.reviewed.is_none())
+            && let (Some(paths), Some(status)) = (&mut form.far, status)
+        {
+            paths.retain(|path| status.changes.iter().any(|c| c.path == *path))
+        }
+    }
+    /// The commit over there has not happened. What was typed for it is there again, now or
+    /// when the box is opened for the same project.
+    pub(super) fn commit_again(&mut self) -> Task<Msg> {
+        let target = self.commit_target();
+        if self.extra.card.is_some() {
+            return Task::none();
+        }
+        let Some(mut form) = self.extra.roads.unsent.take_if(|f| f.target == target) else {
+            return Task::none();
+        };
+        form.stage = Stage::Writes;
+        self.extra.card = Some(Card::Before(form));
+        operation::focus(FIELD)
     }
     pub(crate) fn before_card<'a>(&'a self, form: &'a Form, c: Ink) -> El<'a> {
         let who = match self.runner() {

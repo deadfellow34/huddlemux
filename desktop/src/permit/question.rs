@@ -32,15 +32,15 @@ const LOW: f32 = 625.;
 pub(super) const SECRET: &str = "secret-answer";
 
 /// A choice, or the answer in own words.
-struct Line<'a> {
-    many: bool,
-    on: bool,
+pub(super) struct Line<'a> {
+    pub many: bool,
+    pub on: bool,
     /// What is under the title stands beside it.
-    flat: bool,
-    title: El<'a>,
-    under: Option<El<'a>>,
+    pub flat: bool,
+    pub title: El<'a>,
+    pub under: Option<El<'a>>,
     /// The digit that takes it.
-    digit: Option<usize>,
+    pub digit: Option<usize>,
 }
 impl<'a> Line<'a> {
     fn face(self, c: Ink) -> El<'a> {
@@ -65,7 +65,7 @@ impl<'a> Line<'a> {
         .spacing(10)
         .into()
     }
-    fn view(self, msg: Msg, c: Ink) -> El<'a> {
+    pub fn view(self, msg: Msg, c: Ink) -> El<'a> {
         let on = self.on;
         let air = if self.flat { 5. } else { 7. };
         let face = button(self.face(c))
@@ -83,7 +83,7 @@ impl<'a> Line<'a> {
         bleed(focusable(face.into(), msg), OVER)
     }
 }
-fn title<'a>(words: &str, c: Ink) -> El<'a> {
+pub(super) fn title<'a>(words: &str, c: Ink) -> El<'a> {
     crate::lang::own(words.to_owned())
         .size(13.5)
         .font(weight(Weight::Medium))

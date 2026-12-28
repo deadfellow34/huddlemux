@@ -33,6 +33,8 @@ const CUT: &str = "Metnin 96 KiB sınırını aştığı için sonu saklanamadı
 const SHORT: &str =
     "Göndermediğin yazılar 2 MiB sınırını aştığı için bu sohbettekilerin bir kısmı saklanamadı.";
 const CARRIED: &str = "Aktardığın geçmiş saklanmadı. Gerekiyorsa eski sohbetten yeniden aktar.";
+const UNCHANGED: &str =
+    "Asistan değişikliği saklanmadı, sohbet önceki asistanla açıldı. İstersen yeniden değiştir.";
 const PAUSED: &str = "Sıra duraklatıldı, sen sürdürene kadar gönderilmez.";
 const CHANGED: &str =
     "Uzak sıra değişti. Eşleşmeyen mesaj ve ekleri taslağa döndü. Göndermeden önce kontrol et.";
@@ -138,6 +140,7 @@ fn give(t: &mut Tab, words: Words) -> String {
         words.cut.then_some(CUT),
         words.short.then_some(SHORT),
         words.carried.then_some(CARRIED),
+        words.unchanged.then_some(UNCHANGED),
     ];
     told.into_iter().flatten().collect::<Vec<_>>().join(" ")
 }
@@ -314,7 +317,7 @@ impl App {
                 self.keep.asleep.remove(&t.id);
                 continue;
             }
-            let rows = &mut self.library.rows.iter();
+            let rows = &mut self.library.rows.iter().chain(&self.library.silent);
             let same = |chat: &Chat| chat.id == t.chat.id && chat.connection == t.chat.connection;
             let Some(row) = rows.find(|r| same(&r.chat)) else {
                 if self.library.warning.is_empty() {
@@ -333,6 +336,7 @@ impl App {
             let mark = self.keep.marks.entry(t.id).or_default();
             // It may have gone on in another program, which then knows better.
             if row.last <= mark.at + ELSEWHERE {
+                mark.other = picks.0.is_some() && picks.0 != t.chat.model;
                 pick(t, picks);
                 mark.picked = true
             }
@@ -353,8 +357,12 @@ impl App {
     /// The history has brought the last ones of the log. The user has picked
     /// since then.
     pub(super) fn pick_again(&mut self, id: u64, picks: Picks) {
-        self.keep.marks.entry(id).or_default().picked = false;
+        let mark = self.keep.marks.entry(id).or_default();
+        mark.picked = false;
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            if mark.other {
+                t.chat.effort = None
+            }
             pick(t, picks)
         }
     }

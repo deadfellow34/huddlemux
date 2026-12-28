@@ -334,6 +334,54 @@ fn released_acp_session_recovers_its_selected_model() {
     }
 }
 
+/// The list of the chats knows a model of agy by the name in its log, with the effort in it.
+#[test]
+fn a_reopened_agy_chat_goes_on_with_its_own_model_and_effort() {
+    use huddlemux_core::{
+        chat::Chat,
+        connection::Connection,
+        engine::{Engine, Probe},
+    };
+    if std::env::var_os("ORTAK_REOPEN_CHILD").is_none() {
+        let f = Fixture::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_reopened_agy_chat_goes_on_with_its_own_model_and_effort",
+            ])
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", f.home.display()))
+            .env("ORTAK_REOPEN_CHILD", "1")
+            .current_dir(&f.project)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let wire = f.wire();
+        assert_eq!(wire.matches(r#""value": "high""#).count(), 1, "{wire}");
+        return;
+    }
+    let mut chat = Chat::at(
+        Connection::LocalAcp(Profile::Antigravity),
+        std::env::current_dir().unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut out = Probe::new(&chat);
+    Engine::default().open(&mut chat, false, &mut out).unwrap();
+    // The test server begins with "pro" at every resume, as agy does with its default.
+    let mut opened = |model: &str| {
+        let mut again = chat.clone();
+        (again.model, again.effort) = (Some(model.into()), None);
+        Engine::default().open(&mut again, false, &mut out).unwrap();
+        again.model.unwrap()
+    };
+    assert_eq!(opened("flash-low"), "flash");
+    assert_eq!(opened("flash"), "flash");
+    assert_eq!(opened("pro-high"), "pro");
+    assert_eq!(opened("withdrawn-high"), "pro");
+}
+
 #[test]
 fn cancellation_during_an_approval_keeps_reported_usage_and_releases_the_session() {
     use huddlemux_core::{

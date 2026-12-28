@@ -8,7 +8,7 @@ pub(crate) mod detail;
 pub(crate) mod diff;
 pub(crate) mod pieces;
 mod proposal;
-pub use ask::{Answer, Ask, Choice, Question};
+pub use ask::{Answer, Ask, Choice, Question, ROOM};
 pub use commands::CommandInfo;
 pub(crate) use proposal::proposal;
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -34,7 +34,7 @@ pub struct Tool {
     pub kind: String,
     pub detail: String,
     // The next three are untrusted text for the window, and for the terminal at
-    // `Detail::Full`. They never go to web sharing, the disk or an activity line: `label`
+    // `Detail::Full`. Below that it shows only the command that runs. They never go to web sharing, the disk or an activity line: `label`
     // and `detail` do. Over SSH they go only to a window that asks for them
     // (remote::bridge::story).
     /// What was asked: the command, path, pattern, address or MCP call.
@@ -86,11 +86,16 @@ pub enum Event {
     Plan(Vec<String>),
     /// What the assistant says between its steps, when the provider keeps that
     /// apart from the answer. It comes in pieces; an empty one starts the next
-    /// remark. The same text is in `Progress::note`, but only the latest.
+    /// remark. The same text is in `Progress::note`, but only the latest. Whoever sees
+    /// no summaries misses nothing, except for the one that `needed` knows.
     Remark(String),
     /// The plan a turn made, in Markdown and in one piece of at most 64 KiB. A
     /// later one takes its place. The user decides about it with a new message.
     Proposal(String),
+    /// The questions that the assistant has asked without waiting for an answer: it works on, and
+    /// the user answers with a message. They stand in its answer as text too. Each list takes the
+    /// place of the one before.
+    Standing(Vec<Question>),
     /// The mode in force. Told when it is not the one the user picked, and from then
     /// on whenever it changes. None: one that only the provider has a name for.
     Mode(Option<Mode>),
@@ -103,6 +108,14 @@ pub enum Event {
     Session(String),
     Stop(String),
     Failure(crate::failure::Failure),
+}
+/// Codex begins its answer anew. The first half stays, as nothing can be taken back.
+pub(crate) const AGAIN: &str = "Bağlantı koptu, yanıt baştan yazılıyor.";
+/// Whether a remark is of Huddlemux itself and the answer cannot be understood without it, so
+/// that it is shown at every level. The sentence tells it, and no field beside it, because it
+/// also comes over SSH: for another version it is a remark like any other.
+pub fn needed(remark: &str) -> bool {
+    remark == AGAIN
 }
 /// Characters that leave no mark on the screen or turn the text around them. A
 /// request could say more with them than the user sees.
@@ -235,6 +248,11 @@ pub trait Sink {
     /// no and the user reads on the step why.
     fn questions(&self) -> bool {
         false
+    }
+    /// Bytes of a permission that can be shown. A longer one is refused, and the user
+    /// reads on the step why.
+    fn room(&self) -> usize {
+        ask::CARD
     }
     /// How long a request may wait for its answer. None: until the turn ends.
     fn patience(&self) -> Option<Duration> {

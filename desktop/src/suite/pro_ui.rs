@@ -16,7 +16,7 @@ use crate::{
 use huddlemux_core::{
     connection::{Connection, Profile},
     git::leaks::{self, Staged},
-    ops::{DiffHunk, FsEntry, ServiceItem},
+    ops::{DiffHunk, FsEntry, Services},
     secrets::Finding,
     symbols::SymbolHit,
     workspace_meta::{self, CustomPipeline, CustomStep, TagStore},
@@ -80,6 +80,8 @@ pub struct ProState {
     pub log_source: String,
     pub log_output: String,
     pub log_busy: bool,
+    /// The log was looked through and has no errors.
+    pub log_clean: bool,
     // #5 Single-Hunk Revert
     pub hunks: Vec<DiffHunk>,
     pub hunks_busy: bool,
@@ -115,7 +117,7 @@ pub struct ProState {
     pub fleet_out: String,
     pub fleet_busy: bool,
     // #12 Services / Docker
-    pub services: Vec<ServiceItem>,
+    pub services: Services,
     pub service_log: String,
     /// The project of the last log, query, command and services.
     shown_of: Option<super::automation::Project>,
@@ -251,7 +253,8 @@ impl ProState {
             return;
         }
         self.shown_of = Some(project);
-        self.services.clear();
+        self.services = Services::default();
+        self.log_clean = false;
         for text in [
             &mut self.log_output,
             &mut self.db_output,
@@ -459,12 +462,15 @@ impl App {
                     pro.council_goal
                 );
                 let mut ready = 0;
+                // All of them have to fit into one message, with their headings.
+                let left = crate::composer::MOST.saturating_sub(report.len() + 1024);
+                let share = left / pro.council_tabs.len().max(1);
                 for member in &pro.council_tabs {
                     report.push_str(&format!("\n### {}\n", short_name(member.agent)));
                     match self.council_result(member) {
                         Some(Ok(ans)) => {
                             ready += 1;
-                            report.push_str(&cut(&ans, 3000));
+                            report.push_str(&crate::compare::within(&ans, share));
                         }
                         Some(Err(_)) if partial => report.push_str("Yanıt eksik."),
                         _ => {
@@ -495,7 +501,10 @@ impl App {
             }
 
             // #4 Live Log / Crash Watcher
-            Act::LogSource(s) => self.extra.suite.pro.log_source = s,
+            Act::LogSource(s) => {
+                self.extra.suite.pro.log_source = s;
+                self.extra.suite.pro.log_clean = false;
+            }
             Act::LogScan => {
                 let src = self.extra.suite.pro.log_source.trim().to_owned();
                 if src.is_empty() {
@@ -504,6 +513,7 @@ impl App {
                     ));
                 }
                 self.extra.suite.pro.log_busy = true;
+                self.extra.suite.pro.log_clean = false;
                 let s2 = src.clone();
                 return self.suite_bridge_v21(
                     json!({"op":"logwatch","source":src}),
@@ -514,6 +524,7 @@ impl App {
             }
             Act::LogLoaded(Ok(out)) => {
                 self.extra.suite.pro.log_busy = false;
+                self.extra.suite.pro.log_clean = out.is_empty();
                 self.extra.suite.pro.log_output = out;
             }
             Act::LogLoaded(Err(e)) => {
@@ -908,7 +919,7 @@ impl App {
 
             // #12 Docker / Services
             Act::ServicesRefresh => {
-                self.extra.suite.pro.services.clear();
+                self.extra.suite.pro.services = Services::default();
                 self.extra.suite.pro.service_log.clear();
                 self.extra.suite.pro.services_busy = true;
                 return self.suite_bridge_v21(
@@ -1248,7 +1259,12 @@ impl App {
 
     pub(super) fn logs_card(&self, c: Ink) -> El<'_> {
         let p = &self.extra.suite.pro;
-        let out: El<'_> = if p.log_output.is_empty() {
+        let out: El<'_> = if p.log_clean {
+            small(
+                "Hata bulunamadı. Yalnızca logun son bölümü taranır.",
+                c.success,
+            )
+        } else if p.log_output.is_empty() {
             small(
                 "Henüz hata yakalanmadı. Log dosya yolu (ör. logs/app.log) veya docker:<ad> girip tara.",
                 c.muted,
@@ -1269,7 +1285,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("bug", c.fg, 18.),
-                title: "Canlı log & hata avcısı".into(),
+                title: super::DialogKind::Logs.title().into(),
                 body: column![
                     small(
                         "Yerel veya SSH proje loglarındaki / Docker loglarındaki son ERROR/PANIC bloklarını sıfır tokenla yakalar.",
@@ -1345,7 +1361,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("diff", c.fg, 18.),
-                title: "Blok bazlı değişiklik geri alma (Hunk)".into(),
+                title: super::DialogKind::Hunks.title().into(),
                 body: column![
                     small(
                         "Tüm dosyayı bozmadan yalnızca istediğin tek bir diff bloğunu geri sar (yerel ve SSH).",
@@ -1453,7 +1469,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("shield", c.gold, 18.),
-                title: "Gizli bilgi & sızıntı koruması".into(),
+                title: super::DialogKind::Secrets.title().into(),
                 body: column![
                     notice(
                         "warn",
@@ -1609,7 +1625,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("search", c.fg, 18.),
-                title: crate::lang::pick("Bağlam seç", "Choose context").into(),
+                title: super::DialogKind::Context.title().into(),
                 body: column![segmented(tabs, c), body],
                 bar: row![
                     super::back_to_hub(),
@@ -1728,7 +1744,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("folder", c.fg, 18.),
-                title: "Dosya gezgini & aktarım (Yerel & SSH)".into(),
+                title: super::DialogKind::Files.title().into(),
                 body: column![
                     row![
                         small(
@@ -1821,7 +1837,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("server", c.fg, 18.),
-                title: "Çoklu sunucu filosu (Fleet)".into(),
+                title: super::DialogKind::Fleet.title().into(),
                 body: column![
                     small(
                         "Kayıtlı SSH sunucularının durumunu izle ve aktif makinede bakım komutu çalıştır.",
@@ -1872,7 +1888,7 @@ impl App {
             None => crate::lang::say("Bu bilgisayar").into_owned(),
         };
         let here = p.services_of.as_ref() == Some(&self.automation_project(self.current()));
-        let rows = p.services.iter().filter(move |_| here).map(|s| {
+        let rows = p.services.items.iter().filter(move |_| here).map(|s| {
             let running = s.state == "running" || s.state == "listening";
             let is_docker = s.kind == "docker";
             container(
@@ -1915,14 +1931,18 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("server", c.fg, 18.),
-                title: "Docker, servisler & açık portlar".into(),
+                title: super::DialogKind::Services.title().into(),
                 body: column![
                     small(
                         "Yerel veya SSH sunucudaki konteynerleri ve dinleyen portları yönet, logları incele.",
                         c.muted
                     ),
                     crate::lang::own(place).size(12.5).color(c.fg).font(weight(Weight::Medium)),
-                    (!p.services_busy && here && p.services.is_empty())
+                    (here && p.services.docker_silent).then(|| small(
+                        "Docker yanıt vermedi. Burada yalnızca dinleyen portlar görünür.",
+                        c.gold
+                    )),
+                    (!p.services_busy && here && p.services == Services::default())
                         .then(|| small("Çalışan konteyner veya dinleyen port bulunamadı.", c.muted)),
                     Column::with_children(rows).spacing(6),
                     (!p.service_log.is_empty()).then(|| container(
@@ -1966,7 +1986,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("table", c.fg, 18.),
-                title: "Veritabanı şema & salt-okunur sorgu".into(),
+                title: super::DialogKind::Db.title().into(),
                 body: column![
                     small(
                         "SQLite dosyası veya postgres:// bağlantısı (yalnızca güvenli salt-okunur SELECT/PRAGMA/SHOW).",
@@ -2054,7 +2074,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("bars", c.fg, 18.),
-                title: "Cerrahi bağlam budama (Token tasarrufu)".into(),
+                title: super::DialogKind::Prune.title().into(),
                 body: column![
                     small(
                         "Yalnızca yüklenen metinler ve karakter sayıları gösterilir. Seçim yeni sohbette taslak olarak açılır.",
@@ -2123,7 +2143,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("list", c.fg, 18.),
-                title: "Sohbet etiketleri & çalışma alanları".into(),
+                title: super::DialogKind::Tags.title().into(),
                 body: column![
                     small(
                         "Açık sohbete etiket ekle veya etiketli sohbetlere hızlıca geç.",
@@ -2161,7 +2181,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("shield", c.fg, 18.),
-                title: "Şifreli ayar yedekleme & geri yükleme".into(),
+                title: super::DialogKind::Backup.title().into(),
                 body: column![
                     small(
                         "Tema, kısayollar, kayıtlı istemler, komut kuralları, zincirler, etiketler ve kişiselleştirmeyi parolayla şifreleyip yedekler. Kaydettiğin metinlerdeki özel bilgiler de yedeğe girer. Önce istemleri ve talimatları kontrol et.",

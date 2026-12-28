@@ -5,6 +5,7 @@ use crate::{
     worker::Command,
 };
 use huddlemux_core::agents::Status;
+use iced::widget::text_editor::Content;
 
 const LIVE: &str = "Çalışıyor";
 const DONE: &str = "Tamamlandı";
@@ -50,6 +51,35 @@ fn stage() -> (App, Host) {
     let t = a.current();
     assert!(!t.busy && t.ssh.as_ref().unwrap().beside == Beside::Works);
     (a, host)
+}
+
+/// The program over there was updated, and a new connection has met the new one.
+fn updated(a: &mut App) -> bool {
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    a.ssh.links.get_mut(&space).unwrap().version = "0.23.1".into();
+    a.ssh.hello = json!({"version":"0.23.2"});
+    let _ = a.ssh_outgrow(&space);
+    a.ssh.links[&space].pipe.closed()
+}
+#[test]
+fn an_update_over_there_ends_nothing_that_was_left_running() {
+    let (mut a, _) = stage();
+    assert!(!updated(&mut a), "two sub-agents work");
+    // Only a command is left, such as a server.
+    let (mut a, host) = app(true);
+    a.tab().docs.clear();
+    host.says(json!({"revision":1,"active":true}));
+    let mut left = poll(1, false, "Sunucu açık", "works", &[]);
+    left["chores"] = json!([{"id":"00000000000000ab","title":"npm run dev","age":3,"ends":true}]);
+    host.says(left);
+    says(&mut a, "Sunucuyu aç");
+    assert!(!a.current().busy && a.current().chores().len() == 1);
+    assert!(!updated(&mut a), "a command runs");
+    // With nothing left the new one takes over.
+    host.says(poll(1, false, "Sunucu açık", "", &[]));
+    pulse(&mut a);
+    assert!(a.current().chores().is_empty());
+    assert!(updated(&mut a));
 }
 
 #[test]
@@ -99,6 +129,45 @@ fn a_message_that_is_refused_leaves_the_agents_there_at_work() {
     assert_eq!(a.current().ssh.as_ref().unwrap().beside, Beside::Works);
 }
 
+/// The host tells the end of an answer whose chat went on in another window.
+#[test]
+fn a_chat_that_goes_on_in_another_window_is_read_again_without_an_error() {
+    let (mut a, host) = stage();
+    let gone = "Son durum bilinemiyor";
+    host.says(poll(1, false, "", "", &[(1, gone), (2, DONE)]));
+    pulse(&mut a);
+    assert_eq!(asked(&host), ["poll"]);
+    assert_eq!(crew(&a, 1), [(1, Status::Lost), (2, Status::Complete)]);
+    let turn = a.current().turn;
+    let ended = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+    a.tab().turn(turn).unwrap().end = Some(ended);
+    let message = |user, text: &str| json!({"user":user,"text":text,"at":1});
+    host.says(json!({"anew":true}));
+    host.says(json!({
+        "v":1,"writable":true,"sessions":[],"older":"","notice":"","revision":1,"active":false,
+        "delta":"","offset":0,"follow":true,"page":true,
+        "messages":[
+            message(true, "İncele"), message(false, "Başladı"),
+            message(true, "Öbür pencereden"), message(false, "Tamam")
+        ]
+    }));
+    pulse(&mut a);
+    let asked = host.asked();
+    assert_eq!(
+        (&asked[0]["op"], &asked[0]["behind"]),
+        (&json!("follow"), &json!(true))
+    );
+    assert_eq!(asked[1]["op"], "read");
+    let t = a.current();
+    assert!(
+        t.error.is_empty() && !t.ssh.as_ref().unwrap().lost,
+        "{}",
+        t.error
+    );
+    let texts: Vec<_> = t.docs.iter().map(|d| d.raw.as_str()).collect();
+    assert_eq!(texts, ["İncele", "Başladı", "Öbür pencereden", "Tamam"]);
+}
+
 #[test]
 fn a_program_there_that_ends_them_is_not_believed_to_keep_them() {
     let (mut a, host) = stage();
@@ -139,6 +208,104 @@ fn what_the_assistant_there_says_by_itself_is_a_turn() {
     assert_eq!(crew(&a, 2), [(3, Lost)]);
     let s = a.current().ssh.as_ref().unwrap();
     assert!(!s.uncertain && s.beside == Beside::Nothing);
+}
+
+#[test]
+fn a_permission_there_between_two_answers_leaves_no_empty_answer() {
+    let (mut a, host) = stage();
+    let turn = a.current().turn;
+    host.says(poll(1, false, "", "speaks", &[(1, DONE), (2, LIVE)]));
+    host.says(json!({"revision":2,"active":true}));
+    let mut asks = poll(2, true, "", "", &[(1, DONE), (2, LIVE)]);
+    asks["permits"] =
+        json!([{"token":"k".repeat(24),"action":"Bash","detail":"{\"command\":\"touch a\"}"}]);
+    host.says(asks);
+    pulse(&mut a);
+    assert_eq!(asked(&host), ["poll", "listen", "poll"]);
+    let t = a.current();
+    assert!(
+        t.busy && t.docs.len() == 3 && t.waiting(),
+        "the card stands there"
+    );
+
+    // It was answered, and nothing else was said. The sub-agent works on.
+    host.says(poll(2, false, "", "works", &[(1, DONE), (2, LIVE)]));
+    pulse(&mut a);
+    let t = a.current();
+    assert!(!t.busy && !t.waiting() && t.error.is_empty());
+    assert_eq!((t.docs.len(), t.turn), (2, turn));
+    use Status::*;
+    assert_eq!(crew(&a, 1), [(1, Complete), (2, Running)]);
+    asked(&host);
+
+    // It is asked about as before, and what the assistant says next is a turn.
+    host.says(poll(2, false, "", "speaks", &[(1, DONE), (2, DONE)]));
+    host.says(json!({"revision":3,"active":true}));
+    host.says(poll(3, true, "Bitti.", "", &[(1, DONE), (2, DONE)]));
+    pulse(&mut a);
+    assert_eq!(asked(&host), ["poll", "listen", "poll"]);
+    assert_eq!(crew(&a, 1), [(1, Complete), (2, Complete)]);
+    let t = a.current();
+    assert!(t.docs.len() == 3 && t.docs[2].raw == "Bitti.");
+}
+
+/// The answer of the queue with this row, and the poll that was on its way before it.
+fn crosses(a: &mut App, before: Value, row: Value) {
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    let (space, id, turn, seq) = (s.space.clone(), t.id, t.turn, s.seq);
+    let mut come = |n, op, v| {
+        let reply = Ui::Result(0, space.clone(), id, turn, op, Ok((seq + n, v)));
+        a.update(message(reply))
+    };
+    let first = come(1, Op::Poll, before);
+    let queue = json!({"version":"2","serial":2,"paused":false,"rows":[row]});
+    let second = come(2, Op::Queue, queue);
+    settle(a, iced::Task::batch([first, second]))
+}
+#[test]
+fn the_queue_answers_although_a_turn_of_its_own_was_over_meanwhile() {
+    let (mut a, host) = stage();
+    let turn = a.current().turn;
+    host.says(poll(1, false, "", "speaks", &[(1, DONE), (2, LIVE)]));
+    host.says(json!({"revision":2,"active":true}));
+    host.says(poll(2, true, "", "", &[(1, DONE), (2, LIVE)]));
+    pulse(&mut a);
+    asked(&host);
+    // Enter goes to the queue of that turn, which ends without a word in that moment.
+    a.tab().draft = Content::with_text("Sonra bunu");
+    let _ = a.ssh_follow(crate::follow::Action::Add);
+    assert!(a.current().turn == turn + 1 && a.current().followups.pending.is_some());
+    let over = poll(2, false, "", "works", &[(1, DONE), (2, LIVE)]);
+    let row = json!({"id":1,"turn":turn + 1,"text":"Sonra bunu"});
+    crosses(&mut a, over, row);
+    let t = a.current();
+    assert!(t.followups.pending.is_none() && t.error.is_empty());
+    assert_eq!(t.draft.text().trim(), "");
+    // It goes out now, and once.
+    let asked = host.asked();
+    let sends = asked.iter().filter(|v| v["op"] == "send");
+    assert_eq!(
+        sends.map(|v| &v["text"]).collect::<Vec<_>>(),
+        ["Sonra bunu"]
+    );
+}
+#[test]
+fn the_queue_answers_although_the_assistant_began_by_itself_meanwhile() {
+    let (mut a, host) = stage();
+    let turn = a.current().turn;
+    let queue = &mut a.tab().followups.queue;
+    queue.add("Sonra bunu".into(), turn).unwrap();
+    let _ = a.ssh_follow(crate::follow::Action::Remove(1));
+    assert!(a.current().followups.pending.is_some());
+    host.says(json!({"revision":2,"active":true}));
+    host.says(poll(2, true, "Biri ", "", &[(1, DONE), (2, LIVE)]));
+    let speaks = poll(1, false, "", "speaks", &[(1, DONE), (2, LIVE)]);
+    let row = json!({"id":2,"turn":turn,"text":"Başka"});
+    crosses(&mut a, speaks, row);
+    let t = a.current();
+    assert!(t.busy && t.turn == turn + 1 && t.followups.pending.is_none());
+    assert_eq!(t.followups.queue.rows()[0].text, "Başka");
 }
 
 #[test]
@@ -289,5 +456,161 @@ fn closing_a_chat_ends_what_works_there_even_in_a_session_of_its_own() {
             asked.starts_with(&ends.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()),
             "{own}: {asked:?}"
         );
+    }
+}
+
+/// Something of an answer with full access goes on there.
+fn freed(conn: Connection) -> (App, Host) {
+    let (mut a, host) = stage();
+    a.ssh_offers(&["claude", "codex", "agy"]);
+    let t = a.tab();
+    t.chat.connection = conn;
+    (t.chat.mode, t.rights.mode) = (Mode::Full, Mode::Full);
+    t.ssh.as_mut().unwrap().sent_mode = Mode::Full;
+    (a, host)
+}
+fn picks(a: &mut App, mode: Mode) {
+    let task = a.update(crate::composer::modes::Act::Pick(mode).into());
+    settle(a, task)
+}
+fn shows(a: &App, words: &str) -> bool {
+    let texts = crate::testing::Window::new().texts(a);
+    texts.iter().any(|t| t.contains(words))
+}
+const AGY: Connection = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
+
+#[test]
+fn full_access_that_is_taken_back_after_the_answer_is_taken_back_there() {
+    for conn in [AGY, Connection::Claude] {
+        let (mut a, host) = freed(conn);
+        host.says(json!({"rights":"provider"}));
+        picks(&mut a, Mode::Provider);
+        let sent = host.asked();
+        assert_eq!(
+            (&sent[0]["op"], &sent[0]["mode"]),
+            (&json!("modes"), &json!("provider"))
+        );
+        assert!(shows(&a, "Kendi ayarların") && !shows(&a, "Tam yetki"));
+        // Nothing more has to be told, and the host hears the mode once more.
+        let with = |mut v: Value| {
+            v["rights"] = json!("provider");
+            v
+        };
+        host.says(with(poll(1, false, "", "speaks", &[(1, DONE), (2, DONE)])));
+        host.says(json!({"revision":2,"active":true,"rights":"provider"}));
+        host.says(with(poll(2, true, "Bitti", "", &[])));
+        pulse(&mut a);
+        let sent = host.asked();
+        let ops: Vec<_> = sent.iter().map(|v| get(v, "op")).collect();
+        assert_eq!(ops, ["poll", "listen", "poll"]);
+        assert_eq!(sent[1]["mode"], "provider");
+        assert!(a.current().busy && !shows(&a, "Tam yetki"));
+        // Another window with the chat has picked something else.
+        let mut other = poll(2, true, "", "", &[]);
+        (other["rights"], other["reply"]["offset"]) = (json!("full"), json!(5));
+        host.says(other);
+        pulse(&mut a);
+        assert_eq!(asked(&host), ["poll"], "it is not taken back from here");
+        assert!(shows(&a, "Tam yetki"));
+    }
+}
+
+#[test]
+fn a_mode_that_the_host_does_not_take_is_not_claimed() {
+    // An older host, one that goes on with an older program for this chat, and Codex.
+    for (conn, rules, tries) in [
+        (AGY, false, vec![]),
+        (AGY, true, vec!["modes"]),
+        (Connection::Codex, true, vec![]),
+    ] {
+        let (mut a, host) = freed(conn);
+        if !rules {
+            let word = huddlemux_core::remote::bridge::RULES;
+            let links = a.ssh.links.values_mut();
+            links.for_each(|link| link.features.retain(|w| w != word));
+            a.far_names()
+        }
+        if !tries.is_empty() {
+            host.says(json!({"fails":"Oturum değişti."}));
+        }
+        picks(&mut a, Mode::Provider);
+        assert_eq!(asked(&host), tries);
+        assert!(shows(&a, "Şu an “Tam yetki” sürüyor"));
+        // It is not asked again and again.
+        host.says(poll(1, false, "", "works", &[(1, DONE), (2, LIVE)]));
+        pulse(&mut a);
+        assert_eq!(asked(&host), ["poll"]);
+        // An agent can be held back as soon as it goes on by itself.
+        host.says(poll(1, false, "", "speaks", &[(1, DONE), (2, DONE)]));
+        host.says(json!({"revision":2,"active":true}));
+        host.says(poll(2, true, "Bitti", "", &[]));
+        if conn == AGY {
+            host.says(json!({}));
+        }
+        pulse(&mut a);
+        let mut sent = vec!["poll", "listen", "poll"];
+        sent.extend((conn == AGY).then_some("modes"));
+        assert_eq!(asked(&host), sent);
+        assert_eq!(shows(&a, "Tam yetki"), conn != AGY);
+        // The host goes back to what the last message brought.
+        let mut end = poll(2, false, "", "works", &[(1, DONE), (2, LIVE)]);
+        end["reply"]["offset"] = json!(5);
+        host.says(end);
+        if !tries.is_empty() {
+            host.says(json!({"fails":"Oturum değişti."}));
+        }
+        pulse(&mut a);
+        assert!(!a.current().busy && shows(&a, "Şu an “Tam yetki” sürüyor"));
+    }
+}
+
+#[test]
+fn a_message_that_is_refused_takes_no_full_access_back() {
+    let (mut a, host) = freed(Connection::Codex);
+    picks(&mut a, Mode::Ask);
+    host.says(json!({"fails":"Oturum kullanımda."}));
+    says(&mut a, "Bir de bu");
+    assert_eq!(asked(&host), ["send"]);
+    assert!(!a.current().busy && shows(&a, "Şu an “Tam yetki” sürüyor"));
+}
+
+/// The host decides that when the message comes: something of an earlier answer may still work
+/// in its own process, and the next one is answered there as well.
+#[test]
+fn the_host_says_whether_an_answer_goes_on_without_this_computer() {
+    for (wanted, told, needed) in [
+        (true, Some(false), true),
+        (true, Some(true), false),
+        (false, Some(true), false),
+        // An older host does not say it.
+        (true, None, false),
+        (false, None, true),
+    ] {
+        let (mut a, _host) = app(true);
+        let link = a.ssh_link().unwrap().generation;
+        let t = a.tab();
+        (t.busy, t.turn) = (true, t.turn + 1);
+        let (id, turn) = (t.id, t.turn);
+        let s = t.ssh.as_mut().unwrap();
+        s.delivery.enabled = true;
+        let mut ask = json!({"op":"send"});
+        s.delivery.issue(&mut ask, wanted).unwrap();
+        let mut reply = json!({
+            "_key":s.key,"revision":s.revision + 1,"active":true,
+            "delivery_id":ask["delivery_id"],"delivery":"received"
+        });
+        if let Some(told) = told {
+            reply["persistent"] = json!(told)
+        }
+        let (space, before) = (s.space.clone(), s.revision);
+        let reply = Ok((s.seq + 1, reply));
+        let _ = a.ssh_reply(link, &space, id, turn, Op::Run, reply);
+        let t = a.current();
+        assert!(t.busy && t.error.is_empty(), "{}", t.error);
+        let s = t.ssh.as_ref().unwrap();
+        assert_eq!(s.revision, before + 1, "the reply was taken");
+        let case = (wanted, told);
+        assert_eq!(s.needs_connection(), needed, "{case:?}");
+        assert_eq!(s.delivery.live_ticket().is_none(), needed, "{case:?}");
     }
 }

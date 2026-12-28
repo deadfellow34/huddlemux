@@ -59,14 +59,10 @@ fn the_same_on_another_computer() {
     assert!(asked.1.contains("+taze") && asked.1.contains("+uzakta"));
     go(&mut a, Act::Hand);
     assert!(a.current().draft.text().contains("yeni.txt:1 yanlış"));
-    let _ = a.update(Msg::Page(Page::Git));
+    // The message is still there, and what was changed since goes along.
+    p.write("düzeltme.txt", "yeni\n");
+    open(&mut a);
     go(&mut a, Act::There);
-    let words = std::sync::Arc::new("uzak iş".to_owned());
-    let paste = iced::widget::text_editor::Edit::Paste(words);
-    go(
-        &mut a,
-        Act::Text(iced::widget::text_editor::Action::Edit(paste)),
-    );
     BRINGS.set(Some("TEMİZ."));
     go(&mut a, Act::Go);
     assert_eq!(p.git(&["log", "-1", "--format=%s"]), "uzak iş");

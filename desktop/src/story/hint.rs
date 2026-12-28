@@ -3,7 +3,7 @@
 //! for a phone, a note or a shared page, goes through `public` in the core.
 use super::deed::Deed;
 use crate::turn::Step;
-use huddlemux_core::{chores::prepares, model::clean};
+use huddlemux_core::{chores::does, model::clean};
 use std::path::Path;
 
 /// No row is so wide.
@@ -32,7 +32,7 @@ pub fn about(step: &Step, cwd: &Path) -> String {
         Deed::Fetch => line(host(asked)),
         Deed::Read | Deed::Change | Deed::Look => line(&inside(asked, cwd)),
         Deed::Run => {
-            let does = step.input.lines().find(|l| !prepares(l));
+            let does = does(&step.input).lines().next();
             let more = if lines.next().is_some() { " …" } else { "" };
             line(&inside(does.unwrap_or(asked), cwd)) + more
         }
@@ -112,6 +112,13 @@ mod tests {
             ("Bash", "", "\nls src\nls tests\n", "ls src …"),
             ("execute", "", "export A=1\nset -e\nmake", "make …"),
             ("execute", "", "export A=1", "export A=1"),
+            ("execute", "", "d=\"/var/T/x.2Eu\"; npm test", "npm test"),
+            (
+                "execute",
+                "",
+                "d=\"/var/T/x.2Eu\"\nnpm test\nls",
+                "npm test …",
+            ),
             ("Grep", "", "depo.baglan\nsrc", "depo.baglan"),
             ("fetch", "", "https://a:b@ornek.dev/x?y=1", "ornek.dev"),
             (

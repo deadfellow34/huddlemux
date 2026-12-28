@@ -445,3 +445,38 @@ fn what_is_told_of_a_log_that_is_opened() {
         short(told(&news.fresh))
     }
 }
+
+#[test]
+fn a_turn_of_agy_that_was_stopped_during_a_command_is_over() {
+    // The end of a real log of agy 1.6.4.
+    let rows = concat!(
+        r#"{"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\ndene\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Before","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 25"}}]}"#,
+        "\n",
+        r#"{"step_index":8,"source":"MODEL","type":"GENERIC","status":"CANCELED","content":"Created At: x\nCompleted At: x\nStep was canceled"}"#,
+        "\n",
+    );
+    let half = r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"one\ntwo"}"#;
+    let path = std::env::temp_dir().join(format!("hm-agy-stopped-{}", std::process::id()));
+    let agy = Provider::Acp(crate::connection::Profile::Antigravity);
+    let connection =
+        crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity);
+    let chat = Chat::at(connection, std::env::temp_dir(), None).unwrap();
+    fs::write(&path, rows).unwrap();
+    let end = End::of(&path, agy, None).unwrap();
+    assert!(!end.runs && end.answered.is_none());
+    assert_eq!(Follow::open(&path, &chat).unwrap().state, State::Stopped);
+    // What was written until the stop is shown to somebody who follows it.
+    let mut follow = Follow::open(&path, &chat).unwrap();
+    let begun = rows.lines().next().unwrap();
+    fs::write(&path, format!("{rows}{begun}\n{half}\n")).unwrap();
+    let Look::News(news) = follow.read().unwrap() else {
+        panic!("news")
+    };
+    fs::remove_file(&path).unwrap();
+    assert_eq!(news.state, State::Stopped);
+    let texts = news.fresh.iter().map(|e| e.part.clone());
+    let texts: Vec<_> = texts.collect();
+    assert!(texts.contains(&Part::Text("one\ntwo".into())), "{texts:?}");
+}

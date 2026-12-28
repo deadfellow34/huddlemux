@@ -8,7 +8,6 @@ use crate::{
     pictures::{self, Shot},
     platform::Prefs,
     preferences::{Depth, Set},
-    remote::Channel,
     sidebar::act::Naming,
     steady,
     story::{Piece, past},
@@ -87,7 +86,8 @@ pub enum Drag {
 }
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Suggestion((u64, usize), crate::permit::suggestions::Action),
+    /// A question that nobody waits for, by its chat and turn.
+    Standing((u64, u64), crate::permit::StandingAct),
     Queue(crate::follow::Action),
     /// A chat in a copy of its project.
     Apart(crate::apart::Act),
@@ -545,7 +545,8 @@ pub(crate) struct Quotes {
 }
 pub struct Tab {
     pub(crate) context_pick: crate::suite::context::Selection,
-    pub(crate) suggestions: crate::permit::suggestions::Suggestions,
+    /// Questions of the assistant that it goes on without.
+    pub(crate) standing: crate::permit::Standing,
     pub ssh: Option<crate::ssh::Target>,
     pub response: Option<usize>,
     /// The last turn failed and the user has not seen it.
@@ -597,9 +598,11 @@ pub struct Tab {
     /// Its first request, while only later pages are open.
     pub(crate) goal: crate::goal::Goal,
     /// What this assistant was told of it, once the messages themselves stand there.
-    pub(crate) quoted: Vec<(bool, String)>,
+    pub(crate) quoted: Vec<crate::earlier::Told>,
     /// The quotes that went out with a message, until the assistant is known to have them.
     pub(crate) spent: Option<huddlemux_core::handoff::Transfer>,
+    /// A command went out before the quotes. They wait for the first message.
+    pub(crate) ahead: bool,
     /// The quotes the user took out, until the next message is sent.
     pub(crate) laid_aside: Option<Quotes>,
     /// The chat this one came out of.
@@ -695,7 +698,7 @@ impl Tab {
             chat,
             title,
             context_pick: Default::default(),
-            suggestions: Default::default(),
+            standing: Default::default(),
             limits_known: false,
             limits: vec![],
             ssh: None,
@@ -730,6 +733,7 @@ impl Tab {
             goal: Default::default(),
             quoted: Vec::new(),
             spent: None,
+            ahead: false,
             laid_aside: None,
             origin: None,
             due: None,
@@ -1089,6 +1093,7 @@ impl Tab {
                         d.propose(&plan)
                     }
                 }
+                Event::Standing(questions) => self.questions_stand(questions),
                 Event::Mode(real) => self.mode_told(real),
                 Event::Mark(mark) => self.marked(mark),
                 Event::Session(id) => self.aides.named = Some((self.turn, id)),
@@ -1138,6 +1143,9 @@ impl Tab {
                     self.notice.clear()
                 }
                 self.duration = self.start.take().map_or(0, |t| t.elapsed().as_secs());
+                if result.is_ok() {
+                    self.leave_silent_out();
+                }
                 // Nobody has read the message, whatever session it was for.
                 let mut unread = self.ssh.as_ref().is_some_and(|s| s.delivery.refused);
                 if let Some(i) = self.response.take() {
@@ -1617,7 +1625,7 @@ impl App {
             || t.restore.is_some()
             || t.listing
             || t.pasted.is_some()
-            || t.aides.open.is_some() && self.aide_dock().is_none();
+            || t.aides.open.is_some() && self.aide_dock().is_none() && !self.aide_rests();
         let own = self.apart.setup.is_some() || self.saved.open.is_some();
         let own = own || self.onward_open() || self.labels.is_some() || self.rounds.is_some();
         let own = own || self.timed.open.is_some() || self.extra.card.is_some();
@@ -1769,6 +1777,24 @@ impl App {
         self.dispatch(cmd, None)
     }
     pub(crate) fn dispatch(&mut self, cmd: Command, retry: Option<u64>) -> Task<Msg> {
+        let prompt = match &cmd {
+            Command::Send(message) if self.prefs.auto_checkpoint => message.text.clone(),
+            _ => String::new(),
+        };
+        let turn = self.current().turn;
+        let mark = self.checkpoint_mark(&prompt);
+        let sent = self.set_going(cmd, retry);
+        // Over SSH the snapshot is asked for here, and the message only by its task.
+        let goes = self.current().turn != turn;
+        match goes
+            .then(|| self.checkpoint_before(&prompt, mark))
+            .flatten()
+        {
+            Some(point) => Task::batch([point, sent]),
+            None => sent,
+        }
+    }
+    fn set_going(&mut self, cmd: Command, retry: Option<u64>) -> Task<Msg> {
         if self.current().ssh.is_some() {
             return self.ssh_dispatch(cmd, retry);
         }
@@ -1776,6 +1802,7 @@ impl App {
         let records = self.records.clone();
         let cat = self.library.catalog.clone();
         let subagent_limit = self.agent_limit();
+        let alone = self.goes_alone(&cmd);
         let t = self.tab();
         if t.busy || t.loading || t.transfer.is_some() || t.approval.is_some() {
             return Task::none();
@@ -1796,7 +1823,7 @@ impl App {
             }
         };
         let outbound = match (&cmd, &t.carry) {
-            (Command::Send(message), Some(ctx)) => {
+            (Command::Send(message), Some(ctx)) if !alone => {
                 let text = &message.text;
                 if text.len() + ctx.prefix.len() > ctx.available(message.pictures.len()) {
                     t.error="Mesaj ve seçilen geçmiş aktarım sınırını aştı. Mesajı kısalt veya geçmişi kaldır.".into();
@@ -1821,7 +1848,7 @@ impl App {
         t.start = Some(Instant::now());
         if let Command::Send(message) = cmd {
             t.arm();
-            (t.spent, t.laid_aside) = (t.carry.take(), None);
+            t.quotes_leave(alone);
             if t.docs.is_empty() && !t.named {
                 t.title = huddlemux_core::model::title(&message.text)
             }
@@ -1912,7 +1939,8 @@ impl App {
         }
         blocking(
             move || {
-                let chat = chat.restore()?;
+                // An older page changes nothing that was picked since the first one.
+                let chat = if reset { chat.restore()? } else { chat };
                 let path = chat.source.as_deref().ok_or("Geçmiş dosyası bulunamadı.")?;
                 let log = reset.then(|| crate::elsewhere::Source::open(path, &chat));
                 let log = log.flatten();
@@ -1980,7 +2008,7 @@ impl App {
             let request = serde_json::json!({"op":"usage","project":link.root,"days":settings.days,"connection":settings.filter.map(|x|x.command()),"model":settings.model,"refresh":live});
             return blocking(
                 move || {
-                    let (_, v) = pipe.exchange(request)?;
+                    let (_, v) = pipe.suite_request(request)?;
                     huddlemux_core::allowance::Dashboard::decode(v.to_string().as_bytes())
                         .ok_or("Uzak ölçüm okunamadı.".into())
                 },
@@ -2467,7 +2495,7 @@ impl App {
         // old turns fold like the ones that end in this window.
         // Nobody sees a request behind something else, so no key and no press answers it.
         let covered = self.chat_covered() || self.sheet() || self.asks_stop();
-        let covered = covered || self.popup.is_some() || self.projects;
+        let covered = covered || self.popup.is_some() || self.projects || self.is_mini();
         let shown = self.page == Page::Chat && !covered;
         let command = self.drafted() != Line::Message;
         for (i, t) in self.tabs.iter_mut().enumerate() {
@@ -2481,7 +2509,7 @@ impl App {
             t.fold(self.prefs.collapse && self.prefs.show_summary(t.chat.connection));
             t.follow_card(shown && i == self.active, command)
         }
-        if self.focused && self.page == Page::Chat && self.current().follow {
+        if self.focused && self.page == Page::Chat && !self.is_mini() && self.current().follow {
             (self.tab().fresh, self.tab().unread) = (false, false)
         }
         let read = self.read_marked();
@@ -2523,6 +2551,7 @@ impl App {
                 task,
                 self.rounds_follow(),
                 self.go_on(),
+                self.enters_now(),
                 self.tell(),
                 self.tell_low(),
                 self.watch_cap(),
@@ -2551,7 +2580,7 @@ impl App {
         if let Some(task) = self.keep_route(&msg) {
             return task;
         }
-        if self.holds_words(&msg) {
+        if self.holds_words(&msg) || self.mini_keeps(&msg) {
             return Task::none();
         }
         if self.arriving() {
@@ -3005,7 +3034,7 @@ impl App {
                     && self.menu.is_none()
                     && !self.sheet()
                     && !self.chat_covered()
-                    && self.dismiss_suggestion() =>
+                    && self.questions_leave() =>
             {
                 return focus();
             }
@@ -3048,8 +3077,11 @@ impl App {
                 if self.apart.setup.take().is_some() || self.leave_onward() {
                     return focus();
                 }
+                if !self.aide_rests() && self.tab().aides.open.take().is_some() {
+                    return focus();
+                }
                 let t = self.tab();
-                if t.aides.open.take().is_some() || t.leave_transfer() || t.side.take().is_some() {
+                if t.leave_transfer() || t.side.take().is_some() {
                     return focus();
                 }
                 if t.restore.take().is_some() || t.lines.take().is_some() {
@@ -3501,8 +3533,8 @@ impl App {
                 if let Some(task) = self.copy_first() {
                     return task;
                 }
-                let cp = self.suite_before_send(&text);
-                return Task::batch([cp, self.send_written()]);
+                self.maybe_suggest_rule(&text);
+                return self.send_written();
             }
             Msg::Start(cmd) => return self.start(cmd),
             Msg::Touched(act) => return self.touched_act(act),
@@ -3599,8 +3631,8 @@ impl App {
                     }
                 }
             }
-            Msg::Suggestion(key, act) => {
-                self.suggestion_act(key, act);
+            Msg::Standing(key, act) => {
+                self.standing_act(key, act);
                 return focus();
             }
             Msg::Permit(key, act) => return self.permit_act(key, act),
@@ -5161,10 +5193,13 @@ mod tests {
         let ended = d.attempt.as_ref().unwrap().ended.unwrap();
         assert!(ended >= sent);
         let footer = crate::clock::footer(d).unwrap();
-        assert!(
-            footer.ends_with(&format!(" sürdü · {}", time::clock(ended))),
-            "{footer}"
-        );
+        // It took no time that is worth a word.
+        assert_eq!(footer, time::clock(ended));
+        let slow = &mut a.tab().docs[1];
+        let attempt = slow.attempt.as_mut().unwrap();
+        attempt.end = Some(attempt.start + std::time::Duration::from_secs(65));
+        let footer = crate::clock::footer(slow).unwrap();
+        assert!(footer.starts_with("1dk 5sn sürdü · "), "{footer}");
         // A history answer shows its own clock.
         let history = Doc::from_message(huddlemux_core::chat::Message {
             user: false,

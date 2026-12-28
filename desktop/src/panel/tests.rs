@@ -445,3 +445,24 @@ fn a_request_closes_what_is_only_read_and_leaves_the_palette() {
     let _ = a.update(Msg::TypeOn("g".into()));
     assert!(a.current().draft.is_empty());
 }
+
+#[test]
+fn the_simple_window_shows_fewer_tabs_and_no_tools() {
+    let mut a = App::new().0;
+    sized(&mut a, LAPTOP);
+    a.tab().chat.cwd = std::env::temp_dir();
+    a.tab().add_doc(Doc::new(true, "Merhaba".into()));
+    a.prefs.tab = Tab::Details;
+    let named = |a: &App| {
+        let all = [Tab::Details, Tab::Files, Tab::Console, Tab::Team];
+        all.map(|tab| a.has_tab(tab) && a.names_tab(tab))
+    };
+    assert_eq!(named(&a), [true; 4]);
+    assert!(sees(&a, "/tools"));
+    let _ = a.slash("/simple");
+    assert_eq!(named(&a), [true, true, false, false]);
+    assert!(!sees(&a, "/tools"));
+    // What was opened with a command stays reachable.
+    a.prefs.tab = Tab::Console;
+    assert_eq!(named(&a), [true, true, true, false]);
+}

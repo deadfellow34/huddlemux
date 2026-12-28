@@ -24,6 +24,8 @@ pub(super) struct Ledger {
     pub left: Chores,
     /// Nobody was told yet that they are others now.
     news: bool,
+    /// The last row is an answer that asks for nothing more.
+    pub rests: bool,
 }
 fn add(sum: &mut Tokens, t: Tokens) {
     sum.input = sum.input.saturating_add(t.input);
@@ -57,6 +59,11 @@ impl Ledger {
     /// The turn is over.
     pub fn turn_ends(&mut self) {
         self.news |= self.left.turn_ends()
+    }
+    /// Its tokens are told. What comes now belongs to the next one.
+    pub fn settle(&mut self) {
+        self.steps.clear();
+        self.loose = Tokens::default()
     }
     pub fn forget_left(&mut self) {
         self.news |= !self.left.rows().is_empty();
@@ -95,7 +102,9 @@ impl Ledger {
             return;
         };
         self.news |= self.left.agy(&v);
-        if v["type"].text() != "PLANNER_RESPONSE" {
+        let answers = v["type"].text() == "PLANNER_RESPONSE";
+        self.rests = answers && v["tool_calls"].items().is_empty();
+        if !answers {
             return;
         }
         let count = |name: &str| v[name].number::<u64>().unwrap_or(0);

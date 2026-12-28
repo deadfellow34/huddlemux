@@ -12,7 +12,7 @@ use iced::{
     widget::text_editor::{Action, Edit},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock, Weak,
@@ -159,15 +159,20 @@ struct Submission {
 /// The clipboard is being read for this chat.
 pub struct Pasting {
     tab: u64,
-    /// Enter was pressed before the end.
-    send: bool,
+    /// The chat in which Enter was pressed before the end.
+    send: Option<u64>,
     since: Instant,
+    /// Pasted meanwhile: the chat, and whether the text goes into the box as it is.
+    next: VecDeque<(u64, bool)>,
 }
 impl Pasting {
     /// The program that owns the clipboard may never answer. Nothing waits for it
     /// longer than this.
     fn lasts(&self) -> bool {
         self.since.elapsed() < Duration::from_secs(4)
+    }
+    fn serves(&self, tab: u64) -> bool {
+        self.lasts() && (self.tab == tab || self.next.iter().any(|next| next.0 == tab))
     }
 }
 /// Where the pictures of a viewer come from.
@@ -484,15 +489,14 @@ impl App {
     }
     pub(crate) fn picture_act(&mut self, act: Act) -> Task<Msg> {
         match act {
-            Act::Paste => return self.paste(),
+            Act::Paste => return self.paste(false),
             Act::Pasted(tab, found) => return self.pasted(tab, found),
-            Act::Plain => return self.paste_plain(),
+            Act::Plain => return self.paste(true),
             Act::Text(tab, Some(text)) => match self.set_beside(tab, &text) {
                 Ok(false) => return self.picture_act(Act::Typed(tab, Some(text))),
                 Ok(true) => return self.paste_done(),
                 Err(why) => {
-                    self.pasting = None;
-                    return self.not_pasted(why);
+                    return Task::batch([self.not_pasted(why), self.paste_failed()]);
                 }
             },
             Act::Text(tab, None) => return self.picture_act(Act::Typed(tab, None)),
@@ -687,77 +691,97 @@ impl App {
         }
         Task::batch(looks)
     }
-    /// The chat that waits for the clipboard from now on. None: it waits already.
-    fn begin_paste(&mut self) -> Option<u64> {
-        if self.pasting.as_ref().is_some_and(Pasting::lasts) {
-            return None;
-        }
-        let tab = self.current().id;
+    /// Reads the clipboard for the chat in view. A second paste waits for the first.
+    fn paste(&mut self, plain: bool) -> Task<Msg> {
+        let new = (self.current().id, plain);
+        let next = match &mut self.pasting {
+            Some(p) => {
+                p.next.push_back(new);
+                if p.lasts() {
+                    return Task::none();
+                }
+                std::mem::take(&mut p.next)
+            }
+            None => [new].into(),
+        };
+        self.paste_next(next, None)
+    }
+    fn paste_next(&mut self, mut next: VecDeque<(u64, bool)>, send: Option<u64>) -> Task<Msg> {
+        let Some((tab, plain)) = next.pop_front() else {
+            return Task::none();
+        };
         self.pasting = Some(Pasting {
             tab,
-            send: false,
+            send,
             since: Instant::now(),
+            next,
         });
-        Some(tab)
-    }
-    fn paste_plain(&mut self) -> Task<Msg> {
-        let Some(tab) = self.begin_paste() else {
-            return Task::none();
-        };
-        iced::clipboard::read().map(move |text| Act::Typed(tab, text).into())
-    }
-    fn paste(&mut self) -> Task<Msg> {
-        let Some(tab) = self.begin_paste() else {
-            return Task::none();
-        };
+        if plain {
+            return iced::clipboard::read().map(move |text| Act::Typed(tab, text).into());
+        }
         blocking(paste::find, move |found| Act::Pasted(tab, found).into())
     }
     fn pasted(&mut self, tab: u64, found: Result<paste::Found, String>) -> Task<Msg> {
-        let front = self.current().id == tab;
-        match found {
+        let at = self.tabs.iter().position(|t| t.id == tab);
+        let added = match (found, at) {
             // The window reads text itself, as in every other field.
-            Ok(paste::Found::Text) => {
-                iced::clipboard::read().map(move |text| Act::Text(tab, text).into())
+            (Ok(paste::Found::Text), _) => {
+                return iced::clipboard::read().map(move |text| Act::Text(tab, text).into());
             }
-            Ok(paste::Found::Files(paths)) if front => {
-                let added = self.drop_files(&paths);
-                // A deferred Send now waits for the file reads in this tab.
-                Task::batch([added, self.paste_done()])
-            }
-            Ok(paste::Found::Picture(path)) if front => {
-                let added = self.add_pictures(vec![path]);
-                Task::batch([added, self.paste_done()])
-            }
-            Ok(_) => self.paste_done(),
-            Err(why) => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    t.error = why
+            (Err(why), at) => {
+                if let Some(at) = at {
+                    self.tabs[at].error = why
                 }
-                self.pasting = None;
-                Task::none()
+                return self.paste_failed();
             }
-        }
+            (Ok(found), Some(at)) => {
+                // It belongs to the chat it was pasted in, also when another one is in view.
+                let open = std::mem::replace(&mut self.active, at);
+                let added = match found {
+                    paste::Found::Files(paths) => self.take_files(&paths),
+                    paste::Found::Picture(path) => self.add_pictures(vec![path]),
+                    paste::Found::Text => Task::none(),
+                };
+                self.active = open;
+                added
+            }
+            (Ok(_), None) => Task::none(),
+        };
+        // A deferred Send now waits for the file reads in this tab.
+        Task::batch([added, self.paste_done()])
     }
     /// Enter waits for the end of a paste, so that what was pasted goes along.
     pub(crate) fn waits_for_paste(&mut self) -> bool {
         let tab = self.current().id;
         match &mut self.pasting {
-            Some(p) if p.tab == tab && p.lasts() => {
-                p.send = true;
+            Some(p) if p.serves(tab) => {
+                p.send = Some(tab);
                 true
             }
             _ => false,
         }
     }
     pub(crate) fn pastes(&self) -> bool {
-        let here = |p: &&Pasting| p.tab == self.current().id && p.lasts();
-        self.pasting.as_ref().filter(here).is_some()
+        let tab = self.current().id;
+        self.pasting.as_ref().is_some_and(|p| p.serves(tab))
     }
-    fn paste_done(&mut self) -> Task<Msg> {
-        match self.pasting.take() {
-            Some(p) if p.send && p.tab == self.current().id => self.apply(Msg::Send),
-            _ => Task::none(),
+    fn paste_failed(&mut self) -> Task<Msg> {
+        if let Some(p) = &mut self.pasting {
+            p.send = None
         }
+        self.paste_done()
+    }
+    /// Then comes what was pasted meanwhile, and Enter after the last of its chat.
+    fn paste_done(&mut self) -> Task<Msg> {
+        let Some(p) = self.pasting.take() else {
+            return Task::none();
+        };
+        let more = p.next.iter().any(|next| Some(next.0) == p.send);
+        let sent = match p.send {
+            Some(tab) if !more && tab == self.current().id => self.apply(Msg::Send),
+            _ => Task::none(),
+        };
+        Task::batch([sent, self.paste_next(p.next, p.send.filter(|_| more))])
     }
     /// The arrows go through the pictures in view.
     pub(crate) fn walks_pictures(&self) -> bool {

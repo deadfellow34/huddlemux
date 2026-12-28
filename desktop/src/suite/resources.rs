@@ -148,11 +148,11 @@ pub(crate) fn profiles<'a>(selected: u8, c: Ink) -> El<'a> {
 pub(crate) fn profile_hint(mode: u8) -> String {
     match mode {
         0 => "Boştaki asistanlar otomatik kapanmaz.".into(),
-        ECONOMY => "Boştaki yerel asistan 30 saniye sonra kapanır.".into(),
-        BALANCED => "Boştaki yerel asistan 2 dakika, sık kullanılıyorsa 5 dakika sonra kapanır.".into(),
-        PERFORMANCE => "Boştaki yerel asistan 10 dakika, sık kullanılıyorsa 30 dakika sonra kapanır.".into(),
+        ECONOMY => "Boştaki asistan 30 saniye sonra kapanır.".into(),
+        BALANCED => "Boştaki asistan 2 dakika, sık kullanılıyorsa 5 dakika sonra kapanır.".into(),
+        PERFORMANCE => "Boştaki asistan 10 dakika, sık kullanılıyorsa 30 dakika sonra kapanır.".into(),
         AUTO => "RAM %85 ve üstünde 30 sn, %65 altında 5–15 dk, diğer durumlarda 2–5 dk. Sık kullanılan asistan daha uzun açık kalır.".into(),
-        n => format!("Boştaki yerel asistan {n} dakika sonra kapanır."),
+        n => format!("Boştaki asistan {n} dakika sonra kapanır."),
     }
 }
 
@@ -184,6 +184,16 @@ fn delay(mode: u8, frequent: bool, ram: Option<u8>) -> Duration {
         n => u64::from(n) * 60,
     };
     Duration::from_secs(seconds)
+}
+
+/// How long a chat on another computer keeps its assistant, in seconds. That computer
+/// measures its own memory, so the automatic choice is the balanced one there.
+pub(crate) fn rest(mode: u8) -> u64 {
+    const HALF_A_DAY: u64 = 12 * 60 * 60;
+    match mode {
+        0 => HALF_A_DAY,
+        mode => delay(mode, false, None).as_secs(),
+    }
 }
 
 #[derive(Default)]
@@ -479,7 +489,7 @@ impl App {
             if local {
                 let can_release = self.tabs.iter().any(|t| t.releasable(Duration::ZERO));
                 host = host.push(press(
-                    "Boştaki yerel asistanları kapat",
+                    "Boştaki asistanları kapat",
                     Look::Outline,
                     can_release.then_some(Msg::ReleaseIdle),
                 ));
@@ -521,7 +531,7 @@ impl App {
         let ready = state.hosts.values().all(Option::is_some);
         self.dialog(
             Dialog {
-                title: "Kaynaklar ve süreçler".into(),
+                title: super::DialogKind::Resources.title().into(),
                 sign: glyph("server", c.fg, 18.),
                 body,
                 bar: row![
@@ -592,6 +602,11 @@ mod tests {
         assert!(w.spot(&app, "Codex · 1").is_none());
         w.settle_on(&mut app, "Tüm süreçler");
         assert!(w.spot(&app, "Codex · 1").is_some());
+    }
+    #[test]
+    fn another_computer_hears_how_long_an_idle_assistant_stays() {
+        let all = [0, 1, 5, ECONOMY, BALANCED, PERFORMANCE, AUTO].map(rest);
+        assert_eq!(all, [43200, 60, 300, 30, 120, 600, 120]);
     }
     #[test]
     fn memory_pressure_and_recent_activity_change_only_profile_delays() {

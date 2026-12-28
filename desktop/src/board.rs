@@ -34,7 +34,7 @@ const DONE: usize = 100;
 
 #[derive(Default)]
 pub struct Board {
-    all: Vec<Value>,
+    pub(crate) all: Vec<Value>,
     /// The chats of the entries that have begun in this window.
     tabs: Vec<(u64, u64)>,
 }
@@ -270,17 +270,25 @@ impl App {
         match self.begins((word(&v, "dir"), space), conn, text) {
             Err(why) => self.toast(Toast::error(format!("“{title}” başlatılamadı. {why}"))),
             Ok((tab, sent)) => {
-                self.extra.board.tabs.retain(|(entry, _)| *entry != id);
-                self.extra.board.tabs.push((id, tab));
-                self.job(Of::Board, id, tab);
-                let now = time::now();
-                let kept = self.board_change(id, move |v| {
-                    (v["state"], v["moved"], v["key"]) = (json!(1), json!(now), json!(""))
-                });
+                let kept = self.board_begun(id, tab);
                 let toast = Toast::new(format!("“{title}” başladı."));
                 Task::batch([sent, kept, self.toast(toast)])
             }
         }
+    }
+    /// An entry is done in this chat from now on, and no longer in that of an earlier try.
+    pub(crate) fn board_begun(&mut self, id: u64, tab: u64) -> Task<Msg> {
+        self.extra.board.tabs.retain(|(entry, _)| *entry != id);
+        self.extra.board.tabs.push((id, tab));
+        self.job(Of::Board, id, tab);
+        let now = time::now();
+        self.board_change(id, move |v| {
+            (v["state"], v["moved"], v["key"]) = (json!(1), json!(now), json!(""))
+        })
+    }
+    /// Whether an entry still stands on the board and nobody has begun it.
+    pub(crate) fn board_waits(&self, id: u64) -> bool {
+        self.board_entry(id).is_some_and(|v| state(v) == 0)
     }
     fn board_go(&mut self, id: u64) -> Task<Msg> {
         let Some(v) = self.board_entry(id) else {
@@ -428,7 +436,7 @@ impl App {
                 ],
                 bar: row![
                     press(
-                        "Gece modu (Sprint)",
+                        crate::suite::DialogKind::Sprint.title(),
                         Look::Outline,
                         Some(crate::suite::Act::Open(crate::suite::DialogKind::Sprint).into())
                     ),

@@ -42,6 +42,29 @@ impl Mode {
     pub fn picked(name: &str) -> Option<Self> {
         ALL.into_iter().find(|mode| mode.name() == name)
     }
+    /// Whether it can let something pass that `other` asks about. Nobody knows here what the
+    /// user's own settings allow, so they count as free, and as narrow beside another mode.
+    pub fn exceeds(self, other: Self) -> bool {
+        let rank = |mode| match mode {
+            Self::Ask => 0,
+            Self::Edits => 1,
+            Self::Auto => 2,
+            Self::Provider | Self::Full => 3,
+        };
+        match (self, other) {
+            (_, Self::Full) | (Self::Provider, Self::Provider) => false,
+            (_, Self::Provider) => self != Self::Ask,
+            _ => rank(self) > rank(other),
+        }
+    }
+    /// One that allows no more than either of the two.
+    pub fn within(self, other: Self) -> Self {
+        match (self.exceeds(other), other.exceeds(self)) {
+            (true, true) => Self::Ask,
+            (true, false) => other,
+            _ => self,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Provider => "Kendi ayarların",
@@ -75,6 +98,9 @@ impl Mode {
 }
 /// In the hello of an Ortak that gives an ACP agent full access when it is asked to.
 pub const AGENTS: &str = "agents-free";
+/// In the hello of an Ortak that sets the own mode of an ACP agent again, and the name under
+/// which a message brings it. The agent forgets it with its process.
+pub const OWN: &str = "agents-own-mode";
 /// The modes the user can pick for a chat on this computer. The APIs have no tools
 /// to hold back. ACP agents bring a list of their own, which reaches the window with
 /// `Event::Options`, and nobody can tell which of these a mode of theirs is. But they
@@ -110,6 +136,27 @@ mod tests {
             assert_eq!(Mode::parse(other), None, "{other}");
         }
         assert_eq!(Mode::default(), Mode::Provider);
+    }
+
+    #[test]
+    fn the_narrower_of_two_modes_never_allows_more() {
+        use Mode::*;
+        for (one, two, both) in [
+            (Full, Full, Full),
+            (Full, Provider, Provider),
+            (Full, Auto, Auto),
+            (Auto, Edits, Edits),
+            (Provider, Ask, Ask),
+            // The user's own settings can be freer than this, or narrower.
+            (Provider, Edits, Ask),
+            (Provider, Auto, Ask),
+        ] {
+            assert_eq!((one.within(two), two.within(one)), (both, both));
+        }
+        for mode in ALL {
+            assert!(!mode.exceeds(mode) && !mode.exceeds(Full) && !Ask.exceeds(mode));
+            assert_eq!(Full.exceeds(mode), mode != Full);
+        }
     }
 
     #[test]

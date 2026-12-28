@@ -422,6 +422,37 @@ fn shown(a: &App) -> Vec<String> {
     parts.into_iter().map(part).collect()
 }
 
+/// Codex writes the answer again after the connection was lost.
+#[test]
+fn why_an_answer_stands_there_twice_is_told_without_summaries_too() {
+    for summary in [true, false] {
+        let mut a = app(Connection::Codex);
+        a.prefs.summary = summary;
+        let why = "Bağlantı koptu, yanıt baştan yazılıyor.";
+        remark(&mut a, "Ara not.");
+        text(&mut a, "Merhaba, bu yan");
+        for part in ["", why, ""] {
+            remark(&mut a, part)
+        }
+        text(&mut a, "\n\nMerhaba, bu yanıt tam.");
+        let all = ["Ara not.", "Merhaba, bu yan", why, "Merhaba, bu yanıt tam."];
+        let from = usize::from(!summary);
+        assert_eq!(shown(&a), all[from..]);
+        // It is no word of the assistant, so it stands there in the language of the window.
+        assert!(has(&Window::new().texts(&a), why));
+        a.prefs.language = crate::lang::Language::English;
+        let said = Window::new().texts(&a);
+        assert!(
+            has(&said, "The connection was lost, the answer"),
+            "{said:?}"
+        );
+        assert!(!has(&said, why));
+        a.prefs.language = Default::default();
+        done(&mut a);
+        a.prefs.collapse = true;
+        assert_eq!(shown(&a), all[if summary { 3 } else { 1 }..]);
+    }
+}
 #[test]
 fn a_finished_turn_is_one_line_and_its_answer() {
     let (mut a, mut w) = finished(Connection::Codex);

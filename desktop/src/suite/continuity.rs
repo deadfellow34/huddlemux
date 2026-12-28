@@ -799,7 +799,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Cihazlar arası devam".into(),
+                title: super::DialogKind::Continuity.title().into(),
                 sign: glyph("swap", c.fg, 18.),
                 body,
                 bar: row![

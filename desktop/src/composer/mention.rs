@@ -299,7 +299,7 @@ impl App {
         });
         let inspect = (!self.current().draft.is_empty() || self.current().laden()).then(|| {
             Choice::new(
-                "Context X-Ray",
+                crate::suite::DialogKind::Xray.title(),
                 crate::suite::Act::Open(crate::suite::DialogKind::Xray).into(),
             )
             .hint("/xray")
@@ -309,7 +309,7 @@ impl App {
             .chain(own)
             .chain(talk)
             .chain([Choice::new(
-                crate::lang::pick("Bağlam seç", "Choose context"),
+                crate::suite::DialogKind::Context.title(),
                 crate::suite::Act::Open(crate::suite::DialogKind::Context).into(),
             )
             .hint("/context")
@@ -361,6 +361,10 @@ impl App {
         if behind || self.page != Page::Chat || paths.is_empty() {
             return focus();
         }
+        self.take_files(paths)
+    }
+    /// The same for files that belong to the message whatever is in view.
+    pub(crate) fn take_files(&mut self, paths: &[PathBuf]) -> Task<Msg> {
         if self.current().ssh.is_some() {
             return self.add_pictures(paths.to_vec());
         }

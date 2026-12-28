@@ -1,5 +1,5 @@
 //! Bounded per-turn display state. Only public summaries and tool metadata belong here.
-use crate::{json::Value, model::clean};
+use crate::{json::Value, model::clean, subscription::codex_steps::script};
 use std::{
     collections::{HashMap, VecDeque},
     time::Instant,
@@ -36,6 +36,7 @@ impl Detail {
 }
 pub const HISTORY: usize = 32;
 pub const LIMIT: usize = 4096;
+const RECONNECTS: &str = "Codex bağlantısı koptu, yeniden deneniyor";
 pub struct Tool {
     pub name: String,
     pub started: Instant,
@@ -58,6 +59,8 @@ pub struct Progress {
     pub note: String,
     pub thinking: bool,
     claude_block: Option<u64>,
+    /// The call that Claude writes right now.
+    claude_call: Option<String>,
     claude_summarized: bool,
     part: u64,
     pub active: HashMap<String, Tool>,
@@ -261,6 +264,15 @@ pub(crate) fn summarized_model(model: &str) -> bool {
             .is_some_and(|n| n >= 4)
 }
 
+/// Why Claude Code asks its server once more. Without a number there was no reply at all.
+fn retries(status: Option<u16>) -> &'static str {
+    match status {
+        None => "Claude bağlantısı koptu, yeniden deneniyor",
+        Some(401 | 403) => "Claude oturumu doğrulanamadı, yeniden deneniyor",
+        Some(_) => "Claude sunucusu yanıt veremiyor, yeniden deneniyor",
+    }
+}
+
 fn append(dst: &mut String, text: &str) -> usize {
     let mut dropped = 0;
     for c in text.chars() {
@@ -301,6 +313,7 @@ impl Progress {
             note: String::new(),
             thinking: false,
             claude_block: None,
+            claude_call: None,
             claude_summarized: false,
             part: 0,
             active: HashMap::new(),
@@ -413,15 +426,18 @@ impl Progress {
         let index = event["index"].number::<u64>();
         match event["type"].text() {
             "message_start" => {
+                self.claude_broke_off();
                 self.claude_block = None;
                 self.claude_message = name(event["message"]["id"].text());
                 self.claude_summarized = summarized_model(event["message"]["model"].text());
             }
             "content_block_start" => {
+                self.claude_broke_off();
                 self.claude_block = None;
                 let b = &event["content_block"];
                 match b["type"].text() {
                     "tool_use" | "server_tool_use" => {
+                        self.claude_call = Some(b["id"].text().into());
                         self.start(b["id"].text(), tool_name(b["name"].text()))
                     }
                     "thinking" => {
@@ -449,8 +465,26 @@ impl Progress {
                     event["delta"]["thinking"].text(),
                 );
             }
-            "content_block_stop" | "message_stop" => self.claude_block = None,
+            "content_block_stop" => {
+                self.claude_block = None;
+                self.claude_call = None
+            }
+            "message_stop" => {
+                self.claude_block = None;
+                self.claude_broke_off()
+            }
             _ => {}
+        }
+    }
+    /// The connection was lost while a call was being written. Nobody runs it, so it gets no
+    /// result either.
+    fn claude_broke_off(&mut self) {
+        let Some(id) = self.claude_call.take() else {
+            return;
+        };
+        if self.active.remove(&id).is_some() {
+            self.tools = self.tools.saturating_sub(1);
+            self.phase = "Yanıt bekleniyor".into()
         }
     }
     pub fn start(&mut self, id: &str, tool: &str) {
@@ -540,7 +574,8 @@ impl Progress {
                     }
                     "commandExecution" => {
                         if self.level >= Detail::High {
-                            command(item["command"].text())
+                            let script = script(item["command"].text());
+                            command(crate::chores::does(&script))
                         } else {
                             "Komut".into()
                         }
@@ -556,6 +591,12 @@ impl Progress {
                         format!("Araç · {}", name(item["tool"].text()))
                     }
                     "hook" => "Hook".into(),
+                    // It may take hours, and a running tool explains the silence.
+                    "sleep" => {
+                        self.start(id, "Bekleme");
+                        self.phase = "Bekliyor".into();
+                        return;
+                    }
                     _ => return,
                 };
                 self.start(id, &tool)
@@ -595,6 +636,8 @@ impl Progress {
                 }
             }
             "item/completed" if kind == "plan" => self.note(item["text"].text()),
+            // Without a network Codex tries again until there is one.
+            "error" if p["willRetry"].yes() => self.phase = RECONNECTS.into(),
             "item/completed" => {
                 let exit = item["exitCode"].number::<i64>();
                 let failed = exit.is_some_and(|n| n != 0)
@@ -661,6 +704,9 @@ impl Progress {
             }
             "tool_progress" => {
                 self.start(v["tool_use_id"].text(), tool_name(v["tool_name"].text()))
+            }
+            "system" if root && v["subtype"].text() == "api_retry" => {
+                self.phase = retries(v["error_status"].number()).into()
             }
             "tool_use_summary" if root && !v["summary"].text().is_empty() => {
                 self.note(v["summary"].text());
@@ -751,6 +797,28 @@ mod summaries {
             p.codex(method, &parse(json.as_bytes()).unwrap());
         }
         assert_eq!(p.summary, "Dosyalar\n\nTestler");
+    }
+
+    #[test]
+    fn a_command_of_codex_is_not_named_by_the_shell_that_runs_it() {
+        for (command, name) in [
+            ("/bin/zsh -lc 'cargo test'", "Komut · cargo test"),
+            // The value stays here, and so does what the command is told.
+            (
+                "/bin/zsh -lc 'export TOKEN=PRIVATE; npm run PRIVATE'",
+                "Komut · npm",
+            ),
+            ("/bin/zsh -lc 'TOKEN=PRIVATE make'", "Komut"),
+            ("/bin/zsh", "Komut · zsh"),
+        ] {
+            let item = format!(
+                r#"{{"item":{{"id":"c","type":"commandExecution","command":{}}}}}"#,
+                crate::json::quote(command)
+            );
+            let mut p = Progress::new(Detail::High);
+            p.codex("item/started", &parse(item.as_bytes()).unwrap());
+            assert_eq!(p.active["c"].name, name, "{command}");
+        }
     }
 
     #[test]

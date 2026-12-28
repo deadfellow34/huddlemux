@@ -10,11 +10,14 @@ use std::{
 mod beside;
 mod follow;
 mod left;
+mod silent;
+mod snapshot;
 mod takeover;
 
 struct Client {
     child: Child,
-    input: ChildStdin,
+    /// None once the line is lost.
+    input: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     seq: u64,
     server: String,
@@ -30,6 +33,11 @@ impl Drop for Client {
     }
 }
 impl Client {
+    /// The line is lost. The host hears of it and ends in its own time.
+    fn hangs_up(&mut self) {
+        self.input = None;
+        self.child.wait().unwrap();
+    }
     /// Connects and starts a turn. `hello` is what this client says about itself.
     fn start(f: &Fixture, hello: &str) -> Self {
         let mut client = Self::open(f, hello);
@@ -44,7 +52,10 @@ impl Client {
     }
     /// Connects and gets the right to write.
     fn open(f: &Fixture, hello: &str) -> Self {
-        let ortak = env!("CARGO_BIN_EXE_huddlemux");
+        Self::of(f, hello, env!("CARGO_BIN_EXE_huddlemux").as_ref())
+    }
+    /// The same with a host that was started from this place.
+    fn of(f: &Fixture, hello: &str, ortak: &std::path::Path) -> Self {
         let allowed = f.command(ortak).args(["remote", "allow"]).output();
         assert!(allowed.unwrap().status.success());
         let mut child = f
@@ -64,7 +75,7 @@ impl Client {
             }
         });
         let mut client = Self {
-            input: child.stdin.take().unwrap(),
+            input: child.stdin.take(),
             child,
             lines,
             seq: 0,
@@ -95,7 +106,7 @@ impl Client {
             quote(&self.project),
             self.key
         );
-        writeln!(self.input, "{line}").unwrap();
+        writeln!(self.input.as_mut().unwrap(), "{line}").unwrap();
         let line = self.lines.recv_timeout(LIMIT).unwrap();
         let v = json::parse(line.as_bytes()).unwrap();
         assert_eq!(v["id"].number(), Some(self.seq), "{line}");
@@ -791,6 +802,50 @@ fn profile_approvals_match_the_reviewed_contents_and_require_write_access() {
     });
 }
 
+/// The window has shown the failure, and the message stands in its chat from now on.
+#[test]
+fn a_queued_message_that_failed_before_an_answer_leaves_the_queue_when_the_window_says_so() {
+    let f = Fixture::new("!");
+    let log = follow::Terminal::new(&f);
+    log.asks(follow::CHAT, "prior");
+    log.says(follow::CHAT, "end_turn", "prior response");
+    let mut client = Client::open(&f, follow::HELLO);
+    client.finds();
+    let mut version = String::new();
+    for text in ["first", "second"] {
+        let add = format!(
+            r#","revision":0,"session":"terminal","change":"add","turn":4,"text":"{text}","version":"{version}""#
+        );
+        version = client.call("queue", &add, |v| {
+            ok(v);
+            v["data"]["version"].text().to_owned()
+        });
+    }
+    let run = format!(
+        r#","revision":0,"session":"terminal","entry":1,"text":"first","version":"{version}","delivery_id":"0123456789abcdef0123456789abcdef""#
+    );
+    let claimed = client.call("send", &run, |v| {
+        ok(v);
+        v["data"]["queue"]["version"].text().to_owned()
+    });
+    let start = Instant::now();
+    while client.poll(|v| v["reply"]["active"].yes()) {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20))
+    }
+    assert!(!client.poll(|v| v["failure"].text().is_empty()));
+    // With the version of the send, as nothing has been read since.
+    let done = format!(
+        r#","revision":1,"session":"terminal","version":"{claimed}","change":"processed","entry":1,"turn":5,"text":"""#
+    );
+    client.call("queue", &done, |v| {
+        ok(v);
+        let queue = &v["data"];
+        assert!(queue["paused"].yes() && queue["uncertain"].number() == Some(0u64));
+        let rows = queue["rows"].items();
+        assert_eq!((rows.len(), rows[0]["text"].text()), (1, "second"));
+    });
+}
 #[test]
 fn a_claim_survives_ssh_loss_until_the_agent_accepts_it() {
     for accepted in [false, true] {
@@ -938,6 +993,30 @@ fn a_second_window_cannot_send_a_queued_message_without_its_files() {
             );
         },
     );
+}
+
+#[test]
+fn an_edited_message_leaves_the_queue_running_or_paused_as_it_was() {
+    let f = Fixture::new("");
+    let log = follow::Terminal::new(&f);
+    log.asks(follow::CHAT, "prior");
+    log.says(follow::CHAT, "end_turn", "prior response");
+    let mut c = Client::open(&f, follow::HELLO);
+    c.finds();
+    let mut change = |version: &str, fields: &str, paused: bool| {
+        let request =
+            format!(r#","revision":0,"session":"terminal","version":"{version}",{fields}"#);
+        c.call("queue", &request, |v| {
+            ok(v);
+            assert_eq!(v["data"]["paused"].yes(), paused, "{fields}");
+            v["data"]["version"].text().to_owned()
+        })
+    };
+    let edit = r#""change":"edit","entry":1,"text":"better""#;
+    let version = change("", r#""change":"add","turn":4,"text":"draft""#, false);
+    let version = change(&version, edit, false);
+    let version = change(&version, r#""change":"pause""#, true);
+    change(&version, edit, true);
 }
 
 #[test]

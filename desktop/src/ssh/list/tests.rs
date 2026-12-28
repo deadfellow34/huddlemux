@@ -36,6 +36,22 @@ fn lists(a: &mut App, rows: &[(u64, &str)]) {
 fn host() -> Value {
     json!({"version":"0.13.0","features":["chats"]})
 }
+/// The host names a chat in which nothing was said, so that a tab that has it finds it again.
+#[test]
+fn a_chat_without_a_word_stands_only_where_it_is_open() {
+    let mut a = app();
+    lists(&mut a, &[(1, "p1"), (2, "p2")]);
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let rows = &mut a.ssh.links.get_mut(&space).unwrap().rows;
+    rows[1]["silent"] = json!(true);
+    let titles = |a: &App| order(a).split_off(1);
+    assert_eq!(titles(&a), ["Sohbet p1"]);
+    let t = a.tab();
+    t.chat.connection = Connection::Claude;
+    t.chat.id = Some("p2".into());
+    t.ssh.as_mut().unwrap().key = 2;
+    assert_eq!(titles(&a).len(), 2);
+}
 /// The names of the folders and the chats from top to bottom.
 fn order(a: &App) -> Vec<String> {
     a.shelves()
@@ -650,6 +666,43 @@ fn reopening_a_used_ssh_session_keeps_the_host_revision() {
 }
 
 #[test]
+fn a_remote_chat_goes_on_with_its_last_effort_unless_another_one_was_picked_here() {
+    let mut a = app();
+    lists(&mut a, &[(7, "source"), (8, "other")]);
+    let reads = |a: &mut App, effort: Value| {
+        let t = a.current();
+        let (id, turn) = (t.id, t.turn);
+        let space = t.ssh.as_ref().unwrap().space.clone();
+        let read = json!({"unchanged":true,"stamp":"c3:1","revision":0,"effort":effort});
+        let _ = a.ssh_reply(
+            0,
+            &space,
+            id,
+            turn,
+            crate::ssh::Op::Read(false),
+            Ok((1, read)),
+        );
+        a.current().chat.effort.clone()
+    };
+    let _ = a.ssh_event(Ui::Open(7));
+    assert_eq!(reads(&mut a, json!("max")).as_deref(), Some("max"));
+    // The log may be read again before anything was sent.
+    let _ = a.update(Msg::Pick("effort".into(), "auto".into()));
+    assert_eq!(reads(&mut a, json!("max")), None);
+    // One picked before the log has come.
+    let _ = a.ssh_event(Ui::Open(8));
+    let _ = a.ssh_pick("effort".into(), "low".into());
+    assert_eq!(reads(&mut a, json!("max")).as_deref(), Some("low"));
+    // An older host names none, and nothing odd gets into the box.
+    for odd in [Value::Null, json!("--yolo"), json!("")] {
+        lists(&mut a, &[(9, "third")]);
+        let _ = a.ssh_event(Ui::Open(9));
+        a.tab().ssh.as_mut().unwrap().effort_known = false;
+        assert_eq!(reads(&mut a, odd), None);
+    }
+}
+
+#[test]
 fn ssh_picker_keeps_one_row_and_returns_to_the_original_session() {
     let mut a = app();
     a.ssh_offers(&["claude", "codex", "agy"]);
@@ -805,4 +858,63 @@ fn a_pin_follows_the_chat_to_the_next_assistant() {
     assert_eq!(a.pinned_as(None, Some(&key)), Some(source.clone()));
     let _ = a.update(crate::sidebar::act::Act::Pin(source).into());
     assert_eq!(below_pins(&a), None);
+}
+
+/// A chat with Claude goes on with Codex, whose command goes out first. The request of that.
+fn commands_first(a: &mut App) -> Value {
+    a.ssh_offers(&["claude", "codex"]);
+    lists(a, &[(7, "source")]);
+    let _ = a.ssh_event(Ui::Open(7));
+    a.tab().loading = false;
+    a.tab().add_doc(Doc::new(true, "Question".into()));
+    let _ = a.continue_with(Connection::Codex);
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.ssh.links.get_mut(&space).unwrap().pipe = Pipe::to(move |req| {
+        tx.send(req.clone()).unwrap();
+        Ok(json!({}))
+    });
+    let task = a.dispatch(crate::worker::Command::Send("/review".into()), None);
+    crate::testing::run(a, task, |_| false);
+    let sent = rx.try_iter().find(|req| req["op"] == "send");
+    sent.expect("it goes out")
+}
+#[test]
+fn a_command_right_after_a_change_goes_to_the_host_without_the_quotes() {
+    let mut a = app();
+    let sent = commands_first(&mut a);
+    assert_eq!(sent["text"], "/review");
+    let t = a.current();
+    assert!(t.busy && t.spent.is_none());
+    assert!(t.carry.as_ref().unwrap().prefix.contains("Question"));
+    // The host sends what waits there as it is, so a message would go without them.
+    a.tab().draft = iced::widget::text_editor::Content::with_text("Devam et");
+    let _ = a.update(Msg::Send);
+    let t = a.current();
+    assert_eq!(t.draft.text().trim(), "Devam et");
+    assert!(t.followups.queue.rows().is_empty() && t.followups.pending.is_none());
+    assert!(t.error.contains("Komut bitince"), "{}", t.error);
+}
+#[test]
+fn the_commands_of_an_assistant_are_known_in_every_chat_of_that_computer() {
+    let mut a = app();
+    let _ = commands_first(&mut a);
+    a.tab().commands = vec![huddlemux_core::stream::CommandInfo {
+        name: "review".into(),
+        description: String::new(),
+        hint: String::new(),
+    }];
+    let chat = a.current().chat.clone();
+    let target = |space: &str| crate::ssh::Target {
+        space: space.into(),
+        ..Default::default()
+    };
+    let here = a.current().ssh.as_ref().unwrap().space.clone();
+    for (space, known) in [(here.as_str(), 1), ("other#proje", 0)] {
+        let mut t = crate::app::Tab::new(900, chat.clone(), String::new());
+        t.ssh = Some(target(space));
+        a.tabs.push(t);
+        a.active = a.tabs.len() - 1;
+        assert_eq!(a.their_commands().len(), known, "{space}");
+    }
 }

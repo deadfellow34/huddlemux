@@ -11,6 +11,7 @@ use huddlemux_core::{
     stream::{Answer, Ask, Event, Tool},
 };
 use iced::widget::text_editor;
+use serde_json::json;
 use std::sync::mpsc::Receiver;
 
 const PLAN: &str = "# Takibe önbellek ekle\n\n1. `src/onbellek.rs` dosyasını yaz.\n2. Testleri çalıştır.\n\n```rust\nfn kur() {}\n```\n";
@@ -163,18 +164,66 @@ fn the_request_that_goes_with_a_plan_is_answered_for_the_user() {
     assert_eq!(a.current().pending.len(), 1);
     assert_eq!(a.current().pending[0].key, 11);
 }
-#[test]
-fn a_plan_of_another_computer_is_agreed_to_on_its_card() {
-    let (mut a, _asked) = app(Connection::Claude);
+/// A chat of another computer that makes a plan.
+fn planning_there(conn: Connection) -> App {
+    let (mut a, _) = App::new();
+    let _ = a.update(Msg::Size(WINDOW));
     a.far("Ofis", "/srv/proje".into());
-    let (worker, answers) = Handle::asking(1);
+    a.ssh_offers(&["claude", "codex"]);
     let t = a.tab();
-    t.worker = Some(worker);
+    t.chat.connection = conn;
     t.busy = true;
+    t.ssh.as_mut().unwrap().key = 7;
     t.begin_attempt("Planla".into(), None);
-    let plan = Request::of(t.id, t.turn, 9, Ask::with_plan("Plan", PLAN), None);
-    t.apply_output(Output::Ask(plan));
-    assert!(answers.try_recv().is_err() && a.current().waiting());
+    a
+}
+#[test]
+fn a_plan_of_another_computer_waits_in_its_turn_like_one_of_this_computer() {
+    // Claude Code asks with the plan, and Codex only ends its turn.
+    let mut a = planning_there(Connection::Claude);
+    let heard = a.far_hears();
+    let plan = json!([{"token":"a".repeat(24),"action":"Plan","detail":PLAN.trim(),"plan":true}]);
+    let told = a.far_tells_of(true, json!({ "permits": plan }));
+    let _ = crate::testing::answers(told);
+    assert!(!a.current().waiting(), "there is nothing to allow");
+    let given = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["op"] == "answer")
+        .count();
+    assert_eq!(given, 1);
+    let _ = a.far_tells_of(false, json!({ "proposal": PLAN.trim() }));
+    let pieces = &a.current().docs[1].pieces;
+    let plans = pieces.iter().filter(|p| p.kind == Kind::Proposal);
+    assert_eq!(plans.count(), 1, "it is told twice and stands there once");
+
+    let mut b = planning_there(Connection::Codex);
+    let _ = b.far_tells_of(false, json!({ "proposal": PLAN.trim() }));
+    for a in [&a, &b] {
+        assert_eq!(a.current().proposed(), Some(1));
+        let plan = a.current().docs[1].proposal().unwrap();
+        assert_eq!(plan.text, PLAN.trim(), "with all its lines");
+        let texts = Window::new().texts(a);
+        assert!(texts.contains(&"Planı uygula".into()), "{texts:?}");
+    }
+}
+#[test]
+fn a_plan_of_another_computer_is_carried_out_there() {
+    let mut a = planning_there(Connection::Codex);
+    let _ = a.far_tells_of(false, json!({ "proposal": PLAN.trim() }));
+    a.tab().chat.effort = Some("high".into());
+    let (id, space) = {
+        let t = a.current();
+        (t.id, t.ssh.as_ref().unwrap().space.clone())
+    };
+    let _ = a.update(Act::Anew(1).into());
+    let t = a.current();
+    assert!(t.id != id && t.busy, "{}", t.error);
+    assert_eq!(t.ssh.as_ref().map(|s| &s.space), Some(&space));
+    assert_eq!(t.chat.connection, Connection::Codex);
+    assert_eq!(t.chat.effort.as_deref(), Some("high"));
+    assert_eq!(t.title, "Takibe önbellek ekle");
 }
 #[test]
 fn a_turn_that_brought_only_a_plan_was_not_for_nothing() {

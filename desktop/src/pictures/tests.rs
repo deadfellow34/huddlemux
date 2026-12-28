@@ -545,8 +545,9 @@ fn enter_waits_for_the_end_of_a_paste() {
     let paste = |a: &mut App, ago: u64| {
         a.pasting = Some(Pasting {
             tab,
-            send: false,
+            send: None,
             since: Instant::now() - Duration::from_secs(ago),
+            next: Default::default(),
         })
     };
     write(&mut a, "Bu ne?");
@@ -567,6 +568,73 @@ fn enter_waits_for_the_end_of_a_paste() {
     paste(&mut a, 60);
     let _ = a.update(Msg::Send);
     assert_eq!(sent(&asked).text, "Devam");
+}
+
+#[test]
+fn a_second_paste_waits_for_the_first_and_both_go_along_in_order() {
+    let f = Folder::new("paste-twice");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "Bak");
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Msg::Send);
+    let found = paste::Found::Picture(f.picture("first.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    assert!(asked.try_recv().is_err(), "sent without the second picture");
+    assert!(a.pastes());
+    let found = paste::Found::Picture(f.picture("second.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    let message = sent(&asked);
+    assert_eq!(names(&message.pictures), ["first.png", "second.png"]);
+    assert!(!a.pastes());
+}
+
+#[test]
+fn a_picture_pasted_right_after_a_text_comes_too_and_also_after_a_failed_paste() {
+    let f = Folder::new("paste-mixed");
+    let (mut a, _asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "");
+    let _ = a.update(Act::Plain.into());
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Act::Typed(tab, Some("önce bu".into())).into());
+    assert!(a.pastes(), "the picture is forgotten");
+    let _ = a.update(Act::Pasted(tab, Err("Panodaki görsel okunamadı.".into())).into());
+    assert_eq!(a.current().error, "Panodaki görsel okunamadı.");
+    assert!(a.pastes(), "the last one is forgotten");
+    let found = paste::Found::Picture(f.picture("a.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    assert_eq!(a.current().draft.text().trim_end(), "önce bu");
+    assert_eq!(names(&a.current().pictures), ["a.png"]);
+}
+
+#[test]
+fn a_pasted_picture_stays_with_its_chat_when_another_one_is_opened_meanwhile() {
+    let f = Folder::new("paste-tab");
+    let (mut a, _asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "Bir");
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Msg::New(Connection::Claude));
+    let other = a.current().id;
+    assert_ne!(other, tab);
+    let _ = a.update(Act::Paste.into());
+    let found = paste::Found::Picture(f.picture("one.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    assert_eq!(a.current().id, other);
+    assert!(a.current().pictures.is_empty() && a.pastes());
+    let first = a.tabs.iter().find(|t| t.id == tab).unwrap();
+    assert_eq!(names(&first.pictures), ["one.png"]);
+    let found = paste::Found::Files(vec![f.picture("two.png")]);
+    let task = a.update(Act::Pasted(other, Ok(found)).into());
+    done(&mut a, task);
+    assert_eq!(names(&a.current().pictures), ["two.png"]);
 }
 
 #[test]

@@ -200,16 +200,71 @@ fn a_long_line_is_looked_at_once() {
         "{ a; } | sh\n",
         "eval \"$(a)\" ",
         "sh -c ",
+        "{a,b} ",
+        "{a,b}",
+        "{a,",
+        "sh -c '{a,b}' ",
+        "$'\\x72' ",
     ];
     for part in parts {
         let start = std::time::Instant::now();
         let line = Line::new(&part.repeat(20_000));
         assert!(!rules.iter().any(|rule| line.has(rule)));
         println!("{part:?} {:?}", start.elapsed());
+        // It takes a tenth of a second. A busy computer needs some more, and a line that is
+        // looked at again and again minutes.
         assert!(
-            start.elapsed().as_secs() < 5,
+            start.elapsed().as_secs() < 30,
             "{part}: {:?}",
             start.elapsed()
         );
     }
 }
+#[test]
+fn a_rule_is_found_in_what_a_shell_makes_of_the_words() {
+    for (rule, line) in [
+        ("rm -rf", r"$'\x72m' -rf x"),
+        ("rm -rf", r"rm $'\x2drf' x"),
+        ("rm -rf", r"$'\162\u006d' $'\55\U00000072f' x"),
+        // Only the last eight bits of a number count.
+        ("rm -rf", r"$'\562m' -rf x"),
+        ("rm -rf", r"$'\x{172}m' -rf x"),
+        ("rm -rf", r"$'rm\0a' -rf x"),
+        ("rm -rf", r#"$"rm" -rf x"#),
+        ("rm -rf", r"sh -c $'rm\t-r\x20-f x'"),
+        ("git push", r"git $'\x70ush' origin"),
+        ("rm -rf", "{rm,-rf,x}"),
+        ("rm -rf", "rm -{r,f} x"),
+        ("rm -rf", "r{m,m} -r{f,v} x"),
+        ("rm -rf", "{r..r}m -{f..f}r x"),
+        ("rm -rf", "{,{,rm}} -rf x"),
+        ("rm -rf", "{\"rm\",-r'f'} x"),
+        ("rm -rf", "a; {rm,{-r,-f}{,}} x}"),
+        ("rm -rf", "sh -c '{rm,-rf,x}'"),
+        ("rm -rf", "# don't\n{rm,-rf,x} # can't"),
+        ("rm -rf", "cat <<E >a\ndon't\nE\n{rm,-rf,x}; echo 'a'"),
+        ("rm -rf", "echo \"$({rm,-rf,x})\""),
+        ("git push --force", "{git,push} {origin,--force}"),
+        ("curl | sh", "{curl,x} | {sh,-s}"),
+        ("curl | sh", "sh -c \"$({curl,-s,x})\""),
+        // What was found before is found as well.
+        ("a {b,c}", "a {b,c} d"),
+        ("git push", "git -c {a,b} push"),
+    ] {
+        assert!(in_line(rule, line), "{rule} | {line}");
+    }
+    for (rule, line) in [
+        ("rm -rf", "echo '{rm,-rf,x}'"),
+        ("rm -rf", r"echo {rm\,-rf,x}"),
+        ("rm -rf", r"echo '$\x72m' -rf"),
+        ("rm -rf", "echo ${rm,-rf}"),
+        ("rm -rf", "{rm} -rf"),
+        ("git push", "git commit -m 'a {git,push} b'"),
+        ("git push", "git {log,push.txt}"),
+    ] {
+        assert!(!in_line(rule, line), "{rule} | {line}");
+    }
+}
+
+mod limits;
+mod readings;

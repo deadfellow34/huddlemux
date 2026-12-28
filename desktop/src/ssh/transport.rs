@@ -1,9 +1,9 @@
 //! One OpenSSH exec channel. A watchdog owns Child, so Stop also works
 //! while the pipe writer is blocked or SSH is waiting for the server.
-use super::Profile;
+use super::{Profile, follow};
 use crate::remote::Channel;
 use huddlemux_core::{
-    remote::bridge::{MAX_FRAME, MAX_REQUEST, VERSION, frame},
+    remote::bridge::{MAX_FRAME, MAX_REQUEST, VERSION, frame, roads, silence, slow},
     system,
 };
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -23,6 +23,7 @@ use std::{
 /// So long a command may take to end when there is nothing more to say to it.
 const GRACE: Duration = Duration::from_secs(1);
 const LOST: &str = "SSH bağlantısı kesildi. Son isteğin sonucunu geçmişten doğrula.";
+const LATE: &str = "SSH yanıtı gecikti. Yeniden bağlanıp son durumu kontrol et.";
 const VERSION_ERR: &str =
     "Uzak bilgisayardaki Huddlemux CLI bu sürümle konuşmuyor. Orada güncelleyip yeniden dene.";
 pub type Cancel = Arc<AtomicBool>;
@@ -35,6 +36,37 @@ pub(crate) const FULL: &str = "SSH istek sırası dolu. Birazdan yeniden dene.";
 /// Nothing is wrong over there, only too much was asked at the same time.
 pub(crate) fn crowded(why: &str) -> bool {
     why == FULL
+}
+/// What the program over there answers from its memory and from the logs, and how long it
+/// may take for that. The line itself is watched by ssh, so only a program that hangs is late.
+const QUICK: [&str; 19] = [
+    silence::ALIVE,
+    "hello",
+    "select",
+    "list",
+    "read",
+    "new",
+    "send",
+    "poll",
+    "watch",
+    "follow",
+    "listen",
+    "aide",
+    "ledger",
+    "queue",
+    "receipt",
+    "runs",
+    "cancel",
+    "answer",
+    "grant",
+];
+const SOON: Duration = Duration::from_secs(25);
+/// For everything else other programs run over there: the hooks of a commit, a query, `gh`.
+/// The longest that the host lets one run is 15 minutes.
+const LATEST: Duration = Duration::from_secs(16 * 60);
+fn patience(request: &Value) -> Duration {
+    let quick = request["op"].as_str().is_some_and(|op| QUICK.contains(&op));
+    if quick { SOON } else { LATEST }
 }
 type Reply = Result<Value, String>;
 struct Job {
@@ -67,6 +99,11 @@ struct Dispatcher {
     #[cfg(test)]
     waiting: Option<mpsc::Sender<()>>,
     sample: Mutex<Option<(u32, u32, i64)>>,
+    /// After so long without a request the host hears that the window is still there. Empty for
+    /// an older host, which does not ask for it.
+    speaks: OnceLock<Duration>,
+    /// Until when the request that is on its way has to be answered. The others wait for it.
+    due: Mutex<Option<Instant>>,
 }
 impl Dispatcher {
     fn submit(
@@ -117,22 +154,47 @@ impl Dispatcher {
     }
     fn next(&self, stop: &AtomicBool) -> Option<Job> {
         let mut jobs = self.jobs.lock().ok()?;
+        let since = Instant::now();
         while !stop.load(Ordering::Acquire) {
+            let left = self.speaks.get().map(|n| n.saturating_sub(since.elapsed()));
             if !jobs.is_empty() {
                 let index = jobs.iter().position(Job::urgent).unwrap_or(0);
                 let job = jobs.remove(index);
                 self.ready.notify_all();
                 return Some(job);
             }
+            if left.is_some_and(|left| left.is_zero()) {
+                return Some(Job {
+                    request: json!({"op":silence::ALIVE}),
+                    since: Instant::now(),
+                    listeners: Vec::new(),
+                });
+            }
+            let pause = Duration::from_secs(1);
             jobs = self
                 .ready
-                .wait_timeout(jobs, Duration::from_secs(1))
+                .wait_timeout(jobs, left.map_or(pause, |left| left.min(pause)))
                 .ok()?
                 .0;
         }
         None
     }
-    fn measured(&self, job: &Job, sent: Instant) {
+    fn sent(&self, request: &Value) -> Instant {
+        let now = Instant::now();
+        if let Ok(mut due) = self.due.lock() {
+            *due = Some(now + patience(request))
+        }
+        now
+    }
+    fn overdue(&self, now: Instant) -> bool {
+        self.due
+            .lock()
+            .is_ok_and(|due| due.is_some_and(|at| now >= at))
+    }
+    fn answered(&self, job: &Job, sent: Instant) {
+        if let Ok(mut due) = self.due.lock() {
+            *due = None
+        }
         let ms = |d: Duration| d.as_millis().min(u32::MAX as u128) as u32;
         if let Ok(mut sample) = self.sample.lock() {
             *sample = Some((
@@ -417,6 +479,10 @@ const CHANGED: &str = "Uzak bilgisayarın kimliği değişti. Bağlantı durduru
 pub(super) const UNKNOWN: &str =
     "Uzak bilgisayar henüz tanınmıyor. Kimliğini aşağıdaki adımlarla doğrula, sonra bağlan.";
 const AUTH: &str = "Uzak bilgisayar girişi kabul etmedi. Kullanıcı adı doğruysa anahtarını aşağıdaki adımlarla oraya ekle. Anahtarın parolalıysa ssh-agent çalışıyor olmalı.";
+const QUIET: &str = "Uzak bilgisayar yanıt vermedi. Açık ve aynı ağda olduğundan emin ol.";
+/// Nothing of a sign-in was tried yet.
+const AWAY: &str =
+    "SSH bağlantısı kurulamadı. Adresi, portu ve uzak bilgisayardaki SSH sunucusunu kontrol et.";
 /// What went wrong, for tests and pictures.
 #[cfg(any(test, feature = "visual-test"))]
 #[derive(Clone, Copy)]
@@ -483,13 +549,30 @@ pub(super) fn diagnose(bytes: &[u8]) -> &'static str {
         CHANGED
     } else if text.contains("host key verification") || text.contains("known for") {
         UNKNOWN
-    } else if text.contains("permission denied") || text.contains("publickey") {
+    } else if ["permission denied", "publickey", "authentication failures"]
+        .iter()
+        .any(|words| text.contains(words))
+    {
         AUTH
-    } else if text.contains("timed out") {
-        "Uzak bilgisayar yanıt vermedi. Açık ve aynı ağda olduğundan emin ol."
+    } else if text.contains("timed out") || text.contains("not responding") {
+        QUIET
+    } else if [
+        "connect to host",
+        "could not resolve hostname",
+        "kex_exchange_identification",
+        "banner exchange",
+    ]
+    .iter()
+    .any(|words| text.contains(words))
+    {
+        AWAY
     } else {
-        "SSH bağlantısı kurulamadı. Adresi, portu ve uzak bilgisayardaki SSH sunucusunu kontrol et."
+        "SSH bağlantısı kurulamadı. Uzak bilgisayardaki SSH sunucusunu kontrol edip yeniden dene."
     }
+}
+/// Only the network was in the way, and nobody was asked to let the user in. That passes.
+pub(super) fn passes(reason: &str) -> bool {
+    [QUIET, AWAY, LOST, LATE].contains(&reason)
 }
 impl Pipe {
     pub fn connect(p: &Profile, stop: Cancel) -> Result<(Arc<Self>, Value), String> {
@@ -557,7 +640,7 @@ impl Pipe {
                     job.complete(Err("SSH isteği boyut sınırını aştı.".into()));
                     continue;
                 }
-                let sent = Instant::now();
+                let sent = rx.sent(&request);
                 let response = (|| {
                     stdin
                         .write_all(&wire)
@@ -583,7 +666,7 @@ impl Pipe {
                     }
                     Ok(v.take())
                 })();
-                rx.measured(&job, sent);
+                rx.answered(&job, sent);
                 let failed = response.is_err();
                 job.complete(response.map_err(String::from));
                 if failed {
@@ -621,6 +704,10 @@ impl Pipe {
         {
             return Err(VERSION_ERR.into());
         }
+        let mut known = hello["features"].as_array().into_iter().flatten();
+        if known.any(|word| word == silence::FEATURE) {
+            let _ = peer.queue.speaks.set(super::ask::SPEAKS);
+        }
         Ok((peer, hello))
     }
     pub fn close(&self) {
@@ -644,13 +731,13 @@ impl Pipe {
         thread::spawn(move || {
             let mut n = 0u64;
             while let Some(mut job) = jobs.next(&quit) {
-                let sent = Instant::now();
+                let sent = jobs.sent(&job.request);
                 let reply_with = match answer(job.request.take()) {
                     Ok(data) => json!({"seq":n + 1,"data":data}),
                     Err(e) => json!({"seq":n + 1,"error":e}),
                 };
                 n += 1;
-                jobs.measured(&job, sent);
+                jobs.answered(&job, sent);
                 job.complete(Ok(reply_with));
             }
         });
@@ -661,7 +748,12 @@ impl Channel for Pipe {
     type Input = Value;
     type Output = (u64, Value);
     fn exchange(&self, req: Value) -> Result<(u64, Value), String> {
-        self.round_trip(req)
+        let logs = req["op"] == "read" || req["op"] == follow::FEATURE;
+        let (seq, mut v) = self.round_trip(req)?;
+        if logs && let Some(v) = v.as_object_mut() {
+            v.insert(follow::PLACE.into(), json!(seq));
+        }
+        Ok((seq, v))
     }
 }
 
@@ -677,35 +769,67 @@ impl Pipe {
     /// late would end the connection. `stop` ends it with a word, or when its sender is gone.
     pub(crate) fn checked(
         self: Arc<Self>,
-        mut req: Value,
+        req: Value,
         stop: &mpsc::Receiver<()>,
     ) -> Result<(u64, Value), String> {
+        self.ahead(req).collect(stop)
+    }
+    /// The same for one that has to be there before whatever is asked next: it is in the line
+    /// when this returns.
+    pub(crate) fn ahead(self: Arc<Self>, mut req: Value) -> Ahead {
         let long = match req["op"].as_str() {
             Some("verify" | "profile-hook") => true,
             Some("intel") => req["action"] == "bench",
+            // They ask `gh`, Docker, a database or the assistants.
+            Some("usage") => req["refresh"] == true,
+            // Git reads the whole project.
+            Some("checkpoint") => req["action"] == "capture",
+            Some(op) if slow::knows(op) => true,
+            // They run the hooks of the project.
+            Some(roads::FEATURE) => {
+                let action = req["action"].as_str().unwrap_or_default();
+                action == "reviewed" || action == "commit" || roads::moves(action)
+            }
             _ => false,
         };
-        if !long {
-            return self.round_trip(req);
+        if long {
+            req["background"] = json!(true)
         }
-        let project = req["project"].clone();
-        req["background"] = json!(true);
-        let first = self.round_trip(req)?;
-        let Some(check) = first.1["check"].as_str() else {
-            return Ok(first); // Legacy hosts return the completed result directly.
+        Ahead {
+            project: long.then(|| req["project"].clone()),
+            first: self.put(req),
+            pipe: self,
+        }
+    }
+}
+/// A request that is in the line already.
+pub(crate) struct Ahead {
+    pipe: Arc<Pipe>,
+    first: Result<mpsc::Receiver<Reply>, String>,
+    /// Of a request that takes long.
+    project: Option<Value>,
+}
+impl Ahead {
+    pub(crate) fn collect(self, stop: &mpsc::Receiver<()>) -> Result<(u64, Value), String> {
+        let first = self.pipe.hear(&self.first?)?;
+        // Legacy hosts return the completed result directly.
+        let (Some(project), Some(check)) = (self.project, first.1["check"].as_str()) else {
+            return Ok(first);
         };
-        let weak = Arc::downgrade(&self);
-        drop(self);
+        let weak = Arc::downgrade(&self.pipe);
+        drop(self.pipe);
         let ask = |op: &str| {
             let pipe = weak.upgrade().filter(|p| !p.closed()).ok_or(LOST)?;
             pipe.round_trip(json!({"op":op,"project":project,"check":check}))
         };
+        let mut wait = Duration::from_millis(50);
         loop {
             let next = ask("verify_poll")?;
             if next.1["pending"] != true {
                 return Ok(next);
             }
-            let pause = stop.recv_timeout(Duration::from_millis(400));
+            let pause = stop.recv_timeout(wait);
+            wait = (wait * 2).min(Duration::from_millis(400));
             if !matches!(pause, Err(mpsc::RecvTimeoutError::Timeout)) {
                 ask("verify_stop")?;
                 return Err("Doğrulama durduruldu.".into());
@@ -716,13 +840,18 @@ impl Pipe {
 
 impl Pipe {
     fn round_trip(&self, req: Value) -> Result<(u64, Value), String> {
+        self.hear(&self.put(req)?)
+    }
+    fn put(&self, req: Value) -> Result<mpsc::Receiver<Reply>, String> {
         debug_assert!(OURS.iter().all(|key| req[key].is_null()), "{req}");
         let (tx, rx) = mpsc::sync_channel(1);
         if self.closed() {
             return Err(LOST.into());
         }
         self.queue.submit(req, tx, &self.stop)?;
-        let start = Instant::now();
+        Ok(rx)
+    }
+    fn hear(&self, rx: &mpsc::Receiver<Reply>) -> Result<(u64, Value), String> {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(res) => {
@@ -734,11 +863,9 @@ impl Pipe {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LOST.into()),
                 Err(_) if self.closed() => return Err(LOST.into()),
-                Err(_) if start.elapsed().as_secs() >= 25 => {
+                Err(_) if self.queue.overdue(Instant::now()) => {
                     self.close();
-                    return Err(
-                        "SSH yanıtı gecikti. Yeniden bağlanıp son durumu kontrol et.".into(),
-                    );
+                    return Err(LATE.into());
                 }
                 _ => (),
             }
@@ -818,6 +945,71 @@ mod tests {
     }
 
     #[test]
+    fn a_long_request_ends_neither_the_connection_nor_the_requests_behind_it() {
+        let (go, wait) = mpsc::channel::<()>();
+        let (tell, begun) = mpsc::channel();
+        let pipe = Pipe::to(move |v| {
+            tell.send(()).unwrap();
+            let _ = wait.recv();
+            Ok(v["op"].clone())
+        });
+        let ask = |op: &'static str| {
+            let pipe = pipe.clone();
+            thread::spawn(move || pipe.exchange(json!({"op":op,"key":7})))
+        };
+        let late = || pipe.queue.overdue(Instant::now() + Duration::from_secs(60));
+        assert!(!late(), "nothing was asked");
+        // A commit whose hooks run, and the answer of a chat that is asked for meanwhile.
+        let slow = ask("branches");
+        begun.recv().unwrap();
+        let poll = ask("poll");
+        assert!(!late());
+        go.send(()).unwrap();
+        assert_eq!(slow.join().unwrap().unwrap().1, "branches");
+        // A program over there that does not even answer this hangs.
+        begun.recv().unwrap();
+        assert!(late());
+        go.send(()).unwrap();
+        assert_eq!(poll.join().unwrap().unwrap().1, "poll");
+        assert!(!late() && !pipe.closed());
+        let hangs = ask("list");
+        begun.recv().unwrap();
+        *pipe.queue.due.lock().unwrap() = Some(Instant::now());
+        assert!(hangs.join().unwrap().is_err() && pipe.closed());
+    }
+    #[test]
+    fn an_idle_connection_lets_hear_of_itself_where_the_host_wants_that() {
+        let stop = AtomicBool::new(false);
+        let queue = Dispatcher::default();
+        queue.speaks.set(Duration::from_millis(30)).unwrap();
+        let job = queue.next(&stop).unwrap();
+        assert_eq!(job.request, json!({"op":"alive"}));
+        // Nobody waits for the answer.
+        job.complete(Ok(json!({})));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        queue.submit(json!({"op":"poll"}), tx, &stop).unwrap();
+        assert_eq!(queue.next(&stop).unwrap().request["op"], "poll");
+        // The host gives it time for a few that are late or lost.
+        let hello = super::super::ask::hello();
+        let most = Duration::from_secs(hello["alive"].as_u64().unwrap());
+        assert!(super::super::ask::SPEAKS * 3 <= most);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_a_host_that_knows_it_is_told_that_the_window_is_there() {
+        for more in [None, Some(silence::FEATURE)] {
+            let mut known = vec!["list", "read", "send", "poll", "cancel"];
+            known.extend(more);
+            let hello = json!({"v":VERSION,"seq":1,"id":1,"key":0,"server":"s".repeat(24),
+                "data":{"features":known,"scope":"read","version":"0.23.3"}});
+            let line = format!("read a; echo '{hello}'; cat >/dev/null");
+            let cmd = shell("/bin/sh", "/".as_ref(), &line);
+            let (pipe, _) = Pipe::over(cmd, Cancel::default()).unwrap();
+            let speaks = pipe.queue.speaks.get().copied();
+            assert_eq!(speaks, more.map(|_| super::super::ask::SPEAKS));
+        }
+    }
+    #[test]
     fn a_long_check_does_not_hold_the_ssh_channel() {
         let mut polls = 0;
         let pipe = Pipe::to(move |v| {
@@ -852,6 +1044,17 @@ mod tests {
         for req in [
             json!({"op":"profile-hook","command":"x"}),
             json!({"op":"intel","action":"bench"}),
+            json!({"op":"branches","action":"commit"}),
+            json!({"op":"branches","action":"reviewed"}),
+            json!({"op":"branches","action":"switch"}),
+            json!({"op":"branches","action":"take"}),
+            json!({"op":"github","action":"list"}),
+            json!({"op":"ci","action":"runs"}),
+            json!({"op":"services","action":"restart","name":"db"}),
+            json!({"op":"db","action":"query","target":"x","sql":"select 1"}),
+            json!({"op":"team","action":"status"}),
+            json!({"op":"checkpoint","action":"capture","label":"Sepet"}),
+            json!({"op":"usage","days":7,"refresh":true}),
         ] {
             let (tx, rx) = mpsc::channel();
             let pipe = Pipe::to(move |v| match v["op"].as_str().unwrap() {
@@ -878,8 +1081,16 @@ mod tests {
             assert!(v["background"].is_null());
             Ok(json!({"ok":true}))
         });
-        let quick = json!({"op":"intel","action":"deps"});
-        assert_eq!(pipe.clone().suite_request(quick).unwrap().1["ok"], true);
+        // An older host answers like this whatever it is asked.
+        for quick in [
+            json!({"op":"intel","action":"deps"}),
+            json!({"op":"usage","days":7,"refresh":false}),
+        ] {
+            assert_eq!(pipe.clone().suite_request(quick).unwrap().1["ok"], true);
+        }
+        let old = Pipe::to(|_| Ok(json!({"issues":[]})));
+        let asked = old.clone().suite_request(json!({"op":"github"})).unwrap();
+        assert!(asked.1["issues"].is_array());
     }
 
     #[test]

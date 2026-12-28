@@ -59,7 +59,6 @@ pub enum ToolsSection {
     Rules,
     Templates,
     Cleanup,
-    Hub,
 }
 
 /// One scanned cache or build-artifact directory for safe cleanup.
@@ -804,12 +803,11 @@ impl App {
             ToolsSection::Rules => self.tools_rules_tab(c),
             ToolsSection::Templates => self.tools_templates_tab(c),
             ToolsSection::Cleanup => self.tools_cleanup_tab(c),
-            ToolsSection::Hub => self.tools_hub_tab(c),
         };
         column![head, tabs, body].spacing(14).into()
     }
 
-    /// Clean segmented navigation bar across all 5 Tools sections.
+    /// Clean segmented navigation bar across all Tools sections.
     fn tools_tabs(&self, c: Ink) -> El<'_> {
         let active = self.tools.section;
         let rules_count = self.tools.rules.allow.len() + self.tools.rules.deny.len();
@@ -833,7 +831,6 @@ impl App {
                 "Bakım",
                 self.tools.cleanup_items.len(),
             ),
-            (ToolsSection::Hub, "tools", "Araç merkezi", 0usize),
         ];
         let mut pills: Vec<El<'_>> = Vec::new();
         for (sec, icon_name, label, count) in items {
@@ -918,7 +915,7 @@ impl App {
         let search_box =
             field("Dosya, beceri veya MCP ara…", &page.query).on_input(|s| Finds::Query(s).into());
         let mcp_btn = press_small(
-            "MCP & Beceri yöneticisi",
+            DialogKind::Mcp.title(),
             Look::Outline,
             Some(SuiteAct::Open(DialogKind::Mcp).into()),
         );
@@ -1280,10 +1277,6 @@ impl App {
         column![summary_banner, sheet(rows, Padding::from([10, 14]), c)]
             .spacing(12)
             .into()
-    }
-
-    fn tools_hub_tab(&self, c: Ink) -> El<'_> {
-        self.suite_hub(c).spacing(14).into()
     }
 
     /// The assistants whose files are not read here.

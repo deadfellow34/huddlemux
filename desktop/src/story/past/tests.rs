@@ -104,7 +104,7 @@ fn a_reopened_handoff_keeps_the_turn_and_pictures_on_the_real_question() {
 }
 
 #[test]
-fn only_the_first_handoff_adds_history_and_only_user_messages_are_unpacked() {
+fn a_retry_adds_no_history_and_only_user_messages_are_unpacked() {
     let message = |user, text| Message {
         user,
         text,
@@ -127,12 +127,38 @@ fn only_the_first_handoff_adds_history_and_only_user_messages_are_unpacked() {
     reconcile(&docs, &mut next);
     assert_eq!(next.len(), 1);
     assert!(!next[0].continued && next[0].raw == "Next");
-    let pasted = carried("Pasted");
-    let ordinary = messages(vec![
-        message(true, "Earlier".into()),
-        message(true, pasted.clone()),
+}
+
+#[test]
+fn a_chat_that_came_back_shows_the_words_of_the_user_and_the_quotes_over_them() {
+    let message = |user, text: &str| Message {
+        user,
+        text: text.into(),
+        ..Default::default()
+    };
+    let back = carried("Şimdi sen devam et");
+    let docs = messages(vec![
+        message(true, "a1"),
+        message(false, "a1 yanıt"),
+        message(true, &back),
+        // It was sent again after an error.
+        message(true, &back),
+        message(false, "a2 yanıt"),
     ]);
-    assert_eq!(ordinary[1].raw, pasted);
+    let shown: Vec<_> = docs.iter().map(|d| (d.quote, d.raw.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (false, "a1"),
+            (false, "a1 yanıt"),
+            (true, "İlk soru\n@rapor"),
+            (true, "Önceki yanıt"),
+            (false, "Şimdi sen devam et"),
+            (false, "Şimdi sen devam et"),
+            (false, "a2 yanıt"),
+        ]
+    );
+    assert!(docs[4].continued && !docs[5].continued);
 }
 
 #[test]
@@ -180,6 +206,30 @@ fn an_aborted_codex_turn_keeps_its_partial_answer_and_cannot_retry_missing_pictu
     let _ = app.update(crate::app::Msg::EditAgain(input));
     assert_eq!(app.current().draft.text().trim(), "devam");
     assert!(!app.current().busy);
+}
+
+#[test]
+fn a_turn_of_claude_that_was_stopped_is_shown_as_stopped() {
+    let stop = "[Request interrupted by user]";
+    let at = "07:00:05";
+    let log = Log::new(
+        "stopped",
+        &[
+            asks("07:00:00", "Testleri çalıştır"),
+            says("07:00:03", "Başlıyorum."),
+            asks(at, stop),
+            asks("07:01:00", "Vazgeçtim"),
+        ],
+    );
+    let (docs, _) = log.read(None);
+    let said: Vec<_> = docs.iter().map(|d| (d.user, d.raw.as_str())).collect();
+    let all = [
+        (true, "Testleri çalıştır"),
+        (false, "Başlıyorum."),
+        (true, "Vazgeçtim"),
+    ];
+    assert_eq!(said, all);
+    assert_eq!(docs[1].attempt.as_ref().unwrap().status, Phase::Stopped);
 }
 
 #[test]

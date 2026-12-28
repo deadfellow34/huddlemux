@@ -22,6 +22,8 @@ pub mod persistent;
 mod queue;
 pub mod roads;
 pub mod rounds;
+pub mod silence;
+pub mod slow;
 pub mod story;
 mod verify;
 pub mod work;
@@ -73,9 +75,13 @@ pub const SUBAGENT_LIMIT: &str = "subagent_limit";
 /// In the hello of a window and of a host that tell each other what still works after an
 /// answer, and what the assistant says by itself then.
 pub const OWN_TURNS: &str = "own-turns-v1";
+/// A mode that the user picks between two turns counts at once there, `listen` brings the one
+/// that the window shows, and each poll tells which one counts.
+pub const RULES: &str = "own-turns-mode-v1";
 /// Ends one sub-agent of a chat. Whoever knows `OWN_TURNS` knows this as well. With
 /// `CHORES` it also ends a command that runs on in the background.
 pub const END_AGENT: &str = "end-agent";
+pub use worker::RESTS;
 pub use worker::left::FEATURE as CHORES;
 pub const STEER_IMAGES: &str = "steer-images-v1";
 /// A separate operation prevents an old detached owner from silently
@@ -222,6 +228,7 @@ struct Project {
     loans: fetch::Loans,
     books: ledger::Books,
     checks: verify::Checks,
+    slow: slow::Asked,
     catalog: Catalog,
     slots: HashMap<u64, Slot>,
     write: bool,
@@ -273,6 +280,15 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("[{entries}]")
+}
+/// How hard the assistant thought in its last answer. A window that opens the chat goes on
+/// with it. Without a word from the window the assistant would use its default.
+fn last_effort(catalog: &Catalog, chat: &Chat) -> String {
+    let last = Some(chat).filter(|c| c.connection.subscription() && c.id.is_some());
+    let last = last.and_then(|c| c.clone().restore().ok());
+    let last = last.filter(|c| catalog.validate(c).is_ok());
+    let effort = last.and_then(|c| c.effort);
+    effort.map_or_else(String::new, |e| format!(r#","effort":{}"#, quote(&e)))
 }
 /// The chat with another model and effort. An empty word leaves the choice to the assistant.
 pub(super) fn chosen(
@@ -335,7 +351,11 @@ impl Project {
             let terminal = terminals.iter().find(|v| v.matches(&chat));
             listed.push(k);
             let slot = self.slots.entry(k).or_insert_with(|| Slot::new(chat));
-            entries.push(row(k, &s.title, slot, terminal.map_or("", |v| &v.tag)));
+            let mut entry = row(k, &s.title, slot, terminal.map_or("", |v| &v.tag));
+            if s.silent {
+                entry.insert_str(entry.len() - 1, r#","silent":true"#)
+            }
+            entries.push(entry);
             slot.record = Some(s.key);
         }
         for live in &terminals {
@@ -362,6 +382,17 @@ impl Project {
             entries.join(","),
             quote(&list.notice)
         ))
+    }
+    /// Something here comes to its end without the user, and only with this program.
+    fn unfinished(&self) -> bool {
+        self.checks.running() || self.slots.values().any(Slot::unfinished)
+    }
+    /// An assistant or a helper of it works on the files of the repository that this folder is
+    /// in: in a chat of this window or of another one, or in a terminal.
+    fn at_work(&self, dir: &Path) -> bool {
+        self.slots.values().any(|s| s.active() || s.works())
+            || delivery::busy(dir)
+            || live::works_in(dir)
     }
     fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
         if v["project"].text() != self.root.id || !self.check() {
@@ -411,10 +442,11 @@ impl Project {
                     slot.merge_limits(&mut report);
                 }
                 if v["refresh"].yes() {
-                    crate::allowance::refresh(&mut report.cards, &self.root.dir)
+                    return self.slow.measured(v, &self.root.dir, report);
                 }
                 return Ok(report.encode());
             }
+            op if slow::knows(op) => return self.slow.answer(v, &self.root.dir, self.write),
             "release-idle-v1" if self.write => {
                 let released = self
                     .slots
@@ -462,6 +494,16 @@ impl Project {
                     name => crate::git::nested::place(&self.root.dir, name)
                         .ok_or(crate::git::status::NONE)?,
                 };
+                // Other windows and terminals work on the same files.
+                if roads::moves(v["action"].text()) && self.at_work(&dir) {
+                    return Err(roads::AT_WORK.into());
+                }
+                // An answer that is late would end the connection of the window.
+                if v["background"].yes()
+                    && let Some(work) = self.roads.work(v, &dir)?
+                {
+                    return self.checks.beside(work);
+                }
                 return self.roads.answer(v, &dir);
             }
             week::FEATURE => return Ok(week::week(&self.root.dir, false)?.encode()),
@@ -542,10 +584,10 @@ impl Project {
                         v["assistant"].text(),
                         v["verify"].text(),
                     )?;
-                    return Ok(crate::profile::ProjectProfile::load(&self.root.dir).encode());
+                    return Ok(crate::profile::ProjectProfile::load(&self.root.dir).reply());
                 }
                 "init" => return Err(READ_ONLY.into()),
-                _ => return Ok(crate::profile::ProjectProfile::load(&self.root.dir).encode()),
+                _ => return Ok(crate::profile::ProjectProfile::load(&self.root.dir).reply()),
             },
             "decisions" => {
                 let _lock =
@@ -578,17 +620,10 @@ impl Project {
                 return Ok(log.encode());
             }
             "checkpoint" => match v["action"].text() {
-                "capture" if self.write => {
-                    crate::checkpoint::Checkpoint::capture(&self.root.dir, v["label"].text())?;
-                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
-                    return Ok(crate::checkpoint::encode_list(&all));
-                }
+                "capture" if self.write => return self.slow.capture(v, &self.root.dir),
                 "restore" if self.write => {
                     // Other windows and terminals work on the same files.
-                    if self.slots.values().any(|s| s.active() || s.works())
-                        || delivery::busy(&self.root.dir)
-                        || live::works_in(&self.root.dir)
-                    {
+                    if self.at_work(&self.root.dir) {
                         return Err(crate::checkpoint::AT_WORK.into());
                     }
                     crate::checkpoint::Checkpoint::restore(&self.root.dir, v["item_id"].text())?;
@@ -600,19 +635,6 @@ impl Project {
                     let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
                     return Ok(crate::checkpoint::encode_list(&all));
                 }
-            },
-            "github" => match v["action"].text() {
-                "create_pr" if self.write => {
-                    let url = crate::github::create_pr(
-                        &self.root.dir,
-                        v["title"].text(),
-                        v["body"].text(),
-                        v["draft"].yes(),
-                    )?;
-                    return Ok(format!(r#"{{"url":{}}}"#, quote(&url)));
-                }
-                "create_pr" => return Err(READ_ONLY.into()),
-                _ => return Ok(crate::github::encode(&crate::github::list(&self.root.dir)?)),
             },
             "mcp" => match v["action"].text() {
                 "add" if self.write => {
@@ -657,6 +679,9 @@ impl Project {
                 }
                 return verify::run(&self.root.dir, cmd);
             }
+            "verify_poll" | "verify_stop" if self.slow.has(v["check"].text()) => {
+                return self.slow.collect(v["check"].text(), op == "verify_stop");
+            }
             "verify_poll" if self.write => return self.checks.poll(v["check"].text()),
             "verify_stop" if self.write => {
                 self.checks.stop(v["check"].text());
@@ -669,70 +694,6 @@ impl Project {
             "fs" => return crate::ops::fs_answer(&self.root.dir, v),
             "staged-secrets" => {
                 return crate::git::leaks::staged(&self.root.dir).map(|seen| seen.encode());
-            }
-            "symbols" => match v["action"].text() {
-                "extract" => {
-                    let line = v["line"].number::<usize>().unwrap_or(1);
-                    let body =
-                        crate::symbols::extract_symbol(&self.root.dir, v["path"].text(), line)?;
-                    return Ok(format!(r#"{{"body":{}}}"#, quote(&body)));
-                }
-                _ => {
-                    let hits =
-                        crate::symbols::search_symbols(&self.root.dir, v["query"].text(), 40);
-                    return Ok(crate::symbols::encode_symbols(&hits));
-                }
-            },
-            "ci" => match v["action"].text() {
-                "log" => {
-                    let id = v["item_id"].number::<u64>().ok_or(BAD)?;
-                    let log = crate::ops::ci_failed_log(&self.root.dir, id)?;
-                    return Ok(format!(r#"{{"log":{}}}"#, quote(&log)));
-                }
-                "pr_comments" => {
-                    let pr = v["pr"].number::<u64>().ok_or(BAD)?;
-                    let list = crate::ops::pr_comments(&self.root.dir, pr)?;
-                    return Ok(crate::ops::encode_pr_comments(&list));
-                }
-                _ => {
-                    let runs = crate::ops::ci_runs(&self.root.dir)?;
-                    return Ok(crate::ops::encode_ci(&runs));
-                }
-            },
-            "services" => match v["action"].text() {
-                "logs" => {
-                    let log = crate::ops::docker_logs(&self.root.dir, v["name"].text())?;
-                    return Ok(format!(r#"{{"log":{}}}"#, quote(&log)));
-                }
-                "start" | "stop" | "restart" if self.write => {
-                    crate::ops::docker_action(
-                        &self.root.dir,
-                        v["name"].text(),
-                        v["action"].text(),
-                    )?;
-                    let items = crate::ops::list_services(&self.root.dir);
-                    return Ok(crate::ops::encode_services(&items));
-                }
-                "start" | "stop" | "restart" => return Err(READ_ONLY.into()),
-                _ => {
-                    let items = crate::ops::list_services(&self.root.dir);
-                    return Ok(crate::ops::encode_services(&items));
-                }
-            },
-            "db" => match v["action"].text() {
-                "query" => {
-                    let out =
-                        crate::ops::db_query(&self.root.dir, v["target"].text(), v["sql"].text())?;
-                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
-                }
-                _ => {
-                    let out = crate::ops::db_schema(&self.root.dir, v["target"].text())?;
-                    return Ok(format!(r#"{{"output":{}}}"#, quote(&out)));
-                }
-            },
-            "logwatch" => {
-                let hit = crate::ops::scan_log_errors(&self.root.dir, v["source"].text())?;
-                return Ok(format!(r#"{{"output":{}}}"#, quote(&hit)));
             }
             "hunk" => {
                 let tree = crate::ops::hunk_tree(&self.root.dir)?;
@@ -772,10 +733,6 @@ impl Project {
                 }
                 _ => return Err(READ_ONLY.into()),
             },
-            "web" => {
-                let doc = crate::symbols::fetch_web_doc(v["url"].text())?;
-                return Ok(format!(r#"{{"doc":{}}}"#, quote(&doc)));
-            }
             "intel" if self.write && v["action"].text() == "bench" && v["background"].yes() => {
                 let lines = ["a", "b"].map(|key| v[key].text().to_owned());
                 let rounds = v["runs"].number();
@@ -783,7 +740,6 @@ impl Project {
                 return self.checks.compare(self.root.dir.clone(), lines, rounds);
             }
             "intel" => return crate::intelligence::bridge_dispatch(&self.root.dir, v, self.write),
-            "team" => return crate::team::bridge_dispatch(&self.root.dir, v, self.write),
             "file" if self.write => return self.files.request(v),
             "work" | "file" | rounds::FEATURE | roads::FEATURE | keeper::FEATURE => {
                 return Err(READ_ONLY.into());
@@ -871,6 +827,7 @@ impl Project {
                         quote(asked_stamp),
                         self.write
                     );
+                    out.push_str(&last_effort(&self.catalog, &slot.chat));
                     if slot.chat.id.is_some() {
                         let state = queue::transact(&self.root, &slot.chat, None, None)
                             .unwrap_or_else(|_| "null".into());
@@ -916,6 +873,7 @@ impl Project {
                     let state = queue::transact(&self.root, &slot.chat, None, None)
                         .unwrap_or_else(|_| "null".into());
                     encoded.pop();
+                    encoded.push_str(&last_effort(&self.catalog, &slot.chat));
                     encoded.push_str(&format!(r#","queue":{state}}}"#));
                 }
                 if follows.is_some() {
@@ -951,7 +909,7 @@ impl Project {
                 return queue::transact(&self.root, &slot.chat, Some(v), None);
             }
             worker::MODES => return slot.pick(v["mode"].text()),
-            "listen" => return slot.listen(&self.root),
+            "listen" => return slot.listen(&self.root, v["mode"].text()),
             END_AGENT => return slot.end(v),
             "answer" => return slot.answer(v["token"].text(), ask::answer(v).ok_or(BAD)?),
             _ => (),
@@ -969,8 +927,11 @@ impl Project {
         // That takes the next message as well.
         let known = slot.detached.as_ref().is_some_and(delivery::Ticket::rests);
         let rests = op == "send" && (known || owner.is_some());
-        if !rests && (running >= 6 || slot.active()) {
+        if !rests && slot.active() {
             return Err("Oturum kullanımda.".into());
+        }
+        if !rests && running >= 6 {
+            return Err("Aynı anda altı sohbet çalışabilir. Biri bitince yeniden dene.".into());
         }
         // A terminal with this Ortak lets go as soon as nothing runs there.
         if !v["take"].yes()
@@ -986,6 +947,8 @@ impl Project {
         }
         // A window that does not know of modes sends none.
         let rights = match v["mode"].text() {
+            // Only a message brings one.
+            "" if op != "send" => slot.rights(),
             "" => Default::default(),
             name => {
                 let mode = Mode::picked(name).filter(|m| crate::mode::offered(c).contains(m));
@@ -994,6 +957,7 @@ impl Project {
         };
         let limit = subagent_limit(v)?;
         let window = requested_window(v, c)?;
+        let able = self.able.resting(v);
         let action = match op {
             "send" => {
                 let text = v["text"].text();
@@ -1012,6 +976,7 @@ impl Project {
             let (model, effort) = (v["model"].text(), v["effort"].text());
             slot.chat = chosen(&self.catalog, &slot.chat, model, effort)?;
         }
+        slot.chat.had_mode(v[crate::mode::OWN].text());
         slot.chat.subagent_limit = limit;
         slot.chat.requested_window = window;
         // How the user of the window wants to be answered. Without a word of theirs
@@ -1052,8 +1017,7 @@ impl Project {
                 if owner.is_some() {
                     slot.detached = owner
                 }
-                let begun =
-                    persistent::launch(slot, &self.root, action, window, self.able, rights, t);
+                let begun = persistent::launch(slot, &self.root, action, window, able, rights, t);
                 // It has not taken the message, and this chat was not asked about there.
                 let bound = slot.detached.as_ref().map(|t| &t.id);
                 if begun.is_err() && found.is_some() && found.as_ref() == bound {
@@ -1061,7 +1025,7 @@ impl Project {
                 }
                 begun?
             }
-            ordinary => slot.launch(action, &self.root, window, self.able, rights, ordinary)?,
+            ordinary => slot.launch(action, &self.root, window, able, rights, ordinary)?,
         };
         if let Some(fields) = fields {
             result.pop();
@@ -1094,6 +1058,8 @@ fn row(key: u64, title: &str, slot: &Slot, tag: &str) -> String {
 struct Server {
     nonce: String,
     able: worker::Able,
+    /// So long the window is silent at most.
+    silent: Option<std::time::Duration>,
     chats: chats::Look,
     project: Option<Project>,
 }
@@ -1133,12 +1099,14 @@ pub fn features() -> Vec<&'static str> {
         "item-id-v1",
         "release-idle-v1",
         OWN_TURNS,
+        RULES,
         worker::left::FEATURE,
         REPLACE,
         STAGED,
         CHECKS,
         worker::MODES,
         crate::mode::AGENTS,
+        crate::mode::OWN,
         crate::marks::FEATURE,
         crate::rules::FEATURE,
         crate::jobs::shells::FEATURE,
@@ -1166,6 +1134,7 @@ pub fn features() -> Vec<&'static str> {
         work::MINE,
         work::NESTED,
         story::FEATURE,
+        silence::FEATURE,
     ];
     if cfg!(unix) {
         all.push(PERSISTENT)
@@ -1175,6 +1144,11 @@ pub fn features() -> Vec<&'static str> {
 /// Only some systems can do this, so a host without it need not be an older one.
 pub const PERSISTENT: &str = "persistent-v1";
 impl Server {
+    /// The next request. None when the window is gone, with a word or without one.
+    fn next(&self, input: &mut silence::Line) -> Result<Option<Vec<u8>>, String> {
+        let at_work = || self.project.as_ref().is_some_and(Project::unfinished);
+        frame(&mut input.within(self.silent, &at_work), MAX_REQUEST)
+    }
     fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
         if self.nonce.is_empty() {
             if v["op"].text() != "hello" {
@@ -1184,8 +1158,11 @@ impl Server {
             let can = |name: &str| v["features"].items().iter().any(|f| f.text() == name);
             self.able = worker::Able {
                 asks: can(ask::FEATURE),
+                long: can(ask::LONG),
                 hears: can(OWN_TURNS),
+                rest: None,
             };
+            self.silent = silence::promised(v);
             // An older window says none.
             crate::lang::choose(v[crate::lang::FEATURE].text() == "en");
             let projects = roots()?
@@ -1212,6 +1189,9 @@ impl Server {
         if v["server"].text() != self.nonce {
             return Err(STALE.into());
         }
+        if v["op"].text() == silence::ALIVE {
+            return Ok("{}".into());
+        }
         if v["op"].text() == chats::FEATURE {
             return self.chats.list(roots()?);
         }
@@ -1229,7 +1209,9 @@ impl Server {
                 .into_iter()
                 .find(|r| r.id == v["project"].text() && r.valid())
                 .ok_or(DENIED)?;
-            let board = Board::new(root.dir.clone(), false, false, None)?.keyless();
+            let board = Board::new(root.dir.clone(), false, false, None)?
+                .keyless()
+                .with_silent();
             let catalog = Catalog::load(&Index::new().map_err(|_| STORE)?);
             let mut project = Project {
                 jobs: Default::default(),
@@ -1238,6 +1220,7 @@ impl Server {
                 loans: Default::default(),
                 books: Default::default(),
                 checks: Default::default(),
+                slow: Default::default(),
                 root,
                 board,
                 slots: Default::default(),
@@ -1258,12 +1241,15 @@ impl Server {
         self.project.as_mut().ok_or(DENIED)?.route(v)
     }
 }
-pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<(), String> {
+pub fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> Result<(), String> {
     #[cfg(not(test))]
     crate::git::snapshot::history::maintain();
+    #[cfg(unix)]
+    persistent::remember();
     let mut server = Server::default();
     let mut previous = 0u64;
-    while let Some(line) = frame(&mut input, MAX_REQUEST)? {
+    let mut input = silence::Line::of(input);
+    while let Some(line) = server.next(&mut input)? {
         let v = json::parse(&line).ok_or(BAD)?;
         let id = v["id"]
             .number::<u64>()

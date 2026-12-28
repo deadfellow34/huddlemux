@@ -70,9 +70,13 @@ fn every_failure_offers_the_step_that_helps() {
     // The direct API has nothing to summarise: the answer itself was too long.
     a.tab().chat.connection = Connection::Anthropic;
     assert!(says(&a, "Daha düşük bir çaba seç") && !says(&a, "özetlemek"));
-    let a = failed(Kind::Unknown);
     let again = |m: &Msg| matches!(m, Msg::Retry(..));
-    assert!(press(&a, "Yeniden dene").iter().any(again));
+    for kind in [Kind::Unknown, Kind::Busy, Kind::Offline] {
+        let a = failed(kind);
+        assert!(press(&a, "Yeniden dene").iter().any(again), "{kind:?}");
+        let blank = "Asistan bir neden bildirmedi.";
+        assert_eq!(sees(&a, blank), kind == Kind::Unknown);
+    }
 }
 
 #[test]

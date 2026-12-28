@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod codex;
 pub const MAX: usize = 64;
 pub(crate) const MAX_ASSIGNMENT: usize = 32 * 1024;
 
@@ -456,6 +457,7 @@ pub struct Roster {
     pending: HashMap<String, Pending>,
     ignored: Vec<(u64, String)>,
     serial: u64,
+    threads: codex::Threads,
 }
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
@@ -522,20 +524,6 @@ impl Roster {
         }
         new
     }
-    /// Codex ended the turn of a sub-agent because it was told to. True when that is new.
-    pub(crate) fn interrupted(&mut self, v: &Value<'_>) -> bool {
-        let p = &v["params"];
-        let told =
-            v["method"].text() == "turn/completed" && p["turn"]["status"].text() == "interrupted";
-        let row = self.find(p["threadId"].text()).filter(|_| told);
-        let row = row.map(|i| &mut self.rows[i]);
-        let row = row.filter(|a| a.status.live());
-        let new = row.is_some();
-        if let Some(a) = row {
-            a.set(Status::Stopped, None)
-        }
-        new
-    }
     /// The running agent that goes by this name.
     pub(crate) fn works(&self, id: &str) -> bool {
         self.rows.iter().any(|a| a.id == id && a.status.live())
@@ -552,9 +540,18 @@ impl Roster {
             self.rows.push(agent)
         }
     }
+    /// Whether one more fits in. The oldest that has ended gives way to it: one that works
+    /// without a row would count as nothing, and its assistant could be ended under it.
+    fn room(&mut self) -> bool {
+        if self.rows.len() < MAX {
+            return true;
+        }
+        let over = self.rows.iter().position(|a| !a.status.live());
+        over.map(|i| self.rows.remove(i)).is_some()
+    }
     fn get(&mut self, ids: &[&str], run: &str, start: bool, parent: &str) -> Option<&mut Agent> {
         let pos = ids.iter().find_map(|x| self.find(x));
-        if pos.is_none() && (!start || self.rows.len() >= MAX || !ids.iter().any(|v| key(v))) {
+        if pos.is_none() && (!start || !ids.iter().any(|v| key(v)) || !self.room()) {
             return None;
         }
         let parent = self.find(parent).map(|i| self.rows[i].number);
@@ -789,6 +786,7 @@ impl Roster {
                     }
                     let task = (spawn && receivers.len() == 1).then_some(item);
                     let Some(a) = self.codex_child(sender, id, spawn, task) else {
+                        self.spoken_to(id, sender, "");
                         continue;
                     };
                     if spawn {
@@ -814,6 +812,13 @@ impl Roster {
                     return;
                 };
                 let started = item["kind"].text() == "started";
+                if !started && !self.contains(id) {
+                    if status == Status::Running {
+                        self.spoken_to(id, sender, item["agentPath"].text())
+                    }
+                    return;
+                }
+                let late = self.threads.earlier(id, item);
                 let own =
                     !item["senderThreadId"].exists() || item["senderThreadId"].text() == sender;
                 let task = (started && own).then_some(item);
@@ -821,7 +826,7 @@ impl Roster {
                     replace(&mut a.title, item["agentPath"].text());
                     a.settings(item);
                     a.codex_snapshot(item);
-                    if a.status.live() {
+                    if a.status.live() && !late {
                         a.set(status, None);
                         a.wait_reason(item)
                     }
@@ -1201,6 +1206,24 @@ mod tests {
         assert_eq!(r.rows[1].id(), "");
     }
     #[test]
+    fn the_oldest_that_have_ended_make_room_for_those_that_work() {
+        let mut r = Roster::default();
+        let tell = |r: &mut Roster, id: usize, kind: &str| {
+            let item = format!(
+                r#"{{"threadId":"d","item":{{"type":"subAgentActivity","agentThreadId":"c{id}","agentPath":"/root/a{id}","kind":"{kind}"}}}}"#
+            );
+            r.codex("d", &crate::json::parse(item.as_bytes()).unwrap());
+        };
+        (0..MAX).for_each(|id| tell(&mut r, id, "started"));
+        tell(&mut r, MAX, "started");
+        assert!(!r.works(&format!("c{MAX}")), "all of them work");
+        (1..MAX).for_each(|id| tell(&mut r, id, "completed"));
+        tell(&mut r, MAX, "started");
+        assert!(r.works("c0") && r.works(&format!("c{MAX}")));
+        assert!(r.rows.len() == MAX && !r.contains("c1") && r.contains("c2"));
+        assert_eq!(r.rows.last().unwrap().number, MAX as u64 + 1);
+    }
+    #[test]
     fn a_thread_of_codex_that_was_told_to_stop_says_so() {
         let mut r = Roster::default();
         let item = r#"{"threadId":"d","item":{"type":"subAgentActivity","agentThreadId":"c1","agentPath":"/root/ara","kind":"started"}}"#;
@@ -1210,7 +1233,7 @@ mod tests {
             let line = format!(
                 r#"{{"method":"turn/completed","params":{{"threadId":"{thread}","turn":{{"id":"t","status":"{status}"}}}}}}"#
             );
-            r.interrupted(&crate::json::parse(line.as_bytes()).unwrap())
+            r.codex_turn("d", &crate::json::parse(line.as_bytes()).unwrap())
         };
         assert!(!over("d", "interrupted") && !over("c1", "completed"));
         assert!(over("c1", "interrupted") && !over("c1", "interrupted"));

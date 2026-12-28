@@ -380,9 +380,15 @@ fn short_windows_keep_all_short_prompts_and_literal_folder_names() {
 fn setup_from_first_chat_preserves_unsent_draft() {
     let mut a = app();
     a.tab().draft = Content::with_text("taslak");
-    let (_, open) = a.assistant_setup().unwrap();
+    // It is there, so nothing has to be set up.
+    a.diagnostics = Probes::sample(&a.current().chat.cwd, 0);
+    assert!(a.assistant_setup().is_none());
+    let absent = Connection::LocalAcp(huddlemux_core::connection::Profile::OpenCode);
+    a.tab().chat.connection = absent;
+    let (label, open) = a.assistant_setup().unwrap();
+    assert_eq!(label, "Asistanı kur ve oturum aç");
     let _ = a.update(open);
-    assert_eq!(a.diagnostics.detail, Some(Connection::Claude));
+    assert_eq!(a.diagnostics.detail, Some(absent));
     assert_eq!(a.current().draft.text(), "taslak");
     assert!(a.current().docs.is_empty() && !a.current().busy);
 }

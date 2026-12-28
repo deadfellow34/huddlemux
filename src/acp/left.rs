@@ -1,6 +1,6 @@
 //! Reads on in the log of Antigravity while it answers, and between two answers for as long as
 //! a command runs there. The protocol says nothing about a command in the background: its step
-//! is over, and the agent is silent until the command is.
+//! is over at once or stays open, and the agent is silent until the command is over.
 use super::*;
 use crate::chores::Chore;
 
@@ -15,7 +15,7 @@ impl Client {
     }
     /// The next part of the log. False when there is nothing new, or when somebody has looked
     /// just now.
-    fn reads_on(&mut self) -> bool {
+    pub(super) fn reads_on(&mut self) -> bool {
         if self.last_peek.is_some_and(|at| at.elapsed() < LOOK) {
             return false;
         }
@@ -53,12 +53,21 @@ impl Client {
         self.tell_left(out);
         out.refresh();
     }
+    /// agy does nothing but wait for a command in the background. Its step can still be open.
+    pub(super) fn only_waits(&self) -> bool {
+        let open = self.tools.values().filter(|t| works(t)).count();
+        self.ledger.left.waits() && open <= self.left().len()
+    }
     fn tell_left(&mut self, out: &mut dyn Sink) {
         if self.ledger.news() {
             out.event(Event::Chores(self.left().to_vec()))
         }
         let progress = &mut out.state().progress;
-        if self.ledger.left.waits() && progress.active.is_empty() {
+        // The step of such a command can stay open for as long as the command runs.
+        let said = ["Yanıt yazılıyor", WAITS].contains(&progress.phase.as_str());
+        let open = progress.active.len();
+        let only = open == 0 || said && open <= self.ledger.left.rows().len();
+        if self.ledger.left.waits() && only {
             progress.phase = WAITS.into()
         } else if progress.phase == WAITS {
             progress.phase = "Yanıt bekleniyor".into()
@@ -70,15 +79,24 @@ impl Client {
             while self.ledger.read(&path) {}
         }
         self.ledger.turn_ends();
-        self.tell_left(out)
+        self.tell_left(out);
+        self.ledger.settle()
     }
     /// Looks between two answers whether what was left running still does. A server says
     /// nothing for days and is there nevertheless, for as long as its program is.
     pub(crate) fn look(&mut self) {
-        if self.left().is_empty() {
+        self.overhear();
+        let before = self.left().len();
+        if self.pipe.ended() {
+            self.gone()
+        }
+        if !self.follows_unheard() && before == 0 {
             return;
         }
         self.reads_on();
+        if self.left().len() < before {
+            self.wakes()
+        }
         if self.pipe.ended() {
             self.ledger.forget_left()
         }

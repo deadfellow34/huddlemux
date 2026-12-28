@@ -10,7 +10,7 @@ use crate::{
     toast::Toast,
     view::{El, glyph, small},
 };
-use huddlemux_core::{connection::Connection, model::clean};
+use huddlemux_core::{connection::Connection, model::safe};
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -88,7 +88,7 @@ fn marked(own: &str, other: &str) -> Vec<Part> {
     }
     parts
 }
-/// The last answer of a chat, whole.
+/// The last answer of a chat with its lines. Only of a very long one a part is left out.
 pub(crate) fn answer(t: &Tab) -> Option<String> {
     let asked = t
         .docs
@@ -98,12 +98,20 @@ pub(crate) fn answer(t: &Tab) -> Option<String> {
     let said = t.docs[asked..].iter().filter(|d| !d.user);
     let said: Vec<_> = said.map(|d| d.handed().trim().to_owned()).collect();
     let said = said.into_iter().filter(|s| !s.is_empty());
-    let mut said = clean(&said.collect::<Vec<_>>().join("\n\n"));
-    let end = (0..=said.len().min(MOST))
-        .rev()
-        .find(|n| said.is_char_boundary(*n));
-    said.truncate(end.unwrap_or(0));
-    (!said.is_empty()).then_some(said)
+    let said = safe(&said.collect::<Vec<_>>().join("\n\n"));
+    (!said.is_empty()).then(|| within(&said, MOST).into_owned())
+}
+/// Stands where a part of an answer had to be left out.
+pub(crate) fn left_out() -> &'static str {
+    crate::lang::pick(
+        "[… Yanıtın ortası sığmadı …]",
+        "[… The middle of the answer did not fit …]",
+    )
+}
+/// The beginning and the end of an answer that is longer than so many bytes.
+pub(crate) fn within(answer: &str, most: usize) -> std::borrow::Cow<'_, str> {
+    let gap = format!("\n\n{}\n\n", left_out());
+    huddlemux_core::handoff::ends(answer, most, &gap)
 }
 
 impl App {
@@ -225,6 +233,19 @@ mod tests {
             pieces("1. Bir\nSürüm 2.0 iyi. Son"),
             ["1. Bir\n", "Sürüm 2.0 iyi.", " Son"]
         );
+    }
+    #[test]
+    fn an_answer_is_handed_on_with_its_lines() {
+        let mut a = App::new().0;
+        let said = "Bitti:\n\n- `a.py`\n\n```py\nif x:\n    y()\n```\n\nKarar: pnpm kullan\nSonra dene.\u{1b}";
+        a.tab().add_doc(Doc::new(true, "Yap".into()));
+        a.tab().add_doc(Doc::new(false, said.into()));
+        let told = answer(a.current()).unwrap();
+        assert_eq!(told, said.trim_end_matches('\u{1b}'));
+        // The list of decisions reads line by line.
+        let mut log = huddlemux_core::profile::DecisionLog::default();
+        assert_eq!(log.extract_from_reply(&told), 1);
+        assert_eq!(log.items[0].text, "pnpm kullan");
     }
     #[test]
     fn the_better_answer_goes_on() {

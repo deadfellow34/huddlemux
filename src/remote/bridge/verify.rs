@@ -1,12 +1,15 @@
 //! Keep the SSH request loop responsive during a build. Jobs belong to this
 //! connection and project. Polls only collect a result and never start a command.
-use super::{HashMap, Path, PathBuf, quote, random_code};
+use super::{HashMap, Path, PathBuf, quote, random_code, roads::Work};
 use crate::{
     intelligence::{bench, record_build_sample},
     jobs::wait::{self, Cut, Ended},
 };
 use std::{
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +22,7 @@ type Stop = mpsc::Receiver<()>;
 
 struct Pending {
     last: Instant,
+    work: thread::JoinHandle<()>,
     cancel: mpsc::Sender<()>,
     result: mpsc::Receiver<Outcome>,
 }
@@ -42,7 +46,7 @@ impl Pending {
     ) -> Result<Self, String> {
         let (cancel, stop) = mpsc::channel();
         let (tx, result) = mpsc::channel();
-        thread::Builder::new()
+        let work = thread::Builder::new()
             .spawn(move || {
                 let (outcome, rest) = work(&stop);
                 drop(stop);
@@ -52,6 +56,7 @@ impl Pending {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             last: Instant::now(),
+            work,
             cancel,
             result,
         })
@@ -83,10 +88,31 @@ fn keep(dir: &Path, command: &str, sample: Option<(u64, bool)>) {
     }
 }
 
+/// Passes a stop on to work that looks at a flag.
+fn heed(stop: &Stop, work: Work) -> Outcome {
+    let flag = AtomicBool::new(false);
+    thread::scope(|all| {
+        let work = all.spawn(|| work(&flag));
+        while !work.is_finished() {
+            let pause = stop.recv_timeout(Duration::from_millis(20));
+            if !matches!(pause, Err(mpsc::RecvTimeoutError::Timeout)) {
+                flag.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        let failed = |_| Err("Doğrulama işlemi kapandı.".into());
+        work.join().unwrap_or_else(failed)
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Checks(HashMap<String, Pending>);
 
 impl Checks {
+    /// One of them is not over. A commit that is cut off is worse than one nobody waits for.
+    pub(super) fn running(&self) -> bool {
+        self.0.values().any(|check| !check.work.is_finished())
+    }
     pub(super) fn revoke(&mut self) {
         self.0.clear();
     }
@@ -102,6 +128,10 @@ impl Checks {
             };
             Pending::spawn(work, |()| ())
         })
+    }
+    /// A commit, another branch or a merge, whose hooks can take as long as a build.
+    pub(super) fn beside(&mut self, work: Work) -> Outcome {
+        self.begin(|| Pending::spawn(move |stop| (heed(stop, work), ()), |()| ()))
     }
     fn begin(&mut self, pending: impl FnOnce() -> Result<Pending, String>) -> Outcome {
         self.0
@@ -150,6 +180,7 @@ mod tests {
             "job".into(),
             Pending {
                 last: Instant::now(),
+                work: thread::spawn(|| ()),
                 cancel,
                 result,
             },
@@ -198,14 +229,14 @@ mod tests {
                 let pid = std::fs::read_to_string(&note).ok()?;
                 pid.ends_with('\n').then(|| pid.trim().to_owned())
             });
-            assert!(alive(&pid));
+            assert!(alive(&pid) && checks.running());
             match how {
                 "revoke" => checks.revoke(),
                 "stop" => checks.stop("job"),
                 _ => drop(std::mem::take(&mut checks)),
             }
             assert!(checks.poll("job").is_err());
-            assert!(!alive(&pid), "{how}");
+            assert!(!alive(&pid) && !checks.running(), "{how}");
             let _ = std::fs::remove_file(note);
         }
     }

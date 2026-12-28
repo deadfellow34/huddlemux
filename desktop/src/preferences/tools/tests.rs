@@ -124,7 +124,7 @@ fn a_file_that_is_gone_meanwhile_is_told() {
 fn the_page_is_found_by_what_is_on_it() {
     let leaf = super::super::PAGES
         .iter()
-        .find(|leaf| leaf.title == "Araçlar");
+        .find(|leaf| leaf.title == "Talimatlar ve bakım");
     let words = leaf.unwrap().words;
     assert!(
         ["mcp", "beceri", "izin", "talimat"]
@@ -177,12 +177,7 @@ fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
     crate::testing::run(&mut a, task, |_| true);
     assert!(a.tools.cleanup_items.iter().any(|c| c.name == "dist"));
 
-    // 4. Settings and /tools share searchable entries, with dialogs above Settings.
-    let _ = a.update(Finds::Section(ToolsSection::Hub).into());
-    let texts = w.texts(&a);
-    assert!(
-        has(&texts, "MCP & Beceri yöneticisi") && has(&texts, "Orkestratör zinciri & Ajan Konseyi")
-    );
+    // 4. Dialogs stand above Settings.
     let _ = a.update(crate::suite::Act::Open(crate::suite::DialogKind::Pipeline).into());
     assert!(has(&w.texts(&a), "Ajan Konseyi"));
     let _ = a.update(crate::board::Act::Open.into());

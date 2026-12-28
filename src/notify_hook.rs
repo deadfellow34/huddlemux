@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -41,18 +41,27 @@ impl NotifyHook {
     }
 
     pub fn load_in(base: &Path) -> Self {
-        let Ok(data) = fs::read(Self::file(base)) else {
-            return Self {
-                on_done: true,
-                on_error: true,
-                on_approval: true,
-                ..Self::default()
-            };
+        Self::kept(base).unwrap_or_default()
+    }
+
+    /// What the file says, or why nobody knows. The reason never quotes the file: a key is in it.
+    fn kept(base: &Path) -> Result<Self, String> {
+        let data = match fs::read(Self::file(base)) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    on_done: true,
+                    on_error: true,
+                    on_approval: true,
+                    ..Self::default()
+                });
+            }
+            Err(e) => return Err(format!("Dış bildirim ayarları okunamadı. {e}")),
         };
-        let Some(v) = json::parse(&data) else {
-            return Self::default();
-        };
-        Self::decode(&v)
+        match json::parse(&data) {
+            Some(v @ Value::Object(_)) => Ok(Self::decode(&v)),
+            _ => Err("Dış bildirim ayarlarının dosyası bozuk, seçimin kaydedilmedi. Bilgileri yeniden girip Kaydet’e bas.".into()),
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -63,6 +72,22 @@ impl NotifyHook {
     pub fn save_in(&self, base: &Path) -> Result<(), String> {
         system::private(base).map_err(|e| e.to_string())?;
         system::atomic(&Self::file(base), self.encode().as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// Keeps the switches, and nothing of an address or key that is still being typed.
+    pub fn save_switches(&self) -> Result<(), String> {
+        self.save_switches_in(&system::own()?)
+    }
+
+    pub fn save_switches_in(&self, base: &Path) -> Result<(), String> {
+        let kept = Self {
+            enabled: self.enabled,
+            on_done: self.on_done,
+            on_error: self.on_error,
+            on_approval: self.on_approval,
+            ..Self::kept(base)?
+        };
+        kept.save_in(base)
     }
 
     pub fn encode(&self) -> String {
@@ -199,6 +224,62 @@ fn config(url: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_kept_without_the_half_typed_address() {
+        let base = std::env::temp_dir().join(format!("hm-switch-{}", std::process::id()));
+        let kept = NotifyHook {
+            enabled: true,
+            kind: "discord".into(),
+            url: "https://discord.example/a".into(),
+            on_done: true,
+            on_approval: true,
+            ..NotifyHook::default()
+        };
+        kept.save_in(&base).unwrap();
+        let shown = NotifyHook {
+            enabled: false,
+            kind: "telegram".into(),
+            url: "https://dis".into(),
+            on_error: true,
+            ..NotifyHook::default()
+        };
+        shown.save_switches_in(&base).unwrap();
+        let want = NotifyHook {
+            enabled: false,
+            on_done: false,
+            on_error: true,
+            on_approval: false,
+            ..kept
+        };
+        assert_eq!(NotifyHook::load_in(&base), want);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_switch_does_not_replace_a_file_that_cannot_be_read() {
+        let base = std::env::temp_dir().join(format!("hm-switch-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = NotifyHook::file(&base);
+        let switch = NotifyHook {
+            enabled: true,
+            ..NotifyHook::default()
+        };
+        let half = r#"{"enabled":true,"kind":"telegram","bot_token":"123:gizli","chat_"#;
+        for kept in [half, "null", ""] {
+            std::fs::write(&file, kept).unwrap();
+            let why = switch.save_switches_in(&base).unwrap_err();
+            assert!(why.contains("bozuk") && !why.contains("gizli"), "{why}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+        }
+        // The whole form can be saved again, and a first switch needs no file.
+        switch.save_in(&base).unwrap();
+        switch.save_switches_in(&base).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        switch.save_switches_in(&base).unwrap();
+        assert!(NotifyHook::load_in(&base).enabled);
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn the_key_of_a_channel_is_told_to_curl_alone() {

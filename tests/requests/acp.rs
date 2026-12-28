@@ -187,3 +187,23 @@ fn a_front_end_without_a_limit_waits_until_the_answer() {
     assert_eq!(turn.end, Ok(()));
     assert_eq!(turn.answers(), [chose(1, "evet")]);
 }
+
+#[test]
+fn a_front_end_without_the_room_refuses_a_long_request_with_a_reason() {
+    let long = asks(1, &[ONCE, NO]).replace(r#""ls""#, &format!(r#""ls {}""#, "x".repeat(9000)));
+    let Some(turn) = show(
+        "acp::a_front_end_without_the_room_refuses_a_long_request_with_a_reason",
+        ACP,
+        &[&long, "?"].join("\n"),
+        vec![],
+        (Some(LIMIT), 8192),
+    ) else {
+        return;
+    };
+    assert_eq!(turn.answers(), [cancelled(1)]);
+    let step = turn.steps.last().unwrap();
+    assert!(
+        step.reason.starts_with("İstek gösterilemeyecek"),
+        "{step:?}"
+    );
+}

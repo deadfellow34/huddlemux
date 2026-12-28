@@ -663,3 +663,72 @@ fn a_remembered_yes_is_for_new_chats_of_this_computer_until_it_is_taken_back() {
         assert_eq!(new(&a, None, None), Mode::Ask, "{policy}");
     }
 }
+
+/// Full access for this chat, and the answer to a first message with it. Its assistant can
+/// still go on by itself.
+fn freed(conn: Connection) -> (App, Receiver<Input>) {
+    let (mut a, asked) = app(conn);
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    let _ = a.update(Act::Full(true).into());
+    assert_eq!(send(&mut a, &asked, "bir").mode, Mode::Full);
+    end(&mut a);
+    a.current().worker.as_ref().unwrap().attend();
+    (a, asked)
+}
+fn shows(a: &App, words: &str) -> bool {
+    Window::new().texts(a).iter().any(|t| t == words)
+}
+/// The assistant begins by itself. Gives the mode that counts for it.
+fn begins(a: &mut App, asked: &Receiver<Input>) -> Mode {
+    emit(a, Output::Speaks);
+    let input = asked.try_recv().expect("somebody listens");
+    assert!(matches!(input.cmd, Command::Listen) && a.current().busy);
+    input.chat.mode
+}
+#[test]
+fn what_an_assistant_does_by_itself_keeps_to_the_mode_in_the_box() {
+    for conn in [
+        Connection::LocalAcp(Profile::Antigravity),
+        Connection::Claude,
+    ] {
+        let (mut a, asked) = freed(conn);
+        let _ = a.update(Act::Pick(Mode::Provider).into());
+        let turn = a.current().turn;
+        let told = a.current().worker.as_ref().unwrap().told_mode();
+        assert_eq!(told, Some((turn, Mode::Provider)), "{conn:?}");
+        assert!(shows(&a, "Kendi ayarların") && !shows(&a, "Tam yetki"));
+        assert_eq!(begins(&mut a, &asked), Mode::Provider, "{conn:?}");
+    }
+}
+#[test]
+fn the_box_says_that_codex_keeps_full_access_until_the_next_message() {
+    let (mut a, asked) = freed(Connection::Codex);
+    let line = "Şu an “Tam yetki” sürüyor, “Önce sor” sonraki mesajında geçerli olur";
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    // Codex goes on for its goal, before a turn of its own and in it.
+    assert!(shows(&a, "Tam yetki") && shows(&a, line) && !shows(&a, "Önce sor"));
+    assert_eq!(begins(&mut a, &asked), Mode::Full);
+    assert!(shows(&a, "Tam yetki") && shows(&a, line));
+    end(&mut a);
+    assert_eq!(send(&mut a, &asked, "iki").mode, Mode::Ask);
+    assert!(shows(&a, "Önce sor") && !shows(&a, "Tam yetki") && !shows(&a, line));
+    // Less than before is news as well, more is not.
+    let _ = a.update(Act::Pick(Mode::Auto).into());
+    assert!(shows(&a, "Otomatik"));
+}
+#[test]
+fn full_access_picked_after_the_answer_counts_for_what_comes_then() {
+    let (mut a, asked) = app(Connection::Claude);
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    send(&mut a, &asked, "bir");
+    end(&mut a);
+    a.current().worker.as_ref().unwrap().told_mode();
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    let _ = a.update(Act::Full(true).into());
+    // Its process cannot be set free now. The window says yes to what it asks for.
+    assert_eq!(a.current().worker.as_ref().unwrap().told_mode(), None);
+    assert_eq!(begins(&mut a, &asked), Mode::Ask);
+    assert!(a.current().upgraded());
+    let _ = a.update(Act::Pick(Mode::Ask).into());
+    assert!(!a.current().upgraded());
+}

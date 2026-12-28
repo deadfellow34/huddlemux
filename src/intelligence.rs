@@ -227,6 +227,7 @@ pub fn detect_rule_hint(prompt: &str) -> Option<String> {
 }
 
 pub mod bench;
+mod packages;
 mod rules;
 pub use rules::{append_learned_rule, rule_targets};
 
@@ -354,129 +355,63 @@ fn names_packages(path: &str) -> bool {
 pub fn scan_dependency_diff(dir: &Path) -> Result<Vec<DepWarning>, String> {
     // Git takes paths here as they stand, without any patterns.
     let changed = run_git(dir, &["diff", "--name-only", "--relative", "-z", "HEAD"])?;
-    let files: Vec<&str> = changed.split('\0').filter(|f| names_packages(f)).collect();
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let diff = run_git(
-        dir,
-        &[&["diff", "--relative", "HEAD", "--"], &files[..]].concat(),
-    )?;
-    let mut warnings = Vec::new();
-    let mut current_file = String::new();
-    for line in diff.lines() {
-        if let Some(f) = line.strip_prefix("+++ b/") {
-            current_file = f.trim().to_owned();
-            continue;
-        }
-        let Some(added) = line.strip_prefix('+') else {
-            continue;
-        };
-        if added.starts_with("++") {
-            continue;
-        }
-        let trimmed = added.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-            continue;
-        }
-        let name = current_file.rsplit('/').next().unwrap_or_default();
-        let pkg = match name {
-            "go.mod" => go_module(trimmed),
-            _ if name.starts_with("requirements") => python_requirement(trimmed),
-            // A list of a project says `"requests>=2",` and a table `requests = "2"`.
-            "pyproject.toml" if trimmed.starts_with(['"', '\'']) => {
-                python_requirement(trimmed.trim_start_matches(['"', '\'']))
+    let mut warnings: Vec<DepWarning> = Vec::new();
+    for file in changed.split('\0').filter(|f| names_packages(f)) {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        // A file that is new has no old side, and one that is gone names nothing any more.
+        let old = run_git(dir, &["show", &format!("HEAD:./{file}")]).unwrap_or_default();
+        let new = match fs::read_to_string(dir.join(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{file} okunamadı: {e}"));
             }
-            _ => extract_dep_name(trimmed),
+            text => text.unwrap_or_default(),
         };
-        if pkg.is_empty() {
-            continue;
-        }
-        let low = trimmed.to_lowercase();
-        if low.contains("git =") || low.contains("git+http") || low.contains("http://") {
-            warnings.push(DepWarning {
-                file: current_file.clone(),
-                package: pkg.clone(),
-                severity: "high".into(),
-                reason: "Harici git/HTTP kaynağı — sürüm sabitliğini kontrol et".into(),
-            });
-        } else if low.contains("\"*\"") || low.contains("\"latest\"") || low.contains("= \"*\"") {
-            warnings.push(DepWarning {
-                file: current_file.clone(),
-                package: pkg.clone(),
-                severity: "med".into(),
-                reason: "Sabitlenmemiş (*) veya latest sürüm".into(),
-            });
-        } else if let Some(like) = POPULAR_PKGS.iter().find(|p| edit_distance_1(&pkg, p)) {
-            warnings.push(DepWarning {
-                file: current_file.clone(),
-                package: pkg.clone(),
-                severity: "high".into(),
-                reason: format!("Yazım hatası / typosquatting şüphesi (benzer: {like})"),
-            });
-        } else {
-            warnings.push(DepWarning {
-                file: current_file.clone(),
-                package: pkg,
-                severity: "info".into(),
-                reason: "Yeni bağımlılık eklendi".into(),
-            });
+        let before = packages::named(name, &old).unwrap_or_default();
+        let now = packages::named(name, &new).ok_or_else(|| format!("{file} okunamadı."))?;
+        for package in now {
+            let mut same = before.iter().filter(|old| old.name == package.name);
+            if same.clone().any(|old| old.says == package.says) {
+                continue;
+            }
+            let known = package.instead || same.next().is_some();
+            let Some((severity, reason)) = doubt(&package, known) else {
+                continue;
+            };
+            let told =
+                |w: &DepWarning| w.file == file && w.package == package.name && w.reason == reason;
+            if !warnings.iter().any(told) {
+                warnings.push(DepWarning {
+                    file: file.to_owned(),
+                    package: package.name,
+                    severity: severity.into(),
+                    reason,
+                });
+            }
         }
     }
     warnings.truncate(40);
     Ok(warnings)
 }
 
-/// `requests[socks]>=2.31 ; python_version > "3"` is about `requests`.
-fn python_requirement(line: &str) -> String {
-    let named = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let name: String = line.chars().take_while(named).collect();
-    // Lines such as `-r other.txt` are options.
-    let begins = name.starts_with(|c: char| c.is_ascii_alphanumeric());
-    if begins {
-        name.to_lowercase()
-    } else {
-        String::new()
+/// What there is to say of a package whose line is new or has changed. One that was `known`
+/// before is not told again only because its version is another one.
+fn doubt(package: &packages::Package, known: bool) -> Option<(&'static str, String)> {
+    let low = package.says.to_lowercase();
+    if low.contains("git =") || low.contains("git+http") || low.contains("http://") {
+        let why = "Harici git/HTTP kaynağı — sürüm sabitliğini kontrol et";
+        return Some(("high", why.into()));
     }
-}
-/// `require github.com/a/b v1.2.0 // indirect`, or the same without the word in a block.
-fn go_module(line: &str) -> String {
-    let line = line.strip_prefix("require ").unwrap_or(line);
-    let mut words = line.split_whitespace();
-    match (words.next(), words.next()) {
-        (Some(module), Some(version)) if version.starts_with('v') && module.contains('.') => {
-            module.to_lowercase()
-        }
-        _ => String::new(),
+    if low.contains("\"*\"") || low.contains("\"latest\"") {
+        return Some(("med", "Sabitlenmemiş (*) veya latest sürüm".into()));
     }
-}
-
-fn extract_dep_name(line: &str) -> String {
-    if let Some((lhs, _)) = line.split_once('=') {
-        let name = lhs.trim().trim_matches('"');
-        if name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            && !name.is_empty()
-        {
-            return name.to_lowercase();
-        }
+    let like = POPULAR_PKGS
+        .iter()
+        .find(|p| edit_distance_1(&package.name, p));
+    if let Some(like) = like {
+        let why = format!("Yazım hatası / typosquatting şüphesi (benzer: {like})");
+        return Some(("high", why));
     }
-    if let Some((lhs, _)) = line.split_once(':') {
-        let name = lhs.trim().trim_matches('"');
-        if !name.is_empty()
-            && !matches!(
-                name,
-                "name" | "version" | "description" | "scripts" | "dependencies" | "devDependencies"
-            )
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@' | '/'))
-        {
-            return name.to_lowercase();
-        }
-    }
-    String::new()
+    (!known).then(|| ("info", "Yeni bağımlılık eklendi".into()))
 }
 
 pub fn encode_dep_warnings(items: &[DepWarning]) -> String {
@@ -862,6 +797,15 @@ pub fn generate_standup(dir: &Path, hours: u32) -> Result<String, String> {
 // #16 OS Clipboard Beam (macOS / Linux / Windows — 0 LLM tokens)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A program of the clipboard. Those of a Mac read and write UTF-8 only when the language says
+/// so, and a host that was started over SSH has none.
+fn clipboard(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    if cfg!(target_os = "macos") {
+        cmd.env("LC_ALL", "en_US.UTF-8");
+    }
+    cmd
+}
 pub fn clipboard_read() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     let attempts: &[(&str, &[&str])] = &[("pbpaste", &[])];
@@ -875,7 +819,7 @@ pub fn clipboard_read() -> Result<String, String> {
         ("xsel", &["--clipboard", "--output"]),
     ];
     for (bin, args) in attempts {
-        let mut cmd = Command::new(bin);
+        let mut cmd = clipboard(bin);
         cmd.args(*args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -884,15 +828,23 @@ pub fn clipboard_read() -> Result<String, String> {
         if let Ok(out) = cmd.output()
             && out.status.success()
         {
-            let text = String::from_utf8_lossy(&out.stdout)
-                .chars()
-                .take(64 * 1024)
-                .collect();
-            return Ok(text);
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
     }
     Err("Sistem panosu okunamadı.".into())
 }
+
+/// The answer to "clip_get". It has to fit into one reply over SSH, where a control character
+/// takes six letters. What does not fit is left out, and the answer says so.
+fn clip_reply(text: &str) -> String {
+    let mut end = text.len().min(CLIP);
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    let cut = end < text.len();
+    format!(r#"{{"text":{},"cut":{cut}}}"#, quote(&text[..end]))
+}
+const CLIP: usize = 512 * 1024;
 
 pub fn clipboard_write(text: &str) -> Result<(), String> {
     if text.len() > 128 * 1024 {
@@ -909,7 +861,7 @@ pub fn clipboard_write(text: &str) -> Result<(), String> {
         ("xsel", &["--clipboard", "--input"]),
     ];
     for (bin, args) in attempts {
-        let mut cmd = Command::new(bin);
+        let mut cmd = clipboard(bin);
         cmd.args(*args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1002,10 +954,7 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
             };
             Ok(format!(r#"{{"ok":true,"message":{}}}"#, quote(&msg)))
         }
-        "clip_get" => {
-            let text = clipboard_read()?;
-            Ok(format!(r#"{{"text":{}}}"#, quote(&text)))
-        }
+        "clip_get" => Ok(clip_reply(&clipboard_read()?)),
         "clip_set" if writable => {
             clipboard_write(v["text"].text())?;
             Ok(r#"{"ok":true}"#.into())
@@ -1017,6 +966,31 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_clipboard_of_a_mac_keeps_its_letters_over_ssh() {
+        let cmd = clipboard("pbcopy");
+        let all = cmd.get_envs().find(|(name, _)| *name == "LC_ALL");
+        let all = all.and_then(|(_, value)| value);
+        assert_eq!(all, Some("en_US.UTF-8".as_ref()));
+    }
+
+    #[test]
+    fn a_long_clipboard_comes_whole_or_says_that_it_was_cut() {
+        let sent = |text: &str| {
+            let reply = clip_reply(text);
+            assert!(reply.len() < crate::remote::bridge::MAX_FRAME - 1024);
+            let v = json::parse(reply.as_bytes()).unwrap();
+            (v["text"].text().to_owned(), v["cut"].yes())
+        };
+        let long = "ş\n".repeat(60_000);
+        assert!(sent(&long) == (long, false));
+        // A control character takes six letters in the reply.
+        let huge = "\u{1}ş".repeat(400_000);
+        let (part, cut) = sent(&huge);
+        assert!(cut && part.len() > 400_000 && huge.starts_with(&part));
+    }
 
     #[test]
     fn a_reader_of_a_project_reads_nothing_beside_it() {
@@ -1084,6 +1058,92 @@ mod tests {
         );
         // Nothing was looked at here, and that is not the same as nothing new.
         assert!(scan_dependency_diff(Path::new("/")).is_err());
+    }
+
+    /// The packages that a change of this file brings, and how grave each one is.
+    fn brings(file: &str, old: &str, new: &str) -> Vec<(String, String)> {
+        let repo = crate::git::fixture::Repo::new();
+        repo.write(file, old);
+        repo.commit("first");
+        repo.write(file, new);
+        let found = scan_dependency_diff(&repo.dir).unwrap();
+        found.into_iter().map(|w| (w.package, w.severity)).collect()
+    }
+    fn info(name: &str) -> (String, String) {
+        (name.into(), "info".into())
+    }
+
+    #[test]
+    fn a_new_version_of_a_crate_is_no_new_package() {
+        let old = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[features]\ndefault = []\n\n\
+                   [dependencies]\nserde = \"1.0\"\n\n[profile.release]\nlto = true\n";
+        let new = "[package]\nname = \"a\"\nversion = \"0.2.0\"\nedition = \"2024\"\n\n[features]\n\
+                   default = [\"x\"]\nx = []\n\n[dependencies]\nserde = \"1.1\"\n\n\
+                   [profile.release]\nlto = false\nstrip = true\n";
+        assert_eq!(brings("Cargo.toml", old, new), []);
+        let more = "[dependencies]\nserde = \"1.0\"\nlibc.workspace = true\n\n\
+                    [target.'cfg(unix)'.dependencies]\nnix = { version = \"0.29\" }\n\n\
+                    [dev-dependencies.tempfile]\nversion = \"3\"\nfeatures = [\"nightly\"]\n\n\
+                    [dependencies.odd]\ngit = \"https://a.b/odd\"\n\n\
+                    [patch.crates-io]\nserde = { path = \"../serde\" }\nzip = { git = \"https://a.b/zip\" }\n";
+        let high = |name: &str| (name.to_owned(), "high".to_owned());
+        assert_eq!(
+            brings("Cargo.toml", old, more),
+            [
+                info("libc"),
+                info("nix"),
+                info("tempfile"),
+                high("odd"),
+                high("zip")
+            ]
+        );
+        // One that is there already and now comes from somewhere else is still told.
+        let moved = old.replace("\"1.0\"", "{ git = \"https://a.b/serde\" }");
+        assert_eq!(brings("Cargo.toml", old, &moved), [high("serde")]);
+    }
+
+    #[test]
+    fn a_script_of_node_is_no_new_package() {
+        let old = r#"{"name":"a","version":"1.0.0","scripts":{"test":"vitest"},"dependencies":{"zod":"^3.0.0"}}"#;
+        let new = r#"{
+  "name": "a",
+  "version": "1.1.0",
+  "scripts": {
+    "test": "vitest",
+    "build": "vite build"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "zod": "^3.1.0"
+  }
+}"#;
+        assert_eq!(brings("package.json", old, new), []);
+        let more = new.replace("\n  }\n}", ",\n    \"@a/b\": \"1.0.0\"\n  },\n  \"devDependencies\": { \"left-pad\": \"latest\" }\n}");
+        let med = ("left-pad".to_owned(), "med".to_owned());
+        assert_eq!(brings("package.json", old, &more), [info("@a/b"), med]);
+        let repo = crate::git::fixture::Repo::new();
+        repo.write("package.json", old);
+        repo.commit("first");
+        repo.write("package.json", "{ \"dependencies\": {");
+        let told = scan_dependency_diff(&repo.dir).unwrap_err();
+        assert!(told.contains("package.json"), "{told}");
+    }
+
+    #[test]
+    fn only_the_lists_of_packages_of_a_python_or_go_project_count() {
+        let old = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"httpx>=0.27\"]\n";
+        let new = "[project]\nname = \"a\"\nversion = \"2\"\nclassifiers = [\n  \"Programming Language :: Python :: 3\",\n]\n\
+                   dependencies = [\"httpx>=0.28\", \"rich[jupyter]>=13 ; python_version > '3'\"]\n\n\
+                   [project.optional-dependencies]\ndev = [\n  \"mypy\",\n]\n\n\
+                   [dependency-groups]\nall = [{include-group = \"dev\"}, \"nox\"]\n\n\
+                   [tool.poetry.dependencies]\npython = \"^3.11\"\nattrs = \"^23\"\n\n\
+                   [tool.ruff.lint]\nselect = [\n  \"E501\",\n]\n";
+        let all = ["rich", "mypy", "nox", "attrs"].map(info);
+        assert_eq!(brings("pyproject.toml", old, new), all);
+        let old = "module a.b/c\n\ngo 1.22\n\nrequire (\n\tgithub.com/x/y v1.2.0\n)\n";
+        let new = "module a.b/c\n\ngo 1.23\n\nrequire (\n\tgithub.com/x/y v1.3.0\n\tgithub.com/x/z v0.1.0 // indirect\n)\n\n\
+                   exclude (\n\tgithub.com/x/old v1.0.0\n)\n";
+        assert_eq!(brings("go.mod", old, new), [info("github.com/x/z")]);
     }
 
     #[test]

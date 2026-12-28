@@ -498,13 +498,7 @@ impl App {
             }
             let pipe = link.pipe.clone();
             req["project"] = json!(link.root);
-            return blocking(
-                move || {
-                    use crate::remote::Channel;
-                    pipe.exchange(req).map(|(_, v)| v)
-                },
-                map,
-            );
+            return blocking(move || pipe.suite_request(req).map(|(_, v)| v), map);
         }
         let dir: PathBuf = self.current().chat.cwd.clone();
         blocking(

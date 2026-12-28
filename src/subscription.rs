@@ -13,12 +13,10 @@ use crate::{
     picture::{self, Picture},
     progress::Detail,
     quiet::{self, Child},
-    quota::Quota,
-    rules::Rules,
-    stream::{CommandInfo, Event, Sink, pieces::Pieces},
+    rules::{Rules, Ruling},
+    stream::{Event, Sink, Steering, Tool},
 };
 use std::{
-    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     process::Stdio,
     sync::mpsc::{self, Receiver},
@@ -27,8 +25,11 @@ use std::{
 };
 
 mod ahead;
+mod beside;
 mod claude;
 mod claude_ask;
+mod claude_clear;
+mod claude_compact;
 mod claude_full;
 mod claude_live;
 mod claude_mode;
@@ -36,22 +37,33 @@ mod claude_patch;
 pub(crate) mod claude_plan;
 mod claude_steer;
 pub(crate) mod claude_steps;
+mod claude_text;
 mod claude_usage;
+mod codex_answer;
 mod codex_ask;
 mod codex_commands;
 mod codex_compact;
+mod codex_limits;
 mod codex_mode;
+mod codex_model;
+mod codex_own;
 mod codex_plan;
+mod codex_steer;
 pub(crate) mod codex_steps;
 mod codex_stop;
+mod codex_work;
 mod edits;
+mod helpers;
 mod in_force;
 mod questions;
 mod steer;
 pub(crate) mod trace;
 #[cfg(test)]
 pub(crate) mod window;
+pub use beside::Told;
+pub(crate) use beside::told as beside_told;
 use claude_ask::End;
+pub(crate) use claude_clear::told as clear_told;
 pub(crate) use codex_compact::told as summary_told;
 pub use codex_compact::{UNSUMMED, unsummed};
 pub(crate) use codex_stop::Winding;
@@ -60,16 +72,21 @@ pub(crate) use codex_stop::tests::scripted;
 use trace::Past;
 
 const STOPPED: &str = "İstek durduruldu.";
+/// The longest line of a provider. Claude Code reads PDF files of up to 20 MB, and hands each
+/// over twice in one line, in letters that take a third more.
+const LINE: u64 = 64 * 1024 * 1024;
 /// So long one look between two turns reads. An assistant whose lines nobody takes stands
 /// still, and all of its sub-agents with it.
 const DRAIN: Duration = Duration::from_millis(60);
 /// The reader hands over a few lines at a time and needs a moment for the next ones.
 const REFILL: Duration = Duration::from_millis(2);
 /// A turn that Claude Code began by itself and never ended is forgotten after this.
-const UNENDED: Duration = Duration::from_secs(30 * 60);
+pub(crate) const UNENDED: Duration = Duration::from_secs(30 * 60);
 pub(crate) const CLOSED: &str = "Abonelik bağlantısı kapandı.";
 pub(crate) const TIMEOUT: &str = "Abonelik bağlantısı zaman aşımına uğradı.";
-const UNPROVEN: &str = "Claude aboneliği doğrulanamadı. API’ye geçilmedi.";
+pub(crate) const UNPROVEN: &str = "Claude aboneliği doğrulanamadı. API’ye geçilmedi.";
+pub(crate) const SIGNED_OUT: &str =
+    "ChatGPT oturumu doğrulanamadı. Abonelik modunda API anahtarı kullanılmaz.";
 pub(crate) const ENDED: &str = concat!(
     "Abonelik süreci sonlandı. Oturum açma durumunu, ",
     "CLI sürümünü ve proje ayarlarını kontrol et."
@@ -123,68 +140,12 @@ fn remark(reply: &mut dyn Sink, text: &str) {
         reply.event(Event::Remark(safe(text)))
     }
 }
-use crate::stream::Steering;
-
-#[derive(Default)]
-struct Direction {
-    serial: u32,
-    waiting: Option<String>,
-}
-impl Direction {
-    fn poll(
-        &mut self,
-        pipe: &mut Pipe,
-        sink: &mut dyn Sink,
-        thread: &str,
-        turn: &str,
-    ) -> Result<(), String> {
-        if !pipe.offers.steer || turn.is_empty() || self.waiting.is_some() || thread.is_empty() {
-            return Ok(());
-        }
-        let Some((text, pictures)) = sink.take_direction_with_pictures() else {
-            return Ok(());
-        };
-        // A file may have changed in the queue. Leave the entire instruction
-        // with the sender and keep the running turn alive if it cannot go.
-        let input = crate::queue::validate(&text)
-            .and_then(|()| picture::again(&pictures))
-            .and_then(|pictures| picture::codex(&text, &pictures));
-        let Ok(input) = input else {
-            sink.steering(Steering::Unconfirmed);
-            return Ok(());
-        };
-        self.serial += 1;
-        let id = format!("huddlemux-steer-{}-{}", turn, self.serial);
-        pipe.send(&format!(
-            r#"{{"method":"turn/steer","id":{},"params":{{"threadId":{},"expectedTurnId":{},"input":{input}}}}}"#,
-            quote(&id),
-            quote(thread),
-            quote(turn)
-        ))?;
-        self.waiting = Some(id);
-        Ok(())
-    }
-    fn acknowledge(&mut self, line: &Value<'_>, turn: &str) -> Option<Steering> {
-        if self.waiting.as_deref() != Some(line["id"].text()) || line["method"].exists() {
-            return None;
-        }
-        self.waiting = None;
-        Some(
-            if !line["error"].exists()
-                && !turn.is_empty()
-                && line["result"]["turnId"].text() == turn
-            {
-                Steering::Accepted
-            } else {
-                Steering::Unconfirmed
-            },
-        )
-    }
-}
 pub(crate) struct Pipe {
     offers: steer::Offers,
     /// Claude Code tells its quota beside a turn.
     usage: bool,
+    /// The commands with which it leaves the session of the chat.
+    clears: Vec<&'static str>,
     probe: Option<(crate::discovery::LaunchSpec, std::path::PathBuf)>,
     account: Option<u64>,
     child: Child,
@@ -199,11 +160,14 @@ pub(crate) struct Pipe {
     serial: u32,
     /// Whose rules for commands count.
     dir: std::path::PathBuf,
+    /// What the chat was told about settings and servers. None: nobody reads that here.
+    told: Option<Told>,
 }
 impl Pipe {
-    /// A deny rule of the user stands in the command that this input runs.
-    fn refuses(&self, input: &crate::json::Value<'_>) -> bool {
-        Rules::for_project(&self.dir).refuses_input(input)
+    /// Why the command that this input runs is refused: a deny rule of the user stands in it.
+    fn refusal(&self, input: &crate::json::Value<'_>) -> Option<crate::refusal::Why> {
+        let ruling = Rules::for_project(&self.dir).ruling_of_input(input);
+        (ruling == Ruling::Blocked).then_some(crate::refusal::RULE)
     }
     fn spawn(chat: &Chat, check: bool, more: &[&str]) -> Result<Self, String> {
         let spec = crate::discovery::resolve(chat.connection.provider(), &chat.cwd)?;
@@ -328,6 +292,7 @@ impl Pipe {
         })?;
         let mut pipe = Self::from_child(child)?;
         pipe.dir = chat.cwd.clone();
+        pipe.told = (!check && !chat.background).then(|| chat.told.clone());
         #[cfg(unix)]
         {
             pipe.leads = leads;
@@ -346,13 +311,9 @@ impl Pipe {
             let mut reader = BufReader::new(output);
             loop {
                 let mut line = Vec::new();
-                match reader
-                    .by_ref()
-                    .take(16 * 1024 * 1024 + 1)
-                    .read_until(b'\n', &mut line)
-                {
+                match reader.by_ref().take(LINE + 1).read_until(b'\n', &mut line) {
                     Ok(0) => break,
-                    Ok(n) if n <= 16 * 1024 * 1024 => {
+                    Ok(n) if n as u64 <= LINE => {
                         if tx.send(Ok(line)).is_err() {
                             break;
                         }
@@ -371,6 +332,7 @@ impl Pipe {
             leads: false,
             offers: Default::default(),
             usage: false,
+            clears: vec![],
             probe: None,
             account: None,
             child,
@@ -379,6 +341,7 @@ impl Pipe {
             ahead: Default::default(),
             serial: 0,
             dir: Default::default(),
+            told: None,
         })
     }
     pub(crate) fn send(&mut self, line: &str) -> Result<(), String> {
@@ -492,6 +455,11 @@ fn rpc(
             codex_ask::control(pipe, &v, None, None)?;
             continue;
         }
+        if let Some(out) = reply.as_deref_mut()
+            && pipe.warned(&v, out)
+        {
+            continue;
+        }
         if v["id"].number::<u32>() != Some(id) {
             continue;
         }
@@ -583,9 +551,7 @@ fn codex_account(
         v["result"]["account"]["type"].text(),
         "chatgpt" | "chatgptAuthTokens"
     ) {
-        return Err(
-            "ChatGPT oturumu doğrulanamadı. Abonelik modunda API anahtarı kullanılmaz.".into(),
-        );
+        return Err(SIGNED_OUT.into());
     }
     pipe.account = authenticated(&v["result"]["account"]);
     Ok(())
@@ -714,8 +680,9 @@ fn claude_start(
         let mut can = v["response"]["response"]["capabilities"].items().iter();
         pipe.usage = can.any(|name| name.text() == claude_usage::BESIDE);
         let commands = &v["response"]["response"]["commands"];
+        pipe.clears = claude_clear::words(commands);
         if let (Some(out), Value::Array(_)) = (reply, commands) {
-            out.event(Event::Commands(CommandInfo::list(commands)))
+            out.event(Event::Commands(claude_clear::without(commands)))
         }
         return Ok(());
     }
@@ -729,7 +696,7 @@ pub(crate) enum Ready {
     /// Not with these settings, and why. The connection is still good.
     No(String),
 }
-/// A turn that Claude Code began by itself, between two messages.
+/// A turn that the assistant began by itself, between two messages.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Own {
     #[default]
@@ -738,6 +705,8 @@ enum Own {
     Waits,
     /// Nobody hears it. It is read and left out until its end.
     Unheard,
+    /// No turn, only a sub-agent that asks for a permission. `listen` shows that.
+    Asks,
 }
 /// The deny rules that only the process itself keeps, where it asks nobody.
 fn denied(chat: &Chat) -> Vec<String> {
@@ -762,12 +731,17 @@ pub struct Backend {
     rights: claude_mode::Modes,
     mail: claude_steer::Mail,
     turns: codex_stop::Turns,
+    goal: codex_own::Goal,
+    stead: codex_model::Stead,
     commands: codex_commands::Commands,
     background: bool,
     pub(crate) chores: Chores,
-    /// Somebody shows what Claude Code begins to say by itself between two turns.
+    /// Somebody shows what the assistant begins to say by itself between two turns.
     pub(crate) heeded: bool,
     own: Own,
+    helpers: helpers::Helpers,
+    /// What Claude Code said of its mode between two turns.
+    ruled: Vec<Vec<u8>>,
     /// When the last line between two turns was read.
     quiet: Instant,
     /// The process has ended.
@@ -811,7 +785,10 @@ impl Backend {
         past: Past,
         reply: &mut (dyn Sink + '_),
     ) -> Result<Self, String> {
-        Self::open(chat, past, reply).map_err(|why| fork::failed(chat, why, reply))
+        Self::open(chat, past, reply).map_err(|why| {
+            chat.told.forget();
+            fork::failed(chat, why, reply)
+        })
     }
     fn open(chat: &Chat, past: Past, reply: &mut (dyn Sink + '_)) -> Result<Self, String> {
         let mut pipe = Pipe::spawn(chat, false, &claude_mode::flags(chat, &past))?;
@@ -855,6 +832,10 @@ impl Backend {
             chores: Default::default(),
             heeded: false,
             own: Own::None,
+            helpers: Default::default(),
+            ruled: Vec::new(),
+            goal: Default::default(),
+            stead: Default::default(),
             quiet: Instant::now(),
             gone: false,
             lock: None,
@@ -884,9 +865,48 @@ impl Backend {
     pub(crate) fn picked(&mut self) -> Option<Mode> {
         self.rights.taken()
     }
+    /// The user has picked another mode between two turns. Claude Code keeps the one that it
+    /// has in what it does by itself, until it is told. Codex takes one only with a message.
+    pub(crate) fn rule(&mut self, mode: Mode) {
+        if self.provider == Provider::Claude && !self.background {
+            self.rights.rule(mode)
+        }
+    }
+    /// Between two turns: tells Claude Code of such a mode, and hears its answer. A pipe that
+    /// is broken is noticed by the next look.
+    pub(crate) fn pass_on(&mut self, out: &mut dyn Sink) {
+        if self.provider != Provider::Claude {
+            return;
+        }
+        for line in std::mem::take(&mut self.ruled) {
+            if let Some(v) = json::parse(&line)
+                && !self
+                    .rights
+                    .answered(&v, &mut self.pipe, out)
+                    .unwrap_or(true)
+            {
+                self.rights.report(&v, out)
+            }
+        }
+        // While it waits to be heard nobody reads what it answers.
+        if !(self.speaks() && self.rights.changing()) {
+            let id = self.id.as_deref();
+            let _ = self.rights.poll(&mut self.pipe, &mut self.lock, id, out);
+        }
+    }
+    /// The mode that counts for what it says by itself.
+    pub(crate) fn heard_with(&mut self, mode: Mode) {
+        if self.provider == Provider::Claude && !self.background {
+            self.rights.heard_with(mode)
+        }
+    }
     /// Whether something of the last turn can still go on.
     pub(crate) fn loose(&self) -> bool {
         self.mail.loose()
+    }
+    /// The process is gone, so the next message needs a new one.
+    pub(crate) fn ended(&mut self) -> bool {
+        self.gone || self.pipe.ended()
     }
     /// Settles how the next message is sent. A background chat never asks.
     pub(crate) fn prepare(&mut self, chat: &Chat, out: &mut dyn Sink) -> Result<Ready, String> {
@@ -932,6 +952,10 @@ impl Backend {
         self.model = chat.model.clone();
         true
     }
+    /// Why this message cannot go to the assistant. The connection is still good.
+    pub(crate) fn keeps(&self, text: &str) -> Option<&'static str> {
+        claude_clear::refused(text, &self.pipe.clears)
+    }
     pub fn send(
         &mut self,
         text: &str,
@@ -939,20 +963,27 @@ impl Backend {
         reply: &mut (dyn Sink + '_),
     ) -> Result<(), String> {
         reply.state().progress.phase = "Yanıt bekleniyor".into();
-        match self.provider {
+        let result = match self.provider {
             Provider::Acp(_) => Err("ACP bağlantısı gerekli.".into()),
             Provider::Codex => self.codex_send(text, pictures, reply),
-            Provider::Claude => self.claude_turn(text, &picture::claude(text, pictures)?, reply),
-        }
+            Provider::Claude => picture::claude(text, pictures)
+                .and_then(|content| self.claude_turn(text, &content, reply)),
+        };
+        self.pipe.behind();
+        result
     }
     /// Something can still come before the next message.
     pub(crate) fn attends(&self) -> bool {
-        !self.gone && (self.provider == Provider::Claude || !self.chores.rows().is_empty())
+        !self.gone
+            && (self.provider == Provider::Claude
+                || !self.chores.rows().is_empty()
+                || self.goal.active()
+                || self.own != Own::None)
     }
-    /// Claude Code answers although nobody has asked, as after a command that it left
-    /// running. `listen` reads that.
+    /// The assistant answers although nobody has asked, as after a command that it left
+    /// running or for a goal. `listen` reads that.
     pub(crate) fn speaks(&self) -> bool {
-        self.own == Own::Waits
+        matches!(self.own, Own::Waits | Own::Asks)
     }
     /// It answers by itself, whether anybody hears that or not. One that broke off without
     /// an end does not count for ever.
@@ -963,7 +994,10 @@ impl Backend {
     /// the log, and an assistant that nobody reads would stop working.
     pub(crate) fn unheard(&mut self) {
         if self.own == Own::Waits {
-            self.own = Own::Unheard
+            self.own = Own::Unheard;
+            self.chores.unheard()
+        } else if self.own == Own::Asks {
+            self.unanswered()
         }
     }
     /// Ends a command that runs on by itself, or one of these sub-agents.
@@ -971,12 +1005,24 @@ impl Backend {
         let way = way((self.provider, &self.chores, &self.turns), crew, id);
         end(way, &mut self.pipe)
     }
-    /// Reads what Claude Code has begun to say by itself, as a turn.
+    /// Reads what the assistant has begun to say by itself, as a turn.
     pub(crate) fn listen(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
         reply.state().progress.phase = "Yanıt bekleniyor".into();
-        self.own = Own::None;
-        self.mail.listen();
-        self.claude_lines(reply)
+        self.hear_requests(reply)?;
+        if self.own == Own::None {
+            // Nothing was said after that.
+            self.tell_refused(reply);
+            return Ok(());
+        }
+        let result = if self.provider == Provider::Codex {
+            self.codex_turn(None, reply)
+        } else {
+            self.own = Own::None;
+            self.mail.listen();
+            self.claude_lines(reply)
+        };
+        self.pipe.behind();
+        result
     }
     /// A line of Claude Code that nobody waits for. False when the next turn has to see it.
     fn aside(&mut self, v: &Value<'_>) -> bool {
@@ -1007,10 +1053,14 @@ impl Backend {
     pub fn idle(&mut self, r: &mut Roster) -> bool {
         use mpsc::TryRecvError;
         let mut changed = false;
+        self.chores.comes();
+        if self.lonely() {
+            self.unheard()
+        }
         let begun = Instant::now();
         let mut wait = Duration::ZERO;
         while begun.elapsed() < DRAIN {
-            if self.own == Own::Waits {
+            if self.speaks() {
                 break;
             }
             let next = if self.hears() {
@@ -1038,15 +1088,19 @@ impl Backend {
             };
             if self.provider == Provider::Codex {
                 self.turns.see(&v);
+                self.goal.see(&v, id);
                 self.commands.see(&v, None);
                 self.chores.codex(&v);
-                changed |= r.interrupted(&v);
+                changed |= self.helpers.codex(id, &v, r);
             }
-            let mut keep = false;
+            let (mut keep, mut asks) = (false, false);
             match self.provider {
                 Provider::Claude if self.chores.claude(&v) => (),
                 Provider::Claude if v["type"].text() == "control_request" => {
-                    let _ = claude_ask::control(&mut self.pipe, &v, None);
+                    asks = self.may_ask(&v, r);
+                    if !asks {
+                        self.turn_down(&v)
+                    }
                 }
                 Provider::Claude
                     if v["type"].text() == "system"
@@ -1058,6 +1112,7 @@ impl Backend {
                     r.claude(&v);
                     changed = true
                 }
+                Provider::Claude if self.rights.concerns(&v) => self.ruled.push(line.clone()),
                 // Sub-agents in the background can still change the task list.
                 Provider::Claude => {
                     if [id, ""].contains(&v["session_id"].text()) {
@@ -1074,66 +1129,74 @@ impl Backend {
                     }
                     keep = !aside
                 }
-                // The quota, and replies that came late.
                 Provider::Codex
-                    if self.heeded
+                    if codex_own::turn(&v, id).is_some_and(|turn| !self.turns.late(turn)) =>
+                {
+                    keep = self.own.codex(&v, self.heeded)
+                }
+                // The quota, what the user should know, and replies that came late. While
+                // nobody hears, a line that is kept would come back at once and for ever.
+                Provider::Codex
+                    if self.hears()
                         && (v["method"].text().starts_with("account/")
+                            || beside::about(&v)
                             || v["id"].exists() && !v["method"].exists()) =>
                 {
                     keep = true
                 }
                 Provider::Codex if v["id"].exists() && v["method"].exists() => {
-                    let _ = codex_ask::control(&mut self.pipe, &v, None, None);
-                }
-                Provider::Codex if v["method"].text() == "thread/tokenUsage/updated" => {
-                    changed |= r.codex_usage(id, &v["params"]);
-                }
-                Provider::Codex
-                    if matches!(v["method"].text(), "item/started" | "item/completed") =>
-                {
-                    let p = &v["params"];
-                    let i = &p["item"];
-                    if r.contains(i["agentThreadId"].text())
-                        || i["receiverThreadIds"]
-                            .items()
-                            .iter()
-                            .any(|k| r.contains(k.text()))
-                    {
-                        r.codex(id, p);
-                        changed = true
+                    asks = self.may_ask(&v, r);
+                    if !asks {
+                        self.turn_down(&v)
                     }
                 }
                 _ => (),
             }
-            if keep {
+            if asks {
+                self.waits(line)
+            } else if keep {
                 self.pipe.keep(line)
             }
         }
         changed
     }
-    /// `input` is the message in the blocks of the App Server.
-    fn codex_turn(&mut self, input: &str, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
-        let cwd = self.cwd.clone();
-        let mut steps = codex_steps::Steps::new(&cwd);
-        let result = self.codex_lines(input, &mut steps, reply);
-        // Finished, stopped or broken off: what was printed before still counts.
-        for tool in steps.due(true) {
-            reply.event(Event::Tool(tool))
-        }
-        result
-    }
-    fn codex_lines(
+    /// `input` is the message in the blocks of the App Server. Without one this reads a turn
+    /// that Codex has begun by itself.
+    fn codex_turn(
         &mut self,
+        input: Option<&str>,
+        reply: &mut (dyn Sink + '_),
+    ) -> Result<(), String> {
+        self.own = Own::None;
+        let cwd = self.cwd.clone();
+        let mut answer = codex_answer::Answer::default();
+        let mut direction = codex_steer::Direction::default();
+        loop {
+            self.stead.over(self.model.as_deref(), reply.state());
+            let mut steps = codex_steps::Steps::new(&cwd);
+            let late = direction.late();
+            let input = late.as_deref().or(input);
+            let result = self.codex_lines(input, &mut steps, &mut answer, &mut direction, reply);
+            // Finished, stopped or broken off: what was printed before still counts.
+            for tool in steps.due(true) {
+                reply.event(Event::Tool(tool))
+            }
+            if result.is_err() || !direction.goes_on(reply) {
+                direction.back(reply);
+                return result;
+            }
+            reply.state().progress.phase = "Yanıt bekleniyor".into();
+        }
+    }
+    fn codex_begin(
+        &mut self,
+        id: &str,
         input: &str,
-        steps: &mut codex_steps::Steps<'_>,
         reply: &mut (dyn Sink + '_),
     ) -> Result<(), String> {
         self.turn += 1;
-        let id = &*self.id.clone().ok_or("Codex kimliği eksik.")?;
         if self.turn == 4 {
-            self.pipe.send(
-                r#"{"method":"account/rateLimits/read","id":"huddlemux-limits","params":{}}"#,
-            )?;
+            self.ask_limits()?
         }
         let mut opt = self
             .effort
@@ -1156,17 +1219,30 @@ impl Backend {
             r#"{{"method":"turn/start","id":{},"params":{{"threadId":{}{opt},"input":{input}}}}}"#,
             self.turn,
             quote(id)
-        ))?;
+        ))
+    }
+    fn codex_lines(
+        &mut self,
+        input: Option<&str>,
+        steps: &mut codex_steps::Steps<'_>,
+        answer: &mut codex_answer::Answer,
+        direction: &mut codex_steer::Direction,
+        reply: &mut (dyn Sink + '_),
+    ) -> Result<(), String> {
+        let id = &*self.id.clone().ok_or("Codex kimliği eksik.")?;
+        if let Some(input) = input {
+            self.codex_begin(id, input, reply)?
+        }
         let mut turn = String::new();
-        let mut patches = HashMap::new();
+        let mut patches = codex_work::Patches::new();
         let mut commands = std::collections::HashSet::new();
         let mut decisions = std::collections::HashSet::new();
         let mut commentary = String::new();
         let mut remarked = false;
-        let mut streamed = false;
-        let mut pieces = Pieces::default();
-        let mut direction = Direction::default();
         let mut draft = codex_plan::Draft::default();
+        // What the turn before this one has changed, when a message came too late for that.
+        let earlier = self.reported_diff.len();
+        self.tell_refused(reply);
         loop {
             let result = self.pipe.read_poll(Some(reply), None, |pipe, sink| {
                 for tool in steps.due(false) {
@@ -1183,65 +1259,56 @@ impl Backend {
                 continue;
             };
             self.turns.see(&v);
+            // A message can go into a step for a goal that runs already. What that says before
+            // Codex names it counts as well. It is not `turn` yet: it can still end without it.
+            let here = match &*turn {
+                "" => self.turns.runs_in(id),
+                turn => turn,
+            };
+            self.goal.see(&v, id);
             if self.chores.codex(&v) {
                 reply.event(Event::Chores(self.chores.rows().to_vec()))
             }
             self.commands.see(&v, Some(&mut *reply));
-            if reply.state().progress.agents.interrupted(&v) {
+            if reply.state().progress.agents.codex_turn(id, &v) {
                 reply.agents()
             }
-            if let Some(status) = direction.acknowledge(&v, &turn) {
-                reply.steering(status);
+            if direction.settle(&v, &turn, reply) {
                 continue;
             }
-            if v["id"].text() == "huddlemux-limits"
-                || v["method"].text() == "account/rateLimits/updated"
-            {
-                let limits = if v["result"].exists() {
-                    &v["result"]
-                } else {
-                    &v["params"]
-                };
-                let mut cards = crate::allowance::codex(limits, crate::time::now());
-                for c in &mut cards {
-                    c.account = c.account.or(self.pipe.account)
-                }
-                if v["error"].exists() {
-                    continue;
-                }
-                let full = v["id"].text() == "huddlemux-limits"
-                    && (!cards.is_empty() || empty_limits(limits));
-                reply.limits(cards, full);
-                if let Some(mut q) = Quota::live(&limits["rateLimitsByLimitId"]["codex"])
-                    .or_else(|| Quota::live(&limits["rateLimits"]))
-                {
-                    q.account = q.account.or(self.pipe.account);
-                    reply.state().quota = Some(q);
-                    reply.refresh();
-                }
+            if self.limits(&v, reply) || self.pipe.warned(&v, reply) {
                 continue;
             }
             if v["id"].exists() {
                 if v["method"].exists() {
                     let p = &v["params"];
-                    let active = codex_ask::ours(&v, id, &turn, &commands)
-                        && decisions.len() < 2048
-                        && decisions.insert(v["id"].encode());
-                    let diff = patches.get(p["itemId"].text()).map(String::as_str);
+                    let theirs = reply.state().progress.agents.contains(p["threadId"].text());
+                    let asks = codex_ask::ours(&v, id, here, &commands)
+                        || theirs && self.helpers.crew.asks(&v);
+                    let active =
+                        asks && decisions.len() < 2048 && decisions.insert(v["id"].encode());
+                    let diff = if theirs {
+                        self.helpers.crew.patch(p)
+                    } else {
+                        patches.get(p["itemId"].text()).map(String::as_str)
+                    };
                     let active = active.then_some(&mut *reply);
                     let refused = codex_ask::control(&mut self.pipe, &v, active, diff)?;
                     // A request of an MCP server can come without a turn.
-                    let ours = !turn.is_empty()
-                        && p["threadId"].text() == id
-                        && (p["turnId"].text() == turn || !p["turnId"].exists());
-                    if ours && let Some(tool) = refused.and_then(|why| steps.refused(&v, why)) {
+                    let ours = !here.is_empty()
+                        && (theirs
+                            || p["threadId"].text() == id
+                                && (p["turnId"].text() == here || !p["turnId"].exists()));
+                    let told = refused.filter(|_| ours).and_then(|why| {
+                        let step = steps.refused(&v, why);
+                        step.or_else(|| codex_work::refused(&v, why).filter(|_| theirs))
+                    });
+                    if let Some(tool) = told {
                         reply.event(Event::Tool(tool))
                     }
                 } else if v["id"].number::<u32>() == Some(self.turn) {
                     if v["error"].exists() {
-                        let failure = Failure::provider(&v["error"]);
-                        let unclear = failure.kind == Kind::Unknown;
-                        reply.event(Event::Failure(failure));
+                        let unclear = self.codex_failed(&v["error"], reply) == Kind::Unknown;
                         if let Some(mode) = self.modes.picked().filter(|_| unclear) {
                             reply.event(Event::Notice(codex_mode::refused(mode)))
                         }
@@ -1252,25 +1319,23 @@ impl Backend {
                     }
                     turn = v["result"]["turn"]["id"].text().into();
                     self.turns.named(&turn);
-                    reply.event(Event::Mark(fork::Fork::new(id, Some(&turn))));
                     self.modes.accepted();
-                    if self.pipe.offers.steer && !turn.is_empty() {
-                        reply.steering(Steering::Ready)
-                    }
+                    direction.begun(reply);
+                    self.codex_named(id, &turn, reply)
                 }
                 continue;
             }
             let p = &v["params"];
             // One that an earlier turn has begun can end in this one.
-            let crew = &reply.state().progress.agents;
+            let all = &reply.state().progress.agents;
             let known = [&p["threadId"], &p["item"]["agentThreadId"]];
-            let known = known.iter().any(|thread| crew.contains(thread.text()));
+            let known = known.iter().any(|thread| all.contains(thread.text()));
             if matches!(v["method"].text(), "item/started" | "item/completed")
                 && matches!(
                     p["item"]["type"].text(),
                     "collabAgentToolCall" | "subAgentActivity"
                 )
-                && ((p["threadId"].text() == id && !turn.is_empty() && p["turnId"].text() == turn)
+                && ((p["threadId"].text() == id && !here.is_empty() && p["turnId"].text() == here)
                     || known)
             {
                 reply.state().progress.agents.codex(id, p);
@@ -1278,6 +1343,9 @@ impl Backend {
                 continue;
             }
             if p["threadId"].text() != id {
+                if reply.state().progress.agents.contains(p["threadId"].text()) {
+                    self.helpers.crew.see(v["method"].text(), p)
+                }
                 if v["method"].text() == "thread/tokenUsage/updated"
                     && reply.state().progress.agents.codex_usage(id, p)
                 {
@@ -1293,7 +1361,7 @@ impl Backend {
                 method @ ("item/started" | "item/completed") => {
                     let (item, done) = (&p["item"], method == "item/completed");
                     if let Some(tool) = steps.item(done, item) {
-                        if tool.kind == "commandExecution" && other == turn && !turn.is_empty() {
+                        if tool.kind == "commandExecution" && other == here && !here.is_empty() {
                             if done {
                                 commands.remove(&tool.id);
                             } else if commands.len() < 256 {
@@ -1312,8 +1380,13 @@ impl Backend {
                     "step",
                 )));
             }
-            // Only the explicitly public commentary phase belongs in progress.
             let method = v["method"].text();
+            if method == "item/completed"
+                && let Some(list) = questions::standing(&p["item"])
+            {
+                reply.event(Event::Standing(list))
+            }
+            // Only the explicitly public commentary phase belongs in progress.
             if matches!(method, "item/started" | "item/completed")
                 && p["item"]["type"].text() == "agentMessage"
                 && (p["item"]["phase"].text() == "commentary"
@@ -1354,55 +1427,38 @@ impl Backend {
             reply.refresh();
             match v["method"].text() {
                 "item/started" | "item/fileChange/patchUpdated"
-                    if !turn.is_empty() && other == turn =>
+                    if !here.is_empty() && other == here =>
                 {
-                    let (key, changes) = if p["item"]["type"].text() == "fileChange" {
-                        (p["item"]["id"].text(), &p["item"]["changes"])
-                    } else {
-                        (p["itemId"].text(), &p["changes"])
-                    };
-                    if !key.is_empty() {
-                        patches.remove(key);
-                        if !changes.items().is_empty()
-                            && patches.len() < 64
-                            && changes.items().iter().all(|c| {
-                                !c["path"].text().is_empty() && !c["diff"].text().is_empty()
-                            })
-                        {
-                            let diff = changes.encode();
-                            if diff.len() <= 8192 {
-                                patches.insert(key.to_owned(), diff);
-                            }
-                        }
-                    }
+                    codex_work::keep(&mut patches, p)
                 }
                 "item/completed" if p["item"]["type"].text() == "fileChange" => {
                     patches.remove(p["item"]["id"].text());
                 }
+                "error" if p["willRetry"].yes() => answer.broke(),
                 "item/agentMessage/delta" => {
-                    let s = p["delta"].text();
-                    if !s.is_empty() {
-                        reply.push(&pieces.next(s));
-                        streamed = true
-                    }
+                    answer.delta(p["itemId"].text(), p["delta"].text(), reply)
                 }
                 "item/completed" if p["item"]["type"].text() == "agentMessage" => {
-                    if !streamed {
-                        reply.push(&pieces.next(p["item"]["text"].text()));
-                    }
-                    reply.push(&pieces.next("\n"));
-                    pieces.split();
-                    streamed = false;
+                    answer.done(p["item"]["id"].text(), p["item"]["text"].text(), reply)
                 }
-                "turn/diff/updated" if !turn.is_empty() && other == turn => {
-                    self.reported_diff.clear();
+                "turn/diff/updated" if !here.is_empty() && other == here => {
+                    self.reported_diff.truncate(earlier);
                     let diff = p["diff"].text();
-                    if diff.len() <= 90 * 1024 {
+                    if earlier + diff.len() <= 90 * 1024 {
                         self.reported_diff.push_str(diff)
                     }
                 }
                 "thread/settings/updated" => self.modes.report(&p["threadSettings"], reply),
-                "turn/started" => self.modes.begun(reply),
+                "turn/started" => {
+                    if input.is_none() && turn.is_empty() {
+                        turn = p["turn"]["id"].text().into();
+                        self.codex_named(id, &turn, reply)
+                    }
+                    self.modes.begun(reply)
+                }
+                "model/rerouted" if !p["toModel"].text().is_empty() => {
+                    self.stead.put(p["toModel"].text(), reply)
+                }
                 "thread/compacted" => {
                     reply.state().invalidate();
                     reply.refresh();
@@ -1411,15 +1467,16 @@ impl Backend {
                     reply.state().invalidate();
                     reply.refresh();
                 }
-                "thread/tokenUsage/updated" if !turn.is_empty() && other == turn => {
+                "thread/tokenUsage/updated" if !here.is_empty() && other == here => {
                     reply.state().codex_usage(&p["tokenUsage"]);
                     reply.refresh();
                 }
                 "turn/completed" if !turn.is_empty() && p["turn"]["id"].text() == turn => {
                     if p["turn"]["status"].text() == "completed" {
+                        direction.wait(&mut self.pipe, &turn, reply);
                         return Ok(());
                     }
-                    reply.event(Event::Failure(Failure::provider(&p["turn"]["error"])));
+                    self.codex_failed(&p["turn"]["error"], reply);
                     return Err(format!(
                         "Codex turu tamamlanmadı. {}",
                         clean(p["turn"]["error"]["message"].text())
@@ -1427,6 +1484,13 @@ impl Backend {
                 }
                 _ => {}
             }
+        }
+    }
+    /// Now a message can go into the turn, and a copy of the chat can end with it.
+    fn codex_named(&self, id: &str, turn: &str, reply: &mut (dyn Sink + '_)) {
+        reply.event(Event::Mark(fork::Fork::new(id, Some(turn))));
+        if self.pipe.offers.steer && !turn.is_empty() {
+            reply.steering(Steering::Ready)
         }
     }
 
@@ -1447,12 +1511,15 @@ impl Backend {
         self.claude_lines(reply)
     }
     fn claude_lines(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
-        let mut streamed = false;
-        let mut pieces = Pieces::default();
+        let mut words = claude_text::Words::default();
         let mut edits = edits::Edits::default();
         let mut steps = claude_steps::Steps::default();
         let mut refused = false;
+        let mut summary = claude_compact::Summary::default();
+        // The error that Claude Code named last.
+        let mut named = String::new();
         self.plan.begin();
+        self.tell_refused(reply);
         loop {
             // Nobody watches a task in the background.
             let limit = self.background.then_some(600);
@@ -1487,6 +1554,10 @@ impl Backend {
             }
             if self.mail.see(&v, reply) {
                 self.rights.begun(reply)?
+            }
+            let came = self.chores.comes();
+            if self.chores.plans(&v) || came {
+                reply.event(Event::Chores(self.chores.rows().to_vec()))
             }
             if self.chores.claude(&v) {
                 reply.event(Event::Chores(self.chores.rows().to_vec()));
@@ -1598,20 +1669,21 @@ impl Backend {
                             reply.event(Event::Session(source.into()))
                         }
                     }
+                    self.pipe.missing(&v, reply);
                     self.claude_named(reply)?;
                     self.rights.opened(&v, self.mail.ours(), reply)?
                 }
-                "system" if v["subtype"].text() == "status" => self.rights.report(&v, reply),
+                "system" if v["subtype"].text() == "status" => {
+                    self.rights.report(&v, reply);
+                    summary.see(&v, reply)
+                }
                 // The first list can be partial while extensions still load.
                 "system" if v["subtype"].text() == "commands_changed" => {
-                    reply.event(Event::Commands(CommandInfo::list(&v["commands"])))
+                    reply.event(Event::Commands(claude_clear::without(&v["commands"])))
                 }
-                "system" if v["subtype"].text() == "compact_boundary" => {
-                    reply.event(Event::Mark(None));
-                    reply.state().invalidate();
-                    reply.refresh();
-                }
+                "system" if v["subtype"].text() == "compact_boundary" => summary.see(&v, reply),
                 "assistant" => {
+                    words.whole(&v, reply);
                     let said = v["message"]["content"].items().iter();
                     if said
                         .into_iter()
@@ -1622,6 +1694,10 @@ impl Backend {
                             .and_then(|id| fork::Fork::new(id, Some(v["uuid"].text())))
                     {
                         reply.event(Event::Mark(Some(at)))
+                    }
+                    named = v["error"].text().into();
+                    if !claude_full::written(&v["message"]) {
+                        continue;
                     }
                     let h = reply.state();
                     let model = clean(v["message"]["model"].text());
@@ -1639,21 +1715,13 @@ impl Backend {
                     reply.refresh();
                 }
                 "stream_event" if !v["parent_tool_use_id"].exists() => {
-                    if v["event"]["content_block"]["type"].text() == "text" {
-                        pieces.split()
+                    if v["event"]["delta"]["type"].text() == "text_delta" {
+                        reply.state().progress.phase = "Yanıt yazılıyor".into()
                     }
-                    let delta = &v["event"]["delta"];
-                    if delta["type"].text() == "text_delta" {
-                        reply.state().progress.phase = "Yanıt yazılıyor".into();
-                        reply.push(&pieces.next(delta["text"].text()));
-                        streamed = true
-                    }
+                    words.event(&v["event"], reply)
                 }
                 "result" if self.mail.superseded(&v) => continue,
-                "result" if self.mail.other(&v) => {
-                    streamed = false;
-                    pieces.split()
-                }
+                "result" if self.mail.other(&v) => words.next(),
                 "result" => {
                     let id = v["session_id"].text();
                     // Some versions break off what they say for a direction.
@@ -1664,7 +1732,7 @@ impl Backend {
                         self.id = Some(id.into())
                     }
                     if failed && !(cut && self.mail.unread()) {
-                        let failure = claude_full::judge(&v, refused);
+                        let failure = claude_full::judge(&v, &named, refused);
                         let unbegun = self.id.is_none() && failure.kind == Kind::Unknown;
                         reply.event(Event::Failure(failure));
                         let what = if unbegun {
@@ -1674,9 +1742,7 @@ impl Backend {
                         };
                         return Err(format!("{what} {}", reason(&v)));
                     }
-                    if !streamed {
-                        reply.push(&pieces.next(v["result"].text()))
-                    }
+                    words.end(summary.answer(v["result"].text()), reply);
                     let h = reply.state();
                     if let Some(t) = Tokens::read(&v["usage"], Provider::Claude) {
                         h.stats.record(&h.model, t);
@@ -1705,9 +1771,7 @@ impl Backend {
                     if self.mail.done() {
                         return Ok(());
                     }
-                    reply.state().progress.phase = "Yanıt bekleniyor".into();
-                    streamed = false;
-                    pieces.split()
+                    reply.state().progress.phase = "Yanıt bekleniyor".into()
                 }
                 _ => {}
             }

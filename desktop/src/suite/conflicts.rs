@@ -457,11 +457,11 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("branch", c.fg, 18.),
-                title: "Dosya çakışmaları".into(),
+                title: super::DialogKind::Conflicts.title().into(),
                 body,
                 bar: row![
                     super::back_to_hub(),
-                    press("Deney alanı", Look::Outline, Some(msg(Action::Sandbox))),
+                    press("Deneme kopyası", Look::Outline, Some(msg(Action::Sandbox))),
                     press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
                 ],
                 width: 640.,

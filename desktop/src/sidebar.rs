@@ -563,6 +563,8 @@ impl App {
             Some(crate::suite::Act::Open(crate::suite::DialogKind::Hub).into()),
             c,
         );
+        // The search window still finds them.
+        let tools = (!self.prefs.simple).then_some(tools);
         let below = column![self.ssh_dock(c), line(c), tools, foot];
         let clear = Padding::ZERO.right(SCROLL_LANE);
         container(column![above.padding(clear), list, below.padding(clear)])
@@ -1012,10 +1014,6 @@ impl App {
         }
         items = items.push(line(c));
         let home = self.home_of(&chat.cwd);
-        if self.prefs.scope.as_deref() != Some(home) {
-            let msg = Msg::Only(Some(home.to_owned()));
-            items = items.push(entry("list", "Yalnızca bu projeyi göster", msg, false, c))
-        }
         let dir = chat.cwd.display().to_string();
         items = items
             .push(entry(

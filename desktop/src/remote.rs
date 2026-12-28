@@ -135,7 +135,7 @@ impl Remote {
                 ADDRESS,
                 "Adresi paylaşan bilgisayarda yazdığı gibi gir, https:// ile başlar ve bir port ile biter.",
             ),
-            Ok(_) => (CODE, "Paylaşım kodu 24 haneli olmalı."),
+            Ok(_) => (CODE, "Paylaşım kodu 6 haneli olmalı."),
         };
         self.flaw = Some(field);
         self.error = words.into();

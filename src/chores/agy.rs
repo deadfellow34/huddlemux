@@ -27,7 +27,7 @@ struct Call {
     lasts: bool,
 }
 /// The words of the program itself. Everything behind them may be the output of a command.
-fn begun(content: &str) -> Option<(&str, &str)> {
+pub(crate) fn begun(content: &str) -> Option<(&str, &str)> {
     let first = content.lines().next()?;
     let rest = match first.starts_with("Created At: ") {
         true => content[first.len()..].trim_start(),
@@ -39,7 +39,7 @@ fn begun(content: &str) -> Option<(&str, &str)> {
     Some((id, command.split(LOGS).next().unwrap_or_default()))
 }
 /// Who sends a message to the assistant, and what it says.
-fn message(content: &str) -> Option<(&str, &str)> {
+pub(crate) fn message(content: &str) -> Option<(&str, &str)> {
     let (_, mail) = content.split_once("[Message] ")?;
     let (head, said) = mail.split_once(" content=")?;
     let sender = head
@@ -139,6 +139,10 @@ impl Chores {
     /// The assistant does nothing but wait for a command.
     pub(crate) fn waits(&self) -> bool {
         self.asked.rests && self.awaited()
+    }
+    /// It got another message and has something to say again.
+    pub(crate) fn told(&mut self) {
+        self.asked.rests = false
     }
     /// The turn is over, and with it all that it waited for. True when the list is another
     /// one.

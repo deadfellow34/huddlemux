@@ -9,6 +9,7 @@ pub mod continuity;
 pub mod ghost;
 pub mod guide;
 pub mod history;
+pub(crate) mod hub;
 pub mod inbox;
 pub mod intel_ui;
 pub mod launcher;
@@ -26,31 +27,26 @@ use crate::{
     app::{App, Msg, Tab, blocking},
     dialog::Dialog,
     extra::{self, Card},
-    kit::{Look, badge, field, press, press_small, searching},
-    theme::{Ink, surface, weight},
+    kit::{Look, field, press, press_small, searching},
+    theme::Ink,
     toast::Toast,
     view::{El, glyph, small},
 };
 use huddlemux_core::{
-    checkpoint::Checkpoint,
+    checkpoint::{Checkpoint, Coming},
     github::Overview as GithubOverview,
     mcp_manage::Inventory as McpInventory,
     notify_hook::NotifyHook,
-    ops::{CiRun, DiffHunk, FsEntry, PrComment, ServiceItem},
+    ops::{CiRun, DiffHunk, FsEntry, PrComment, Services},
     profile::{DecisionLog, ProjectProfile},
     sysinfo::HostHealth,
     tunnel::Tunnel,
 };
-use iced::{
-    Alignment::Center,
-    Length::Fill,
-    Task,
-    font::Weight,
-    widget::{Column, column, container, row},
-};
+use iced::Task;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -64,6 +60,8 @@ macro_rules! tool_kinds {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum DialogKind { $($name,)* }
         impl DialogKind {
+            #[cfg(test)]
+            pub const ALL: &[Self] = &[$(Self::$name,)*];
             pub fn key(self) -> &'static str {
                 match self { $(Self::$name => stringify!($name),)* }
             }
@@ -296,7 +294,7 @@ pub enum Act {
     CiLogLoaded(Result<String, String>),
     CiFixInChat,
     PrCommentsLoad(u64),
-    PrCommentsLoaded(Result<Vec<PrComment>, String>),
+    PrCommentsLoaded(u64, Result<Vec<PrComment>, String>),
     PrCommentFix(usize),
     // #5 Split-Pane
     SplitMode(u8),
@@ -420,7 +418,7 @@ pub enum Act {
     FleetDone(Result<String, String>),
     // #12 Services / Docker
     ServicesRefresh,
-    ServicesLoaded(Result<Vec<ServiceItem>, String>),
+    ServicesLoaded(Result<Services, String>),
     ServiceOp(String, String),
     ServiceLogs(String),
     ServiceLogLoaded(Result<String, String>),
@@ -680,11 +678,14 @@ impl App {
         }
         req["project"] = json!(link.root);
         let pipe = link.pipe.clone();
+        // A message may follow at once, and the snapshot is of the files before it.
+        let ahead = (req["action"] == "capture").then(|| pipe.clone().ahead(req.clone()));
         blocking(
             move || {
                 // What was not run holds the sender of a request that nobody stops.
                 let _local = local_fn;
-                let (_, v) = pipe.checked(req, &stop)?;
+                let ahead = ahead.unwrap_or_else(move || pipe.ahead(req));
+                let (_, v) = ahead.collect(&stop)?;
                 decode_ssh(v)
             },
             done,
@@ -718,12 +719,11 @@ impl App {
             Act::Inbox(event) => self.inbox_act(event),
             Act::History(event) => self.history_act(event),
             Act::Launcher(change) => {
-                let reset = matches!(change, launcher::Change::Category(_));
                 let key = self.profile_key();
                 if let Err(e) = self.extra.suite.launcher.apply(&key, change) {
                     return self.toast(Toast::error(e));
                 }
-                if reset { self.hub_top() } else { Task::none() }
+                Task::none()
             }
             Act::FilterTools(filter) => {
                 self.extra.suite.hub_filter = filter;
@@ -734,17 +734,6 @@ impl App {
                     self.extra.suite.pro.secret_findings.clear();
                 }
                 self.prime_tools();
-                if !matches!(kind, DialogKind::Hub) {
-                    let key = self.profile_key();
-                    if let Err(why) = self
-                        .extra
-                        .suite
-                        .launcher
-                        .apply(&key, launcher::Change::Recent(kind))
-                    {
-                        self.tab().error = why;
-                    }
-                }
                 self.close_popup();
                 let project = self.automation_project(self.current());
                 self.extra.suite.pro.opens_in(project);
@@ -848,7 +837,7 @@ impl App {
             | Act::CiLogLoaded(_)
             | Act::CiFixInChat
             | Act::PrCommentsLoad(_)
-            | Act::PrCommentsLoaded(_)
+            | Act::PrCommentsLoaded(..)
             | Act::GithubFor(..)
             | Act::PrCommentFix(_) => self.github_act(act),
             Act::SplitMode(_) | Act::SplitPick(..) | Act::SplitSend(_) | Act::SplitDraft(..) => {
@@ -960,507 +949,6 @@ impl App {
         }
     }
 
-    /// The palette and Settings share one catalogue. Search always spans every
-    /// category, including hidden entries. Clearing it restores the browsing view.
-    pub(crate) fn suite_hub(&self, c: Ink) -> Column<'_, Msg> {
-        let room = crate::preferences::body_width(iced::Size::new(self.width, self.height));
-        let (tools, list) = self.hub_parts(c, room);
-        column![tools, list.spacing(14)]
-    }
-    fn hub_top(&self) -> Task<Msg> {
-        if matches!(self.extra.card, Some(Card::Suite(DialogKind::Hub))) {
-            iced::widget::operation::snap_to(
-                crate::dialog::BODY,
-                iced::widget::scrollable::RelativeOffset::START,
-            )
-        } else {
-            Task::none()
-        }
-    }
-    fn hub_parts(&self, c: Ink, room: f32) -> (El<'_>, Column<'_, Msg>) {
-        use crate::kit::{heading, sheet, tip};
-        use iced::widget::{button, tooltip};
-        use launcher::{Category, Change};
-
-        let filter = &self.extra.suite.hub_filter;
-        let query = crate::seek::Query::new(filter);
-        let searching_tools = !filter.trim().is_empty();
-        let choices = self.launch_choices();
-        let launcher = &self.extra.suite.launcher;
-        let manage = launcher.manage;
-        // Reserve space for the longer shortcuts and for the extra Hide button in edit mode.
-        let separate_shortcut = room >= if manage { 700. } else { 620. };
-        let stack_actions = room < if manage { 556. } else { 426. };
-        let promote = !searching_tools && !manage && launcher.category == Category::All;
-        let mut favorites = Vec::new();
-        let mut recent = Vec::new();
-        let mut matches = Vec::new();
-
-        struct Tool(&'static str, &'static str, &'static str, DialogKind);
-        let mut render = |&Tool(icon, title, note, kind): &Tool| {
-            let key = kind.key();
-            let favorite = choices.favorites.iter().position(|s| s == key);
-            let hidden = choices.hidden.iter().any(|s| s == key);
-            if hidden && !manage && !searching_tools {
-                return None;
-            }
-            if searching_tools {
-                let labels = crate::seek::plain(&format!(
-                    "{title} {note} {} {}",
-                    crate::lang::say(title),
-                    crate::lang::say(note)
-                ));
-                query.score(&[(&labels, 1.)])?;
-                matches.push(kind);
-            }
-            let uses_agent = matches!(
-                kind,
-                DialogKind::Pipeline
-                    | DialogKind::Ghost
-                    | DialogKind::Sprint
-                    | DialogKind::Verify
-                    | DialogKind::Github
-                    | DialogKind::Split
-            );
-            let tone = if favorite.is_some() { c.gold } else { c.mint };
-            let sign = container(glyph(icon, tone, 16.))
-                .center(30)
-                .style(move |_| surface(tone.scale_alpha(0.09), iced::Color::TRANSPARENT, 8.));
-            let name = crate::lang::text(title)
-                .size(14)
-                .color(if hidden { c.muted } else { c.fg })
-                .font(weight(Weight::Semibold));
-            let labels = row![
-                name,
-                uses_agent.then(|| badge("Ajan çağrısı", c.gold)),
-                (hidden && !manage).then(|| badge("Gizli", c.muted)),
-            ]
-            .spacing(6)
-            .align_y(Center)
-            .wrap();
-            // The translation key contains the command. Separate it only after translating.
-            let translated = crate::lang::say(note);
-            let (summary, shortcut) = translated
-                .strip_suffix(')')
-                .and_then(|s| s.rsplit_once(" ("))
-                .filter(|(_, cmd)| separate_shortcut && cmd.starts_with('/'))
-                .map_or((translated.as_ref(), None), |(summary, cmd)| {
-                    let command = crate::lang::own(cmd.to_owned())
-                        .font(crate::theme::mono())
-                        .size(12)
-                        .color(c.muted);
-                    let cap = container(command)
-                        .padding([3, 7])
-                        .style(move |_| surface(c.sunken, c.edge, 6.));
-                    (summary, Some(cap))
-                });
-            let note =
-                crate::view::small_style(crate::lang::own(summary.to_owned())).color(c.muted);
-            let words = column![labels, note].spacing(3).width(Fill);
-            // The Open button is the keyboard target for the whole description.
-            let description = button(row![sign, words, shortcut].spacing(10).align_y(Center))
-                .width(Fill)
-                .padding([6, 7])
-                .style(|theme, status| crate::theme::control(theme, status, false))
-                .on_press(Act::Open(kind).into());
-            let pin: Msg = Act::Launcher(Change::Favorite(kind)).into();
-            let mark = favorite.map_or_else(|| "☆".to_owned(), |n| format!("★ {}", n + 1));
-            let star = button(
-                crate::lang::own(mark)
-                    .size(16)
-                    .color(if favorite.is_some() { c.gold } else { c.muted }),
-            )
-            .padding([6, 10])
-            .style(move |theme, status| crate::theme::control(theme, status, favorite.is_some()))
-            .on_press(pin.clone());
-            let star = tip(
-                crate::layer::focusable(star.into(), pin),
-                if favorite.is_some() {
-                    "Sabitlemeyi kaldır"
-                } else {
-                    "Sabitle"
-                },
-                tooltip::Position::Top,
-            );
-            let actions = row![
-                manage.then(|| press(
-                    if hidden { "Göster" } else { "Gizle" },
-                    Look::Outline,
-                    Some(Act::Launcher(Change::Hide(kind)).into())
-                )),
-                star,
-                press("Aç", Look::Outline, Some(Act::Open(kind).into()))
-            ]
-            .spacing(4)
-            .align_y(Center);
-            let card: El<'_> = if stack_actions {
-                column![description, container(actions).align_right(Fill)]
-                    .spacing(3)
-                    .into()
-            } else {
-                row![description, actions].spacing(6).align_y(Center).into()
-            };
-            if promote {
-                if let Some(n) = favorite {
-                    favorites.push((n, card));
-                    return None;
-                }
-                if let Some(n) = choices.recent.iter().position(|s| s == key) {
-                    recent.push((n, card));
-                    return None;
-                }
-            }
-            Some(card)
-        };
-        fn section<'a>(head: &'static str, rows: Vec<El<'a>>, c: Ink) -> Option<El<'a>> {
-            (!rows.is_empty()).then(|| {
-                column![
-                    row![heading(head, c), small(rows.len().to_string(), c.muted)]
-                        .spacing(8)
-                        .align_y(Center),
-                    sheet(rows, iced::Padding::from([5, 8]), c),
-                ]
-                .spacing(7)
-                .into()
-            })
-        }
-        let mut group = |category, head, tools: &[Tool]| {
-            if !searching_tools
-                && launcher.category != Category::All
-                && launcher.category != category
-            {
-                return None;
-            }
-            section(head, tools.iter().filter_map(&mut render).collect(), c)
-        };
-        let auto = group(
-            Category::Automation,
-            "Otomasyon & Çoklu Ajan",
-            &[
-                Tool(
-                    "info",
-                    guide::TITLE,
-                    "Başlangıç, düzenler, SSH, kurtarma ve yenilikler (/guide)",
-                    DialogKind::Guide,
-                ),
-                Tool(
-                    "bell",
-                    "Gelen kutusu",
-                    "İzinler, hatalar ve çalışan görevler (/inbox)",
-                    DialogKind::Inbox,
-                ),
-                Tool(
-                    "branch",
-                    "Ghost Workspace",
-                    "İki ayrı Git çalışma alanında karşılaştır (/ghost)",
-                    DialogKind::Ghost,
-                ),
-                Tool(
-                    "clock",
-                    "Proje zaman çizelgesi",
-                    "Son olaylar, testler ve ajan sonuçları (/timeline)",
-                    DialogKind::Timeline,
-                ),
-                Tool(
-                    "clock",
-                    "Zaman Makinesi",
-                    "Geçmişi yönet veya ayrı klasöre çıkar (/historypoints)",
-                    DialogKind::History,
-                ),
-                Tool(
-                    "swap",
-                    "Orkestratör zinciri & Ajan Konseyi",
-                    "Sabit şablonlar, özel zincir tasarımcısı ve 3’lü hakem konseyi (/pipeline)",
-                    DialogKind::Pipeline,
-                ),
-                Tool(
-                    "check",
-                    "Otomatik doğrulama döngüsü",
-                    "Yanıt bitince test/derleme çalıştırıp hatayı asistana geri yollar (/verify)",
-                    DialogKind::Verify,
-                ),
-                Tool(
-                    "clock",
-                    "Otonom gece modu (Sprint)",
-                    "İş panosundaki yapılacakları sırayla çalıştırıp raporlar (/sprint)",
-                    DialogKind::Sprint,
-                ),
-                Tool(
-                    "bug",
-                    "Canlı log & hata avcısı",
-                    "Proje/Docker loglarındaki ERROR/PANIC bloklarını sıfır tokenla yakala (/logs)",
-                    DialogKind::Logs,
-                ),
-            ],
-        );
-        let code = group(
-            Category::Code,
-            "Kod, Git & Güvenlik",
-            &[
-                Tool(
-                    "branch",
-                    "Dosya çakışmaları",
-                    "Ortak dosyaları ve yazma kilitlerini incele (/conflicts)",
-                    DialogKind::Conflicts,
-                ),
-                Tool(
-                    "branch",
-                    "Proje haritası",
-                    "Dosyalar, semboller ve ajan etkinliği (/map)",
-                    DialogKind::Map,
-                ),
-                Tool(
-                    "branch",
-                    "Sürüm yöneticisi",
-                    "Sürüm notlarını ve GitHub yayınını hazırla (/release)",
-                    DialogKind::Release,
-                ),
-                Tool(
-                    "branch",
-                    "GitHub Issue, PR & Actions CI",
-                    "Issue çöz, PR yorumlarını çek ve kırılan CI loglarını tek tıkla düzelt (/issues)",
-                    DialogKind::Github,
-                ),
-                Tool(
-                    "diff",
-                    "Blok bazlı geri alma (Hunk)",
-                    "Dosyanın tamamını bozmadan tek bir diff bloğunu geri sar (/hunks)",
-                    DialogKind::Hunks,
-                ),
-                Tool(
-                    "undo",
-                    "Dosya anlık görüntüleri (Checkpoint)",
-                    "Git geçmişini bozmadan çalışma dosyalarını kaydet ve geri al (/checkpoints)",
-                    DialogKind::Checkpoints,
-                ),
-                Tool(
-                    "shield",
-                    "Gizli bilgi & sızıntı koruması",
-                    "API anahtarı, özel anahtar ve .env sızıntılarını gönderim/commit öncesi yakala (/secrets)",
-                    DialogKind::Secrets,
-                ),
-            ],
-        );
-        let infra = group(
-            Category::Workspace,
-            "Çalışma Alanı, SSH & Altyapı",
-            &[
-                Tool(
-                    "server",
-                    "Cihazlar arası devam",
-                    "Açık sohbetleri ve taslakları taşı (/continuity)",
-                    DialogKind::Continuity,
-                ),
-                Tool(
-                    "server",
-                    "Süreçler ve kaynaklar",
-                    "Bellek, işlemci ve boşta bekleme (/resources)",
-                    DialogKind::Resources,
-                ),
-                Tool(
-                    "columns",
-                    "Çoklu bölünmüş ekran (Split-Pane)",
-                    "Yerel ve farklı SSH sohbetlerini 2×1 veya 2×2 aynı anda yönet (/split)",
-                    DialogKind::Split,
-                ),
-                Tool(
-                    "shell",
-                    "Gömülü terminal (VT100 & tmux)",
-                    "Renkli VT100 ızgaralı ve kalıcı tmux oturumlu terminal (/term)",
-                    DialogKind::Terminal,
-                ),
-                Tool(
-                    "folder",
-                    "Dosya gezgini & aktarım (Yerel & SSH)",
-                    "Uzak SSH ve yerel proje dosyalarını oku, mesaja ekle veya yaz (/files)",
-                    DialogKind::Files,
-                ),
-                Tool(
-                    "globe",
-                    "SSH port tünelleri & canlı önizleme",
-                    "Uzak sunucudaki portları aç ve HTTP önizleme hatalarını denetle (/ports)",
-                    DialogKind::Tunnels,
-                ),
-                Tool(
-                    "server",
-                    "Docker, servisler & açık portlar",
-                    "Konteynerleri başlat/durdur, logları incele ve dinleyen portları gör (/services)",
-                    DialogKind::Services,
-                ),
-                Tool(
-                    "server",
-                    "Çoklu sunucu filosu (Fleet)",
-                    "Kayıtlı SSH sunucularının sağlığını gör ve bakım komutu çalıştır (/fleet)",
-                    DialogKind::Fleet,
-                ),
-                Tool(
-                    "table",
-                    "Veritabanı şema & salt-okunur sorgu",
-                    "SQLite/Postgres şemasını incele ve güvenli SELECT sorgusu çalıştır (/db)",
-                    DialogKind::Db,
-                ),
-            ],
-        );
-        let ctx = group(
-            Category::Context,
-            "Bağlam, Proje & Ayarlar",
-            &[
-                Tool(
-                    "eye",
-                    "Context X-Ray",
-                    "Taslak içeriği ve tekrarları incele (/xray)",
-                    DialogKind::Xray,
-                ),
-                Tool(
-                    "search",
-                    "Akıllı bağlam araçları (@fn & @url)",
-                    "Sadece tek fonksiyon gövdesi veya temiz web dokümanı ekle — token tasarrufu (/context)",
-                    DialogKind::Context,
-                ),
-                Tool(
-                    "bars",
-                    "Cerrahi bağlam budama",
-                    "Gereksiz ağır mesajları ayıklayıp hafif yeni sohbetle devam et (/prune)",
-                    DialogKind::Prune,
-                ),
-                Tool(
-                    "list",
-                    "Proje karar defteri",
-                    "Mimari kararları sakla ve sohbetlere ekle (/decisions)",
-                    DialogKind::Decisions,
-                ),
-                Tool(
-                    "list",
-                    "Sohbet etiketleri & çalışma alanları",
-                    "Sohbetleri Acil, Bug, Refactor gibi etiketlerle grupla (/tags)",
-                    DialogKind::Tags,
-                ),
-                Tool(
-                    "settings",
-                    "Proje profili & olay kancaları (huddlemux.toml)",
-                    "Proje varsayılanları ve onaylı [hooks] otomasyonu (/profile)",
-                    DialogKind::Profile,
-                ),
-                Tool(
-                    "tools",
-                    "MCP & Beceri yöneticisi",
-                    "Proje .mcp.json sunucularını ve becerileri aç/kapat (/mcp)",
-                    DialogKind::Mcp,
-                ),
-                Tool(
-                    "bell",
-                    "Telegram / Discord / Webhook bildirimleri",
-                    "Yanıt, hata ve izin beklerken dış kanala haber gönder (/notify)",
-                    DialogKind::Webhook,
-                ),
-                Tool(
-                    "shield",
-                    "Şifreli ayar yedekleme & geri yükleme",
-                    "Tema, kısayollar, kurallar ve istemleri parolayla şifreleyip taşı (/backup)",
-                    DialogKind::Backup,
-                ),
-                Tool(
-                    "tools",
-                    "Sandbox & Akıllı Araçlar",
-                    "İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano (/sandbox)",
-                    DialogKind::Intel,
-                ),
-            ],
-        );
-        fn sorted<'a>(mut items: Vec<(usize, El<'a>)>) -> Vec<El<'a>> {
-            items.sort_by_key(|item| item.0);
-            items.into_iter().map(|(_, card)| card).collect()
-        }
-        let sections = [
-            section("Favoriler · /tools 1, /tools 2…", sorted(favorites), c),
-            section("Son kullanılanlar", sorted(recent), c),
-            auto,
-            code,
-            infra,
-            ctx,
-        ];
-        let empty = sections.iter().all(Option::is_none);
-        let mut input = field("Araç adı veya komut ara…", filter)
-            .id("suite-tools-filter")
-            .on_input(|s| Act::FilterTools(s).into());
-        let enter = if let [only] = matches.as_slice() {
-            input = input.on_submit(Act::Open(*only).into());
-            (room >= 440.).then(|| crate::kit::keys("Enter", c))
-        } else {
-            None
-        };
-        let filters = (!searching_tools).then(|| {
-            let categories = [
-                ("Tümü", Category::All),
-                ("Otomasyon", Category::Automation),
-                ("Kod ve Git", Category::Code),
-                ("Çalışma alanı", Category::Workspace),
-                ("Bağlam", Category::Context),
-            ];
-            iced::widget::Row::with_children(categories.into_iter().map(|(label, category)| {
-                let selected = launcher.category == category;
-                let msg: Msg = Act::Launcher(Change::Category(category)).into();
-                let tab = button(
-                    crate::lang::text(label)
-                        .size(13)
-                        .font(weight(Weight::Medium)),
-                )
-                .padding([5, 10])
-                .style(move |theme, status| crate::theme::control(theme, status, selected))
-                .on_press(msg.clone());
-                crate::layer::focusable(tab.into(), msg)
-            }))
-            .spacing(4)
-            .wrap()
-        });
-        let tools = column![
-            row![
-                container(searching(input, c)).width(Fill),
-                (!filter.is_empty()).then(|| crate::navigation::small_tool(
-                    "close",
-                    "Aramayı temizle",
-                    Act::FilterTools(String::new()).into(),
-                    false,
-                    c
-                )),
-                enter,
-                press_small(
-                    if manage { "Bitti" } else { "Düzenle" },
-                    if manage { Look::Primary } else { Look::Outline },
-                    Some(Act::Launcher(Change::Manage).into())
-                )
-            ]
-            .spacing(8)
-            .align_y(Center),
-            filters
-        ]
-        .spacing(8);
-        let list = column![empty.then(|| small("Eşleşen araç bulunamadı.", c.muted))]
-            .extend(sections.into_iter().flatten());
-        (tools.into(), list)
-    }
-
-    fn hub_card(&self, c: Ink) -> El<'_> {
-        // The dialog has a 24 px outside margin and 18 px inner padding on each side.
-        let (tools, body) = self.hub_parts(c, self.width - 2. * (24. + 18.));
-        self.dialog_with_toolbar(
-            Dialog {
-                sign: glyph("tools", c.fg, 18.),
-                title: HUB_TITLE.into(),
-                body,
-                bar: row![press(
-                    "Kapat",
-                    Look::Outline,
-                    Some(extra::Act::Leave.into())
-                )],
-                width: 800.,
-                leave: extra::Act::Leave.into(),
-            },
-            Some(tools),
-            c,
-        )
-    }
-
     /// Periodic lifecycle hook run after each `App::update`.
     pub(crate) fn suite_follows(&mut self) -> Task<Msg> {
         if !cfg!(test) && !self.extra.suite.hook_loaded {
@@ -1476,14 +964,31 @@ impl App {
         ])
     }
 
-    /// Runs before a user message is sent (auto-checkpoint if enabled, silently skipping non-git/read-only).
-    pub(crate) fn suite_before_send(&mut self, prompt: &str) -> Task<Msg> {
-        self.maybe_suggest_rule(prompt);
-        if !self.prefs.auto_checkpoint || prompt.trim().is_empty() || !self.may_work() {
-            return Task::none();
-        }
-        if self.current().ssh.is_none() && self.repo().is_none() {
-            return Task::none();
+    fn wants_checkpoint(&self, prompt: &str) -> bool {
+        self.prefs.auto_checkpoint && !prompt.trim().is_empty() && self.may_work()
+    }
+    /// An answer on this computer begins at once, but not before the snapshot is there: its
+    /// worker finds this mark. Over SSH the other computer sets one itself.
+    pub(crate) fn checkpoint_mark(&self, prompt: &str) -> Option<Coming> {
+        let here = self.current().ssh.is_none() && crate::platform::keeps();
+        let base = huddlemux_core::system::own().ok().filter(|_| here)?;
+        self.checkpoint_mark_in(&base, prompt)
+    }
+    fn checkpoint_mark_in(&self, base: &Path, prompt: &str) -> Option<Coming> {
+        let dir = &self.current().chat.cwd;
+        // Without a mark the answer does not wait. That is no reason to hold it back.
+        let mark = || Checkpoint::coming_in(base, dir).ok();
+        self.wants_checkpoint(prompt).then(mark).flatten()
+    }
+    /// The snapshot that goes along with a message, if the user wants one before each. A queued
+    /// message or one that goes by itself needs it as much as a typed one.
+    pub(crate) fn checkpoint_before(
+        &self,
+        prompt: &str,
+        mark: Option<Coming>,
+    ) -> Option<Task<Msg>> {
+        if !self.wants_checkpoint(prompt) {
+            return None;
         }
         let label: String = prompt
             .lines()
@@ -1493,7 +998,7 @@ impl App {
             .take(60)
             .collect();
         let origin = self.profile_key();
-        self.suite_bridge(
+        Some(self.suite_bridge(
             json!({"op":"checkpoint","action":"capture","label":label}),
             |v| {
                 let raw = v.to_string();
@@ -1502,11 +1007,14 @@ impl App {
                 Ok(huddlemux_core::checkpoint::decode_list(&parsed))
             },
             move |dir| {
+                let _mark = mark;
+                // Without Git there is nothing to say before every message.
+                huddlemux_core::git::top(&dir).map_err(|_| String::new())?;
                 Checkpoint::capture(&dir, &label)?;
                 Ok(Checkpoint::list(&dir))
             },
             move |res| Act::CpSilentLoaded(origin.clone(), res).into(),
-        )
+        ))
     }
 }
 
@@ -1677,11 +1185,11 @@ mod tests {
             String::new(),
             HostHealth {
                 load: "1.4".into(),
-                ram_pct: Some(52),
+                ram_pct: Some(92),
                 disk_free_gb: Some(120),
             },
         ));
-        assert!(a.current_health_summary().unwrap().contains("RAM %52"));
+        assert!(a.current_health_summary().unwrap().contains("RAM %92"));
         let make_turn = |tok: u64, tools: u64| Turn {
             at: 100,
             stats: Stats {
@@ -1708,9 +1216,23 @@ mod tests {
         let _ = a.update(crate::details::Act::Open.into());
         a.tab().book.told = Some(Box::new(ledger));
         let texts = Window::new().texts(&a);
-        assert!(texts.iter().any(|t| t.contains("RAM %52")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("RAM %92")), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Sıcak noktalar"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Tur #2"), "{texts:?}");
+        // Nothing runs out, so nothing is said.
+        let calm = HostHealth {
+            load: "1.4".into(),
+            ram_pct: Some(52),
+            disk_free_gb: Some(58),
+        };
+        let _ = a.suite_act(Act::HealthLoaded(String::new(), calm));
+        let texts = Window::new().texts(&a);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("RAM") || t.contains("Disk")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -1734,7 +1256,7 @@ mod tests {
         let found = window.texts(&a);
         a.prefs.language = crate::lang::Language::Turkish;
         assert!(
-            found.iter().any(|t| t == "Autonomous night mode (Sprint)"),
+            found.iter().any(|t| t == "Work through the tasks"),
             "{found:?}"
         );
         assert!(found.iter().any(|t| t == "Agent call"));

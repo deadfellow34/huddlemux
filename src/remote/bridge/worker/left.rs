@@ -47,6 +47,15 @@ impl State {
     }
 }
 impl Slot {
+    /// The chat went on with something else, and what still works does so for that.
+    #[cfg(unix)]
+    pub(in crate::remote::bridge) fn goes_on_elsewhere(&mut self) {
+        if let Ok(mut s) = self.progress.lock() {
+            s.beside = Beside::Nothing;
+            s.left.clear();
+            s.agents.iter_mut().for_each(crate::agents::Agent::lost)
+        }
+    }
     /// Ends one sub-agent or one command, during an answer or after it. The rest goes on.
     pub(in crate::remote::bridge) fn end(&mut self, v: &Value<'_>) -> Result<String, String> {
         let mut s = self.progress.lock().map_err(|_| STALE)?;

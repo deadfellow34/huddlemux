@@ -116,11 +116,12 @@ fn reply(event: &Value<'_>, ask: &Ask, answer: &Answer) -> String {
         _ => deny(DENIED, answer),
     }
 }
-/// Claude Code took the request back, or the turn is over.
+/// Claude Code took the request back, or the turn is over. A sub-agent waits on for its
+/// answer when that of the chat has ended.
 fn over(event: &Value<'_>, line: &Value<'_>) -> bool {
     match line["type"].text() {
         "control_cancel_request" => line["request_id"].encode() == event["request_id"].encode(),
-        "result" => true,
+        "result" => event["request"]["agent_id"].text().is_empty(),
         _ => false,
     }
 }
@@ -141,6 +142,8 @@ pub(super) fn answer(
 ) -> (String, End) {
     let mut response = deny(DENIED, &Answer::Deny);
     let mut end = End::Answered;
+    let blocked = || pipe.refusal(&event["request"]["input"]);
+    let ruled = active.is_some().then(blocked).flatten();
     match (read(event), active) {
         (Err(reason), _) => end = End::Refused(reason),
         (Ok(ask), Some(out)) if !ask.permission() && !out.questions() => {
@@ -150,10 +153,12 @@ pub(super) fn answer(
                 refusal::CLAUDE_QUESTION
             })
         }
-        (Ok(_), Some(_)) if pipe.refuses(&event["request"]["input"]) => {
-            response = deny(refusal::RULE, &Answer::Deny);
-            end = End::Refused(refusal::RULE)
+        (Ok(_), Some(_)) if ruled.is_some() => {
+            let why = ruled.unwrap_or(refusal::RULE);
+            response = deny(why, &Answer::Deny);
+            end = End::Refused(why)
         }
+        (Ok(ask), Some(out)) if ask.exceeds(out.room()) => end = End::Refused(refusal::LONG),
         (Ok(ask), Some(out)) => {
             let answer = pipe.ask(out, &ask, &|line| over(event, line));
             let edits = || rules::offer(&event["request"]).is_some_and(|offer| offer.edits);

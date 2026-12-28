@@ -19,6 +19,13 @@ const LONGEST: usize = 16 * 1024;
 /// ones before them end. `at` names the place behind so many bytes.
 pub fn find<P, E>(
     at: impl Fn(u64) -> P,
+    read: impl FnMut(P) -> Result<(Vec<Message>, Option<P>), E>,
+) -> Result<Option<String>, E> {
+    Ok(message(at, read)?.as_deref().and_then(request))
+}
+/// The whole message that tells it.
+fn message<P, E>(
+    at: impl Fn(u64) -> P,
     mut read: impl FnMut(P) -> Result<(Vec<Message>, Option<P>), E>,
 ) -> Result<Option<String>, E> {
     for room in ROOMS {
@@ -26,7 +33,8 @@ pub fn find<P, E>(
         for _ in 0..PAGES {
             let Some(place) = next.take() else { break };
             let (said, older) = read(place)?;
-            first = said.iter().find_map(began).or(first);
+            let tells = |m: &Message| m.user && request(&m.text).is_some();
+            first = said.into_iter().find(tells).map(|m| m.text).or(first);
             next = older
         }
         // Something from the middle would pass for the beginning.
@@ -40,8 +48,9 @@ pub fn find<P, E>(
 pub fn of(path: &Path, chat: &Chat) -> io::Result<Option<String>> {
     find(|at| at, |at| Archive::page(path, chat, "", Some(at)))
 }
-fn began(m: &Message) -> Option<String> {
-    m.user.then(|| request(&m.text)).flatten()
+/// The message itself, with the quotes that went along with it.
+pub fn opening(path: &Path, chat: &Chat) -> io::Result<Option<String>> {
+    message(|at| at, |at| Archive::page(path, chat, "", Some(at)))
 }
 /// What the user asked for with this message. A chat that went on from another assistant
 /// begins with quotes of what was said there, and the goal is the first one of the user.

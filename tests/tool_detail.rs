@@ -615,12 +615,7 @@ fn a_codex_request_without_a_card_says_why_on_its_step() {
     assert_eq!(
         steps.iter().map(told).collect::<Vec<_>>(),
         [
-            (
-                "f",
-                "Reddedildi",
-                "Değişikliğin tamamı gösterilemediği".into(),
-                ""
-            ),
+            ("f", "Reddedildi", "İstek gösterilemeyecek kadar".into(), ""),
             ("c", "Tamamlandı", String::new(), "bir"),
             (
                 "m",
@@ -739,7 +734,7 @@ fn an_acp_request_without_a_card_says_why_on_its_step() {
         ]),
         permission(
             2,
-            r#"{"toolCallId":"o","kind":"other","title":"Tarayıcı","rawInput":{"url":"a"}}"#,
+            r#"{"toolCallId":"o","kind":"switch_mode","title":"Kip","rawInput":{"mode":"a"}}"#,
             ONCE,
         ),
         "?".into(),
@@ -763,7 +758,7 @@ fn an_acp_request_without_a_card_says_why_on_its_step() {
     assert_eq!(
         steps.iter().map(told).collect::<Vec<_>>(),
         [
-            ("r", "Hata", "Ajan tek seferlik".into(), "rejected"),
+            ("r", "Reddedildi", "Ajan tek seferlik".into(), "rejected"),
             ("o", "Reddedildi", "Huddlemux bu tür".into(), ""),
             ("e", "Reddedildi", "Ajan izin isterken".into(), ""),
             ("l", "İzin verildi", String::new(), ""),

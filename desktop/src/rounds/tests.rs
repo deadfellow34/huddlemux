@@ -48,6 +48,9 @@ fn read(a: &mut App, (id, serial): (u64, u64), end: Outcome) {
 }
 fn answered(a: &mut App, fine: bool) {
     let t = a.tab();
+    if let Some(a) = t.attempt() {
+        a.status = [Phase::Stopped, Phase::Complete][usize::from(fine)]
+    }
     (t.busy, t.followups.ready, t.response) = (false, fine, None);
     let _ = a.rounds_follow();
 }
@@ -97,6 +100,62 @@ fn it_ends_after_the_last_round_and_when_an_answer_breaks_off() {
     // What comes later belongs to nobody.
     read(&mut a, who, end(State::Failed, "hata"));
     assert!(!a.current().busy);
+}
+/// The answer has left a sub-agent behind that stands like this.
+fn helper(a: &mut App, status: &str) {
+    let row = format!(
+        r#"{{"number":1,"role":"Explore","title":"1","model":"","status":"{status}","tokens":1,"tools":1,"ms":10,"history":[]}}"#
+    );
+    let row = huddlemux_core::json::parse(row.as_bytes()).unwrap();
+    let row = huddlemux_core::agents::Agent::decode(&row).unwrap();
+    let turn = a.current().turn;
+    a.tab().crewed(turn, vec![row]);
+    let _ = a.update(Msg::Tick);
+}
+#[test]
+fn nothing_is_looked_at_while_a_sub_agent_of_the_answer_still_works() {
+    let mut a = app();
+    let who = begun(&mut a, 5);
+    read(&mut a, who, end(State::Failed, "hata"));
+    helper(&mut a, "Çalışıyor");
+    answered(&mut a, true);
+    let stage = |a: &App| a.current().rounds.as_ref().unwrap().stage;
+    assert_eq!(stage(&a), Stage::Waits);
+    helper(&mut a, "Tamamlandı");
+    assert_eq!(stage(&a), Stage::Begins);
+    let _ = a.update(Act::Stop(who.0).into());
+
+    // The same when it is asked for in the meantime.
+    helper(&mut a, "Çalışıyor");
+    let _ = a.update(Act::Open.into());
+    let _ = a.update(Act::Command("cargo test".into()).into());
+    let _ = a.update(Act::Start.into());
+    assert_eq!(stage(&a), Stage::Waits);
+    helper(&mut a, "Tamamlandı");
+    assert_eq!(stage(&a), Stage::Begins);
+}
+#[test]
+fn what_the_assistant_says_by_itself_meanwhile_does_not_end_it() {
+    let mut a = app();
+    let who = begun(&mut a, 5);
+    a.tab().begin_own();
+    read(&mut a, who, end(State::Failed, "test kargo ... FAILED"));
+    let _ = a.update(Msg::Tick);
+    let round = |a: &App| a.current().rounds.as_ref().map(|r| (r.stage, r.round));
+    assert_eq!(round(&a), Some((Stage::Sends, 0)));
+    answered(&mut a, true);
+    assert_eq!(round(&a), Some((Stage::Waits, 1)));
+    let sent = &a.current().docs.iter().rfind(|d| d.user).unwrap().raw;
+    assert!(sent.contains("kargo ... FAILED"), "{sent}");
+
+    // The user has stopped it: nothing goes out any more.
+    let mut a = app();
+    let who = begun(&mut a, 5);
+    a.tab().begin_own();
+    read(&mut a, who, end(State::Failed, "hata"));
+    answered(&mut a, false);
+    assert!(a.current().rounds.is_none() && !a.current().busy);
+    assert!(a.toast.as_ref().unwrap().words().contains("yarıda"));
 }
 #[test]
 fn a_review_ends_when_nothing_was_changed_any_more() {

@@ -18,10 +18,10 @@ pub struct Wish {
 
 fn label(key: &str) -> &str {
     match key {
-        "cwd" | "workdir" => "Klasör",
-        "path" | "file_path" | "filePath" => "Dosya",
+        "cwd" | "workdir" | "Cwd" => "Klasör",
+        "path" | "file_path" | "filePath" | "Path" => "Dosya",
         "reason" | "justification" => "Gerekçe",
-        "description" => "Açıklama",
+        "description" | "toolSummary" => "Açıklama",
         "pattern" => "Aranan",
         "glob" | "include" => "Dosya kalıbı",
         "url" => "Adres",
@@ -334,11 +334,19 @@ impl Wish {
     /// The edit a tool describes by the text before and after it. None when the
     /// request says more about it than the drawing would.
     fn edit(&self, v: &Value<'_>) -> Option<File> {
-        let path = one(v, &["file_path", "filePath", "path"]).filter(|p| !p.is_empty())?;
+        let path = one(v, &["file_path", "filePath", "path", "Path"]).filter(|p| !p.is_empty())?;
         let mut file = File::new(path, Change::Edited);
-        let passages = [["old_string", "oldString"], ["new_string", "newString"]];
+        // The last ones are those of Antigravity.
+        let passages = [
+            ["old_string", "oldString", "Target"],
+            ["new_string", "newString", "Replacement"],
+        ];
         let has = passages.iter().flatten().any(|k| v[k].exists());
-        match (has, &v["edits"], &v["content"]) {
+        let content = match (&v["content"], &v["Content"]) {
+            (one, Value::Null) | (Value::Null, one) => one,
+            _ => return None,
+        };
+        match (has, &v["edits"], content) {
             (true, Value::Null, Value::Null) => {
                 let [old, new] = passages.map(|keys| one(v, &keys));
                 file.replace(old?, new?)
@@ -377,11 +385,16 @@ impl Wish {
             match key {
                 _ if silent(key) || !value.exists() => {}
                 "file_path" | "filePath" | "path" | "old_string" | "oldString" | "new_string"
-                | "newString" | "content" | "edits"
+                | "newString" | "content" | "edits" | "Path" | "Target" | "Replacement"
+                | "Content"
                     if drawn => {}
                 // An omitted working directory uses the project's location.
                 "cwd" | "workdir" if matches!(value, Value::String(path) if path.is_empty()) => {}
-                "command" | "cmd" if self.command.is_empty() => self.command = command(value),
+                "command" | "cmd" | "CommandLine" | "command_line" | "commandLine"
+                    if self.command.is_empty() =>
+                {
+                    self.command = command(value)
+                }
                 "kind" if value.text() == "command" => {}
                 "kind" if value.text() == "writeStdin" => {
                     self.field("Tür", "Çalışan bir terminale yazılacak".into())
@@ -444,6 +457,41 @@ mod tests {
         assert_eq!(field(&w, "yeni_alan"), Some(r#"{"a":1}"#));
         let w = Wish::read(r#"{"command":"y","kind":"baska"}"#);
         assert_eq!(field(&w, "kind"), Some("baska"));
+    }
+
+    #[test]
+    fn a_command_of_antigravity_stands_in_its_box_with_its_folder() {
+        let w = Wish::read(
+            "Testleri çalıştır\n\n{\"CommandLine\":\"pytest -q\",\"Cwd\":\"/kargo\",\"WaitMsBeforeAsync\":500,\"toolSummary\":\"Testler\"}\n",
+        );
+        assert_eq!(w.command, "pytest -q");
+        assert_eq!(w.folder(), Some("/kargo"));
+        assert_eq!(field(&w, "Açıklama"), Some("Testler"));
+        assert_eq!(field(&w, "WaitMsBeforeAsync"), Some("500"));
+        // A second command is not left out.
+        let w = Wish::read(r#"{"command":"ls","CommandLine":"rm a"}"#);
+        assert_eq!(w.command, "ls");
+        assert_eq!(field(&w, "CommandLine"), Some("rm a"));
+    }
+
+    /// As agy 1.6.4 asks for them. The change stands there once, as lines and not as words.
+    #[test]
+    fn a_file_that_antigravity_writes_or_changes_is_drawn_once() {
+        let new = "File b.txt\n--- /dev/null\n+++ /kargo/b.txt\n@@ -0,0 +1,3 @@\n+one\n+two\n+three\n{\"Content\":\"one\\ntwo\\nthree\\n\",\"Overwrite\":true,\"Path\":\"/kargo/b.txt\"}\n[{\"path\":\"/kargo/b.txt\"}]";
+        let edit = "File b.txt\n--- /kargo/b.txt\n+++ /kargo/b.txt\n@@ -2,1 +2,1 @@\n-two\n\\ No newline at end of file\n+2\n\\ No newline at end of file\n{\"Path\":\"/kargo/b.txt\",\"Replacement\":\"2\",\"Target\":\"two\"}\n[{\"path\":\"/kargo/b.txt\"}]";
+        for text in [new, edit] {
+            let w = Wish::read(text);
+            assert_eq!(w.files.len(), 1, "{:?}", w.files);
+            assert_eq!(w.files[0].path, "/kargo/b.txt");
+            let names: Vec<_> = w.fields.iter().map(|(name, _)| name.as_str()).collect();
+            for twice in ["Content", "Target", "Replacement"] {
+                assert!(!names.contains(&twice), "{:?}", w.fields);
+            }
+        }
+        // Two texts under two names: neither is left out.
+        let w = Wish::read(r#"{"Content":"one","content":"two","Path":"/kargo/b.txt"}"#);
+        assert!(w.files.is_empty() && field(&w, "Content") == Some("one"));
+        assert_eq!(field(&w, "content"), Some("two"));
     }
 
     #[test]

@@ -46,6 +46,7 @@ impl App {
         toolbar: Option<El<'a>>,
         c: Ink,
     ) -> El<'a> {
+        let others = self.tool_family(&dialog.title, c);
         let title = text(dialog.title)
             .size(16)
             .font(weight(Weight::Semibold))
@@ -53,7 +54,11 @@ impl App {
             .width(Fill);
         let head = row![dialog.sign, title].spacing(10).align_y(Center);
         let bar = container(dialog.bar.spacing(8).align_y(Center)).align_right(Fill);
-        let body = scroll_beside(dialog.body.spacing(14), 6.).width(Fill);
+        let body = match others {
+            Some(others) => column![others, dialog.body.spacing(14)].spacing(14),
+            None => dialog.body.spacing(14),
+        };
+        let body = scroll_beside(body, 6.).width(Fill);
         let body = more_below(body, BODY, 0., c.layer, c);
         let room = (self.height - AROUND).max(LOWEST);
         // Keep search and dismissal in place while a query narrows the results.

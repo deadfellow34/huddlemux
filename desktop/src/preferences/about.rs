@@ -250,16 +250,21 @@ impl App {
             format!(
                 "SSH listesi ve son sayfalar bu cihazda saklanır. Sayfalar en fazla 50 sohbet ve 25 MiB tutar. Toplam {size}"
             ),
-            row![backup, clear].spacing(8),
+            clear,
             c,
         );
+        // The backup stands with the data that it is one of.
+        let data = huddlemux_core::system::own().ok().map(|path| {
+            let open = Some(Act::Folder(path.clone()).into());
+            let open = press("Klasörü aç", Look::Outline, open);
+            let hint = "Sohbet kayıtları ve ayarlar bu bilgisayarda durur.";
+            let hint = format!("{hint}\n{}", tilde(&path));
+            let ways = row![backup, open].spacing(8);
+            setting("Huddlemux’un verileri", hint, ways, c)
+        });
         let files = [
             Some(cache_row),
-            folder(
-                "Huddlemux’un verileri",
-                "Sohbet kayıtları ve ayarlar bu bilgisayarda durur.",
-                huddlemux_core::system::own(),
-            ),
+            data,
             folder(
                 "Günlük",
                 "Görüntüyle ilgili bir sorunda bu dosyayı ekle.",

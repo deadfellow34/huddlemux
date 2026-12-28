@@ -522,6 +522,15 @@ fn the_line_below_the_box_tells_what_is_left() {
         texts.filter(|text| text.contains("kaldı")).collect()
     };
     assert_eq!(shown(&a), ["%13 kaldı", "%6 kaldı"]);
+    // The panel beside it says it with its bars, so the line below the box does not.
+    assert!(a.quotas(a.ink()).is_some());
+    a.tab()
+        .add_doc(crate::app::Doc::new(true, "Merhaba".into()));
+    let _ = a.update(Msg::Size(Size::new(1366., 768.)));
+    a.prefs.tab = crate::panel::Tab::Details;
+    a.right = true;
+    assert!(a.panel_tells("quota") && a.quotas(a.ink()).is_none());
+    a.right = false;
     // Without the room for two it is the one that ends first.
     let _ = a.update(Msg::Size(Size::new(470., 520.)));
     assert!(a.chat_width() < 480.);

@@ -139,6 +139,12 @@ impl Index {
         let mut logs = Vec::with_capacity(entries.len());
         for entry in entries {
             let mut log = entry.log();
+            // The name comes with the first answer, or never, and an answer that was stopped
+            // has no tokens. Only the log of agy tells whether something was asked.
+            log.silent = log.connection == Connection::LocalAcp(Profile::Antigravity)
+                && log.title.is_empty()
+                && log.calls.is_empty()
+                && crate::chat::antigravity_unasked(transcript(&log).as_deref());
             if let Some(path) = transcript(&log)
                 && let Some(revision) = revision(&path)
             {

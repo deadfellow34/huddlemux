@@ -3,6 +3,8 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 const CX: &str = "01983298-0c62-7541-a321-222222222222";
@@ -1104,7 +1106,12 @@ fn huddlemux_home_upgrade_keeps_open_locks_attachments_and_old_clients_together(
     let same = fs::File::open(h.0.join(".huddlemux/locks/test.lock")).unwrap();
     assert!(matches!(same.try_lock(), Err(fs::TryLockError::WouldBlock)));
     drop(lock);
-    same.try_lock().unwrap();
+    // A program that another test starts just now has a copy of every open file until it runs.
+    let start = Instant::now();
+    while let Err(e) = same.try_lock() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{e}");
+        thread::sleep(Duration::from_millis(5))
+    }
     h.put(".ortak/legacy-write", "saved");
     h.ok(&["list"]);
     assert_eq!(

@@ -27,6 +27,7 @@ pub struct Editor {
     pending: Option<mpsc::Receiver<Home>>,
     home: Option<Home>,
     draft: Option<(Vec<char>, usize)>,
+    paste: Pasting,
     pub welcome: bool,
 }
 
@@ -231,13 +232,16 @@ pub fn border(w: usize, draft: bool) -> String {
     }
     format!("{}{}{}", rule(1), tag, rule(w - 1 - width(&tag)))
 }
+const TAB: &str = "    ";
 pub fn compose(chars: &[char], pos: usize, w: usize, height: usize) -> (Vec<String>, usize, usize) {
     let limit = w.saturating_sub(4).max(3);
     let mut rows = vec![String::new()];
     let mut x = 0;
     let mut cursor = (0, 0);
     for (i, &c) in chars.iter().enumerate() {
-        if c != '\n' && x + cells(c) > limit {
+        // A tab is sent as it is, and takes this much room here.
+        let wide = if c == '\t' { TAB.len() } else { cells(c) };
+        if c != '\n' && x + wide > limit {
             rows.push(String::new());
             x = 0
         }
@@ -248,8 +252,13 @@ pub fn compose(chars: &[char], pos: usize, w: usize, height: usize) -> (Vec<Stri
             rows.push(String::new());
             x = 0
         } else {
-            rows.last_mut().unwrap().push(c);
-            x += cells(c)
+            let row = rows.last_mut().unwrap();
+            if c == '\t' {
+                row.push_str(TAB)
+            } else {
+                row.push(c)
+            }
+            x += wide
         }
     }
     if pos == chars.len() {
@@ -421,7 +430,18 @@ impl Editor {
         }
     }
     pub fn restore(&mut self, draft: Draft) {
+        self.paste.lost = draft.paste.on || draft.paste.lost;
         self.put_aside(draft.chars, draft.pos)
+    }
+    /// The key ↑ brings it back, also when it could not be sent.
+    pub fn remember(&mut self, text: &str) {
+        if text.trim().is_empty() || self.history.last().is_some_and(|last| last == text) {
+            return;
+        }
+        if self.history.len() == 64 {
+            self.history.remove(0);
+        }
+        self.history.push(text.into())
     }
     /// Keeps a message for later, below one that waits already.
     fn put_aside(&mut self, line: Vec<char>, pos: usize) {
@@ -458,7 +478,7 @@ impl Editor {
         let (mut line, mut pos) = self.draft.take().unwrap_or_default();
         let mut saved = Vec::new();
         let mut history = self.history.len();
-        let mut paste = false;
+        let mut paste = std::mem::take(&mut self.paste);
         let mut focus = false;
         let mut dismissed = false;
         let mut index = None;
@@ -469,6 +489,8 @@ impl Editor {
         let mut agent: Option<usize> = None;
         let mut detail = false;
         let mut held = Held::default();
+        // The first of two Ctrl+C has come, and what it does stands on the screen.
+        let (mut leaves, mut told) = (false, false);
         loop {
             // The command has been emptied, so the message that was put aside comes back.
             if line.is_empty()
@@ -484,6 +506,19 @@ impl Editor {
                 }
                 render = true
             }
+            if hud.left.tell(engine.chores()) {
+                render = true
+            }
+            // The assistant has begun to say something by itself. What is being written goes on
+            // below its answer.
+            if !paste.on && !buffered && engine.speaks() {
+                if self.draft.is_none() || !bare(&line.iter().collect::<String>()) {
+                    self.put_aside(line, pos)
+                }
+                return Ok(Some(String::new()));
+            }
+            let beside = hud.progress.agents.rows.len() + hud.left.rows().len();
+            agent = agent.filter(|_| beside > 0).map(|n| n.min(beside));
             if !buffered && engine.hand_over(hud.progress.agents.running()) {
                 if let Some(m) = monitor {
                     m.leave()
@@ -498,7 +533,7 @@ impl Editor {
             }
             // Return to the chat loop before entering any approval UI.
             // Editing and bracketed pastes must never be interrupted.
-            if line.is_empty() && !paste && !buffered && work.review_due(chat) {
+            if line.is_empty() && !paste.on && !buffered && work.review_due(chat) {
                 return Ok(Some(String::new()));
             }
             if let Some(rx) = &self.pending {
@@ -524,13 +559,13 @@ impl Editor {
                 }
             }
             // Where the window has a new width, the messages get it as well.
-            if !paste && !buffered && size == terminal::size() && crate::transcript::stale() {
+            if !paste.on && !buffered && size == terminal::size() && crate::transcript::stale() {
                 crate::transcript::fit(&mut block);
                 render = true
             }
             // Coalesce a burst of ordinary text already in stdin's buffer. Menus
             // still process each key, even when arrows and Enter arrive together.
-            if !paste
+            if !paste.on
                 && (!buffered || line.first() == Some(&'/') || menu.is_some())
                 && (render || terminal::size() != size || last.elapsed() > Duration::from_secs(15))
             {
@@ -558,7 +593,8 @@ impl Editor {
                 }
                 space = space.saturating_sub(info.len());
                 let options = if let Some(n) = agent {
-                    crate::progress_view::agents(&hud.progress.agents.rows, w, space, n, detail)
+                    let crew = &hud.progress.agents.rows;
+                    crate::shells_view::panel(crew, &hud.left, (w, space), n, detail)
                 } else if let Some(m) = &menu {
                     let at = *index.get_or_insert_with(|| m.initial());
                     m.lines(w, space, at)
@@ -566,38 +602,33 @@ impl Editor {
                     vec![]
                 };
                 space = space.saturating_sub(options.len());
-                let note = if !hud.notice.is_empty() {
-                    style(MINT, format!("  ✓ {}", hud.notice))
-                } else if agent.is_none() && menu.is_none() && !hud.progress.agents.rows.is_empty()
-                {
-                    style(
-                        SKY,
-                        format!(
-                            "  {} · Ctrl+B",
-                            huddlemux_core::agents::count(&hud.progress.agents.rows)
-                        ),
-                    )
-                } else if work.jobs.running() > 0 && menu.is_none() {
-                    style(
+                let mut notes = Vec::new();
+                if !hud.notice.is_empty() {
+                    notes.push(style(MINT, format!("  ✓ {}", hud.notice)))
+                }
+                if agent.is_none() && menu.is_none() && beside > 0 {
+                    let crew = &hud.progress.agents.rows;
+                    notes.push(crate::shells_view::beside(crew, &hud.left, w))
+                }
+                if !notes.is_empty() || menu.is_some() {
+                    // Nothing else is worth a line now.
+                } else if work.jobs.running() > 0 {
+                    notes.push(style(
                         SKY,
                         format!("  ● {} görev çalışıyor   ·   /agents", work.jobs.running()),
-                    )
-                } else if self.welcome && !chat.connection.api() && menu.is_none() {
-                    style(
+                    ))
+                } else if self.welcome && !chat.connection.api() {
+                    notes.push(style(
                         DIM,
                         "  Yalnızca güvendiğin projelerde kullan. Hook’lar çalışabilir.",
-                    )
-                } else {
-                    String::new()
-                };
-                let mut lines =
-                    self.header(chat, w, space.saturating_sub(usize::from(!note.is_empty())));
-                if !note.is_empty() && lines.len() < space {
-                    if lines.is_empty() && space > 1 {
-                        lines.push(String::new())
-                    }
-                    lines.push(note)
+                    ))
                 }
+                let mut lines = self.header(chat, w, space.saturating_sub(notes.len()));
+                if !notes.is_empty() && lines.is_empty() && space > notes.len() {
+                    lines.push(String::new())
+                }
+                notes.truncate(space.saturating_sub(lines.len()));
+                lines.extend(notes);
                 lines.resize(lines.len() + gap, String::new());
                 lines.push(border(w, false));
                 let row = lines.len() + y;
@@ -607,23 +638,38 @@ impl Editor {
                 lines.extend(info);
                 block.draw(lines, row, x, true)?;
                 render = false;
+                told = leaves;
             }
             let available = input.fill_buf()?;
             buffered = available.len() > 1;
             let Some(&ch) = available.first() else {
+                render |= paste.silence();
                 continue;
             };
+            paste.hear(available);
             input.consume(1);
             render = true;
+            // Presses that waited here together, as during a slow review, are one.
+            let leaving = std::mem::take(&mut leaves) && std::mem::take(&mut told);
             if held.ignores(ch) {
                 continue;
             }
-            if !paste && panel_key(ch) && !hud.progress.agents.rows.is_empty() {
-                agent = if agent.is_some() { None } else { Some(0) };
+            if !paste.on && panel_key(ch) && beside > 0 {
+                let first = crate::shells_view::first(hud.progress.agents.rows.len());
+                agent = if agent.is_some() { None } else { Some(first) };
                 detail = false;
                 continue;
             }
-            if !paste && agent.is_some() && matches!(ch, 10 | 13) {
+            if !paste.on && ch == END && agent.is_some() {
+                hud.notice = end_chosen(engine, hud, agent.unwrap_or(0));
+                // Nothing else is in the panel, so that Enter sends again.
+                if beside == 1 && !hud.notice.is_empty() {
+                    agent = None;
+                    detail = false;
+                }
+                continue;
+            }
+            if !paste.on && agent.is_some() && matches!(ch, 10 | 13) {
                 detail = !detail;
                 continue;
             }
@@ -631,19 +677,19 @@ impl Editor {
                 let seq = escape(&mut input)?;
                 buffered = false;
                 match seq.as_str() {
-                    "[200~" => paste = true,
+                    "[200~" => paste = Pasting::begun(),
                     "[201~" => {
-                        paste = false;
+                        paste = Pasting::default();
                         index = None;
                         focus = false
                     }
-                    _ if paste => {}
+                    _ if paste.on => {}
                     "" if agent.is_some() => {
                         agent = None;
                         detail = false;
                     }
                     "[A" | "[B" if agent.is_some() => {
-                        let n = hud.progress.agents.rows.len() + 1;
+                        let n = beside + 1;
                         agent =
                             Some((agent.unwrap_or(0) + if seq == "[A" { n - 1 } else { 1 }) % n);
                         detail = false;
@@ -697,7 +743,7 @@ impl Editor {
                 }
                 continue;
             }
-            if !paste && matches!(ch, 15 | 16 | 7 | 18 | 11) {
+            if !paste.on && matches!(ch, 15 | 16 | 7 | 18 | 11) {
                 let listed = menu.is_some() || bare(&line.iter().collect::<String>());
                 if !listed || ch == 15 && self.draft.is_none() {
                     self.put_aside(line, pos)
@@ -717,7 +763,7 @@ impl Editor {
                 dismissed = false;
                 continue;
             }
-            if !paste
+            if !paste.on
                 && matches!(ch, 9 | 13 | 10)
                 && let Some(m) = &menu
             {
@@ -783,7 +829,7 @@ impl Editor {
                 let typed = line.iter().collect::<String>();
                 return Ok(Some(m.choice(value, typed, focus)));
             }
-            if !paste && (ch == 13 || ch == 10) {
+            if !paste.on && (ch == 13 || ch == 10) {
                 let s: String = line.into_iter().collect();
                 if let Some(i) = s.strip_prefix('/').and_then(|n| n.parse::<usize>().ok())
                     && self.welcome
@@ -794,12 +840,7 @@ impl Editor {
                 {
                     return Ok(Some(format!("/resume {id}")));
                 }
-                if !s.trim().is_empty() && s.len() < 8192 && self.history.last() != Some(&s) {
-                    if self.history.len() == 64 {
-                        self.history.remove(0);
-                    }
-                    self.history.push(s.clone())
-                }
+                self.remember(&s);
                 return Ok(Some(s));
             }
             index = None;
@@ -813,12 +854,26 @@ impl Editor {
                     line.insert(pos, '\n');
                     pos += 1
                 }
-                _ if paste && ch < 32 => {}
+                // Code and tables are pasted with their tabs.
+                9 if paste.on && line.len() < 96 * 1024 => {
+                    line.insert(pos, '\t');
+                    pos += 1
+                }
+                _ if paste.on && ch < 32 => {}
+                // Meant for the answer that has just been stopped, perhaps. ↑ brings it back.
                 3 if !line.is_empty() => {
-                    line.clear();
+                    self.remember(&line.drain(..).collect::<String>());
+                    history = self.history.len();
                     pos = 0
                 }
-                3 | 4 => return Ok(None),
+                // Whoever stops an answer can press once more than it takes.
+                3 if !leaving => {
+                    leaves = true;
+                    hud.notice = "Çıkmak için Ctrl+C’ye bir kez daha bas".into()
+                }
+                4 if !line.is_empty() => {}
+                // What still waits is asked about there.
+                3 | 4 => return Ok(Some("/exit".into())),
                 1 => pos = 0,
                 5 => pos = line.len(),
                 21 => {
@@ -844,8 +899,67 @@ impl Editor {
     }
 }
 
+/// Ctrl+X. It ends the command that is chosen in the panel.
+const END: u8 = 24;
+/// Asks the assistant to end it, and says what came of that.
+fn end_chosen(engine: &mut huddlemux_core::engine::Engine, hud: &mut Hud, place: usize) -> String {
+    let crew = &hud.progress.agents;
+    let chosen = crate::shells_view::at(crew.rows.len(), &hud.left, place);
+    let Some(chore) = chosen.filter(|c| c.ends).cloned() else {
+        return String::new();
+    };
+    match engine.end(&chore.id, crew) {
+        Ok(()) => {
+            hud.left.end(&chore.id);
+            format!("Durduruluyor · {}", chore.title)
+        }
+        Err(why) => why,
+    }
+}
+
 /// After so much silence the end of a paste got lost, and Enter must work again.
 const LOST: Duration = Duration::from_secs(2);
+/// Whether what comes in is typed or pasted. The mark at the end of a paste can get lost on a
+/// slow line, and then every key would be taken for text, Ctrl+C as well.
+#[derive(Default)]
+struct Pasting {
+    on: bool,
+    /// It was given up. The rest of it can still come, and no line of that may be sent.
+    lost: bool,
+    /// When the last key or piece came in.
+    heard: Option<Instant>,
+}
+impl Pasting {
+    fn begun() -> Self {
+        Self {
+            on: true,
+            lost: false,
+            heard: Some(Instant::now()),
+        }
+    }
+    /// All that has just come in, before any of it is used.
+    fn hear(&mut self, data: &[u8]) {
+        // Whoever presses Ctrl+C again and again does not go on with a paste.
+        if self.on && data == [3] {
+            self.silence();
+            return;
+        }
+        // A line break within a piece of text is no Enter. That one comes alone.
+        let text = |data: &[u8]| data.len() > 1 && data[0] != 27;
+        if self.lost && text(data) && data.iter().any(|b| matches!(b, 10 | 13)) {
+            *self = Self::begun()
+        }
+        self.heard = Some(Instant::now())
+    }
+    /// Nothing more comes in now. True when that has just ended a paste.
+    fn silence(&mut self) -> bool {
+        let over = self.on && self.heard.is_none_or(|t| t.elapsed() >= LOST);
+        if over {
+            (self.on, self.lost) = (false, true)
+        }
+        over
+    }
+}
 
 // Keystrokes during a turn are held locally. Even a full pasted line can never
 // answer an approval or dispatch a second request without a fresh Enter.
@@ -865,14 +979,17 @@ pub struct Draft {
     pos: usize,
     bytes: Vec<u8>,
     esc: Option<String>,
-    paste: bool,
-    /// When the last key came in.
-    heard: Option<Instant>,
+    paste: Pasting,
     pub panel: bool,
     pub selection: usize,
     pub details: bool,
     pub folded: bool,
-    pub agent_count: usize,
+    /// Rows of the panel without the one of the main agent.
+    pub beside: usize,
+    /// Where the panel begins.
+    pub first: usize,
+    /// The chosen command is to be ended.
+    pub ends: bool,
 }
 fn panel_key(ch: u8) -> bool {
     matches!(ch, 2 | 7)
@@ -927,28 +1044,33 @@ impl Draft {
     }
 
     pub fn in_paste(&self) -> bool {
-        self.paste || self.esc.is_some() && !self.lone_esc()
+        self.paste.on || self.esc.is_some() && !self.lone_esc()
     }
     /// Somebody pressed Esc. What a terminal begins with one comes at once.
     fn lone_esc(&self) -> bool {
         let over = |t: Instant| t.elapsed() >= LOST / 20;
-        self.esc.as_deref() == Some("") && self.heard.is_none_or(over)
+        self.esc.as_deref() == Some("") && self.paste.heard.is_none_or(over)
     }
     /// Whether the rest of a paste is on its way. Another reader would take it for typed
     /// text, and a line break in it for Enter.
     pub fn arriving(&self) -> bool {
         // An Esc can be the beginning of the mark before a paste.
-        let most = if self.paste { LOST } else { LOST / 20 };
-        self.in_paste() && self.heard.is_some_and(|t| t.elapsed() < most)
+        let most = if self.paste.on { LOST } else { LOST / 20 };
+        self.in_paste() && self.paste.heard.is_some_and(|t| t.elapsed() < most)
     }
     pub fn poll(&mut self) -> bool {
         let mut input = terminal::input(true);
         let pending =
-            self.esc.as_deref() == Some("") && (self.panel || self.managing) && !self.paste;
+            self.esc.as_deref() == Some("") && (self.panel || self.managing) && !self.paste.on;
         let mut chunk = [0; 4096];
         for _ in 0..8 {
             match input.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    if self.paste.silence() {
+                        self.esc = None
+                    }
+                    break;
+                }
                 Ok(n) => {
                     if !self.feed(&chunk[..n]) {
                         return false;
@@ -1023,30 +1145,32 @@ impl Draft {
         if self.lone_esc() {
             self.esc = None
         }
-        self.heard = Some(Instant::now());
+        self.paste.hear(data);
         for &b in data {
-            if b == 3 && !self.paste {
+            if b == 3 && !self.paste.on {
                 return false;
             }
             if let Some(s) = &mut self.esc {
                 s.push(b as char);
                 if s.len() >= 12 || (s.len() > 1 && (0x40..=0x7e).contains(&b)) {
                     match s.as_str() {
-                        "[200~" => self.paste = true,
-                        "[201~" => self.paste = false,
-                        "[A" | "[B" if self.managing && self.editing.is_none() && !self.paste => {
+                        "[200~" => self.paste = Pasting::begun(),
+                        "[201~" => self.paste = Pasting::default(),
+                        "[A" | "[B"
+                            if self.managing && self.editing.is_none() && !self.paste.on =>
+                        {
                             let n = self.queue.rows().len().max(1);
                             self.queue_cursor =
                                 (self.queue_cursor + if s == "[A" { n - 1 } else { 1 }) % n;
                         }
-                        "[A" | "[B" if self.panel && !self.paste => {
-                            let n = self.agent_count + 1;
+                        "[A" | "[B" if self.panel && !self.paste.on => {
+                            let n = self.beside + 1;
                             self.selection =
                                 (self.selection + if s == "[A" { n - 1 } else { 1 }) % n;
                             self.details = false;
                         }
-                        "[D" if !self.paste => self.pos = self.pos.saturating_sub(1),
-                        "[C" if !self.paste => self.pos = (self.pos + 1).min(self.chars.len()),
+                        "[D" if !self.paste.on => self.pos = self.pos.saturating_sub(1),
+                        "[C" if !self.paste.on => self.pos = (self.pos + 1).min(self.chars.len()),
                         _ => {}
                     }
                     self.esc = None;
@@ -1055,7 +1179,7 @@ impl Draft {
             }
             match b {
                 27 => self.esc = Some(String::new()),
-                16 if !self.paste && self.bytes.is_empty() && self.direction.is_none() => {
+                16 if !self.paste.on && self.bytes.is_empty() && self.direction.is_none() => {
                     if self.managing {
                         self.close_queue()
                     } else if !self.queue.rows().is_empty() {
@@ -1066,11 +1190,11 @@ impl Draft {
                     }
                 }
                 _ if self.managing && self.editing.is_none() => {
-                    if !self.paste {
+                    if !self.paste.on {
                         self.manage(b)
                     }
                 }
-                13 | 10 if !self.paste && self.editing.is_some() => {
+                13 | 10 if !self.paste.on && self.editing.is_some() => {
                     if let Some((id, _, _)) = &self.editing
                         && self.queue.edit(*id, self.chars.iter().collect()).is_ok()
                     {
@@ -1078,11 +1202,12 @@ impl Draft {
                     }
                 }
                 18 | 25 if self.managing => {}
-                _ if !self.managing && !self.paste && self.agent_count > 0 && panel_key(b) => {
+                _ if !self.managing && !self.paste.on && self.beside > 0 && panel_key(b) => {
                     self.panel = !self.panel;
-                    self.selection = 0;
+                    self.selection = self.first;
                     self.details = false
                 }
+                END if self.panel && !self.paste.on => self.ends = true,
                 18 if self.can_steer
                     && !self.panel
                     && !self.in_paste()
@@ -1108,9 +1233,9 @@ impl Draft {
                         self.pos = 0;
                     }
                 }
-                13 | 10 if self.panel && !self.paste => self.details = !self.details,
+                13 | 10 if self.panel && !self.paste.on => self.details = !self.details,
                 20 | 15
-                    if !self.paste
+                    if !self.paste.on
                         && b == if std::env::var("HUDDLEMUX_ACTIVITY_KEY")
                             .or_else(|_| std::env::var("ORTAK_ACTIVITY_KEY"))
                             .as_deref()
@@ -1123,18 +1248,22 @@ impl Draft {
                 {
                     self.folded = !self.folded
                 }
-                127 | 8 if self.pos > 0 && !self.paste => {
+                127 | 8 if self.pos > 0 && !self.paste.on => {
                     self.pos -= 1;
                     self.chars.remove(self.pos);
                 }
-                21 if !self.paste => {
+                21 if !self.paste.on => {
                     self.chars.clear();
                     self.pos = 0
                 }
-                1 if !self.paste => self.pos = 0,
-                5 if !self.paste => self.pos = self.chars.len(),
+                1 if !self.paste.on => self.pos = 0,
+                5 if !self.paste.on => self.pos = self.chars.len(),
                 13 | 10 if self.chars.len() < 96 * 1024 => {
                     self.chars.insert(self.pos, '\n');
+                    self.pos += 1
+                }
+                9 if self.paste.on && self.chars.len() < 96 * 1024 => {
+                    self.chars.insert(self.pos, '\t');
                     self.pos += 1
                 }
                 32..=126 | 128..=255 if self.chars.len() < 96 * 1024 => {
@@ -1232,6 +1361,24 @@ mod tests {
         assert_eq!(d.chars.iter().collect::<String>(), "taslak");
     }
     #[test]
+    fn ctrl_x_ends_only_what_the_panel_has_chosen() {
+        let mut d = Draft {
+            beside: 2,
+            first: 1,
+            ..Draft::default()
+        };
+        d.feed(b"metin\x18");
+        assert!(!d.ends && !d.panel, "without the panel it means nothing");
+        d.feed(b"\x02");
+        assert!(
+            d.panel && d.selection == 1,
+            "there is no agent to begin with"
+        );
+        d.feed(b"\x1b[B\x18");
+        assert!(d.ends && d.selection == 2);
+        assert_eq!(d.chars.iter().collect::<String>(), "metin");
+    }
+    #[test]
     fn a_change_that_was_not_saved_outlives_the_answer() {
         let end = |keys: &str| {
             let mut d = Draft::default();
@@ -1281,7 +1428,7 @@ mod tests {
             d.feed(keys.as_bytes());
             assert_eq!(d.arriving(), waits, "{keys:?}");
         }
-        d.heard = Instant::now().checked_sub(LOST);
+        d.paste.heard = Instant::now().checked_sub(LOST);
         assert!(d.in_paste() && !d.arriving());
         d.feed(b"\r\x1b[201~");
         assert!(!d.arriving());
@@ -1292,7 +1439,7 @@ mod tests {
         let mut d = Draft::default();
         d.feed(b"\x1b");
         assert!(d.in_paste());
-        d.heard = Instant::now().checked_sub(LOST / 20);
+        d.paste.heard = Instant::now().checked_sub(LOST / 20);
         // A question can be shown, and what is typed next is kept.
         assert!(!d.in_paste());
         d.feed("evet".as_bytes());
@@ -1326,6 +1473,50 @@ mod tests {
         assert_eq!(airy(rows(2), 0, 30), (vec!["".into(), "❯ metin".into()], 1));
         assert_eq!(airy(rows(1), 0, 30).0.len(), 2);
         assert_eq!(airy(rows(2), 0, AIR - 1), (rows(2), 0));
+    }
+    #[test]
+    fn a_paste_keeps_its_tabs() {
+        let mut d = Draft::default();
+        d.feed(b"\t\x1b[200~a:\r\tb\x1b[201~\t");
+        assert_eq!(d.chars.iter().collect::<String>(), "a:\n\tb");
+        // The cursor stands where the text ends on the screen.
+        let (rows, y, x) = compose(&d.chars, d.pos, 40, 5);
+        assert!(
+            rows[1].ends_with("    b") && (y, x) == (1, 3 + 5),
+            "{rows:?}"
+        );
+        let (rows, ..) = compose(&"\t".repeat(9).chars().collect::<Vec<_>>(), 9, 12, 20);
+        assert!(rows.iter().all(|r| width(r) <= 12), "{rows:?}");
+    }
+    #[test]
+    fn a_paste_without_an_end_lets_go_of_the_keys_and_sends_nothing() {
+        let mut d = Draft::default();
+        d.feed(b"\x1b[200~bir\riki");
+        assert!(d.feed(&[3]) && d.paste.on, "it is still coming in");
+        // Pressed again and again it does not count as more of the text.
+        d.paste.heard = Instant::now().checked_sub(LOST);
+        assert!(!d.feed(&[3]) && !d.in_paste());
+        assert_eq!(d.chars.iter().collect::<String>(), "bir\niki");
+        // The rest was only late. Its lines are text, and Enter alone is a key.
+        for (data, text) in [
+            (&b"\r"[..], false),
+            ("ş".as_bytes(), false),
+            (b"\x1b\r", false),
+            (b"\x1b[A", false),
+            (b"\rson", true),
+            (b"son\r", true),
+        ] {
+            let mut paste = Pasting {
+                lost: true,
+                ..Pasting::default()
+            };
+            paste.hear(data);
+            assert_eq!(paste.on, text, "{data:?}");
+        }
+        // Without a paste before it nothing is guessed.
+        let mut paste = Pasting::default();
+        paste.hear(b"\rson");
+        assert!(!paste.on && !paste.silence());
     }
     #[test]
     fn composer_uses_available_width_and_grows() {

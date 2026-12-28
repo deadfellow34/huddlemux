@@ -1,5 +1,6 @@
 //! Explicit, short-lived Tailscale Serve sharing. No listener is created on app startup.
 pub mod bridge;
+mod code;
 pub mod folders;
 mod host;
 pub mod live;
@@ -74,6 +75,8 @@ pub struct Session {
     pub pin: bool,
     /// It was put away.
     pub away: bool,
+    /// Nothing was ever said in it. Only the host itself asks for these.
+    pub silent: bool,
 }
 impl Session {
     fn encode(&self) -> String {
@@ -154,6 +157,7 @@ impl Reply {
                         busy: s["busy"].yes(),
                         pin: s["pin"].yes(),
                         away: s["away"].yes(),
+                        silent: false,
                     })
                 })
                 .collect::<Result<_, String>>()?,
@@ -255,8 +259,8 @@ impl Client {
         let url = addr.trim().trim_end_matches('/');
         endpoint(url)?;
         let code = code.trim().replace([' ', '-'], "").to_ascii_lowercase();
-        if code.len() != 24 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("24 haneli paylaşım kodunu denetle.".into());
+        if !code::fits(&code) {
+            return Err("6 haneli paylaşım kodunu denetle.".into());
         }
         Ok(Self {
             url: CString::new(format!("{url}/rpc")).map_err(|_| URL_ERROR)?,
@@ -297,14 +301,15 @@ impl Client {
                     return Ok(reply);
                 }
                 Err(e) if e == http::status_message(403) || e == http::status_message(401) => {
-                    // A pre-rename server rejects the new header. Negotiate once
-                    // on the initial list only. Never replay a send or cancel.
-                    if header == CURRENT && self.code_header.get().is_none() && matches!(req, Request::List(_)) {
+                    // A pre-rename server rejects the new header, and its codes are long. Negotiate
+                    // once on the initial list only. Never replay a send or cancel.
+                    if header == CURRENT && self.code.len() == code::LONG && self.code_header.get().is_none() && matches!(req, Request::List(_)) {
                         header = LEGACY;
                         continue;
                     }
                     return Err(DENIED.to_owned());
                 }
+                Err(e) if e == http::status_message(429) => return Err(code::SLOW.to_owned()),
                 Err(_) => return Err("Uzak bağlantı kesildi. Ağı, adresi ve paylaşımı denetle. Yeniden göndermeden önce geçmişi kontrol et.".to_owned()),
             }
         }
@@ -362,6 +367,35 @@ mod tests {
         let copy = client.clone();
         client.call(&Request::List(String::new())).unwrap();
         assert!(copy.call(&send).is_ok());
+    }
+    #[test]
+    fn a_short_code_is_sent_once_and_a_wait_is_said() {
+        struct Share;
+        impl http::Transport for Share {
+            fn post(
+                &mut self,
+                _: &std::ffi::CStr,
+                headers: &[String],
+                _: &str,
+                _: &mut dyn FnMut(&[u8]) -> bool,
+            ) -> Result<(), String> {
+                // Another try with the old name of the header would count as a wrong code.
+                let code = headers[1].strip_prefix("X-Huddlemux-Code: ").unwrap();
+                Err(http::status_message(if code == "111111" {
+                    429
+                } else {
+                    403
+                }))
+            }
+        }
+        let says = |code: &str| {
+            let at = "https://pc.lab.ts.net:8743";
+            let client = Client::new(at, code, Some(|| Box::new(Share))).unwrap();
+            client.call(&Request::List(String::new())).unwrap_err()
+        };
+        assert_eq!(says("048 213"), DENIED);
+        assert_eq!(says("111-111"), code::SLOW);
+        assert!(Client::new("https://pc.lab.ts.net:8743", "12345", None).is_err());
     }
     #[test]
     fn validates_endpoint_and_requests() {

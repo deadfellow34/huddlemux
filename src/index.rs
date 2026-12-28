@@ -611,7 +611,7 @@ impl Index {
                 .filter(|(stamp, _)| *stamp == f.stamp);
             if let Some(data) = saved {
                 current.insert(f.path, data);
-            } else if let Ok(log) = crate::journal::index(&f.path, preview) {
+            } else if let Ok(log) = crate::journal::index(&f.path) {
                 current.insert(f.path, (f.stamp, log));
             } else {
                 self.errors += 1;
@@ -697,6 +697,7 @@ impl Index {
                         label,
                         last: log.last,
                         agents: 0,
+                        partial: false,
                         usage: Stats::default(),
                         period: Stats::default(),
                     });
@@ -705,10 +706,9 @@ impl Index {
             let mut session = roots
                 .get(&(log.connection, parent))
                 .map(|i| &mut result.sessions[*i]);
-            if let Some(s) = &mut session
-                && log.parent.is_some()
-            {
-                s.agents += 1;
+            if let Some(s) = &mut session {
+                s.partial |= log.partial;
+                s.agents += usize::from(log.parent.is_some());
             }
             // Antigravity step numbers restart at zero in each transcript.
             // Keep the global identity for copied Claude/Codex history.
@@ -775,7 +775,7 @@ impl Index {
             }
         }
         result.sessions.retain(|s| {
-            s.log.connection.profile().is_some()
+            s.log.connection.profile().is_some() && (filter.silent || !s.silent())
                 || !s.log.title.is_empty()
                 || self.titles.contains_key(&s.log.id)
                 || s.usage.count > 0
@@ -842,6 +842,8 @@ pub struct Filter {
     pub connection: Option<crate::connection::Connection>,
     pub api: Option<bool>,
     pub search: String,
+    /// Also chats in which nothing was ever said.
+    pub silent: bool,
     pub dir: PathBuf,
     pub all: bool,
 }
@@ -924,9 +926,23 @@ pub struct Session<'a> {
     pub label: &'a str,
     pub last: i64,
     pub agents: usize,
+    /// A quick look has read only some of what it has used.
+    pub partial: bool,
     pub usage: Stats,
     /// What of it falls into the period of the report.
     pub period: Stats,
+}
+impl Session<'_> {
+    /// It was only opened, nothing was said in it, and no process has it open right now.
+    pub fn silent(&self) -> bool {
+        self.log.silent
+            && match &self.log.source {
+                crate::connection::Source::Remote(id) => {
+                    crate::system::session_lock(self.log.connection, id).is_ok()
+                }
+                crate::connection::Source::File(_) => true,
+            }
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Stats {

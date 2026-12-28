@@ -7,10 +7,11 @@ use crate::{
 };
 use huddlemux_core::{
     failure::{Failure, Kind},
+    mode::OWN,
     model::safe,
     remote::{
         Reply,
-        bridge::{QUEUE_FILES, QUEUE_STEER},
+        bridge::{QUEUE_FILES, QUEUE_STEER, RESTS},
     },
     stream::{Event, OptionList, Settings, Tool},
 };
@@ -98,6 +99,13 @@ type AgentState = (
     Option<u64>,
     Option<u64>,
 );
+/// The plan of a turn, once. The host can tell it with its request and at the end.
+fn proposed(t: &mut Tab, plan: &str) {
+    let old = t.reply().and_then(|d| d.proposal());
+    if !plan.trim().is_empty() && old.is_none_or(|old| old.text != plan) {
+        notice(t, Output::Notice(Event::Proposal(plan.into())))
+    }
+}
 fn agent_state(rows: &[huddlemux_core::agents::Agent]) -> Vec<(AgentState, Option<&String>)> {
     rows.iter()
         .map(|r| ((r.number, r.status, r.tokens, r.tools), r.history.back()))
@@ -256,6 +264,7 @@ fn resume_worker(t: &mut Tab, v: &Value) -> bool {
     s.revision = revision;
     s.offset = 0;
     s.uncertain = false;
+    s.asked = None;
     s.terminal.clear();
     if !session.is_empty() {
         t.chat.id = Some(session);
@@ -263,7 +272,9 @@ fn resume_worker(t: &mut Tab, v: &Value) -> bool {
     s.replay_pending = true;
     t.busy = true;
     // The host has the message, and with it the quotes that came back with the drop.
-    if let Some(sent) = t.carry.take() {
+    if !t.ahead
+        && let Some(sent) = t.carry.take()
+    {
         t.quotes_told(sent)
     }
     // Clear the disconnect here. The attach snapshot can report a queue
@@ -383,6 +394,7 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     if !r.active {
         s.beside = own::Beside::of(v)
     }
+    t.counts_there(v);
     t.left_there(v);
     if !t.busy {
         agents(t, v);
@@ -507,6 +519,8 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
         t.error = "İzin isteği 2 dakika yanıtsız kaldığı için reddedildi.".into()
     }
     t.pending.retain(|p| s.tokens.contains_key(&p.key));
+    // An older host turns a request down when its time is over.
+    let limit = (v["patient"] != true).then_some(PATIENCE);
     if !t.cancelled {
         for p in active {
             let token = get(p, "token");
@@ -515,9 +529,8 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
             }
             s.serial += 1;
             s.tokens.insert(s.serial, token);
-            // The host turns it down when its time is over.
             match ask::read(p) {
-                Some(ask) => requests.push(Permit::of(t.id, t.turn, s.serial, ask, Some(PATIENCE))),
+                Some(ask) => requests.push(Permit::of(t.id, t.turn, s.serial, ask, limit)),
                 None => t.error = UNSHOWN.into(),
             }
         }
@@ -550,8 +563,16 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
         notice(t, Output::Delta(said.text.into()))
     }
     for request in requests {
+        // The plan stays in the turn. Its request is answered for the user.
+        if request.ask.plan {
+            proposed(t, &request.ask.detail)
+        }
         notice(t, Output::Ask(request))
     }
+    // After the receipt of a message: the host tells what is still open behind it.
+    t.questions_stand(ask::standing(v));
+    let plan = v["proposal"].as_str().unwrap_or_default();
+    proposed(t, &huddlemux_core::model::safe(plan));
     let waiting = !t.pending.is_empty();
     if let Some(a) = t.attempt() {
         if waiting {
@@ -606,9 +627,14 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
             if code.is_empty() { Ok(()) } else { Err(why) },
         ),
     );
+    let stands = !code.is_empty() && t.failed_there();
     if let Some(s) = &mut t.ssh {
         if code.is_empty() && s.delivery.claimed.is_some() {
             s.delivery.accepted_claim();
+        }
+        if stands {
+            s.delivery.recover = None;
+            s.delivery.failed_entry = s.delivery.claimed_row().map(|(row, _)| row.id)
         }
         if let Some(draft) = s.delivery.finished() {
             restore_delivery(t, draft);
@@ -870,7 +896,8 @@ impl App {
                 }
                 focus()
             }
-            Msg::Cancel if self.page == Page::Chat && t.busy => {
+            // On the page of the computers it is about the shared chat.
+            Msg::Cancel if self.page != Page::Remote && t.busy => {
                 let (key, rev, starting) = (s.key, s.revision, s.starting);
                 let t = self.tab();
                 t.cancelled = true;
@@ -937,7 +964,10 @@ impl App {
                 t.state.estimated = false;
             }
             t.chat = next;
-            t.state.effort.clear()
+            t.state.effort.clear();
+            if let Some(s) = &mut t.ssh {
+                s.effort_known = true
+            }
         }
         focus()
     }
@@ -967,6 +997,25 @@ impl App {
         }
         need.then(|| iced::time::every(Duration::from_millis(interval)).map(|_| message(Ui::Pulse)))
     }
+    /// The agent of a chat starts anew with a new connection, in its first mode. The one that
+    /// the chat had stays where the next message can bring it along, as with the others.
+    pub(super) fn offers_again(&mut self, i: usize, space: &str) {
+        let t = &self.tabs[i];
+        let model = t.chat.model.as_deref();
+        let options = self.cached_acp_options(t.chat.connection, Some(space), model);
+        let brings = self.ssh.links.get(space).is_some_and(|l| l.knows(OWN));
+        let t = &mut self.tabs[i];
+        t.options_ready = false;
+        if t.chat.connection.profile().is_some() {
+            let had = std::mem::take(&mut t.options.mode.current);
+            t.options = options.unwrap_or_default();
+            if brings {
+                t.options.mode.current = had
+            }
+        }
+    }
+    /// What the agent offered last, in whatever chat. The mode of that chat says nothing about
+    /// another one.
     pub(crate) fn cached_acp_options(
         &self,
         conn: Connection,
@@ -990,6 +1039,7 @@ impl App {
                 huddlemux_core::registry::load_options(&own, profile)?
             }
         };
+        s.mode.current.clear();
         if let Some(m) = current_model.filter(|m| !m.is_empty()) {
             if m != s.model.current {
                 s.effort = OptionList::default();
@@ -1100,6 +1150,7 @@ impl App {
                 "Önce bağlantıyı, yazma iznini ve bekleyen işlemleri kontrol et.".into();
             return Task::none();
         }
+        let alone = self.goes_alone(&cmd);
         if let Some(why) = self.no_copy_there() {
             self.tab().error = why.into();
             return Task::none();
@@ -1125,15 +1176,10 @@ impl App {
             Command::Open(_) => wire(Request::Load(s.key, s.revision)),
             Command::Configure(k, v) => json!({"op":"configure","kind":k,"value":v}),
             Command::Send(Message { text, pictures }) => {
-                let body = t
-                    .carry
-                    .as_ref()
-                    .map_or_else(|| text.clone(), |c| format!("{}{text}", c.prefix));
+                let carry = t.carry.as_ref().filter(|_| !alone);
+                let body = carry.map_or_else(|| text.clone(), |c| format!("{}{text}", c.prefix));
                 if body.trim().is_empty()
-                    || body.len()
-                        > t.carry
-                            .as_ref()
-                            .map_or(96 * 1024, |c| c.available(pictures.len()))
+                    || body.len() > carry.map_or(96 * 1024, |c| c.available(pictures.len()))
                 {
                     self.tab().error = "Mesaj ve geçmiş aktarım sınırını aştı.".into();
                     return Task::none();
@@ -1183,9 +1229,19 @@ impl App {
             req["session"] = json!(t.chat.id);
         }
         req["effort"] = json!(t.chat.effort.as_deref().unwrap_or("auto"));
+        // Over there runs the program, so its memory is the one that counts.
+        req[RESTS] = json!(crate::suite::resources::rest(self.prefs.idle_minutes));
         if t.governed() && matches!(cmd, Command::Send(_)) {
             req["mode"] = json!(t.rights.mode.name());
             req["plan"] = json!(t.rights.plan)
+        }
+        let own = &t.options.mode.current;
+        if t.chat.connection.profile().is_some()
+            && matches!(cmd, Command::Send(_))
+            && !own.is_empty()
+            && self.ssh_link().is_some_and(|l| l.knows(OWN))
+        {
+            req[OWN] = json!(own)
         }
         let track = matches!(cmd, Command::Send(_))
             && self.ssh_link().is_some_and(|l| l.knows("delivery-v1"));
@@ -1199,11 +1255,13 @@ impl App {
             Command::Open(history) => Some(Command::Open(*history)),
             _ => None,
         };
-        if matches!(cmd, Command::Send(_)) {
-            t.arm()
-        }
         t.leave_terminal();
         t.rest_begins();
+        if matches!(cmd, Command::Send(_)) {
+            t.arm();
+            let mode = t.chat.mode;
+            t.ssh.as_mut().unwrap().sent_mode = mode
+        }
         t.steps_begin();
         let s = t.ssh.as_mut().unwrap();
         // Keep the local files until agent acceptance. A server receipt
@@ -1242,10 +1300,10 @@ impl App {
         t.state.phase.clear();
         t.state.thinking = false;
         if let Command::Send(message) = cmd {
-            if t.docs.is_empty() {
+            if t.docs.is_empty() && !t.named {
                 t.title = huddlemux_core::model::title(&message.text)
             }
-            (t.spent, t.laid_aside) = (t.carry.take(), None);
+            t.quotes_leave(alone);
             t.follow = true;
             t.begin_attempt(message, retry);
         }
@@ -1313,22 +1371,22 @@ impl App {
                 }
                 let waited = waited.contains(&space);
                 if !cfg!(test)
-                    && !self.ssh.busy()
                     && if waited { patient } else { free }
-                    && self.ssh.edit.is_none()
-                    && self.ssh.candidate.is_none()
                     && reconnect_profile.is_none()
                     && let Some(profile) = self.ssh.links.get(&space).map(|l| l.profile.clone())
                     && !self.ssh.disconnected.contains(&profile.id())
                 {
                     let key = profile.id();
+                    let ends = self.ssh.retry_errors.contains_key(&key);
                     let entry = self
                         .ssh
                         .auto_retries
                         .entry(key)
                         .or_insert((0, Instant::now() - Duration::from_secs(60)));
-                    let most = super::returns::most(waited);
-                    if entry.0 < most && entry.1.elapsed() >= super::returns::backoff(entry.0) {
+                    let most = super::returns::most(waited, ends);
+                    if entry.0 < most
+                        && entry.1.elapsed() >= super::returns::backoff(entry.0, waited)
+                    {
                         entry.0 += 1;
                         entry.1 = Instant::now();
                         reconnect_profile = Some(profile);
@@ -1384,11 +1442,13 @@ impl App {
             }
         }
         let recovery = if let Some(profile) = reconnect_profile {
+            // Once is enough. The chat says for how long it goes on.
+            let tries = self.ssh.auto_retries.get(&profile.id());
+            let first = tries.is_none_or(|(n, _)| *n == 1);
             let reconnect = self.ssh_reconnect(profile);
-            let note = self.toast(Toast::new(
-                "SSH bağlantısı koptu, otomatik yeniden bağlanılıyor…",
-            ));
-            Task::batch([reconnect, note])
+            let words = "SSH bağlantısı koptu, otomatik yeniden bağlanılıyor…";
+            let note = first.then(|| self.toast(Toast::new(words)));
+            Task::batch([reconnect, note.unwrap_or_else(Task::none)])
         } else {
             Task::none()
         };
@@ -1605,6 +1665,9 @@ impl App {
             // A terminal there may have begun a turn since Git was asked about.
             t.id == id
                 && (t.turn == turn
+                    // The queue belongs to the chat. A turn that the assistant began by itself
+                    // can come or go meanwhile, and nothing else would end the wait for it.
+                    || op == Op::Queue && t.followups.pending.is_some()
                     || matches!(
                         op,
                         Op::Work(_) | Op::Ledger | Op::Receipt | Op::PriorReceipt
@@ -1624,8 +1687,10 @@ impl App {
                 && let Ok((_, v)) = result
                 && resume_worker(t, &v)
             {
+                let stop = t.stop_unheard().then(|| self.ssh_interrupt(id));
                 self.attached_queue(id, &v);
-                return self.ssh_pulse();
+                let stop = stop.unwrap_or_else(Task::none);
+                return Task::batch([stop, self.ssh_pulse()]);
             }
             return self.ssh_read(id, false);
         }
@@ -1745,6 +1810,9 @@ impl App {
             if read_session {
                 return self.ssh_read(id, false);
             }
+            if let Some(req) = failed_from_queue(t, link) {
+                return self.ssh_request(id, Op::Queue, req);
+            }
             return Task::none();
         }
         if op == Op::Follow {
@@ -1800,6 +1868,8 @@ impl App {
                         || link.knows(huddlemux_core::remote::bridge::SUBAGENT_LIMIT))
                     && t.followups.queue.rows().len() == 1
                     && t.followups.queue.rows()[0].turn == turn
+                    // The one that was to be stopped, not one that began after it.
+                    && t.turn == turn
                 {
                     t.interrupt_head();
                     return self.ssh_interrupt(id);
@@ -1811,9 +1881,14 @@ impl App {
             }
             return Task::none();
         }
-        // The answer was over already. The next message goes with the new mode.
+        // After a no the mode of before goes on, and the box says so. Another one can have
+        // been picked meanwhile.
         if op == Op::Mode {
-            return Task::none();
+            t.mode_heard(result.is_ok());
+            return match t.mode_request() {
+                Some(req) => self.ssh_request(id, Op::Mode, req),
+                None => Task::none(),
+            };
         }
         // Whether it has ended is told by the rows of the sub-agents.
         if op == Op::EndAgent {
@@ -1910,6 +1985,16 @@ impl App {
                 if op == Op::Cancel && t.followups.interrupt.is_some() {
                     t.followups.halt();
                 }
+                if op == Op::Cancel && t.busy {
+                    // It works on. It can be stopped again, and asks again what it waits for.
+                    t.cancelled = false;
+                    if t.notice == crate::app::STOPPING {
+                        t.notice.clear()
+                    }
+                    if let Some(s) = &mut t.ssh {
+                        s.tokens.clear()
+                    }
+                }
                 if op == Op::Run && t.ssh.as_ref().unwrap().delivery.pending_send() {
                     let s = t.ssh.as_mut().unwrap();
                     s.starting = false;
@@ -1946,6 +2031,9 @@ impl App {
                 } else {
                     t.loading &= op != Op::Read(true);
                     t.error = e
+                }
+                if op == Op::Decision {
+                    t.asks_again()
                 }
                 return Task::none();
             }
@@ -2042,6 +2130,7 @@ impl App {
                 }
                 s.key = number(&v, "_key");
                 s.starting = false;
+                s.delivery.settle_run(&v);
                 if s.delivery.pending_send() {
                     s.delivery
                         .acknowledged(s.delivery.for_run(&v) && v["delivery"] == "received");
@@ -2062,6 +2151,9 @@ impl App {
                 return self.ssh_pulse();
             }
             Op::Read(older) => {
+                if !older {
+                    t.goes_on_with(v["effort"].as_str())
+                }
                 if !older && v["unchanged"] == true {
                     t.loading = false;
                     t.follow_far(&v, &mut link.follow);
@@ -2130,6 +2222,11 @@ impl App {
                     && link.knows(huddlemux_core::remote::bridge::STEER_IMAGES);
                 if let Err(e) = update(t, &v) {
                     fail(t, &e, true)
+                } else if writable(t, link)
+                    && let Some(req) = t.mode_request()
+                {
+                    // It could not be told before.
+                    return self.ssh_request(id, Op::Mode, req);
                 } else if !t.pending.is_empty()
                     && writable(t, link)
                     && let Some(keys) = t.granted_tools()
@@ -2384,8 +2481,13 @@ fn restore_claim(t: &mut Tab) {
     }
     if let Some((entry, pictures)) = d.claimed.take() {
         d.forget_upload();
+        let stands = d.failed_entry == Some(entry.id);
         if d.legacy_claim {
             t.followups.halt();
+            // An older host has taken it out of its queue, and the chat shows it.
+            if stands {
+                return;
+            }
             t.comes_back(Message {
                 text: entry.text,
                 pictures,
@@ -2395,6 +2497,12 @@ fn restore_claim(t: &mut Tab) {
         }
         d.uncertain_entry = Some(entry.id);
         t.followups.put_back(entry, pictures);
+        if stands {
+            t.followups.halt();
+            t.followups.ready = false;
+            t.followups.show = true;
+            return;
+        }
     } else if let Some(entry) = d.active_entry.take() {
         d.forget_upload();
         d.uncertain_entry = Some(entry);
@@ -2425,6 +2533,30 @@ fn restore_delivery(t: &mut Tab, draft: Message) {
     };
 }
 impl Tab {
+    /// The host names the effort of the last answer when the chat is opened. What was picked
+    /// or sent here since then counts more.
+    fn goes_on_with(&mut self, effort: Option<&str>) {
+        let Some(s) = &mut self.ssh else { return };
+        let known = std::mem::replace(&mut s.effort_known, true) || self.turn > 0;
+        let effort = effort.filter(|e| huddlemux_core::chat::validate(e).is_ok());
+        if !known && self.chat.effort.is_none() {
+            self.chat.effort = effort.map(String::from)
+        }
+    }
+    /// The user stopped the turn that goes on, and the connection may have been lost before
+    /// the host heard of it. One that has ended has a time of its end.
+    fn stop_unheard(&self) -> bool {
+        let last = self.docs.last().and_then(|d| d.attempt.as_deref());
+        self.cancelled && last.is_some_and(|a| a.id == self.turn && a.ended.is_none())
+    }
+    /// This window was told how the turn failed, and its message stands in the chat with what
+    /// can be done now. In the box as well it would go out twice.
+    fn failed_there(&self) -> bool {
+        let last = self.docs.last().and_then(|d| d.attempt.as_deref());
+        last.is_some_and(|a| {
+            a.id == self.turn && a.failure.is_some() && !a.observed && self.asked_by(a.input)
+        })
+    }
     /// The last message, when the connection was lost before the host said that it has it,
     /// and how often it stands at the end of the chat once it is there.
     fn unconfirmed(&self) -> Option<(Message, usize)> {
@@ -2475,6 +2607,9 @@ impl Tab {
         self.went(message);
         let draft = self.draft.text();
         let restored = std::mem::take(&mut self.followups.restored);
+        if std::mem::take(&mut self.followups.beside) {
+            return;
+        }
         let prefix = if restored.is_empty() {
             typed.trim_end().to_owned()
         } else {
@@ -2557,6 +2692,9 @@ fn pump(t: &mut Tab, link: &Link) -> Option<(Op, Value)> {
     if t.followups.pending.is_some() || !writable(t, link) || s.starting || t.loading {
         return None;
     }
+    if let Some(req) = failed_from_queue(t, link) {
+        return Some((Op::Queue, req));
+    }
     if t.followups.staged {
         return (!t.busy
             && t.chat.id.is_some()
@@ -2582,6 +2720,32 @@ fn pump(t: &mut Tab, link: &Link) -> Option<(Op, Value)> {
         link.knows("delivery-v1"),
         link.knows(QUEUE_STEER),
     )
+}
+
+/// A message from the queue whose failure was seen here stands in the chat with what can be
+/// done now. The host cannot know that and keeps it, so it is told once to take it out. Until
+/// it has done so the message stays in the queue as well, and nothing sends it by itself.
+fn failed_from_queue(t: &mut Tab, link: &Link) -> Option<Value> {
+    if t.busy
+        || t.loading
+        || t.followups.pending.is_some()
+        || t.followups.editing.is_some()
+        || !writable(t, link)
+        || !link.knows("queue-resolution-v1")
+    {
+        return None;
+    }
+    let session = t.chat.id.as_ref()?;
+    let s = t.ssh.as_mut()?;
+    // Before its receipt has come the row is still claimed.
+    let uncertain = s.delivery.uncertain_entry?;
+    let row = s.delivery.failed_entry.take().filter(|n| *n == uncertain)?;
+    let version = s.queue_version.clone();
+    let req = json!({"op":"queue","change":"processed","entry":row,"version":version,
+        "turn":t.turn,"session":session,"text":""});
+    t.followups.halted_pending = false;
+    t.followups.pending = Some(crate::follow::Action::Resolve(t.id, row, version, false));
+    Some(req)
 }
 
 fn queue_reply(t: &mut Tab, result: Result<Value, String>) {
@@ -2629,13 +2793,19 @@ fn queue_reply(t: &mut Tab, result: Result<Value, String>) {
     if let Err(e) = result {
         t.error = e;
         t.followups.restored.clear();
-        t.followups.typing.clear();
+        let typed = std::mem::take(&mut t.followups.typing);
         t.followups.halt();
         t.followups.ready = false;
-        // It was written beside the chat, so its box does not have it.
+        if adding {
+            // The next one was to come after it.
+            t.followups.entered = None
+        }
+        // It was written beside the chat, so its box does not have it. Pasted texts and
+        // notes stand beside the box still.
+        let beside = std::mem::take(&mut t.followups.beside);
         let draft = t.draft.text();
-        if adding && !draft.contains(submitted.trim()) {
-            let words = format!("{submitted}\n{}", draft.trim_end());
+        if adding && (beside || !draft.contains(typed.trim())) {
+            let words = format!("{typed}\n{}", draft.trim_end());
             t.draft = Content::with_text(words.trim_end())
         }
         return;
@@ -2701,6 +2871,9 @@ fn queue_reply(t: &mut Tab, result: Result<Value, String>) {
 impl App {
     pub fn ssh_follow(&mut self, action: crate::follow::Action) -> Task<Msg> {
         use crate::follow::Action;
+        if self.ssh_writable() && self.tab().enters_later(&action) {
+            return Task::none();
+        }
         let t = self.current();
         let Some(s) = &t.ssh else { return Task::none() };
         let Some(link) = self.ssh_link() else {
@@ -2863,6 +3036,7 @@ impl App {
         f.submitted = text;
         f.restored.clear();
         f.typing = typing;
+        f.beside = false;
         f.pending_pictures = pending_pictures;
         f.ready = false;
         self.ssh_request(id, Op::Queue, req)
@@ -3798,6 +3972,38 @@ mod tests {
         assert_eq!(shown("Sonra bunu da yap", "Sonra bunu da yap"), "");
         assert_eq!(shown("Başka", "Sonra bunu da yap"), "Sonra bunu da yap");
         assert_eq!(shown("Sonra bunu da yap", "Yeni yazı"), "Yeni yazı");
+    }
+    #[test]
+    fn a_message_that_the_queue_did_not_take_stands_in_the_box_once() {
+        use crate::follow::Action;
+        let refused = |draft: &str, typed: &str| {
+            let mut t = busy_tab();
+            t.draft = Content::with_text(typed);
+            t.along.lay(crate::along::Paste::new("uzun\nbir\ngünlük"));
+            t.followups.submitted = t.written().text;
+            t.followups.typing = typed.into();
+            t.followups.pending = Some(Action::Add);
+            t.draft = Content::with_text(draft);
+            queue_reply(&mut t, Err("Sıra dolu (16 mesaj).".into()));
+            assert_eq!(t.written().text.matches("günlük").count(), 1);
+            t.draft.text().trim().to_owned()
+        };
+        assert_eq!(refused("Buna bak", "Buna bak"), "Buna bak");
+        assert_eq!(refused("Buna bak, sonra", "Buna bak"), "Buna bak, sonra");
+        assert_eq!(refused("", ""), "");
+        // One that was written beside the chat never stood in its box.
+        assert_eq!(refused("Taslak", "/compact"), "/compact\nTaslak");
+    }
+    #[test]
+    fn a_request_of_a_patient_host_is_not_counted_down() {
+        let permit = json!([{"token":"a".repeat(24),"action":"Komut","detail":"cargo test"}]);
+        let mut told = frame(2, "ok", permit);
+        for (patient, limit) in [(false, Some(PATIENCE)), (true, None)] {
+            let mut t = busy_tab();
+            told["patient"] = json!(patient);
+            update(&mut t, &told).unwrap();
+            assert_eq!(t.pending[0].limit, limit);
+        }
     }
     #[test]
     fn a_permission_that_ran_out_says_so() {

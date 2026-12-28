@@ -1,7 +1,9 @@
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod asked;
 mod left;
+mod own;
 
 /// A program that writes down every question.
 fn program(name: &str, answers: &str) -> (PathBuf, crate::discovery::LaunchSpec) {
@@ -84,8 +86,10 @@ fn client(name: &str, script: &str) -> (PathBuf, Client) {
         steered: None,
         closed: false,
         free: false,
+        down: false,
         picked: None,
         words: None,
+        own: Default::default(),
     };
     (dir, client)
 }
@@ -382,4 +386,18 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
         assert_eq!(result.is_ok(), ok, "{name}: {result:?}");
         assert_eq!(events, ["Ready", "first", "Unconfirmed"], "{name}");
     }
+}
+
+#[test]
+fn cached_tokens_count_as_input_as_with_the_others() {
+    let told = |text: &str| {
+        let t = usage(&json::parse(text.as_bytes()).unwrap()).unwrap();
+        (t.input, t.read, t.output, t.total)
+    };
+    // The end of a real turn of agy 1.6.4: the cached ones stand beside the input.
+    let agy = r#"{"inputTokens":4545,"outputTokens":139,"cachedReadTokens":26242,"cachedWriteTokens":0,"thoughtTokens":84,"totalTokens":30926}"#;
+    assert_eq!(told(agy), (30787, 26242, 139, 30926));
+    // Another agent has them in the input already.
+    let within = r#"{"inputTokens":100,"outputTokens":10,"cachedReadTokens":80,"totalTokens":110}"#;
+    assert_eq!(told(within), (100, 80, 10, 110));
 }

@@ -149,7 +149,10 @@ fn quotes_go_along_where_the_assistant_cannot_do_it() {
     let seen = w.texts(&a);
     let why = |t: &String| t.starts_with("Claude bu sohbeti tam bu noktadan sürdüremiyor.");
     assert!(seen.iter().any(why), "{seen:?}");
-    assert!(seen.contains(&"2 / 2 seçili".into()), "{seen:?}");
+    assert!(
+        seen.iter().any(|t| t.starts_with("2 / 2 seçili")),
+        "{seen:?}"
+    );
     w.settle_on(&mut a, "2 mesajla aç");
     let t = a.current();
     assert_eq!(texts(t), ["Önbellek ekle", "Ekledim."]);

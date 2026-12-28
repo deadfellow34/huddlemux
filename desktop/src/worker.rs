@@ -6,6 +6,7 @@ use crate::{
 };
 use huddlemux_core::{
     chat::Chat,
+    checkpoint::Checkpoint,
     engine::Engine,
     hud::Hud,
     index::Stats,
@@ -277,6 +278,12 @@ type Ends = Arc<Mutex<Vec<String>>>;
 fn next_end(ends: &Ends) -> Option<String> {
     ends.lock().ok()?.pop()
 }
+/// The mode that was picked in this turn or since its end.
+fn next_mode(picked: &Mutex<Option<(u64, Mode)>>, turn: u64) -> Option<Mode> {
+    let picked = picked.lock().ok()?.take();
+    // One of an earlier turn is in the chat that came with this one.
+    picked.filter(|(of, _)| *of == turn).map(|p| p.1)
+}
 /// How often the worker looks for what comes between two turns.
 const LOOK: Duration = Duration::from_millis(180);
 /// How long it waits for the window to ask for what the assistant says by itself.
@@ -348,12 +355,19 @@ impl Handle {
                         // An assistant that is gone is noticed by the next look.
                         let _ = engine.end(&id, &old.progress.agents);
                     }
+                    if let Some(mode) = next_mode(&picks, previous) {
+                        engine.rule(mode)
+                    }
                     // A final usage event may follow the completion event.
                     if engine.idle(old) && !old.progress.agents.rows.is_empty() {
                         let rows = old.progress.agents.rows.clone();
                         if !tell(previous, Output::Notice(Event::Agents(rows))) {
                             break;
                         }
+                    }
+                    for news in engine.news() {
+                        // Without a window the next look ends all this.
+                        tell(previous, Output::Notice(news));
                     }
                     let due = spoke.is_none_or(|at| at.elapsed() > AGAIN);
                     if result.is_err() && engine.speaks() && due {
@@ -398,6 +412,9 @@ impl Handle {
                 can_resume.store(false, Ordering::Release);
                 spoke = None;
                 let first_command = hud.is_none();
+                if first_command {
+                    huddlemux_core::archive::ledger::catch_up(&mut chat)
+                }
                 let mut state = Hud::new(&chat, &catalog);
                 let mut agents = None;
                 if let Some(old) = hud.take() {
@@ -410,7 +427,9 @@ impl Handle {
                     state.stats = old.stats;
                     state.quota = old.quota;
                     state.limits = old.limits;
-                    if chat.model.is_none() || state.model == old.model {
+                    if chat.model.is_none()
+                        || huddlemux_core::catalog::means(&state.model, &old.model)
+                    {
                         state.context = old.context;
                         state.estimated = old.estimated;
                         state.measured = old.measured;
@@ -486,9 +505,15 @@ impl Handle {
                         result
                     }
                     Command::Send(Message { text, pictures }) => {
+                        // Nothing of the answer may get into the snapshot before it.
+                        Checkpoint::wait(&chat.cwd, || !sink.cancelled());
                         watch = Watch::begin(&records, &chat);
                         let files: Vec<_> = pictures.into_iter().map(|s| s.file).collect();
-                        let result = engine.send_with(&mut chat, &base, &text, &files, &mut sink);
+                        let result = if sink.cancelled() {
+                            Err("İstek durduruldu.".into())
+                        } else {
+                            engine.send_with(&mut chat, &base, &text, &files, &mut sink)
+                        };
                         if let Some(watch) = &mut watch {
                             watch.end()
                         }
@@ -610,7 +635,8 @@ impl Handle {
     pub fn steer(&self, turn: u64, text: String, pictures: Vec<Picture>) -> bool {
         self.directions.try_send((turn, text, pictures)).is_ok()
     }
-    /// Another mode for the running turn. Only the latest one counts.
+    /// Another mode for the running turn, or for what goes on after it. Only the latest one
+    /// counts.
     pub fn pick(&self, turn: u64, mode: Mode) {
         if let Ok(mut picked) = self.picked.lock() {
             *picked = Some((turn, mode))
@@ -631,6 +657,11 @@ impl Handle {
     #[cfg(test)]
     pub(crate) fn attend(&self) {
         self.attends.store(true, Ordering::Release)
+    }
+    /// The mode that it was told of last, with its turn.
+    #[cfg(test)]
+    pub(crate) fn told_mode(&self) -> Option<(u64, Mode)> {
+        self.picked.lock().unwrap().take()
     }
     #[cfg(test)]
     pub(crate) fn ended(&self) -> Vec<String> {
@@ -761,9 +792,7 @@ impl Sink for Gui<'_> {
             .map(|(_, text, pictures)| (text, pictures))
     }
     fn take_mode(&mut self) -> Option<Mode> {
-        let picked = self.picked.lock().ok()?.take();
-        // One of an earlier turn is in the chat that came with this one.
-        picked.filter(|(turn, _)| *turn == self.turn).map(|p| p.1)
+        next_mode(self.picked, self.turn)
     }
     fn take_end(&mut self) -> Option<String> {
         next_end(self.ends)
@@ -810,6 +839,9 @@ impl Sink for Gui<'_> {
     fn questions(&self) -> bool {
         true
     }
+    fn room(&self) -> usize {
+        huddlemux_core::stream::ROOM
+    }
     /// The user can think about it as long as the turn runs.
     fn patience(&self) -> Option<Duration> {
         None
@@ -819,9 +851,8 @@ impl Sink for Gui<'_> {
             return Some(Answer::Deny);
         }
         if ask.permission() && !ask.detail.is_empty() {
-            match huddlemux_core::rules::Rules::for_project(self.dir)
-                .check_ask(self.hud.connection, ask)
-            {
+            let rules = huddlemux_core::rules::Rules::for_project(self.dir);
+            match rules.check_in(self.dir, self.hud.connection, ask) {
                 huddlemux_core::rules::Verdict::Deny => return Some(Answer::Deny),
                 huddlemux_core::rules::Verdict::Allow => return Some(Answer::Allow),
                 huddlemux_core::rules::Verdict::Ask => {}

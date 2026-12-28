@@ -821,11 +821,12 @@ fn the_commands_of_a_sub_agent_are_seen_and_told_again_when_more_is_to_be_seen()
 }
 
 #[test]
-fn async_question_in_live_answer_opens_before_the_next_tool_finishes() {
+fn a_question_that_codex_goes_on_without_is_seen_while_its_next_tool_runs() {
     let (mut a, host) = far(Depth::Full);
     own_turn(&mut a);
     let question = "Bu işlem hizmeti durdurur. Kısa kesintiye izin veriyor musun?";
-    let text = format!("{question}\n- Kesintisiz ilerle\n- Yeniden başlat\n");
+    let choices = ["Kesintisiz ilerle", "Yeniden başlat"];
+    let text = format!("{question}\n- {}\n- {}\n", choices[0], choices[1]);
     let rows = [
         at(0, 0, 0, json!({"remark":"Önce inceliyorum."})),
         at(1, text.len(), 0, step_of("t1", "ls", "")),
@@ -833,17 +834,31 @@ fn async_question_in_live_answer_opens_before_the_next_tool_finishes() {
     let mut frame = poll(&a, true, json!({"entries":rows,"told":2,"left":false}));
     frame["reply"]["delta"] = json!(text);
     frame["reply"]["offset"] = json!(text.len());
+    // An older host tells only the text, and that is no question by itself.
+    host.says(frame.clone());
+    pulse(&mut a);
+    let asks = |a: &App| {
+        Window::new()
+            .texts(a)
+            .iter()
+            .any(|s| s == "Codex sana soruyor")
+    };
+    a.tab().chat.connection = huddlemux_core::connection::Connection::Codex;
+    assert!(!asks(&a));
+    let options = choices.map(|label| json!({"label":label,"detail":""}));
+    frame["standing"] = json!([{"id":"m/0","title":"","text":question,"many":false,"free":true,"secret":false,"options":options}]);
+    frame["reply"]["delta"] = json!("");
     host.says(frame);
     pulse(&mut a);
     assert!(a.current().busy);
-    let mut w = Window::new();
-    let labels = w.texts(&a);
-    for label in ["Asistanın soruları", "Kesintisiz ilerle", "Yeniden başlat"] {
+    let labels = Window::new().texts(&a);
+    for label in [question, choices[0], choices[1]] {
         assert!(labels.iter().any(|s| s == label), "{labels:?}");
     }
-    assert!(a.current().draft.is_empty());
-    assert!(a.dismiss_suggestion());
-    assert!(a.suggestions(a.ink()).is_none());
+    assert!(asks(&a) && a.current().draft.is_empty());
+    let key = (a.current().id, a.current().turn);
+    a.standing_act(key, crate::permit::StandingAct::Close);
+    assert!(!asks(&a));
 }
 
 #[test]

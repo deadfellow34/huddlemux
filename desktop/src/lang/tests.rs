@@ -72,6 +72,18 @@ fn a_name_loses_its_turkish_ending() {
     told("Codex’ten, az önce", "From Codex, just now");
 }
 #[test]
+fn what_a_program_says_about_its_servers_stays_in_its_own_words() {
+    let _english = English::new();
+    told(
+        "“depo” adlı MCP sunucusu açılamadı, araçları bu sohbette yok: No such file (os error 2)",
+        "The MCP server “depo” could not be started, its tools are missing in this chat: No such file (os error 2)",
+    );
+    told(
+        "Codex ayarlarıyla ilgili uyardı: Invalid configuration; using defaults. /home/a/.codex/config.toml:2:13: unclosed table",
+        "Codex warned about its settings: Invalid configuration; using defaults. /home/a/.codex/config.toml:2:13: unclosed table",
+    );
+}
+#[test]
 fn a_short_pattern_does_not_take_a_text_apart() {
     let _english = English::new();
     told("İzinler: Önce sor", "Permissions: Ask first");

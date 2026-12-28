@@ -141,6 +141,21 @@ pub(super) fn words<'v>(content: &'v Value<'v>) -> &'v str {
     }
 }
 
+/// A request of a sub-agent that was refused without the user. The steps of the chat know
+/// nothing of it.
+pub(super) fn turned_down(request: &Value<'_>, why: &str) -> Tool {
+    let name = clean(detail::head(request["tool_name"].text(), 200));
+    Tool {
+        id: request["tool_use_id"].text().into(),
+        name: "Araç".into(),
+        input: asked(&name, &request["input"]),
+        kind: name,
+        status: "Reddedildi".into(),
+        reason: why.into(),
+        ..Default::default()
+    }
+}
+
 fn asked(name: &str, args: &Value<'_>) -> String {
     let keys: &[&str] = match name {
         "Bash" | "PowerShell" => &["command"],

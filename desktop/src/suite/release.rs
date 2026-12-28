@@ -15,7 +15,6 @@ use std::{
 const MOVED: &str = "Hedef veya değişiklikler farklı. Yenile ve tekrar denetle.";
 const FAILED: &str = "GitHub hedefi veya denetimleri doğrulanamadı. gh oturumunu kontrol et.";
 const LOCAL: &str = "Yerel bir Git projesi aç.";
-const TITLE: &str = "Sürüm yöneticisi";
 const BLOCKED: &str = "Yayın için temiz çalışma alanı, yeni commit ve GitHub origin gerekir.";
 
 #[derive(Default)]
@@ -257,29 +256,72 @@ fn checks(v: &Value, head: &str) -> Result<usize, String> {
         || v["total_count"].as_u64() != Some(runs.len() as u64)
         || !runs.iter().all(valid)
     {
-        let mut details = String::from("Eksik, bekleyen veya başarısız GitHub denetimleri var.");
-        if !quick && !full {
-            details.push_str(" quick / cli + desktop");
-        }
-        for run in runs.iter().filter(|r| !valid(r)) {
-            let name = clean(run["name"].as_str().unwrap_or("?"));
-            let state = run["conclusion"]
-                .as_str()
-                .or_else(|| run["status"].as_str())
-                .unwrap_or("?");
-            let url = run["html_url"]
-                .as_str()
-                .filter(|s| s.starts_with("https://github.com/"))
-                .unwrap_or_default();
-            details.push_str(&format!("\n{name} · {} · {}", clean(state), clean(url)));
-        }
-        return Err(details);
+        let lacks = if quick || full {
+            ""
+        } else {
+            " quick / cli + desktop"
+        };
+        return Err(refused(lacks, runs.iter().filter(|r| !valid(r))));
     }
     Ok(runs.len())
+}
+/// Any other project names its jobs as it likes. So all that ran for this commit has to be over
+/// and well, and at least one of them has to be a success. That is how many there are.
+fn foreign_checks(v: &Value, head: &str) -> Result<usize, String> {
+    let runs = v["check_runs"].as_array().ok_or(FAILED)?;
+    let valid = |r: &&Value| {
+        r["head_sha"] == head
+            && r["status"] == "completed"
+            && matches!(
+                r["conclusion"].as_str(),
+                Some("success" | "neutral" | "skipped")
+            )
+    };
+    let good = runs.iter().filter(|r| r["conclusion"] == "success").count();
+    let whole = v["total_count"].as_u64() == Some(runs.len() as u64);
+    if whole && good > 0 && runs.iter().all(|r| valid(&r)) {
+        return Ok(good);
+    }
+    let lacks = if good > 0 {
+        ""
+    } else {
+        " Bu commit için başarılı bir GitHub denetimi yok."
+    };
+    Err(refused(lacks, runs.iter().filter(|r| !valid(r))))
+}
+/// Why nothing is published, with a line for each check that stands in the way.
+fn refused<'a>(lacks: &str, bad: impl Iterator<Item = &'a Value>) -> String {
+    let mut details = String::from("Eksik, bekleyen veya başarısız GitHub denetimleri var.");
+    details.push_str(lacks);
+    for run in bad {
+        let name = clean(run["name"].as_str().unwrap_or("?"));
+        let state = run["conclusion"]
+            .as_str()
+            .or_else(|| run["status"].as_str())
+            .unwrap_or("?");
+        let url = run["html_url"]
+            .as_str()
+            .filter(|s| s.starts_with("https://github.com/"))
+            .unwrap_or_default();
+        details.push_str(&format!("\n{name} · {} · {}", clean(state), clean(url)));
+    }
+    details
+}
+/// Whether this commit is one of Huddlemux itself, whose jobs are known by name. When that cannot
+/// be read, nothing is published: a "no" would ask for less.
+fn ours(root: &Path, head: &str) -> Result<bool, String> {
+    let git = |args: &[&str]| run(root, "git", args);
+    if git(&["ls-tree", "--name-only", head, "--", "Cargo.toml"])?.is_empty() {
+        return Ok(false);
+    }
+    let manifest = git(&["show", &format!("{head}:Cargo.toml")])?;
+    let own = |line: &str| line.trim() == "name = \"huddlemux\"";
+    Ok(manifest.lines().any(own))
 }
 fn all_checks(
     base: &str,
     head: &str,
+    ours: bool,
     api: impl Fn(&[&str]) -> Result<Value, String>,
 ) -> Result<usize, String> {
     let mut ids = std::collections::HashSet::new();
@@ -301,10 +343,9 @@ fn all_checks(
             rows.push(r.clone());
         }
         if rows.len() as u64 >= count || runs.len() != 100 {
-            return checks(
-                &serde_json::json!({"total_count":count,"check_runs":rows}),
-                head,
-            );
+            let all = serde_json::json!({"total_count":count,"check_runs":rows});
+            let judge = if ours { checks } else { foreign_checks };
+            return judge(&all, head);
         }
     }
     Err(FAILED.into())
@@ -425,7 +466,7 @@ impl Plan {
             return Ok((0, url, false));
         }
         let resume = state == Target::Resume;
-        let checks = all_checks(&base, &self.head, api)?;
+        let checks = all_checks(&base, &self.head, ours(&root, &self.head)?, api)?;
         let Some(expected) = publish else {
             return Ok((checks, String::new(), resume));
         };
@@ -613,7 +654,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: TITLE.into(),
+                title: super::DialogKind::Release.title().into(),
                 sign: glyph("branch", c.fg, 18.),
                 body,
                 bar: row![
@@ -639,7 +680,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn the_101st_check_blocks_publication() {
-        let err = all_checks("repos/a/b", "abc", |args| {
+        let err = all_checks("repos/a/b", "abc", true, |args| {
             assert_eq!(args.len(), 1);
             let rows: Vec<_> = if args[0].ends_with("page=1") {
                 (0..100).map(|id| json!({"id":id,"head_sha":"abc","status":"completed","conclusion":"success"})).collect()
@@ -740,6 +781,72 @@ mod tests {
         v["check_runs"][0]["conclusion"] = json!("skipped");
         assert!(checks(&v, "abc").is_err());
     }
+    #[test]
+    fn another_project_is_held_to_all_of_its_own_checks() {
+        let ask = |ours: bool, rows: &[(&str, &str, &str, &str)]| {
+            let rows: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(id, (name, sha, status, end))| {
+                    json!({"id":id,"name":name,"head_sha":sha,"status":status,"conclusion":end})
+                })
+                .collect();
+            all_checks("repos/a/b", "abc", ours, |_| {
+                Ok(json!({"total_count":rows.len(),"check_runs":rows}))
+            })
+        };
+        let build = ("build", "abc", "completed", "success");
+        let lint = ("lint", "abc", "completed", "neutral");
+        let docs = ("docs", "abc", "completed", "skipped");
+        assert_eq!(ask(false, &[build]), Ok(1));
+        assert_eq!(ask(false, &[build, lint, docs]), Ok(1));
+        for bad in [
+            ("test", "abc", "completed", "failure"),
+            ("test", "abc", "completed", "cancelled"),
+            ("test", "abc", "in_progress", ""),
+            ("test", "def", "completed", "success"),
+        ] {
+            let why = ask(false, &[build, bad]).unwrap_err();
+            assert!(why.contains("test ·"), "{why}");
+        }
+        for none in [&[][..], &[lint, docs]] {
+            let why = ask(false, none).unwrap_err();
+            assert!(why.contains("başarılı bir GitHub denetimi yok"), "{why}");
+        }
+        // Huddlemux itself still needs its own jobs.
+        assert!(ask(true, &[build]).unwrap_err().contains("quick"));
+        assert!(ask(true, &[("quick", "abc", "completed", "success"), lint]).is_err());
+    }
+
+    #[test]
+    fn huddlemux_is_known_by_its_own_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            let who = ["-c", "user.name=a", "-c", "user.email=a@b.c"];
+            git.current_dir(dir.path()).args(who).args(args);
+            assert!(git.output().unwrap().status.success(), "{args:?}");
+        };
+        let kept = || {
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+            ours(dir.path(), "HEAD")
+        };
+        git(&["init", "-q"]);
+        assert_eq!(kept(), Ok(false));
+        let own = include_str!("../../../Cargo.toml");
+        std::fs::write(dir.path().join("Cargo.toml"), own).unwrap();
+        assert_eq!(kept(), Ok(true));
+        // What is not committed does not count.
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        assert_eq!(ours(dir.path(), "HEAD"), Ok(true));
+        assert_eq!(kept(), Ok(false));
+        assert!(
+            ours(dir.path(), "none").is_err(),
+            "unknown is not “another”"
+        );
+    }
+
     #[test]
     fn partial_or_stale_checks_never_pass() {
         let mut v = json!({"total_count":1,"check_runs":[{"name":"quick","head_sha":"abcd","status":"completed","conclusion":"success"}]});

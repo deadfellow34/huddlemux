@@ -145,6 +145,10 @@ pub(super) struct Modes {
     change: Option<Change>,
     /// What the user picked while the turn ran.
     taken: Option<Mode>,
+    /// What the user wants, whether it is in force or not, and that of it which Claude Code
+    /// has not been told yet.
+    wish: Mode,
+    due: Option<Mode>,
     watch: Watch,
 }
 impl Modes {
@@ -178,8 +182,31 @@ impl Modes {
     pub(super) fn taken(&mut self) -> Option<Mode> {
         self.taken.take()
     }
+    /// Between two turns the user has picked another mode. `poll` passes it on.
+    pub(super) fn rule(&mut self, mode: Mode) {
+        (self.wish, self.due) = (mode, Some(mode))
+    }
+    /// Claude is heard with this mode. An answer to a change can have waited for that.
+    pub(super) fn heard_with(&mut self, mode: Mode) {
+        if self.wish != mode {
+            self.rule(mode)
+        }
+        if let Some(change) = &mut self.change {
+            change.at = Instant::now()
+        }
+    }
+    /// A change that Claude Code has not answered yet.
+    pub(super) fn changing(&self) -> bool {
+        self.change.is_some()
+    }
+    /// Whether the line is the answer to it, or names the mode that is in force since.
+    pub(super) fn concerns(&self, line: &Value<'_>) -> bool {
+        let named = line["subtype"].text() == "status" && line["permissionMode"].exists();
+        named || self.change.as_ref().is_some_and(|c| answers(line, &c.id))
+    }
     /// What the next message is sent with.
     fn pick(&mut self, mode: Mode, plan: bool) {
+        (self.wish, self.due) = (mode, None);
         self.carded &= (mode, plan) == (self.mode, self.plan);
         self.watch.pick(mode);
         if self.change.is_some() {
@@ -192,6 +219,16 @@ impl Modes {
     /// Nobody can tell what is in force, so the next message says it again.
     fn unsure(&mut self) {
         (self.change, self.real, self.away) = (None, None, true)
+    }
+    /// Claude Code does not say whether it has changed the mode. What was in force before
+    /// may go on, and the window shows that.
+    fn stuck(&mut self, out: &mut dyn Sink) {
+        let real = self.real.as_deref().and_then(mode);
+        self.unsure();
+        if real.is_some() {
+            self.watch.see(real, true, out)
+        }
+        out.event(Event::Notice(STUCK.into()))
     }
     /// The user's own mode is wanted after another one. Claude can also begin to plan
     /// by itself. If the user has seen that plan, the next message answers it.
@@ -330,7 +367,8 @@ impl Modes {
         });
         Ok(())
     }
-    /// Passes on what the user picks while the turn runs, one change after the other.
+    /// Passes on what the user picks while the turn runs or after it, one change after the
+    /// other.
     pub(super) fn poll(
         &mut self,
         pipe: &mut Pipe,
@@ -340,25 +378,33 @@ impl Modes {
     ) -> Result<(), String> {
         if let Some(change) = &self.change {
             if pipe.ignored(change.at) >= ANSWER {
-                self.unsure();
-                out.event(Event::Notice(STUCK.into()))
+                self.stuck(out)
             }
             return Ok(());
         }
-        let Some(mode) = out.take_mode() else {
+        let due = self.due.take();
+        let Some(mode) = due.or_else(|| out.take_mode()) else {
             return Ok(());
         };
-        self.taken = Some(mode);
+        self.wish = mode;
+        if due.is_none() {
+            self.taken = Some(mode)
+        }
         // The mode counts for what comes after the plan.
         if self.plan {
             return Ok(());
         }
-        let named = name(mode, false).or(self.own.as_deref());
-        let Some(named) = named.filter(|named| *named != FULL || self.free) else {
-            out.event(Event::Notice(later(mode)));
-            return Ok(());
+        let named = match name(mode, false).or(self.own.as_deref()) {
+            Some(FULL) if !self.free => {
+                out.event(Event::Notice(later(mode)));
+                return Ok(());
+            }
+            Some(named) => named.to_owned(),
+            // No other mode than the user's own was in force so far.
+            None if !self.away => return Ok(()),
+            // Which one that is, only the next message asks. The narrowest counts until then.
+            None => ASK.to_owned(),
         };
-        let named = named.to_owned();
         if mode != Mode::Provider {
             if let Err(e) = mark(lock, id) {
                 self.taken = None;
@@ -387,10 +433,7 @@ impl Modes {
             Some(real) => self.now(real, out),
             // Whatever is in force could be freer than what the user wants.
             None if change.named != ASK => self.change(pipe, ASK)?,
-            None => {
-                self.unsure();
-                out.event(Event::Notice(STUCK.into()))
-            }
+            None => self.stuck(out),
         }
         Ok(true)
     }

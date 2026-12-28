@@ -163,11 +163,12 @@ impl App {
         // Keep the request readable even with a queue and an SSH status bar.
         // The draft and pending messages stay on the tab.
         let reviewing = permit.is_some() && self.height < 600.;
-        let question = if t.wants() == Some(crate::permit::Want::Answer) {
-            permit.take()
-        } else {
-            self.suggestions(c)
+        let question = match t.wants() {
+            Some(crate::permit::Want::Answer) => permit.take(),
+            _ => None,
         };
+        // Nobody waits for these. They leave the conversation free.
+        let permit = permit.or_else(|| self.open_questions(c));
         let content = stack![crate::layer::background(
             content.into(),
             question.is_some(),

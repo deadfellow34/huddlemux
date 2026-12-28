@@ -12,6 +12,9 @@ pub use crate::refusal::UNSENT;
 
 /// Stands in the features of a host and in those of a client.
 pub const FEATURE: &str = "asks";
+/// Stands in the features of a client that shows permissions of up to `stream::ROOM`
+/// bytes. An older one shows nothing but an error for a long one.
+pub const LONG: &str = "long-asks";
 
 /// What a client without the feature gets: a yes or no to what it knows, and
 /// nothing that was not asked before. Its card could hide a part of the rest.
@@ -98,6 +101,22 @@ fn asked(v: &Value<'_>) -> Question {
         options: v["options"].items().iter().map(option).collect(),
         ..Question::new(v["id"].text(), v["title"].text(), v["text"].text())
     }
+}
+
+/// Questions that the assistant goes on without, for the word about a running turn. An older
+/// window does not look at them, and the text of the answer has them too.
+pub(super) fn standing(questions: &[Question]) -> String {
+    if questions.is_empty() {
+        return String::new();
+    }
+    let list: Vec<_> = questions.iter().map(question).collect();
+    format!(r#""standing":[{}],"#, list.join(","))
+}
+/// The same in the window. None of them when not all can be shown.
+pub fn stand(list: &Value<'_>) -> Vec<Question> {
+    let list = list.items().iter().map(asked).collect();
+    let ask = Ask::with_questions("Soru", list);
+    if ask.fits() { ask.questions } else { vec![] }
 }
 
 /// The fields of an answer. A host that knows only `allow` reads the rest as a no.
@@ -205,7 +224,10 @@ mod tests {
             r#"{"action":"Komut","detail":"ls","questions":"x"}"#,
             r#"{"action":"Soru","detail":"","questions":[{"id":"a","text":"?"}]}"#,
             r#"{"action":"Soru","detail":"x","questions":[{"id":"a","text":"?","free":true}]}"#,
-            &format!(r#"{{"action":"Komut","detail":"{}"}}"#, "x".repeat(8193)),
+            &format!(
+                r#"{{"action":"Komut","detail":"{}"}}"#,
+                "x".repeat(crate::stream::ROOM + 1)
+            ),
         ] {
             assert_eq!(read(&parse(text.as_bytes()).unwrap()), None, "{text}");
         }

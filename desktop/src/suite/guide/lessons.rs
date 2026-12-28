@@ -119,7 +119,7 @@ pub(super) const LESSONS: &[Lesson] = &[
             ),
             (
                 "Ayrı klasör",
-                "Zaman Makinesi açıksa kayıtlı noktayı ayrı klasöre çıkar. Çalışma dizinin olduğu gibi kalır.",
+                "Geri dönüş noktaları açıksa kayıtlı noktayı ayrı klasöre çıkar. Çalışma dizinin olduğu gibi kalır.",
             ),
         ],
         command: "/historypoints",

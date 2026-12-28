@@ -96,6 +96,12 @@ impl App {
             Kind::Garbled => {
                 "Asistanın programı ya da Huddlemux eski kalmış olabilir, ikisini de güncelle."
             }
+            Kind::Busy => {
+                "Bu senden kaynaklanmıyor. Biraz bekleyip yeniden dene, sürerse başka bir model seç."
+            }
+            Kind::Offline => {
+                "Asistanın çalıştığı bilgisayarın internet bağlantısını, varsa VPN’i denetle, sonra yeniden dene."
+            }
             Kind::Unknown => match f.number {
                 Some(n) => {
                     return Some(format!(

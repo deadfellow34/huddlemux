@@ -7,7 +7,8 @@ use huddlemux_core::{
     connection::Connection,
     engine::Engine,
     hud::Hud,
-    stream::{Answer, Ask, Event, Sink, Tool},
+    mode::Mode,
+    stream::{Answer, Ask, Event, ROOM, Sink, Tool},
 };
 use std::{
     collections::VecDeque,
@@ -110,9 +111,12 @@ struct Window {
     says: VecDeque<Say>,
     stopped: bool,
     patience: Option<Duration>,
+    room: usize,
     /// Requests that were shown and wait for `decision`.
     open: Vec<(u64, Instant, Say)>,
     asked: Vec<Ask>,
+    /// What the user picks as soon as a request is open.
+    pick: Option<Mode>,
     text: String,
     notices: Vec<String>,
     steps: Vec<Tool>,
@@ -140,6 +144,9 @@ impl Sink for Window {
     }
     fn patience(&self) -> Option<Duration> {
         self.patience
+    }
+    fn room(&self) -> usize {
+        self.room
     }
     fn ask(&mut self, ask: &Ask, alive: &mut dyn FnMut() -> bool) -> Answer {
         let say = self.shown(ask);
@@ -172,6 +179,9 @@ impl Sink for Window {
             }
         }
     }
+    fn take_mode(&mut self) -> Option<Mode> {
+        self.pick.take_if(|_| !self.open.is_empty())
+    }
     fn decision(&mut self) -> Option<(u64, Answer)> {
         let due = |(_, at, say): &(u64, Instant, Say)| match say {
             Say::After(wait, _) => at.elapsed() >= *wait,
@@ -197,8 +207,10 @@ impl Window {
             says: says.into(),
             stopped: false,
             patience,
+            room: ROOM,
             open: vec![],
             asked: vec![],
+            pick: None,
             text: String::new(),
             notices: vec![],
             steps: vec![],
@@ -230,11 +242,21 @@ fn wait(
     says: Vec<Say>,
     patience: Option<Duration>,
 ) -> Option<Window> {
+    show(test, connection, lines, says, (patience, ROOM))
+}
+fn show(
+    test: &str,
+    connection: Connection,
+    lines: &str,
+    says: Vec<Say>,
+    (patience, room): (Option<Duration>, usize),
+) -> Option<Window> {
     if !inside(test, lines, &[]) {
         return None;
     }
     let mut chat = Chat::at(connection, std::env::current_dir().unwrap(), None).unwrap();
     let mut window = Window::new(&chat, says, patience);
+    window.room = room;
     let home = huddlemux_core::system::own().unwrap();
     let mut engine = Engine::default();
     window.end = engine.send(&mut chat, &home, "dene", &mut window);

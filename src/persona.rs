@@ -334,6 +334,14 @@ pub(crate) fn bare(text: String) -> String {
     let rest = &text[from + end + CLOSE.len()..];
     format!("{}{}", text[..from].trim_end(), rest)
 }
+/// The same for a log, where the words can only stand behind the message.
+pub(crate) fn unframed(text: &str) -> &str {
+    let from = text.rfind(OPEN).or_else(|| text.rfind(LEGACY_OPEN));
+    match from {
+        Some(from) if text.ends_with(CLOSE) => text[..from].trim_end(),
+        _ => text,
+    }
+}
 
 #[cfg(not(test))]
 fn own() -> Result<PathBuf, String> {

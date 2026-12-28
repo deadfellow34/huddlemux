@@ -16,6 +16,8 @@ use std::{path::Path, sync::atomic::AtomicBool};
 pub const FEATURE: &str = "branches";
 /// The word that tells of the actions `commit` and `patch`.
 pub const COMMITS: &str = "branch-commit";
+pub const AT_WORK: &str =
+    "Bu projede bir asistan ya da alt ajan çalışıyor. Bitince veya onu durdurunca tekrar dene.";
 /// Most bytes of the lines that are read before a commit.
 const PATCH: usize = 64 * 1024;
 /// So many of the newest go into one answer.
@@ -24,6 +26,10 @@ const MOST: usize = 400;
 /// What only looks needs no permission to write.
 pub fn looks(action: &str) -> bool {
     matches!(action, "list" | "patch")
+}
+/// What puts other files in the place of those that somebody may be working on.
+pub fn moves(action: &str) -> bool {
+    matches!(action, "switch" | "take")
 }
 /// The lines of these files that a commit would take, all of them without names. The flag
 /// says that there are more than fit.
@@ -53,10 +59,19 @@ fn names(v: &Value<'_>) -> Vec<String> {
     let names = v["paths"].items().iter().map(|p| p.text().to_owned());
     names.filter(|p| !p.is_empty()).collect()
 }
+/// What runs the hooks of a project. That can take minutes, and the flag ends it.
+pub(super) type Work = Box<dyn FnOnce(&AtomicBool) -> Result<String, String> + Send>;
+fn notice(words: &str) -> String {
+    format!(r#"{{"notice":{}}}"#, quote(words))
+}
 #[derive(Default)]
 pub struct Roads(Option<(String, Merge)>);
 impl Roads {
+    /// Waits for the hooks as well.
     pub fn answer(&mut self, v: &Value<'_>, dir: &Path) -> Result<String, String> {
+        if let Some(work) = self.work(v, dir)? {
+            return work(&AtomicBool::new(false));
+        }
         match v["action"].text() {
             "list" => {
                 let (all, _) = branch::branches(dir)?;
@@ -71,17 +86,6 @@ impl Roads {
                 let plan = Commit::prepare(dir, "review", &names(v), None)?;
                 let (patch, cut) = plan.review()?;
                 Ok(format!(r#"{{"patch":{},"cut":{cut}}}"#, quote(&patch)))
-            }
-            "commit" | "reviewed" => {
-                let commit = Commit::prepare(dir, v["message"].text(), &names(v), None)?;
-                let expected = (v["action"].text() == "reviewed").then(|| v["review"].text());
-                let done = commit.run_reviewed(expected, &mut |_| (), &AtomicBool::new(false));
-                let done = done.map_err(|e| e.message)?;
-                Ok(format!(r#"{{"notice":{}}}"#, quote(&done.message)))
-            }
-            "switch" => {
-                let words = Switch::prepare(dir, v["name"].text(), v["new"].yes())?.apply()?;
-                Ok(format!(r#"{{"notice":{}}}"#, quote(&words)))
             }
             "merge" => {
                 let merge = Merge::prepare(dir, Source::Branch(v["name"].text().into()))?;
@@ -99,17 +103,39 @@ impl Roads {
                 self.0 = Some((code, merge));
                 Ok(told)
             }
+            _ => Err(BAD.into()),
+        }
+    }
+    /// The part of a request that can take long, ready to run beside the others. None for one
+    /// that is answered at once.
+    pub(super) fn work(&mut self, v: &Value<'_>, dir: &Path) -> Result<Option<Work>, String> {
+        let action = v["action"].text();
+        Ok(Some(match action {
+            "commit" | "reviewed" => {
+                let commit = Commit::prepare(dir, v["message"].text(), &names(v), None)?;
+                let expected = (action == "reviewed").then(|| v["review"].text().to_owned());
+                Box::new(move |stop| {
+                    let done = commit.run_reviewed(expected.as_deref(), &mut |_| (), stop);
+                    done.map(|d| notice(&d.message)).map_err(|e| e.message)
+                })
+            }
+            "switch" => {
+                let switch = Switch::prepare(dir, v["name"].text(), v["new"].yes())?;
+                // Half of the files would be old otherwise, so nobody can stop it.
+                Box::new(move |_| switch.apply().map(|words| notice(&words)))
+            }
             "take" => {
                 let (code, merge) = self.0.take().ok_or(STALE)?;
                 if code != v["code"].text() {
                     return Err(STALE.into());
                 }
-                let done = merge.run(&mut |_| (), &AtomicBool::new(false));
-                let done = done.map_err(|e| e.message)?;
-                Ok(format!(r#"{{"notice":{}}}"#, quote(&done.message)))
+                Box::new(move |stop| {
+                    let done = merge.run(&mut |_| (), stop);
+                    done.map(|d| notice(&d.message)).map_err(|e| e.message)
+                })
             }
-            _ => Err(BAD.into()),
-        }
+            _ => return Ok(None),
+        }))
     }
 }
 fn write(b: &Branch) -> String {

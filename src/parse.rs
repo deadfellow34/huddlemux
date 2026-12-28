@@ -305,11 +305,20 @@ impl Claude {
             log.cwd = row["cwd"].text().into();
         }
         let message = &row["message"];
-        let (rank, label) = match kind {
-            "custom-title" => (3, row["customTitle"].text()),
-            "ai-title" => (2, row["aiTitle"].text()),
-            "user" if self.rank == 0 && !row["isMeta"].yes() && !row["isSidechain"].yes() => {
-                (1, content(&message["content"]))
+        let (rank, label): (u8, std::borrow::Cow<'_, str>) = match kind {
+            "custom-title" => (3, row["customTitle"].text().into()),
+            "ai-title" => (2, row["aiTitle"].text().into()),
+            "user"
+                if self.rank == 0
+                    && !row["isMeta"].yes()
+                    && !row["isSidechain"].yes()
+                    && !crate::chat::injected(row) =>
+            {
+                match crate::chat::told(true, content(&message["content"])) {
+                    // A new chat of the terminal begins with this line, and it says nothing.
+                    Some((true, text)) if text != "/clear" => (1, text),
+                    _ => return,
+                }
             }
             "assistant" => {
                 update_model(log, message["model"].text());
@@ -329,7 +338,7 @@ impl Claude {
             _ => return,
         };
         if rank >= self.rank && !label.is_empty() {
-            log.title = title(label);
+            log.title = title(&label);
             self.rank = rank;
         }
     }
@@ -354,9 +363,10 @@ pub(crate) fn antigravity_call(row: &Value<'_>, at: i64, default_model: &str) ->
     } else {
         default_model.to_owned()
     };
+    // After a step back in the chat the numbers of its steps come again.
     let step_key = row["step_index"]
         .number::<u64>()
-        .map(|n| crate::cache::hash(format!("agy-step-{n}")));
+        .map(|n| crate::cache::hash(format!("agy-step-{n}-{at}")));
     Some(Call {
         at,
         model,
@@ -498,6 +508,13 @@ pub fn belongs_to(path: &Path, provider: Provider, id: &str, cwd: &Path) -> bool
     }
 }
 
+/// Whether others stood before the last call.
+fn last_only(calls: &mut Vec<Call>) -> bool {
+    let others = calls.len().saturating_sub(1);
+    calls.drain(..others);
+    others > 0
+}
+
 pub fn read(
     path: &Path,
     provider: Provider,
@@ -550,9 +567,8 @@ pub fn read(
             Provider::Claude => cl.event(&mut log, &row, at),
         }
         if preview {
-            // Presence of a call matters for otherwise untitled sessions.
-            log.calls.truncate(1);
-            cx.legacy.truncate(1);
+            // The last call says how full the chat is, and that something was said at all.
+            log.partial |= last_only(&mut log.calls) | last_only(&mut cx.legacy);
         }
         if before.0 && cx.meta {
             log.positions[0] = pos;
@@ -588,6 +604,7 @@ pub fn read(
             visit(pos, &line);
         }
         log.calls = saved.calls;
+        log.partial = saved.partial;
         log.last = saved.last;
         log.model = saved.model;
         log.positions = saved.positions;
@@ -654,5 +671,34 @@ mod tests {
         );
         assert_eq!(child.all().len(), 1);
         assert_eq!(child.all()[0].tokens.total, 15);
+    }
+
+    #[test]
+    fn a_chat_that_begins_with_clear_is_named_by_its_first_message() {
+        let row = |text: &str| {
+            let text = json::quote(text);
+            format!(
+                r#"{{"type":"user","sessionId":"s1","cwd":"/p","message":{{"role":"user","content":{text}}}}}"#
+            )
+        };
+        let clear = "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>";
+        let review = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>src</command-args>";
+        let printed = "<local-command-stdout>Tamam</local-command-stdout>";
+        let dir = std::env::temp_dir().join(format!("hmux-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.jsonl");
+        for (rows, name) in [
+            (
+                vec![clear, printed, "Testleri düzelt", "Sağ ol"],
+                "Testleri düzelt",
+            ),
+            (vec![review, "Sağ ol"], "/review src"),
+        ] {
+            let rows: Vec<_> = rows.into_iter().map(row).collect();
+            std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+            let log = read(&path, Provider::Claude, 1, None, None, false).unwrap();
+            assert_eq!(log.title, name);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

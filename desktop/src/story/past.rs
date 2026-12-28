@@ -86,51 +86,46 @@ pub(crate) fn messages(rows: Vec<Message>) -> Vec<Doc> {
     }
     docs
 }
-/// A retry can carry the same context again. Only the opening message needs
-/// the earlier conversation put before it.
+/// A chat that went on from another assistant, or came back from one, has what was said there
+/// before the words of the user. That stands over the message as quotes. A retry can carry the
+/// same ones again, and they are not shown twice.
 fn restored(docs: &mut Vec<Doc>, mut row: Message) -> Doc {
     if row.user
         && let Some((quotes, words)) = handoff::unpack(&row.text)
-        && (docs.is_empty() || same_context(docs, &quotes))
     {
         row.text = words.to_owned();
         let mut doc = Doc::from_message(row);
-        doc.continued = earlier(docs, quotes);
+        if !same_context(docs, &quotes) {
+            quote(docs, quotes);
+            doc.continued = true
+        }
         return doc;
     }
     Doc::from_message(row)
 }
+/// The last message that carried something had the same quotes.
 fn same_context(docs: &[Doc], quotes: &[(bool, String)]) -> bool {
-    docs.get(quotes.len()).is_some_and(|d| d.continued)
-        && docs
-            .iter()
-            .zip(quotes)
-            .all(|(doc, (user, text))| doc.user == *user && doc.raw == *text)
+    let quotes = quotes.iter().map(|(user, text)| (*user, text.as_str()));
+    let last = docs.iter().rposition(|d| d.continued);
+    last.is_some_and(|i| {
+        let told = docs[..i].iter().rev().take_while(|d| d.quote);
+        told.map(|d| (d.user, d.raw.as_str())).eq(quotes.rev())
+    })
 }
 /// A retry may start a later page. Keep its real message, never a second
 /// synthetic copy of the same history when the earlier page is prepended.
 pub(crate) fn reconcile(before: &[Doc], later: &mut Vec<Doc>) {
-    if let Some(n) = before.iter().position(|d| d.continued)
-        && later.get(n).is_some_and(|d| d.continued)
-        && before[..n]
-            .iter()
-            .zip(later.iter())
-            .all(|(a, b)| a.user == b.user && a.raw == b.raw)
-    {
+    let told = later.iter().take_while(|d| d.quote);
+    let told: Vec<_> = told.map(|d| (d.user, d.raw.clone())).collect();
+    let n = told.len();
+    if n > 0 && later.get(n).is_some_and(|d| d.continued) && same_context(before, &told) {
         later.drain(..n);
         later[0].continued = false;
     }
 }
-fn earlier(docs: &mut Vec<Doc>, quotes: Vec<(bool, String)>) -> bool {
-    if !docs.is_empty() {
-        return false;
-    }
-    docs.extend(
-        quotes
-            .into_iter()
-            .map(|(user, text)| Doc::quote(user, text)),
-    );
-    true
+fn quote(docs: &mut Vec<Doc>, quotes: Vec<(bool, String)>) {
+    let quotes = quotes.into_iter();
+    docs.extend(quotes.map(|(user, text)| Doc::quote(user, text)))
 }
 impl Tab {
     /// ACP may replay one question in several chunks. Wait for a complete
@@ -140,11 +135,13 @@ impl Tab {
         if user
             && let Some(doc) = self.docs.last().filter(|d| !d.continued)
             && let Some((quotes, words)) = handoff::unpack(&doc.raw)
-            && (self.docs.len() == 1 || same_context(&self.docs[..self.docs.len() - 1], &quotes))
         {
             let mut question = Doc::new(true, words.to_owned());
             self.docs.pop();
-            question.continued = earlier(&mut self.docs, quotes);
+            if !same_context(&self.docs, &quotes) {
+                quote(&mut self.docs, quotes);
+                question.continued = true
+            }
             self.docs.push(question);
             self.reflow()
         }

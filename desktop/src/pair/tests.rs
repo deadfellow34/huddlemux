@@ -1,6 +1,8 @@
 use super::*;
+use crate::ssh::{Op, Ui};
 use crate::testing::Window as Screen;
 use crate::worker::Handle;
+use serde_json::json;
 
 fn listens(t: &mut Tab) {
     let (worker, orders) = Handle::idle();
@@ -135,6 +137,91 @@ fn over_ssh_the_question_goes_to_another_assistant_there() {
     assert!(a.pair.words.is_empty());
     assert!(a.tabs.last().unwrap().followups.pending.is_some());
     assert_eq!((a.current().id, a.pair.other), (first, Some(id)));
+}
+/// A chat of another computer beside the open one, and what it does there.
+fn far_beside(begun: bool) -> App {
+    let mut a = App::new().0;
+    a.width = 1500.;
+    a.far("Ofis", std::env::temp_dir());
+    a.tab().add_doc(Doc::new(true, "Uzak soru".into()));
+    a.ssh_offers(&["claude", "codex"]);
+    let _ = a.update(Act::Ask.into());
+    if begun {
+        begins(&mut a)
+    }
+    a
+}
+fn begins(a: &mut App) {
+    let t = a.tabs.last_mut().unwrap();
+    t.chat.id = Some("a1".into());
+    let s = t.ssh.as_mut().unwrap();
+    (s.starting, s.key) = (false, 5)
+}
+fn enters(a: &mut App, words: &str) {
+    let _ = a.update(Act::Text(words.into()).into());
+    let _ = a.update(Act::Send.into());
+}
+#[test]
+fn what_the_panel_could_not_send_yet_does_not_go_out_by_itself_later() {
+    let mut a = far_beside(false);
+    // The chat itself has a draft that begins with the same words.
+    a.tabs.last_mut().unwrap().draft = Content::with_text("Sonra bunu yapma");
+    enters(&mut a, "Sonra bunu");
+    assert!(sees(&a, "birazdan yeniden dene"));
+    begins(&mut a);
+    let _ = a.update(Msg::Tick);
+    let t = a.tabs.last().unwrap();
+    assert!(t.followups.pending.is_none() && t.notice.is_empty());
+    assert_eq!(t.draft.text().trim_end(), "Sonra bunu yapma");
+    assert_eq!(a.pair.words, "Sonra bunu");
+    // Another Enter sends it once, and nothing asks for it again.
+    let _ = a.update(Act::Send.into());
+    let t = a.tabs.last().unwrap();
+    assert_eq!(t.followups.submitted, "Sonra bunu");
+    assert!(t.error.is_empty() && a.pair.words.is_empty());
+    assert_eq!(t.draft.text().trim_end(), "Sonra bunu yapma");
+}
+#[test]
+fn the_answer_of_the_queue_to_the_panel_leaves_the_box_of_the_chat_alone() {
+    // Both boxes begin with the same words.
+    let sent = || {
+        let mut a = far_beside(true);
+        a.tabs.last_mut().unwrap().draft = Content::with_text("Sonra bunu yapma");
+        enters(&mut a, "Sonra bunu");
+        assert!(a.pair.words.is_empty());
+        a
+    };
+    let answer = |a: &mut App, result: Result<_, String>| {
+        let t = a.tabs.last().unwrap();
+        let s = t.ssh.as_ref().unwrap();
+        let (space, seq) = (s.space.clone(), s.seq + 1);
+        let result = result.map(|v| (seq, v));
+        let reply = Ui::Result(0, space, t.id, t.turn, Op::Queue, result);
+        let _ = a.update(Msg::Ssh(reply.into()));
+        a.tabs.last().unwrap().draft.text().trim_end().to_owned()
+    };
+    let mut a = sent();
+    let row = json!({"id":1,"turn":1,"text":"Sonra bunu"});
+    let queue = json!({"version":"2","serial":1,"paused":false,"rows":[row]});
+    assert_eq!(answer(&mut a, Ok(queue)), "Sonra bunu yapma");
+    assert_eq!(a.tabs.last().unwrap().followups.queue.rows().len(), 1);
+    // Refused, it has no other place than that box, before what stands there.
+    let refused = answer(&mut sent(), Err("Sıra dolu (16 mesaj).".into()));
+    assert_eq!(refused, "Sonra bunu\nSonra bunu yapma");
+}
+#[test]
+fn the_panel_keeps_a_message_while_the_one_before_it_is_still_on_its_way() {
+    let mut a = far_beside(true);
+    enters(&mut a, "Önce bunu");
+    assert!(a.pair.words.is_empty());
+    enters(&mut a, "Sonra bunu");
+    assert_eq!(a.pair.words, "Sonra bunu");
+    assert_eq!(a.tabs.last().unwrap().followups.submitted, "Önce bunu");
+    assert!(sees(&a, "birazdan yeniden dene"));
+    // The same when the connection breaks before the first one has arrived.
+    a.tabs.last_mut().unwrap().ssh.as_mut().unwrap().key = 0;
+    let _ = a.update(Act::Send.into());
+    assert_eq!(a.pair.words, "Sonra bunu");
 }
 
 #[test]

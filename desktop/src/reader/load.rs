@@ -220,7 +220,7 @@ fn body(path: &Path, meta: &Metadata, name: &str) -> Result<Body, &'static str> 
         lines,
         strange,
         long: text.lines().any(|line| line.len() > LONG),
-        prose: (markdown(name) && meta.len() <= PROSE).then_some(text),
+        prose: (markdown(name) && meta.len() <= PROSE).then(|| crate::markup::page(&text).into()),
     }))
 }
 
@@ -291,6 +291,16 @@ mod tests {
         assert!(page(&t.root(), "src/a.rs", Some(&stamp)).is_some());
         t.write("oku.MD", "# Başlık\n".as_bytes());
         assert_eq!(t.text("oku.MD").prose.as_deref(), Some("# Başlık\n"));
+        let named = "---\nname: kur\ndescription: Kurar\n---\n# Başlık\n";
+        t.write("SKILL.md", named.as_bytes());
+        let read = t.text("SKILL.md").prose.unwrap();
+        assert_eq!(
+            read.trim_start(),
+            "# Başlık\n",
+            "names and values are left out"
+        );
+        t.write("not.md", "---\n**Özet:** iyi\n---\nSon".as_bytes());
+        assert!(t.text("not.md").prose.unwrap().contains("Özet"));
         t.write("uzun.json", "x".repeat(9000).as_bytes());
         assert!(t.text("uzun.json").long);
     }

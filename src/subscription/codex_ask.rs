@@ -308,6 +308,8 @@ pub(super) fn control(
     let (method, params) = (event["method"].text(), &event["params"]);
     let mut body = refused(method).to_owned();
     let mut why = None;
+    let command = method == COMMAND && active.is_some();
+    let ruled = command.then(|| pipe.refusal(params)).flatten();
     match (read(method, params, patch), active) {
         (Err(reason), _) => why = Some(reason),
         (Ok(ask), Some(out)) if !ask.permission() && !out.questions() => {
@@ -318,7 +320,8 @@ pub(super) fn control(
                 refusal::CODEX_QUESTION
             })
         }
-        (Ok(_), Some(_)) if method == COMMAND && pipe.refuses(params) => why = Some(refusal::RULE),
+        (Ok(_), Some(_)) if ruled.is_some() => why = ruled,
+        (Ok(ask), Some(out)) if ask.exceeds(out.room()) => why = Some(refusal::LONG),
         (Ok(ask), Some(out)) => {
             let answer = pipe.ask(out, &ask, &|line| over(event, line));
             let lost;

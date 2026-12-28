@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    refusal,
-    rules::Rules,
+    rules::{self, Rules, Ruling},
     stream::{Answer, Ask, visible},
 };
 /// Characters in the name of a lasting yes. Nobody would read more of them.
@@ -14,6 +13,8 @@ pub(super) struct Pending {
     allow: Option<Choice>,
     always: Option<Choice>,
     reject: Option<Choice>,
+    /// Only the user can say yes to it.
+    unsure: bool,
 }
 impl Pending {
     /// Whether the front end has given up on an answer.
@@ -85,15 +86,19 @@ impl Client {
         }
         if matches!(answer, Some(Answer::DenyWith(_))) {
             out.event(Event::Notice(refusal::UNSENT.into()))
+        } else {
+            self.down = !allowed && chosen.is_some()
         }
         self.respond(&req.id, chosen.as_ref().map(|c| c.id.as_str()))
     }
-    /// Full access came while cards were open: they are answered with it.
+    /// Full access came while cards were open: they are answered with it, but for those that only
+    /// the user can answer.
     pub(super) fn let_go(&mut self, out: &mut dyn Sink) -> Result<()> {
         if !self.free {
             return Ok(());
         }
-        let able = self.pending.iter().filter(|(_, p)| p.allow.is_some());
+        let able = |p: &Pending| p.allow.is_some() && !p.unsure;
+        let able = self.pending.iter().filter(|(_, p)| able(p));
         let keys: Vec<u64> = able.map(|(key, _)| *key).collect();
         for key in keys {
             self.answer(key, Some(Answer::Allow), out)?
@@ -109,6 +114,16 @@ impl Client {
             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"outcome":{outcome}}}}}"#
         ))
     }
+    /// Answers a request of the agent with a no that nobody has to read.
+    pub(super) fn decline(&mut self, v: &Value<'_>) -> Result<()> {
+        let id = v["id"].encode();
+        if v["method"].text() == "session/request_permission" {
+            return self.respond(&id, None);
+        }
+        self.pipe.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Unsupported"}}}}"#
+        ))
+    }
     /// Declines without a card and tells the window why.
     fn refuse(
         &mut self,
@@ -121,8 +136,9 @@ impl Client {
         self.respond(id, None)
     }
     /// The step says why it was turned down.
-    fn refused(&mut self, call: &Value<'_>, why: refusal::Why, out: &mut dyn Sink) {
+    pub(super) fn refused(&mut self, call: &Value<'_>, why: refusal::Why, out: &mut dyn Sink) {
         let tool = call["toolCallId"].text();
+        self.down = true;
         if let Some(t) = self.tools.get_mut(tool) {
             t.status = "Reddedildi".into();
             t.reason = why.into();
@@ -141,11 +157,31 @@ impl Client {
             out.event(Event::Tool(step))
         }
     }
-    /// A deny rule of the user stands in what the step would run.
-    fn blocked(&self, call: &Value<'_>) -> bool {
+    /// What the deny rules of the user say about what the step would run.
+    pub(super) fn ruling(&self, call: &Value<'_>) -> Ruling {
         let rules = Rules::for_project(&self.dir);
         let known = self.tools.get(call["toolCallId"].text());
-        forbids(&rules, known, call)
+        ruling(&rules, known, call)
+    }
+    /// Full access says yes to a request of this chat with which no deny rule can have to do, also
+    /// where nobody sees it. Only the access of this moment counts, and in doubt it is no yes.
+    pub(super) fn waves_through(&mut self, v: &Value<'_>) -> bool {
+        let p = &v["params"];
+        let call = &p["toolCall"];
+        let tool = call["toolCallId"].text();
+        // What came before the request may be unread, so it has to say itself what it runs.
+        let told = |input: &Value<'_>| matches!(input, Value::Object(all) if !all.is_empty());
+        let clear = self.tools.contains_key(tool)
+            || !matches!(call["kind"].text(), "execute" | "")
+            || [&call["rawInput"], &call["args"]].into_iter().any(told);
+        if !self.free || tool.is_empty() || !clear {
+            return false;
+        }
+        let Some(yes) = pick(p, "allow_once").or_else(|| always(p)) else {
+            return false;
+        };
+        let id = v["id"].encode();
+        self.seen.insert(id.clone()) && self.respond(&id, Some(&yes.id)).is_ok()
     }
     pub(super) fn request(
         &mut self,
@@ -156,9 +192,7 @@ impl Client {
         let id = v["id"].encode();
         let p = &v["params"];
         if v["method"].text() != "session/request_permission" {
-            return self.pipe.send(&format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Unsupported"}}}}"#
-            ));
+            return self.decline(v);
         }
         let t = &p["toolCall"];
         let tool = t["toolCallId"].text();
@@ -174,13 +208,15 @@ impl Client {
         let always = always(p);
         let reject = pick(p, "reject_once");
         self.tool(t, out);
-        if self.blocked(t) {
+        let ruling = self.ruling(t);
+        if ruling == Ruling::Blocked {
             self.refused(t, refusal::RULE, out);
             let no = reject.map(|no| no.id);
             return self.respond(&id, no.as_deref());
         }
         // Nobody has to read what is allowed anyway.
         if self.free
+            && ruling == Ruling::Free
             && let Some(yes) = allow.as_ref().or(always.as_ref())
         {
             if let Some(info) = self.tools.get_mut(tool) {
@@ -195,6 +231,9 @@ impl Client {
             None => Err(refusal::FULL),
         };
         let detail = match card {
+            Ok(detail) if detail.len() > out.room() => {
+                return self.refuse(&id, t, refusal::LONG, out);
+            }
             Ok(detail) => detail,
             Err(why) => return self.refuse(&id, t, why, out),
         };
@@ -203,10 +242,14 @@ impl Client {
         };
         info.status = "İzin bekliyor".into();
         out.event(Event::Tool(info.clone()));
+        let kind = match info.kind.as_str() {
+            "" => "other",
+            kind => kind,
+        };
         let ask = Ask {
             session: always.as_ref().map(lasting),
             lasting: always.is_some(),
-            ..Ask::new(&info.kind, &detail)
+            ..Ask::new(kind, &detail)
         };
         self.next += 1;
         let key = self.next;
@@ -222,6 +265,7 @@ impl Client {
                 allow,
                 always,
                 reject,
+                unsure: ruling == Ruling::Unsure,
             },
         );
         if let Some(answer) = answer {
@@ -231,19 +275,24 @@ impl Client {
     }
 }
 
-/// Some agents name the command only in the title of the step, or only when it begins.
-fn forbids(rules: &Rules, known: Option<&Tool>, call: &Value<'_>) -> bool {
-    let runs = match known {
-        Some(t) => {
-            matches!(&*t.kind, "execute" | "")
-                && [&t.name, &t.input].iter().any(|s| rules.refuses(s))
-        }
+/// Some agents name the command only in the title of the step, or only when it begins. What is
+/// kept of that is cut, so it counts only where the request itself names no command.
+pub(crate) fn ruling(rules: &Rules, known: Option<&Tool>, call: &Value<'_>) -> Ruling {
+    let inputs = [&call["rawInput"], &call["args"]];
+    let own = inputs.map(|input| rules.ruling_of_input(input));
+    let own = own.into_iter().max().unwrap_or_default();
+    if inputs.into_iter().any(rules::names_command) {
+        return own;
+    }
+    let (kind, lines) = match known {
+        Some(t) => (&*t.kind, vec![&*t.name, &*t.input]),
         // Too many steps are open to follow this one.
-        None => {
-            matches!(call["kind"].text(), "execute" | "") && rules.refuses(call["title"].text())
-        }
+        None => (call["kind"].text(), vec![call["title"].text()]),
     };
-    runs || rules.refuses_input(&call["rawInput"])
+    match kind {
+        "execute" | "" => own.max(rules.ruling(lines)),
+        _ => own,
+    }
 }
 
 #[test]
@@ -260,7 +309,7 @@ fn a_forbidden_command_is_found_wherever_the_agent_names_it() {
     };
     let test = |known: Option<Tool>, call: &str| {
         let call = crate::json::parse(call.as_bytes()).unwrap();
-        forbids(&rules, known.as_ref(), &call)
+        ruling(&rules, known.as_ref(), &call) == Ruling::Blocked
     };
     let bare = r#"{"toolCallId":"a"}"#;
     assert!(test(Some(step("execute", "rm -r -f x", "")), bare));
@@ -272,4 +321,45 @@ fn a_forbidden_command_is_found_wherever_the_agent_names_it() {
     assert!(!test(None, r#"{"kind":"read","title":"rm -rf.md"}"#));
     let raw = r#"{"kind":"execute","rawInput":{"executable":"rm","args":["-rf","x"]}}"#;
     assert!(test(None, raw));
+    assert!(test(
+        None,
+        r#"{"kind":"other","args":{"command":"rm -rf x"}}"#
+    ));
+}
+/// What the rules say when agy asks for this command, after it has told about its step.
+#[cfg(test)]
+pub(crate) fn asked(rules: &Rules, command: &str) -> Ruling {
+    let input = format!(r#"{{"CommandLine":{},"Cwd":"/x"}}"#, quote(command));
+    let name = quote(command);
+    let call = format!(r#"{{"kind":"execute","title":{name},"rawInput":{input}}}"#);
+    let call = crate::json::parse(call.as_bytes()).unwrap();
+    let mut step = Tool {
+        kind: "execute".into(),
+        name: title(command),
+        ..Default::default()
+    };
+    detail::fill(&mut step, &call);
+    ruling(rules, Some(&step), &call)
+}
+/// Only the begin of a long command is kept, without the end of the text in it.
+#[test]
+fn a_long_text_in_a_command_is_not_cut_for_the_rules() {
+    let rules = Rules {
+        deny: vec!["touch -ac".into()],
+        ..Default::default()
+    };
+    let prose = "Do not run it:\n\ntouch -c -a m\n\nIt is only a word here.\n".repeat(120);
+    let command = format!("cat > a.md <<'EOF'\n{prose}EOF");
+    assert_eq!(asked(&rules, &command), Ruling::Free);
+    let command = format!("{command}\ntouch -a -c m");
+    assert_eq!(asked(&rules, &command), Ruling::Blocked);
+    // The words after a program that nobody names say too little by themselves.
+    let call = r#"{"rawInput":{"args":["-c","-a","m"]}}"#;
+    let call = crate::json::parse(call.as_bytes()).unwrap();
+    let step = Tool {
+        kind: "execute".into(),
+        name: "touch -c -a m".into(),
+        ..Default::default()
+    };
+    assert_eq!(ruling(&rules, Some(&step), &call), Ruling::Blocked);
 }

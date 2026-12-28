@@ -172,7 +172,8 @@ impl App {
             {
                 s.modes = link.knows("modes");
                 s.frees = link.knows(huddlemux_core::mode::AGENTS);
-                s.hears = link.keeps_crews()
+                s.hears = link.keeps_crews();
+                s.rules = link.knows(huddlemux_core::remote::bridge::RULES)
             }
             let key = tab_key(t);
             if let Some(name) = key.as_deref().and_then(|key| self.notes.name(key))
@@ -313,6 +314,10 @@ impl App {
             } else {
                 None
             };
+            // Nothing was ever said in it, and it is not open here.
+            if r["silent"] == true && known.is_none() && tab.is_none() {
+                continue;
+            }
             let terminal = !get(r, "terminal").is_empty();
             let mut far = match (known, tab) {
                 (Some(row), _) => {

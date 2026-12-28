@@ -52,7 +52,7 @@ impl App {
             c,
         );
         let webhook = setting(
-            "Dış bildirimler (Telegram / Discord / Webhook)",
+            crate::suite::DialogKind::Webhook.title(),
             "Yanıt bittiğinde, hata oluştuğunda veya izin beklendiğinde dış kanala haber verir.",
             kit::press(
                 "Ayarla",
@@ -119,7 +119,7 @@ impl App {
                 )),
                 crate::awake::offered().then(|| self.awake_setting(c)),
             ], c),
-            group("Depolama ve geçmiş", [Some(setting("Zaman Makinesi", "Proje geçmişini aç, saklama süresini ve disk sınırını ayarla.", kit::press("Geçmişi yönet", kit::Look::Outline, Some(crate::suite::Act::Open(crate::suite::DialogKind::History).into())),c))], c),
+            group("Depolama ve geçmiş", [Some(setting(crate::suite::DialogKind::History.title(), "Proje geçmişini aç, saklama süresini ve disk sınırını ayarla.", kit::press("Geçmişi yönet", kit::Look::Outline, Some(crate::suite::Act::Open(crate::suite::DialogKind::History).into())),c))], c),
             group("Proje", rows, c)
         ]
         .spacing(22)

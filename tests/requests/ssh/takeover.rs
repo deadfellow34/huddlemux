@@ -14,7 +14,7 @@ impl Client {
         self.call("poll", &rest, |v| v["data"].encode())
     }
     /// Polls until the answer is so.
-    fn until(&mut self, revision: u64, what: &str) -> String {
+    pub(super) fn until(&mut self, revision: u64, what: &str) -> String {
         let start = Instant::now();
         loop {
             let now = self.at(revision);
@@ -25,7 +25,7 @@ impl Client {
             thread::sleep(Duration::from_millis(20))
         }
     }
-    fn says(&mut self, revision: u64, text: &str) {
+    pub(super) fn says(&mut self, revision: u64, text: &str) {
         let rest = format!(r#","revision":{revision},"text":"{text}""#);
         self.call("send", &rest, ok)
     }

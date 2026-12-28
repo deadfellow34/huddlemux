@@ -23,6 +23,9 @@ mod files;
 pub use data::{db_query, db_schema, is_readonly_sql};
 pub use files::*;
 
+fn missing(bin: &str) -> String {
+    format!("`{bin}` bulunamadı veya çalıştırılamadı.")
+}
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
     Ok(run_both(dir, bin, args, &[])?.0)
 }
@@ -33,7 +36,7 @@ fn run_both(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<(String, String), String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(crate::discovery::tool(bin, dir));
     cmd.envs(env.iter().copied());
     system::background(&mut cmd)
         .current_dir(dir)
@@ -41,9 +44,7 @@ fn run_both(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = cmd
-        .output()
-        .map_err(|_| format!("`{bin}` bulunamadı veya çalıştırılamadı."))?;
+    let out = cmd.output().map_err(|_| missing(bin))?;
     if !out.status.success() {
         let err = clean(&String::from_utf8_lossy(&out.stderr));
         return Err(if err.is_empty() {
@@ -217,31 +218,38 @@ pub struct ServiceItem {
     pub state: String,
     pub detail: String,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Services {
+    pub items: Vec<ServiceItem>,
+    /// Docker is installed but gave no answer, so its containers are missing here.
+    pub docker_silent: bool,
+}
 
-pub fn list_services(dir: &Path) -> Vec<ServiceItem> {
+/// The containers, and whether Docker is there but gave no answer.
+fn containers(dir: &Path, docker: &str) -> (Vec<ServiceItem>, bool) {
+    let format = "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Ports}}";
+    let out = match run_cmd(dir, docker, &["ps", "-a", "--format", format]) {
+        Ok(out) => out,
+        // Not everybody has Docker, and that is no error.
+        Err(e) => return (Vec::new(), e != missing(docker)),
+    };
     let mut items = Vec::new();
-    if let Ok(out) = run_cmd(
-        dir,
-        "docker",
-        &[
-            "ps",
-            "-a",
-            "--format",
-            "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Ports}}",
-        ],
-    ) {
-        for line in out.lines().take(30) {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 3 {
-                items.push(ServiceItem {
-                    name: clean(parts[0]),
-                    kind: "docker".into(),
-                    state: clean(parts[1]),
-                    detail: clean(parts.get(3).filter(|s| !s.is_empty()).unwrap_or(&parts[2])),
-                });
-            }
+    for line in out.lines().take(30) {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 3 {
+            items.push(ServiceItem {
+                name: clean(parts[0]),
+                kind: "docker".into(),
+                state: clean(parts[1]),
+                detail: clean(parts.get(3).filter(|s| !s.is_empty()).unwrap_or(&parts[2])),
+            });
         }
     }
+    (items, false)
+}
+
+pub fn list_services(dir: &Path) -> Services {
+    let (mut items, docker_silent) = containers(dir, "docker");
     // Listening local TCP ports
     #[cfg(target_os = "macos")]
     let port_out = run_cmd(dir, "lsof", &["-nP", "-iTCP", "-sTCP:LISTEN"]);
@@ -265,7 +273,10 @@ pub fn list_services(dir: &Path) -> Vec<ServiceItem> {
             }
         }
     }
-    items
+    Services {
+        items,
+        docker_silent,
+    }
 }
 
 /// `netstat` translates its states, so the ports that wait are known by the other side: they
@@ -327,8 +338,9 @@ pub fn docker_logs(dir: &Path, name: &str) -> Result<String, String> {
     Ok(format!("{out}{gap}{err}"))
 }
 
-pub fn encode_services(items: &[ServiceItem]) -> String {
-    let rows = items
+pub fn encode_services(all: &Services) -> String {
+    let rows = all
+        .items
         .iter()
         .map(|s| {
             format!(
@@ -341,11 +353,12 @@ pub fn encode_services(items: &[ServiceItem]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"items":[{rows}]}}"#)
+    let silent = all.docker_silent;
+    format!(r#"{{"items":[{rows}],"docker_silent":{silent}}}"#)
 }
 
-pub fn decode_services(v: &Value<'_>) -> Vec<ServiceItem> {
-    v["items"]
+pub fn decode_services(v: &Value<'_>) -> Services {
+    let items = v["items"]
         .items()
         .iter()
         .take(60)
@@ -356,7 +369,11 @@ pub fn decode_services(v: &Value<'_>) -> Vec<ServiceItem> {
             detail: clean(x["detail"].text()),
         })
         .filter(|s| !s.name.is_empty())
-        .collect()
+        .collect();
+    Services {
+        items,
+        docker_silent: v["docker_silent"].yes(),
+    }
 }
 
 // --- #5 Git Hunk Parser & Single-Hunk Reverter ---
@@ -624,6 +641,22 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         revert_hunk(&r.dir, &blocks[0].patch).unwrap();
         assert_eq!(r.read("w.txt"), "bir\r\niki\r\nüç\r\n");
+    }
+
+    #[test]
+    fn docker_that_does_not_answer_is_told_apart_from_none() {
+        let dir = std::env::temp_dir();
+        // Git stands for a program that is there and says no to these words.
+        assert_eq!(containers(&dir, "git"), (Vec::new(), true));
+        assert_eq!(containers(&dir, "huddlemux-no-docker"), (Vec::new(), false));
+        for docker_silent in [true, false] {
+            let all = Services {
+                items: Vec::new(),
+                docker_silent,
+            };
+            let sent = encode_services(&all);
+            assert_eq!(decode_services(&json::parse(sent.as_bytes()).unwrap()), all);
+        }
     }
 
     #[test]

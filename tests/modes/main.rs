@@ -32,6 +32,7 @@ mod quota;
 mod steer;
 mod stop;
 mod stored;
+mod text;
 
 /// Far more than any step here takes, also on a busy computer.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -94,6 +95,13 @@ impl Sink for Window {
                 self.told.push(text)
             }
             Event::Proposal(text) => self.told.push(format!("plan {text}")),
+            Event::Standing(list) => {
+                for q in list {
+                    let labels = q.options.iter().map(|o| o.label.as_str());
+                    let words: Vec<_> = std::iter::once(q.text.as_str()).chain(labels).collect();
+                    self.told.push(format!("asks {}", words.join(" ")))
+                }
+            }
             Event::Failure(f) => self.told.push(format!("failure {}", f.code)),
             Event::Commands(list) => {
                 let names: Vec<_> = list.iter().map(|c| c.name.as_str()).collect();

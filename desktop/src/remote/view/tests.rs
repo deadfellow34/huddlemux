@@ -41,9 +41,9 @@ fn a_wrong_field_of_the_form_is_named() {
         " https://pc.test-lab.ts.net:8743/ ".into(),
     )));
     assert!(a.remote.error.is_empty() && !has(&w.texts(&a), "https:// ile başlar"));
-    let _ = a.update(peer(Ui::Code("482 913".into())));
+    let _ = a.update(peer(Ui::Code("482 91".into())));
     w.settle_on(&mut a, "Bağlan");
-    under(&mut w, &a, "24 haneli");
+    under(&mut w, &a, "6 haneli");
     // The other computer let nobody in: it is the code or the account.
     a.remote.unmark();
     (a.remote.seq, a.remote.waiting) = (7, true);

@@ -14,11 +14,14 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
+    time::Duration,
 };
 
 const MAX_CHECKPOINTS: usize = 30;
 /// Its files would change under the hands of an assistant, or it would write over them.
 pub const AT_WORK: &str = "Bu klasörde bir asistan ya da alt ajan çalışıyor. Bitince veya onu durdurunca geri alabilirsin.";
+/// It would hold a part of what the restore brings back.
+pub const COMING: &str = "Bu klasörün anlık görüntüsü hâlâ alınıyor. Bitince yeniden dene.";
 /// Label of the state that a restore has replaced.
 const BEFORE: &str = "Geri almadan önceki hal";
 
@@ -31,7 +34,82 @@ pub struct Checkpoint {
     pub tree: String,
 }
 
+/// A snapshot that was asked for and is not there yet. An answer that is asked for after it
+/// waits, also in another process, so that nothing of it gets into the snapshot.
+pub struct Coming {
+    path: PathBuf,
+    // It ends with the process, whatever happens to that.
+    _held: system::Lock,
+}
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl Checkpoint {
+    /// Beside the other locks, so that only lists stand where the lists are.
+    fn locks(base: &Path, dir: &Path) -> PathBuf {
+        let list = Self::store_path(base, dir);
+        let name = list.file_stem().unwrap_or_default().to_string_lossy();
+        base.join("locks").join(format!("checkpoint-{name}"))
+    }
+    /// Where the snapshots of a folder that are not there yet have their marks.
+    fn marks(base: &Path, dir: &Path) -> PathBuf {
+        Self::locks(base, dir).with_extension("coming")
+    }
+    /// Says that a snapshot is asked for, before anybody begins with it.
+    pub fn coming(dir: &Path) -> Result<Coming, String> {
+        Self::coming_in(&system::own()?, dir)
+    }
+    pub fn coming_in(base: &Path, dir: &Path) -> Result<Coming, String> {
+        let marks = Self::marks(base, dir);
+        system::private(&marks).map_err(|e| e.to_string())?;
+        let code = crate::remote::random_code()?;
+        // Nobody sees it before it is locked. It would count as left behind until then, and
+        // one whose lock failed would stay.
+        let begun = Self::locks(base, dir).with_extension(&code);
+        let path = marks.join(code);
+        let held = system::lock(&begun, false).and_then(|held| {
+            fs::rename(&begun, &path).map_err(|e| e.to_string())?;
+            Ok(held)
+        });
+        let held = held.inspect_err(|_| {
+            let _ = fs::remove_file(&begun);
+        })?;
+        Ok(Coming { path, _held: held })
+    }
+    fn all_marks(base: &Path, dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+        let marks = fs::read_dir(Self::marks(base, dir)).into_iter().flatten();
+        marks.flatten().map(|e| e.path())
+    }
+    /// Somebody still takes the snapshot with this mark. One that was left behind goes.
+    fn is_coming(mark: &Path) -> bool {
+        if !mark.exists() {
+            return false;
+        }
+        match system::lock(mark, false) {
+            Ok(_left) => {
+                let _ = fs::remove_file(mark);
+                false
+            }
+            // Of another error nobody can say when it is over.
+            Err(why) => why == system::HELD,
+        }
+    }
+    /// Waits for the snapshots that were asked for up to now, as long as `goes_on` says so.
+    pub fn wait(dir: &Path, goes_on: impl Fn() -> bool) {
+        if let Ok(base) = system::own() {
+            Self::wait_in(&base, dir, goes_on)
+        }
+    }
+    pub fn wait_in(base: &Path, dir: &Path, goes_on: impl Fn() -> bool) {
+        for mark in Self::all_marks(base, dir) {
+            while Self::is_coming(&mark) && goes_on() {
+                thread::sleep(Duration::from_millis(20))
+            }
+        }
+    }
     fn store_path(base: &Path, dir: &Path) -> PathBuf {
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         base.join("checkpoints").join(format!(
@@ -79,6 +157,9 @@ impl Checkpoint {
         spare: Option<&str>,
     ) -> Result<Self, String> {
         let now = time::now();
+        // Two that are taken at once both stay in the list.
+        system::private(&base.join("locks")).map_err(|e| e.to_string())?;
+        let _list = system::lock(&Self::locks(base, dir).with_extension("lock"), true)?;
         let mut all = Self::list_in(base, dir);
         let nth = all.len();
         let cp = Self {
@@ -113,6 +194,9 @@ impl Checkpoint {
     pub fn restore_in(base: &Path, dir: &Path, id: &str) -> Result<Checkpoint, String> {
         if !safe_id(id) {
             return Err("Geçersiz anlık görüntü kimliği.".into());
+        }
+        if Self::all_marks(base, dir).any(|mark| Self::is_coming(&mark)) {
+            return Err(COMING.into());
         }
         let all = Self::list_in(base, dir);
         let cp = all

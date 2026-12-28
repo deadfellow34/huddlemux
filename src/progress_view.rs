@@ -3,10 +3,14 @@ use crate::{
     progress::{Detail, HISTORY, Progress},
 };
 pub trait ProgressView {
-    fn rows(&self, w: usize, expanded: bool) -> Vec<String>;
+    fn rows(&self, w: usize, expanded: bool) -> Vec<String> {
+        self.rows_of(w, expanded, &[])
+    }
+    /// The same with the text of running commands, by the names of their steps.
+    fn rows_of(&self, w: usize, expanded: bool, asked: &[(String, String)]) -> Vec<String>;
 }
 impl ProgressView for Progress {
-    fn rows(&self, w: usize, expanded: bool) -> Vec<String> {
+    fn rows_of(&self, w: usize, expanded: bool, asked: &[(String, String)]) -> Vec<String> {
         let mut rows = Vec::new();
         if self.level == Detail::Low {
             return rows;
@@ -76,18 +80,30 @@ impl ProgressView for Progress {
             ))
         }
         let most = if expanded { usize::MAX } else { 2 };
-        rows.extend(running(self, w, most, |_| true));
+        rows.extend(running(self, w, most, |_| true, asked));
         rows.into_iter().map(|s| clip(&s, w)).collect()
     }
 }
 /// The newest steps that still run, of those that `shown` takes by their name.
-pub fn running(p: &Progress, w: usize, most: usize, shown: impl Fn(&str) -> bool) -> Vec<String> {
+/// `asked` has the text of commands, by the names of their steps.
+pub fn running(
+    p: &Progress,
+    w: usize,
+    most: usize,
+    shown: impl Fn(&str) -> bool,
+    asked: &[(String, String)],
+) -> Vec<String> {
     let active = p.active.iter().filter(|(id, _)| shown(id));
-    let mut active = active.map(|(_, t)| t).collect::<Vec<_>>();
-    active.sort_by_key(|t| t.started);
+    let mut active = active.collect::<Vec<_>>();
+    active.sort_by_key(|(_, t)| t.started);
     active.drain(..active.len().saturating_sub(most));
-    let row =
-        |t: &&crate::progress::Tool| style(SKY, clip(&format!("  › {} · Çalışıyor", t.name), w));
+    let row = |(id, t): &(&String, &crate::progress::Tool)| {
+        let text = asked.iter().find(|(of, _)| of == *id).map(|(_, text)| text);
+        const RUNS: &str = " · Çalışıyor";
+        let room = w.saturating_sub(4 + width(RUNS)).max(4);
+        let what = clip(text.unwrap_or(&t.name), room);
+        style(SKY, clip(&format!("  › {what}{RUNS}"), w))
+    };
     active.iter().map(row).collect()
 }
 
@@ -95,16 +111,17 @@ pub fn agents(
     items: &[huddlemux_core::agents::Agent],
     w: usize,
     h: usize,
-    selected: usize,
+    chosen: Option<usize>,
     details: bool,
 ) -> Vec<String> {
     let mut lines = vec![];
-    let selected = selected.min(items.len());
+    let selected = chosen.unwrap_or(0).min(items.len());
     let more = if details && selected != 0 { 3 } else { 0 };
     let capacity = h.saturating_sub(more).max(1);
     let start = (selected + 1).saturating_sub(capacity);
     for idx in start..(start + capacity).min(items.len() + 1) {
-        let mark = if idx == selected { "›" } else { " " };
+        let here = chosen.is_some() && idx == selected;
+        let mark = if here { "›" } else { " " };
         let title = if idx == 0 {
             "Ana ajan".into()
         } else {
@@ -128,11 +145,7 @@ pub fn agents(
             )
         };
         let line = clip(&format!(" {mark} {title}"), w);
-        lines.push(if idx == selected {
-            style(MINT, line)
-        } else {
-            line
-        });
+        lines.push(if here { style(MINT, line) } else { line });
         if idx == selected && more > 0 {
             let a = &items[idx - 1];
             let mut meta = format!("    {} · {} sn", a.role, a.millis() / 1000);
@@ -195,6 +208,26 @@ mod tests {
         }
         assert_eq!((p.failed, p.tools), (1, 1));
         assert!(!out.contains("RAW"))
+    }
+    #[test]
+    fn a_running_command_can_say_what_it_is() {
+        let mut p = Progress::new(Detail::Medium);
+        p.start("a", "Bash");
+        p.start("b", "Read");
+        let asked = [("a".to_owned(), format!("npm run {}", "x".repeat(90)))];
+        let rows = p.rows_of(60, false, &asked);
+        assert!(
+            rows[0].contains("npm run x") && rows[1].contains("Read"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| width(r) <= 60 && r.contains("Çalışıyor"))
+        );
+        // Elsewhere only the name is told.
+        assert!(!p.rows(60, false).join("").contains("npm"));
+        p.level = Detail::Low;
+        assert!(p.rows_of(60, false, &asked).is_empty());
     }
     #[test]
     fn claude_stream_and_final_events_count_tools_once() {

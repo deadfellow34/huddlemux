@@ -76,6 +76,12 @@ impl App {
         ];
         let beside = [
             Some(setting(
+                "Sade arayüz",
+                "Araçlar, dikte, plan, çaba ve alt ajan düğmeleri gizlenir. Aramadan ve komutlarla yine açılırlar.",
+                switch(p.simple, Set::Simple(!p.simple).into(), c),
+                c,
+            )),
+            Some(setting(
                 "Belirgin kaydırma çubukları",
                 "Kaydırma çubuklarının kalınlığını ve kontrastını artırır.",
                 switch(

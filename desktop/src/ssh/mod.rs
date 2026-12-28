@@ -9,6 +9,7 @@ mod computers;
 mod delivery;
 pub(crate) mod devices;
 mod earlier;
+pub(crate) mod entered;
 mod events;
 pub(crate) mod fetch;
 pub(crate) mod files;
@@ -19,7 +20,7 @@ mod ledger;
 pub(crate) mod list;
 mod moved;
 mod once;
-mod own;
+pub(crate) mod own;
 mod place;
 mod returns;
 mod rounds;
@@ -204,7 +205,7 @@ pub(crate) fn message(event: Ui) -> Msg {
     Msg::Ssh(Arc::new(event))
 }
 /// The fields of the form.
-/// How often a lost connection is tried again by itself.
+/// How often a lost connection is tried again by itself when it is not the network that fails.
 const TRIES: u8 = 3;
 /// It is not tried any more, because only the user can mend what is wrong.
 const GIVEN_UP: u8 = u8::MAX;
@@ -439,7 +440,8 @@ pub struct Target {
     pub revision: u64,
     pub before: String,
     pub offset: usize,
-    /// The turn whose first answer runs, and its session as the host lists it.
+    /// The turn whose first answer runs, and its session as a host up to 0.23.3 lists it.
+    /// Later ones name it as the session of the chat at once.
     pub(crate) live_session: Option<(u64, String)>,
     pub terminal: String,
     /// The terminal that this window takes the chat from.
@@ -484,6 +486,14 @@ pub struct Target {
     /// It keeps sub-agents when the next message comes, and tells what the assistant says by
     /// itself.
     pub(crate) hears: bool,
+    /// It takes a mode between two turns as well, and tells which one counts.
+    pub(crate) rules: bool,
+    /// That one.
+    pub(crate) counts: Option<huddlemux_core::mode::Mode>,
+    /// The one that it was asked for last, until it has taken it.
+    pub(crate) asked: Option<crate::composer::modes::Asked>,
+    /// The one of the last message. An older host goes back to it.
+    pub(super) sent_mode: huddlemux_core::mode::Mode,
     pub(crate) beside: own::Beside,
     /// The same as it was before the message that the host has not taken yet.
     pub(super) resting: Option<own::Resting>,
@@ -491,6 +501,8 @@ pub struct Target {
     pub(super) cached_stamp: String,
     pub(super) cache_look: Option<steps::Look>,
     pub(super) cache_pending: bool,
+    /// The effort of the last answer was taken over, or another one was picked here.
+    pub(super) effort_known: bool,
 }
 impl Target {
     pub(crate) fn listed(space: &str, row: Option<&Value>) -> Self {
@@ -584,7 +596,9 @@ impl State {
             if permanent {
                 *tries = GIVEN_UP;
             }
-            if *tries >= TRIES {
+            // A network that is away comes back. With anything else more tries only do harm.
+            let passes = !permanent && transport::passes(&error);
+            if *tries >= if passes { returns::STEADY } else { TRIES } {
                 self.retry_errors.insert(id, error);
             }
         }
@@ -1087,15 +1101,7 @@ impl App {
                 }
                 for i in 0..self.tabs.len() {
                     if self.tabs[i].ssh.as_ref().is_some_and(|s| s.space == space) {
-                        let opts = self.cached_acp_options(
-                            self.tabs[i].chat.connection,
-                            Some(&space),
-                            self.tabs[i].chat.model.as_deref(),
-                        );
-                        self.tabs[i].options_ready = false;
-                        if self.tabs[i].chat.connection.profile().is_some() {
-                            self.tabs[i].options = opts.unwrap_or_default();
-                        }
+                        self.offers_again(i, &space)
                     }
                 }
                 if quiet {
@@ -1245,6 +1251,7 @@ impl App {
             modes: knows("modes"),
             frees: knows(huddlemux_core::mode::AGENTS),
             hears: knows(huddlemux_core::remote::bridge::OWN_TURNS),
+            rules: knows(huddlemux_core::remote::bridge::RULES),
             ..Target::listed(space, row)
         });
         self.apply_bypass_policy(&mut tab);

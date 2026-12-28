@@ -206,3 +206,22 @@ fn a_request_can_be_taken_back_behind_many_lines() {
     let no = r#"{"behavior":"deny","message":"Huddlemux izin vermedi."}"#;
     assert_eq!(turn.answers(), [said(1, no)]);
 }
+
+#[test]
+fn a_whole_file_is_shown_before_it_is_written() {
+    // About as long as a file of a project may be.
+    let file = "let sayı = 1;\\n".repeat(1500);
+    let input = format!(r#"{{"file_path":"/x/uzun.rs","content":"{file}"}}"#);
+    let lines = [INIT, &asks(1, "Write", &input, ""), "?", END];
+    let Some(turn) = play(
+        "claude::a_whole_file_is_shown_before_it_is_written",
+        Connection::Claude,
+        &lines.join("\n"),
+        vec![Say::Now(Answer::Allow)],
+    ) else {
+        return;
+    };
+    assert_eq!(turn.end, Ok(()));
+    assert_eq!(turn.asked[0].detail, input);
+    assert!(turn.answers()[0].contains(r#""behavior":"allow""#));
+}

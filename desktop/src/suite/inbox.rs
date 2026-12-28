@@ -173,7 +173,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("bell", c.fg, 18.),
-                title: "Gelen kutusu".into(),
+                title: super::DialogKind::Inbox.title().into(),
                 body,
                 bar: row![
                     super::back_to_hub(),

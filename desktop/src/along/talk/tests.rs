@@ -471,3 +471,16 @@ fn the_palette_and_the_plus_lead_there_too() {
     assert_eq!(a.current().along.told(), "2 eski sohbet");
     assert!(sent(&a).contains("Analiz et") && sent(&a).contains("Hazır"));
 }
+#[test]
+fn a_summary_in_several_quotes_hides_no_message_that_did_not_fit() {
+    let begin = "This session is being continued from a previous conversation";
+    let recap = |lines: usize| (true, format!("{begin}.\n{}", "satır\n".repeat(lines)));
+    for (older, more) in [(1, true), (0, false)] {
+        let mut said = vec![recap(3000), (false, "Oldu".to_owned())];
+        said.splice(0..0, (0..older).map(|_| recap(2)));
+        let source = Source::Said(said, false);
+        let (_, gist) = source.gist("Rapor", Connection::Codex, None).unwrap();
+        assert!(gist.lines.len() > 3);
+        assert_eq!(gist.more, more);
+    }
+}

@@ -64,6 +64,8 @@ struct Beside {
     draft: Content,
     pictures: Vec<Shot>,
     along: Along,
+    /// The open field of a note, and the pasted text in view.
+    fields: (Option<crate::along::Noting>, Option<u64>),
 }
 
 impl Tab {
@@ -137,16 +139,20 @@ impl Tab {
         }
     }
     fn box_aside(&mut self) -> Beside {
+        // A note may be written in this moment.
+        let fields = (self.noting.take(), self.pasted.take());
         let (pictures, along) = self.unload();
         Beside {
             turn: self.turn,
             draft: std::mem::take(&mut self.draft),
             pictures,
             along,
+            fields,
         }
     }
     fn box_again(&mut self, old: Beside) {
         (self.draft, self.pictures, self.along) = (old.draft, old.pictures, old.along);
+        (self.noting, self.pasted) = old.fields;
         if self.turn != old.turn {
             self.held = None
         } else {

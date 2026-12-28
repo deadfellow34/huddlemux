@@ -2,13 +2,21 @@
 //! answer back. An older host sends and takes no more than a yes or no.
 use super::*;
 use huddlemux_core::{
-    remote::bridge::{OWN_TURNS, ask},
-    stream::{Answer, Ask},
+    remote::bridge::{OWN_TURNS, ask, silence},
+    stream::{Answer, Ask, Question},
 };
+use std::time::Duration;
 
+/// After so long without a request the window says that it is still there.
+pub(super) const SPEAKS: Duration = Duration::from_secs(12);
+/// After so long without a word the host takes the window for gone and gives its chats free, as
+/// soon as no answer is at work there any more. By then ssh has long given up here
+/// (`ServerAliveInterval`), and the last answer has come also over a slow line.
+const GONE: Duration = Duration::from_secs(60);
 /// What this client can show and answer, for its first message to a host.
 pub(super) fn hello() -> Value {
-    let mut hello = json!({"op":"hello","features":[ask::FEATURE, OWN_TURNS]});
+    let mut hello = json!({"op":"hello","features":[ask::FEATURE, ask::LONG, OWN_TURNS]});
+    hello[silence::ALIVE] = json!(GONE.as_secs());
     // What a review or a question tells an assistant over there is in this language too.
     if crate::lang::english() {
         hello[huddlemux_core::lang::FEATURE] = json!("en")
@@ -23,6 +31,12 @@ pub(super) fn whole(hello: &Value) -> bool {
 pub(super) fn read(permit: &Value) -> Option<Ask> {
     ask::read(&huddlemux_core::json::parse(permit.to_string().as_bytes())?)
 }
+/// Questions that the assistant goes on without. An older host tells none.
+pub(super) fn standing(v: &Value) -> Vec<Question> {
+    let list = v["standing"].to_string();
+    let list = huddlemux_core::json::parse(list.as_bytes());
+    list.map_or_else(Vec::new, |list| ask::stand(&list))
+}
 /// The answer for the host, and what the user has to know about it. It has to
 /// fit already here: an older host looks at nothing but the yes or no.
 fn reply(token: &str, asked: &Ask, answer: Answer, whole: bool) -> (Value, Option<&'static str>) {
@@ -35,6 +49,16 @@ fn reply(token: &str, asked: &Ask, answer: Answer, whole: bool) -> (Value, Optio
     request["token"] = json!(token);
     let lost = !whole && matches!(answer, Answer::DenyWith(_));
     (request, lost.then_some(ask::UNSENT))
+}
+impl Tab {
+    /// An answer did not get there. The host names all that still waits with its next word,
+    /// and what has no card is new to this window then.
+    pub(super) fn asks_again(&mut self) {
+        let shown: Vec<_> = self.pending.iter().map(|p| p.key).collect();
+        if let Some(s) = &mut self.ssh {
+            s.tokens.retain(|key, _| shown.contains(key))
+        }
+    }
 }
 impl App {
     /// Sends the answer to a request of this tab. The host checks it again before
@@ -72,7 +96,7 @@ mod tests {
         permit::Act,
         worker::{PATIENCE, Request as Card},
     };
-    use huddlemux_core::stream::{Choice, Question};
+    use huddlemux_core::stream::Choice;
 
     fn command() -> Ask {
         Ask {
@@ -146,7 +170,7 @@ mod tests {
     fn both_ends_say_what_they_can_do() {
         assert_eq!(
             hello(),
-            json!({"op":"hello","features":["asks","own-turns-v1"]})
+            json!({"op":"hello","alive":60,"features":["asks","long-asks","own-turns-v1"]})
         );
         crate::lang::choose(crate::lang::Language::English);
         assert_eq!(hello()["lang"], "en");
@@ -159,6 +183,28 @@ mod tests {
         ] {
             assert!(!whole(&old));
         }
+    }
+
+    #[test]
+    fn a_request_whose_answer_did_not_arrive_is_shown_again() {
+        let (mut a, _) = App::new();
+        a.far("Ofis", "/srv/proje".into());
+        let _heard = a.far_hears();
+        let card = |a: &App| {
+            let first = a.current().pending.first();
+            first.map(|r| (a.current().id, r.turn, r.key))
+        };
+        let _ = a.far_asks();
+        let first = card(&a).expect("a card");
+        a.tab().reply.rest();
+        let _ = a.update(Msg::Permit(first, Act::Give(Answer::Allow)));
+        // The host has not got it yet.
+        let _ = a.far_asks();
+        assert_eq!(card(&a), None);
+        let _ = a.far_misses_the_answer();
+        assert!(!a.current().error.is_empty());
+        let _ = a.far_asks();
+        assert!(card(&a).is_some_and(|again| again != first));
     }
 
     #[test]

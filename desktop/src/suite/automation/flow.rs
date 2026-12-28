@@ -1029,7 +1029,7 @@ impl App {
             g.answers.clear();
             p.save();
             p.flow.project = None;
-            return self.toast(Toast::new("Orkestratör zinciri tamamlandı."));
+            return self.toast(Toast::new("Asistan zinciri tamamlandı."));
         };
         g.input = g.stage_output(g.first, g.end);
         g.stage(next, false);
@@ -1689,7 +1689,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{app, finish, pipeline};
+    use super::super::tests::{app, finish, pipeline, planned};
     use super::*;
     use crate::worker::Handle;
 
@@ -2208,8 +2208,7 @@ mod tests {
     fn sprint_stop_cancels_worker_and_returns_task_to_board() {
         let mut a = app();
         let project = a.automation_project(a.current());
-        a.extra.suite.sprint.running = true;
-        a.extra.suite.sprint.queue = vec![(11, "Test".into()), (12, "Stop".into())];
+        planned(&mut a, &[(11, "Test"), (12, "Stop")]);
         let _ = a.advance_sprint(project, Connection::Codex);
         let _ = a.suite_act(Act::SprintStop);
         assert!(a.tabs[1].cancelled);

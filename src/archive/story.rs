@@ -79,7 +79,7 @@ pub fn story(path: &Path, chat: &Chat, end: Option<u64>) -> io::Result<Story> {
     let first = reader.border();
     reader.read(&oldest);
     for end in ends.iter().rev().skip(1) {
-        reader.read(&log.chunk(*end)?.1)
+        reader.read(&log.told(*end)?.1)
     }
     let page = first..reader.border();
     reader.complete(&mut log, end, &page)?;
@@ -95,7 +95,7 @@ fn walk(log: &mut Archive, chat: &Chat, end: u64) -> io::Result<(Vec<u64>, Vec<u
     let mut ends = vec![end];
     let mut from = end;
     loop {
-        let (start, bytes) = log.chunk(from)?;
+        let (start, bytes) = log.told(from)?;
         if start == 0 {
             return Ok((ends, bytes, None));
         }
@@ -280,7 +280,7 @@ impl Reader {
                 draft.say(user, text, at);
             })
         } else if connection == Connection::LocalAcp(crate::connection::Profile::Antigravity) {
-            self.antigravity.row(draft, &row)
+            self.antigravity.row(draft, cwd, &row)
         } else if connection.provider() == Provider::Codex {
             self.codex.row(draft, cwd, row)
         } else {

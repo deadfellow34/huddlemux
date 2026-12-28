@@ -180,7 +180,11 @@ pub(crate) fn tables(text: &str) -> Vec<Table> {
         let mut table = vec![head];
         let row = |(deep, l): &(usize, &str)| *deep == depth && l.contains('|');
         while let Some((_, row)) = lines.next_if(row) {
-            table.push(cells(row))
+            let mut row = row.to_owned();
+            for at in crate::markup::surplus(&row, wide).into_iter().rev() {
+                row.insert(at, '\\')
+            }
+            table.push(cells(&row))
         }
         for row in &mut table {
             row.resize(wide, String::new());

@@ -13,6 +13,7 @@ use crate::{
 use huddlemux_core::{
     archive::Archive,
     chat::{Chat, Message},
+    handoff,
 };
 use iced::Task;
 use std::{
@@ -208,9 +209,13 @@ impl Job {
 fn quote(message: Message, words: &Words) -> Option<Quote> {
     if message.user && !huddlemux_core::chat::recap(&message.text) {
         // What went along of another chat is found there.
-        let own = huddlemux_core::handoff::own(&message.text);
-        let at = words.find(own).pop()?;
-        return Some(Quote::cut(own, at, true));
+        let own = handoff::own(&message.text);
+        // After a change of the assistant the messages before stand in front, as quotes.
+        let (told, own) = handoff::unpack(own).unwrap_or((Vec::new(), own));
+        let told = told.iter().rev().map(|(user, text)| (*user, text.as_str()));
+        return std::iter::once((true, own))
+            .chain(told)
+            .find_map(|(user, text)| Some(Quote::cut(text, words.find(text).pop()?, user)));
     }
     let page = iced::widget::markdown::Content::parse(&crate::paths::kept("", &message.text));
     let spots = prose::read(page.items(), Ink::new(true));

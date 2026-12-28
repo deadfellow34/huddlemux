@@ -18,6 +18,7 @@ pub(super) fn turn(provider: Provider, asks: bool) -> (Slot, Output) {
         hud: Hud::new(&slot.chat, &Default::default()),
         progress: slot.progress.clone(),
         asks,
+        room: ROOM,
     };
     (slot, out)
 }
@@ -76,11 +77,10 @@ fn an_answer_counts_once_and_only_for_its_own_request() {
 
 #[test]
 fn a_late_answer_or_one_after_the_end_is_no_yes() {
-    let old = || Instant::now().checked_sub(PATIENCE).unwrap();
     let (mut slot, mut out) = turn(Provider::Codex, true);
     out.request(1, &command());
     let token = permits(&mut slot)[0].0.clone();
-    slot.progress.lock().unwrap().permits[0].at = old();
+    slot.progress.lock().unwrap().permits[0].until = Instant::now();
     assert!(permits(&mut slot).is_empty());
     assert!(slot.answer(&token, Answer::Allow).is_err());
     assert_eq!(out.decision(), Some((1, Answer::Deny)));
@@ -88,7 +88,7 @@ fn a_late_answer_or_one_after_the_end_is_no_yes() {
     out.request(2, &command());
     let token = permits(&mut slot)[0].0.clone();
     slot.answer(&token, Answer::Allow).unwrap();
-    slot.progress.lock().unwrap().permits[0].at = old();
+    slot.progress.lock().unwrap().permits[0].until = Instant::now();
     assert_eq!(out.decision(), Some((2, Answer::Deny)));
     // The turn is stopped between the answer and the look at it.
     out.request(3, &command());
@@ -194,4 +194,51 @@ fn a_client_that_can_send_a_note_hears_that_it_got_lost() {
             assert!(!told.contains("Başka"));
         }
     }
+}
+
+#[test]
+fn a_tool_server_that_does_not_start_is_told_over_ssh_too() {
+    let (mut slot, mut out) = turn(Provider::Codex, true);
+    let told = "“depo” adlı MCP sunucusu açılamadı, araçları bu sohbette yok: No such file";
+    out.event(Event::Notice(told.into()));
+    let reply = slot.poll(0, None).unwrap();
+    let reply = parse(reply.as_bytes()).unwrap();
+    assert_eq!(reply["reply"]["notice"].text(), told);
+}
+
+#[test]
+fn the_plan_of_a_turn_reaches_the_window_when_the_turn_ends() {
+    let plan = "# Plan\n\n1. \"Şema\"yı yaz.";
+    let (mut slot, mut out) = turn(Provider::Codex, true);
+    out.event(Event::Proposal("# Eski".into()));
+    out.event(Event::Proposal(plan.into()));
+    assert!(!slot.poll(0, None).unwrap().contains("Şema"), "it runs on");
+    slot.progress.lock().unwrap().active = false;
+    let told = slot.poll(0, None).unwrap();
+    let told = parse(told.as_bytes()).unwrap();
+    assert_eq!(told["proposal"].text(), plan);
+    // A turn without a plan says nothing about one.
+    let (mut slot, _out) = turn(Provider::Codex, true);
+    slot.progress.lock().unwrap().active = false;
+    assert!(!slot.poll(0, None).unwrap().contains("proposal"));
+}
+
+#[test]
+fn a_request_waits_as_long_as_a_window_looks_at_the_chat() {
+    let (mut slot, mut out) = turn(Provider::Claude, true);
+    assert_eq!(out.patience(), None);
+    out.request(1, &question());
+    // The time without a window is nearly over when one looks again.
+    let soon = Instant::now() + Duration::from_secs(60);
+    slot.progress.lock().unwrap().permits[0].until = soon;
+    let told = slot.poll(0, None).unwrap();
+    let told = parse(told.as_bytes()).unwrap();
+    assert!(told["patient"].yes(), "the window counts nothing down");
+    let hours = slot.progress.lock().unwrap().permits[0].until - Instant::now();
+    assert!(hours > Duration::from_secs(60 * 60), "{hours:?}");
+    let token = told["permits"].items()[0]["token"].text();
+    let given = Answer::Choices(vec![vec!["Evet".into()]]);
+    slot.answer(token, given.clone()).unwrap();
+    assert_eq!(out.decision(), Some((1, given)));
+    assert!(!slot.poll(0, None).unwrap().contains("patient"));
 }

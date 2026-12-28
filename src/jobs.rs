@@ -354,7 +354,7 @@ impl Jobs {
         if api && env::var_os(provider.key()).is_none_or(|s| s.is_empty()) {
             return Err(format!("{} tanımlı değil.", provider.key()));
         }
-        let mut cmd = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+        let mut cmd = Command::new(crate::system::program().map_err(|e| e.to_string())?);
         cmd.args(aside::args(chat, provider, api, from));
         for key in [
             "OPENAI_API_KEY",

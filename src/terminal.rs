@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 mod ahead;
 #[cfg(any(windows, test))]
 mod keys;
+mod stay;
+pub use stay::Stay;
 
 #[cfg(any(
     target_os = "macos",

@@ -210,7 +210,7 @@ impl App {
             ),
         };
         // Also what the user took out of the list.
-        let missed = carry.missed + carry.excerpts.len().saturating_sub(carry.count);
+        let missed = carry.missed + carry.messages().saturating_sub(carry.chosen());
         let missed = match (missed, carry.older) {
             (0, false) => None,
             (0, true) => Some("daha eski mesajlar dışarıda kalıyor".to_owned()),

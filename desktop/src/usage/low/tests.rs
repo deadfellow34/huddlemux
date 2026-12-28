@@ -382,3 +382,21 @@ fn an_exhausted_irrelevant_model_group_does_not_raise_a_warning() {
     let _ = a.tell_low();
     assert!(a.toast.is_some());
 }
+
+#[test]
+fn a_used_up_group_of_agy_warns_only_the_chats_with_its_models() {
+    let mut a = app();
+    let t = a.tab();
+    t.chat.connection = Connection::LocalAcp(Profile::Antigravity);
+    t.state.model = "claude-opus-5-5".into();
+    let groups = br#"{"groups":[
+        {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.0}]},
+        {"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.8}]}
+    ]}"#;
+    t.limits = allowance::agy(&json::parse(groups).unwrap(), time::now());
+    let _ = a.tell_low();
+    assert!(a.toast.is_none());
+    a.tab().state.model = "gemini-4-neon-high".into();
+    let _ = a.tell_low();
+    assert!(a.toast.is_some());
+}

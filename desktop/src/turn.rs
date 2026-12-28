@@ -365,11 +365,9 @@ impl Tab {
                 ..Default::default()
             });
             user.input = Some(input);
-            user.continued = self.spent.is_some()
-                || self
-                    .continuation
-                    .as_ref()
-                    .is_some_and(|p| p.through == self.docs.len());
+            let first = |p: &crate::transfer::Continuation| p.through == self.docs.len();
+            let first = self.continuation.as_ref().is_some_and(first);
+            user.continued = self.spent.is_some() || first && !self.quotes_wait();
             user.came = sent.map(|_| std::time::Instant::now());
             user.hold(message.pictures);
             self.add_doc(user);

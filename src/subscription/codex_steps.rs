@@ -172,7 +172,7 @@ pub(crate) fn step(cwd: &Path, done: bool, item: &Value<'_>) -> Option<Tool> {
 }
 fn hint(cwd: &Path, item: &Value<'_>) -> String {
     if item["type"].text() == "commandExecution" {
-        safe_command(item["command"].text())
+        safe_command(&script(item["command"].text()))
     } else if let [f] = item["changes"].items() {
         file_hint(f["path"].text(), cwd)
     } else {
@@ -318,7 +318,7 @@ fn result(item: &Value<'_>) -> String {
 /// Codex reports one shell-quoted line. The script inside `sh -lc '…'` is what
 /// was asked. Only the lines Codex itself builds are taken apart: any other option
 /// can make the shell run something else than the last word.
-fn script(command: &str) -> Cow<'_, str> {
+pub(crate) fn script(command: &str) -> Cow<'_, str> {
     let raw = Cow::Borrowed(command);
     let Some(words) = words(command) else {
         return raw;

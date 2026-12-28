@@ -297,9 +297,10 @@ impl App {
             return None;
         }
         let label = match self.diagnostics.state(conn, &t.chat.cwd) {
-            State::Works => return None,
             State::Missing => "Asistanı kur ve oturum aç",
-            _ => "Oturum ve bağlantıyı denetle",
+            State::Broken => "Oturum ve bağlantıyı denetle",
+            // Nothing is known to be wrong. The first message tells when it is.
+            State::Works | State::Here | State::Looking | State::Trying => return None,
         };
         Some((label, Msg::Program(conn)))
     }
@@ -309,12 +310,13 @@ impl App {
         let pills = (partners.len() > 1).then(|| self.pills(&partners, width, c));
         let setup = self.assistant_setup().map(|(label, msg)| {
             let link = crate::kit::press_small(label, Look::Outline, Some(msg));
+            // It begins where the line above it and the message box begin.
             container(tip(
                 link,
                 "Kurulu programları açıp girişlerini sorar. Mesaj göndermez.",
                 tooltip::Position::Bottom,
             ))
-            .center_x(Fill)
+            .width(Fill)
         });
         let head = column![self.title_line(width, c), pills, setup]
             .spacing(GAP)

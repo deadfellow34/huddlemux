@@ -83,7 +83,6 @@ pub fn rights_for(conn: Connection, cards: &[Card], model: &str, now: i64) -> Ve
     let mut lines = Vec::new();
     let mut weekly = false;
     let matches = |name: &str| !model.is_empty() && model.eq_ignore_ascii_case(name);
-    let relevant = |c: &Card| matches(&c.group) || c.models.iter().any(|m| matches(m));
     // Claude Code names a family of models, such as "Opus", and not the model.
     let family = |scope: &str| {
         let name = scope.split(' ').next().unwrap_or_default();
@@ -102,7 +101,11 @@ pub fn rights_for(conn: Connection, cards: &[Card], model: &str, now: i64) -> Ve
         .filter(|c| c.provider == conn.provider())
         .max_by_key(|c| c.at)
         .and_then(|c| c.account);
-    let scoped = |c: &Card| c.provider == conn.provider() && c.account == owner;
+    let own = |c: &Card| c.provider == conn.provider() && c.account == owner;
+    // agy counts each group of models apart, and a chat uses up only its own.
+    let grouped = conn == Connection::LocalAcp(Profile::Antigravity)
+        && cards.iter().any(|c| own(c) && c.covers(model));
+    let scoped = |c: &Card| own(c) && (!grouped || c.group.is_empty() || c.covers(model));
     let global_week = cards.iter().any(|c| {
         scoped(c)
             && c.group.is_empty()
@@ -132,7 +135,7 @@ pub fn rights_for(conn: Connection, cards: &[Card], model: &str, now: i64) -> Ve
             }
             let general = card.group.is_empty() && w.scope.is_empty();
             let named = matches(&w.scope) || family(&w.scope);
-            let active = named || (w.scope.is_empty() && relevant(card));
+            let active = named || (w.scope.is_empty() && card.covers(model));
             let week = w.minutes == 10080;
             weekly |= week;
             let rank = match (week, general, active) {
@@ -264,5 +267,29 @@ mod tests {
         assert_eq!(used("claude-haiku-5-5"), [40, 20]);
         // Before the first answer the model is not known.
         assert_eq!([used("").len(), used("otomatik").len()], [4, 4]);
+    }
+    #[test]
+    fn the_quota_of_an_agy_group_belongs_to_the_models_of_its_makers() {
+        use crate::{allowance::agy, json::parse};
+        // The groups as agy 1.6.4 names them. It does not list their models.
+        let cards = agy(
+            &parse(br#"{"status":"SUCCESS","command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.0}]},
+                {"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.8}]}
+            ]}}}"#)
+            .unwrap(),
+            100,
+        );
+        let agy = Connection::LocalAcp(Profile::Antigravity);
+        let used = |model| {
+            let rows = rights_for(agy, &cards, model, 101);
+            let used = rows.iter().filter_map(|r| r.used);
+            used.map(|n| n.round() as i64).collect::<Vec<_>>()
+        };
+        assert_eq!(used("gemini-4-neon-high"), [100]);
+        assert_eq!(used("claude-opus-5-5"), [20]);
+        assert_eq!(used("gpt-oss-120b"), [20]);
+        // Without a group of its own nobody knows which one counts.
+        assert_eq!((used("").len(), used("grok-5").len()), (2, 2));
     }
 }

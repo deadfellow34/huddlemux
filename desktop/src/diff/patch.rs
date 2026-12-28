@@ -485,8 +485,11 @@ impl Reader {
                 self.marked.0.push(line[1..].to_owned())
             }
         } else if self.about(line) || line.trim().is_empty() || line.starts_with("\\ ") {
-        } else if follows(0, "@@ -") || follows(0, "+") || follows(0, "-") {
-            // Codex and ACP agents write the path alone on its line.
+        } else if (follows(0, "@@ -") || follows(0, "+") || follows(0, "-"))
+            && !(follows(0, "--- ") && follows(1, "+++ "))
+        {
+            // Codex and ACP agents write the path alone on its line. Before the names of a file
+            // stands only the title of the step.
             self.begin(line)
         } else {
             self.settle();

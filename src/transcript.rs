@@ -23,6 +23,7 @@ use page::Part;
 pub use page::{below, fit, keep_rows, keep_text, open, stale};
 pub use past::retold;
 use std::{
+    collections::HashSet,
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -292,11 +293,12 @@ pub fn warning(message: &str) {
     )])
 }
 
-struct Input {
+/// The keys are read here, or wait for whoever reads next. Without it Ctrl+C ends the program.
+pub struct Input {
     _guard: terminal::Guard,
 }
 impl Input {
-    fn open() -> Option<Self> {
+    pub fn open() -> Option<Self> {
         let guard = terminal::Guard::streaming().ok()?;
         let _ = io::stdout().write_all(b"\x1b[?2004h");
         Some(Self { _guard: guard })
@@ -328,10 +330,22 @@ pub struct Reply<'a> {
     started: bool,
     w: usize,
     depth: Depth,
+    /// What the running commands are, by the names of their steps.
+    asked: Vec<(String, String)>,
+    /// The steps that were turned down without a card, as far as the user knows of them.
+    refused: HashSet<String>,
+    /// The command that the user ends, until the assistant is asked to.
+    end: Option<String>,
 }
+/// More commands do not run at once.
+const ASKED: usize = 64;
 impl<'a> Reply<'a> {
     pub fn start(hud: &'a mut Hud, rich: bool, provider: String) -> Self {
+        // What the last answer left running still belongs to the chat.
+        let mut crew = std::mem::take(&mut hud.progress.agents);
+        crew.move_on();
         hud.progress = Progress::new(hud.progress.level);
+        hud.progress.agents = crew;
         let mut reply = Self {
             hud,
             monitor: None,
@@ -351,6 +365,9 @@ impl<'a> Reply<'a> {
             started: false,
             w: if rich { cols() } else { 80 },
             depth: Depth::default(),
+            asked: Vec::new(),
+            refused: HashSet::new(),
+            end: None,
         };
         reply.refresh();
         reply
@@ -373,10 +390,42 @@ impl<'a> Reply<'a> {
         self.painted = None;
     }
     fn poll(&mut self) {
-        self.draft.agent_count = self.hud.progress.agents.rows.len();
-        if self.input.is_some() && !self.draft.poll() {
+        let crew = self.hud.progress.agents.rows.len();
+        let draft = &mut self.draft;
+        draft.beside = crew + self.hud.left.rows().len();
+        draft.first = crate::shells_view::first(crew);
+        draft.selection = draft.selection.min(draft.beside);
+        draft.panel &= draft.beside > 0;
+        if self.input.is_some() && !draft.poll() {
             self.cancelled = true
         }
+        if std::mem::take(&mut draft.ends) {
+            let chosen = crate::shells_view::at(crew, &self.hud.left, draft.selection);
+            if let Some(id) = chosen.filter(|c| c.ends).map(|c| c.id.clone()) {
+                self.hud.left.end(&id);
+                self.end = Some(id)
+            }
+        }
+    }
+    /// The command itself, for this terminal only. The name of a step can also go elsewhere.
+    fn runs(&mut self, step: &huddlemux_core::stream::Tool) {
+        if !matches!(step.label(), "Bash" | "PowerShell" | "Komut") || step.input.trim().is_empty()
+        {
+            return;
+        }
+        let active = &self.hud.progress.active;
+        self.asked
+            .retain(|(id, _)| *id != step.id && active.contains_key(id));
+        if self.asked.len() < ASKED {
+            let title = huddlemux_core::chores::title(&step.input);
+            self.asked.push((step.id.clone(), title))
+        }
+    }
+    /// Nobody was asked about this step, so the user has to read why it was not done and what
+    /// helps. A step is told several times. True when this is news.
+    fn turned_down(&mut self, step: &huddlemux_core::stream::Tool) -> bool {
+        let why = step.reason.trim();
+        !why.is_empty() && self.refused.insert(format!("{}\n{why}", step.id))
     }
     /// Whether the thoughts and the steps are written between the words of the answer.
     fn deep(&self) -> bool {
@@ -491,36 +540,28 @@ impl<'a> Reply<'a> {
             vec![]
         } else if self.deep() {
             // The rest of it has been written above.
-            let mut rows = crate::progress_view::running(p, w, 2, |id| !self.depth.runs(id));
+            let mut rows = crate::progress_view::running(p, w, 2, |id| !self.depth.runs(id), &[]);
             rows.extend(self.depth.live(w));
             rows
         } else {
-            p.rows(w, false)
+            p.rows_of(w, false, &self.asked)
         };
         let agents = &p.agents.rows;
+        let left = &self.hud.left;
         if self.draft.panel {
-            progress = crate::progress_view::agents(
-                agents,
-                w,
-                budget,
-                self.draft.selection,
-                self.draft.details,
-            )
+            let place = self.draft.selection;
+            progress =
+                crate::shells_view::panel(agents, left, (w, budget), place, self.draft.details)
         } else {
+            let beside = crate::shells_view::beside(agents, left, w);
             let n = budget
-                .saturating_sub(usize::from(!agents.is_empty()))
+                .saturating_sub(usize::from(!beside.is_empty()))
                 .min(if h < 23 { 3 } else { 7 });
             if progress.len() > n {
                 progress.drain(..progress.len() - n);
             }
-            if !agents.is_empty() && budget > 0 {
-                progress.push(style(
-                    SKY,
-                    clip(
-                        &format!("  {} · Ctrl+B", huddlemux_core::agents::count(agents)),
-                        w,
-                    ),
-                ))
+            if !beside.is_empty() && budget > 0 {
+                progress.push(beside)
             }
         }
         let skip = live
@@ -692,6 +733,9 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
     fn take_direction(&mut self) -> Option<String> {
         self.draft.take_direction()
     }
+    fn take_end(&mut self) -> Option<String> {
+        self.end.take()
+    }
     fn session(&mut self, c: &huddlemux_core::chat::Chat) {
         if let Some(m) = self.monitor {
             m.identify(c)
@@ -716,7 +760,7 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
         self.pause_for_approval() && crate::approval::ask(action, detail)
     }
     fn event(&mut self, e: huddlemux_core::stream::Event) {
-        use huddlemux_core::stream::Event;
+        use huddlemux_core::stream::{Event, needed};
         if let Some(m) = self.monitor {
             m.event(&e)
         }
@@ -743,10 +787,34 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
                 self.tell();
                 self.refresh()
             }
+            Event::Tool(step) => {
+                self.runs(&step);
+                if !self.turned_down(&step) {
+                    return;
+                }
+                if self.rich {
+                    self.aside(Aside::refusal(&step.reason));
+                    self.refresh()
+                } else {
+                    eprintln!("{}", crate::model::clean(&step.reason))
+                }
+            }
+            Event::Chores(rows) => {
+                self.hud.left.tell(&rows);
+                self.refresh()
+            }
             Event::Remark(text) if self.deep() => {
                 self.think();
                 self.depth.remark(&text);
                 self.tell()
+            }
+            Event::Remark(text) if needed(&text) => {
+                if self.rich {
+                    self.aside(Aside::remark(&text));
+                    self.refresh()
+                } else {
+                    eprintln!("\n{text}")
+                }
             }
             Event::History(user, s) => {
                 self.push(&format!("{} · {s}\n", if user { "Sen" } else { "Ajan" }))
@@ -762,6 +830,76 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use huddlemux_core::stream::{Event, Sink, Tool};
+    #[test]
+    fn a_command_is_shown_by_its_own_words_and_ended_from_the_panel() {
+        let chat = crate::chat::Chat::new(crate::model::Provider::Codex, None).unwrap();
+        let mut hud = Hud::new(&chat, &Default::default());
+        let mut reply = Reply::start(&mut hud, false, "Codex".into());
+        let step = |id: &str, kind: &str, input: &str| {
+            Event::Tool(Tool {
+                id: id.into(),
+                kind: kind.into(),
+                input: input.into(),
+                ..Default::default()
+            })
+        };
+        reply.event(step("a", "commandExecution", "set -e\nnpm run dev"));
+        reply.event(step("b", "Read", "/yol/gizli.txt"));
+        assert_eq!(reply.asked, [("a".to_owned(), "npm run dev".to_owned())]);
+        let chore = |id: &str, ends| huddlemux_core::chores::Chore {
+            id: id.into(),
+            title: id.into(),
+            since: Instant::now(),
+            ends,
+        };
+        reply.event(Event::Chores(vec![chore("a", true), chore("c", false)]));
+        assert_eq!(reply.hud.left.rows().len(), 2);
+        for (place, ended) in [(0, None), (2, None), (1, Some("a"))] {
+            (reply.draft.panel, reply.draft.ends) = (true, true);
+            reply.draft.selection = place;
+            reply.poll();
+            assert_eq!(reply.take_end().as_deref(), ended, "{place}");
+            assert_eq!(reply.take_end(), None, "it is asked for once")
+        }
+        assert!(reply.hud.left.ends("a") && !reply.hud.left.ends("c"));
+        // The panel closes when nothing is left to be shown.
+        reply.event(Event::Chores(Vec::new()));
+        reply.poll();
+        assert!(!reply.draft.panel && reply.draft.selection == 0);
+    }
+    #[test]
+    fn a_step_that_nobody_was_asked_about_says_why_once() {
+        let chat = crate::chat::Chat::new(crate::model::Provider::Claude, None).unwrap();
+        let mut hud = Hud::new(&chat, &Default::default());
+        let mut reply = Reply::start(&mut hud, false, "Claude".into());
+        let step = |id: &str, reason: &str| Tool {
+            id: id.into(),
+            reason: reason.into(),
+            ..Default::default()
+        };
+        assert!(!reply.turned_down(&step("a", "")));
+        assert!(reply.turned_down(&step("a", "Uzun")));
+        assert!(!reply.turned_down(&step("a", "Uzun")) && reply.turned_down(&step("b", "Uzun")));
+    }
+    #[test]
+    fn a_sub_agent_that_still_works_comes_along_to_the_next_answer() {
+        let chat = crate::chat::Chat::new(crate::model::Provider::Claude, None).unwrap();
+        let mut hud = Hud::new(&chat, &Default::default());
+        for id in ["a", "b"] {
+            let line = format!(
+                r#"{{"type":"system","subtype":"task_started","task_id":"{id}","tool_use_id":"u{id}","task_type":"local_agent","description":"Ajan"}}"#
+            );
+            let line = crate::json::parse(line.as_bytes()).unwrap();
+            hud.progress.agents.claude(&line)
+        }
+        let end = r#"{"type":"system","subtype":"task_notification","task_id":"a","tool_use_id":"ua","status":"completed"}"#;
+        let end = crate::json::parse(end.as_bytes()).unwrap();
+        hud.progress.agents.claude(&end);
+        let reply = Reply::start(&mut hud, false, "Claude".into());
+        let crew = &reply.hud.progress.agents;
+        assert!(crew.running() && crew.rows.len() == 1, "{:?}", crew.rows);
+    }
     #[test]
     fn fenced_blocks_and_markdown_keep_text() {
         let mut md = Markdown::default();

@@ -543,7 +543,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Zaman Makinesi".into(),
+                title: super::DialogKind::History.title().into(),
                 sign: glyph("clock", c.fg, 18.),
                 body,
                 bar: row![

@@ -5,6 +5,7 @@ Görsel	Image
 Bu asistan uzak bilgisayarda kullanılamıyor.	This assistant is not available on the remote computer.
 Sıradaki mesajlar bu asistana ait. Geçişten önce sırayı tamamla veya temizle.	Queued messages belong to this assistant. Finish or clear the queue before switching.
 Aktarılabilecek metin yok. Sohbet geçmişi burada kalır.	No text is available to share. Your chat history stays here.
+Önceki konuşma ilk mesajınla birlikte gidecek. Komut bitince gönder, yazdığın kutuda duruyor.	The earlier conversation goes along with your first message. Send it when the command is done, your text stays in the box.
 {} → {} · İlk mesaja {} alıntı eklenecek	{} → {} · {} quotes will accompany your first message
 İlk mesaja {} alıntı eklenecek	{} quotes will accompany your first message
 {} mesaj dışarıda kalıyor	{} messages are left out
@@ -233,7 +234,7 @@ Bu projenin son sohbetlerinde bulunamadı. Elle yazılmış ya da sonradan deği
 İlk satır	First line
 Satır çok kısa	The line is very short
 Çalışırken bilgisayar uyumasın	Keep the computer awake while working
-Yalnızca burada bir yanıt veya görev çalışırken. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.	Only while an answer or a task runs here. The screen may turn off, and the computer still sleeps when you close the lid.
+Burada bir yanıt veya görev ya da SSH ile bağlı bir yanıt çalışırken. Kalıcı oturumlar bağlantısız da sürer, onlar sayılmaz. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.	While an answer or a task runs here, or an answer over SSH. Persistent sessions go on without a connection, so they do not count. The screen may turn off, and the computer still sleeps when you close the lid.
 İş panosu	Task board
 Yapılacak	To do
 Sürüyor	In progress
@@ -283,7 +284,9 @@ Asistan bu komutları arkada çalıştırıyor. Sohbet kapanınca durur.	The ass
 Asistan bu komutları diğer bilgisayarda, arkada çalıştırıyor.	The assistant runs these commands in the background on the other computer.
 Arkadaki komut bekleniyor	Waiting for the command in the background
 Arkadaki komut bekleniyor…	Waiting for the command in the background…
+Arkada çalışan alt ajan izin istedi	A sub-agent in the background asked for a permission
 Arkadaki iş bitince asistan kendisi devam etti	The assistant went on by itself when the background work was done
+Asistan hedefi için kendisi devam etti	The assistant went on by itself for its goal
 yeni başladı	just started
 {n} dakikadır	for {n} minutes
 {n} komut arkada çalışıyor	{n} commands run in the background
@@ -291,6 +294,7 @@ Arkada çalışanlar	Running in the background
 Arkada çalışıyor: {}	Running in the background: {}
 {} sürdü · {end}	took {} · {end}
 İki yanıtı karşılaştır	Compare two answers
+[… Yanıtın ortası sığmadı …]	[… The middle of the answer did not fit …]
 Önce ikinci sohbeti yanda aç.	First open the second chat beside this one.
 Önce iki yanıtın da bitmesini bekle.	First wait until both answers are done.
 İki sohbette de bir yanıt olmalı.	Both chats need an answer.
@@ -424,6 +428,7 @@ Proje çok büyük, listede her dosya yok.	The project is very large, not every 
 Çalışma modu	Mode
 Asistanın modu	The assistant’s mode
 “{}” geçerli, {} “{picked}” seçimini kabul etmedi	“{}” applies, {} did not accept “{picked}”
+Şu an “{real}” sürüyor, “{picked}” sonraki mesajında geçerli olur	“{real}” is still in force, “{picked}” applies from your next message
 Asistanın kendi modu geçerli, “{picked}” kabul edilmedi	The assistant’s own mode applies, “{picked}” was not accepted
 açık	on
 kapalı	off
@@ -485,7 +490,6 @@ Sohbeti özetle	Compact the chat
 Bu sohbette değişen dosyalar	Files changed in this chat
 {}\nDosyayı aç	{}\nOpen file
 Kullanım sayfasını aç	Open the usage page
-Asistanın seçtiği model	The model chosen by the assistant
 Terminalde sürdürmek için, bu klasörde:	To continue in the terminal, in this folder:
 {dir}\nKlasörü göster	{dir}\nShow folder
 Önbellek	Cache
@@ -1059,6 +1063,7 @@ Son mesajın yanıtsız kaldı. Yeniden göndermeden önce soldaki listeye bak, 
 Metnin 96 KiB sınırını aştığı için sonu saklanamadı.	Your text was over 96 KiB, so its end could not be kept.
 Göndermediğin yazılar 2 MiB sınırını aştığı için bu sohbettekilerin bir kısmı saklanamadı.	Your unsent texts were over 2 MiB, so some of those in this chat could not be kept.
 Aktardığın geçmiş saklanmadı. Gerekiyorsa eski sohbetten yeniden aktar.	The history you attached was not kept. Attach it again from the old chat if needed.
+Asistan değişikliği saklanmadı, sohbet önceki asistanla açıldı. İstersen yeniden değiştir.	The change of the assistant was not kept, so the chat is open with the one before. Change it again if you like.
 Sıra duraklatıldı, sen sürdürene kadar gönderilmez.	The queue is paused and sends nothing until you resume it.
 Bu sohbetin klasörü bulunamadı: {dir}. Klasörü geri koy ve sohbeti yeniden aç.	The folder of this chat was not found: {dir}. Put the folder back and open the chat again.
 Bu sohbetin klasörü bulunamadı: {}. Yeni bir klasör seç, yazdıkların duruyor.	The folder of this chat was not found: {}. Choose a new folder, what you wrote is kept.
@@ -1321,6 +1326,7 @@ bir web sayfasını açmak	to open a web page
 ağdaki bir sunucuya bağlanmak	to connect to a server on the network
 bu tur için ek izin	extra permission for this turn
 MCP aracı	MCP tool
+bir aracını kullanmak	to use one of its tools
 bir MCP aracını kullanmak	to use an MCP tool
 Araç	Tool
 {} bilgisayarında, {}	on {}, {}
@@ -1437,7 +1443,6 @@ Kişiselleştirme	Personalisation
 ayar üslup ton samimi coşku emoji uzunluk yanıt dili özel talimat custom instructions hakkında bellek hafıza hatırla memory not	setting style tone friendly energy emoji length answer language custom instructions about memory remember note
 Kısayollar	Shortcuts
 ayar tuş klavye	setting key keyboard
-ayar worktree çalışma ağacı klasör boyut yer sil kaldır temizle	setting worktree folder size space delete remove clean
 ayar mcp sunucu beceri skill talimat claude.md agents.md kural kalıcı izin komut alt ajan eklenti	setting mcp server skill instructions claude.md agents.md rule standing permission command subagent plugin
 ayar sağlayıcı kurulum giriş hesap program api anahtar	setting provider install sign in account program api key
 ayar kota hak sınır token ücret	setting limit quota token cost
@@ -1708,7 +1713,7 @@ Huddlemux o saatte kapalıysa açılınca hatırlatır.	If Huddlemux is closed a
 Bana hatırlat	Remind me
 Hatırlatmalar	Reminders
 Adresi paylaşan bilgisayarda yazdığı gibi gir, https:// ile başlar ve bir port ile biter.	Enter the address as shown on the sharing computer. It starts with https:// and ends with a port.
-Paylaşım kodu 24 haneli olmalı.	The sharing code must have 24 characters.
+Paylaşım kodu 6 haneli olmalı.	The sharing code must have 6 digits.
 Kod veya Tailscale hesabı kabul edilmedi. Paylaşan bilgisayardaki kodu yeniden yaz. İki bilgisayarda da aynı Tailscale hesabı açık olmalı.	The code or the Tailscale account was not accepted. Type the code from the sharing computer again. Both computers must use the same Tailscale account.
 Sohbet bulunamadı.	The chat was not found.
 Bağlanıyor…	Connecting…
@@ -1943,7 +1948,6 @@ Okunmadı	Unread
 Kendi kopyasında: {}	In its own copy: {}
 Geçmişi yüklemek için aç	Open to load the history
 Okunmadı yap	Mark as unread
-Yalnızca bu projeyi göster	Show only this project
 Oturum kimliği	Session ID
 Oturum kimliğini kopyala	Copy session ID
 Zamana göre sırala	Sort by time
@@ -1999,6 +2003,8 @@ Uzak sıra okunamadı.	The remote queue could not be read.
 Bağlantı koptuğu için son mesajının ulaştığı doğrulanamadı, kutuda duruyor. Birazdan sohbette görünürse yeniden gönderme.	The connection was lost, so it could not be confirmed that your last message arrived. It stays in the box. If it appears in the chat soon, do not send it again.
 Önce bağlantıyı, yazma iznini ve bekleyen işlemleri kontrol et.	First check the connection, the write permission and waiting actions.
 Uzak sıra için Huddlemux CLI’ı güncelle.	Update the Huddlemux CLI for the remote queue.
+Mesajın, yanıt başlayınca sıraya girecek.	Your message joins the queue as soon as the answer begins.
+Mesajın henüz gitmedi. Yazdıkların duruyor, birazdan yeniden dene.	Your message has not gone yet. Your words are kept, try again in a moment.
 Uzak oturum kimliği henüz bildirilmedi. Taslak korundu.	The remote session ID is not known yet. Your draft is kept.
 Dosya bu bilgisayara yazılamadı. Diskte yer kaldığından emin ol.	The file could not be written to this computer. Make sure there is room on the disk.
 Uzak bilgisayar dosyayı eksik gönderdi. Yeniden dene.	The remote computer sent an incomplete file. Try again.
@@ -2103,6 +2109,7 @@ Uzak bilgisayarın kimliği değişti. Bağlantı durduruldu.	The identity of th
 Uzak bilgisayar henüz tanınmıyor. Kimliğini aşağıdaki adımlarla doğrula, sonra bağlan.	The remote computer is not known yet. Verify its identity with the steps below, then connect.
 Uzak bilgisayar girişi kabul etmedi. Kullanıcı adı doğruysa anahtarını aşağıdaki adımlarla oraya ekle. Anahtarın parolalıysa ssh-agent çalışıyor olmalı.	The remote computer did not accept the sign-in. If the user name is right, add your key there with the steps below. If your key has a passphrase, ssh-agent must be running.
 Uzak bilgisayar yanıt vermedi. Açık ve aynı ağda olduğundan emin ol.	The remote computer did not respond. Make sure it is on and in the same network.
+SSH bağlantısı kurulamadı. Uzak bilgisayardaki SSH sunucusunu kontrol edip yeniden dene.	The SSH connection failed. Check the SSH server on the remote computer and try again.
 SSH bağlantısı kurulamadı. Adresi, portu ve uzak bilgisayardaki SSH sunucusunu kontrol et.	The SSH connection failed. Check the address, the port and the SSH server on the remote computer.
 SSH isteği boyut sınırını aştı.	The SSH request is over the size limit.
 SSH istek sırası dolu veya bağlantı kapandı.	The SSH request queue is full or the connection was closed.
@@ -3127,6 +3134,8 @@ Dosyalar inceleniyor	Looking at files
 Sona erdi	Ended
 {} sn sonra yeniden deneyebilirsin.	You can try again in {} s.
 Biraz bekleyip yeniden dene.	Wait a while and try again.
+Bu senden kaynaklanmıyor. Biraz bekleyip yeniden dene, sürerse başka bir model seç.	This is not caused by you. Wait a while and try again, and choose another model if it goes on.
+Asistanın çalıştığı bilgisayarın internet bağlantısını, varsa VPN’i denetle, sonra yeniden dene.	Check the internet connection of the computer the assistant runs on, and the VPN if there is one, then try again.
 Asistan bir neden bildirmedi.	The assistant gave no reason.
 bitmeden kesildi	cut off before the end
 Kalan kota	Remaining limits
@@ -3431,7 +3440,6 @@ Aşağıdaki görev için adım adım teknik plan hazırla, dosya adlarını bel
 Yapılan değişiklikleri denetle, testleri çalıştır ve varsa hataları düzelt:	Audit the changes made, run the tests, and fix any errors:
 Orkestratör zinciri durduruldu.	Orchestrator pipeline stopped.
 Önce zincir için bir görev yaz.	Write a task for the pipeline first.
-Orkestratör zinciri tamamlandı.	Orchestrator pipeline finished.
 Önceki aşamanın sonucuna uygun adım yok. Devam etmek için koşulları gözden geçir.	No step matches the previous stage’s result. Review the conditions to resume.
 Aşama tamamlandı. Devam edersen uygun bir sonraki aşama varsa başlar.	Stage complete. Resume to start the next matching stage, if any.
 Zincir {}/{}: {} ({}) başladı.	Pipeline {}/{}: {} ({}) started.
@@ -3441,7 +3449,6 @@ Plan → Kodla → İncele	Plan → Code → Review
 Kodla → İncele	Code → Review
 Zincire verilecek hedef görev…	Target task for the pipeline…
 Zinciri başlat	Start pipeline
-Orkestratör zinciri	Orchestrator pipeline
 Her adımın çıktısı bir sonraki asistana otomatik aktarılır (yerel ve SSH).	Each step's output is automatically passed to the next assistant (local and SSH).
 Otomatik doğrulama geçti.	Auto-verify passed.
 Otomatik doğrulama (`{cmd}`) çıkış kodu {code} ile başarısız oldu (deneme {attempt}/{max}). Lütfen hataları düzelt:\n```\n{out}\n```	Auto-verify (`{cmd}`) failed with exit code {code} (attempt {attempt}/{max}). Please fix the errors:\n```\n{out}\n```
@@ -3450,17 +3457,14 @@ Doğrulama başarısız (çıkış {code}).	Verification failed (exit {code}).
 Doğrulama komutu çalıştırılamadı: {e}	Verify command could not run: {e}
 Doğrulama çalışıyor…	Verification running…
 Son doğrulama geçti.	Last verification passed.
-Otomatik doğrulama döngüsü	Auto-verify loop
 Asistan yanıtını bitirince bu komut otomatik çalışır; hata çıkarsa çıktıyı asistana geri gönderip düzelttirir.	Runs this command automatically when the assistant finishes; on error, sends the output back to be fixed.
 Otomatik çalıştır	Run automatically
 Doğrulama komutu (ör. cargo check veya npm test)	Verify command (e.g. cargo check or npm test)
 Şimdi dene	Test now
 İş panosunda “Yapılacak” görev yok. Önce İş panosuna görev ekle.	No “To do” items on the board. Add tasks to the board first.
-Gece modu bitti: {ok}/{total} görev tamamlandı.	Night mode finished: {ok}/{total} tasks completed.
 Şu an çalışıyor: {}	Currently running: {}
 Sıradaki görev hazırlanıyor…	Preparing the next task…
 İş panosunda bekleyen görev: {todo_count}	Pending tasks on the board: {todo_count}
-Gece modunu başlat	Start night mode
 İş panosundaki “Yapılacak” görevleri sırayla yeni sohbetlerde çalıştırıp sabah özet raporu çıkarır (yerel ve SSH).	Runs “To do” items from the board sequentially in new chats and creates a morning summary report (local and SSH).
 İzin bekliyor · {tab_title}	Waiting for approval · {tab_title}
 Yanıt hazır · {title}	Answer ready · {title}
@@ -3477,7 +3481,6 @@ Açık PR'lar ({})	Open PRs ({})
 Boş bölme	Empty pane
 Değiştir	Switch
 2×2 Dörtlü Grid	2×2 Quad Grid
-Çoklu bölünmüş ekran (Split-Pane)	Multi-Pane Split View
 Yerel ve farklı SSH sunucularındaki sohbetleri aynı anda yan yana yönet.	Manage local and multi-SSH chats side by side at the same time.
 Komut yaz (ör. ls -la, git status, cargo check)…	Type a command (e.g. ls -la, git status, cargo check)…
 Port tüneli için bir SSH sohbeti açık olmalı.	An SSH chat must be open to create a port tunnel.
@@ -3486,14 +3489,12 @@ SSH port tüneli kapatıldı.	SSH port tunnel closed.
 Tünel aç ve önizle	Open tunnel & preview
 Uzak port (ör. 3000)	Remote port (e.g. 3000)
 Tünel aç	Open tunnel
-SSH port tünelleri & canlı önizleme	SSH port tunnels & live preview
 Uzak bilgisayardaki dev sunucularını SSH -L tüneliyle yerel tarayıcıda aç.	Open dev servers on the remote computer in your local browser via an SSH -L tunnel.
 Sohbette algılanan portlar	Ports detected in this chat
 Açık tüneller	Open tunnels
 Elle kayıt · {}	Manual snapshot · {}
 Anlık görüntü etiketi (isteğe bağlı)…	Snapshot label (optional)…
 Anlık görüntü al	Take snapshot
-Dosya anlık görüntüleri (Checkpoint)	File snapshots (Checkpoint)
 Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).	Captures working-tree snapshots without touching Git history and restores in one click (local and SSH).
 Her mesajdan önce otomatik anlık görüntü al	Auto-checkpoint before every message
 Çaba: {}	Effort: {}
@@ -3503,7 +3504,6 @@ Bu projede henüz `huddlemux.toml` yok. Oluşturarak varsayılan asistan, çaba 
 huddlemux.toml oluştur	Create huddlemux.toml
 MCP adı ve komut/URL gerekli.	MCP name and command/URL are required.
 Sunucu adı	Server name
-MCP & Beceri yöneticisi	MCP & Skills manager
 Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).	Toggle project `.mcp.json` servers and installed skills on or off (local and SSH).
 MCP Sunucuları ({})	MCP Servers ({})
 Dinleniyor… (konuş, bitince otomatik yazılır)	Listening… (speak, text inserts automatically)
@@ -3523,70 +3523,36 @@ Sıcak noktalar	Hotspots
 Orkestratör zinciri (çoklu ajan)	Orchestrator pipeline (multi-agent)
 Otonom gece koşusu (Sprint)	Autonomous night sprint
 GitHub Issue ve PR akışı	GitHub Issues & PRs flow
-Çoklu bölünmüş ekran (2×1 / 2×2)	Multi-pane split view (2×1 / 2×2)
 SSH port tünelleri ve önizleme	SSH port tunnels & preview
-Dosya anlık görüntüleri	File checkpoints
 Proje ayar dosyası	Project config file
 MCP ve beceri yöneticisi	MCP & skills manager
 Sesli giriş ve dikte	Voice input & dictation
-Dış bildirimler (Telegram / Discord / Webhook)	Outbound notifications (Telegram / Discord / Webhook)
 Yanıt bittiğinde, hata oluştuğunda veya izin beklendiğinde dış kanala haber verir.	Notifies an external channel when an answer finishes, errors, or waits for approval.
 Bu proje için varsayılan asistan, çaba düzeyi ve doğrulama komutunu tek dosyada tutar.	Keeps the default assistant, effort level, and verify command for this project in one file.
-araçlar pipeline zincir sprint gece split bölünmüş pty terminal port tünel github issue pr checkpoint anlık görüntü karar profil mcp webhook telegram discord	tools pipeline chain sprint night split pane pty terminal port tunnel github issue pr checkpoint snapshot decision profile mcp webhook telegram discord
-pipeline çoklu ajan claude codex antigravity	pipeline multi agent claude codex antigravity
-verify test derleme check otomatik düzelt	verify test build check auto fix
-split 2x1 2x2 grid yan yana çoklu ssh	split 2x1 2x2 grid side by side multi ssh
-port forward localhost preview tünel	port forward localhost preview tunnel
-gh issue pull request pr çöz	gh issue pull request pr solve
-decisions mimari karar kayıt	decisions architecture decision log
 voice mikrofon konuşma dikte	voice microphone speech dictation
 Plan → Kod → İncele	Plan → Code → Review
 Araçlar merkezi	Tools hub
 Uzak bilgisayardaki Huddlemux bu özelliği desteklemiyor. Önce orayı güncelle.	The Huddlemux on the remote computer does not support this feature yet. Update it first.
 Claude → Codex → Antigravity sıralı çoklu ajan akışı (/pipeline)	Sequential Claude → Codex → Antigravity multi-agent flow (/pipeline)
-Yanıt bitince test/derleme çalıştırıp hatayı asistana geri yollar (/verify)	Runs test/build on turn end and sends errors back to the assistant (/verify)
-İş panosundaki yapılacakları sırayla çalıştırıp raporlar (/sprint)	Runs board to-do items sequentially and builds a report (/sprint)
 Çalışma alanı	Workspace
-Yerel ve farklı SSH sohbetlerini 2×1 veya 2×2 aynı anda yönet (/split)	Manage local and multi-SSH chats side by side in 2×1 or 2×2 (/split)
 Renkli ANSI çıktılı çok sekmeli terminal, yerel ve SSH (/term)	Multi-tab terminal with ANSI colours, local and SSH (/term)
 Uzak sunucudaki localhost portlarını tek tıkla tarayıcıda aç (/ports)	Open remote localhost ports in your browser in one click (/ports)
 Açık issue'ları tek tıkla çöz veya taslak PR oluştur (/issues)	Solve open issues in one click or open a draft PR (/issues)
-Git geçmişini bozmadan çalışma dosyalarını kaydet ve geri al (/checkpoints)	Snapshot and restore working files without touching Git history (/checkpoints)
 Mimari kararları otomatik topla ve sohbetlere ekle (/decisions)	Auto-collect architectural decisions and inject into chats (/decisions)
 Proje başına asistan, çaba ve doğrulama varsayılanları (/profile)	Per-project defaults for assistant, effort, and verify command (/profile)
-Proje .mcp.json sunucularını ve becerileri aç/kapat (/mcp)	Toggle project .mcp.json servers and installed skills (/mcp)
-Yanıt, hata ve izin beklerken dış kanala haber gönder (/notify)	Notify an external channel on done, error, or waiting approval (/notify)
 Açık issue yok.	No open issues.
 Açık PR yok.	No open PRs.
 Açık port tüneli yok.	No open port tunnels.
 Anlık görüntü kaydedildi.	Snapshot saved.
 Henüz anlık görüntü yok.	No snapshots yet.
 Proje profili bu sohbete uygulandı.	Project profile applied to this chat.
+Proje profili uygulandı, ama “{name}” izni açılmadı. Bunu bir dosya açamaz, mesaj kutusundaki izin menüsünden kendin seç.	Project profile applied, but without the permission “{name}”. A file cannot give it. Choose it yourself in the permission menu of the message box.
+Proje profili uygulandı, ama “{name}” izni bu sohbette yok.	Project profile applied, but this chat has no permission “{name}”.
+İzin modu: {} · Dosyadan alınmaz	Permission mode: {} · Not taken from the file
 Ayarları bu sohbete uygula	Apply settings to this chat
 Kurulu beceri bulunamadı.	No installed skills found.
 Henüz proje kararı yok.	No project decisions yet.
-Araçlar merkezi (otomasyon, SSH, proje)	Tools hub (automation, SSH, project)
 Sesli okunacak yanıt yok.	No answer to read aloud.
-ci actions build kırmızı log pipeline	ci actions build failed log pipeline
-Canlı log & hata avcısı	Live log & crash watcher
-Blok bazlı geri alma (Hunk)	Single-hunk revert
-hunk diff parça geri al revert	hunk diff block revert undo
-Gizli bilgi & sızıntı koruması	Secret & PII guard
-secret pii key anahtar sızıntı tarama	secret pii key leak scan
-Akıllı bağlam araçları (@fn & @url)	Smart context tools (@fn & @url)
-symbol sembol url docs doküman token tasarrufu	symbol function url docs token saving
-Dosya gezgini & aktarım (Yerel & SSH)	File browser & transfer (Local & SSH)
-Docker, servisler & açık portlar	Docker, services & open ports
-Çoklu sunucu filosu (Fleet)	Multi-server fleet
-fleet filo çoklu ssh sunucu bakım	fleet multi ssh server maintenance
-Veritabanı şema & salt-okunur sorgu	Database schema & read-only query
-db sql sqlite postgres şema select	db sql sqlite postgres schema select
-Cerrahi bağlam budama (Token tasarrufu)	Surgical context pruning (Token saving)
-prune buda bağlam token azalt	prune trim context reduce tokens
-Sohbet etiketleri & çalışma alanları	Chat tags & workspaces
-tag etiket workspace çalışma alanı	tag label workspace group
-Şifreli ayar yedekleme & geri yükleme	Encrypted settings backup & restore
-backup yedek şifreli aktar senkron	backup export import encrypted sync
 Yedek asistanla sürdür (Kota devri)	Continue with backup assistant (Quota failover)
 failover handoff kota yedek asistan geçir	failover handoff quota backup assistant switch
 Sesli okumayı durdur	Stop reading aloud
@@ -3634,10 +3600,10 @@ Sesli okuma başladı.	Reading aloud started.
 Önceki asistan	Previous assistant
 \nLütfen bu bağlamdan kaldığımız yerden devam et.	\nPlease continue from this context.
 Henüz hata yakalanmadı. Log dosya yolu (ör. logs/app.log) veya docker:<ad> girip tara.	No errors captured yet. Enter a log file path (e.g. logs/app.log) or docker:<name> and scan.
+Hata bulunamadı. Yalnızca logun son bölümü taranır.	No errors found. Only the last part of the log is scanned.
 Yerel veya SSH proje loglarındaki / Docker loglarındaki son ERROR/PANIC bloklarını sıfır tokenla yakalar.	Captures the latest ERROR/PANIC windows from local/SSH project or Docker logs using zero tokens.
 Hatayı sohbete aktar	Send error to chat
 Geri alınacak değişiklik bloğu yok.	No diff hunks to revert.
-Blok bazlı değişiklik geri alma (Hunk)	Single-hunk diff revert
 Tüm dosyayı bozmadan yalnızca istediğin tek bir diff bloğunu geri sar (yerel ve SSH).	Reverts only the selected diff hunk without touching the rest of the file (local and SSH).
 Satır {} · {} ({})	Line {} · {} ({})
 Gönderim veya commit öncesi API anahtarı, özel anahtar ve kişisel adres sızıntısını yerel olarak tarar (0 token).	Locally scans for API keys, private keys, and personal endpoints before send or commit (0 tokens).
@@ -3657,6 +3623,7 @@ Henüz kayıtlı SSH sunucusu yok.	No saved SSH servers yet.
 Bakım komutu (ör. git status, uname -a)…	Maintenance command (e.g. git status, uname -a)…
 Yerel veya SSH sunucudaki konteynerleri ve dinleyen portları yönet, logları incele.	Manage containers and listening ports locally or over SSH and inspect logs.
 Çalışan konteyner veya dinleyen port bulunamadı.	No running containers or listening ports found.
+Docker yanıt vermedi. Burada yalnızca dinleyen portlar görünür.	Docker did not answer. Only listening ports are shown here.
 Son servis logları	Recent service logs
 SQLite dosyası veya postgres:// bağlantısı (yalnızca güvenli salt-okunur SELECT/PRAGMA/SHOW).	SQLite file or postgres:// URL (strictly read-only SELECT/PRAGMA/SHOW).
 Veritabanı (boş bırak: proje .sqlite bulur)	Database (leave empty to auto-find .sqlite)
@@ -3670,30 +3637,6 @@ Etiketli açık sohbetler	Tagged open chats
 Tema, kısayollar, kayıtlı istemler, komut kuralları, zincirler, etiketler ve kişiselleştirmeyi parolayla şifreleyip yedekler. API anahtarları ve webhook tokenları asla yedeklenmez.	Encrypts and backs up themes, shortcuts, saved prompts, rules, pipelines, tags, and personalisation. API keys and webhook tokens are never exported.
 Geri yükle	Restore
 Şifreli yedekle	Encrypted backup
-Otomasyon & Çoklu Ajan	Automation & Multi-Agent
-Orkestratör zinciri & Ajan Konseyi	Orchestrator pipeline & Agent Council
-Sabit şablonlar, özel zincir tasarımcısı ve 3’lü hakem konseyi (/pipeline)	Presets, custom pipeline builder, and 3-way referee council (/pipeline)
-Proje/Docker loglarındaki ERROR/PANIC bloklarını sıfır tokenla yakala (/logs)	Capture ERROR/PANIC windows from project/Docker logs with zero tokens (/logs)
-Kod, Git & Güvenlik	Code, Git & Security
-Issue çöz, PR yorumlarını çek ve kırılan CI loglarını tek tıkla düzelt (/issues)	Solve issues, pull PR review comments, and fix failing CI logs in one click (/issues)
-Dosyanın tamamını bozmadan tek bir diff bloğunu geri sar (/hunks)	Revert a single diff hunk without touching the rest of the file (/hunks)
-API anahtarı, özel anahtar ve .env sızıntılarını gönderim/commit öncesi yakala (/secrets)	Catch API keys, private keys, and .env leaks before send or commit (/secrets)
-Çalışma Alanı, SSH & Altyapı	Workspace, SSH & Infrastructure
-Gömülü terminal (VT100 & tmux)	Embedded terminal (VT100 & tmux)
-Renkli VT100 ızgaralı ve kalıcı tmux oturumlu terminal (/term)	Terminal with colour VT100 grid and persistent tmux sessions (/term)
-Uzak SSH ve yerel proje dosyalarını oku, mesaja ekle veya yaz (/files)	Browse, read, inject, or write remote SSH and local project files (/files)
-Uzak sunucudaki portları aç ve HTTP önizleme hatalarını denetle (/ports)	Open remote ports and inspect HTTP preview errors (/ports)
-Konteynerleri başlat/durdur, logları incele ve dinleyen portları gör (/services)	Start/stop containers, view logs, and list listening ports (/services)
-Kayıtlı SSH sunucularının sağlığını gör ve bakım komutu çalıştır (/fleet)	View health of saved SSH servers and run maintenance commands (/fleet)
-SQLite/Postgres şemasını incele ve güvenli SELECT sorgusu çalıştır (/db)	Inspect SQLite/Postgres schemas and run read-only SELECT queries (/db)
-Bağlam, Proje & Ayarlar	Context, Project & Settings
-Sadece tek fonksiyon gövdesi veya temiz web dokümanı ekle — token tasarrufu (/context)	Insert a single function body or clean web doc — saves tokens (/context)
-Cerrahi bağlam budama	Surgical context pruning
-Gereksiz ağır mesajları ayıklayıp hafif yeni sohbetle devam et (/prune)	Trim noisy heavy messages and continue in a lean new chat (/prune)
-Mimari kararları sakla ve sohbetlere ekle (/decisions)	Store architectural decisions and inject them into chats (/decisions)
-Proje profili & olay kancaları (huddlemux.toml)	Project profile & event hooks (huddlemux.toml)
-Proje varsayılanları ve onaylı [hooks] otomasyonu (/profile)	Project defaults and trusted [hooks] automation (/profile)
-Tema, kısayollar, kurallar ve istemleri parolayla şifreleyip taşı (/backup)	Encrypt and transfer themes, shortcuts, rules, and prompts (/backup)
 GitHub Actions CI hatasını analiz edip düzelt:\n```\n{log}\n```	Analyse and fix this GitHub Actions CI failure:\n```\n{log}\n```
 PR #{} inceleme yorumunu (`{loc}`, @{}) inceleyip gerekli düzeltmeyi yap:\n> {}	Review this PR #{} comment (`{loc}`, @{}) and apply the needed fix:\n> {}
 PR Yorumları	PR Comments
@@ -3736,7 +3679,7 @@ Araç merkezi	Tools hub
 Dosya, beceri veya MCP ara…	Search files, skills, or MCP…
 Hızlı kurallar	Quick rules
 Henüz kural eklenmedi.	No rules added yet.
-Onay sormadan çalışmasına izin verilen komut desenleri	Command patterns allowed without confirmation
+Onay sormadan çalışmasına izin verilen komut desenleri. Komut başka bir klasörde çalışacaksa ya da dosya yazan, veri gönderen veya program başlatan bir seçenek içeriyorsa yine sorulur.	Command patterns allowed without confirmation. You are still asked when the command would run in another folder or has an option that writes a file, sends data or starts a program.
 AGENTS.md · Ortak kurallar	AGENTS.md · Shared rules
 Claude Code, Codex ve Antigravity için ortak proje yönergesi	Shared project instructions for Claude Code, Codex, and Antigravity
 CLAUDE.md · Claude Code	CLAUDE.md · Claude Code
@@ -3834,15 +3777,10 @@ Son Git hareketleri	Recent Git activity
 Farkları aç	Open diffs
 Commit geçmişi bulunamadı.	No commit history found.
 GitHub girişi tamamlandı.	GitHub login complete.
-Sandbox & Artıklar	Sandbox & Orphans
 Kural & Hata Hafızası	Rules & Error Recall
 Paket, Hız & A/B	Deps, Speed & A/B
 Kod Nakli, Rapor & Pano	Graft, Report & Clip
-Akıllı Araçlar & Sandbox	Smart Tools & Sandbox
 0 token	0 tokens
-Sandbox adı (ör. deney-ui)	Sandbox name (e.g. exp-ui)
-Sandbox oluştur	Create Sandbox
-Sandbox (Git çalışma ağacı)	Sandbox (Git worktree)
 Ayrı bir Git dalında dene. Commit’leri, bekleyen ve yeni dosyaları ana projeye aktarmadan önce incele.	Experiment on a separate Git branch. Review commits, pending changes and new files before applying them.
 Farkı incele	Review diff
 Commit edilen {} · Bekleyen {} · Yeni {}	Committed {} · Pending {} · New {}
@@ -3905,12 +3843,10 @@ Windows panonu doğrudan uzak Mac/Linux sistem panosuna (pbcopy/xclip) gönder v
 Uzak panoya gönder	Push to remote clipboard
 Uzak panodan çek	Pull from remote clipboard
 Uzak pano bu bilgisayara çekildi.	Remote clipboard pulled to this computer.
+Uzak panonun yalnızca ilk {size} KB’ı çekildi. Devamı burada yok.	Only the first {size} KB of the remote clipboard were pulled. The rest is not here.
 Pano uzak bilgisayara ışınlandı.	Clipboard beamed to remote computer.
 Önizleme: {}	Preview: {}
-Sandbox güncellendi.	Sandbox updated.
 Temizlendi.	Cleaned.
-Sandbox & Akıllı Araçlar	Sandbox & Smart Tools
-İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano (/sandbox)	Isolated Sandbox, Error Recall, Rule Catcher, Dep Guard, A/B Arena, Standup & SSH Clipboard (/sandbox)
 İzole Sandbox, Hata Hafızası, Kural Çıkarıcı, Paket Kalkanı, A/B Arena, Rapor & SSH Pano	Isolated Sandbox, Error Recall, Rule Catcher, Dep Guard, A/B Arena, Standup & SSH Clipboard
 Geçersiz istek.	Invalid request.
 Tıklayarak bu tura git	Click to jump to this turn
@@ -3923,15 +3859,11 @@ Disk alanı düşük (10 GB altı)	Disk space low (under 10 GB)
 RAM kullanımı kritik (%95 üstü)	RAM usage critical (over 95%)
 RAM kullanımı yüksek (%85 üstü)	RAM usage high (over 85%)
 Ekip sohbetini aç	Open team chat
-Deney alanlarını aç	Open sandboxes
-Akıllı araçları aç	Open smart tools
-Çalışma raporunu aç	Open work report
 Kotaları otomatik yenile	Refresh quotas automatically
 Kota sorguları arka planda asistanları kısa süreli başlatabilir. Kapalıyken Kullanım sayfasından elle yenileyebilirsin.	Quota checks may briefly start assistants in the background. Turn this off to refresh manually from Usage.
 Boştaki asistanların belleğini boşalt	Free memory used by idle assistants
 10 dakika kullanılmayan ve sürdürülebilen yerel oturumları beklemeye alır. Çalışan görevler ve açık sohbetler korunur.	Pause resumable local sessions after 10 idle minutes. Running tasks and open chats are kept.
 Seçenekleri yenile	Refresh options
-Otonom gece modu (Sprint)	Autonomous night mode (Sprint)
 Hedef proje veya yazma izni kullanılamıyor.	Target project or write permission unavailable.
 Sohbet kapandı veya hedef değişti.	Chat closed or target changed.
 Asistan adımı tamamlamadı.	The assistant did not complete this step.
@@ -3985,7 +3917,6 @@ Araç adı veya komut ara…	Search tools or commands…
 Ajan çağrısı	Agent call
 Eşleşen araç bulunamadı.	No matching tools.
 Bu turun mesajı kesin olarak eşleştirilemedi.	Could not identify this turn’s message reliably.
-Tahmini 5 dakikalık önbellek süresi. Gerçek süre ve tasarruf sağlayıcıya göre değişir.	Estimated five-minute cache window. Actual duration and savings depend on the provider.
 Son {} / {} tur	Last {} of {} turns
 Girdinin önbellekten okunan payı · {} okuma · {} yazma	Input read from cache · {} read · {} written
 İzleme durdu	Monitoring stopped
@@ -4064,7 +3995,6 @@ Yeni kayıt	New save
 Yalnızca sohbetler	Chats only
 Silmeyi onayla	Confirm deletion
 Cihazlar arası devam	Continue across devices
-Açık sohbetleri ve taslakları taşı (/continuity)	Move open chats and drafts (/continuity)
 bekliyor	pending
 Git deposunun kök klasörünü aç.	Open the root folder of the Git repository.
 Başlangıç commit’i değişti.	The starting commit changed.
@@ -4083,7 +4013,6 @@ Farkları karşılaştır	Compare changes
 Yeni karşılaştırma	New comparison
 İki çalışma ağacı oluştur	Create two worktrees
 Yazılabilir yerel bir Git projesi aç.	Open a writable local Git project.
-İki ayrı Git çalışma alanında karşılaştır (/ghost)	Compare two separate Git worktrees (/ghost)
 Gelen kutusu	Inbox
 İşlem bekleyenler	Needs attention
 Açık sohbetler · İzinler yalnızca ilgili sohbette yanıtlanır.	Open chats · Review permissions in the original chat.
@@ -4096,7 +4025,6 @@ Yeni yanıt	New reply
 Sohbete git	Go to chat
 İzinler, hatalar ve çalışan görevler (/inbox)	Requests, errors and running tasks (/inbox)
 Proje haritası	Project map
-Dosyalar, semboller ve ajan etkinliği (/map)	Files, symbols and agent activity (/map)
 Geçersiz yanıt.	Invalid response.
 Proje değişti. Haritayı yenile.	Project changed. Refresh the map.
 ‹ Liste	‹ List
@@ -4139,7 +4067,6 @@ Zincir kaydedilemedi.	Could not save pipeline.
 Adım	Step
 Aşamadan devam et	Resume from stage
 Adım sonunda dur	Pause after step
-Gece modu (Sprint) durduruldu.	Overnight sprint stopped.
 Ekran boyutları	Screen sizes
 Ekran boyutları, sayfayı tarayıcıda iki genişlikte açar. Denetle, HTTP yanıtını ölçer.	Use Screen sizes to preview two widths in your browser. Use Check to measure the HTTP response.
 HTTP yanıtı bekleniyor…	Waiting for HTTP response…
@@ -4155,6 +4082,7 @@ GitHub hedefi veya denetimleri doğrulanamadı. gh oturumunu kontrol et.	Unable 
 Yerel bir Git projesi aç.	Open a local Git project.
 Yayın için temiz çalışma alanı, yeni commit ve GitHub origin gerekir.	Publishing requires a clean working tree, new commits and a GitHub origin.
 Eksik, bekleyen veya başarısız GitHub denetimleri var.	GitHub checks are missing, pending or unsuccessful.
+Bu commit için başarılı bir GitHub denetimi yok.	This commit has no successful GitHub check.
 Etiket kullanımda. Başka bir sürüm seç.	Tag in use. Choose another version.
 Yayın sonucu belirsiz. Tekrar denemeden önce GitHub’ı kontrol et.	Publication status unknown. Check GitHub before trying again.
 Yayın notları · En son 64 commit başlığı	Release notes · Latest 64 commit subjects
@@ -4163,9 +4091,6 @@ GitHub denetimlerini sorgula	Check GitHub status
 Bu işlem etiketi oluşturur ve notları hemen yayımlar. Onaylamak için aşağıdaki metni gir.	This creates the tag and immediately publishes the notes. Enter the text below to confirm.
 Onay metnini kopyala	Copy confirmation text
 GitHub’da yayımla	Publish on GitHub
-Sürüm notlarını ve GitHub yayınını hazırla (/release)	Prepare notes and a GitHub release (/release)
-Süreçler ve kaynaklar	Processes and resources
-Bellek, işlemci ve boşta bekleme (/resources)	Memory, CPU and idle time (/resources)
 Tasarruf	Economy
 Dengeli	Balanced
 Onay bekliyor	Awaiting approval
@@ -4177,7 +4102,6 @@ Süreç ölçümü alınamadı.	Process measurements unavailable.
 Tüm süreçler	All processes
 Yerel kaynak profili	Local resource profile
 Tasarruf 30 sn, Dengeli 2–5 dk, Performans 10–30 dk. Otomatik, RAM kullanımına göre ayarlar.	Economy 30 sec, Balanced 2–5 min, Performance 10–30 min. Automatic adapts to memory use.
-Boştaki yerel asistanları kapat	Stop idle local assistants
 Kaynaklar ve süreçler	Resources and processes
 Yerel bilgisayar ve bağlı SSH sunucuları	Local computer and connected SSH hosts
 Süreçleri göster	Show processes
@@ -4211,7 +4135,6 @@ Tura git	Go to turn
 {} · {tokens} token · {} adım	{} · {tokens} tokens · {} steps
 çıkış {code}	exit {code}
 Proje zaman çizelgesi	Project timeline
-Son olaylar, testler ve ajan sonuçları (/timeline)	Recent events, checks and agent results (/timeline)
 Son kararlı sürüm {v} · Denetim {at}	Latest stable release {v} · Checked {at}
 Sürüm doğrulanamadı · Son deneme {at}	Version unavailable · Last attempt {at}
 Kurulum ve önceki sürüme dönüş	Installing and reverting to an earlier release
@@ -4230,8 +4153,6 @@ Seçici geri alma · Düzenlenmiş metin dosyaları (en fazla 1 MB)	Selective un
 Ayrı klasöre çıkar	Extract to a separate folder
 Bu projenin sabitlenmemiş kayıtları silinecek.	All unpinned snapshots for this project will be deleted.
 Bu sırada sabitlenmiş araç yok.	No tool is pinned in that position.
-Geçmişi yönet veya ayrı klasöre çıkar (/historypoints)	Manage history or extract to a separate folder (/historypoints)
-Son kullanılanlar	Recently used
 Kapatılan uzak oturum sayısı: {n}	Remote sessions closed · {n}
 Bu bağlantıdaki boşta kalanları kapat	Close idle sessions on this connection
 Geçişten sonra profili yeni sohbette uygula.	Apply the profile in the new chat after switching.
@@ -4241,14 +4162,9 @@ Onayı kaldır	Revoke approval
 Bekleniyor…	Waiting…
 Uygun dosya yok.	No eligible files.
 Dosyadaki turu geri al	Undo this turn in the file
-Zaman Makinesi	Time Machine
 Gizle	Hide
-Proje karar defteri	Project decision log
-Sohbetleri Acil, Bug, Refactor gibi etiketlerle grupla (/tags)	Group chats with tags like Urgent, Bug and Refactor (/tags)
-Telegram / Discord / Webhook bildirimleri	Telegram, Discord and webhook notifications
 Favoriler · /tools 1, /tools 2…	Favorites · /tools 1, /tools 2…
 {} → HEAD · {} commit	{} → HEAD · {} commits
-Taslak içeriği ve tekrarları incele (/xray)	Inspect draft contents and duplicates (/xray)
 Geçmiş aktarımı	Carried history
 Açılıştaki taslak · Yerel inceleme, hiçbir içerik gönderilmedi.	Draft snapshot · Local review. Nothing was sent.
 Sohbet değişti. Yenile.	Chat changed. Refresh the view.
@@ -4277,8 +4193,6 @@ Ortak dosya · Satır çakışması doğrulanmadı.	Shared file · No confirmed 
 Tur için kilitle	Lock for turn
 Bildirilen eşzamanlı dosya değişikliği yok.	No simultaneous file changes reported.
 İlk 40 eşleşme gösteriliyor.	Showing the first 40 matches.
-Deney alanı	Sandbox
-Ortak dosyaları ve yazma kilitlerini incele (/conflicts)	Review shared files and write locks (/conflicts)
 Sırada	Queued
 {used:.1} MB / {mb} MB · {days} gün	{used:.1} MB / {mb} MB · {days} days
 Süre ve disk sınırını uzak bilgisayardan değiştirebilirsin.	Change retention and disk limits on the remote computer.
@@ -4292,7 +4206,6 @@ Boş disk	Free disk
 Sabit süre	Fixed timeout
 Yük	Load
 Otomasyon	Automation
-Kod ve Git	Code & Git
 Aramayı temizle	Clear search
 Bu tura ilet	Steer reply
 İndirilenler klasörü bulunamadı.	The Downloads folder could not be found.
@@ -4330,22 +4243,11 @@ Görevin bitmesini bekle	Wait for a task
 Sprint planla	Plan a sprint
 GitHub sorunları	GitHub issues
 GitHub çekme istekleri	GitHub pull requests
-Port yönlendirme	Port forwarding
 Proje profili	Project profile
 Sesli dikte	Voice dictation
-Bildirim bağlantılarını yönet	Manage notification hooks
-Karar günlüğü	Decision log
 CI çalıştırmaları	CI runs
-Günlükleri incele	Inspect logs
 Değişiklik blokları	Change hunks
 Gizli bilgi taraması	Secret scan
-Bağlam araçları	Context tools
-Dosyaları gez	Browse files
-Makine filosu	Machine fleet
-Servisleri incele	Inspect services
-Veritabanı araçları	Database tools
-Çalışma alanlarını temizle	Clean up workspaces
-Git etiketleri	Git tags
 Yedekleme	Backup
 Yedek asistana geç	Switch to a fallback assistant
 Yanıtı sesli oku	Read the response aloud
@@ -4356,7 +4258,6 @@ Oturum kurtarma merkezi	Session recovery center
 Yenilikler	What's new
 Sade arayüz	Simple interface
 Uzman arayüzü	Expert interface
-Başlangıç, düzenler, SSH, kurtarma ve yenilikler (/guide)	Getting started, layouts, SSH, recovery and updates (/guide)
 Rehber	Guide
 Düzen	Layout
 Kurtarma	Recovery
@@ -4437,7 +4338,6 @@ Seçici geri alma	Selective undo
 İki ajan aynı dosyayı düzenledi. Önceki değişikliği nasıl incelemek istersin?	Two agents edited the same file. How would you inspect the earlier change?
 Kayıtlı noktadan farkı önizle. Çakışma varsa uygulamadan önce satırları karşılaştır.	Preview the diff from a saved point. Compare conflicting lines before applying.
 Ayrı klasör	Separate folder
-Zaman Makinesi açıksa kayıtlı noktayı ayrı klasöre çıkar. Çalışma dizinin olduğu gibi kalır.	With Time Machine enabled, extract a saved point into another folder. Your working tree stays as it is.
 Konu ara · kota, SSH, token…	Find a topic · quota, SSH, tokens…
 Konu bulunamadı. Daha kısa bir sözcük dene.	No matching topic. Try a shorter word.
 Örnek çalışma · Mesaj gönderilmez, dosyalar değişmez.	Practice · No messages are sent or files changed.
@@ -4468,7 +4368,6 @@ Metin payları	Text breakdown
 Eklerin olası etkisi	Potential attachment cost
 Çubuklar, boyutu bilinen metin dosyalarının payını gösterir. Tamamı okunursa oluşacak tahmin üstteki toplama dahil değildir.	Bars show the share of text files with a known size. Full-read estimates are excluded from the total above.
 Token miktarı bilinmiyor	Unknown token count
-Sprint panosu	Sprint board
 Sürüm doğrulanamadı	Could not verify version
 Yerel CLI	Local CLI
 Yerel CLI sürümünü denetle	Check local CLI version
@@ -4609,11 +4508,7 @@ Hedef bir Huddlemux yedeği değil. Başka bir dosya seç.	The target is not a H
 Asistanı kur ve oturum aç	Install the assistant and sign in
 Oturum ve bağlantıyı denetle	Check sign-in and connection
 Boştaki asistanlar otomatik kapanmaz.	Idle assistants do not close automatically.
-Boştaki yerel asistan 30 saniye sonra kapanır.	An idle local assistant closes after 30 seconds.
-Boştaki yerel asistan 2 dakika, sık kullanılıyorsa 5 dakika sonra kapanır.	An idle local assistant closes after 2 minutes, or 5 minutes if used frequently.
-Boştaki yerel asistan 10 dakika, sık kullanılıyorsa 30 dakika sonra kapanır.	An idle local assistant closes after 10 minutes, or 30 minutes if used frequently.
 RAM %85 ve üstünde 30 sn, %65 altında 5–15 dk, diğer durumlarda 2–5 dk. Sık kullanılan asistan daha uzun açık kalır.	30 seconds at 85% RAM usage or above, 5–15 minutes below 65%, otherwise 2–5 minutes. Frequently used assistants stay open longer.
-Boştaki yerel asistan {n} dakika sonra kapanır.	An idle local assistant closes after {n} minutes.
 Dosya değişti. Önizlemeyi yenile.	The file changed. Refresh the preview.
 Git dışlaması doğrulanamadı. Şablon kurulmadı.	Could not verify the Git exclusion. The template was not installed.
 Dosya güvenle önizlenemiyor.	Cannot safely preview this file.
@@ -4690,8 +4585,7 @@ Henüz seçilebilir mesaj yok.	No messages available yet.
 Seçilen	Selected
 Seçimi küçült veya bütçeyi artır.	Select less text or increase the budget.
 Bağlam penceresi için uzak Huddlemux’u güncelle veya Otomatik’i seç.	Update remote Huddlemux or choose Auto for the context window.
-Yanıt yaz	Write a reply
-Asistanın soruları	Assistant questions
+Yanıtını beklemeden çalışmayı sürdürüyor.	It goes on working without waiting for your answer.
 Dosyada çakışma var. Arşivden bir blok seçip önizleyin.	This file has a conflict. Select a block from the archive to preview it.
 Bozuk kayıt	Damaged record
 Dikte yeni bir taslağa kaydedildi.	Dictation was saved in a new draft.
@@ -4764,6 +4658,7 @@ Bu bağlantıda henüz veri alınmadı.	No data received on this connection yet.
 Sekme sınırına ulaşıldı	Tab limit reached
 Çevrimdışı	Offline
 {name} bağlantısı kesildi	Disconnected from {name}
+yeniden deneniyor	trying again
 Uzak görevler alınamadı.	Could not load remote tasks.
 Sırayı sürdür	Resume queue
 Aramak için Enter’a bas.	Press Enter to search.
@@ -4802,7 +4697,6 @@ Okunan {files} dosyada gizli bilgi bulunmadı.	Nothing secret was found in the {
 Proje kancası çalışmadı. {why}	The project hook did not work. {why}
 Çıkış kodu {code}. {}	Exit code {code}. {}
 Komut yazıp Enter'a bas. Çıktı, komut bitince görünür. Yazı bekleyen programlar için Kalıcı tmux'u aç.	Type a command and press Enter. Its output appears when it has ended. For programs that wait for input, turn on Persistent tmux.
-Projede komut çalıştır	Run a command in the project
 Proje terminali	Project terminal
 Son yanıt süresi	Last response time
 Bütün dosya yerine yalnızca ilgili fonksiyon/sınıf gövdesini ekler (daha az token harcar, yerel ve SSH).	Adds only the body of the function or class instead of the whole file (uses fewer tokens, local and SSH).
@@ -4829,7 +4723,6 @@ Yorumlar	Comments
 Hata olunca	When something fails
 Dosya kaydedildi.	File saved.
 Beklemede	Waiting
-Gece modu (Sprint)	Night mode (sprint)
 Zinciri kaydet	Save chain
 Ajan Konseyi	Agent council
 Konseye sorulacak soru veya karar…	Question or decision for the council…
@@ -4857,3 +4750,88 @@ Tam ekran	Full screen
 Yerel taslak	Local draft
 Tur #{idx}	Turn #{idx}
 Orada Huddlemux {there} sürümünün daha eski bir derlemesi var. Yenisi oradaki kullanıcı klasörüne kopyalanır, başka bir şey değişmez.	It has an older build of Huddlemux {there}. The new one is copied into the user folder there, nothing else changes.
+Geri dönüş noktaları	Restore points
+Dosya yedekleri	File backups
+Asistan zinciri	Assistant chain
+Testi geçene kadar düzelt	Fix until the test passes
+İşleri sırayla yaptır	Work through the tasks
+İki asistanı karşılaştır	Compare two assistants
+Deneme alanı ve araçlar	Trial copies and tools
+Karar defteri	Decision log
+Bağlamda ne var	What the context holds
+Sohbeti hafiflet	Lighten the chat
+Bölünmüş ekran	Split view
+Proje dosyaları	Project files
+Sohbet etiketleri	Chat tags
+Servisler ve portlar	Services and ports
+SSH portları	SSH ports
+Sunucular	Servers
+Veritabanı	Database
+Günlüklerde hata ara	Find errors in logs
+MCP ve beceriler	MCP and skills
+Telegram ve Discord bildirimleri	Telegram and Discord notifications
+Ayarları yedekle	Back up settings
+İzinler, hatalar ve çalışan görevler	Requests, errors and running tasks
+Bellek, işlemci ve boşta bekleme	Memory, processor and idle time
+Başlangıç, düzenler, SSH, kurtarma ve yenilikler	First steps, layouts, SSH, recovery and news
+Projenin eski bir halini gör veya ayrı klasöre çıkar	Look at an earlier state of the project or extract it into another folder
+Çalışma dosyalarını kaydet ve geri al, Git geçmişi değişmez	Save and restore the working files, the Git history stays as it is
+Dosyanın kalanına dokunmadan tek bir değişikliği geri al	Undo a single change and leave the rest of the file alone
+Otomatik çalıştırma	Automatic runs
+Birkaç asistan sırayla çalışır veya aynı işi birlikte değerlendirir	Several assistants work one after another or judge the same work together
+Yanıt bitince test veya derleme çalışır, hata asistana geri gider	A test or build runs after each answer, errors go back to the assistant
+İş panosundaki işler sırayla yapılır ve raporlanır	The tasks of the board are done one after another, with a report
+Ayrı kopyada dene	Try in a copy
+Aynı iş iki ayrı Git kopyasında yapılır, sonuçlar yan yana durur	The same task is done in two Git copies, with the results side by side
+Deneme kopyası, hata hafızası, paket denetimi ve çalışma raporu	Trial copies, known errors, package checks and a work report
+GitHub ve yayın	GitHub and releases
+Sorunlar, çekme istekleri, inceleme yorumları ve CI hataları	Issues, pull requests, review comments and CI errors
+Sürüm notlarını ve GitHub yayınını hazırla	Prepare the release notes and the GitHub release
+Anahtar ve parolaları göndermeden veya commit’ten önce bul	Find keys and passwords before you send or commit them
+Yerel ve SSH dosyalarını oku, mesaja ekle veya yaz	Read local and SSH files, add them to the message or write them
+Dosyalar, semboller ve asistanların dokunduğu yerler	Files, symbols and what the assistants touched
+Son olaylar, testler ve görev sonuçları	Latest events, tests and task results
+Birden çok sohbetin değiştirdiği dosyalar ve yazma kilitleri	Files that several chats change, and write locks
+Alınan kararları sakla ve sohbetlere ekle	Keep decisions and add them to chats
+Asistana ne gittiğini ve tekrarları gör	See what goes to the assistant and what repeats
+Yalnızca bir işlevi veya bir web sayfasının metnini ekle	Add only one function or the text of a web page
+Büyük mesajları ayıkla ve hafif bir sohbetle devam et	Leave out large messages and go on in a lighter chat
+İki veya dört sohbet yan yana	Two or four chats side by side
+Projenin klasöründe terminal, istersen kalıcı tmux ile	A terminal in the project folder, with lasting tmux if you like
+Sohbetleri etiketlerle grupla	Group chats with tags
+Açık sohbetleri ve taslakları başka bilgisayara taşı	Move open chats and drafts to another computer
+Sunucular ve servisler	Servers and services
+Docker konteynerleri ve dinleyen portlar	Docker containers and listening ports
+Uzaktaki bir portu burada aç ve sayfayı denetle	Open a remote port here and check the page
+Kayıtlı SSH sunucularının durumu ve bakım komutları	State of the saved SSH servers, and upkeep commands
+SQLite veya Postgres şemasını gör ve SELECT çalıştır	See the SQLite or Postgres schema and run SELECT
+Proje ve Docker günlüklerindeki hataları bul	Find errors in the logs of the project and of Docker
+Proje ayarları	Project settings
+Projenin varsayılanları ve onaylı olay komutları (huddlemux.toml)	Defaults of the project and approved event commands (huddlemux.toml)
+Projenin MCP sunucularını ve becerilerini aç veya kapat	Turn the MCP servers and skills of the project on or off
+Yanıt, hata ve izin isteğini Telegram, Discord veya webhook ile bildir	Report answers, errors and requests through Telegram, Discord or a webhook
+Tema, kısayol, kural ve istemleri parolayla şifreleyip taşı	Encrypt themes, shortcuts, rules and prompts with a password and move them
+Bulunan araçlar	Tools found
+İşler bitti: {ok}/{total} görev tamamlandı.	The run finished: {ok}/{total} tasks completed.
+İşler durduruldu.	The run was stopped.
+İşleri başlat	Start the tasks
+Deneme kopyası	Trial copy
+Deneme kopyaları	Trial copies
+Deneme kopyası güncellendi.	Trial copy updated.
+Deneme kopyasının adı (ör. deneme-ui)	Name of the trial copy (e.g. try-ui)
+Kopya oluştur	Create copy
+Deneme kopyaları (Git çalışma ağacı)	Trial copies (Git worktree)
+Boştaki asistan 30 saniye sonra kapanır.	An idle assistant closes after 30 seconds.
+Boştaki asistan 2 dakika, sık kullanılıyorsa 5 dakika sonra kapanır.	An idle assistant closes after 2 minutes, or 5 minutes if used frequently.
+Boştaki asistan 10 dakika, sık kullanılıyorsa 30 dakika sonra kapanır.	An idle assistant closes after 10 minutes, or 30 minutes if used frequently.
+Boştaki asistan {n} dakika sonra kapanır.	An idle assistant closes after {n} minutes.
+Boştaki asistanları kapat	Stop idle assistants
+Asistan zinciri tamamlandı.	Assistant chain finished.
+Geri dönüş noktaları açıksa kayıtlı noktayı ayrı klasöre çıkar. Çalışma dizinin olduğu gibi kalır.	With restore points turned on, extract a saved point into another folder. Your working folder stays as it is.
+Kurulumu aç	Open setup
+Çalışma raporu	Work report
+Araçlar, dikte, plan, çaba ve alt ajan düğmeleri gizlenir. Aramadan ve komutlarla yine açılırlar.	Hides the buttons for tools, dictation, plan, effort and subagents. Search and commands still open them.
+Talimatlar ve bakım	Instructions and upkeep
+Çalışma kopyaları	Working copies
+~{} token	~{} tokens
+Geri alma	Undo

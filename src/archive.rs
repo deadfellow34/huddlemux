@@ -13,12 +13,14 @@ pub mod author;
 mod crew;
 pub mod deeds;
 pub mod follow;
+mod given;
 pub mod goal;
 pub mod ledger;
 mod lines;
 pub mod named;
 pub mod story;
 pub mod week;
+mod whole;
 
 const WINDOW: u64 = 1024 * 1024;
 const RECORD_LIMIT: u64 = 16 * WINDOW;
@@ -30,6 +32,13 @@ pub fn fold(text: &str) -> String {
     text.replace('İ', "i").to_lowercase()
 }
 
+/// Lines from a log, with the messages as they were written.
+pub(crate) fn restored(path: &Path, provider: Provider, lines: Vec<u8>) -> Vec<u8> {
+    match whole::Whole::beside(path, provider) {
+        Some(mut whole) => whole.restore(lines),
+        None => lines,
+    }
+}
 pub type Page = (Vec<Message>, Option<u64>);
 pub struct Archive {
     file: File,
@@ -45,12 +54,19 @@ pub struct Archive {
     /// The turn of Codex that is being read.
     turn: Option<String>,
     pub current: usize,
+    /// The log beside this one that has its long messages.
+    whole: Option<whole::Whole>,
 }
 impl Archive {
     pub fn new(path: &Path, chat: &Chat, query: &str) -> io::Result<Self> {
         let log = Self::of(path, chat.connection.provider(), chat.connection.api())?;
         let query = fold(&crate::model::clean(query));
-        Ok(Self { query, ..log })
+        let whole = whole::Whole::beside(path, chat.connection.provider());
+        Ok(Self {
+            query,
+            whole,
+            ..log
+        })
     }
     fn of(path: &Path, provider: Provider, api: bool) -> io::Result<Self> {
         let file = File::open(path)?;
@@ -66,6 +82,7 @@ impl Archive {
             previous: None,
             turn: None,
             current: 0,
+            whole: None,
         })
     }
     fn chunk(&mut self, end: u64) -> io::Result<(u64, Vec<u8>)> {
@@ -100,6 +117,15 @@ impl Archive {
             span *= 2;
         }
     }
+    /// The same for what is shown of it. These lines can be longer than those of the log.
+    fn told(&mut self, end: u64) -> io::Result<(u64, Vec<u8>)> {
+        let (start, bytes) = self.chunk(end)?;
+        let bytes = match &mut self.whole {
+            Some(whole) => whole.restore(bytes),
+            None => bytes,
+        };
+        Ok((start, bytes))
+    }
     fn push(&mut self, user: bool, text: &str, at: Option<i64>) {
         let (query, entries) = (&self.query, &mut self.entries);
         parts(&mut self.previous, user, text, |part| {
@@ -120,7 +146,8 @@ impl Archive {
         };
         let first = self.entries.len();
         let mark = fork::mark(&v, self.api, self.provider, &mut self.turn);
-        if !self.api && self.provider == Provider::Codex && codex_boundary(&v) {
+        let codex = !self.api && self.provider == Provider::Codex;
+        if self.provider == chat::ONCE || codex && codex_boundary(&v) {
             self.previous = None;
         }
         chat::message(&v, self.api, self.provider, |user, text, at| {
@@ -141,7 +168,7 @@ impl Archive {
     }
     fn load(&mut self, window: usize) -> io::Result<()> {
         let end = self.ends[window];
-        let (start, bytes) = self.chunk(end)?;
+        let (start, bytes) = self.told(end)?;
         self.entries.clear();
         (self.previous, self.turn) = (None, None);
         for line in bytes.split(|&b| b == b'\n') {
@@ -229,7 +256,7 @@ impl Archive {
         let mut a = Self::new(path, chat, "")?;
         let mut end = a.ends[0];
         while end > 0 && wanted() {
-            let (start, bytes) = a.chunk(end)?;
+            let (start, bytes) = a.told(end)?;
             let mut rest = &bytes[..];
             while let Some(at) = last(rest) {
                 let new = |b: &u8| *b == b'\n';

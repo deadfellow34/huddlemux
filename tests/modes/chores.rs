@@ -101,6 +101,115 @@ fn what_claude_says_by_itself_is_a_turn_of_its_own() {
     assert_eq!((&*stage.window.text, stage.starts()), ("Yeni", 1));
 }
 
+/// The modes that Claude Code was told of while it ran.
+fn ruled(stage: &Stage) -> Vec<String> {
+    let lines = stage.wire("set_permission_mode");
+    let modes = lines.iter().map(|line| part(line, &["request", "mode"]));
+    modes
+        .map(|mode| mode.trim_matches('"').to_owned())
+        .collect()
+}
+/// An answer that leaves something running, what happens until its end, and what Claude says
+/// of it then.
+fn goes_on(name: &str, answers: &str, between: &[&str], during: &[&str]) -> Option<Stage> {
+    let own = result(r#""origin":{"kind":"task-notification"},"user_message_uuids":[]"#);
+    let (begun, text, asked, lives) = (begun(), text("Bitti."), asked(), lives(TASK));
+    let mut first = vec![&*begun, &lives, &asked];
+    first.extend(between);
+    first.extend([r#"{"until":"go"}"#, INIT, &text]);
+    first.extend(during);
+    first.push(&own);
+    let next = [&*begun, &*asked];
+    let play = scenes(&[&first, &next]).replacen('{', &format!(r#"{{"answers":{answers},"#), 1);
+    let mut stage = Stage::new(name, Connection::Claude, &play)?;
+    stage.engine.heeds = true;
+    Some(stage)
+}
+
+#[test]
+fn full_access_that_was_taken_back_does_not_go_on_after_the_answer() {
+    let name = "chores::full_access_that_was_taken_back_does_not_go_on_after_the_answer";
+    let told = r#"{"wait":"set_permission_mode"}"#;
+    let Some(mut stage) = goes_on(name, "{}", &[told, told], &[]) else {
+        return;
+    };
+    stage.run(Mode::Full, false);
+    // Nobody has asked yet what the settings of the user allow, so the narrowest counts.
+    for mode in [Mode::Provider, Mode::Edits] {
+        stage.engine.rule(mode);
+        stage.chat.mode = mode
+    }
+    stage.waits(|_| {
+        fs::read_to_string(home().join("wire"))
+            .unwrap()
+            .contains("acceptEdits")
+    });
+    assert_eq!(ruled(&stage), ["acceptEdits"], "only the last pick counts");
+    stage.engine.rule(Mode::Provider);
+    stage.waits(|_| {
+        fs::read_to_string(home().join("wire"))
+            .unwrap()
+            .contains(r#""default""#)
+    });
+    assert_eq!(ruled(&stage), ["acceptEdits", "default"]);
+    stage.chat.mode = Mode::Provider;
+    fs::write(stage.home.join("go"), "").unwrap();
+    stage.waits(Engine::speaks);
+    stage.window.told.clear();
+    stage
+        .engine
+        .listen(&mut stage.chat, &mut stage.window)
+        .unwrap();
+    // The window shows what counts, so there is nothing to tell.
+    assert!(stage.window.told.is_empty() && stage.engine.news().is_empty());
+    assert_eq!((stage.chat.mode, stage.starts()), (Mode::Provider, 1));
+    // The next message asks for the settings of the user. The process is the same.
+    stage.run(Mode::Provider, false);
+    assert_eq!((ruled(&stage).len(), stage.starts()), (2, 1));
+}
+
+#[test]
+fn a_mode_that_was_picked_unheard_counts_when_claude_begins_by_itself() {
+    let name = "chores::a_mode_that_was_picked_unheard_counts_when_claude_begins_by_itself";
+    let told = r#"{"wait":"set_permission_mode"}"#;
+    let Some(mut stage) = goes_on(name, "{}", &[], &[told]) else {
+        return;
+    };
+    stage.run(Mode::Full, false);
+    fs::write(stage.home.join("go"), "").unwrap();
+    stage.waits(Engine::speaks);
+    stage.chat.mode = Mode::Ask;
+    stage
+        .engine
+        .listen(&mut stage.chat, &mut stage.window)
+        .unwrap();
+    stage.run(Mode::Ask, false);
+    assert_eq!(ruled(&stage), ["default"]);
+    assert_eq!(stage.starts(), 1);
+}
+
+#[test]
+fn a_mode_that_claude_refuses_between_two_turns_is_told_and_never_freer() {
+    let name = "chores::a_mode_that_claude_refuses_between_two_turns_is_told_and_never_freer";
+    let answers = r#"{"set_permission_mode":[{"error":"auto mode is off"},{}]}"#;
+    let told = r#"{"wait":"set_permission_mode"}"#;
+    let Some(mut stage) = goes_on(name, answers, &[told, told], &[]) else {
+        return;
+    };
+    stage.run(Mode::Full, false);
+    stage.engine.rule(Mode::Auto);
+    let mut news = Vec::new();
+    let start = Instant::now();
+    while news.is_empty() {
+        assert!(start.elapsed() < LIMIT, "too long");
+        stage.waits(|_| true);
+        stage.engine.idle(stage.window.hud.as_mut().unwrap());
+        news = stage.engine.news()
+    }
+    assert!(matches!(news[0], Event::Mode(Some(Mode::Ask))), "{news:?}");
+    assert_eq!(ruled(&stage), ["auto", "default"]);
+}
+
 #[test]
 fn nobody_who_does_not_listen_is_kept_waiting() {
     let name = "chores::nobody_who_does_not_listen_is_kept_waiting";
@@ -119,6 +228,28 @@ fn nobody_who_does_not_listen_is_kept_waiting() {
     assert!(!stage.engine.attends());
     assert!(!stage.engine.idle(stage.window.hud.as_mut().unwrap()));
     assert!(!stage.engine.speaks());
+}
+
+#[test]
+fn a_setting_that_ends_what_runs_in_the_background_says_so() {
+    let name = "chores::a_setting_that_ends_what_runs_in_the_background_says_so";
+    let first = [&*begun(), &lives(TASK), &asked()];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    let says = |stage: &Stage| {
+        let words = |told: &&String| told.contains("işleri de durdu");
+        stage.window.told.iter().filter(words).count()
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    assert_eq!((stage.titles(), says(&stage)), (vec!["npm test"], 0));
+    stage.chat.subagent_limit = std::num::NonZeroU8::new(5);
+    stage.send("devam").unwrap();
+    assert!(stage.titles().is_empty());
+    assert_eq!(stage.window.chores, [""]);
+    assert_eq!((stage.starts(), says(&stage)), (2, 1));
 }
 
 #[test]

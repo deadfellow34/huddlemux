@@ -145,6 +145,14 @@ fn fact<'a>(name: &'a str, value: impl Into<El<'a>>, c: Ink) -> El<'a> {
 fn words<'a>(value: impl Into<String>, c: Ink) -> El<'a> {
     fit(value).size(13.).color(c.fg).width(Fill).into()
 }
+/// The computer is about to run out of something. The limits are those of `health_view`.
+fn scarce(h: &HostHealth) -> bool {
+    let load = match h.load.strip_suffix('%') {
+        Some(pct) => pct.parse::<f32>().is_ok_and(|v| v >= 90.),
+        None => h.load.parse::<f32>().is_ok_and(|v| v >= 6.),
+    };
+    load || h.ram_pct.is_some_and(|n| n >= 85) || h.disk_free_gb.is_some_and(|gb| gb < 10)
+}
 fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
     let mut items: Vec<El<'a>> = Vec::new();
     let mut warnings: Vec<&'static str> = Vec::new();
@@ -621,20 +629,12 @@ impl App {
         let conn = t.chat.connection;
         let who = conn.label().replace(" · ", ", ");
         let who = row![mark(conn.provider(), 15., c), words(who, c)].spacing(8);
-        let model = if t.state.model.is_empty() {
-            "Asistanın seçtiği model"
-        } else {
-            &t.state.model
-        };
-        let effort = self.effort_level().filter(|level| !level.is_empty());
+        // The message box names the model, and the effort unless it is a simple one.
+        let effort = self.effort_level();
+        let effort = effort.filter(|level| self.prefs.simple && !level.is_empty());
         let mut facts = Column::new()
             .spacing(9)
-            .push(fact("Asistan", who.align_y(Center), c))
-            .push(fact(
-                "Model",
-                tip(words(model, c), model, tooltip::Position::Left),
-                c,
-            ));
+            .push(fact("Asistan", who.align_y(Center), c));
         if let Some(level) = effort {
             facts = facts.push(fact("Çaba", words(effort_name(&level), c), c))
         }
@@ -664,8 +664,9 @@ impl App {
                 facts = facts.push(fact("SSH", words(status, c), c));
             }
         }
-        if let Some(health) = self.current_health() {
-            facts = facts.push(fact("Kaynak", health_view(health, c), c))
+        // It is worth a line only when something runs out.
+        if let Some(health) = self.current_health().filter(|h| scarce(h)) {
+            facts = facts.push(fact("Uyarı", health_view(health, c), c))
         }
         let tags = self.current_chat_tags();
         if !tags.is_empty() {
@@ -695,7 +696,7 @@ impl App {
         let dir = self.chat_dir();
         let terminal = crate::terminal::offered().then(|| {
             let act = crate::terminal::Act::Here.into();
-            small_tool("shell", crate::terminal::HERE, act, false, c)
+            small_tool("external", crate::terminal::HERE, act, false, c)
         });
         if t.ssh.is_some() {
             let name = container(words(dir.clone(), c)).width(Fill);

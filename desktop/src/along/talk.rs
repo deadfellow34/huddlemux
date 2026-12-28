@@ -127,9 +127,8 @@ impl Source {
             }
             .into());
         }
-        let full = said.iter().filter(|(_, text)| !text.trim().is_empty());
         let gist = Gist {
-            more: more || full.count() > plan.excerpts.len() + plan.guarded,
+            more: more || plan.unfit() > 0,
             held: plan.guarded,
             lines: plan.excerpts.iter().map(|e| e.line()).collect(),
         };

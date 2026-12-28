@@ -94,8 +94,7 @@ fn applicable(cards: &mut Vec<Card>, model: &str) {
                 && card.models.is_empty()
                 && card.provider == Connection::LocalAcp(Profile::Antigravity).provider();
         }
-        model.eq_ignore_ascii_case(&card.group)
-            || card.models.iter().any(|m| model.eq_ignore_ascii_case(m))
+        card.covers(model)
     });
 }
 

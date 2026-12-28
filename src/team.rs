@@ -48,7 +48,7 @@ pub struct TeamMessage {
 }
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(crate::discovery::tool(bin, dir));
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -485,7 +485,7 @@ pub fn github_login_token(dir: &Path, token: &str) -> Result<String, String> {
     if tok.len() < 10 {
         return Err("Geçerli bir GitHub token’ı gir.".into());
     }
-    let mut cmd = Command::new("gh");
+    let mut cmd = Command::new(crate::discovery::tool("gh", dir));
     cmd.args(["auth", "login", "--hostname", "github.com", "--with-token"])
         .env("GH_PROMPT_DISABLED", "1")
         .current_dir(dir)

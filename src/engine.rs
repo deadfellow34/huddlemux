@@ -8,6 +8,7 @@ use crate::{
     connection::Connection,
     fork,
     http::Transport,
+    mode::Mode,
     model::safe_id,
     picture::{self, Picture},
     stream::{Event, Sink},
@@ -20,8 +21,15 @@ use crate::{
 use std::{env, path::Path, sync::Arc, thread, time::Duration};
 
 const CREW: &str = "Bu ayar için asistanın yeniden başlaması gerekiyor, bu da çalışan alt ajanları durdurur. Mesajın gönderilmedi. Bitmelerini bekle, onları durdur ya da ayarı eski haline getir.";
+/// Commands do end with it. One of them can be a server that never stops by itself, and nobody
+/// would get the setting then.
+const CHORES: &str = "Bu ayar için asistan yeniden başladı. Arkada çalışan işleri de durdu.";
+/// The user reads why a command in the background is gone.
+pub fn chores_ended(notice: &str) -> bool {
+    notice == CHORES
+}
 /// Nothing was sent, because that would have ended sub-agents.
-pub(crate) fn crew_kept(notice: &str) -> bool {
+pub fn crew_kept(notice: &str) -> bool {
     notice == CREW
 }
 /// The user reads why nothing was sent.
@@ -55,6 +63,22 @@ pub struct Engine {
     pub transport: Option<fn() -> Box<dyn Transport>>,
     /// Another Ortak wants the chat, but something still runs here.
     busy: Option<system::Lock>,
+    /// What the window has to be told of the time between two turns.
+    said: Vec<Event>,
+}
+/// Stands for the window between two turns.
+struct Aside<'a> {
+    hud: &'a mut crate::hud::Hud,
+    said: &'a mut Vec<Event>,
+}
+impl Sink for Aside<'_> {
+    fn state(&mut self) -> &mut crate::hud::Hud {
+        self.hud
+    }
+    fn push(&mut self, _: &str) {}
+    fn event(&mut self, e: Event) {
+        self.said.push(e)
+    }
 }
 impl Engine {
     #[cfg(all(test, unix))]
@@ -64,6 +88,10 @@ impl Engine {
             heeds: true,
             ..Self::default()
         }
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn subscription_mut(&mut self) -> &mut Backend {
+        self.subscription.as_mut().unwrap()
     }
     /// Reads what comes between two messages. True when the sub-agents have changed.
     pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
@@ -75,7 +103,12 @@ impl Engine {
             return false;
         }
         if let Some(b) = &mut self.subscription {
-            b.idle(r)
+            let changed = b.idle(r);
+            b.lock = self.lock.clone();
+            let said = &mut self.said;
+            b.pass_on(&mut Aside { hud: h, said });
+            b.lock = None;
+            changed
         } else if self.winding.is_some() {
             r.stopped();
             true
@@ -85,6 +118,21 @@ impl Engine {
         } else {
             false
         }
+    }
+    /// The user has picked another mode between two turns. What goes on beside the chat, and
+    /// what the assistant says by itself, keeps to it from now on. Only Codex cannot do that:
+    /// it takes a mode with a message.
+    pub fn rule(&mut self, mode: Mode) {
+        if let Some(conn) = &mut self.subscription {
+            conn.rule(mode)
+        }
+        if let Some(local) = &mut self.local {
+            local.rule(mode)
+        }
+    }
+    /// What the window has to be told since the last look.
+    pub fn news(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.said)
     }
     /// The chat that nobody else can go on with because of this engine.
     pub fn holds(&self) -> Option<u64> {
@@ -129,13 +177,22 @@ impl Engine {
     pub fn works(&self, crew: &Roster) -> bool {
         crew.running() || self.talks() || !self.chores().is_empty()
     }
+    /// The part of it that comes to an end by itself, unlike a server.
+    pub fn unfinished(&self, crew: &Roster) -> bool {
+        let conn = self.subscription.as_ref();
+        crew.running() || self.talks() || conn.is_some_and(|conn| conn.chores.workflow())
+    }
     fn talks(&self) -> bool {
-        self.subscription.as_ref().is_some_and(Backend::talks)
+        let local = self.local.as_ref().is_some_and(acp::Client::talks);
+        local || self.subscription.as_ref().is_some_and(Backend::talks)
     }
     /// Nobody listens to what the assistant has begun to say by itself.
     pub fn unheard(&mut self) {
         if let Some(conn) = &mut self.subscription {
             conn.unheard()
+        }
+        if let Some(local) = &mut self.local {
+            local.unheard()
         }
     }
     /// Ends everything that still works beside the chat.
@@ -144,19 +201,21 @@ impl Engine {
             self.winding = Winding::start(conn, crew)
         }
         // A command ends only with its program. The next message opens the session again.
-        self.local.take_if(|local| !local.left().is_empty());
+        self.local
+            .take_if(|local| !local.left().is_empty() || local.talks());
         crew.stopped()
     }
     /// Something can still come before the next message.
     pub fn attends(&self) -> bool {
         let conn = self.subscription.as_ref();
         let local = self.local.as_ref();
-        let left = || local.is_some_and(|local| !local.left().is_empty());
-        self.heeds && (conn.is_some_and(Backend::attends) || left())
+        self.heeds
+            && (conn.is_some_and(Backend::attends) || local.is_some_and(acp::Client::attends))
     }
     /// The assistant has begun to answer without a message. `listen` reads it.
     pub fn speaks(&self) -> bool {
-        self.subscription.as_ref().is_some_and(Backend::speaks)
+        let local = self.local.as_ref().is_some_and(acp::Client::speaks);
+        local || self.subscription.as_ref().is_some_and(Backend::speaks)
     }
     /// The commands that run on without the assistant waiting for them.
     pub fn chores(&self) -> &[Chore] {
@@ -173,12 +232,16 @@ impl Engine {
     }
     /// A turn that the assistant began by itself, as after a command it left running.
     pub fn listen(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        if self.local.is_some() {
+            return self.listen_local(chat, out);
+        }
         let Some(conn) = self.subscription.as_mut().filter(|conn| conn.talks()) else {
             return Ok(());
         };
         out.session(chat);
         let _busy = self.lock.as_ref().and_then(|l| takeover::busy(l.key()));
         conn.lock = self.lock.clone();
+        conn.heard_with(chat.rights().0);
         let result = conn.listen(out);
         conn.reported_diff.clear();
         conn.lock = None;
@@ -192,6 +255,23 @@ impl Engine {
             out.event(Event::Stop("Tamamlandı".into()))
         } else {
             self.broke_off(out, true)
+        }
+        result
+    }
+    fn listen_local(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        let Some(client) = self.local.as_mut().filter(|local| local.speaks()) else {
+            return Ok(());
+        };
+        out.session(chat);
+        let _busy = client.holds().and_then(takeover::busy);
+        client.rule(chat.rights().0);
+        let result = client.listen(out);
+        if let Some(mode) = client.picked() {
+            chat.mode = mode
+        }
+        self.sync(chat);
+        if result.is_err() {
+            self.local = None
         }
         result
     }
@@ -221,7 +301,11 @@ impl Engine {
         if self.subscription.is_some() && out.state().progress.agents.running() {
             return Err(told(CREW.into(), out));
         }
+        let ends = !self.chores().is_empty();
         self.let_go(out);
+        if ends {
+            out.event(Event::Notice(CHORES.into()))
+        }
         Ok(())
     }
     /// The next message gets a new process. The commands of this one end with it.
@@ -352,6 +436,16 @@ impl Engine {
                     client.configure(kind, value, out)?;
                 }
             }
+            if chat.id.is_some()
+                && choices.model.is_none()
+                && let Some(model) = &chat.model
+            {
+                let effort = choices.effort.as_deref().or(chat.effort.as_deref());
+                let (model, effort) = client.as_before(model, effort, out)?;
+                choices.effort = effort.or(choices.effort);
+                choices.model = model
+            }
+            client.news(out);
             self.local = Some(client);
             // The next connection begins with the defaults of the agent again.
             opening.acp_choice = choices;
@@ -390,10 +484,8 @@ impl Engine {
             if kind == "model" {
                 opening.acp_choice.model = None;
                 opening.acp_choice.effort = None;
-                if opening.id.is_none() {
-                    opening.model = None;
-                    opening.effort = None;
-                }
+                opening.model = None;
+                opening.effort = None;
             } else if kind == "effort" {
                 opening.acp_choice.effort = None;
                 if opening.id.is_none() {
@@ -409,10 +501,9 @@ impl Engine {
             }
             result?;
         }
-        self.local
-            .as_mut()
-            .ok_or("Önce modelleri yükle.")?
-            .configure(kind, value, out)?;
+        let client = self.local.as_mut().ok_or("Önce modelleri yükle.")?;
+        client.configure(kind, value, out)?;
+        client.news(out);
         let choice = &mut chat.acp_choice;
         match kind {
             "model" => choice.model = Some(value.into()),
@@ -512,7 +603,9 @@ impl Engine {
             return Ok(());
         }
         self.settle(chat, out)?;
-        if std::mem::take(&mut self.outgrown) {
+        // A program that has ended by itself since cannot take the message either.
+        let ended = self.subscription.as_mut().is_some_and(Backend::ended);
+        if std::mem::take(&mut self.outgrown) || ended {
             self.let_go(out)
         }
         if self.lock.is_none()
@@ -529,6 +622,9 @@ impl Engine {
             .subscription
             .as_mut()
             .ok_or("Abonelik bağlantısı bulunamadı.")?;
+        if let Some(why) = conn.keeps(text) {
+            return Err(told(why.into(), out));
+        }
         out.session(chat);
         let before = (matches!(
             p,
@@ -545,7 +641,9 @@ impl Engine {
         }
         conn.lock = self.lock.clone();
         conn.reported_diff.clear();
-        let result = conn.send(text, pictures, out);
+        let result = conn
+            .send(text, pictures, out)
+            .and_then(|()| conn.takes_typed(text, chat, out));
         let result = match result {
             Err(why) if conn.id.is_none() => Err(fork::failed(chat, why, out)),
             result => result,

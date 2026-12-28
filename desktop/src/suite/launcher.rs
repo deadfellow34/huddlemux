@@ -8,29 +8,16 @@ use std::collections::HashMap;
 pub struct Launcher {
     projects: HashMap<String, Choices>,
     pub manage: bool,
-    pub(super) category: Category,
-}
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Category {
-    #[default]
-    All,
-    Automation,
-    Code,
-    Workspace,
-    Context,
 }
 #[derive(Default, Clone)]
 pub(super) struct Choices {
     pub favorites: Vec<String>,
     pub hidden: Vec<String>,
-    pub recent: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Change {
-    Category(Category),
     Favorite(DialogKind),
     Hide(DialogKind),
-    Recent(DialogKind),
     Manage,
 }
 
@@ -50,7 +37,6 @@ impl Choices {
         Self {
             favorites: list("favorites"),
             hidden: list("hidden"),
-            recent: list("recent"),
         }
     }
     pub fn nth(&self, i: usize) -> Option<DialogKind> {
@@ -65,7 +51,7 @@ impl Choices {
             }
         }
         match change {
-            Change::Manage | Change::Category(_) => {}
+            Change::Manage => {}
             Change::Hide(k) => {
                 let key = k.key();
                 toggle(&mut self.hidden, key);
@@ -75,12 +61,6 @@ impl Choices {
                 let key = k.key();
                 toggle(&mut self.favorites, key);
                 self.hidden.retain(|s| s != key);
-            }
-            Change::Recent(k) => {
-                let key = k.key();
-                self.recent.retain(|s| s != key);
-                self.recent.insert(0, key.into());
-                self.recent.truncate(4);
             }
         }
     }
@@ -107,10 +87,6 @@ impl Launcher {
         Ok(())
     }
     pub(super) fn apply(&mut self, key: &str, event: Change) -> Result<(), String> {
-        if let Change::Category(category) = event {
-            self.category = category;
-            return Ok(());
-        }
         if matches!(event, Change::Manage) {
             self.manage = !self.manage;
             return Ok(());
@@ -132,7 +108,7 @@ impl Launcher {
             let map = doc.as_object_mut().ok_or("tool-launcher.json")?;
             map.insert(
                 key.to_owned(),
-                json!({"favorites":c.favorites,"recent":c.recent,"hidden":c.hidden}),
+                json!({"favorites":c.favorites,"hidden":c.hidden}),
             );
             system::atomic(&path, doc.to_string().as_bytes()).map_err(|e| e.to_string())?;
         }
@@ -163,7 +139,6 @@ impl App {
             };
         }
         self.extra.suite.hub_filter = filter.to_owned();
-        self.extra.suite.launcher.category = Category::All;
         self.suite_act(Act::Open(DialogKind::Hub))
     }
 }

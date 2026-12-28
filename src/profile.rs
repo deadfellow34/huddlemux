@@ -25,6 +25,9 @@ pub struct ProjectProfile {
     pub model: String,
     pub effort: String,
     pub mode: String,
+    /// The word for `mode` that was not taken from the file, such as `full`. The window tells
+    /// it. It is no part of `encode`, by which a profile is approved.
+    pub held_mode: String,
     pub verify: String,
     pub verify_retries: u8,
     pub allow: Vec<String>,
@@ -81,6 +84,8 @@ impl ProjectProfile {
                     // Untrusted repo files may only set provider/ask/edits (never auto/full).
                     if Mode::parse(&s).is_some() {
                         p.mode = s;
+                    } else {
+                        p.held_mode = clean(&s).chars().take(20).collect();
                     }
                 }
                 "verify" => p.verify = clean(&unquote(val)).chars().take(240).collect(),
@@ -145,6 +150,16 @@ impl ProjectProfile {
         )
     }
 
+    /// For the window over SSH: what `encode` says, and which mode was not taken.
+    pub fn reply(&self) -> String {
+        let all = self.encode();
+        if self.held_mode.is_empty() {
+            return all;
+        }
+        let open = all.trim_end_matches('}');
+        format!(r#"{open},"held_mode":{}}}"#, quote(&self.held_mode))
+    }
+
     pub fn decode(v: &Value<'_>) -> Self {
         let list = |key: &str| {
             v[key]
@@ -161,6 +176,7 @@ impl ProjectProfile {
             model: clean(v["model"].text()),
             effort: clean(v["effort"].text()),
             mode: clean(v["mode"].text()),
+            held_mode: clean(v["held_mode"].text()),
             verify: clean(v["verify"].text()),
             verify_retries: v["verify_retries"].number::<u64>().unwrap_or(1).min(5) as u8,
             allow: list("allow"),
@@ -481,8 +497,12 @@ deny = ["rm -rf"]
         assert_eq!(p.verify_retries, 3);
         assert_eq!(p.allow, ["cargo test", "cargo fmt"]);
         assert_eq!(p.deny, ["rm -rf"]);
-        let decoded = ProjectProfile::decode(&json::parse(p.encode().as_bytes()).unwrap());
+        assert_eq!(p.held_mode, "full");
+        let decoded = ProjectProfile::decode(&json::parse(p.reply().as_bytes()).unwrap());
         assert_eq!(decoded, p);
+        // An approval was given to these words, and an older window or host has no others.
+        assert!(!p.encode().contains("full"));
+        assert_eq!(ProjectProfile::parse("mode = \"ask\"").held_mode, "");
     }
 
     #[test]

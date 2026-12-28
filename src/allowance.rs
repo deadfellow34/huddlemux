@@ -135,6 +135,20 @@ pub struct Card {
     pub note: String,
 }
 impl Card {
+    /// Whether this is the quota that a model uses up. agy names its groups after the makers
+    /// of their models and lists no models: `claude-opus-5-5` is one of "Claude and GPT
+    /// models".
+    pub fn covers(&self, model: &str) -> bool {
+        let same = |name: &str| !model.is_empty() && model.eq_ignore_ascii_case(name);
+        let maker = model.split(['-', ' ']).next().unwrap_or_default();
+        let makers = || {
+            let mut words = self.group.split(' ');
+            words.any(|word| !maker.is_empty() && word.eq_ignore_ascii_case(maker))
+        };
+        same(&self.group)
+            || self.models.iter().any(|m| same(m))
+            || self.provider == Provider::Acp(Profile::Antigravity) && makers()
+    }
     pub(crate) fn new(provider: Provider, source: &str, at: i64) -> Self {
         Self {
             account: None,
@@ -988,16 +1002,22 @@ fn merge_group(cards: &mut Vec<Card>, incoming: Vec<Card>) {
 pub fn claude_event(v: &Value<'_>, at: i64) -> Vec<Card> {
     let mut c = Card::new(Provider::Claude, "Claude Code · rate_limit_event", at);
     c.account = account(v);
-    let minutes = match v["rateLimitType"].text() {
-        "five_hour" => 300,
-        "seven_day" => 10080,
+    let (minutes, family) = match v["rateLimitType"].text() {
+        "five_hour" => (300, ""),
+        "seven_day" => (10080, ""),
+        "seven_day_opus" => (10080, "Opus"),
+        "seven_day_sonnet" => (10080, "Sonnet"),
         _ => return vec![],
     };
     // A refusal means that it is used up, and does not always say how much was used.
     let refused = (v["status"].text() == "rejected").then_some(1.);
     if let Some(n) = refused.or_else(|| v["utilization"].number::<f64>())
-        && let Some(w) = Window::used(minutes, n * 100., reset(&v["resetsAt"]))
+        && let Some(mut w) = Window::used(minutes, n * 100., reset(&v["resetsAt"]))
     {
+        if !family.is_empty() {
+            w.period = format!("{} · {family}", w.period);
+            w.scope = family.into()
+        }
         c.windows.push(w);
         vec![c]
     } else {
@@ -1020,6 +1040,13 @@ mod tests {
         }
         let event = br#"{"status":"allowed","rateLimitType":"five_hour","resetsAt":9000}"#;
         assert!(claude_event(&json::parse(event).unwrap(), 90).is_empty());
+        // The week of one family of models can be used up alone.
+        let event = br#"{"status":"rejected","rateLimitType":"seven_day_opus","resetsAt":9000}"#;
+        let cards = claude_event(&json::parse(event).unwrap(), 90);
+        let window = &cards[0].windows[0];
+        assert_eq!((window.minutes, &*window.scope), (10080, "Opus"));
+        assert_eq!((window.remaining, window.reset), (Some(0.), Some(9000)));
+        assert_eq!(window.period, "Haftalık · Opus");
     }
     #[test]
     fn named_limits_keep_units_expiration_and_source() {

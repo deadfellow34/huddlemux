@@ -1,4 +1,9 @@
-use super::{BAD, MAX_BODY, MAX_RESPONSE, Transport, proxy, sessions::Board};
+use super::{
+    BAD, MAX_BODY, MAX_RESPONSE, Transport,
+    code::{self, Brake, Verdict},
+    proxy,
+    sessions::Board,
+};
 use crate::json::quote;
 use std::{
     collections::HashMap,
@@ -81,7 +86,7 @@ impl Host {
     ) -> Result<Self, String> {
         let board = Board::new(dir.clone(), all, write, transport)?;
         let stop = board.stop.clone();
-        let code = random_code()?;
+        let code = code::short()?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (proxy, url, login) = proxy::open(
@@ -98,6 +103,7 @@ impl Host {
                 login,
                 url,
                 code,
+                brake: Brake::default(),
                 open: AtomicUsize::new(0),
                 following: AtomicUsize::new(0),
                 seen: Mutex::default(),
@@ -123,6 +129,7 @@ impl Host {
                 login: plan.login.clone(),
                 url: plan.url.clone(),
                 code: String::new(),
+                brake: Brake::default(),
                 open: AtomicUsize::new(0),
                 following: AtomicUsize::new(0),
                 seen: Mutex::default(),
@@ -176,6 +183,7 @@ impl Host {
             login,
             url: url.clone(),
             code: code.clone(),
+            brake: Brake::default(),
             open: AtomicUsize::new(0),
             following: AtomicUsize::new(0),
             seen: Mutex::default(),
@@ -235,12 +243,7 @@ impl Host {
         })
     }
     pub fn code(&self) -> String {
-        self.code
-            .as_bytes()
-            .chunks(4)
-            .map(|s| std::str::from_utf8(s).expect("hex"))
-            .collect::<Vec<_>>()
-            .join("-")
+        code::spaced(&self.code)
     }
     pub fn active(&self) -> bool {
         !self.stop.load(Ordering::Acquire)
@@ -275,6 +278,7 @@ struct Service {
     url: String,
     login: String,
     code: String,
+    brake: Brake,
     stop: Arc<AtomicBool>,
     web: Option<Arc<dyn Web>>,
     board: Option<Board>,
@@ -363,21 +367,6 @@ fn gone(s: &TcpStream) -> bool {
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
         ),
     }
-}
-// Treat both spellings as a single header, including duplicate rejection.
-fn valid_code(headers: &HashMap<String, &str>, expected: &str) -> bool {
-    match (headers.get("x-huddlemux-code"), headers.get("x-ortak-code")) {
-        (Some(value), None) | (None, Some(value)) => same_code(value, expected),
-        _ => false,
-    }
-}
-fn same_code(actual: &str, expected: &str) -> bool {
-    actual.len() == expected.len()
-        && actual
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |d, (a, b)| d | (a ^ b))
-            == 0
 }
 impl Service {
     /// Takes whoever comes next or rests for a moment. Tells whether somebody
@@ -561,9 +550,17 @@ impl Service {
                 "GET /manifest.json HTTP/1.1" => {
                     return send(&mut s, "200 OK", "application/manifest+json", MANIFEST);
                 }
-                "POST /rpc HTTP/1.1"
-                    if header("content-type") == "application/json"
-                        && valid_code(&headers, &self.code) => {}
+                "POST /rpc HTTP/1.1" if header("content-type") == "application/json" => {
+                    match self.brake.check(&headers, &self.code) {
+                        Verdict::Right => {}
+                        Verdict::Wrong => return deny(&mut s),
+                        Verdict::Over => {
+                            self.stop.store(true, Ordering::Release);
+                            return deny(&mut s);
+                        }
+                        Verdict::Wait => return send(&mut s, code::WAIT, "text/plain", code::SLOW),
+                    }
+                }
                 _ => return deny(&mut s),
             }
         }
@@ -665,6 +662,7 @@ mod tests {
             url: "https://pc.lab.ts.net:8744".into(),
             login: "ben@ornek.test".into(),
             code: String::new(),
+            brake: Brake::default(),
             stop: Arc::default(),
             web: Some(app.clone()),
             board: None,
@@ -840,12 +838,53 @@ mod tests {
         share.thread.join().unwrap();
         assert!(start.elapsed() < FAREWELL / 3)
     }
+    /// What a share of the terminal says to a page with a code, by its status.
+    fn status(service: &Arc<Service>, code: &str) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut page = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (host, login) = (&service.url[8..], &service.login);
+        let body = r#"{"page":true,"op":"list"}"#;
+        write!(
+            page,
+            "POST /rpc HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: {login}\r\nContent-Type: application/json\r\nX-Huddlemux-Code: {code}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        service.handle(listener.accept().unwrap().0).unwrap();
+        let mut said = String::new();
+        page.read_to_string(&mut said).unwrap();
+        said.split(' ').nth(1).unwrap().to_owned()
+    }
+    #[test]
+    fn whoever_guesses_the_code_has_to_wait() {
+        let dir = std::env::temp_dir().join(random_code().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let service = Arc::new(Service {
+            url: "https://pc.lab.ts.net:8743".into(),
+            login: "ben@ornek.test".into(),
+            code: "048213".into(),
+            brake: Brake::default(),
+            stop: Arc::default(),
+            web: None,
+            board: Some(Board::new(dir.clone(), false, false, None).unwrap()),
+            open: AtomicUsize::new(0),
+            following: AtomicUsize::new(0),
+            seen: Mutex::default(),
+            patience: PATIENCE,
+        });
+        assert_eq!(status(&service, "048213"), "200");
+        for _ in 0..6 {
+            assert_eq!(status(&service, "111111"), "403")
+        }
+        for code in ["111111", "048213"] {
+            assert_eq!(status(&service, code), "429")
+        }
+        std::fs::remove_dir_all(dir).unwrap()
+    }
     #[test]
     fn per_share_secrets_are_fresh_and_not_prefixes() {
         let a = random_code().unwrap();
         assert_eq!(a.len(), 24);
-        assert!(!same_code(&a, &random_code().unwrap()));
-        assert!(!same_code(&a[..20], &a));
-        assert!(same_code(&a, &a));
+        assert_ne!(a, random_code().unwrap());
     }
 }

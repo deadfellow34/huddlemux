@@ -43,6 +43,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/agent", "codex veya claude · bağımsız görev"),
     ("/subagents", "Bu sohbetin alt ajanları"),
+    ("/shells", "Asistanın arkada çalıştırdığı komutlar"),
     ("/agents", "Canlı görev paneli"),
     ("/run", "Yerel programı onayla ve çalıştır"),
     ("/stop", "Görev numarasıyla durdur"),

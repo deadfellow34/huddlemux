@@ -34,7 +34,7 @@ pub struct Overview {
 }
 
 fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = Command::new(crate::discovery::tool("gh", dir));
     system::background(&mut cmd)
         .current_dir(dir)
         .args(args)

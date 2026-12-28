@@ -86,6 +86,31 @@ fn another_model_or_effort_needs_no_new_process() {
 }
 
 #[test]
+fn a_model_or_effort_that_was_typed_is_the_choice_of_the_chat() {
+    let name = "live::a_model_or_effort_that_was_typed_is_the_choice_of_the_chat";
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {
+        return;
+    };
+    for (text, model, effort) in [
+        ("/model sonnet", Some("sonnet"), None),
+        ("/effort low", Some("sonnet"), Some("low")),
+        ("/model claude-x-9", Some("claude-x-9"), Some("low")),
+        ("/model default", None, Some("low")),
+        // Neither of these changes anything.
+        ("Yaz: /model sonnet", None, Some("low")),
+    ] {
+        stage.send(text).unwrap();
+        let now = (stage.chat.model.as_deref(), stage.chat.effort.as_deref());
+        assert_eq!(now, (model, effort), "{text}");
+    }
+    // The assistant has it already, so it is not told once more.
+    assert!(stage.wire("set_model").is_empty() && stage.wire("apply_flag").is_empty());
+    send(&mut stage, Some("opus"), Some("low"));
+    assert_eq!(stage.wire("set_model").len(), 1);
+    assert_eq!(stage.starts(), 1);
+}
+
+#[test]
 fn ultracode_stays_beside_the_level_in_a_running_process() {
     let name = "live::ultracode_stays_beside_the_level_in_a_running_process";
     let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {

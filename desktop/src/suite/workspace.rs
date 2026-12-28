@@ -372,7 +372,7 @@ impl App {
                         Ok(huddlemux_core::ops::decode_pr_comments(&p))
                     },
                     move |dir| huddlemux_core::ops::pr_comments(&dir, pr),
-                    move |res| here(Act::PrCommentsLoaded(res)),
+                    move |res| here(Act::PrCommentsLoaded(pr, res)),
                 )
             }
             Act::PrCommentFix(idx) => {
@@ -435,12 +435,16 @@ impl App {
                 Task::none()
             }
             Act::CiLogLoaded(Err(e)) => self.toast(Toast::error(e)),
-            Act::PrCommentsLoaded(Ok(list)) => {
+            // Another one was asked for meanwhile, and its answer may come first.
+            Act::PrCommentsLoaded(pr, _) if pr != self.extra.suite.github.pr_comments_pr => {
+                Task::none()
+            }
+            Act::PrCommentsLoaded(_, Ok(list)) => {
                 self.extra.suite.github.loading = false;
                 self.extra.suite.github.pr_comments = list;
                 Task::none()
             }
-            Act::PrCommentsLoaded(Err(e)) => {
+            Act::PrCommentsLoaded(_, Err(e)) => {
                 self.extra.suite.github.loading = false;
                 self.extra.suite.github.error = e;
                 Task::none()
@@ -507,7 +511,7 @@ impl App {
             return self.dialog(
                 Dialog {
                     sign: glyph("branch", c.fg, 18.),
-                    title: "GitHub Issue, PR & Actions CI".into(),
+                    title: super::DialogKind::Github.title().into(),
                     body: column![
                         segmented(nav, c),
                         err,
@@ -668,7 +672,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("branch", c.fg, 18.),
-                title: "GitHub Issue, PR & Actions CI".into(),
+                title: super::DialogKind::Github.title().into(),
                 body: column![
                     segmented(nav, c),
                     err,
@@ -853,7 +857,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("columns", c.fg, 18.),
-                title: "Çoklu bölünmüş ekran (Split-Pane)".into(),
+                title: super::DialogKind::Split.title().into(),
                 body: column![
                     row![
                         small(
@@ -1080,7 +1084,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("shell", c.fg, 18.),
-                title: "Proje terminali".into(),
+                title: super::DialogKind::Terminal.title().into(),
                 body: column![
                     row![
                         segmented(tabs, c),
@@ -1353,7 +1357,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("globe", c.fg, 18.),
-                title: "SSH port tünelleri & canlı önizleme".into(),
+                title: super::DialogKind::Tunnels.title().into(),
                 body: column![
                     ssh.then(||small("Uzak bilgisayardaki dev sunucularını SSH -L tüneliyle yerel tarayıcıda aç.", c.muted)),
                     small("Ekran boyutları, sayfayı tarayıcıda iki genişlikte açar. Denetle, HTTP yanıtını ölçer.",c.muted),

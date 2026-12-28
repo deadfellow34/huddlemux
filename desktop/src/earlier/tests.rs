@@ -370,6 +370,121 @@ fn a_chat_that_came_back_to_its_assistant_stands_in_the_order_it_was_said() {
     assert!(a.current().docs[4].continued);
 }
 
+/// The same as its log tells it: the second question had the answer of Codex before it.
+fn came_back() -> App {
+    let mut a = to_and_fro(|_| between(""));
+    let meanwhile = [(true, "b1"), (false, "b1 yanıt")];
+    let plan = |i: usize| meanwhile[i];
+    let plan = huddlemux_core::handoff::Transfer::preview(
+        Connection::Claude,
+        String::new(),
+        None,
+        0,
+        2,
+        plan,
+    );
+    let row = |user, text: &str, at| huddlemux_core::chat::Message {
+        user,
+        text: text.into(),
+        at: Some(at),
+        ..Default::default()
+    };
+    let t = a.tab();
+    t.docs.clear();
+    t.heights.clear();
+    for doc in past::messages(vec![
+        row(true, "a1", 80),
+        row(false, "a1 yanıt", 81),
+        row(true, &format!("{}a2", plan.prefix), 300),
+        row(false, "a2 yanıt", 301),
+    ]) {
+        t.add_doc(doc)
+    }
+    a
+}
+
+#[test]
+fn the_messages_of_the_other_assistant_take_the_place_of_their_quotes() {
+    let all = ["a1", "a1 yanıt", "b1", "b1 yanıt", "a2", "a2 yanıt"];
+    let mut a = came_back();
+    // The other log may never come. Then the quotes tell what happened.
+    assert_eq!(texts(&a), all);
+    let task = a.looks_back();
+    settle(&mut a, task);
+    assert_eq!(texts(&a), all, "nothing twice");
+    let t = a.current();
+    assert!(t.docs.iter().all(|d| !d.quote));
+    assert!(t.docs[2].lent && t.docs[2].at == Some(100));
+    assert!(!t.has_older() && !t.lacks_earlier());
+}
+
+#[test]
+fn a_third_assistant_hears_what_the_second_said_after_the_chat_was_opened_again() {
+    let agy = Connection::ALL.iter().copied();
+    let agy = agy.clone().find(|c| c.provider().bin() == "agy").unwrap();
+    let all = ["a1", "a1 yanıt", "b1", "b1 yanıt", "a2", "a2 yanıt"];
+    for read in [false, true] {
+        let mut a = came_back();
+        a.ssh_offers(&["claude", "codex", "agy"]);
+        if read {
+            let task = a.looks_back();
+            settle(&mut a, task);
+        }
+        let _ = a.continue_with(agy);
+        let carry = a.current().carry.as_ref().unwrap();
+        let told: Vec<_> = carry.excerpts.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(told, all, "{read}");
+    }
+}
+
+#[test]
+fn a_long_summary_is_one_message_after_the_chat_was_opened_again() {
+    let begin = "This session is being continued from a previous conversation";
+    let recap = format!("{begin}.\n{}", "satır\n".repeat(3000));
+    let name = |n| (n % 2 == 0, format!("Eski {n:02}."));
+    let mut rows: Vec<_> = (0..14).map(name).collect();
+    rows.push((true, recap));
+    rows.extend((14..32).map(name));
+    let row = |i: usize| (rows[i].0, rows[i].1.as_str());
+    let quotes = huddlemux_core::handoff::Transfer::preview(
+        Connection::Claude,
+        String::new(),
+        None,
+        0,
+        rows.len(),
+        row,
+    );
+    let page = told(&(0..rows.len()).map(row).collect::<Vec<_>>(), "");
+    let (mut a, _) = far(move |_| page.clone());
+    let t = a.tab();
+    t.docs.clear();
+    t.heights.clear();
+    for quote in &quotes.excerpts {
+        t.add_doc(Doc::quote(quote.user, quote.text.clone()))
+    }
+    let mut own = Doc::new(true, ASKED.into());
+    own.at = Some(200);
+    t.add_doc(own);
+    let task = a.looks_back();
+    settle(&mut a, task);
+    assert_eq!(
+        a.current().docs.len(),
+        33 + 1,
+        "the messages, not their quotes"
+    );
+    a.ssh_offers(&["claude", "codex", "agy"]);
+    let agy = Connection::ALL.iter().copied();
+    let agy = agy.clone().find(|c| c.provider().bin() == "agy").unwrap();
+    let _ = a.continue_with(agy);
+    let carry = a.current().carry.as_ref().unwrap();
+    let prefix = &carry.prefix;
+    let there = rows.iter().filter(|(_, text)| prefix.contains(&**text));
+    let missing = rows.len() - 1 - there.count();
+    assert!(prefix.contains("[Konuşma özeti 2/") && prefix.contains(ASKED));
+    let note = format!("değil, {missing} mesaj burada yok.]");
+    assert!(prefix.contains(&note), "{note} {}", carry.missed);
+}
+
 #[test]
 fn a_hole_in_the_middle_is_filled_without_being_asked() {
     let mut a = to_and_fro(|v| match v["before"].as_str() {

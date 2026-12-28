@@ -70,3 +70,41 @@ fn a_record_never_picks_how_freely_a_chat_works() {
         assert!(!told.contains(word), "{word} in {told}");
     }
 }
+
+#[test]
+fn a_claude_chat_from_the_list_knows_how_full_it_is() {
+    let name = "stored::a_claude_chat_from_the_list_knows_how_full_it_is";
+    let Some(stage) = Stage::new(name, Connection::Claude, r#"{"scenes":[]}"#) else {
+        return;
+    };
+    let cwd = json::quote(&stage.chat.cwd.to_string_lossy());
+    let path = stage.home.join(".claude/projects/-proje/demo.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let asked = format!(
+        r#"{{"type":"user","sessionId":"demo","cwd":{cwd},"message":{{"role":"user","content":"Merhaba"}}}}"#
+    );
+    let says = |model: &str, read: u64| {
+        format!(
+            r#"{{"type":"assistant","sessionId":"demo","message":{{"id":"m{read}","model":"{model}","role":"assistant","content":[],"usage":{{"input_tokens":0,"cache_read_input_tokens":{read},"output_tokens":0}}}}}}"#
+        )
+    };
+    let summary = r#"{"type":"system","subtype":"compact_boundary","sessionId":"demo","compactMetadata":{"trigger":"manual","preTokens":90000,"postTokens":2472}}"#;
+    let answer = says("claude-x", 90_000);
+    // What Claude Code says itself, for example about an error, has no tokens.
+    let own = says("<synthetic>", 0);
+    for (rows, context) in [
+        (vec![&*answer, &*own], 90_000),
+        (vec![&*answer, summary, &*own], 2472),
+    ] {
+        fs::write(&path, format!("{asked}\n{}\n", rows.join("\n"))).unwrap();
+        let mut index = Index::new().unwrap();
+        index.refresh();
+        let filter = Filter {
+            all: true,
+            ..Default::default()
+        };
+        let report = index.snapshot(&filter, 0, huddlemux_core::time::now());
+        let chat = Chat::resume(&report.sessions[0]).unwrap();
+        assert_eq!(chat.context, Some(context));
+    }
+}

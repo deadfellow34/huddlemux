@@ -48,14 +48,14 @@ impl Terminal {
 }
 
 /// What came, how the turn stands, and the sub-agents if there is news of them.
-type News = (Vec<(bool, String)>, String, Option<Vec<String>>);
+pub(super) type News = (Vec<(bool, String)>, String, Option<Vec<String>>);
 impl Client {
     pub(super) fn finds(&mut self) {
         self.key = self.call("list", r#","query":"""#, |v| {
             v["data"]["sessions"].items()[0]["key"].number().unwrap()
         })
     }
-    fn reads(&mut self, more: &str) -> (usize, bool) {
+    pub(super) fn reads(&mut self, more: &str) -> (usize, bool) {
         let rest = format!(r#","revision":0,"before":""{more}"#);
         self.call("read", &rest, |v| {
             ok(v);
@@ -65,7 +65,7 @@ impl Client {
             )
         })
     }
-    fn follows(&mut self, more: &str) -> News {
+    pub(super) fn follows(&mut self, more: &str) -> News {
         self.call("follow", &format!(r#","revision":0{more}"#), |v| {
             ok(v);
             let v = &v["data"];
@@ -116,8 +116,10 @@ fn reopening_a_read_only_codex_chat_reports_an_abort_before_any_output() {
         assert!(rows[1]["stopped"].yes() && !rows[1]["text"].exists());
         v["data"]["stamp"].text().to_owned()
     });
-    let old = stamp.strip_prefix("c2:").unwrap();
-    for (sent, unchanged) in [(old, false), (stamp.as_str(), true)] {
+    // The pages of older programs are read again.
+    let oldest = stamp.strip_prefix("c3:").unwrap();
+    let old = format!("c2:{oldest}");
+    for (sent, unchanged) in [(oldest, false), (&old, false), (&stamp, true)] {
         client.call("read", &format!(r#"{read},"stamp":{}"#, quote(sent)), |v| {
             ok(v);
             assert_eq!(v["data"]["unchanged"].yes(), unchanged);
@@ -125,6 +127,46 @@ fn reopening_a_read_only_codex_chat_reports_an_abort_before_any_output() {
                 assert!(v["data"]["entries"].items()[1]["stopped"].yes());
             }
         });
+    }
+}
+
+#[test]
+fn a_chat_that_is_opened_names_the_effort_of_its_last_answer() {
+    let f = Fixture::new(LINES);
+    let log = Terminal::new(&f);
+    log.asks(CHAT, "Eski");
+    log.write(CHAT, r#""type":"assistant","effort":"max","message":{"role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn","content":[{"type":"text","text":"Eski yanıt"}]}"#);
+    let g = Fixture::new(LINES);
+    let folder = g.0.join(".codex/sessions");
+    fs::create_dir_all(&folder).unwrap();
+    let cwd = quote(&g.0.join("proje").display().to_string());
+    let rows = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"0198ab77-abcd-4d00-9876-123456789012","cwd":{cwd},"source":"cli"}}}}
+{{"type":"turn_context","payload":{{"turn_id":"a","cwd":{cwd},"model":"gpt-6.2-sol","effort":"xhigh"}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"devam"}}}}
+{{"type":"event_msg","payload":{{"type":"agent_message","message":"Tamam"}}}}
+"#
+    );
+    fs::write(folder.join("rollout-a.jsonl"), rows).unwrap();
+    for (f, effort) in [(&f, "max"), (&g, "xhigh")] {
+        let mut client = Client::open(f, HELLO);
+        client.call("grant", r#","write":false"#, ok);
+        client.finds();
+        let read = r#","revision":0,"before":"","steps":"names""#;
+        let stamp = client.call("read", read, |v| {
+            ok(v);
+            assert_eq!(v["data"]["effort"].text(), effort);
+            v["data"]["stamp"].text().to_owned()
+        });
+        // Also when the window has the page already.
+        client.call(
+            "read",
+            &format!(r#"{read},"stamp":{}"#, quote(&stamp)),
+            |v| {
+                assert!(v["data"]["unchanged"].yes());
+                assert_eq!(v["data"]["effort"].text(), effort);
+            },
+        );
     }
 }
 
@@ -549,9 +591,9 @@ fn a_sub_agent_is_read_in_the_first_turn_of_a_new_chat() {
     log.asks("terminal/subagents/agent-a1.jsonl", "Kargoya bak");
     let told = vec!["soru Kargoya bak".to_owned()];
     assert_eq!(of_crew(&mut client, rest), (told, true));
-    // The client hears the name of the chat with the end of the turn, as ever.
+    // The client hears the name of the chat before the turn ends, so that a message can wait.
     let session = |v: &Value<'_>| v["session"].text().to_owned();
-    assert_eq!(client.poll(session), "");
+    assert_eq!(client.poll(session), "terminal");
     assert!(client.answer(&token, r#""allow":false"#));
     client.end();
     assert_eq!(client.poll(session), "terminal");

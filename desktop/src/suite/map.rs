@@ -441,7 +441,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Proje haritası".into(),
+                title: super::DialogKind::Map.title().into(),
                 sign: glyph("branch", c.fg, 18.),
                 body,
                 bar: row![

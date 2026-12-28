@@ -25,6 +25,7 @@ let listed = 0
 const FAR = "Bilgisayarına ulaşılamıyor. Uyanık olduğuna ve iki cihazda da Tailscale’in açık olduğuna bak."
 const ENDED =
   "Kod yanlış ya da paylaşım bitmiş. Bilgisayarındaki terminalde yazan güncel kodu gir. Tailscale hesabı iki cihazda da aynı olmalı."
+const SLOW = "Çok fazla yanlış kod girildi. Bir süre bekle, sonra kodu yeniden gir."
 /** `why` is "far" without a connection, "ended" for a no, "" for its own words. */
 class Failed extends Error {
   constructor(words, why = "") {
@@ -41,6 +42,7 @@ async function rpc(op, args = {}) {
   }
   const { status, data: result } = await request("/rpc", post, 25000).catch(() => ({ status: 0 }))
   if (status === 403) throw new Failed(ENDED, "ended")
+  if (status === 429) throw new Failed(SLOW)
   if (!result) throw new Failed(FAR, "far")
   if (result.error) throw new Failed(result.error)
   if (result.v !== 1)
@@ -75,11 +77,8 @@ function peek(open) {
   titled($("peek"), open ? "Kodu gizle" : "Kodu göster")
 }
 async function login() {
-  const typed = $("code").value.replace(/[\s-]/g, "").toLowerCase()
-  if (!/^[\da-f]{24}$/.test(typed)) {
-    const words = "Kod 24 haneli olmalı: 0’dan 9’a rakamlar, a’dan f’ye harfler. Terminalde yazdığı gibi gir."
-    return problem(words)
-  }
+  const typed = $("code").value.replace(/[\s-]/g, "")
+  if (!/^\d{6}$/.test(typed)) return problem("Kod 6 rakamdan oluşur. Terminalde yazdığı gibi gir.")
   code = typed
   const own = visit
   allow($("enter"), "Bağlan", "Bağlanıyor")
@@ -221,7 +220,9 @@ function until(list, turn) {
   if (!turn?.text) return list
   const { at, text } = turn
   const place = list.findLastIndex((m) => m.user)
-  const same = place >= 0 && (list[place].at >= at - 2 || list[place].text.trim() === text.trim())
+  const last = list[place]
+  // The same words can have been sent before, so they count only where the log has no time.
+  const same = last && (last.at ? last.at >= at - 2 : last.text.trim() === text.trim())
   return [...(same ? list.slice(0, place) : list), { user: true, text, at, sent: true }]
 }
 /** Why there are no messages, and how to get some. */

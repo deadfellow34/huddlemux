@@ -1,5 +1,6 @@
 //! A chat goes on with another assistant. Session IDs of a provider never cross to
 //! another one, only what the user picked from the messages.
+mod files;
 mod form;
 mod queue;
 pub(crate) use queue::FEATURE as QUEUE_HANDOFF;
@@ -29,6 +30,8 @@ pub(crate) struct Continuation {
     /// The messages in view that were put forward for this assistant. What was left out for an
     /// earlier one is not among them.
     offered: Keys,
+    /// See `Tab::changed_files`.
+    files: Vec<String>,
 }
 type Keys = std::collections::HashSet<u64>;
 
@@ -53,6 +56,20 @@ impl Continuation {
             }
             None => crate::notes::key(&r.chat),
         })
+    }
+}
+
+impl Tab {
+    /// The chat of this computer that was here before another assistant was picked, as long as
+    /// that one has heard nothing of it.
+    pub(crate) fn before_change(&self) -> Option<&Chat> {
+        let change = self.continuation.as_ref()?;
+        let source = change.source.as_deref()?;
+        let unheard = !self.busy && self.docs.len() == change.through;
+        let mut before = change.sessions.iter().filter(|r| r.remote.is_none());
+        before
+            .find(|r| unheard && crate::notes::key(&r.chat).as_deref() == Some(source))
+            .map(|r| &r.chat)
     }
 }
 
@@ -154,7 +171,7 @@ pub struct Change {
     /// The picker awaits a separate decision about unsent follow-ups.
     waiting: Option<queue::Waiting>,
 }
-/// Local metadata only. Paths are never inserted into the outgoing quotes.
+/// What happened since the last change of the assistant, for the form.
 #[derive(Default, Clone)]
 struct Delta {
     fresh: usize,
@@ -163,17 +180,7 @@ struct Delta {
 }
 impl Delta {
     fn record_files(&mut self, d: &Doc) {
-        let Some(a) = &d.attempt else { return };
-        if let Some(changed) = &a.touched {
-            self.files
-                .extend(changed.files.iter().map(|f| f.path.clone()));
-        }
-        self.files.extend(
-            a.steps
-                .iter()
-                .flat_map(|s| s.files.iter())
-                .map(|f| f.path.clone()),
-        );
+        self.files.extend(files::of(d).map(String::from))
     }
 }
 impl Change {
@@ -216,9 +223,10 @@ fn said<'a>(docs: impl Iterator<Item = &'a Doc>) -> usize {
 impl Tab {
     /// Only an unanswered final quota failure is a draft. A partial response or a
     /// draft the user is editing takes precedence over the failed request.
-    fn prepare_transcript(&mut self) -> Delta {
+    fn prepare_transcript(&mut self) -> (Delta, Vec<String>) {
         // Even a quota failure with no prose may already have changed files.
-        // Keep their names locally before removing failed requests and tool events.
+        // Keep their names before removing failed requests and tool events.
+        let files = self.changed_files(self.docs.len());
         let mut delta = Delta::default();
         if let Some(previous) = &self.continuation {
             for d in self.docs.iter().skip(previous.through) {
@@ -256,7 +264,7 @@ impl Tab {
             d.into_transcript(&mut rows);
         }
         self.docs = rows;
-        delta
+        (delta, files)
     }
 
     /// The assistant has read them. Another one after it may be told them again.
@@ -265,6 +273,17 @@ impl Tab {
             let told = sent.excerpts.into_iter().filter(|e| e.selected);
             previous.shared.extend(told)
         }
+    }
+
+    /// The quotes go out with a message, or stay while a command goes out `alone`.
+    pub(crate) fn quotes_leave(&mut self, alone: bool) {
+        self.ahead = alone && self.carry.is_some();
+        self.spent = self.carry.take_if(|_| !alone);
+        self.laid_aside = None
+    }
+    /// A command went out, and the quotes wait for the first message.
+    pub(crate) fn quotes_wait(&self) -> bool {
+        self.ahead && self.carry.is_some()
     }
 
     fn live_helpers(&self) -> bool {
@@ -424,7 +443,7 @@ impl App {
     }
 
     fn continue_now(&mut self, to: Connection) -> Task<Msg> {
-        let recorded = self.tab().prepare_transcript();
+        let (recorded, files) = self.tab().prepare_transcript();
         let known = self.known_there(to);
         let task = self.offer(to, None, None, None, known);
         let Some(change) = self.tab().transfer.as_mut() else {
@@ -433,6 +452,8 @@ impl App {
         if let Some(delta) = &mut change.delta {
             delta.files = recorded.files;
         }
+        change.plan.files = files;
+        change.plan.rebuild();
         let include = change.plan.count > 0;
         self.finish_transfer(include, true)
     }
@@ -580,16 +601,19 @@ impl App {
         // it, and just that goes on. Whoever starts from such a message means the messages.
         let own =
             previous.is_some() && unasked.is_none() || t.docs.iter().take(most).any(|d| !d.lent);
-        if previous.is_none() && own {
-            let told = t.quoted.iter();
-            texts.extend(told.map(|(user, text)| (*user, Cow::Borrowed(text.as_str()), None)));
-        }
+        let told = t.quoted.iter().filter(|_| previous.is_none() && own);
+        let told = |with: Option<u64>| {
+            let told = told.clone().filter(move |q| q.with == with);
+            told.map(|q| (q.user, Cow::Borrowed(q.text.as_str()), None))
+        };
+        texts.extend(told(None));
         // The first request, when only the end of a long chat is open.
         let goal = t.began().filter(|_| previous.is_none());
         texts.splice(0..0, goal.map(|text| (true, Cow::Borrowed(text), None)));
         let mut delta = previous.map(|_| Delta::default());
         let carried = texts.len();
         for (i, d) in t.docs.iter().take(most).enumerate().skip(skip) {
+            texts.extend(told(Some(d.key)));
             if left != Some(i)
                 && !(own && d.lent)
                 && again.as_ref().is_none_or(|keys| keys.contains(&d.key))
@@ -603,6 +627,8 @@ impl App {
                 texts.push((d.user, d.handed(), Some(d.key)));
             }
         }
+        let next = t.docs.get(most).into_iter();
+        texts.extend(next.flat_map(|d| told(Some(d.key))));
         // Keep the newer occurrence, even for a short repeated correction.
         if let Some(summary) = delta.as_mut() {
             let (old, new) = texts.split_at(carried);
@@ -640,8 +666,10 @@ impl App {
         let all = t.docs.iter().take(most).enumerate();
         let all = all.filter(|(i, _)| left != Some(*i)).map(|(_, d)| d);
         let all = said(all) + usize::from(goal.is_some());
-        plan.missed = plan.omitted.max(all.saturating_sub(plan.excerpts.len()));
+        plan.missed = plan.omitted.max(all.saturating_sub(plan.messages()));
         plan.older = t.end.is_some() || t.lacks_earlier();
+        plan.files = t.changed_files(most);
+        plan.rebuild();
         t.transfer = Some(Change {
             plan,
             offered,
@@ -836,7 +864,7 @@ impl App {
                     .excerpts
                     .retain(|e| e.source.is_some_and(|k| recent.contains(&k)));
                 // It knows itself what was said before.
-                change.missed = said(docs).saturating_sub(change.excerpts.len());
+                change.missed = said(docs).saturating_sub(change.messages());
                 change.omitted = change.omitted.min(change.missed);
                 change.guarded = change.guarded.min(change.missed);
                 change.older = false;
@@ -891,6 +919,7 @@ impl App {
                 sessions,
                 delta,
                 offered,
+                files: change.files.clone(),
             });
             next.earlier = earlier;
             next.turn = old.turn;

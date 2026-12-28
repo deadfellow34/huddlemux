@@ -4,7 +4,11 @@ mod detail;
 mod ledger;
 mod left;
 mod options;
+mod own;
 mod permission;
+mod question;
+#[cfg(test)]
+pub(crate) use permission::asked;
 #[cfg(all(test, unix))]
 mod tests;
 use crate::{
@@ -14,12 +18,13 @@ use crate::{
     mode::Mode,
     model::{Provider, Tokens, clean, title},
     picture::{self, Picture},
-    quiet,
+    quiet, refusal,
     registry::{self, Entry},
     stream::{CommandInfo, Event, OptionList, Settings, Sink, Steering, Tool, pieces::Pieces},
     subscription::Pipe,
     system, takeover, time,
 };
+pub(crate) use detail::COMMAND;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
@@ -39,6 +44,9 @@ const INIT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     r#""}}"#
 );
+/// Stands for the end of a prompt that the next one takes over.
+const JOINED: &[u8] = br#"{"result":{"stopReason":"end_turn"}}"#;
+const STOPPED: &str = "Durduruldu. Yapılan dosya değişiklikleri korunur.";
 /// So many steps of a turn are followed at once.
 const STEPS: usize = 128;
 /// Longer files are not searched for the place of a change.
@@ -178,6 +186,8 @@ pub(crate) fn run_probe(
 /// nothing about delivery of the one that follows it.
 enum Direction {
     Cancelling(String),
+    /// agy takes it into a turn that waits for a command. A cancel would stop the command.
+    Joining(String),
     AwaitingReceipt,
 }
 
@@ -224,10 +234,13 @@ pub struct Client {
     closed: bool,
     /// The user gave it full access: Ortak agrees to every step without a card.
     free: bool,
+    /// A step was turned down, and nothing has come from the agent since.
+    down: bool,
     /// The mode that was picked while it answered.
     picked: Option<Mode>,
     /// What the user has told all assistants, until it went along with a message.
     words: Option<String>,
+    own: own::Own,
 }
 fn advertised(v: &Value<'_>) -> bool {
     matches!(v, Value::Object(_) | Value::Bool(true))
@@ -293,8 +306,10 @@ impl Client {
             steered: None,
             closed: false,
             free: false,
+            down: false,
             picked: None,
             words: None,
+            own: Default::default(),
         };
         let line = c.rpc("initialize", INIT, out)?;
         let r = &json::parse(&line).ok_or(BAD)?["result"];
@@ -340,6 +355,32 @@ impl Client {
     fn cancel_permissions(&mut self, out: &mut dyn Sink) -> Result<()> {
         while let Some(&k) = self.pending.keys().next() {
             self.answer(k, None, out)?
+        }
+        Ok(())
+    }
+    fn cancel(&mut self) -> Result<()> {
+        self.pipe.send(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":{}}}}}"#,
+            quote(&self.remote)
+        ))
+    }
+    /// What the user has chosen since the last look: another mode, or an answer to a card.
+    fn decide(&mut self, out: &mut dyn Sink) -> Result<()> {
+        if let Some(mode) = out.take_mode() {
+            self.picked = Some(mode);
+            self.free = mode == Mode::Full;
+            self.let_go(out)?
+        }
+        self.settle(out)
+    }
+    fn settle(&mut self, out: &mut dyn Sink) -> Result<()> {
+        if !self.pending.is_empty() {
+            while let Some((k, answer)) = out.decision() {
+                self.answer(k, Some(answer), out)?
+            }
+            if let Some((&k, _)) = self.pending.iter().find(|(_, v)| v.late(out)) {
+                self.answer(k, None, out)?
+            }
         }
         Ok(())
     }
@@ -392,10 +433,7 @@ impl Client {
                 if !prompt {
                     return Err("Durduruldu.".into());
                 }
-                self.pipe.send(&format!(
-                    r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":{}}}}}"#,
-                    quote(&self.remote)
-                ))?;
+                self.cancel()?;
                 self.cancel_permissions(out)?;
                 cancelling = true;
                 deadline = Instant::now() + Duration::from_secs(3);
@@ -411,30 +449,27 @@ impl Client {
                 return Err(TIMEOUT.into());
             }
             if prompt && !cancelling && self.steered.is_none() && self.pending.is_empty() {
-                let busy_tool = self.tools.values().any(works);
-                if !busy_tool && let Some(dir) = out.take_direction() {
+                let joins = self.only_waits();
+                let busy = match self.ledger.left.awaited() {
+                    true => !joins,
+                    false => self.tools.values().any(works),
+                };
+                if !busy && let Some(dir) = out.take_direction() {
+                    if joins {
+                        self.steered = Some(Direction::Joining(dir));
+                        return Ok(JOINED.into());
+                    }
                     self.steered = Some(Direction::Cancelling(dir));
-                    self.pipe.send(&format!(
-                        r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":{}}}}}"#,
-                        quote(&self.remote)
-                    ))?;
+                    self.cancel()?;
                     self.cancel_permissions(out)?;
                     cancelling = true;
                     deadline = Instant::now() + Duration::from_secs(5);
                 }
             }
-            if prompt && let Some(mode) = out.take_mode() {
-                self.picked = Some(mode);
-                self.free = mode == Mode::Full;
-                self.let_go(out)?
-            }
-            if !self.pending.is_empty() {
-                while let Some((k, answer)) = out.decision() {
-                    self.answer(k, Some(answer), out)?
-                }
-                if let Some((&k, _)) = self.pending.iter().find(|(_, v)| v.late(out)) {
-                    self.answer(k, None, out)?
-                }
+            if prompt {
+                self.decide(out)?
+            } else {
+                self.settle(out)?
             }
             let line = match self.pipe.lines.recv_timeout(Duration::from_millis(20)) {
                 Ok(l) => l?,
@@ -471,7 +506,12 @@ impl Client {
                         self.steered = None;
                         out.steering(Steering::Accepted);
                     }
-                    self.update(update, prompt, replay && history, out)
+                    if !prompt && !replay && agent_step(update) {
+                        // It speaks by itself while the user changes a setting.
+                        self.own.keep(line.clone(), true)
+                    } else {
+                        self.update(update, prompt, replay && history, out)
+                    }
                 }
                 continue;
             }
@@ -480,9 +520,7 @@ impl Client {
             }
             self.cancel_permissions(out)?;
             if v["error"].exists() {
-                out.event(Event::Failure(crate::failure::Failure::provider(
-                    &v["error"],
-                )));
+                out.event(Event::Failure(crate::failure::Failure::agent(&v["error"])));
                 return Err(self.error(&v["error"]));
             }
             if !v["result"].exists() && method != "session/close" {
@@ -597,7 +635,7 @@ impl Client {
     /// Agents often name a chat after their answer, when nobody reads any more.
     /// Takes the name from what has come in since then.
     fn save_late_title(&mut self) {
-        let mut name = String::new();
+        let mut name = std::mem::take(&mut self.own.title);
         let end = Instant::now() + Duration::from_millis(500);
         // Only a few lines are read ahead, so the next one needs a moment.
         while Instant::now() < end
@@ -739,9 +777,11 @@ impl Client {
             self.pieces = Default::default();
             self.base_stats = Some(out.state().stats);
             self.usage = None;
+            self.down = false;
             let log = self.transcript();
             self.ledger.next_turn(log.as_deref());
             out.state().progress.phase = "Yanıt bekleniyor".into();
+            self.catch_up(out);
             let result = self.rpc(
                 "session/prompt",
                 &format!(
@@ -764,6 +804,14 @@ impl Client {
                     .as_ref()
                     .map_or("", |v| v["result"]["stopReason"].text());
                 match direction {
+                    // The turn goes on, and so does what it waits for.
+                    Direction::Joining(text) if saved.is_ok() => {
+                        prompt = request(&text, &[], None)
+                            .inspect_err(|_| out.steering(Steering::Unconfirmed))?;
+                        self.steered = Some(Direction::AwaitingReceipt);
+                        self.ledger.left.told();
+                        continue;
+                    }
                     Direction::Cancelling(text)
                         if matches!(stop, "cancelled" | "end_turn")
                             && saved.is_ok()
@@ -791,12 +839,15 @@ impl Client {
         let r = &json::parse(&line).ok_or(BAD)?["result"];
         let status = match r["stopReason"].text() {
             "end_turn" => "Tamamlandı",
-            "cancelled" => "Durduruldu. Yapılan dosya değişiklikleri korunur.",
+            "cancelled" => STOPPED,
             "max_tokens" => "Token sınırına ulaşıldı.",
             "max_turn_requests" => "Tur istek sınırına ulaşıldı.",
             "refusal" => "Asistan isteği reddetti.",
             _ => return Err(BAD.into()),
         };
+        if self.down && status == "Tamamlandı" {
+            out.event(Event::Notice(refusal::ENDED.into()))
+        }
         if r["stopReason"].text() != "end_turn" {
             out.event(Event::Failure(crate::failure::Failure::of(
                 match r["stopReason"].text() {
@@ -846,8 +897,11 @@ impl Client {
             t.kind = u["kind"].text().to_owned()
         }
         if u["status"].exists() || t.status.is_empty() {
+            // agy tells a step that was turned down as one that goes on and then fails.
+            let refused = t.status == "Reddedildi";
             t.status = match u["status"].text() {
                 "completed" => "Tamamlandı",
+                _ if refused => "Reddedildi",
                 "failed" => "Hata",
                 "cancelled" => "Durduruldu",
                 _ => "Çalışıyor",
@@ -905,7 +959,7 @@ impl Client {
         }
         let progress = &mut out.state().progress;
         match t.status.as_str() {
-            "Tamamlandı" | "Hata" | "Durduruldu" => {
+            "Tamamlandı" | "Hata" | "Durduruldu" | "Reddedildi" => {
                 progress.done(&t.id, t.status != "Tamamlandı", None, None)
             }
             _ => progress.start(&t.id, t.label()),
@@ -943,6 +997,7 @@ impl Client {
                         out.event(Event::History(user, text))
                     }
                 } else if prompt && !user {
+                    self.down = false;
                     out.state().progress.phase = "Yanıt yazılıyor".into();
                     out.push(&self.pieces.next(&text))
                 }
@@ -950,7 +1005,11 @@ impl Client {
             "tool_call" if replay => self.pieces.split(),
             "tool_call" | "tool_call_update" if prompt => {
                 if !self.tools.contains_key(u["toolCallId"].text()) {
+                    self.down = false;
                     self.pieces.split()
+                }
+                if let Some(questions) = question::asked(u) {
+                    out.event(Event::Standing(questions))
                 }
                 self.tool(u, out);
                 self.peek_transcript(out)
@@ -969,7 +1028,8 @@ impl Client {
                 self.options(u);
                 self.publish(out)
             }
-            "usage_update" if prompt => {
+            // Between two prompts too: the lines come in their order, so the newest one counts.
+            own::USE => {
                 let h = out.state();
                 if let Some(n) = u["used"].number() {
                     self.caps.context = true;
@@ -979,7 +1039,7 @@ impl Client {
                 if let Some(n) = u["size"].number() {
                     h.capacity = Some(n).filter(|&n| n > 0)
                 }
-                if let Some(t) = usage(u) {
+                if prompt && let Some(t) = usage(u) {
                     self.apply_live_usage(t, out);
                 }
                 out.refresh()
@@ -989,16 +1049,27 @@ impl Client {
     }
 }
 fn usage(v: &Value<'_>) -> Option<Tokens> {
-    let input = v["inputTokens"].number::<u64>();
-    let output = v["outputTokens"].number::<u64>();
-    let total = v["totalTokens"].number::<u64>();
-    let read = v["cachedReadTokens"].number().unwrap_or_default();
+    let count = |name: &str| v[name].number::<u64>();
+    let (input, output, total) = (
+        count("inputTokens"),
+        count("outputTokens"),
+        count("totalTokens"),
+    );
+    let read = count("cachedReadTokens").unwrap_or_default();
+    let write = count("cachedWriteTokens").unwrap_or_default();
+    let said = input
+        .unwrap_or_default()
+        .saturating_add(output.unwrap_or_default());
+    // agy and others tell the cached ones beside the input. Here they are a part of it.
+    let cached = read.saturating_add(write);
+    let beside = total.is_none_or(|total| total >= said.saturating_add(cached));
+    let input = input.map(|n| n.saturating_add(if beside { cached } else { 0 }));
     Some(Tokens {
         total: total.or_else(|| Some(input?.saturating_add(output?)))?,
         input: input.unwrap_or_default(),
         output: output.unwrap_or_default(),
         read,
-        write: 0,
+        write,
         hour: 0,
     })
 }

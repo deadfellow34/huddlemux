@@ -4,6 +4,7 @@ use crate::{
     app::{App, Doc, Msg, Tab},
     composer::tint,
     fit,
+    follow::Action as Queue,
     kit::{Look, bare_field, mark, press, scroll},
     layer::focusable,
     navigation::{small_tool, tool},
@@ -11,6 +12,7 @@ use crate::{
     panel,
     prose::{Page, Place},
     sidebar::act::Which,
+    ssh::entered::LATER,
     story::{Kind, bubble, first_block},
     theme::{Ink, control, surface, weight},
     toast::Toast,
@@ -203,11 +205,26 @@ impl App {
         self.behind = true;
         let mut went = false;
         let task = self.keeping_box(|app| {
+            // It would ask for the same message again after it has gone.
+            if app.current().error == LATER {
+                app.tab().error.clear()
+            }
+            if app.sends_soon() {
+                // An Enter waits only for words in the box of its chat. These stay here.
+                app.tab().error = LATER.into();
+                return Task::none();
+            }
+            let before = app.current().followups.pending.is_some();
             app.tab().draft = Content::with_text(words);
             let task = app.update(Msg::Send);
-            // What went out, or waits for its turn, is no longer in the box.
+            // What went out, or waits for its turn, is no longer in the box. A message that
+            // was on its way before says nothing about this one.
             let t = app.current();
-            went = t.draft.text().trim().is_empty() || t.followups.pending.is_some();
+            let adds = matches!(t.followups.pending, Some(Queue::Add | Queue::AddLive));
+            went = t.draft.text().trim().is_empty() || adds && !before;
+            if adds && !before {
+                app.tab().followups.beside = true
+            }
             task
         });
         self.active = open;

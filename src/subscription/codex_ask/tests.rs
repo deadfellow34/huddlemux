@@ -29,9 +29,9 @@ fn rows(rows: &[&[&str]]) -> Answer {
 
 #[test]
 fn a_request_is_shown_completely_or_explained() {
-    let long = quote(&"x".repeat(8192));
+    let long = quote(&"x".repeat(crate::stream::ROOM));
     // A tab is written out on the card, so the visible text is what counts.
-    let tabs = "\t".repeat(1200);
+    let tabs = "\t".repeat(crate::stream::ROOM / 8 + 1);
     let host = r#"{"command":null,"networkApprovalContext":{"host":"a.b","protocol":"https"}}"#;
     let approval = approval(r#","tool_name":"sil","tool_params":{}"#);
     for (method, params, patch, answer) in [

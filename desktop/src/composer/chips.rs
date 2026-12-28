@@ -138,7 +138,11 @@ impl Tab {
     /// The mode that an ACP agent brought itself.
     pub(super) fn own_mode(&self) -> Option<&str> {
         let mode = &self.options.mode;
+        // Until the agent has told the one of this chat, its own settings count.
         let id = self.picked("mode").unwrap_or(&mode.current);
+        if id.is_empty() {
+            return None;
+        }
         let item = mode.items.iter().find(|(i, _)| i == id);
         let title = item.map_or(id, |(_, title)| title);
         (!mode.items.is_empty()).then_some(title)
@@ -196,7 +200,7 @@ impl App {
         let who = bare + APART + wide(&self.who()) + if api { BADGE } else { 0. };
         let (mut taken, mut arrows) = (who, 1.);
         let mut needs = [0.; 5];
-        let agents = self.can_limit_agents();
+        let agents = !self.prefs.simple && self.can_limit_agents();
         if agents {
             taken += bare;
             arrows += 1.;
@@ -301,7 +305,7 @@ impl App {
                 hint(Do::Effort.hint(&format!("Çaba düzeyi: {what}"))),
             ))
         }
-        if self.can_limit_agents() {
+        if !self.prefs.simple && self.can_limit_agents() {
             let name = self.limit_label();
             let note = if conn.profile().is_some() {
                 "Sınır sonraki mesajda agy’ye talimat olarak iletilir."

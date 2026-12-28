@@ -32,6 +32,15 @@ fn legacy(v: &Value<'_>, method: &str, label: &str) -> OptionList {
             .collect(),
     }
 }
+/// The model of the list that this name begins with, and the effort behind it.
+fn offered<'a>(list: &'a OptionList, name: &'a str) -> Option<(&'a str, &'a str)> {
+    let ids = list.items.iter().map(|(id, _)| id.as_str());
+    let fits = ids.filter_map(|id| match name.strip_prefix(id)? {
+        "" => Some((id, "")),
+        rest => Some((id, rest.strip_prefix('-')?)),
+    });
+    fits.max_by_key(|(id, _)| id.len())
+}
 impl Client {
     pub(super) fn options(&mut self, r: &Value<'_>) {
         let mut s = self.settings.clone();
@@ -88,6 +97,36 @@ impl Client {
         }
         hud.effort = clean(&self.settings.effort.current);
         out.event(Event::Options(Box::new(self.settings.clone()), self.caps))
+    }
+    /// agy opens an earlier session with its own defaults. What answered there last stands in
+    /// its log: the id of the model with the effort behind it. Gives what is set again.
+    pub(crate) fn as_before(
+        &mut self,
+        model: &str,
+        effort: Option<&str>,
+        out: &mut dyn Sink,
+    ) -> Result<(Option<String>, Option<String>)> {
+        if self.profile != Profile::Antigravity {
+            return Ok((None, None));
+        }
+        let list = &self.settings.model;
+        let named = |(id, level): (&str, &str)| (id.to_owned(), level.to_owned());
+        let known = effort.and_then(|level| Some((offered(list, model)?.0.into(), level.into())));
+        let logged = || {
+            let log = crate::parse::antigravity_calls(&self.transcript()?).ok()?;
+            offered(list, &log.1).map(named)
+        };
+        let before = known.or_else(logged);
+        let Some((model, effort)) = before.or_else(|| offered(list, model).map(named)) else {
+            return Ok((None, None));
+        };
+        self.configure("model", &model, out)?;
+        let levels = &self.settings.effort.items;
+        let effort = Some(effort).filter(|e| levels.iter().any(|(id, _)| id == e));
+        if let Some(effort) = &effort {
+            self.configure("effort", effort, out)?
+        }
+        Ok((Some(model), effort))
     }
     pub fn configure(&mut self, kind: &str, value: &str, out: &mut dyn Sink) -> Result<()> {
         let list = match kind {

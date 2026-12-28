@@ -231,6 +231,21 @@ fn a_plan_reaches_the_window_and_the_next_message_leaves_plan_mode() {
 }
 
 #[test]
+fn only_a_question_that_codex_marks_as_one_is_told_as_one() {
+    let name = "codex::only_a_question_that_codex_marks_as_one_is_told_as_one";
+    let scene = r##"{"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"agentMessage","id":"a","phase":"commentary","text":"**Ne değişti?**\n- Adlar\n- Bellek"}}},
+        {"method":"item/completed","params":{"threadId":"demo","turnId":"$turn","item":{"type":"agentMessage","id":"b","phase":"final_answer","delivery":"async","text":"Hangisi?\n- A\n- B","questions":[{"title":"Hangisi?","options":["A","B"]}]}}},
+        {"method":"item/completed","params":{"threadId":"yardımcı","turnId":"t9","item":{"type":"agentMessage","id":"c","text":"Bu?","questions":[{"title":"Bu?","options":[]}]}}},"##;
+    let play = play(THREAD, "{}", &(scene.to_owned() + DONE));
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    let window = stage.run(Mode::Provider, false);
+    assert_eq!(window.told, ["asks Hangisi? A B"]);
+    assert_eq!(window.text, "Hangisi?\n- A\n- B\n");
+}
+
+#[test]
 fn a_codex_without_plan_mode_starts_no_turn() {
     let name = "codex::a_codex_without_plan_mode_starts_no_turn";
     let old =
@@ -344,4 +359,57 @@ fn a_mode_that_codex_turns_down_is_told_and_never_a_freer_one() {
     );
     assert!(stage.run(Mode::Auto, false).told.is_empty());
     assert_eq!(stage.run(Mode::Edits, false).told, ["mode edits"]);
+}
+
+/// The program that this process has started runs. One that has ended stays in the list as
+/// a zombie until somebody asks for it.
+fn runs() -> bool {
+    let list = Command::new("ps")
+        .args(["-axo", "ppid=,stat=,command="])
+        .output()
+        .unwrap();
+    let me = std::process::id().to_string();
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    list.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some(&me)
+            && parts.next().is_some_and(|state| !state.starts_with('Z'))
+            && line.contains("app-server")
+    })
+}
+
+#[test]
+fn a_message_after_codex_has_ended_by_itself_opens_the_chat_again() {
+    let name = "codex::a_message_after_codex_has_ended_by_itself_opens_the_chat_again";
+    let play = format!(r#"{{"answers":{{}},"scenes":[[{DONE},{{"exit":1}}],[{DONE}]]}}"#);
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    let start = Instant::now();
+    while runs() {
+        assert!(start.elapsed() < LIMIT);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stage.send("devam").unwrap();
+    assert_eq!((stage.starts(), stage.wire("turn/start").len()), (2, 2));
+    assert_eq!(stage.wire("thread/resume").len(), 1);
+}
+
+#[test]
+fn the_window_names_the_model_that_openai_has_put_in_the_place_of_the_chosen_one() {
+    let name =
+        "codex::the_window_names_the_model_that_openai_has_put_in_the_place_of_the_chosen_one";
+    let scene = r#"{"method":"turn/started","params":{"threadId":"demo","turn":{"id":"$turn"}}},
+        {"method":"model/rerouted","params":{"threadId":"demo","turnId":"$turn","fromModel":"gpt-x","toModel":"gpt-y","reason":"highRiskCyberActivity"}},
+        {"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"$turn","status":"completed"}}}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, "{}", scene)) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.hud.as_ref().unwrap().model, "gpt-y");
+    assert_eq!(
+        stage.window.told,
+        ["OpenAI bu yanıtı başka bir modelle yazıyor: gpt-y"]
+    );
 }

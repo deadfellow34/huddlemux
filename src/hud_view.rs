@@ -224,6 +224,50 @@ mod tests {
         assert_eq!((hud.context, hud.capacity), (Some(22840), Some(256000)));
     }
     #[test]
+    fn a_model_that_was_picked_by_its_family_keeps_the_context_when_it_tells_its_name() {
+        for picked in ["opus", "opus[1m]", "claude-opus-5-6[1m]", "claude-opus-5-6"] {
+            let mut chat = Chat::new(crate::model::Provider::Claude, None).unwrap();
+            chat.model = Some(picked.into());
+            (chat.context, chat.capacity) = (Some(50_000), Some(1_000_000));
+            let mut hud = Hud::new(&chat, &Catalog::default());
+            hud.model_changed("claude-opus-5-6".into());
+            assert_eq!(hud.model, "claude-opus-5-6");
+            let kept = (Some(50_000), Some(1_000_000));
+            assert_eq!((hud.context, hud.capacity), kept, "{picked}");
+            // Another model counts in another way and has its own window.
+            hud.model_changed("claude-sonnet-5-6".into());
+            assert_eq!((hud.context, hud.capacity), (None, None));
+        }
+    }
+    #[test]
+    fn a_chat_from_the_list_shows_its_context_although_its_agents_used_more() {
+        let mut chat = Chat::new(crate::model::Provider::Codex, None).unwrap();
+        // The list counts the sub-agents too, and Codex only the chat itself.
+        chat.stats.tokens.total = 900_000;
+        chat.context = Some(50_000);
+        let mut hud = Hud::new(&chat, &Catalog::default());
+        let usage = |last: u64, total: u64| {
+            let json = format!(
+                r#"{{"last":{{"totalTokens":{last},"inputTokens":{last}}},"total":{{"totalTokens":{total},"inputTokens":{total}}},"modelContextWindow":258400}}"#
+            );
+            json.into_bytes()
+        };
+        for (last, total) in [(60_000, 210_000), (90_000, 300_000)] {
+            hud.codex_usage(&crate::json::parse(&usage(last, total)).unwrap());
+            assert_eq!((hud.context, hud.capacity), (Some(last), Some(258_400)));
+        }
+        // One that comes late still changes nothing.
+        hud.codex_usage(&crate::json::parse(&usage(60_000, 210_000)).unwrap());
+        assert_eq!(hud.context, Some(90_000));
+        assert_eq!(hud.stats.tokens.total, 900_000);
+        // Codex says so when the context is full: the sum becomes the size of the window.
+        let full = br#"{"last":{"totalTokens":0},"total":{"totalTokens":258400,"inputTokens":0},"modelContextWindow":258400}"#;
+        hud.codex_usage(&crate::json::parse(full).unwrap());
+        assert_eq!(hud.context, Some(258_400));
+        hud.codex_usage(&crate::json::parse(&usage(30_000, 288_400)).unwrap());
+        assert_eq!(hud.context, Some(30_000));
+    }
+    #[test]
     fn repeated_cumulative_counts_and_sizes() {
         let chat = Chat::new(crate::model::Provider::Codex, Some("gpt-6.3-astra".into())).unwrap();
         let mut hud = Hud::new(&chat, &Catalog::default());

@@ -4,7 +4,7 @@ use crate::{
     connection::Connection,
     hud::Hud,
     mode::Mode,
-    stream::{Event, Sink},
+    stream::{Answer, Ask, Event, Sink, Steering},
 };
 
 pub(crate) struct Window {
@@ -12,6 +12,14 @@ pub(crate) struct Window {
     pub stopped: bool,
     /// Notices and modes in the order they came.
     pub told: Vec<String>,
+    /// The answer, with each remark in brackets where it came.
+    pub said: String,
+    /// What the user says into the turn.
+    pub direction: Option<String>,
+    pub steers: Vec<Steering>,
+    /// The cards, and whether the user says yes to them.
+    pub asked: Vec<String>,
+    pub allows: bool,
 }
 impl Window {
     pub fn new() -> Self {
@@ -20,6 +28,11 @@ impl Window {
             hud: Hud::new(&chat, &Default::default()),
             stopped: false,
             told: vec![],
+            said: String::new(),
+            direction: None,
+            steers: vec![],
+            asked: vec![],
+            allows: false,
         }
     }
     pub fn take(&mut self) -> Vec<String> {
@@ -27,17 +40,33 @@ impl Window {
     }
 }
 impl Sink for Window {
+    fn steering(&mut self, state: Steering) {
+        self.steers.push(state)
+    }
+    fn take_direction(&mut self) -> Option<String> {
+        self.direction.take()
+    }
     fn state(&mut self) -> &mut Hud {
         &mut self.hud
     }
-    fn push(&mut self, _: &str) {}
+    fn push(&mut self, text: &str) {
+        self.said.push_str(text)
+    }
     fn cancelled(&self) -> bool {
         self.stopped
+    }
+    fn ask(&mut self, ask: &Ask, _: &mut dyn FnMut() -> bool) -> Answer {
+        self.asked.push(ask.detail.clone());
+        match self.allows {
+            true => Answer::Allow,
+            false => Answer::Deny,
+        }
     }
     fn event(&mut self, e: Event) {
         match e {
             Event::Mode(mode) => self.told.push(mode.map_or("?", Mode::name).into()),
             Event::Notice(text) => self.told.push(text),
+            Event::Remark(text) if !text.is_empty() => self.said.push_str(&format!("[{text}]")),
             _ => (),
         }
     }

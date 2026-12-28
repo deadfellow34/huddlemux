@@ -151,3 +151,26 @@ fn a_summary_that_fails_says_so() {
     // The chat goes on.
     stage.send("dene").unwrap();
 }
+
+#[test]
+fn a_summary_of_claude_says_that_it_is_done_and_how_much_is_left() {
+    let name = "orders::a_summary_of_claude_says_that_it_is_done_and_how_much_is_left";
+    // As Claude Code 2.1.358 writes it. The last line has no words.
+    let play = r#"{"scenes":[
+        [{"init":{"model":"claude-x"}},
+            {"type":"assistant","session_id":"$session","parent_tool_use_id":null,"message":{"model":"claude-x","role":"assistant","content":[{"type":"text","text":"Tamam."}],"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"output_tokens":5}}},
+            {"type":"result","subtype":"success","is_error":false,"session_id":"$session","result":"Tamam.","usage":{}}],
+        [{"type":"system","subtype":"status","status":"compacting","session_id":"$session"},
+            {"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"$session"},
+            {"init":{"model":"claude-x"}},
+            {"type":"system","subtype":"compact_boundary","session_id":"$session","compact_metadata":{"trigger":"manual","pre_tokens":90015,"post_tokens":2472}},
+            {"type":"result","subtype":"success","is_error":false,"session_id":"$session","num_turns":0,"result":"","usage":{"input_tokens":0,"output_tokens":0}}]]}"#;
+    let Some(mut stage) = Stage::new(name, Connection::Claude, play) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    stage.send("/compact").unwrap();
+    assert_eq!(stage.window.text, "Konuşma özetlendi, bağlamda yer açıldı.");
+    let hud = stage.window.hud.as_ref().unwrap();
+    assert_eq!((&*hud.model, hud.context), ("claude-x", Some(2472)));
+}

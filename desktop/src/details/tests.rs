@@ -267,3 +267,25 @@ fn draft_impact_uses_only_unsent_text_and_the_active_context() {
     a.tab().draft = Content::with_text("/tools");
     assert!(a.draft_impact().is_none());
 }
+
+#[test]
+fn the_computer_is_only_named_when_something_runs_out() {
+    let health = |load: &str, ram, disk| HostHealth {
+        load: load.into(),
+        ram_pct: Some(ram),
+        disk_free_gb: Some(disk),
+    };
+    for (load, ram, disk, tells) in [
+        ("1.4", 52, 58, false),
+        ("%", 84, 10, false),
+        ("89%", 52, 58, false),
+        ("90%", 52, 58, true),
+        ("6.0", 52, 58, true),
+        ("1.4", 85, 58, true),
+        ("1.4", 52, 9, true),
+    ] {
+        let told = scarce(&health(load, ram, disk));
+        assert_eq!(told, tells, "{load} {ram} {disk}");
+    }
+    assert!(!scarce(&HostHealth::default()));
+}

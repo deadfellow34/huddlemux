@@ -26,6 +26,144 @@ fn automatic_selection_failure_releases_the_connection_and_keeps_backoff() {
 }
 
 #[test]
+fn a_lost_connection_still_comes_back_after_a_visit_to_the_computers() {
+    let lost = || {
+        let mut a = App::new().0;
+        a.far("Ofis", std::env::temp_dir());
+        a.page = Page::Chat;
+        a.ssh.links.values().for_each(|link| link.pipe.close());
+        a
+    };
+    let profile = |a: &App| a.ssh_link().unwrap().profile.clone();
+    // The button above the message box was pressed before the network was there again.
+    let mut early = lost();
+    early.ssh.profiles = vec![profile(&early)];
+    send(&mut early, Ui::Reconnect);
+    let turn = early.ssh.generation;
+    send(&mut early, Ui::Tested(turn, Err("Zaman aşımı".into())));
+    // The computer was only looked at.
+    let mut looked = lost();
+    let known = profile(&looked);
+    send(&mut looked, Ui::Edit(known));
+    // Its projects were listed and none was chosen.
+    let mut listed = lost();
+    listed.page = Page::Remote;
+    listed.ssh.candidate = Some(Pipe::to(|_| Err("Yok.".into())));
+    for mut a in [early, looked, listed] {
+        assert!(a.page == Page::Remote && !a.ssh_may_return(false) && !a.ssh_may_return(true));
+        let _ = a.update(Msg::Focus(a.current().id));
+        assert!(a.page == Page::Chat && a.ssh_may_return(false));
+        // A try that is on its way is not begun a second time.
+        a.ssh.testing = true;
+        assert!(!a.ssh_may_return(false));
+    }
+}
+
+#[test]
+fn a_try_that_the_network_ends_is_made_for_an_hour_and_one_that_was_refused_is_not() {
+    // Tries a lost connection as often as the window does, and gives back how long that took.
+    let tried = |says: &str| {
+        let mut a = App::new().0;
+        a.far("Ofis", std::env::temp_dir());
+        a.page = Page::Chat;
+        a.ssh.links.values().for_each(|link| link.pipe.close());
+        a.tab().ssh.as_mut().unwrap().lost = true;
+        let (space, link) = a.ssh.links.iter().next().unwrap();
+        let (space, profile) = (space.clone(), link.profile.clone());
+        let id = profile.id();
+        a.ssh.auto_retries.insert(id.clone(), (0, Instant::now()));
+        let mut took = 0;
+        loop {
+            let n = a.ssh.auto_retries[&id].0;
+            assert_eq!(a.ssh_subscription().is_some(), n < a.ssh_most(&space));
+            if n >= a.ssh_most(&space) {
+                return (took / 60, n, a);
+            }
+            let pause = returns::backoff(n, false).as_secs();
+            assert!((2..=120).contains(&pause));
+            took += pause;
+            a.ssh.auto_retries.get_mut(&id).unwrap().0 += 1;
+            a.ssh.form = profile.clone();
+            (a.ssh.automatic, a.ssh.testing) = (true, true);
+            let why = transport::diagnose(says.as_bytes()).to_owned();
+            let turn = a.ssh.generation;
+            send(&mut a, Ui::Tested(turn, Err(why)));
+            assert!(a.page == Page::Chat && a.popup.is_none());
+        }
+    };
+    let status = |a: &App, words: &str| Window::new().spot(a, words).is_some();
+    // How OpenSSH says it on Windows and on a Mac: no way there, or nobody there yet.
+    for says in [
+        "ssh: connect to host 10.0.0.2 port 22: Connection timed out",
+        "ssh: connect to host 10.0.0.2 port 22: Network is unreachable",
+        "ssh: connect to host 10.0.0.2 port 22: Unknown error",
+        "ssh: connect to host 10.0.0.2 port 22: Connection refused",
+        "ssh: Could not resolve hostname ofis.local: No such host is known.",
+        "kex_exchange_identification: read: Connection reset by peer",
+        "Timeout, server 10.0.0.2 not responding.",
+    ] {
+        let (minutes, _, a) = tried(says);
+        assert!((50..=70).contains(&minutes), "{says}: {minutes}");
+        assert!(
+            !status(&a, "yeniden deneniyor"),
+            "{says}: it does not any more"
+        );
+    }
+    // A sign-in may lock the account, and a key is for the user to look at.
+    for (says, most) in [
+        ("deniz@10.0.0.2: Permission denied (publickey).", GIVEN_UP),
+        ("Host key verification failed.", GIVEN_UP),
+        ("REMOTE HOST IDENTIFICATION HAS CHANGED!", GIVEN_UP),
+        (
+            "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures",
+            GIVEN_UP,
+        ),
+        ("Connection closed by 10.0.0.2 port 22", TRIES),
+    ] {
+        let (_, n, a) = tried(says);
+        assert_eq!(n, most, "{says}");
+        assert!(!status(&a, "yeniden deneniyor"), "{says}");
+    }
+}
+#[test]
+fn a_chat_says_that_its_lost_connection_is_still_tried() {
+    let mut a = App::new().0;
+    a.far("Ofis", std::env::temp_dir());
+    a.page = Page::Chat;
+    a.ssh.links.values().for_each(|link| link.pipe.close());
+    a.tab().ssh.as_mut().unwrap().lost = true;
+    let id = a.ssh_link().unwrap().profile.id();
+    for tries in [1, 3, 12] {
+        a.ssh
+            .auto_retries
+            .insert(id.clone(), (tries, Instant::now()));
+        let w = &mut Window::new();
+        assert!(w.spot(&a, "yeniden deneniyor").is_some(), "{tries}");
+        assert!(w.spot(&a, "Vazgeç").is_some() && w.spot(&a, "/3").is_none());
+    }
+}
+
+#[test]
+fn an_answer_over_there_is_stopped_from_the_git_page_as_well() {
+    use crate::shortcuts::Do;
+    let (mut a, host) = super::follow::tests::app(true);
+    a.page = Page::Git;
+    let t = a.tab();
+    (t.busy, t.turn) = (true, 1);
+    assert!(a.heeds(&Msg::Do(Do::Stop)));
+    let task = a.update(Msg::Do(Do::Stop));
+    super::follow::tests::settle(&mut a, task);
+    assert!(a.current().cancelled && !a.current().notice.is_empty());
+    assert_eq!(host.asked()[0]["op"], "cancel");
+    // On the page of the computers the same keys are about the shared chat.
+    let t = a.tab();
+    t.cancelled = false;
+    a.page = Page::Remote;
+    let _ = a.update(Msg::Do(Do::Stop));
+    assert!(!a.current().cancelled);
+}
+
+#[test]
 fn a_connection_that_comes_back_leaves_the_user_where_they_are() {
     const DIR: &str = "/home/deniz/magaza";
     let mut a = App::new().0;
@@ -869,4 +1007,46 @@ fn a_chat_is_taken_from_a_terminal_that_stays_open() {
     );
     // The terminal has taken it back.
     assert_eq!(listed(&rows).0, "tty1")
+}
+/// agy opens every session in its mode "default", also one that had another before.
+#[test]
+fn a_chat_of_an_agent_shows_only_its_own_mode_and_brings_it_into_a_new_connection() {
+    for old in [false, true] {
+        let (mut a, _) = App::new();
+        a.ssh_saved();
+        a.far_from("Ofis", "/srv/proje".into(), old);
+        a.width = 1400.;
+        let space = a.current().ssh.as_ref().unwrap().space.clone();
+        let list = |now: &str| {
+            json!({"id":"mode","current":now,"method":"session/set_config_option",
+                "items":[["default","Default"],["accept-edits","Accept edits"],["plan","Plan"]]})
+        };
+        // Another chat was in the plan mode last.
+        a.ssh.links.get_mut(&space).unwrap().providers = json!([{
+            "bin":"agy","installed":true,"options":{"model":{},"effort":{},"mode":list("plan")}
+        }]);
+        let agy = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
+        a.ssh_tab(&space, agy, None);
+        a.active = a.tabs.len() - 1;
+        let asked = a.far_hears();
+        assert_eq!(a.current().options.mode.current, "");
+        assert_eq!(a.current().options.mode.items.len(), 3, "there to pick");
+        let shown = crate::testing::Window::new().texts(&a);
+        assert!(!shown.contains(&"Plan".into()), "{shown:?}");
+        // An older host has no modes to pick, so there is no button for them.
+        assert_eq!(shown.contains(&"Kendi ayarların".into()), !old, "{shown:?}");
+        // The agent of this chat tells its mode, and then the connection is lost.
+        a.tab().options.mode.current = "accept-edits".into();
+        let i = a.active;
+        a.offers_again(i, &space);
+        let shown = crate::testing::Window::new().texts(&a);
+        assert_eq!(shown.contains(&"Accept edits".into()), !old, "{shown:?}");
+        a.tab().draft = iced::widget::text_editor::Content::with_text("Derle");
+        let task = a.update(Msg::Send);
+        let _ = crate::testing::answers(task);
+        let sent = asked.lock().unwrap();
+        let sent = sent.iter().find(|v| v["op"] == "send").expect("sent");
+        let brought = sent[huddlemux_core::mode::OWN].as_str();
+        assert_eq!(brought, (!old).then_some("accept-edits"));
+    }
 }

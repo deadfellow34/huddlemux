@@ -151,7 +151,7 @@ fn without_a_window_or_an_agent_there_is_no_yes() {
 #[test]
 fn a_request_that_cannot_be_shown_is_turned_down_at_once() {
     let mut room = Room::new();
-    let long = Ask::new("Komut", &"x".repeat(9000));
+    let long = Ask::new("Komut", &"x".repeat(huddlemux_core::stream::ROOM + 1));
     for ask in [Ask::new("Komut", ""), Ask::new(" ", "ls"), long] {
         assert_eq!(room.gui().request(5, &ask), Some(Answer::Deny));
     }

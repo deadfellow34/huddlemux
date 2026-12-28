@@ -150,12 +150,40 @@ impl Project {
         slot.follow = Follow::open(&log, &slot.chat).ok().map(Watched::new);
         Some(format!("{}.0", slot.follow.as_ref()?.log.at()))
     }
+    /// Finds the page of a chat that began here, or whose run was joined: it was not in the
+    /// list, or stands there under another key.
+    #[cfg(unix)]
+    fn lists(&mut self, key: u64) -> Result<(), String> {
+        let slot = self.slots.get(&key).ok_or(STALE)?;
+        if slot.record.is_some() {
+            return Ok(());
+        }
+        let chat = slot.chat.clone();
+        self.sessions("")?;
+        let mut same = self.slots.values().filter(|s| s.matches(&chat));
+        let record = same.find_map(|s| s.record);
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.record = record
+        }
+        Ok(())
+    }
     /// What is new. With "behind" only what comes after a turn of Ortak itself.
     pub(super) fn follow(&mut self, key: u64, v: &Value<'_>) -> Result<String, String> {
         let behind = v["behind"].yes();
         let needs_log = behind || self.slots.get(&key).is_some_and(|s| s.follow.is_none());
         let resolved = needs_log.then(|| self.log(key)).flatten();
         let slot = self.slots.get_mut(&key).ok_or(STALE)?;
+        // Its own answer is not the last one there any more. What came since stands in the log
+        // already, before the place where a look from now on would begin. Helpers may still work
+        // for it, which keeps the slot active.
+        #[cfg(unix)]
+        if needs_log && super::persistent::went_on(slot) {
+            self.lists(key)?;
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.detached = None
+            }
+            return Ok(r#"{"anew":true}"#.into());
+        }
         if slot.active() {
             // The end of that turn is not in the log yet.
             return Ok(if behind { r#"{"pending":true}"# } else { "{}" }.into());

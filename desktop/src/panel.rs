@@ -177,6 +177,11 @@ impl App {
             Tab::Pair => self.can_pair(),
         }
     }
+    /// The simple window names the tabs with words only, and the one that is open.
+    fn names_tab(&self, tab: Tab) -> bool {
+        let sign = matches!(tab, Tab::Pair | Tab::Console | Tab::Team);
+        !self.prefs.simple || !sign || self.panel_tab() == tab
+    }
     /// The tab that the panel shows, or would show.
     pub(crate) fn panel_tab(&self) -> Tab {
         match self.prefs.tab {
@@ -466,7 +471,7 @@ impl App {
         for tab in self
             .panel_tools()
             .into_iter()
-            .filter(|tab| self.has_tab(*tab))
+            .filter(|tab| self.has_tab(*tab) && self.names_tab(*tab))
         {
             bar = bar.push(self.tab_button(tab, width >= ROOMY, c))
         }

@@ -20,8 +20,9 @@ pub fn path(cx: &Path, cl: &Path) -> Option<PathBuf> {
     if env::var_os("HUDDLEMUX_NO_CACHE").is_some() || env::var_os("ORTAK_NO_CACHE").is_some() {
         return None;
     }
-    // Earlier indexes did not know which cache writes are kept for an hour.
-    Some(crate::system::cache_dir()?.join(format!("v3-{:016x}.idx", hash((cx, cl)))))
+    // Earlier indexes took "/clear" and notes of Claude Code for the first message of a chat,
+    // and quick ones the first call for all that a chat has used.
+    Some(crate::system::cache_dir()?.join(format!("v5-{:016x}.idx", hash((cx, cl)))))
 }
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ pub struct Cached {
     pub model: String,
     pub last: i64,
     pub calls: Vec<Call>,
+    pub partial: bool,
 }
 const LIMIT: u64 = 128 * 1024 * 1024;
 pub fn load(path: &Path, preview: bool) -> Option<HashMap<u64, Cached>> {
@@ -57,8 +59,13 @@ pub fn load(path: &Path, preview: bool) -> Option<HashMap<u64, Cached>> {
             *pos = cols.next()?.parse().ok()?;
         }
         let n = cols.next()?.parse::<usize>().ok()?;
-        let count = if preview { n.min(1) } else { n };
-        for _ in 0..count {
+        item.partial = cols.next()? == "1";
+        if preview && n > 1 {
+            // The last call says how full the chat is.
+            rows.nth(n - 2)?;
+            item.partial = true;
+        }
+        for _ in 0..if preview { n.min(1) } else { n } {
             let mut c = rows.next()?.split('\t');
             let at = c.next()?.parse().ok()?;
             let model = c.next()?.into();
@@ -81,9 +88,6 @@ pub fn load(path: &Path, preview: bool) -> Option<HashMap<u64, Cached>> {
                 tokens,
             });
         }
-        if n > count {
-            rows.nth(n - count - 1)?;
-        }
         map.insert(id, item);
     }
     Some(map)
@@ -98,10 +102,11 @@ pub fn save<'a>(path: &Path, items: impl Iterator<Item = (u64, &'a Log)>) -> io:
         let [a, b, c, d] = log.positions;
         let _ = writeln!(
             body,
-            "{id}\t{}\t{}\t{a}\t{b}\t{c}\t{d}\t{}",
+            "{id}\t{}\t{}\t{a}\t{b}\t{c}\t{d}\t{}\t{}",
             log.last,
             log.model,
-            log.calls.len()
+            log.calls.len(),
+            u8::from(log.partial)
         );
         for call in &log.calls {
             let t = call.tokens;

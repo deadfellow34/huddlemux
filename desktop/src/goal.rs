@@ -34,10 +34,7 @@ impl Tab {
         // The pages before this one can hold nothing that was said.
         let first = self.docs.iter().find(|d| d.asked());
         let here = first.is_some_and(|d| goal::request(&d.raw).as_ref() == Some(goal))
-            || self
-                .quoted
-                .iter()
-                .any(|(user, text)| *user && text.trim() == goal);
+            || self.quoted.iter().any(|t| t.user && t.text.trim() == goal);
         (away && !here).then_some(goal)
     }
 }

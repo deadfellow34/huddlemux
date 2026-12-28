@@ -609,3 +609,22 @@ fn pinning_and_expanding_keep_the_same_log_and_scroll_offset() {
     );
     assert!(!sheet.follow);
 }
+
+#[test]
+fn a_pinned_sheet_waits_in_the_chat_while_the_changes_are_shown() {
+    for width in [1366., 800.] {
+        let (mut app, mut window) = nine_agents(Size::new(width, 768.));
+        let _ = app.update(Act::Pin.into());
+        app.page = crate::app::Page::Git;
+        assert!(window.place(&app, "aide-sheet").is_none(), "{width}");
+        assert!(!app.sheet(), "the page can be used");
+        // Escape leaves the page, and the sheet is still there in the chat.
+        let _ = app.update(Msg::Escape);
+        assert!(app.page == crate::app::Page::Chat);
+        assert!(window.place(&app, "aide-sheet").is_some(), "{width}");
+        // Who asks for one on that page gets to see it.
+        app.page = crate::app::Page::Git;
+        let _ = app.update(Act::Last.into());
+        assert!(window.place(&app, "aide-sheet").is_some(), "{width}");
+    }
+}

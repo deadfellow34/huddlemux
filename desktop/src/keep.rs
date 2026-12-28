@@ -36,7 +36,7 @@ use crate::{
     worker::Output,
 };
 use file::{Entry, Frame, Kept, Waiting, Words};
-use huddlemux_core::{connection::Connection, system, time};
+use huddlemux_core::{chat::Chat, connection::Connection, system, time};
 use iced::{Point, Size, Task, widget::column};
 pub(crate) use over::{Parcel, find_over};
 #[cfg(target_os = "macos")]
@@ -128,6 +128,8 @@ struct Mark {
     /// The chat came back with a model and an effort. Its history, which is
     /// still to come, would bring those of the log.
     picked: bool,
+    /// It is another model than that of the log, whose effort does not go with it.
+    other: bool,
     /// What was said when the chat came back.
     said: String,
 }
@@ -469,6 +471,30 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         at: t.last_used().map_or(at, |used| used.max(at)),
     })
 }
+/// The next assistant was picked and has heard nothing yet. The history stands only in the log
+/// of the one before, so the chat comes back with that one.
+fn unchanged(t: &Tab, chat: &Chat, words: Words, at: i64, active: bool) -> Entry {
+    Entry {
+        connection: chat.connection,
+        id: chat.id.clone(),
+        dir: chat.cwd.clone(),
+        space: None,
+        model: chat.model.clone(),
+        effort: chat.effort.clone(),
+        agent_limit: t.agent_limit,
+        title: t.title.clone(),
+        named: false,
+        words: Words {
+            carried: false,
+            unchanged: true,
+            ..words
+        },
+        place: None,
+        open: true,
+        active,
+        at: t.last_used().map_or(at, |used| used.max(at)),
+    }
+}
 fn write(store: &Mutex<Store>, kept: &Kept, ticket: u64) -> Result<(), String> {
     let mut store = store.lock().map_err(|_| "Taslaklar kaydedilemedi.")?;
     store.write(kept, ticket)
@@ -746,7 +772,14 @@ impl App {
             if mark.at == 0 || mark.print != print {
                 (mark.print, mark.at) = (print, now)
             }
-            let mut entry = entry(t, words, mark.at, t.id == front);
+            let open = |c: &Chat| {
+                let mut chats = self.tabs.iter().map(|t| &t.chat);
+                chats.any(|o| o.id == c.id && o.connection == c.connection)
+            };
+            let mut entry = match t.before_change().filter(|c| !open(c)) {
+                Some(chat) => Some(unchanged(t, chat, words, mark.at, t.id == front)),
+                None => entry(t, words, mark.at, t.id == front),
+            };
             if let Some(e) = entry.as_mut().filter(|e| e.dir.as_os_str().is_empty()) {
                 e.dir.clone_from(&mark.lost)
             }

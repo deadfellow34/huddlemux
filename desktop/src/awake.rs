@@ -1,5 +1,5 @@
 //! Keeps the computer from going to sleep while an answer or a task runs on
-//! it. The screen may go dark, and closing the lid is stronger than this.
+//! it, or an answer over SSH that ends with the connection. The screen may go dark, and closing the lid is stronger than this.
 use crate::{
     app::App,
     kit::{setting, switch},
@@ -67,10 +67,13 @@ fn state(awake: bool) {
 }
 
 impl App {
-    /// Something runs on this computer that needs nobody just now.
+    /// Something runs on this computer that needs nobody just now, or on another one for as
+    /// long as this one is connected to it.
     fn works_here(&self) -> bool {
-        let works = |t: &crate::app::Tab| t.busy || t.helpers() > 0;
-        let answers = |t: &crate::app::Tab| t.ssh.is_none() && works(t) && !t.waiting();
+        use crate::{app::Tab, ssh::Target};
+        let works = |t: &Tab| t.busy || t.helpers() > 0;
+        let ours = |t: &Tab| t.ssh.as_ref().is_none_or(Target::needs_connection);
+        let answers = |t: &Tab| ours(t) && works(t) && !t.waiting();
         self.list.active > 0 || self.tabs.iter().any(answers)
     }
     /// After every change: the wish is given back as soon as nothing runs.
@@ -82,7 +85,7 @@ impl App {
         let on = self.prefs.awake;
         setting(
             "Çalışırken bilgisayar uyumasın",
-            "Yalnızca burada bir yanıt veya görev çalışırken. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.",
+            "Burada bir yanıt veya görev ya da SSH ile bağlı bir yanıt çalışırken. Kalıcı oturumlar bağlantısız da sürer, onlar sayılmaz. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.",
             switch(on, Set::Awake(!on).into(), c),
             c,
         )
@@ -144,12 +147,43 @@ mod tests {
         assert!(a.awake.on);
     }
     #[test]
-    fn work_on_another_computer_does_not_keep_this_one_awake() {
+    fn work_on_another_computer_keeps_this_one_awake_only_when_it_ends_with_the_connection() {
         let (mut a, _) = App::new();
         a.far("Atölye", "/proje".into());
-        a.tab().busy = true;
-        let _ = a.update(Msg::Minute);
-        assert!(!a.awake.on);
+        let mut look = |change: &mut dyn FnMut(&mut App)| {
+            change(&mut a);
+            let _ = a.update(Msg::Minute);
+            a.awake.on
+        };
+        assert!(!look(&mut |_| ()), "nothing runs");
+        assert!(look(&mut |a| a.tab().busy = true));
+        // It waits for the user.
+        assert!(!look(&mut |a| {
+            let (id, turn) = (a.current().id, a.current().turn);
+            let ask = Request::new(id, turn, 1, "Bash".into(), r#"{"command":"ls"}"#.into());
+            a.tab().pending.push(ask)
+        }));
+        assert!(look(&mut |a| a.tab().pending.clear()));
+        // A terminal over there needs no connection, and a lost one has nothing left to end.
+        assert!(!look(
+            &mut |a| a.tab().ssh.as_mut().unwrap().terminal = "t1".into()
+        ));
+        assert!(look(&mut |a| a
+            .tab()
+            .ssh
+            .as_mut()
+            .unwrap()
+            .terminal
+            .clear()));
+        assert!(!look(&mut |a| a.tab().ssh.as_mut().unwrap().lost = true));
+        assert!(look(&mut |a| a.tab().ssh.as_mut().unwrap().lost = false));
+        // With "Kalıcı oturumlar" it goes on without this computer.
+        assert!(!look(&mut |a| a.tab().ssh.as_mut().unwrap().runs_alone()));
+        assert!(look(&mut |a| {
+            let s = a.tab().ssh.as_mut().unwrap();
+            s.delivery = Default::default()
+        }));
+        assert!(!look(&mut |a| a.tab().busy = false));
     }
     #[test]
     fn the_choice_survives_a_restart() {

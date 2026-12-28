@@ -198,7 +198,7 @@ fn a_call_that_was_cut_off_is_stopped() {
         [
             "soru Dene",
             "Bash Durduruldu: sleep 100 → ",
-            "soru [Request interrupted by user for tool use]",
+            "durduruldu",
             "soru Vazgeçtim",
             "Bash Tamamlandı: ls → ilk",
         ]

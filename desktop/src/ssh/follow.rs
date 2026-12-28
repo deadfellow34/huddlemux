@@ -13,7 +13,10 @@ use huddlemux_core::{
 };
 use std::time::Duration;
 
-const FEATURE: &str = "follow";
+pub(super) const FEATURE: &str = "follow";
+/// Which answer of the host it was. Every read makes the host tell a turn that runs from its
+/// beginning again, and the window may take two answers in another order than they were given.
+pub(super) const PLACE: &str = "_place";
 /// How often a chat in view is asked for. It is seldom when nothing has happened for so
 /// many times, or when the chat is not in view.
 const PULSE: Duration = Duration::from_millis(900);
@@ -60,6 +63,11 @@ pub struct Watch {
     heard: bool,
     /// An answer that came while something else was on its way for the chat.
     news: Option<Value>,
+    /// The answer with which the chat was read last (`PLACE`).
+    read: u64,
+}
+fn place(v: &Value) -> u64 {
+    v[PLACE].as_u64().unwrap_or_default()
 }
 impl Watch {
     pub(crate) fn status(&self) -> &'static str {
@@ -157,8 +165,13 @@ impl Tab {
         self.log = on.then(Log::default);
         let Some(s) = &mut self.ssh else { return };
         s.sync.chat = Some(Instant::now());
+        // What the host has told before the read it tells again. What it has told since then it
+        // does not.
+        let (read, news) = (place(v), s.follow.news.take());
         s.follow = Watch {
             on,
+            read,
+            news: news.filter(|news| on && place(news) > read),
             ..Default::default()
         };
         let last = self.docs.last().map(|d| d.at);
@@ -260,6 +273,13 @@ impl App {
         let Some(s) = &mut t.ssh else {
             return Task::none();
         };
+        // The chat was read since then, and all of this is told again.
+        if answer
+            .as_ref()
+            .is_ok_and(|v| (1..s.follow.read).contains(&place(v)))
+        {
+            return Task::none();
+        }
         let space = s.space.clone();
         s.follow.waits = false;
         match answer {

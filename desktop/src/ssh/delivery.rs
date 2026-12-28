@@ -43,6 +43,8 @@ pub(crate) struct Delivery {
     pub(super) claimed: Option<(huddlemux_core::queue::Entry, Vec<crate::pictures::Shot>)>,
     pub(super) active_entry: Option<u64>,
     pub(super) uncertain_entry: Option<u64>,
+    /// This window was told how the turn of this row failed, so it stands in the chat.
+    pub(super) failed_entry: Option<u64>,
     pub(super) legacy_claim: bool,
     // The run may be observed from another window. Track ownership of
     // this window's files separately from the run being watched.
@@ -260,6 +262,15 @@ impl Delivery {
         self.pending = None;
         self.runs = None;
     }
+    /// The host has the message, and it is the one that decides whether the answer goes on
+    /// without a connection. An older one does not say it.
+    pub(super) fn settle_run(&mut self, v: &Value) {
+        if let Some(persistent) = v["persistent"].as_bool()
+            && v["delivery_id"] == self.run
+        {
+            self.persistent_run = persistent
+        }
+    }
     pub(super) fn live_ticket(&self) -> Option<&str> {
         (self.persistent_run && valid(&self.run)).then_some(self.run.as_str())
     }
@@ -274,6 +285,8 @@ impl Delivery {
     pub(super) fn rejoin(&mut self) -> Self {
         let mut d = std::mem::take(self);
         d.pending = None;
+        // The chat is read again, and what it says of the failure may be gone then.
+        d.failed_entry = None;
         d.runs = None;
         d.reviewing = None;
         d.review_ready = None;
@@ -974,6 +987,101 @@ mod tests {
             }
         }
     }
+    /// A queued message has gone and the host has it. What it is asked from now on is kept.
+    fn queued_run_with_resolution() -> (App, String, String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let (mut a, space, ticket) = queued_run();
+        a.ssh_offers(&["claude", "codex"]);
+        let link = a.ssh.links.values_mut().next().unwrap();
+        link.features.push("queue-resolution-v1".into());
+        let heard = a.far_hears();
+        let (id, turn) = (a.current().id, a.current().turn);
+        let ack = json!({"_key":7,"revision":1,"delivery_id":ticket,"delivery":"received",
+            "queue":{"version":"v2","serial":2,"paused":false,"claimed":ticket,
+                "rows":[{"id":2,"turn":3,"text":"second"}]}});
+        let _ = a.ssh_reply(0, &space, id, turn, Op::Run, Ok((1, ack)));
+        (a, space, ticket, heard)
+    }
+    fn resolutions(heard: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        let heard = heard.lock().unwrap();
+        let queue = heard.iter().filter(|v| v["op"] == "queue");
+        queue.cloned().collect()
+    }
+    #[test]
+    fn a_queued_message_whose_failure_was_seen_stays_in_the_chat_and_leaves_the_queue() {
+        use crate::testing::answers;
+        for (early, taken) in [(false, true), (true, true), (false, false)] {
+            let (mut a, space, ticket, heard) = queued_run_with_resolution();
+            let (id, turn) = (a.current().id, a.current().turn);
+            // A used up quota ends the turn before the assistant has said a word.
+            let receipt = json!({"delivery_id":ticket,"delivery":"unknown","state":"failed"});
+            if early {
+                let result = Ok((2, receipt.clone()));
+                let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Receipt, result));
+            }
+            let end = json!({"reply":{"v":1,"revision":1,"active":false,"offset":0},
+                "failure":"quota","session":"s1"});
+            let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Poll, Ok((3, end))));
+            for _ in 0..2 {
+                let result = Ok((4, receipt.clone()));
+                let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Receipt, result));
+            }
+            // The host is told once. Until it has answered the message is not given up.
+            let told = resolutions(&heard);
+            assert_eq!(told.len(), 1, "early {early}: {told:?}");
+            assert_eq!(told[0]["change"], "processed");
+            assert_eq!(
+                (&told[0]["entry"], &told[0]["version"]),
+                (&json!(1), &json!("v2"))
+            );
+            assert_eq!(a.current().followups.queue.rows()[0].text, "first");
+            let result = if taken {
+                Ok((
+                    5,
+                    json!({"version":"v3","serial":2,"paused":true,
+                    "rows":[{"id":2,"turn":3,"text":"second"}]}),
+                ))
+            } else {
+                Err("Yok.".into())
+            };
+            let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Queue, result));
+            assert_eq!(resolutions(&heard).len(), 1);
+            let t = a.current();
+            let f = &t.followups;
+            let (_, again) = t.retry(turn).unwrap();
+            assert_eq!((again.text.as_str(), again.pictures.len()), ("first", 1));
+            assert_eq!(t.draft.text(), "separate draft");
+            assert!(!t.busy && !f.ready && f.queue.paused);
+            let uncertain = t.ssh.as_ref().unwrap().delivery.queue_uncertain();
+            assert_eq!(
+                (f.queue.rows().len(), uncertain),
+                (2 - usize::from(taken), !taken)
+            );
+            assert_eq!(f.pictures(1).len(), usize::from(!taken));
+            if taken {
+                assert_eq!((t.notice.as_str(), t.error.as_str()), ("", ""));
+            }
+        }
+    }
+    #[test]
+    fn a_queued_message_stays_in_the_queue_when_only_the_connection_was_lost() {
+        use crate::testing::answers;
+        let (mut a, space, ticket, heard) = queued_run_with_resolution();
+        let (id, turn) = (a.current().id, a.current().turn);
+        for _ in 0..12 {
+            let result = Err("Yok.".into());
+            let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Poll, result));
+        }
+        assert!(!a.current().busy);
+        let receipt = json!({"delivery_id":ticket,"delivery":"unknown","state":"failed"});
+        for _ in 0..2 {
+            let result = Ok((2, receipt.clone()));
+            let _ = answers(a.ssh_reply(0, &space, id, turn, Op::Receipt, result));
+        }
+        assert_eq!(resolutions(&heard), Vec::<Value>::new());
+        let t = a.current();
+        assert_eq!(t.followups.queue.rows()[0].text, "first");
+        assert!(t.ssh.as_ref().unwrap().delivery.queue_uncertain());
+    }
     #[test]
     fn a_disconnect_before_the_claim_reply_reattaches_files_once_and_never_replays() {
         let (mut a, space, ticket) = queued_run();
@@ -1150,6 +1258,36 @@ mod tests {
         }
         assert_eq!(a.current().draft.text().trim(), "original draft");
         assert!(!a.current().busy);
+    }
+    #[test]
+    fn a_message_whose_failure_was_seen_stays_in_the_chat_and_not_in_the_box_too() {
+        for early in [false, true] {
+            let mut a = App::new().0;
+            a.far("Ofis", "/srv/site".into());
+            let link = a.ssh.links.values_mut().next().unwrap();
+            link.features.push("delivery-v1".into());
+            let _ = a.ssh_dispatch(Command::Send("only once".into()), None);
+            let t = a.current();
+            let (id, turn) = (t.id, t.turn);
+            let target = t.ssh.as_ref().unwrap();
+            let (space, ticket) = (target.space.clone(), target.delivery.run.clone());
+            let ack = json!({"_key":7,"revision":1,"delivery_id":ticket,"delivery":"received"});
+            let _ = a.ssh_reply(0, &space, id, turn, Op::Run, Ok((1, ack)));
+            // A used up quota ends the turn before the assistant has said a word.
+            let receipt = json!({"delivery_id":ticket,"state":"failed","delivery":"unknown"});
+            if early {
+                let _ = a.ssh_reply(0, &space, id, turn, Op::Receipt, Ok((2, receipt.clone())));
+            }
+            let end = json!({"reply":{"v":1,"revision":1,"active":false,"offset":0},
+                "failure":"quota","session":"s1"});
+            let _ = a.ssh_reply(0, &space, id, turn, Op::Poll, Ok((3, end)));
+            let _ = a.ssh_reply(0, &space, id, turn, Op::Receipt, Ok((4, receipt)));
+            let t = a.current();
+            assert!(!t.busy && t.retries(turn), "early {early}");
+            assert_eq!(t.retry(turn).unwrap().1.text, "only once");
+            assert_eq!(t.draft.text().trim(), "", "early {early}");
+            assert_eq!(t.notice, "", "early {early}");
+        }
     }
     #[test]
     fn a_disconnect_before_agent_acceptance_preserves_the_unsent_draft_once() {

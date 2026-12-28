@@ -5,6 +5,7 @@ use super::{
     Archive, RECORD_LIMIT, SCANNED, WINDOW,
     crew::Crew,
     story::{Entry, Reader, head, injected},
+    whole::Whole,
 };
 use crate::{
     agents::Agent,
@@ -79,6 +80,7 @@ pub struct Follow {
     /// When a command was typed of which nobody knows yet whether it does.
     typed: Option<i64>,
     crew: Option<Crew>,
+    whole: Option<Whole>,
 }
 impl Follow {
     /// Follows the log of Claude Code or Codex: from the beginning of the turn
@@ -103,6 +105,7 @@ impl Follow {
             asked: begun.then(|| asked(&mut log, found.whole)).flatten(),
             typed: None,
             crew,
+            whole: Whole::beside(path, chat.connection.provider()),
         };
         if follow.state == State::Runs && follow.silent() {
             follow.state = State::Lost
@@ -154,6 +157,10 @@ impl Follow {
         if len != self.len || first {
             let mut file = File::open(&self.path)?;
             while let Some((bytes, next)) = grown(&mut file, self.at, len)? {
+                let bytes = match &mut self.whole {
+                    Some(whole) => whole.restore(bytes),
+                    None => bytes,
+                };
                 for line in bytes.split(|&b| b == b'\n') {
                     if let Some(row) = json::parse(line) {
                         self.row(row, &mut fresh)
@@ -208,7 +215,7 @@ impl Follow {
             // Claude's synthetic stop text is not a user message. Codex carries a
             // separate abort event that must survive a later turn in this poll.
             Some(Sign::Ends(State::Stopped))
-                if self.chat.connection.provider() != Provider::Codex =>
+                if self.chat.connection.provider() == Provider::Claude =>
             {
                 self.state = State::Stopped;
                 return;
@@ -421,6 +428,10 @@ fn sign(row: &Value<'_>, provider: Provider) -> Option<Sign> {
     }
 }
 fn antigravity(row: &Value<'_>) -> Option<Sign> {
+    let own = matches!(row["type"].text(), "PLANNER_RESPONSE" | "GENERIC");
+    if own && row["status"].text() == "CANCELED" {
+        return Some(Sign::Ends(State::Stopped));
+    }
     match row["type"].text() {
         "USER_INPUT" => Some(Sign::Begins),
         "PLANNER_RESPONSE" => {

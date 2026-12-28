@@ -34,6 +34,17 @@ fn options() -> OpenOptions {
     }
     o
 }
+/// The program that runs here, to start it a second time. On Linux an update takes its file
+/// away from under it, and only the system still leads there. On a Mac the path leads to the
+/// new version.
+pub fn program() -> io::Result<PathBuf> {
+    let path = env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if !path.exists() {
+        return Ok("/proc/self/exe".into());
+    }
+    Ok(path)
+}
 pub const HELD: &str = "Oturum kilitli. Diğer Huddlemux penceresindeki konuşmayı kapat.";
 /// A file that nobody else may use while this lives.
 ///
@@ -68,7 +79,10 @@ pub fn lock(path: &Path, wait: bool) -> Result<Lock, String> {
     if wait {
         f.lock().map_err(|e| e.to_string())?
     } else {
-        f.try_lock().map_err(|_| HELD)?
+        f.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => HELD.to_owned(),
+            fs::TryLockError::Error(e) => format!("Kilit açılamadı. {e}"),
+        })?
     }
     Ok(Lock(f, 0))
 }
@@ -201,7 +215,19 @@ pub fn repair(p: Provider, cwd: &Path) -> Result<PathBuf, String> {
     }
     Ok(spec.exe.clone())
 }
-#[cfg(any(windows, test))]
+/// Where npm puts the program of Claude Code on Windows: into the package that is named in
+/// `claude.cmd`, or into the one for this processor when its setup did not run.
+pub(crate) fn npm_claude(prefix: &Path, arm: bool) -> Vec<PathBuf> {
+    let modules = prefix.join("node_modules");
+    let package = modules.join("@anthropic-ai/claude-code");
+    let arch = if arm { "arm64" } else { "x64" };
+    let native = format!("@anthropic-ai/claude-code-win32-{arch}/claude.exe");
+    vec![
+        package.join("bin/claude.exe"),
+        package.join("node_modules").join(&native),
+        modules.join(native),
+    ]
+}
 pub(crate) fn npm_codex(prefix: &Path, arm: bool) -> Vec<PathBuf> {
     let (arch, triple) = if arm {
         ("arm64", "aarch64-pc-windows-msvc")
@@ -304,6 +330,15 @@ mod tests {
             fs::copy(&file, &agy).unwrap();
             let profile = crate::connection::Profile::Antigravity;
             assert_eq!(resolve(Provider::Acp(profile), &cwd).unwrap(), agy);
+            let package = npm.join("node_modules/@anthropic-ai/claude-code");
+            let claude = package.join("bin").join("claude.exe");
+            fs::create_dir_all(claude.parent().unwrap()).unwrap();
+            fs::copy(&file, &claude).unwrap();
+            let name = r#"{"name":"@anthropic-ai/claude-code","version":"1.0"}"#;
+            fs::write(package.join("package.json"), name).unwrap();
+            fs::write(npm.join("claude.cmd"), "exit 42").unwrap();
+            let found = resolve(Provider::Claude, &cwd).unwrap();
+            assert!(found.ends_with("bin/claude.exe") && found.starts_with(&npm));
             let claude = root.join(".local/bin/claude.exe");
             fs::create_dir_all(claude.parent().unwrap()).unwrap();
             fs::copy(&file, &claude).unwrap();
@@ -340,6 +375,18 @@ mod tests {
             .unwrap();
         fs::remove_dir_all(root).unwrap();
         assert!(status.success())
+    }
+    #[test]
+    fn claude_npm_native_layouts() {
+        assert_eq!(
+            npm_claude(Path::new("npm"), false),
+            [
+                "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                "npm/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe",
+                "npm/node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe",
+            ]
+            .map(PathBuf::from)
+        );
     }
     #[test]
     fn codex_npm_native_layouts() {

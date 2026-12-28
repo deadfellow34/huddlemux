@@ -143,8 +143,12 @@ pub struct Log {
     pub model: String,
     pub last: i64,
     pub calls: Vec<Call>,
+    /// A quick look was enough, and only the last call is there.
+    pub partial: bool,
     pub quota: Option<Quota>,
     pub skipped: usize,
+    /// It was opened, and nothing was ever said in it.
+    pub silent: bool,
     pub positions: [u64; 4],
 }
 impl Log {
@@ -163,8 +167,10 @@ impl Log {
             model: String::new(),
             last: 0,
             calls: Vec::new(),
+            partial: false,
             quota: None,
             skipped: 0,
+            silent: false,
             positions: [0; 4],
         }
     }

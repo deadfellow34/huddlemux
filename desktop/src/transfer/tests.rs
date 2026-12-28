@@ -6,6 +6,8 @@ use crate::{
 };
 use huddlemux_core::connection::Profile;
 
+mod summary;
+
 fn app(rows: &[(bool, &str)]) -> App {
     let (mut a, _) = App::new();
     let _ = a.update(Msg::Size(WINDOW));
@@ -166,7 +168,7 @@ fn handoff_never_resends_removed_excerpts_after_a_failed_first_send() {
 }
 
 #[test]
-fn third_provider_gets_one_copy_and_a_local_delta() {
+fn third_provider_gets_one_copy_and_the_names_of_changed_files() {
     let mut a = app(&TALK);
     continue_with(&mut a, Connection::Claude);
     let mut d = Doc::new(false, "Ekledim.".into());
@@ -205,19 +207,18 @@ fn third_provider_gets_one_copy_and_a_local_delta() {
         .unwrap();
     assert_eq!((delta.repeated, delta.fresh), (1, 2));
     assert!(delta.files.contains("local-only.rs"));
-    assert!(
-        !a.current()
-            .transfer
-            .as_ref()
-            .unwrap()
-            .plan
-            .prefix
-            .contains("local-only.rs")
-    );
+    let prefix = |a: &App| a.current().transfer.as_ref().unwrap().plan.prefix.clone();
+    assert!(prefix(&a).contains("değişen dosyalar: «local-only.rs»."));
+    // Its events are gone with the change, but the one after it hears of the file as well.
+    act(&mut a, Act::Go(true));
+    a.tab().add_doc(Doc::new(false, "Tamam.".into()));
+    continue_with(&mut a, Connection::Codex);
+    act(&mut a, Act::Review);
+    assert!(prefix(&a).contains("local-only.rs"));
 }
 
 #[test]
-fn quota_recovery_keeps_file_names_local_even_when_the_turn_has_no_prose() {
+fn quota_recovery_names_changed_files_even_when_the_turn_has_no_prose() {
     use huddlemux_core::failure::{Failure, Kind};
     let mut app = app(&TALK);
     continue_with(&mut app, Connection::Claude);
@@ -250,7 +251,7 @@ fn quota_recovery_keeps_file_names_local_even_when_the_turn_has_no_prose() {
             .files
             .contains("private.rs")
     );
-    assert!(!t.carry.as_ref().unwrap().prefix.contains("private.rs"));
+    assert!(t.carry.as_ref().unwrap().prefix.contains("private.rs"));
 }
 
 #[test]
@@ -313,9 +314,13 @@ fn the_messages_are_picked_by_pressing_them() {
     let _ = a.update(Msg::Switch(Connection::Claude));
     let mut w = Window::new();
     let texts = w.texts(&a);
-    for words in ["Claude’a geç", "Önbellek ekle", "Codex", "3 / 3 seçili"] {
+    for words in ["Claude’a geç", "Önbellek ekle", "Codex"] {
         assert!(texts.contains(&words.into()), "{words}: {texts:?}");
     }
+    let count_of = |t: &String| t.starts_with("3 / 3 seçili · ~") && t.ends_with(" token");
+    assert!(texts.iter().any(count_of), "{texts:?}");
+    // The ticks are enough for a short talk.
+    assert!(!texts.iter().any(|t| t.starts_with("Hedef")), "{texts:?}");
     w.settle_on(&mut a, "Ekledim.");
     assert_eq!(count(&a), 2);
     w.settle_on(&mut a, "Hepsini seç");
@@ -364,7 +369,7 @@ fn the_form_says_why_messages_are_missing() {
     let mut a = app(&rows);
     let _ = a.update(Msg::Switch(Connection::Claude));
     let texts = Window::new().texts(&a);
-    let why = "16 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
+    let why = "17 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
     assert!(texts.contains(&why.into()), "{texts:?}");
 }
 #[test]
@@ -442,33 +447,36 @@ fn the_line_over_the_box_counts_what_stays_out() {
     rows.push((false, " "));
     let mut a = app(&rows);
     continue_with(&mut a, Connection::Claude);
-    let goes = "Codex → Claude · İlk mesaja 24 alıntı eklenecek";
-    assert_eq!(line(&a).unwrap(), [goes, "7 mesaj dışarıda kalıyor"]);
+    let goes = "Codex → Claude · İlk mesaja 23 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "8 mesaj dışarıda kalıyor"]);
+    // The assistant hears it as well.
+    let told = &a.current().carry.as_ref().unwrap().prefix;
+    assert!(told.contains("tamamı değil, 8 mesaj burada yok."), "{told}");
     a.prefs.language = crate::lang::Language::English;
     let english = Window::new().texts(&a);
     a.prefs.language = crate::lang::Language::Turkish;
     for most in [
-        "Codex → Claude · 24 quotes will accompany your first message",
-        "7 messages are left out",
+        "Codex → Claude · 23 quotes will accompany your first message",
+        "8 messages are left out",
     ] {
         assert!(english.contains(&most.into()), "{english:?}");
     }
     act(&mut a, Act::Review);
-    let why = "6 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
+    let why = "7 mesaj sınıra sığmadı. 1 mesaj yalnızca gizli bilgi içeriyor, listeye alınmadı.";
     assert!(Window::new().texts(&a).contains(&why.into()));
     // What the user leaves out stays out as well.
     act(&mut a, Act::Toggle(3));
     act(&mut a, Act::Go(true));
-    let goes = "Codex → Claude · İlk mesaja 23 alıntı eklenecek";
-    assert_eq!(line(&a).unwrap(), [goes, "8 mesaj dışarıda kalıyor"]);
+    let goes = "Codex → Claude · İlk mesaja 22 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "9 mesaj dışarıda kalıyor"]);
     // The next assistant only gets what this one was told, and what came after it.
     a.tab().add_doc(Doc::new(true, "Yeni soru".into()));
     a.tab().add_doc(Doc::new(false, "Yeni yanıt".into()));
     continue_with(&mut a, Connection::LocalAcp(Profile::OpenCode));
     let now = line(&a).unwrap();
-    let goes = "İlk mesaja 24 alıntı eklenecek";
+    let goes = "İlk mesaja 23 alıntı eklenecek";
     assert!(now[0].ends_with(goes), "{now:?}");
-    assert_eq!(now[1..], ["9 mesaj dışarıda kalıyor"]);
+    assert_eq!(now[1..], ["10 mesaj dışarıda kalıyor"]);
     act(&mut a, Act::Review);
     assert!(
         Window::new()
@@ -479,11 +487,11 @@ fn the_line_over_the_box_counts_what_stays_out() {
     let mut a = app(&rows);
     let _ = a.update(Msg::Switch(Connection::Claude));
     act(&mut a, Act::Go(true));
-    let goes = "İlk mesaja önceki sohbetten 24 alıntı eklenecek";
-    assert_eq!(line(&a).unwrap(), [goes, "7 mesaj dışarıda kalıyor"]);
+    let goes = "İlk mesaja önceki sohbetten 23 alıntı eklenecek";
+    assert_eq!(line(&a).unwrap(), [goes, "8 mesaj dışarıda kalıyor"]);
     // Nobody knows how many there are over the page that was read.
     for (rows, most) in [
-        (&rows[..], "en az 7 mesaj dışarıda kalıyor"),
+        (&rows[..], "en az 8 mesaj dışarıda kalıyor"),
         (&TALK, "daha eski mesajlar dışarıda kalıyor"),
     ] {
         let mut a = app(rows);
@@ -491,7 +499,33 @@ fn the_line_over_the_box_counts_what_stays_out() {
         a.tab().end = Some(2048);
         continue_with(&mut a, Connection::Claude);
         assert_eq!(line(&a).unwrap()[1..], [most]);
+        let told = &a.current().carry.as_ref().unwrap().prefix;
+        let most = most.replace("dışarıda kalıyor", "burada yok.]");
+        assert!(told.contains(&most), "{told}");
     }
+}
+#[test]
+fn a_summary_in_several_quotes_counts_as_one_message() {
+    let begin = "This session is being continued from a previous conversation";
+    let recap = format!("{begin}.\n{}", "satır\n".repeat(3000));
+    let rows = [(true, recap.as_str()), (false, "Oldu"), (true, "Devam")];
+    let mut a = app(&rows);
+    let _ = a.update(Msg::Switch(Connection::Claude));
+    let plan = &a.current().transfer.as_ref().unwrap().plan;
+    let (quotes, parts) = (plan.count, plan.count - 2);
+    assert!(parts > 1);
+    let sees = |a: &App, words: &str| Window::new().texts(a).iter().any(|t| t.starts_with(words));
+    assert!(sees(&a, "3 mesajla geç"));
+    // Each row of the list has a tick of its own.
+    assert!(sees(&a, &format!("{quotes} / {quotes} seçili")));
+    for part in 0..parts {
+        act(&mut a, Act::Toggle(part));
+        let left = if part + 1 < parts { 3 } else { 2 };
+        assert!(sees(&a, &format!("{left} mesajla geç")), "{part}");
+    }
+    act(&mut a, Act::Go(true));
+    assert!(sees(&a, "İlk mesaja önceki sohbetten 2 alıntı eklenecek"));
+    assert!(sees(&a, "1 mesaj dışarıda kalıyor"));
 }
 #[test]
 fn the_number_over_the_box_is_whole_in_the_smallest_window() {
@@ -518,10 +552,10 @@ fn the_number_over_the_box_is_whole_in_the_smallest_window() {
         let (goes, stays, remove) = match language {
             Turkish => (
                 "Codex → Claude",
-                "en az 16 mesaj dışarıda",
+                "en az 17 mesaj dışarıda",
                 "Alıntıları çıkar",
             ),
-            English => ("Codex → Claude", "at least 16 messages", "Remove quotes"),
+            English => ("Codex → Claude", "at least 17 messages", "Remove quotes"),
         };
         let goes = w.spot(&a, goes).unwrap();
         let words = w.texts(&a);
@@ -549,7 +583,7 @@ fn an_assistant_that_comes_back_only_misses_what_was_said_since() {
     a.tab().end = Some(2048);
     continue_with(&mut a, Connection::Claude);
     let carry = a.current().carry.as_ref().unwrap();
-    assert_eq!((carry.missed, carry.older), (16, true));
+    assert_eq!((carry.missed, carry.older), (17, true));
     a.tab().chat.id = Some("second".into());
     a.tab().carry = None;
     a.tab().add_doc(Doc::new(true, "Yeni soru".into()));
@@ -580,6 +614,9 @@ fn the_form_warns_of_a_paid_connection_and_of_a_missing_program() {
         a.diagnostics = Probes::sample(&dir, huddlemux_core::time::now());
         let _ = a.update(Msg::Switch(to));
         assert_eq!(warns(&a, "bu bilgisayarda bulunamadı"), gone, "{to:?}");
+        // Nobody goes on with an assistant that is not there. Its setup is one press away.
+        assert_eq!(warns(&a, "Mesajsız geç"), !gone, "{to:?}");
+        assert_eq!(warns(&a, "Kurulumu aç"), gone, "{to:?}");
     }
 }
 #[test]
@@ -1254,5 +1291,68 @@ fn quotes_that_were_never_sent_are_not_taken_for_known() {
             1 + usize::from(text != TALK[2].1),
             "{text}"
         );
+    }
+}
+
+const REVIEW: &str = "/review src";
+
+#[test]
+fn a_command_right_after_a_change_runs_and_the_quotes_wait_for_the_first_message() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    a.tab().commands = vec![info("review")];
+    assert_eq!(sends(&mut a, REVIEW), REVIEW);
+    let t = a.current();
+    let through = t.continuation.as_ref().unwrap().through;
+    assert!(t.carry.is_some() && t.spent.is_none());
+    // The heading stands over the message that they go with.
+    assert!(!t.docs[through].continued);
+    ends(&mut a, "second", Ok(()));
+    let told = sends(&mut a, "Devam et");
+    let (quotes, words) = huddlemux_core::handoff::unpack(&told).unwrap();
+    assert_eq!((quotes.len(), words), (TALK.len(), "Devam et"));
+    ends(&mut a, "second", Ok(()));
+    let t = a.current();
+    assert!(t.carry.is_none() && t.docs[through + 2].continued);
+    assert_eq!(sends(&mut a, "Son"), "Son");
+}
+#[test]
+fn a_path_and_an_unknown_name_are_no_commands() {
+    for words in ["/tmp/a.txt oku", "/yok bunu", "Şunu yap: /review"] {
+        let mut a = app(&TALK);
+        continue_with(&mut a, Connection::Claude);
+        a.tab().commands = vec![info("review")];
+        let told = sends(&mut a, words);
+        assert_eq!(huddlemux_core::handoff::unpack(&told).unwrap().1, words);
+        assert!(a.current().carry.is_none());
+    }
+}
+#[test]
+fn a_message_that_waits_for_the_command_takes_the_quotes_along() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    a.tab().commands = vec![info("review")];
+    let _ = sends(&mut a, REVIEW);
+    a.tab().draft = iced::widget::text_editor::Content::with_text("Devam et");
+    let _ = a.update(Msg::Send);
+    assert_eq!(a.current().followups.queue.rows().len(), 1);
+    ends(&mut a, "second", Ok(()));
+    let (worker, inbox) = crate::worker::Handle::idle();
+    a.tab().worker = Some(worker);
+    let _ = a.dequeue();
+    let Ok(crate::worker::Command::Send(message)) = inbox.try_recv().map(|input| input.cmd) else {
+        panic!("it goes out by itself")
+    };
+    let (quotes, words) = huddlemux_core::handoff::unpack(&message.text).unwrap();
+    assert_eq!((quotes.len(), words), (TALK.len(), "Devam et"));
+    assert!(a.current().carry.is_none());
+}
+fn info(name: &str) -> huddlemux_core::stream::CommandInfo {
+    huddlemux_core::stream::CommandInfo {
+        name: name.into(),
+        description: String::new(),
+        hint: String::new(),
     }
 }

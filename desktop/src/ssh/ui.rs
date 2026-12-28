@@ -236,8 +236,8 @@ impl App {
             let words = format!("{name} bağlantısı kesildi");
             let words = if let Some(why) = self.ssh.retry_errors.get(&l.profile.id()) {
                 format!("{name} · {why}")
-            } else if let Some((n, _)) = self.ssh.auto_retries.get(&l.profile.id()) {
-                format!("{words} · {}/3", n.min(&3))
+            } else if self.ssh_returns(t) && self.ssh.auto_retries.contains_key(&l.profile.id()) {
+                format!("{words} · yeniden deneniyor")
             } else {
                 words
             };

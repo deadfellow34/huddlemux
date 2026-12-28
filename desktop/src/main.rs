@@ -56,6 +56,7 @@ mod lang;
 mod layer;
 mod layout;
 mod ledger;
+mod markup;
 mod mini;
 mod motion;
 mod navigation;

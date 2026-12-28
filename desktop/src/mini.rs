@@ -71,6 +71,15 @@ impl App {
     pub(crate) fn is_mini(&self) -> bool {
         self.extra.mini.is_some()
     }
+    /// Keys that would reach the page behind the small window, where nobody sees what they
+    /// do: Escape would turn down a request, and a digit would choose an answer.
+    pub(crate) fn mini_keeps(&self, msg: &Msg) -> bool {
+        let page = match msg {
+            Msg::Shortcut(m) => !matches!(**m, Msg::Do(Do::Mini)),
+            msg => matches!(msg, Msg::TypeOn(_) | Msg::Navigate(_) | Msg::MenuEnter),
+        };
+        page && self.is_mini()
+    }
     fn mini_rows(&self) -> impl Iterator<Item = &Tab> {
         let c = self.ink();
         self.tabs.iter().filter(move |t| state(t, c).is_some())
@@ -245,5 +254,42 @@ mod tests {
             let _ = a.update(Act::Open(open).into());
             assert!(!a.is_mini() && a.current().id == open)
         }
+    }
+    #[test]
+    fn no_key_answers_a_request_behind_the_small_window() {
+        use crate::worker::{Handle, Request};
+        let mut a = App::new().0;
+        let id = a.current().id;
+        a.tab().worker = Some(Handle::idle().0);
+        a.tab().busy = true;
+        let request = Request::new(id, 0, 4, "Bash".into(), r#"{"command":"ls"}"#.into());
+        a.tab().pending.push(request);
+        let _ = a.update(Msg::Minute);
+        a.tab().reply.rest();
+        let _ = a.update(Act::Seen(false, None).into());
+        let key = |msg: Msg| Msg::Shortcut(Box::new(msg));
+        let _ = a.update(key(Msg::Escape));
+        let _ = a.update(Msg::Mild(Box::new(key(Msg::Escape))));
+        let _ = a.update(key(Msg::Do(Do::Allow)));
+        assert!(a.is_mini() && a.current().pending.len() == 1);
+        // A letter begins no message there either, and a digit chooses no answer.
+        let _ = a.update(Msg::TypeOn("1".into()));
+        assert!(a.current().draft.is_empty());
+        // The same keys bring the whole window back, and there Escape says no.
+        let _ = a.update(key(Msg::Do(Do::Mini)));
+        a.tab().reply.rest();
+        let _ = a.update(key(Msg::Escape));
+        assert!(!a.is_mini() && a.current().pending.is_empty());
+    }
+    #[test]
+    fn an_answer_that_nobody_sees_stays_in_the_small_window() {
+        let mut a = App::new().0;
+        a.focused = true;
+        let _ = a.update(Act::Seen(false, None).into());
+        a.tab().fresh = true;
+        let _ = a.update(Msg::Minute);
+        assert!(Window::new().texts(&a).iter().any(|t| t == "Yanıt hazır"));
+        let _ = a.update(Act::Turn.into());
+        assert!(!a.current().fresh);
     }
 }

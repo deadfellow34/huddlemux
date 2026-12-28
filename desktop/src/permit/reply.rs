@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// A card takes no answer in its first moment: the click or the key was meant for
 /// what had been in that place before.
-const GUARD: Duration = Duration::from_millis(700);
+pub(super) const GUARD: Duration = Duration::from_millis(700);
 /// The line for words beside a no.
 pub(super) const NOTE: &str = "refusal-note";
 

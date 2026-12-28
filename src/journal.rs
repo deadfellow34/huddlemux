@@ -97,7 +97,7 @@ fn options() -> OpenOptions {
     }
     opts
 }
-pub fn index(path: &Path, preview: bool) -> io::Result<Log> {
+pub fn index(path: &Path) -> io::Result<Log> {
     let mut log = None;
     let id = path
         .file_stem()
@@ -118,9 +118,7 @@ pub fn index(path: &Path, preview: bool) -> io::Result<Log> {
         log.model = title(row["model"].text());
         log.last = row["at"].number().unwrap_or(0);
         // Totals in our own journal have already been normalized to include cache reads.
-        if (!preview || log.calls.is_empty())
-            && let Some(tokens) = Tokens::read(&row["tokens"], Provider::Codex)
-        {
+        if let Some(tokens) = Tokens::read(&row["tokens"], Provider::Codex) {
             log.calls.push(Call {
                 model: log.model.clone(),
                 key: None,
@@ -398,7 +396,7 @@ mod tests {
         let mut log = open().unwrap();
         log.save(cwd, "two", "ikinci", "devam", None).unwrap();
         assert!(open().is_err());
-        assert_eq!(index(&path, false).unwrap().title, "ilk");
+        assert_eq!(index(&path).unwrap().title, "ilk");
         let backup = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .flatten()
@@ -469,13 +467,13 @@ mod tests {
             .save(&root, "model", "Soru 2", "Cevap 2", None)
             .unwrap();
         drop(second);
-        let log = index(&path, false).unwrap();
+        let log = index(&path).unwrap();
         assert_eq!(log.calls[0].tokens, usage);
         assert_eq!(log.calls.len(), 1);
         assert_eq!(log.connection.provider(), Provider::Claude);
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replacen("claude", "codex", 1)).unwrap();
-        assert!(index(&path, false).is_err());
+        assert!(index(&path).is_err());
         assert!(Journal::open(&root, Some(&id), Provider::Codex).is_err());
         let empty = Journal::open(&root, None, Provider::Claude).unwrap();
         let unused = empty.path.clone();

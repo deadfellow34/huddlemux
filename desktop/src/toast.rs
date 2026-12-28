@@ -268,7 +268,7 @@ impl App {
     fn toast_place(&self) -> Padding {
         let dialog = self.sheet() || self.current().approval.is_some();
         // The sheet of a sub-agent takes all of the height, with buttons in its first line.
-        let tall = self.current().aides.open.is_some();
+        let tall = self.current().aides.open.is_some() && !self.aide_rests();
         let above = self.tasks_whole() || self.panel_whole() || dialog && self.height < LOW || tall;
         let list = match self.list_over() {
             true => self.prefs.left,

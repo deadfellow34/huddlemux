@@ -8,11 +8,14 @@ use crate::{
     fit::fit,
     kit::{Look, press},
     theme::Ink,
-    turn::Attempt,
+    turn::{Attempt, Phase},
     view::{El, glyph, small},
     worker::{Command, Input, Message},
 };
-use huddlemux_core::{agents::Agent, archive::follow::News, catalog::Catalog, chores::Chore, time};
+use huddlemux_core::{
+    agents::Agent, archive::follow::News, catalog::Catalog, chores::Chore, connection::Connection,
+    time,
+};
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -31,7 +34,29 @@ const ENDS: Duration = Duration::from_secs(10);
 const WHY: &str = "Asistan bu komutları arkada çalıştırıyor. Sohbet kapanınca durur.";
 const THERE: &str = "Asistan bu komutları diğer bilgisayarda, arkada çalıştırıyor.";
 /// Over an answer that nobody has asked for.
-pub(crate) const OWN: &str = "Arkadaki iş bitince asistan kendisi devam etti";
+const OWN: &str = "Arkadaki iş bitince asistan kendisi devam etti";
+/// Codex begins such an answer only as long as it works on a goal.
+const GOAL: &str = "Asistan hedefi için kendisi devam etti";
+fn why_own(connection: Connection) -> &'static str {
+    match connection {
+        Connection::Codex => GOAL,
+        _ => OWN,
+    }
+}
+/// The same over a turn in which only a sub-agent asked for something.
+const ASKED: &str = "Arkada çalışan alt ajan izin istedi";
+/// What stands over a turn that nobody has asked for.
+pub(crate) fn begun_by(d: &Doc, a: &Attempt) -> Option<&'static str> {
+    let silent = d.raw.is_empty() && a.steps.iter().all(|s| s.status == "Reddedildi");
+    // Before the end words may still come. It can also end before anything has come at all.
+    let refused = a.end.is_some() && !a.steps.is_empty();
+    let asked = silent && (refused || a.status == Phase::Approval);
+    match asked {
+        _ if !a.own => None,
+        true => Some(ASKED),
+        false => Some(why_own(a.connection)),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -169,7 +194,14 @@ impl Tab {
     /// The same without a sign of life of the turn.
     pub(crate) fn share_crew(&mut self, turn: u64, mut rows: Vec<Agent>) {
         let of = |d: &Doc| d.attempt.as_ref().is_some_and(|a| a.id == turn);
-        let Some(last) = self.docs.iter().rposition(of) else {
+        let found = self.docs.iter().rposition(of);
+        // Nothing stayed of the last turn when only a permission was asked for in it.
+        let left_out = || {
+            let before = |d: &Doc| d.attempt.as_ref().is_some_and(|a| a.id < turn);
+            let last = self.docs.iter().rposition(before);
+            last.filter(|_| turn == self.turn)
+        };
+        let Some(last) = found.or_else(left_out) else {
             return;
         };
         self.stayed(last, &mut rows);
@@ -206,6 +238,7 @@ impl Tab {
         }
         self.leave_terminal();
         self.begin_own();
+        self.arm_own();
         let input = Input {
             chat: self.chat.clone(),
             turn: self.turn,
@@ -246,6 +279,33 @@ impl Tab {
         }
         let before = self.crews().skip(1);
         before.zip(crews).for_each(|(a, rows)| a.agents = rows);
+    }
+    /// The turn has ended well, but in it a sub-agent only asked for a permission and nothing
+    /// was said. No empty answer stays of that. True when it was such a turn.
+    pub(crate) fn leave_silent_out(&mut self) -> bool {
+        let silent = |d: &Doc| {
+            let a = d.attempt.as_ref();
+            a.is_some_and(|a| {
+                let ours = a.own && a.id == self.turn;
+                let well = a.failure.is_none() && a.refusal.is_none();
+                ours && well && a.steps.is_empty() && a.plan.is_empty()
+            }) && d.raw.is_empty()
+                && d.pieces.is_empty()
+        };
+        if self.cancelled || self.response.is_none() || !self.docs.last().is_some_and(silent) {
+            return false;
+        }
+        let agents = self.docs.pop().and_then(|d| d.attempt).map(|a| a.agents);
+        if let Some(a) = self.crews().next() {
+            a.agents.extend(agents.unwrap_or_default())
+        }
+        self.reflow();
+        self.response = None;
+        // What waits in the queue may go. The worker of this window counts on, the host does
+        // not know these numbers.
+        self.followups.ready = true;
+        self.turn -= u64::from(self.ssh.is_some());
+        true
     }
     /// There was nothing to hear: the chat is as it was before `begin_own`.
     pub(crate) fn take_own_back(&mut self) {

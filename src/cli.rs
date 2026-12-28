@@ -8,7 +8,7 @@ use crate::{
     model::{Provider, clean},
     paint, persona,
     progress_view::ProgressView,
-    time,
+    terminal, time,
     transcript::{self, Reply},
     ui, view,
 };
@@ -57,7 +57,7 @@ const HELP: &str = r#"
   /history                Son mesajların önizlemesi
   /read [arama]           Tam ekran geçmiş · Ctrl+O
   /status                 Bağlantı ve oturum kimliği
-  /handoff codex|claude [MODEL]     Alıntıları seç ve taslağa dön
+  /handoff codex|claude|agy [MODEL] Alıntıları seç ve taslağa dön
   /finding N PARAGRAF     Görev bulgusunu taslağa al · Ctrl+K taslağı korur
   /ssh [--check]          Bu projede SSH kurulumunu yönet
   /worktree AD            Onaylı, ayrı Git çalışma ağacı aç
@@ -69,6 +69,7 @@ const HELP: &str = r#"
   /ask codex|claude @output:N:ilk-son SORU   Görevden alıntı
   /agent codex|claude [--api] GÖREV    Bağımsız ajan başlat
   /subagents              Alt ajanları izle · Ctrl+B   İşlem ayrıntısı · Ctrl+T
+  /shells [stop N]        Asistanın arkada çalıştırdığı komutlar · Panelde Ctrl+X durdurur
   /agents                 Canlı görevler · Enter büyüt · x durdur
   /run [--writes DOSYA] PROGRAM [ARG...]   Onayla ve arka planda çalıştır
   /run !SATIR                              Aynısı kabukta: boru ve değişkenler çalışır
@@ -328,7 +329,15 @@ fn tell_waiting(queue: &huddlemux_core::queue::Queue, changed: bool, hud: &mut H
 fn engine_for_cli() -> huddlemux_core::engine::Engine {
     let mut engine = huddlemux_core::engine::Engine::default();
     engine.transport = crate::transport();
+    // Only the editor looks at it between two messages.
+    engine.heeds = paint::enabled();
     engine
+}
+/// Whether a line is for Huddlemux. A path at the beginning belongs to a message, as after a
+/// file was dropped on the window.
+fn ours(line: &str) -> bool {
+    let path = line != "/" && huddlemux_core::queue::path_message(line);
+    line.starts_with('/') && !line.starts_with("//") && !path
 }
 pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
     let mut cat = Catalog::load(data);
@@ -341,6 +350,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut engine = engine_for_cli();
     let mut monitor = None;
+    huddlemux_core::archive::ledger::catch_up(&mut chat);
     let mut hud = Hud::new(&chat, &cat);
     let mut editor = crate::editor::Editor::start(&chat, data, &mut hud);
     let mut work = crate::work::Work::default();
@@ -352,6 +362,12 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         transcript::open()
     }
     let mut leaves = false;
+    // Between an answer and the box nobody reads the keys. One Ctrl+C too many would end the
+    // program there, with the queue and what is being written.
+    let still = || rich.then(transcript::Input::open).flatten();
+    let mut keys = None;
+    // Nor may it end the program during a command, which leaves the keys to the terminal.
+    let mut stay = None;
     loop {
         // Codex rewrites its model cache as new models and levels arrive.
         cat.refresh();
@@ -387,8 +403,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                         "Yarım kalan son API kaydı atlandı. İlk başarılı yanıtta asıl dosya .interrupted uzantısıyla korunacak.",
                     );
                 }
-                let items = excerpt(path, chat.connection.api(), chat.connection.provider());
-                history.open(path, &chat, &items);
+                let items = history.open(path, &chat);
                 let deep = rich && chat.thinking == crate::progress::Detail::Full;
                 let story = deep.then(|| huddlemux_core::archive::story::story(path, &chat, None));
                 // A log that cannot be read that way still has its messages.
@@ -404,8 +419,11 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         new = false;
         let queued = queue.next_after(true);
         let Some(line) = (if let Some(item) = queued {
+            editor.remember(&item.text);
             Some(item.text)
         } else {
+            drop(keys.take());
+            drop(stay.take());
             editor
                 .read(
                     &chat,
@@ -419,7 +437,14 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         }) else {
             break;
         };
+        // The presses are counted from here on, so the one before has to end first.
+        drop(stay.take());
+        stay = rich.then(terminal::Stay::begin);
         let line = line.trim();
+        drop(keys.take());
+        if !ours(line) {
+            keys = still()
+        }
         if matches!(line, "/exit" | "/q" | "/quit") {
             if !tty || leaves || queue.rows().is_empty() {
                 break;
@@ -434,11 +459,13 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         if line != "/review auto off" {
             work.after(&chat, false);
         }
-        if line.is_empty() {
+        // As after a command that it left running. Nobody has asked for this answer.
+        let own = line.is_empty() && engine.speaks();
+        if line.is_empty() && !own {
             continue;
         }
         hud.notice.clear();
-        if line.starts_with('/') && !line.starts_with("//") {
+        if ours(line) {
             let verb = line.split_whitespace().next().unwrap_or("");
             if verb == "/finding" {
                 if !rich {
@@ -574,7 +601,9 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 let w = if rich { paint::cols() } else { 78 };
                 if !agents.is_empty() {
                     crate::output("  Bu sohbetin alt ajanları")?;
-                    for row in crate::progress_view::agents(agents, w, agents.len() + 1, 0, false) {
+                    for row in
+                        crate::progress_view::agents(agents, w, agents.len() + 1, None, false)
+                    {
                         crate::output(&row)?
                     }
                 } else if verb == "/subagents" {
@@ -586,6 +615,18 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 if !agents.is_empty() {
                     crate::output("  Huddlemux görevleri")?
                 }
+            }
+            if verb == "/shells" {
+                editor.welcome = false;
+                engine.idle(&mut hud);
+                hud.left.tell(engine.chores());
+                let crew = &hud.progress.agents;
+                let end = |id: &str| engine.end(id, crew);
+                match crate::shells_view::command(line, &mut hud.left, end) {
+                    Ok(rows) => rows.iter().try_for_each(|row| crate::output(row))?,
+                    Err(why) => transcript::warning(&why),
+                }
+                continue;
             }
             if verb == "/activity" {
                 editor.welcome = false;
@@ -718,8 +759,8 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 history
                     .select(&chat, &cat, line, &editor.saved())
                     .map(|change| {
-                        change.map(|(chat, text)| {
-                            staged = Some(text);
+                        change.map(|(chat, text, after)| {
+                            staged = Some((text, after));
                             chat
                         })
                     })
@@ -736,12 +777,14 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                     chat.thinking = level;
                     new = true;
                     let visible = hud.visible;
+                    huddlemux_core::archive::ledger::catch_up(&mut chat);
                     hud = Hud::new(&chat, &cat);
                     hud.visible = visible;
                     history = Default::default();
                     let kept = editor.saved();
                     editor = crate::editor::Editor::start(&chat, data, &mut hud);
-                    if let Some(text) = staged {
+                    if let Some((text, after)) = staged {
+                        history = after;
                         editor.stage(text);
                         editor.welcome = false;
                     } else if !kept.is_empty() {
@@ -768,9 +811,10 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
             continue;
         }
         editor.welcome = false;
-        if rich {
+        if rich && !own {
             transcript::user(line);
         }
+        drop(keys.take());
         let mut reply = Reply::start(&mut hud, rich, chat.provider_name());
         turn += 1;
         editor.carry_into(&mut reply.draft);
@@ -792,7 +836,11 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 reply.monitor = Some(m);
             }
         }
-        let result = engine.send(&mut chat, &data.own, line, &mut reply);
+        let result = if own {
+            engine.listen(&mut chat, &mut reply)
+        } else {
+            engine.send(&mut chat, &data.own, line, &mut reply)
+        };
         if let Some(m) = monitor.as_ref() {
             m.metrics(reply.hud);
             m.finish(&chat, result.is_ok())
@@ -801,11 +849,17 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
             cat.acp = c.settings.clone();
         }
         if rich {
-            history.add(true, line);
-            history.add(false, &reply.excerpt)
+            if !own {
+                history.add(true, line)
+            }
+            // Between two answers a sub-agent can have asked for a permission only.
+            if !own || !reply.excerpt.is_empty() {
+                history.add(false, &reply.excerpt)
+            }
         }
         let cancelled = reply.cancelled;
         let mut draft = reply.finish();
+        keys = still();
         if !chat.connection.api() && chat.native.is_none() {
             huddlemux_core::allowance::kept::keep(chat.connection.provider(), &hud.limits)
         }
@@ -819,6 +873,12 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
             queue.pause()
         }
         tell_waiting(&queue, changed, &mut hud);
+        // Nothing was sent and nothing has ended. The answer has said why.
+        if rich && matches!(&result, Err(e) if huddlemux_core::engine::crew_kept(e)) {
+            editor.stage(line.into());
+            editor.restore(draft);
+            continue;
+        }
         editor.restore(draft);
         work.after(&chat, true);
         if let Err(e) = result {
@@ -831,4 +891,29 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ours;
+    #[test]
+    fn a_path_at_the_beginning_is_no_command() {
+        for line in [
+            "/model",
+            "/run ls /tmp",
+            "/yok",
+            "/",
+            "/ask codex @a.rs neden",
+        ] {
+            assert!(ours(line), "{line}")
+        }
+        for line in [
+            "/tmp/a.txt oku",
+            "/Users/ali/not.md",
+            "//compact",
+            "merhaba /model",
+        ] {
+            assert!(!ours(line), "{line}")
+        }
+    }
 }

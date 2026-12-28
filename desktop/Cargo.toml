@@ -1,6 +1,6 @@
 [package]
 name = "huddlemux-desktop"
-version = "0.23.3"
+version = "0.23.4"
 edition = "2024"
 rust-version = "1.96"
 
@@ -34,6 +34,8 @@ arboard = { version = "3.6", default-features = false, features = ["image-data",
 flate2 = "1"
 log = "0.4"
 memchr = "2"
+# The version that iced reads Markdown with (markup.rs).
+pulldown-cmark = { version = "0.12.2", default-features = false }
 rfd = "0.18"
 tempfile = "3"
 png = { version = "0.17", optional = true }

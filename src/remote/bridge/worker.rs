@@ -14,7 +14,7 @@ use crate::{
     between::{Beside, Between, LOOK, Limits},
     chat::{Chat, Message},
     connection::Connection,
-    engine::{Engine, crew_kept},
+    engine::{Engine, chores_ended, crew_kept},
     failure::{Failure, Kind},
     fork,
     hud::Hud,
@@ -23,8 +23,11 @@ use crate::{
     model::{Provider, safe},
     picture::{self, Picture},
     refusal,
-    stream::{Answer, Ask, CommandInfo, Event, OptionList, Settings, Sink, Steering},
-    subscription::summary_told,
+    stream::{
+        Answer, Ask, CommandInfo, Event, OptionList, Question, ROOM, Settings, Sink, Steering,
+        ask::CARD,
+    },
+    subscription::{beside_told, clear_told, summary_told},
 };
 use std::{
     collections::VecDeque,
@@ -46,8 +49,30 @@ pub(super) enum Action {
 pub(super) struct Able {
     /// It shows questions and plans, and sends more than yes or no.
     pub asks: bool,
+    /// It shows long permissions.
+    pub long: bool,
     /// It listens to what an assistant says by itself.
     pub hears: bool,
+    /// So many seconds a chat of it keeps an assistant that has nothing to do.
+    pub rest: Option<u32>,
+}
+/// The longest rest that a window can ask for, half a day.
+const LONGEST: u32 = 12 * 60 * 60;
+/// The field of a message with the rest that the user has chosen in the window.
+pub const RESTS: &str = "rest";
+impl Able {
+    /// The same window with what its message says of the rest. An older one says nothing.
+    pub fn resting(self, v: &Value<'_>) -> Self {
+        let rest = v[RESTS].number::<u32>().map(|n| n.clamp(1, LONGEST));
+        Self { rest, ..self }
+    }
+    fn room(self) -> usize {
+        if self.long { ROOM } else { CARD }
+    }
+    fn limits(self) -> Limits {
+        let limits = self.rest.map_or(REST, |n| Limits::resting(n.into()));
+        if self.hears { limits } else { limits.deaf() }
+    }
 }
 /// How the last message went out. What the assistant adds by itself goes the same way.
 #[derive(Clone, Copy, Default)]
@@ -66,6 +91,9 @@ pub(super) struct Slot {
     pub aide: Option<super::aide::Opened>,
     pub progress: Shared,
     pub detached: Option<Ticket>,
+    /// The window has the whole answer of the process that it was detached to.
+    #[cfg(unix)]
+    pub over: bool,
     way: Way,
     worker: Option<(line::Sender<Job>, thread::JoinHandle<()>)>,
 }
@@ -82,18 +110,22 @@ struct Job {
 pub(super) type Rights = (Mode, bool);
 /// The word in the answer to hello, and that of a mode for the running answer.
 pub const MODES: &str = "modes";
-/// How long the user has. The client shows the same time.
-const PATIENCE: Duration = Duration::from_secs(120);
+/// How long a request waits while no window looks at the chat, so that whoever comes back
+/// after a night still finds it. With a window it waits as long as one of this computer.
+const PATIENCE: Duration = Duration::from_secs(12 * 60 * 60);
 struct Permit {
     key: u64,
     token: String,
     ask: Ask,
-    at: Instant,
+    until: Instant,
     answer: Option<Answer>,
 }
 impl Permit {
     fn open(&self) -> bool {
-        self.answer.is_none() && self.at.elapsed() < PATIENCE
+        self.answer.is_none() && !self.late()
+    }
+    fn late(&self) -> bool {
+        Instant::now() >= self.until
     }
 }
 #[derive(Default)]
@@ -128,6 +160,8 @@ pub(super) struct State {
     idle_recoverable: bool,
     /// What goes on beside the chat since the answer is there.
     beside: Beside,
+    /// Some of that comes to an end by itself.
+    unfinished: bool,
     active: bool,
     cancelled: bool,
     pub chat: Option<Chat>,
@@ -139,6 +173,8 @@ pub(super) struct State {
     failure: Option<Failure>,
     locked: bool,
     permits: Vec<Permit>,
+    /// Questions that nobody waits for. The next message of the user answers them.
+    standing: Vec<Question>,
     /// What the user has to know about an answer that did not arrive whole, or about a message
     /// that did not go out.
     notice: String,
@@ -147,6 +183,8 @@ pub(super) struct State {
     settings: Settings,
     /// What the assistant offers, if it said so during this message.
     commands: Vec<CommandInfo>,
+    /// The plan that the turn has made, in Markdown.
+    proposal: String,
     /// Where the turn ends in the session.
     mark: branch::Told,
 }
@@ -171,6 +209,8 @@ impl Slot {
             progress: Default::default(),
             worker: None,
             detached: None,
+            #[cfg(unix)]
+            over: false,
             way: Way::default(),
         }
     }
@@ -188,6 +228,16 @@ impl Slot {
     /// The assistant is here, and a new one would end what still works for the chat.
     pub(super) fn works(&self) -> bool {
         self.worker.is_some() && self.beside() != Beside::Nothing
+    }
+    /// An answer, or what it has left running, goes on without the user and comes to an end.
+    /// It would be cut off with this program. What only waits for the user is not lost.
+    pub(super) fn unfinished(&self) -> bool {
+        let goes_on = |s: &State| match s.active {
+            true => !s.permits.iter().any(Permit::open),
+            false => s.unfinished,
+        };
+        let state = self.progress.lock();
+        self.detached.is_none() && state.is_ok_and(|s| !s.cancelled && goes_on(&s))
     }
     /// The window that sent the last message listens to what an assistant says by itself.
     pub(super) fn hears(&self) -> bool {
@@ -242,12 +292,50 @@ impl Slot {
         };
         self.start(action, root, ticket)
     }
+    /// What counts for the chat now.
+    pub(super) fn rights(&self) -> Rights {
+        self.way.rights
+    }
     /// The window has heard that the assistant says something by itself and wants to read it.
-    pub(super) fn listen(&mut self, root: &Root) -> Result<String, String> {
+    /// `mode` is the one that it shows.
+    pub(super) fn listen(&mut self, root: &Root, mode: &str) -> Result<String, String> {
         if self.beside() != Beside::Speaks {
             return Err(STALE.into());
         }
-        self.start(Action::Listen, root, None)
+        self.way.rights.0 = self.heard_with(mode)?;
+        self.start(Action::Listen, root, None)?;
+        let mode = self.way.rights.0.name();
+        Ok(format!(
+            r#"{{"revision":{},"active":true,"rights":"{mode}"}}"#,
+            self.revision
+        ))
+    }
+    /// The mode for what the assistant says by itself. That of the window can only take
+    /// something away: another one that has the chat open may have picked less since. An
+    /// older window names none, and nobody knows whether its user has gone back from a free
+    /// one.
+    fn heard_with(&self, told: &str) -> Result<Mode, String> {
+        let (last, offered) = (
+            self.way.rights.0,
+            crate::mode::offered(self.chat.connection),
+        );
+        // Codex keeps the one of its last message, whatever is said here.
+        if !self.rules() {
+            return Ok(last);
+        }
+        if told.is_empty() {
+            let narrow = [Mode::Ask, Mode::Provider];
+            let narrow = narrow.into_iter().find(|m| offered.contains(m));
+            let kept = Mode::parse(last.name()).or(narrow);
+            return Ok(kept.unwrap_or_default());
+        }
+        let told = Mode::picked(told).filter(|m| offered.contains(m));
+        Ok(last.within(told.ok_or(BAD)?))
+    }
+    /// Its assistant takes another mode without a message.
+    fn rules(&self) -> bool {
+        let conn = self.chat.connection;
+        conn.profile().is_some() || conn.provider() == Provider::Claude
     }
     fn start(
         &mut self,
@@ -291,21 +379,25 @@ impl Slot {
         self.revision += 1;
         Ok(format!(r#"{{"revision":{},"active":true}}"#, self.revision))
     }
-    /// Claude Code changes its mode in the middle of an answer. For an agent it is Ortak
-    /// that says yes to its steps.
+    /// Claude Code changes its mode in the middle of an answer and after it. For an agent it
+    /// is Ortak that says yes to its steps. What the assistant says by itself keeps to it too.
     pub fn pick(&mut self, mode: &str) -> Result<String, String> {
         let offered = crate::mode::offered(self.chat.connection);
         let mode = Mode::picked(mode)
             .filter(|m| offered.contains(m))
             .ok_or(BAD)?;
+        let able = self.rules();
         let mut s = self.progress.lock().map_err(|_| STALE)?;
-        let agent = self.chat.connection.profile().is_some();
-        let able = agent || self.chat.connection.provider() == Provider::Claude;
-        if !s.active || s.cancelled || !able {
+        let there = s.active && !s.cancelled || !s.active && self.worker.is_some();
+        if !there || !able {
             return Err(STALE.into());
         }
         s.picked = Some(mode);
-        Ok("{}".into())
+        // Claude Code can need another process for full access, and gets that with a message.
+        if mode != Mode::Full || self.chat.connection.profile().is_some() {
+            self.way.rights.0 = mode
+        }
+        Ok(format!(r#"{{"rights":"{}"}}"#, self.way.rights.0.name()))
     }
     #[cfg(test)]
     pub fn steer(&mut self, text: &str, serial: u64) -> Result<String, String> {
@@ -437,26 +529,15 @@ impl Slot {
         if let Some(chat) = &s.chat {
             self.chat = chat.clone()
         }
-        // Claude can announce the session while the first turn is still
-        // waiting on a tool. The queue and the persistent worker's receipt
-        // must already agree on that identity before the full chat arrives.
-        // Ordinary clients keep their existing end-of-turn handoff.
+        // Claude names the session at the start of a first turn, and the chat
+        // brings it only at the end. The queue, a stop that sends the next message
+        // and the receipt of a persistent worker need it while the turn runs.
         if s.active
             && self.chat.id.is_none()
-            && s.delivery.as_ref().is_some_and(Tracker::persistent)
             && let Some(id) = s.session.as_deref().filter(|id| crate::model::safe_id(id))
         {
             self.chat.id = Some(id.to_owned());
         }
-        // The chat lists read the log and show this session at once. A window has
-        // to know that it is its own chat. It takes the identity at the end.
-        let live_session = s
-            .session
-            .as_deref()
-            .filter(|id| s.active && self.chat.id.is_none() && crate::model::safe_id(id))
-            .map_or(String::new(), |id| {
-                format!(r#""live_session":{},"#, quote(id))
-            });
         let (steps, (until, next_row)) = seen.map_or(
             (String::new(), (usize::MAX, usize::MAX)),
             |(seen, steps)| s.steps.since(seen, steps),
@@ -479,13 +560,19 @@ impl Slot {
             notice: s.notice.clone(),
             ..Default::default()
         };
-        let permits = s
-            .permits
-            .iter()
-            .filter(|p| p.open())
-            .map(|p| format!(r#"{{"token":{},{}}}"#, quote(&p.token), ask::write(&p.ask)))
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut permits = Vec::new();
+        for p in s.permits.iter_mut().filter(|p| p.open()) {
+            p.until = Instant::now() + PATIENCE;
+            let (token, ask) = (quote(&p.token), ask::write(&p.ask));
+            permits.push(format!(r#"{{"token":{token},{ask}}}"#))
+        }
+        // An older host gave the user two minutes, and the window counted them down.
+        let patient = if permits.is_empty() {
+            ""
+        } else {
+            r#""patient":true,"#
+        };
+        let permits = permits.join(",");
         let steering = match (std::mem::take(&mut s.report_unknown), s.steering) {
             (true, _) | (_, Some(Steering::Unconfirmed)) => "unknown",
             (_, Some(Steering::Ready)) => "ready",
@@ -518,11 +605,13 @@ impl Slot {
             self.chat.last_diff.as_ref().map_or(0, |p| p.count())
         };
         let agents = crate::agents::encode(&s.agents);
+        let standing = ask::standing(&s.standing);
         let left = left::field(&s.left, seen.map(|(_, steps)| steps));
         let mode = s.in_force.map_or(String::new(), |real| {
             format!(r#""mode":"{}","#, real.map_or("?", Mode::name))
         });
-        let metrics = s.metrics.fields() + &steps + &mode;
+        let rights = format!(r#""rights":"{}","#, self.way.rights.0.name());
+        let metrics = s.metrics.fields() + &steps + &mode + &rights;
         // Once is enough, and nobody can use it before.
         let commands = if s.active {
             String::new()
@@ -530,10 +619,15 @@ impl Slot {
             let refused = if s.refused { r#""refused":true,"# } else { "" };
             let beside = s.beside.word();
             let beside = beside.map(|word| format!(r#""beside":"{word}","#));
-            s.mark.fields() + refused + &beside.unwrap_or_default() + &commands::field(&s.commands)
+            let plan = match s.proposal.as_str() {
+                "" => String::new(),
+                plan => format!(r#""proposal":{},"#, quote(plan)),
+            };
+            let told = s.mark.fields() + refused + &beside.unwrap_or_default() + &plan;
+            told + &commands::field(&s.commands)
         };
         Ok(format!(
-            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{left}{live_session}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{left}{standing}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],{patient}"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
             reply.encode(),
             quote(self.chat.id.as_deref().unwrap_or("")),
             quote(s.failure.as_ref().map_or("", |f| f.code)),
@@ -546,13 +640,17 @@ impl Slot {
         ))
     }
 }
+/// So long the assistant of a chat that is closed may take to end. An agent over ACP gets
+/// three seconds and a half to hear of it, and after that it is killed. If this program ended
+/// before, nobody would do that any more.
+const STOPS: Duration = Duration::from_secs(5);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.stop();
         if let Some((tx, h)) = self.worker.take() {
             drop(tx);
             let start = Instant::now();
-            while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            while !h.is_finished() && start.elapsed() < STOPS {
                 thread::sleep(Duration::from_millis(10))
             }
         }
@@ -564,6 +662,8 @@ struct Output {
     progress: Shared,
     /// The client can show questions and plans, and send more than yes or no.
     asks: bool,
+    /// Bytes of a permission that the client can show.
+    room: usize,
 }
 impl Output {
     fn direction(&self, with_pictures: bool) -> Option<(String, Vec<Picture>)> {
@@ -587,6 +687,7 @@ impl Sink for Output {
                 return;
             }
             if status == Steering::Accepted {
+                s.standing.clear();
                 s.steps.refresh(&self.hud.progress);
                 s.steer_position = (s.text.len(), s.steps.live_message());
             }
@@ -665,6 +766,7 @@ impl Sink for Output {
             Event::Failure(f) => p.failure = Some(f),
             Event::Options(opts, _) => p.settings = *opts,
             Event::Commands(list) => p.commands = list,
+            Event::Proposal(plan) => p.proposal = plan,
             Event::Mark(mark) => p.mark.hear(mark),
             Event::Mode(real) => p.in_force = Some(real),
             Event::Session(id) => {
@@ -681,6 +783,7 @@ impl Sink for Output {
             }
             // Other windows are told the latest one in the numbers.
             Event::Remark(text) => p.steps.remark(&text),
+            Event::Standing(list) => p.standing = list,
             // Only such a client gives answers that can fail to arrive.
             Event::Notice(text) if self.asks && known(&text) => p.notice = text,
             // The diffs of Claude Code go only to a window that asks for them.
@@ -712,12 +815,17 @@ impl Sink for Output {
     fn questions(&self) -> bool {
         self.asks
     }
+    fn room(&self) -> usize {
+        self.room
+    }
+    /// Its end is told by `decision`.
     fn patience(&self) -> Option<Duration> {
-        Some(PATIENCE)
+        None
     }
     fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
         if ask.permission() && !ask.detail.is_empty() {
-            match crate::rules::Rules::for_project(&self.dir).check_ask(self.hud.connection, ask) {
+            let rules = crate::rules::Rules::for_project(&self.dir);
+            match rules.check_in(&self.dir, self.hud.connection, ask) {
                 crate::rules::Verdict::Deny => return Some(Answer::Deny),
                 crate::rules::Verdict::Allow => return Some(Answer::Allow),
                 crate::rules::Verdict::Ask => {}
@@ -744,7 +852,7 @@ impl Sink for Output {
             key,
             token,
             ask,
-            at: Instant::now(),
+            until: Instant::now() + PATIENCE,
             answer: None,
         });
         None
@@ -758,7 +866,7 @@ impl Sink for Output {
         let mut s = self.progress.lock().ok()?;
         let i = s.permits.iter().position(|p| !p.open())?;
         let p = s.permits.remove(i);
-        let late = s.cancelled || p.at.elapsed() >= PATIENCE;
+        let late = s.cancelled || p.late();
         let answer = p.answer.filter(|_| !late).unwrap_or_default();
         Some((p.key, answer))
     }
@@ -782,7 +890,13 @@ impl Sink for Output {
 }
 /// What a client is told in words. Anything else is only for whoever sits here.
 fn known(notice: &str) -> bool {
-    refusal::lost(notice) || fork::told(notice) || summary_told(notice) || crew_kept(notice)
+    refusal::lost(notice)
+        || fork::told(notice)
+        || summary_told(notice)
+        || crew_kept(notice)
+        || chores_ended(notice)
+        || clear_told(notice)
+        || beside_told(notice)
 }
 /// What the chat keeps from one message to the next while its assistant stays.
 #[derive(Default)]
@@ -797,7 +911,8 @@ impl Last {
     /// assistant says by itself belongs to them, so there all of them stay.
     fn give(self, sink: &mut Output, all: bool) {
         sink.hud.limits = self.limits;
-        if sink.hud.model == self.model {
+        if crate::catalog::means(&sink.hud.model, &self.model) {
+            sink.hud.model = self.model;
             sink.hud.context = self.context.used;
             sink.hud.capacity = self.context.capacity;
             sink.hud.estimated = self.context.estimated;
@@ -842,11 +957,15 @@ fn serve(job: Job, rx: &Receiver<Job>) {
     while let Some(job) = next.take() {
         let mut chat = job.chat;
         (chat.mode, chat.plan) = job.way.rights;
+        if last.is_none() {
+            crate::archive::ledger::catch_up(&mut chat)
+        }
         let mut sink = Output {
             dir: chat.cwd.clone(),
             hud: Hud::new(&chat, &Default::default()),
             progress: job.state.clone(),
             asks: job.way.able.asks,
+            room: job.way.able.room(),
         };
         let own = matches!(job.action, Action::Listen);
         if let Some(last) = last.take() {
@@ -858,6 +977,10 @@ fn serve(job: Job, rx: &Receiver<Job>) {
         }
         sink.hud.capacity = sink.hud.capacity.or(job.way.capacity);
         sink.event(Event::Chores(engine.chores().to_vec()));
+        // The user can stop it meanwhile, and nobody else has to wait.
+        if matches!(job.action, Action::Send(..)) {
+            crate::checkpoint::Checkpoint::wait(&job.dir, || !sink.cancelled())
+        }
         let result = if sink.cancelled() || !allowed(&job.project, &job.dir, &chat) {
             Err(STALE.to_owned())
         } else {
@@ -865,8 +988,7 @@ fn serve(job: Job, rx: &Receiver<Job>) {
         };
         sink.refresh();
         let recoverable = settle(chat, result, &engine, &mut sink, &mut receipt);
-        let rest = job.way.able.hears.then_some(REST);
-        let rest = Between::new(rest.unwrap_or(REST.deaf()));
+        let rest = Between::new(job.way.able.limits());
         next = between(rx, &mut engine, rest, &mut sink, &mut receipt, recoverable);
         last = Some(Last::of(&sink.hud));
     }
@@ -931,6 +1053,9 @@ fn settle(
         s.settings = acp.settings.clone()
     }
     chat.restrain();
+    // The next message starts with what the chat holds, and counts on from there.
+    chat.stats = sink.hud.stats;
+    chat.context = sink.hud.context;
     if let Some(receipt) = s.direction_delivery.take() {
         receipt.finish("interrupted", "unknown", chat.id.as_deref());
     }
@@ -966,6 +1091,7 @@ fn settle(
     } else {
         Beside::Nothing
     };
+    s.unfinished = engine.unfinished(&sink.hud.progress.agents);
     s.left = engine.chores().to_vec();
     s.chat = Some(chat);
     s.active = false;
@@ -987,22 +1113,29 @@ fn between(
         if let Some(next) = rx.within(LOOK) {
             return next;
         }
-        let crew = &mut sink.hud.progress.agents;
-        if engine.works(crew) && sink.progress.lock().is_ok_and(|s| s.cancelled) {
-            // Stopped just when the answer was there.
-            engine.stop(crew);
+        let works = engine.works(&sink.hud.progress.agents);
+        if works && sink.progress.lock().is_ok_and(|s| s.cancelled) {
+            // Stopped just when the answer was there, or later.
+            rest.stop(engine, &mut sink.hud);
             sink.agents()
         }
         while let Some(id) = sink.take_end() {
             // An assistant that is gone is noticed by the look.
             let _ = engine.end(&id, &sink.hud.progress.agents);
         }
+        if let Some(mode) = sink.take_mode() {
+            engine.rule(mode)
+        }
         engine.hand_over(sink.hud.progress.agents.running());
         if rest.look(engine, &mut sink.hud) {
             sink.agents()
         }
+        for news in engine.news() {
+            sink.event(news)
+        }
         if let Ok(mut s) = sink.progress.lock() {
             s.beside = rest.beside;
+            s.unfinished = rest.unfinished();
             if s.left != engine.chores() {
                 s.left = engine.chores().to_vec()
             }
@@ -1012,16 +1145,20 @@ fn between(
         if rest.beside == Beside::Nothing {
             *held = None
         }
-        if rest.over() {
+        // An agent that cannot open the chat again holds all there is of it.
+        if rest.over() && (recoverable || engine.local.is_none()) {
             // One that came in this moment was taken for good by whoever sent it.
             return rx.within(Duration::ZERO).flatten();
         }
     }
 }
-/// How long the assistant of a chat stays when nothing works for it any more.
+/// How long the assistant of a chat stays when nothing works for it any more and the window
+/// does not say.
 const REST: Limits = Limits::resting(300);
 
 pub(super) mod left;
+#[cfg(test)]
+mod numbers;
 #[cfg(test)]
 mod permits;
 #[cfg(test)]
@@ -1033,7 +1170,10 @@ pub(super) fn ready(provider: Provider) -> (Slot, impl Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{connection::Profile, stream::Tool};
+    use crate::{
+        connection::Profile,
+        stream::{Choice, Tool},
+    };
 
     fn output(provider: Provider) -> Output {
         let chat = Chat::new(provider, None).unwrap();
@@ -1042,6 +1182,7 @@ mod tests {
             hud: Hud::new(&chat, &Default::default()),
             progress: Shared::default(),
             asks: true,
+            room: ROOM,
         }
     }
     fn wire(provider: Provider, kind: &str) -> String {
@@ -1061,18 +1202,20 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_turn_keeps_the_session_private_until_the_full_snapshot() {
+    fn a_new_chat_has_its_session_as_soon_as_claude_names_it() {
         let (mut slot, mut out) = ready(Provider::Claude);
-        out.event(Event::Session("first-session".into()));
-        let text = slot.poll(0, None).unwrap();
-        let data = crate::json::parse(text.as_bytes()).unwrap();
-        assert_eq!(data["session"].text(), "");
-        assert_eq!(data["live_session"].text(), "first-session");
+        let mut told = |slot: &mut Slot, id: &str| {
+            out.event(Event::Session(id.into()));
+            let text = slot.poll(0, None).unwrap();
+            let v = crate::json::parse(text.as_bytes()).unwrap();
+            v["session"].text().to_owned()
+        };
+        // Such a name would be an option of a command.
+        assert_eq!(told(&mut slot, "--help"), "");
         assert!(slot.chat.id.is_none());
-        out.event(Event::Session("--help".into()));
-        let text = slot.poll(0, None).unwrap();
-        let data = crate::json::parse(text.as_bytes()).unwrap();
-        assert!(!data["live_session"].exists());
+        // A message waits under this name while the first answer still runs.
+        assert_eq!(told(&mut slot, "first-session"), "first-session");
+        assert_eq!(slot.chat.id.as_deref(), Some("first-session"));
     }
 
     #[test]
@@ -1129,6 +1272,31 @@ mod tests {
         let next = slot.poll(0, Some((told, Steps::Short))).unwrap();
         assert!(next.contains(r#""entries":[],"told":4,"left":false,"#));
         assert!(held[..6].iter().all(|w| !next.contains(w)), "{next}");
+    }
+
+    #[test]
+    fn questions_that_nobody_waits_for_are_told_until_a_message_answers_them() {
+        let (mut slot, mut out) = ready(Provider::Codex);
+        let told = |slot: &mut Slot| {
+            let wire = slot.poll(0, None).unwrap();
+            let v = crate::json::parse(wire.as_bytes()).unwrap();
+            (v["standing"].exists(), ask::stand(&v["standing"]))
+        };
+        assert_eq!(told(&mut slot), (false, vec![]));
+        let question = Question {
+            free: true,
+            options: vec![Choice::new("A", ""), Choice::new("B", "")],
+            ..Question::new("m/0", "", "Hangisi?")
+        };
+        out.event(Event::Standing(vec![question.clone()]));
+        for _ in 0..2 {
+            assert_eq!(told(&mut slot), (true, vec![question.clone()]));
+        }
+        slot.steer("A olsun", 0).unwrap();
+        assert!(told(&mut slot).0, "the assistant has not read it yet");
+        assert!(out.take_direction().is_some());
+        out.steering(Steering::Accepted);
+        assert_eq!(told(&mut slot), (false, vec![]));
     }
 
     fn steering_slot() -> (Slot, impl Sink) {
@@ -1283,6 +1451,31 @@ mod tests {
     }
 
     #[test]
+    fn what_an_assistant_does_by_itself_is_never_freer_than_the_last_pick() {
+        use Mode::{Ask, Auto, Edits, Full};
+        let agent = Provider::Acp(Profile::Antigravity);
+        for (provider, last, told, counts) in [
+            // Another window shows less, or more, or the user has gone back.
+            (agent, Full, "provider", Some(Mode::Provider)),
+            (agent, Mode::Provider, "full", Some(Mode::Provider)),
+            (agent, Full, "full", Some(Full)),
+            // An older window does not say what it shows.
+            (agent, Full, "", Some(Mode::Provider)),
+            (Provider::Claude, Full, "", Some(Ask)),
+            (Provider::Claude, Auto, "", Some(Ask)),
+            (Provider::Claude, Edits, "", Some(Edits)),
+            (Provider::Claude, Edits, "ask", Some(Ask)),
+            (Provider::Claude, Full, "bypassPermissions", None),
+            // Nobody can change that of Codex before the next message.
+            (Provider::Codex, Full, "ask", Some(Full)),
+        ] {
+            let (mut slot, _) = ready(provider);
+            slot.way.rights = (last, false);
+            assert_eq!(slot.heard_with(told).ok(), counts, "{last:?} {told}");
+        }
+    }
+
+    #[test]
     fn a_client_steers_both_and_picks_a_mode_for_claude_only() {
         for provider in [Provider::Codex, Provider::Claude] {
             let mut out = output(provider);
@@ -1297,6 +1490,9 @@ mod tests {
             assert!(slot.pick("bypassPermissions").is_err());
             let picks = slot.pick("ask").is_ok();
             assert_eq!(picks, provider == Provider::Claude);
+            // What the assistant says by itself later keeps to it as well.
+            let kept = if picks { Mode::Ask } else { Mode::Provider };
+            assert_eq!(slot.rights(), (kept, false));
             assert_eq!(out.take_mode(), picks.then_some(Mode::Ask));
             assert_eq!(out.take_mode(), None);
             assert!(!slot.poll(0, None).unwrap().contains(r#""mode":""#));

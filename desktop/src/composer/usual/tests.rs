@@ -193,3 +193,36 @@ fn a_model_the_account_may_not_use_is_not_taken_again() {
         assert_eq!(model, (kind == Kind::Limit).then_some("fable"));
     }
 }
+#[test]
+fn a_model_picked_during_an_answer_is_saved_at_once_and_a_later_choice_stays() {
+    use std::cell::Cell;
+    let mut a = app(Connection::Claude);
+    let (worker, _asked) = Handle::idle();
+    a.tab().worker = Some(worker);
+    a.tab().draft = Content::with_text("Merhaba");
+    let _ = a.update(Msg::Send);
+    let (first, turn) = (a.current().id, a.current().turn);
+    let chat = Box::new(a.current().chat.clone());
+    assert!(a.current().busy);
+    let task = a.update(Msg::Pick("model".into(), "opus".into()));
+    let saved = Cell::new(false);
+    crate::testing::run(&mut a, task, |m| {
+        saved.set(saved.get() || matches!(m, Msg::Saved(Ok(()))));
+        false
+    });
+    assert!(saved.get(), "nothing writes the choice");
+    // The answer still runs and keeps its own model.
+    assert_eq!(a.current().chat.model, None);
+    assert_eq!(new(&mut a, Connection::Claude), (Some("opus"), None));
+    pick(&mut a, "model", "sonnet");
+    let _ = a.update(Msg::Wire(Wire {
+        id: first,
+        turn,
+        value: Output::Done(chat, Ok(())),
+        #[cfg(feature = "visual-test")]
+        arrived: std::time::Instant::now(),
+    }));
+    let t = a.tabs.iter().find(|t| t.id == first).unwrap();
+    assert_eq!(t.chat.model.as_deref(), Some("opus"));
+    assert_eq!(new(&mut a, Connection::Claude), (Some("sonnet"), None));
+}

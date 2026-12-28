@@ -142,6 +142,9 @@ def update(what, **v):
     send(method="session/update", params=dict(sessionId="chat-1", update=dict(sessionUpdate=what, **v)))
 def until(name):
     while not (home / name).exists():
+        # The test is over. It does not hear that nobody writes to it any more.
+        if not home.exists():
+            sys.exit()
         time.sleep(.01)
 for line in sys.stdin:
     q = json.loads(line)
@@ -267,6 +270,44 @@ fn a_server_of_antigravity_goes_on_after_the_answer_until_the_user_ends_it() {
             assert!(start.elapsed() < LIMIT, "{more}");
             thread::sleep(Duration::from_millis(20))
         }
+    }
+}
+
+/// It hangs in its command and hears neither the stop nor that nobody writes to it any more.
+#[test]
+fn an_agent_that_hangs_does_not_stay_behind_when_the_connection_is_lost() {
+    let f = antigravity();
+    let mut c = Client::open(&f, HELLO);
+    c.ask("agy", "");
+    let start = Instant::now();
+    while !c.call(
+        "poll",
+        r#","revision":1,"offset":0,"steps":"short","seen":0"#,
+        |v| !v["data"]["entries"].items().is_empty(),
+    ) {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20))
+    }
+    let pid = fs::read_to_string(f.0.join("started")).unwrap();
+    let runs = || {
+        let ps = std::process::Command::new("ps")
+            .args(["-p", pid.trim()])
+            .output();
+        ps.unwrap().status.success()
+    };
+    assert!(runs());
+    c.hangs_up();
+    let start = Instant::now();
+    while runs() {
+        if start.elapsed() > Duration::from_secs(20) {
+            // It would wait for ever.
+            fs::write(f.0.join("back"), "").unwrap();
+            fs::write(f.0.join("go"), "").unwrap();
+            fs::write(f.0.join("on"), "").unwrap();
+            thread::sleep(Duration::from_millis(500));
+            panic!("it still runs")
+        }
+        thread::sleep(Duration::from_millis(50))
     }
 }
 

@@ -211,3 +211,101 @@ fn a_checkpoint_that_git_has_cleaned_up_touches_nothing() {
     assert!(p.restore(&cp.id).unwrap_err().contains("temizlemiş"));
     assert_eq!(p.read("a.txt").unwrap(), "v3\n");
 }
+
+#[test]
+fn snapshots_that_are_taken_at_once_all_stay_in_the_list() {
+    let place = Place::new("once");
+    let (base, repo) = (place.base(), place.repo());
+    thread::scope(|all| {
+        for n in 0..6 {
+            let (base, repo) = (&base, &repo);
+            all.spawn(move || Checkpoint::capture_in(base, repo, &format!("{n}")).unwrap());
+        }
+    });
+    assert_eq!(Checkpoint::list_in(&base, &repo).len(), 6);
+}
+
+#[test]
+fn an_answer_waits_for_a_snapshot_until_it_is_there_or_nobody_takes_it_any_more() {
+    let place = Place::new("coming");
+    let (base, repo) = (place.base(), place.repo());
+    Checkpoint::wait_in(&base, &repo, || true);
+    let coming = Checkpoint::coming_in(&base, &repo).unwrap();
+    // Whoever stops the answer ends the wait.
+    let looks = std::cell::Cell::new(0);
+    let goes_on = || {
+        looks.set(looks.get() + 1);
+        looks.get() < 5
+    };
+    Checkpoint::wait_in(&base, &repo, goes_on);
+    assert_eq!(looks.get(), 5);
+    thread::scope(|all| {
+        let waits = all.spawn(|| Checkpoint::wait_in(&base, &repo, || true));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!waits.is_finished());
+        drop(coming);
+        waits.join().unwrap()
+    });
+    // The program that took it was ended in the middle.
+    let left = Checkpoint::marks(&base, &repo).join("left");
+    fs::write(&left, "").unwrap();
+    Checkpoint::wait_in(&base, &repo, || true);
+    assert!(!left.exists());
+}
+
+/// Another window may look for marks at any moment.
+#[test]
+fn nobody_takes_a_mark_that_has_just_been_made_for_one_that_was_left_behind() {
+    let place = Place::new("mark");
+    let (base, repo) = (place.base(), place.repo());
+    let over = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|all| {
+        for _ in 0..2 {
+            all.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    Checkpoint::wait_in(&base, &repo, || !over.load(Ordering::Relaxed))
+                }
+            });
+        }
+        let lost = (0..2000).find_map(|n| {
+            let coming = match Checkpoint::coming_in(&base, &repo) {
+                Ok(coming) => coming,
+                Err(why) => return Some(format!("{n}: {why}")),
+            };
+            (!coming.path.exists()).then(|| format!("{n}: gone"))
+        });
+        over.store(true, Ordering::Relaxed);
+        assert_eq!(lost, None);
+    });
+    let marks = Checkpoint::marks(&base, &repo);
+    Checkpoint::wait_in(&base, &repo, || true);
+    assert_eq!(fs::read_dir(marks).unwrap().count(), 0);
+}
+
+/// Its lock says nothing, so it must not hold up each message from now on.
+#[test]
+fn a_mark_that_cannot_be_looked_at_holds_up_nobody() {
+    let place = Place::new("closed");
+    let (base, repo) = (place.base(), place.repo());
+    fs::create_dir_all(Checkpoint::marks(&base, &repo).join("closed")).unwrap();
+    let looks = std::cell::Cell::new(0);
+    Checkpoint::wait_in(&base, &repo, || {
+        looks.set(looks.get() + 1);
+        looks.get() < 20
+    });
+    assert!(looks.get() < 2, "it waits until somebody stops it");
+}
+
+#[test]
+fn nothing_is_restored_while_a_snapshot_is_taken() {
+    let p = Place::new("beside");
+    p.write("a.txt", "v2\n");
+    let cp = p.capture("İki");
+    p.write("a.txt", "v3\n");
+    let coming = Checkpoint::coming_in(&p.base(), &p.repo()).unwrap();
+    assert_eq!(p.restore(&cp.id).unwrap_err(), COMING);
+    assert_eq!(p.read("a.txt").unwrap(), "v3\n");
+    drop(coming);
+    p.restore(&cp.id).unwrap();
+    assert_eq!(p.read("a.txt").unwrap(), "v2\n");
+}

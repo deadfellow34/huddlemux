@@ -241,16 +241,30 @@ impl App {
     }
     #[cfg(test)]
     fn far_polled(&mut self, active: bool, permits: Value) -> Task<Msg> {
+        self.far_tells_of(active, json!({ "permits": permits }))
+    }
+    /// The next word about the turn, with these fields beside the answer.
+    #[cfg(test)]
+    pub(crate) fn far_tells_of(&mut self, active: bool, mut told: Value) -> Task<Msg> {
         let t = self.tab();
         t.busy = true;
         let (id, turn) = (t.id, t.turn);
         let s = t.ssh.as_ref().unwrap();
         let (seq, revision, offset, space) = (s.seq, s.revision, s.offset, s.space.clone());
-        let told = json!({"permits":permits,"reply":{
+        told["reply"] = json!({
             "v":1,"writable":true,"sessions":[],"messages":[],"older":"","revision":revision,
             "active":active,"delta":"","offset":offset,"notice":""
-        }});
+        });
         let reply = Ui::Result(0, space, id, turn, Op::Poll, Ok((seq + 1, told)));
+        self.update(message(reply))
+    }
+    /// The answer to a request does not get there.
+    #[cfg(test)]
+    pub(crate) fn far_misses_the_answer(&mut self) -> Task<Msg> {
+        let t = self.current();
+        let space = t.ssh.as_ref().unwrap().space.clone();
+        let lost = Err("Kalıcı göreve erişilemiyor.".into());
+        let reply = Ui::Result(0, space, t.id, t.turn, Op::Decision, lost);
         self.update(message(reply))
     }
     /// What is asked of the computer of the open chat from now on. It agrees to all.
@@ -264,6 +278,14 @@ impl App {
         &mut self,
         says: impl Fn(&Value) -> Value + Send + 'static,
     ) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        self.far_says(move |v| Ok(says(v)))
+    }
+    /// The same, and it can refuse.
+    #[cfg(test)]
+    pub(crate) fn far_says(
+        &mut self,
+        says: impl Fn(&Value) -> Result<Value, String> + Send + 'static,
+    ) -> Arc<std::sync::Mutex<Vec<Value>>> {
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (told, space) = (
             heard.clone(),
@@ -271,7 +293,7 @@ impl App {
         );
         self.ssh.links.get_mut(&space).unwrap().pipe = Pipe::to(move |v| {
             told.lock().unwrap().push(v.clone());
-            Ok(says(&v))
+            says(&v)
         });
         heard
     }
@@ -332,7 +354,9 @@ impl App {
                     huddlemux_core::remote::bridge::QUEUE_STEER.into(),
                     huddlemux_core::remote::bridge::QUEUE_FILES.into(),
                     huddlemux_core::mode::AGENTS.into(),
+                    huddlemux_core::mode::OWN.into(),
                     huddlemux_core::remote::bridge::OWN_TURNS.into(),
+                    huddlemux_core::remote::bridge::RULES.into(),
                     huddlemux_core::jobs::shells::FEATURE.into(),
                     huddlemux_core::persona::FEATURE.into(),
                     huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),

@@ -119,6 +119,8 @@ pub(crate) struct Words {
     pub sent: bool,
     /// They were to go with excerpts of another chat, which are not kept.
     pub carried: bool,
+    /// They were for the next assistant of the chat, which had heard nothing yet.
+    pub unchanged: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
@@ -332,6 +334,7 @@ impl Words {
             short: self.short || other.short,
             sent: self.sent || other.sent,
             carried: self.carried || other.carried,
+            unchanged: self.unchanged || other.unchanged,
             staged: self.staged || other.staged,
         }
         .bounded()
@@ -401,7 +404,7 @@ impl Entry {
             .agent_limit
             .map_or_else(String::new, |n| format!(r#","agent_limit":{n}"#));
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -418,6 +421,7 @@ impl Entry {
             words.short,
             words.sent,
             words.carried,
+            words.unchanged,
             words.staged,
             queue.collect::<Vec<_>>().join(","),
             words
@@ -461,6 +465,7 @@ impl Entry {
             short: v["short"].yes(),
             sent: v["sent"].yes(),
             carried: v["carried"].yes(),
+            unchanged: v["unchanged"].yes(),
         };
         Some(Self {
             connection: Connection::slash(verb, name).ok()?,
@@ -706,6 +711,7 @@ mod tests {
                 short: true,
                 sent: true,
                 carried: true,
+                unchanged: true,
                 staged: false,
             },
             ..entry("o-1", "", -3)

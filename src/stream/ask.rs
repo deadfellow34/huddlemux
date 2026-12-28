@@ -7,10 +7,11 @@ use crate::model::clean;
 const QUESTIONS: usize = 8;
 const OPTIONS: usize = 12;
 const NAME: usize = 256;
-/// Bytes of a permission, and of everything the questions of a request say.
+/// Bytes of everything the questions of a request say, and of a permission for a front
+/// end that says nothing else in `Sink::room`.
 pub(crate) const CARD: usize = 8 * 1024;
-/// No answer to a plan grants anything, so a long one can be shown as well.
-pub(super) const PLAN: usize = 64 * 1024;
+/// Bytes of a plan and of a permission in the window: a new file of a thousand lines.
+pub const ROOM: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ask {
@@ -190,6 +191,10 @@ impl Ask {
     pub fn permission(&self) -> bool {
         !self.plan && self.questions.is_empty()
     }
+    /// Whether a front end with this room cannot show all of a permission.
+    pub(crate) fn exceeds(&self, room: usize) -> bool {
+        self.permission() && self.detail.len() > room
+    }
     /// Whether a card may take `detail` apart. If not, it has to show the text as
     /// it is: a field that means nothing to the user in a request of Codex can be
     /// all that matters to another tool.
@@ -201,8 +206,7 @@ impl Ask {
         let list = &self.questions;
         let once = |i: usize, id: &str| list[..i].iter().all(|q| q.id != id);
         let said = if list.is_empty() {
-            let room = if self.plan { PLAN } else { CARD };
-            !self.detail.trim().is_empty() && self.detail.len() <= room
+            !self.detail.trim().is_empty() && self.detail.len() <= ROOM
         } else {
             !self.plan
                 && self.detail.is_empty()
@@ -337,13 +341,17 @@ mod tests {
 
     #[test]
     fn a_request_is_shown_whole_or_not_at_all() {
-        let long = "x".repeat(CARD);
-        assert!(Ask::new("Komut", &long).fits());
-        assert!(!Ask::new("Komut", &format!("{long}x")).fits());
+        let long = "x".repeat(ROOM);
+        for ask in [Ask::new, Ask::with_plan] {
+            assert!(ask("Write", &long).fits());
+            assert!(!ask("Write", &format!("{long}x")).fits());
+        }
         // Written out it is longer, and that is what the card shows.
-        assert!(!Ask::new("Komut", &"\t".repeat(CARD / 4)).fits());
-        assert!(Ask::with_plan("Plan", &long.repeat(8)).fits());
-        assert!(!Ask::with_plan("Plan", &long.repeat(9)).fits());
+        assert!(!Ask::new("Komut", &"\t".repeat(ROOM / 4)).fits());
+        // Not every front end has so much room.
+        let small = Ask::new("Komut", &"x".repeat(CARD));
+        assert!(!small.exceeds(CARD) && small.exceeds(CARD - 1));
+        assert!(!Ask::with_plan("Plan", &long).exceeds(CARD));
         for (action, detail) in [("Komut", " \n"), (" ", "ls"), (long.as_str(), "ls")] {
             assert!(!Ask::new(action, detail).fits());
         }

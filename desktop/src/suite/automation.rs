@@ -77,6 +77,14 @@ fn turn_complete(t: &Tab) -> bool {
             .is_some_and(|a| a.id == t.turn && a.status == Phase::Complete)
 }
 
+/// Whether the last turn went well. None when there is nothing to tell others about it:
+/// whoever stopped it knows that, and it is no error.
+fn turn_news(t: &Tab) -> Option<bool> {
+    let last = t.docs.iter().rev().find_map(|d| d.attempt.as_ref());
+    last.filter(|a| a.id == t.turn && !t.cancelled)?;
+    Some(turn_complete(t))
+}
+
 #[derive(Clone, Debug)]
 pub struct PipeStep {
     pub role: String,
@@ -435,7 +443,7 @@ impl App {
             return Err("Olası gizli bilgi bulundu. Mesajı gözden geçir.".into());
         }
         let turn = t.turn;
-        let checkpoint = self.suite_before_send(&text);
+        self.maybe_suggest_rule(&text);
         let draft = std::mem::take(&mut self.tab().draft);
         let sent = self.dispatch(
             Command::Send(Message {
@@ -449,7 +457,7 @@ impl App {
         if !t.busy || turn == t.turn {
             return Err("Mesaj gönderilemedi. Ana sohbeti kontrol et.".into());
         }
-        Ok(Task::batch([checkpoint, sent]))
+        Ok(sent)
     }
 
     pub(super) fn pipeline_act(&mut self, act: Act) -> Task<Msg> {
@@ -589,7 +597,7 @@ impl App {
             return self.dialog(
                 Dialog {
                     sign: glyph("swap", c.fg, 18.),
-                    title: "Orkestratör zinciri".into(),
+                    title: super::DialogKind::Pipeline.title().into(),
                     body: column![
                         segmented(nav, c),
                         preview,
@@ -748,7 +756,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("swap", c.fg, 18.),
-                title: "Orkestratör zinciri".into(),
+                title: super::DialogKind::Pipeline.title().into(),
                 body: column![
                     segmented(nav, c),
                     small(
@@ -1055,7 +1063,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("check", c.fg, 18.),
-                title: "Otomatik doğrulama döngüsü".into(),
+                title: super::DialogKind::Verify.title().into(),
                 body: column![
                     small(
                         "Bu projenin her yanıtından sonra doğrula. Otomatik tekrarlar token kullanır.",
@@ -1179,6 +1187,10 @@ impl App {
         if !self.extra.suite.sprint.running {
             return Task::none();
         }
+        // An entry may have been deleted, finished or begun by hand in the meantime.
+        let mut queue = std::mem::take(&mut self.extra.suite.sprint.queue);
+        queue.retain(|(id, _)| self.board_waits(*id));
+        self.extra.suite.sprint.queue = queue;
         let Some((entry_id, text)) = self.extra.suite.sprint.queue.first().cloned() else {
             self.extra.suite.sprint.running = false;
             self.extra.suite.sprint.current = None;
@@ -1192,14 +1204,14 @@ impl App {
                 .count();
             let total = self.extra.suite.sprint.report.len();
             return self.toast(Toast::new(format!(
-                "Gece modu bitti: {ok}/{total} görev tamamlandı."
+                "İşler bitti: {ok}/{total} görev tamamlandı."
             )));
         };
         self.extra.suite.sprint.queue.remove(0);
         match self.start_run(project, conn, text.clone()) {
             Ok((run, task)) => {
+                let mark = self.board_begun(entry_id, run.tab);
                 self.extra.suite.sprint.current = Some((entry_id, text, run));
-                let mark = self.board_act(crate::board::Act::Move(entry_id, 1));
                 Task::batch([task, mark])
             }
             Err(why) => {
@@ -1226,10 +1238,11 @@ impl App {
             return Task::none();
         };
         if std::mem::take(&mut sp.stopping) {
-            result = Err("Gece modu (Sprint) durduruldu.".to_owned());
+            result = Err("İşler durduruldu.".to_owned());
         }
         match result {
             Ok(answer) => {
+                let answer = huddlemux_core::model::clean(&answer);
                 sp.report.push((title, true, cut(&answer, 140)));
                 let mark = self.board_act(crate::board::Act::Move(entry, 2));
                 Task::batch([mark, self.advance_sprint(run.project, run.agent)])
@@ -1290,7 +1303,7 @@ impl App {
             press("Durdur", Look::Danger, Some(Act::SprintStop.into()))
         } else {
             press(
-                "Gece modunu başlat",
+                "İşleri başlat",
                 Look::Primary,
                 (todo_count > 0 && !sp.loading).then(|| Act::SprintStart.into()),
             )
@@ -1298,7 +1311,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("clock", c.fg, 18.),
-                title: "Otonom gece modu (Sprint)".into(),
+                title: super::DialogKind::Sprint.title().into(),
                 body: column![
                     small(
                         "İş panosundaki “Yapılacak” görevleri sırayla yeni sohbetlerde çalıştırıp sabah özet raporu çıkarır (yerel ve SSH).",
@@ -1346,15 +1359,9 @@ impl App {
                 continue;
             }
             self.extra.suite.seen_done.insert(t.id, t.turn);
-            if t.docs
-                .iter()
-                .rev()
-                .find_map(|d| d.attempt.as_ref())
-                .is_none_or(|a| a.id != t.turn)
-            {
+            let Some(ok) = turn_news(t) else {
                 continue;
-            }
-            let ok = turn_complete(t);
+            };
             let run = self.watch_run(t);
             let answer = if ok && (hook_on || self.extra.suite.auto_decisions) {
                 crate::compare::answer(t).unwrap_or_default()
@@ -1548,6 +1555,7 @@ mod tests {
     use super::*;
     use crate::{
         app::Doc,
+        compare::left_out,
         worker::{Handle, Output},
     };
     use huddlemux_core::profile::DecisionLog;
@@ -1642,6 +1650,29 @@ mod tests {
         assert!(!a.tabs[5].cancelled);
         let _ = a.suite_act(Act::CouncilStop(1));
         assert!(a.tabs[5].cancelled);
+    }
+
+    #[test]
+    fn the_referee_of_the_council_reads_the_whole_answers() {
+        let sums_up = |long: usize| {
+            let mut a = app();
+            let _ = a.suite_act(Act::CouncilPrompt("test".into()));
+            let _ = a.suite_act(Act::CouncilStart);
+            for (at, t) in a.tabs[1..4].iter_mut().enumerate() {
+                let half = "ş".repeat(long / 2);
+                t.apply_output(Output::Delta(format!("{half} orta{at} {half}")));
+                finish(t, Ok(()));
+            }
+            let _ = a.suite_act(Act::CouncilSynthesize(1, false));
+            assert_eq!(a.tabs.len(), 5, "{long}");
+            a.tabs[4].docs[0].raw.clone()
+        };
+        let told = sums_up(8000);
+        assert!((0..3).all(|at| told.contains(&format!("orta{at}"))));
+        assert!(!told.contains(left_out()));
+        // What does not fit into one message is cut, and the referee is told.
+        let told = sums_up(60_000);
+        assert_eq!(told.matches(left_out()).count(), 3);
     }
 
     #[test]
@@ -1929,8 +1960,7 @@ mod tests {
     fn sprint_stays_in_its_project_and_stops_on_failed_turn() {
         let mut a = app();
         let target = a.automation_project(a.current());
-        a.extra.suite.sprint.running = true;
-        a.extra.suite.sprint.queue = vec![(11, "Başla".into()), (12, "Son".into())];
+        planned(&mut a, &[(11, "Başla"), (12, "Son")]);
         let _ = a.advance_sprint(target.clone(), Connection::Claude);
         a.tab().chat.cwd = std::env::current_dir().unwrap();
         finish(a.tabs.last_mut().unwrap(), Ok(()));
@@ -1943,6 +1973,71 @@ mod tests {
         assert!(!a.extra.suite.sprint.running);
         assert!(a.extra.suite.sprint.report[0].1);
         assert!(!a.extra.suite.sprint.report[1].1);
+    }
+
+    #[test]
+    fn a_turn_that_was_stopped_by_hand_is_no_error_for_telegram_and_the_hooks() {
+        let mut a = app();
+        let t = a.tab();
+        let end = |t: &mut Tab, stopped: bool, result| {
+            t.turn += 1;
+            t.begin_attempt("iş".into(), None);
+            t.cancelled = stopped;
+            finish(t, result);
+            turn_news(t)
+        };
+        assert_eq!(end(t, false, Ok(())), Some(true));
+        assert_eq!(end(t, false, Err("Hata".into())), Some(false));
+        assert_eq!(end(t, true, Ok(())), None);
+        assert_eq!(end(t, true, Err("Durduruldu".into())), None);
+    }
+
+    /// Work of the open project that waits on the board.
+    pub(super) fn planned(a: &mut App, all: &[(u64, &str)]) {
+        let dir = a.home_of(&a.current().chat.cwd).to_owned();
+        let entry = |(id, text): &(u64, &str)| json!({"id":id,"text":text,"state":0,"space":"","dir":dir,"key":"old"});
+        a.extra.board.all = all.iter().map(entry).collect();
+        a.extra.suite.sprint.queue = a.board_todo_items();
+        a.extra.suite.sprint.running = true;
+    }
+
+    #[test]
+    fn the_board_opens_the_chat_in_which_the_sprint_does_a_job() {
+        let mut a = app();
+        planned(&mut a, &[(11, "Başla")]);
+        let target = a.automation_project(a.current());
+        let task = a.advance_sprint(target, Connection::Codex);
+        for msg in crate::testing::answers(task) {
+            if matches!(msg, Msg::Extra(_)) {
+                let _ = a.update(msg);
+            }
+        }
+        let new = a.tabs.last().unwrap().id;
+        assert_ne!(a.current().id, new);
+        assert_eq!(a.extra.board.all[0]["state"], 1);
+        assert_eq!(
+            a.extra.board.all[0]["key"], "",
+            "the chat of an earlier try"
+        );
+        let _ = a.board_act(crate::board::Act::Go(11));
+        assert_eq!(a.current().id, new);
+    }
+
+    #[test]
+    fn the_sprint_leaves_out_what_no_longer_waits_on_the_board() {
+        let mut a = app();
+        planned(
+            &mut a,
+            &[(11, "Bir"), (12, "Silinen"), (13, "Biten"), (14, "Son")],
+        );
+        let target = a.automation_project(a.current());
+        let _ = a.advance_sprint(target, Connection::Codex);
+        a.extra.board.all.remove(1);
+        a.extra.board.all[1]["state"] = json!(2);
+        finish(a.tabs.last_mut().unwrap(), Ok(()));
+        let _ = a.suite_follows();
+        let begun: Vec<_> = a.tabs[1..].iter().map(|t| t.docs[0].raw.clone()).collect();
+        assert_eq!(begun, ["Bir", "Son"]);
     }
 
     #[test]

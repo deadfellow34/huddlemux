@@ -1,7 +1,7 @@
 //! What a chat did on its computer, as the logs tell that the assistant keeps of it and of
 //! its sub-agents: the commands it ran, when, and which files it wrote. `git::mine` finds
 //! out what became of that. Logs only grow, so each look goes on where the last one ended.
-use super::lines;
+use super::{given::Given, lines};
 use crate::{
     chat::{Chat, logged},
     git::{
@@ -370,37 +370,21 @@ fn kept(words: &str) -> String {
     }
     words[..end].to_owned()
 }
-fn agy_unquote(raw: &str) -> String {
-    let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        if let Some(v) = json::parse(s.as_bytes()) {
-            let inner = v.text();
-            if !inner.is_empty() {
-                return inner.to_owned();
-            }
-        }
-        return s[1..s.len() - 1].to_owned();
-    }
-    s.to_owned()
-}
 fn agy_call(call: &Value<'_>) -> Act {
-    let args = &call["args"];
+    let given = Given::to(call);
     match call["name"].text() {
         "edit_file" | "write_file" => {
-            let path = agy_unquote(args["Path"].text());
+            let path = given.text("Path");
             let files = (!path.is_empty()).then_some(path).into_iter().collect();
             Act {
                 files,
                 ..Act::default()
             }
         }
-        "run_command" => {
-            let cmd = agy_unquote(args["CommandLine"].text());
-            Act {
-                words: kept(&cmd),
-                ..Act::default()
-            }
-        }
+        "run_command" => Act {
+            words: kept(&given.text("CommandLine")),
+            ..Act::default()
+        },
         _ => Act::default(),
     }
 }

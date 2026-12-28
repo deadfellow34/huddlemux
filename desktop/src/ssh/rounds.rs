@@ -57,7 +57,8 @@ impl App {
             req["project"] = json!(link.root);
             req["provider"] = json!(t.chat.connection.provider().bin());
             let pipe = link.pipe.clone();
-            move || pipe.exchange(req).map(|(_, v)| v)
+            // A commit or another branch waits there for the hooks of the project.
+            move || pipe.suite_request(req).map(|(_, v)| v)
         });
         blocking(move || call?(), done)
     }

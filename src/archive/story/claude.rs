@@ -3,7 +3,7 @@
 //! names only its call.
 use super::{Draft, Part, RUNNING, millis};
 use crate::{
-    chat::{content, logged, recap, sent_along, speaker, words},
+    chat::{content, logged, recap, sent_along, speaker, stopped, told},
     json::Value,
     progress::summarized_model,
     stream::Tool,
@@ -14,11 +14,7 @@ use crate::{
 };
 use std::{collections::HashMap, path::Path};
 
-/// Written by Claude Code in the place of the user, and marked so: the summary
-/// after a compaction, and the news of a finished background task.
-pub(in crate::archive) fn injected(row: &Value<'_>) -> bool {
-    row["isCompactSummary"].yes() || row["origin"]["kind"].text() == "task-notification"
-}
+pub(in crate::archive) use crate::chat::injected;
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -63,7 +59,12 @@ impl Reader {
             if !recap(text) || !draft.say(user, text, logged(row)) {
                 draft.skip(user, text)
             }
-        } else if words(text).is_some_and(|text| draft.say(user, &text, logged(row))) && user {
+        } else if user && stopped(text) {
+            draft.add(false, Part::Stopped, logged(row))
+        } else if let Some((user, text)) = told(user, text)
+            && draft.say(user, &text, logged(row))
+            && user
+        {
             self.plan.begin()
         }
     }

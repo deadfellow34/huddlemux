@@ -454,7 +454,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Ghost Workspace".into(),
+                title: super::DialogKind::Ghost.title().into(),
                 sign: glyph("branch", c.fg, 18.),
                 body,
                 bar: row![

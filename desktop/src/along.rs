@@ -131,6 +131,19 @@ impl Along {
     pub fn reads(&self) -> bool {
         !self.talks.iter().all(Talk::read)
     }
+    /// Leaves out what is part of a message with these words.
+    pub(crate) fn went(&mut self, text: &str) {
+        let gone = |remark: &Remark| !remark.is_blank() && text.contains(&remark.spoken());
+        self.remarks.retain(|remark| !gone(remark));
+        self.pastes.retain(|paste| !text.contains(&paste.spoken()));
+        self.talks.retain(|talk| !talk.went(text))
+    }
+    /// All of the other is here as well, as it was.
+    pub(crate) fn holds(&self, other: &Self) -> bool {
+        other.written().all(|remark| self.remarks.contains(remark))
+            && other.pastes.iter().all(|paste| self.pastes.contains(paste))
+            && other.talks.iter().all(|talk| self.talks.contains(talk))
+    }
     /// The notes that say something. A field may have been opened just now.
     pub fn written(&self) -> impl Iterator<Item = &Remark> {
         self.remarks.iter().filter(|remark| !remark.is_blank())
@@ -315,7 +328,7 @@ impl Along {
         remarks.chain(pastes).chain(talks).max().unwrap_or(0) + 1
     }
     /// Lays a pasted text beside the words.
-    fn lay(&mut self, mut paste: Paste) {
+    pub(crate) fn lay(&mut self, mut paste: Paste) {
         paste.key = self.next();
         self.pastes.push(paste)
     }
@@ -393,12 +406,9 @@ impl Tab {
     /// it stays for the next one.
     pub(crate) fn went(&mut self, text: &str) {
         let along = &mut self.along;
-        let gone = |remark: &Remark| !remark.is_blank() && text.contains(&remark.spoken());
-        along.remarks.retain(|remark| !gone(remark));
+        along.went(text);
         let open = |noting: &Noting| along.remarks.iter().any(|r| r.key == noting.key);
         self.noting = self.noting.take().filter(open);
-        along.pastes.retain(|paste| !text.contains(&paste.spoken()));
-        along.talks.retain(|talk| !talk.went(text));
         let pastes = along.pastes.iter().map(|paste| paste.key);
         let keys: Vec<_> = pastes
             .chain(along.talks.iter().map(|talk| talk.key))

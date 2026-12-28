@@ -524,8 +524,26 @@ fn a_pick_that_claude_ignores_is_told_while_it_writes_on() {
     stage.window.picks = vec![("ilk", Mode::Ask)];
     let told = &stage.run(Mode::Edits, false).told;
     assert!(
-        told.len() == 1 && told[0].contains("yeni modu onaylamadı"),
+        told.len() == 2 && told[0] == "mode edits" && told[1].contains("yeni modu onaylamadı"),
         "{told:?}"
     );
     assert_eq!(asked(&stage), ["default"]);
+}
+
+#[test]
+fn full_access_is_taken_back_during_a_turn_whatever_the_user_picks_instead() {
+    let name = "claude::full_access_is_taken_back_during_a_turn_whatever_the_user_picks_instead";
+    let scene = text("ilk") + r#",{"wait":"set_permission_mode"}"#;
+    let play = play("acceptEdits", "{}", &[&scene]);
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &play) else {
+        return;
+    };
+    // Nobody knows yet what the settings of the user say.
+    stage.window.picks = vec![("ilk", Mode::Provider)];
+    assert!(stage.run(Mode::Full, false).told.is_empty());
+    assert_eq!(asked(&stage), ["default"]);
+    // The next message asks for them.
+    stage.run(Mode::Provider, false);
+    assert_eq!(asked(&stage), ["default", "acceptEdits"]);
+    assert_eq!(stage.starts(), 1);
 }

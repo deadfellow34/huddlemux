@@ -250,7 +250,7 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
         if io::stdin().is_terminal() || io::stdout().is_terminal() {
             return Err("SSH için PTY kapalı olmalı (-T).".into());
         }
-        huddlemux_core::remote::bridge::serve(io::stdin().lock(), io::stdout().lock())?;
+        huddlemux_core::remote::bridge::serve(io::stdin(), io::stdout().lock())?;
         return Ok(0);
     }
     #[cfg(unix)]

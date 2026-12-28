@@ -50,6 +50,10 @@ impl Aside {
     pub(super) fn remark(text: &str) -> Self {
         Self::words((SKY, "›"), BODY, text)
     }
+    /// Why a step was turned down without asking the user.
+    pub(super) fn refusal(why: &str) -> Self {
+        Self::words((ROSE, "!"), GOLD, why)
+    }
     /// A step that is over, or of which nothing more was heard. `ms` is how long it took.
     pub(super) fn step(t: &Tool, ms: Option<u64>) -> Self {
         let end = End::of(&t.status);

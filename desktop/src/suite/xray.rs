@@ -741,7 +741,7 @@ impl App {
         }
         self.dialog(
             Dialog {
-                title: "Context X-Ray".into(),
+                title: super::DialogKind::Xray.title().into(),
                 sign: glyph("eye", c.fg, 18.),
                 body,
                 bar: row![

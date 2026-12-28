@@ -154,7 +154,7 @@ impl Backend {
             return self.codex_compact(!more.trim().is_empty() || !pictures.is_empty(), reply);
         }
         let input = self.commands.input(text, pictures)?;
-        self.codex_turn(&input, reply)
+        self.codex_turn(Some(&input), reply)
     }
     /// Skills that came or went since the last message.
     pub(super) fn codex_skills(&mut self, out: &mut dyn Sink) -> Result<(), String> {

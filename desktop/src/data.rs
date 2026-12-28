@@ -25,6 +25,8 @@ pub struct Row {
 pub struct Library {
     pub cards: Vec<huddlemux_core::allowance::Card>,
     pub rows: Vec<Row>,
+    /// Chats that were only opened. No list shows them, but a tab that has one goes on.
+    pub silent: Vec<Row>,
     pub catalog: Arc<Catalog>,
     pub warning: String,
     /// The chats that somebody may be working on now.
@@ -46,6 +48,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
     let report = index.snapshot(
         &Filter {
             all: true,
+            silent: true,
             ..Default::default()
         },
         0,
@@ -60,10 +63,9 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         (key, s.usage.usd)
     });
     let spent = spent.collect();
-    let rows = report
-        .sessions
-        .iter()
-        .filter_map(|s| {
+    let (silent, rows): (Vec<_>, Vec<_>) = report.sessions.iter().partition(|s| s.silent());
+    let [silent, rows] = [silent, rows].map(|sessions| {
+        let row = |s: &huddlemux_core::index::Session<'_>| {
             let chat = Chat::snapshot(s).ok()?;
             let key = format!("{}:{}", chat.connection, s.log.id);
             let title = if chat.remote.is_some() && s.log.title.is_empty() {
@@ -89,11 +91,13 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
                 query,
                 last: s.last,
             })
-        })
-        .collect();
+        };
+        sessions.into_iter().filter_map(row).collect()
+    });
     Ok(Arc::new(Library {
         cards: huddlemux_core::allowance::cached(index),
         rows,
+        silent,
         catalog: Arc::new(Catalog::load(index)),
         warning: report.warning().unwrap_or_default(),
         lively,

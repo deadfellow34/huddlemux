@@ -29,10 +29,12 @@ log("env", os.environ.get("CLAUDE_CODE_DISABLE_ATTACHMENTS", "-"))
 if play.get("refuses") in argv:
     sys.exit(1)
 said = queue.Queue()
+closed = threading.Event()
 
 def listen():
     for line in sys.stdin:
         said.put(line)
+    closed.set()
     said.put(None)
 
 threading.Thread(target=listen, daemon=True).start()
@@ -59,7 +61,8 @@ kept = stored.read_text() if "--resume" in argv and stored.exists() else ""
 mode = flag("--permission-mode") or (kept if kept != FULL else "") or own
 free = "--allow-dangerously-skip-permissions" in argv or FULL == (flag("--permission-mode") or own)
 settings = dict(permissions=dict(defaultMode=own))
-applied = dict(effort=flag("--effort") or "medium", ultracode='"ultracode":true' in (flag("--settings") or ""))
+MODELS = dict(default="claude-opus-5-6", sonnet="claude-sonnet-5-6")
+applied = dict(model=MODELS["default"], effort=flag("--effort") or "medium", ultracode='"ultracode":true' in (flag("--settings") or ""))
 claude["get_settings"] = dict(effective=settings, sources=[dict(source="userSettings", settings=settings)], applied=applied)
 
 def rule(what):
@@ -127,6 +130,14 @@ def answer(req):
     send(dict(type="control_response", response=dict(subtype="success", request_id=req["request_id"], response=result)))
     return what
 
+def typed(text):
+    """Claude Code does these two by itself when they come as a message."""
+    word, _, value = text.partition(" ")
+    if word == "/model" and value:
+        applied["model"] = MODELS.get(value, value)
+    elif word == "/effort" and value:
+        applied["effort"] = "medium" if value == "auto" else value
+
 def hear():
     line = said.get()
     if line is None:
@@ -159,9 +170,18 @@ def scene():
         elif "until" in row:
             # The test says when it goes on. Until then it can say one thing over and over.
             while not (home / row["until"]).exists():
+                # Nobody is there any more, as when a test has ended.
+                if not home.exists():
+                    sys.exit()
+                if closed.is_set():
+                    log("ended", name)
+                    sys.exit()
                 if "again" in row:
                     send(row["again"])
                 time.sleep(0.01)
+        elif "touch" in row:
+            # The test learns that all before this was said.
+            (home / row["touch"]).touch()
         elif "exit" in row:
             sys.exit(row["exit"])
         elif "init" in row:
@@ -183,5 +203,7 @@ while True:
     what = answer(req)
     if what == "user":
         names["$message"] = req.get("uuid", "")
+        said_text = req["message"]["content"]
+        typed(said_text if isinstance(said_text, str) else "")
     if what in ("user", "turn/start", "thread/compact/start"):
         scene()

@@ -2,6 +2,7 @@
 //! the answer, remarks, summaries of its thinking, and the steps in between.
 use crate::{
     app::{Doc, Tab},
+    markup::{Fed, News, near, whole},
     paths::kept,
     worker::Snapshot,
 };
@@ -12,6 +13,7 @@ use huddlemux_core::{
 };
 use iced::widget::markdown;
 use std::{
+    borrow::Cow,
     cell::{Cell, OnceCell},
     time::Instant,
 };
@@ -79,6 +81,10 @@ struct Rendered {
     body: markdown::Content,
     colors: crate::prose::Syntax,
     paths: Option<crate::paths::State>,
+    /// The source had to be written in another way for iced.
+    other: bool,
+    /// It is still coming, and some of it has to be, or had to.
+    fed: Option<Box<Fed>>,
     /// Items before this point cannot contain a block of code.
     skip: Cell<usize>,
 }
@@ -98,19 +104,50 @@ impl Rendered {
         crate::prose::block(&items[first..], number)
     }
     fn extend(&mut self, before: &str, more: &str) {
-        if !more.is_empty() {
-            // Iced reparses the last item. A partial fence can become code.
-            self.skip.set(
-                self.skip
-                    .get()
-                    .min(self.body.items().len().saturating_sub(1)),
-            );
-            let paths = self
-                .paths
-                .get_or_insert_with(|| crate::paths::State::after(before));
-            self.body.push_str(&paths.push(more));
+        if more.is_empty() {
+            return;
+        }
+        // Iced reparses the last item. A partial fence can become code.
+        let last = self.body.items().len().saturating_sub(1);
+        self.skip.set(self.skip.get().min(last));
+        if self.fed.is_none() && (self.other || near(before, more)) {
+            return self.renew(before, more);
+        }
+        let paths = self
+            .paths
+            .get_or_insert_with(|| crate::paths::State::after(before));
+        let new = paths.push(more);
+        let Some(fed) = &mut self.fed else {
+            if !grown(&mut self.body, &new) {
+                self.body = markdown::Content::parse(&kept("", &[before, more].concat()))
+            }
+            return;
+        };
+        match fed.push(&new) {
+            News::More(at) if grown(&mut self.body, &fed.text[at..]) => {}
+            News::More(_) | News::Other => {
+                self.body = markdown::Content::parse(&fed.text);
+                self.skip.set(0)
+            }
+            News::Old => self.renew(before, more),
         }
     }
+    /// The same where what came changes how all of the text is drawn.
+    fn renew(&mut self, before: &str, more: &str) {
+        let all = [before, more].concat();
+        let fed = Fed::new(&kept("", &all));
+        self.body = markdown::Content::parse(&fed.text);
+        self.skip.set(0);
+        self.paths = Some(crate::paths::State::after(&all));
+        self.fed = Some(Box::new(fed))
+    }
+}
+/// Iced reads its last block again with what came. It forgets that block, and with the next
+/// part the one before it, when nothing of the new text is drawn: False then.
+fn grown(body: &mut markdown::Content, more: &str) -> bool {
+    let known = body.items().len();
+    body.push_str(more);
+    more.is_empty() || body.items().len() >= known.max(1)
 }
 impl Piece {
     pub fn answer(end: usize) -> Self {
@@ -127,7 +164,7 @@ impl Piece {
         }
     }
     fn parse(&self, raw: &str) -> markdown::Content {
-        markdown::Content::parse(&kept("", self.source(raw)))
+        markdown::Content::parse(&whole(&kept("", self.source(raw))))
     }
     /// Search keeps its own plain text index. Inspect cold pieces without
     /// retaining a second copy of the entire chat as parsed Markdown.
@@ -143,11 +180,14 @@ impl Piece {
     }
     fn rendered(&self, raw: &str) -> &Rendered {
         self.content.get_or_init(|| {
-            let body = self.parse(raw);
+            let source = kept("", self.source(raw));
+            let source = whole(&source);
             Box::new(Rendered {
-                body,
+                body: markdown::Content::parse(&source),
                 colors: Default::default(),
                 paths: None,
+                other: matches!(source, Cow::Owned(_)),
+                fed: None,
                 skip: Cell::new(0),
             })
         })
@@ -543,6 +583,7 @@ impl Tab {
     }
     /// The provider took in what was sent into the running turn.
     pub(crate) fn steered(&mut self, text: String) {
+        self.questions_close();
         let pictures = self.followups.taken();
         if let Some(d) = self.reply() {
             let piece = d.open(Kind::Word, 0);

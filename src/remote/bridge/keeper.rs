@@ -263,7 +263,7 @@ pub(super) fn wake(home: &Path, new: bool) {
     if !new && old == VERSION && kept() {
         return;
     }
-    let Ok(program) = std::env::current_exe() else {
+    let Ok(program) = system::program() else {
         return;
     };
     let mut keep = Command::new(program);

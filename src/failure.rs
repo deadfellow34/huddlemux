@@ -19,6 +19,10 @@ pub enum Kind {
     Closed,
     /// What came was not in the language of the protocol.
     Garbled,
+    /// The servers of the provider are overloaded or broken.
+    Busy,
+    /// The program of the assistant did not reach its servers.
+    Offline,
     Unknown,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +41,30 @@ pub fn says_full(words: &str) -> bool {
         .split_once("hit your ")
         .is_some_and(|(_, rest)| rest.contains("limit"));
     let reached = words.contains("limit reached") && !words.contains("rate limit");
-    own || reached || words.contains("out of extra usage")
+    let credits = ["out of extra usage", "out of usage credits"];
+    own || reached || credits.iter().any(|spent| words.contains(spent))
+}
+/// What the status of a request over HTTP says for sure.
+pub(crate) fn status(code: i64) -> Kind {
+    match code {
+        401 => Kind::Login,
+        429 => Kind::Limit,
+        500..=599 => Kind::Busy,
+        _ => Kind::Unknown,
+    }
+}
+/// Codex names a connection that failed, with the status in it if there was an answer:
+/// `{"httpConnectionFailed":{"httpStatusCode":401}}`.
+fn connection(info: &Value<'_>) -> Option<(Kind, Option<i64>)> {
+    let told = [
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    ];
+    let told = told.iter().map(|name| &info[*name]).find(|v| v.exists())?;
+    let code = told["httpStatusCode"].number();
+    Some((code.map_or(Kind::Offline, status), code))
 }
 impl Failure {
     pub fn of(kind: Kind) -> Self {
@@ -60,6 +87,8 @@ impl Failure {
                 Timeout => "connection_timeout",
                 Closed => "program_closed",
                 Garbled => "bad_reply",
+                Busy => "server_busy",
+                Offline => "no_connection",
                 Unknown => "request_failed",
             },
         }
@@ -81,6 +110,8 @@ impl Failure {
             Timeout,
             Closed,
             Garbled,
+            Busy,
+            Offline,
         ]
         .into_iter()
         .map(Self::of)
@@ -100,6 +131,7 @@ impl Failure {
             acp::TIMEOUT | subscription::TIMEOUT => Kind::Timeout,
             acp::EOF | subscription::CLOSED | subscription::ENDED => Kind::Closed,
             acp::BAD => Kind::Garbled,
+            subscription::UNPROVEN | subscription::SIGNED_OUT => Kind::Login,
             _ => return None,
         };
         Some(Self::of(kind))
@@ -121,11 +153,16 @@ impl Failure {
                 | "model_not_allowed"
                 | "model_not_supported_for_account"
                 | "model_unauthorized"
-                | "model_not_available_for_account" => Model,
+                | "model_not_available_for_account"
+                | "modelNotFound" => Model,
                 "insufficient_quota"
                 | "usageLimitExceeded"
                 | "billing_error"
                 | "billing_hard_limit_reached"
+                | "apiKeySpendLimitExceeded"
+                | "projectSpendLimitExceeded"
+                | "organizationSpendLimitExceeded"
+                | "gatewaySpendLimitExceeded"
                 | "error_max_budget_usd" => Quota,
                 "invalid_api_key"
                 | "authentication_error"
@@ -133,16 +170,28 @@ impl Failure {
                 | "unauthorizedError"
                 | "authentication_failed"
                 | "not_logged_in" => Login,
-                "rate_limit_error" | "rate_limit_exceeded" | "rate_limit" | "overloaded_error" => {
+                "rate_limit_error" | "rate_limit_exceeded" | "rate_limit" | "rateLimitExceeded" => {
                     Limit
                 }
+                "overloaded_error"
+                | "serverOverloaded"
+                | "internalServerError"
+                | "flexUnavailable"
+                | "policyCapacityUnavailable" => Busy,
                 "contextWindowExceeded"
                 | "context_length_exceeded"
                 | "max_output_tokens"
                 | "max_tokens"
                 | "max_turn_requests"
                 | "error_max_turns" => Length,
-                "refusal" | "content_filter" | "permission_error" | "sandboxError" => Refused,
+                "refusal"
+                | "content_filter"
+                | "permission_error"
+                | "sandboxError"
+                | "cyberPolicy"
+                | "bioPolicy"
+                | "misalignmentPolicyViolation"
+                | "inferenceHookDenied" => Refused,
                 "cancelled" | "interrupted" => Cancelled,
                 _ => continue,
             };
@@ -161,9 +210,31 @@ impl Failure {
             })
         }
         failure.number = v["code"].number();
+        if let Some((kind, status)) = connection(&v["codexErrorInfo"]) {
+            failure = Self {
+                number: status,
+                ..Self::of(kind)
+            }
+        }
         failure.retry_after = v["retry_after"]
             .number::<u64>()
             .or_else(|| v["data"]["retry_after"].number());
+        failure
+    }
+    /// An error of an ACP agent. The protocol has no code for a used-up quota, so Antigravity
+    /// says it in the words of the error only. An answer never comes in here.
+    pub fn agent(v: &Value<'_>) -> Self {
+        let failure = Self::provider(v);
+        let data = &v["data"];
+        let words = [v, data].map(|v| [&v["message"], &v["details"], &v["error"]]);
+        let mut words = words.into_iter().flatten().chain([data]).map(Value::text);
+        let full = |words: &str| {
+            let words = words.to_ascii_lowercase();
+            words.contains("quota") || words.contains("resource_exhausted")
+        };
+        if failure.kind == Kind::Unknown && words.any(full) {
+            return Self::of(Kind::Quota);
+        }
         failure
     }
     pub fn message(&self) -> &'static str {
@@ -182,6 +253,8 @@ impl Failure {
             Timeout => "Asistan bağlantısı zaman aşımına uğradı.",
             Closed => "Asistanın programı yanıtı bitirmeden kapandı.",
             Garbled => "Asistanın programından anlaşılmayan bir yanıt geldi.",
+            Busy => "Asistanın sunucusu şu an yanıt veremiyor.",
+            Offline => "Asistan kendi sunucusuna bağlanamadı.",
             Unknown => "Yanıt alınamadı. Tekrar göndermeden önce durumu kontrol et.",
         }
     }
@@ -202,6 +275,87 @@ mod tests {
         let raw = crate::json::parse(br#"{"code":-32603,"message":"SECRET"}"#).unwrap();
         let f = Failure::provider(&raw);
         assert_eq!((f.kind, f.number), (Kind::Unknown, Some(-32603)));
+    }
+    #[test]
+    fn codex_says_what_went_wrong_with_the_connection() {
+        // As `codex app-server` 0.179 ends a turn.
+        for (info, kind, number) in [
+            (
+                r#"{"httpConnectionFailed":{"httpStatusCode":401}}"#,
+                Kind::Login,
+                Some(401),
+            ),
+            (
+                r#"{"httpConnectionFailed":{"httpStatusCode":503}}"#,
+                Kind::Busy,
+                Some(503),
+            ),
+            (
+                r#"{"httpConnectionFailed":{"httpStatusCode":403}}"#,
+                Kind::Unknown,
+                Some(403),
+            ),
+            (
+                r#"{"responseTooManyFailedAttempts":{"httpStatusCode":429}}"#,
+                Kind::Limit,
+                Some(429),
+            ),
+            (
+                r#"{"responseStreamDisconnected":{"httpStatusCode":null}}"#,
+                Kind::Offline,
+                None,
+            ),
+            (
+                r#"{"activeTurnNotSteerable":{"turnKind":"review"}}"#,
+                Kind::Unknown,
+                None,
+            ),
+            (r#""serverOverloaded""#, Kind::Busy, None),
+            (r#""usageLimitExceeded""#, Kind::Quota, None),
+            (r#""contextWindowExceeded""#, Kind::Length, None),
+            (r#""modelNotFound""#, Kind::Model, None),
+            (r#""cyberPolicy""#, Kind::Refused, None),
+            (r#""other""#, Kind::Unknown, None),
+        ] {
+            let raw = format!(r#"{{"message":"unexpected status","codexErrorInfo":{info}}}"#);
+            let f = Failure::provider(&crate::json::parse(raw.as_bytes()).unwrap());
+            assert_eq!((f.kind, f.number), (kind, number), "{info}");
+            assert_eq!(Failure::from_code(f.code).kind, kind, "{info}");
+        }
+    }
+    #[test]
+    fn a_used_up_quota_of_an_agent_stands_in_the_words_of_its_error() {
+        for (raw, kind) in [
+            (
+                r#"{"code":-32603,"message":"Internal error","data":{"details":"Individual quota reached. Resets in 2h"}}"#,
+                Kind::Quota,
+            ),
+            (
+                r#"{"code":-32603,"message":"You have exhausted your quota on this model."}"#,
+                Kind::Quota,
+            ),
+            (
+                r#"{"code":-32603,"message":"model not found"}"#,
+                Kind::Unknown,
+            ),
+            (
+                r#"{"code":-32000,"message":"Authentication required"}"#,
+                Kind::Login,
+            ),
+        ] {
+            let f = Failure::agent(&crate::json::parse(raw.as_bytes()).unwrap());
+            assert_eq!(f.kind, kind, "{raw}");
+        }
+    }
+    #[test]
+    fn a_missing_sign_in_is_known_by_the_own_words() {
+        for why in [
+            crate::subscription::UNPROVEN,
+            crate::subscription::SIGNED_OUT,
+        ] {
+            let failure = Failure::told(why).unwrap();
+            assert!(failure.kind == Kind::Login && failure.unasked());
+        }
     }
     #[test]
     fn only_explicit_evidence_proves_model_access() {

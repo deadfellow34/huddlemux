@@ -44,6 +44,8 @@ pub enum Set {
     Accent(u8),
     AccentFor(bool, u8),
     BoldScrollbars(bool),
+    /// Only what is needed every day stands around the messages.
+    Simple(bool),
     /// The faces for text and for code, by name.
     Face(String),
     CodeFace(String),
@@ -137,6 +139,7 @@ const LOOK: &[Read] = &[
     |p| Set::Clock(p.clock),
     |p| Set::Motion(p.motion),
     |p| Set::BoldScrollbars(p.bold_scrollbars),
+    |p| Set::Simple(p.simple),
     |p| Set::Gauges(p.gauges),
 ];
 const CHAT: &[Read] = &[
@@ -228,6 +231,7 @@ impl Prefs {
                 self.paint[usize::from(!dark)].accent = None;
             }
             Set::BoldScrollbars(on) => self.bold_scrollbars = on,
+            Set::Simple(on) => self.simple = on,
             Set::Face(name) => self.face = name,
             Set::CodeFace(name) => self.code_face = name,
             Set::Zoom(percent) => self.zoom = percent,

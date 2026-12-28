@@ -217,7 +217,7 @@ impl App {
                         Some(Act::Open(DialogKind::Files).into())
                     ),
                     press_small(
-                        "Context X-Ray",
+                        DialogKind::Xray.title(),
                         Look::Outline,
                         Some(Act::Open(DialogKind::Xray).into())
                     ),

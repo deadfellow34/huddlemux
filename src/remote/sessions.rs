@@ -257,6 +257,12 @@ impl Board {
         self.keyless = true;
         self
     }
+    /// For a window that may have a chat open in which nothing was said yet. It has to find it
+    /// again after a lost connection, and shows no others.
+    pub fn with_silent(mut self) -> Self {
+        self.scope.silent = true;
+        self
+    }
     pub fn close(&self) {
         self.stop.store(true, Ordering::Release);
         let Ok(mut state) = self.state.lock() else {
@@ -288,6 +294,7 @@ impl Board {
         let q = fold(q);
         let marks = Marks::read();
         self.state.lock().map_err(|_| GONE)?.settle();
+        let mut shown = 0;
         for s in &report.sessions {
             let Ok(chat) = Chat::snapshot(s) else {
                 continue;
@@ -303,12 +310,14 @@ impl Board {
             }
             let mark = marks.at(chat.connection, chat.id.as_deref(), s.last);
             // A pinned one is shown however old it is.
-            if reply.sessions.len() >= 200 {
+            if shown >= 200 {
                 reply.notice = "En güncel 200 sonuç gösteriliyor. Aramayla daralt.".into();
                 if !mark.pin {
                     continue;
                 }
             }
+            let silent = s.silent();
+            shown += usize::from(!silent);
             let mut state = self.state.lock().map_err(|_| GONE)?;
             let id = (chat.connection, chat.cwd.clone(), s.log.id.clone());
             let key = state.key(id);
@@ -323,6 +332,7 @@ impl Board {
                 busy: state.slots.get(&key).is_some_and(Slot::works),
                 pin: mark.pin,
                 away: mark.away > 0,
+                silent,
             });
             state
                 .slots
@@ -360,12 +370,10 @@ impl Board {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        // A pre-upgrade Codex page omitted aborts even when the file was unchanged.
-        let version = if chat.connection == crate::connection::Connection::Codex {
-            "c2:"
-        } else {
-            ""
-        };
+        // The other computer keeps its page while the file is the same, but an older program may
+        // have read it otherwise: without aborts of Codex, with notes of Claude Code as words of
+        // the user, and with long messages of Antigravity cut.
+        let version = if chat.connection.api() { "" } else { "c3:" };
         Some(format!("{version}{}:{mtime}", meta.len()))
     }
     fn allowed(&self, chat: &Chat) -> bool {
@@ -697,7 +705,8 @@ impl Last {
     }
     fn give(mut self, hud: &mut Hud) {
         hud.limits = self.limits;
-        if hud.model == self.model {
+        if crate::catalog::means(&hud.model, &self.model) {
+            hud.model = self.model;
             (hud.context, hud.capacity) = (self.context.used, self.context.capacity);
             (hud.estimated, hud.measured) = (self.context.estimated, self.context.at)
         }
@@ -722,9 +731,9 @@ fn between(
         if sink.stop.load(Ordering::Acquire) {
             return None;
         }
-        let crew = &mut sink.hud.progress.agents;
-        if engine.works(crew) && sink.turn.cancel.load(Ordering::Acquire) {
-            engine.stop(crew);
+        let works = engine.works(&sink.hud.progress.agents);
+        if works && sink.turn.cancel.load(Ordering::Acquire) {
+            rest.stop(engine, &mut sink.hud);
             sink.agents()
         }
         engine.hand_over(sink.hud.progress.agents.running());

@@ -196,6 +196,55 @@ fn a_chat_with_excerpts_of_another_one_tells_that_they_are_gone() {
     assert!(t.error.starts_with("Aktardığın geçmiş saklanmadı."));
 }
 #[test]
+fn a_chat_whose_next_assistant_has_heard_nothing_comes_back_with_the_one_before() {
+    let picked = |home: &Home| {
+        let mut a = start(home);
+        open(&mut a, Connection::Claude, "eski");
+        a.tab().chat.model = Some("claude-opus-5-6".into());
+        a.tab()
+            .add_doc(crate::app::Doc::new(true, "Nerede kaldık?".into()));
+        write_in(&mut a, "Devam et");
+        let id = a.current().id;
+        let to = crate::transfer::Act::Continue(Connection::Codex);
+        let _ = a.update(Msg::Transfer(id, to));
+        let t = a.current();
+        assert!(t.carry.is_some() && t.chat.id.is_none() && t.docs.len() == 1);
+        assert_eq!(t.chat.connection, Connection::Codex);
+        a
+    };
+    let home = Home::new("picked");
+    let a = again(picked(&home), &home);
+    let t = a.current();
+    assert_eq!(t.chat.connection, Connection::Claude);
+    assert_eq!(t.chat.id.as_deref(), Some("eski"));
+    assert_eq!(t.chat.model.as_deref(), Some("claude-opus-5-6"));
+    assert_eq!(
+        (t.title.as_str(), t.draft.text()),
+        ("eski", "Devam et".into())
+    );
+    assert!(
+        t.error.starts_with("Asistan değişikliği saklanmadı"),
+        "{}",
+        t.error
+    );
+    // The old chat is open beside it as well: it does not come back twice.
+    let home = Home::new("picked-twice");
+    let mut a = picked(&home);
+    let at = a.active;
+    open(&mut a, Connection::Claude, "eski");
+    a.active = at;
+    let a = again(a, &home);
+    let old = a.tabs.iter().filter(|t| t.chat.id.is_some());
+    assert_eq!(old.count(), 1);
+    assert_eq!(a.current().chat.connection, Connection::Codex);
+    // It has the first message, so the chat is its own from now on.
+    let home = Home::new("picked-sent");
+    let mut a = picked(&home);
+    send(&mut a, "Devam et");
+    let a = again(a, &home);
+    assert_eq!(a.current().chat.connection, Connection::Codex);
+}
+#[test]
 fn notes_on_lines_come_back_with_the_message() {
     let home = Home::new("notes");
     let mut a = start(&home);

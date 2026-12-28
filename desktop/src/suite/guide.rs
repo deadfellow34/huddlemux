@@ -298,7 +298,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("info", c.fg, 18.),
-                title: TITLE.into(),
+                title: super::DialogKind::Guide.title().into(),
                 body: column![tabs.wrap(), body].spacing(16),
                 bar: row![
                     super::back_to_hub(),
@@ -420,7 +420,7 @@ impl App {
             row![
                 button("Gelen kutusu", false, event(Action::Show("/inbox"))),
                 button(
-                    "Orkestratör zinciri",
+                    DialogKind::Pipeline.title(),
                     false,
                     event(Action::Show("/pipeline"))
                 ),
@@ -550,8 +550,8 @@ impl App {
                 huddlemux_core::remote::bridge::STEER_IMAGES,
                 "Görselle yönlendirme",
             ),
-            ("history-v1", "Zaman Makinesi"),
-            ("continuity-v1", "Cihazlar arası devam"),
+            ("history-v1", DialogKind::History.title()),
+            ("continuity-v1", DialogKind::Continuity.title()),
         ] {
             let ok = link.knows(flag);
             body = body.push(row![

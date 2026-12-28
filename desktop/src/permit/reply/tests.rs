@@ -654,3 +654,22 @@ fn small_window_keeps_command_and_decisions_visible_with_a_queue() {
     assert_eq!(a.current().followups.queue.rows().len(), 2);
     assert_eq!(a.current().draft.text(), "second");
 }
+
+#[test]
+fn a_whole_new_file_stands_on_its_card_with_the_buttons_below() {
+    let file = "let sayı = 1; // bir satır\\n".repeat(1500);
+    let write = |file: &str| {
+        let detail = format!(r#"{{"file_path":"/x/uzun.rs","content":"{file}"}}"#);
+        app(vec![Ask::new("Write", &detail)]).0
+    };
+    let mut a = write(&file);
+    assert!(a.current().pending[0].ask.fits());
+    assert_eq!(a.current().pending[0].wish.files[0].lines(), 1500);
+    let mut w = Window::new();
+    w.texts(&a);
+    w.settle(&mut a);
+    for words in ["Bir kez izin ver", "Reddet"] {
+        let at = w.spot(&a, words).unwrap_or_else(|| panic!("{words}"));
+        assert!(at.y + at.height < crate::testing::WINDOW.height);
+    }
+}

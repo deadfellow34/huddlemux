@@ -1,7 +1,7 @@
 //! "Engelli komutlar": what the user forbids is refused for every kind of assistant,
 //! without a card and also where the assistant has full access.
 use super::*;
-use huddlemux_core::{connection::Profile, mode::Mode, rules::Rules};
+use huddlemux_core::{connection::Profile, rules::Rules};
 
 /// Plays the lines with `git push` on the list of the user, all else as in `play`.
 fn play(test: &str, connection: Connection, lines: &str, full: bool) -> Option<Window> {
@@ -94,12 +94,7 @@ fn codex_runs_no_blocked_command_that_it_asks_for() {
 
 #[test]
 fn an_acp_agent_with_full_access_runs_no_blocked_command() {
-    let asks = |id: usize, command: &str| {
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/request_permission","params":{{"sessionId":"demo","toolCall":{{"toolCallId":"{id}","kind":"execute","title":"Çalıştır","rawInput":{{"command":"{command}"}}}},"options":[{{"optionId":"evet","name":"Yes","kind":"allow_once"}},{{"optionId":"hayır","name":"No","kind":"reject_once"}}]}}}}"#
-        )
-    };
-    let lines = [&asks(1, "git push"), "?", &asks(2, "ls"), "?"].join("\n");
+    let lines = [&acp_asks(1, "git push"), "?", &acp_asks(2, "ls"), "?"].join("\n");
     let test = "rules::an_acp_agent_with_full_access_runs_no_blocked_command";
     let agent = Connection::LocalAcp(Profile::OpenCode);
     let Some(window) = play(test, agent, &lines, true) else {
@@ -109,4 +104,192 @@ fn an_acp_agent_with_full_access_runs_no_blocked_command() {
     let answers = window.answers();
     assert!(answers[0].contains(r#""optionId":"hayır""#), "{answers:?}");
     assert!(answers[1].contains(r#""optionId":"evet""#), "{answers:?}");
+}
+/// Its agent goes on by itself after the answer and asks, and nobody listens there. A line that
+/// is too tangled to compare is turned down too, because nobody can be asked.
+#[test]
+fn an_acp_agent_that_works_alone_runs_no_blocked_command() {
+    let lines = [
+        "=",
+        &acp_asks(1, "cd a && git push"),
+        "?",
+        &acp_asks(2, "ls"),
+        "?",
+        &acp_asks(3, &format!("echo {TANGLED}")),
+        "?",
+    ]
+    .join("\n");
+    let test = "rules::an_acp_agent_that_works_alone_runs_no_blocked_command";
+    if !inside(test, &lines, &[]) {
+        return;
+    }
+    let home = huddlemux_core::system::own().unwrap();
+    let rules = Rules {
+        deny: vec!["git push".into()],
+        ..Rules::default()
+    };
+    rules.save().unwrap();
+    let agent = Connection::LocalAcp(Profile::OpenCode);
+    let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
+    chat.mode = Mode::Full;
+    let mut window = Window::new(&chat, vec![], Some(LIMIT));
+    let mut engine = Engine::default();
+    engine.heeds = true;
+    engine.send(&mut chat, &home, "dene", &mut window).unwrap();
+    let start = Instant::now();
+    while window.answers().len() < 3 {
+        assert!(start.elapsed() < LIMIT, "{:?}", window.answers());
+        engine.idle(&mut window.hud);
+        if engine.speaks() {
+            engine.unheard()
+        }
+        thread::sleep(Duration::from_millis(5))
+    }
+    let answers = window.answers();
+    assert!(
+        answers[0].contains(r#""outcome":"cancelled""#),
+        "{answers:?}"
+    );
+    assert!(answers[1].contains(r#""optionId":"evet""#), "{answers:?}");
+    assert!(
+        answers[2].contains(r#""outcome":"cancelled""#),
+        "{answers:?}"
+    );
+    // The next answer says why, each time in its own words.
+    engine.send(&mut chat, &home, "devam", &mut window).unwrap();
+    let why: Vec<_> = window.steps.iter().map(|s| &*s.reason).collect();
+    let why: Vec<_> = why.into_iter().filter(|why| !why.is_empty()).collect();
+    assert_eq!(why.len(), 2, "{why:?}");
+    assert!(why[0].contains("engelli komutlar listende"), "{why:?}");
+    assert!(
+        why[1].contains("karşılaştırılamayacak kadar karışık"),
+        "{why:?}"
+    );
+}
+/// Its request waits when the next message is sent. The mode of that message counts.
+#[test]
+fn full_access_that_the_next_message_takes_back_allows_nothing() {
+    let asks = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"demo","toolCall":{"toolCallId":"1","kind":"execute","title":"ls","rawInput":{"command":"ls"}},"options":[{"optionId":"evet","name":"Yes","kind":"allow_once"},{"optionId":"hayır","name":"No","kind":"reject_once"}]}}"#;
+    let lines = ["=", asks, "?"].join("\n");
+    let test = "rules::full_access_that_the_next_message_takes_back_allows_nothing";
+    if !inside(test, &lines, &[]) {
+        return;
+    }
+    let home = huddlemux_core::system::own().unwrap();
+    for (next, wanted) in [
+        (Mode::Full, r#""optionId":"evet""#),
+        (Mode::Ask, r#""outcome":"cancelled""#),
+    ] {
+        let agent = Connection::LocalAcp(Profile::OpenCode);
+        let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
+        chat.mode = Mode::Full;
+        let mut window = Window::new(&chat, vec![], Some(LIMIT));
+        let mut engine = Engine::default();
+        engine.heeds = true;
+        engine.send(&mut chat, &home, "dene", &mut window).unwrap();
+        let start = Instant::now();
+        while !engine.speaks() {
+            assert!(start.elapsed() < LIMIT, "it does not ask");
+            engine.idle(&mut window.hud);
+            thread::sleep(Duration::from_millis(5))
+        }
+        chat.mode = next;
+        engine.send(&mut chat, &home, "devam", &mut window).unwrap();
+        let answers = window.answers();
+        let answer = answers.last().unwrap();
+        assert!(answer.contains(wanted), "{next:?}: {answers:?}");
+    }
+}
+/// Nobody can say what stands in such a line, so the user is asked, also where the assistant
+/// has full access or the line is on the list of allowed commands.
+fn too_tangled(test: &str, connection: Connection, lines: &[&str], yes: &str) {
+    let lines = lines.join("\n").replace("LINE", TANGLED);
+    let test = format!("rules::{test}");
+    let Some(window) = play(&test, connection, &lines, true) else {
+        return;
+    };
+    let cards: Vec<_> = window.asked.iter().map(|a| a.detail.as_str()).collect();
+    assert!(
+        cards.len() == 1 && cards[0].contains("echo {a,b}"),
+        "{cards:?}"
+    );
+    let answers = window.answers();
+    assert!(answers[0].contains(yes), "{answers:?}");
+    let why: Vec<_> = window.steps.iter().map(|s| &*s.reason).collect();
+    assert!(why.iter().all(|why| why.is_empty()), "{why:?}");
+}
+/// It stands for more words than anybody looks at.
+const TANGLED: &str = concat!(
+    "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+    "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"
+);
+#[test]
+fn claude_code_asks_about_a_line_that_is_too_tangled_to_compare() {
+    let lines = [
+        r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-x"}"#,
+        r#"{"type":"assistant","session_id":"s","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"echo LINE"}}]}}"#,
+        r#"{"type":"control_request","request_id":"1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"u1","input":{"command":"echo LINE"}}}"#,
+        "?",
+        r#"{"type":"result","subtype":"success","session_id":"s","result":"Bitti"}"#,
+    ];
+    let test = "claude_code_asks_about_a_line_that_is_too_tangled_to_compare";
+    too_tangled(test, Connection::Claude, &lines, r#""behavior":"allow""#);
+}
+#[test]
+fn codex_asks_about_a_line_that_is_too_tangled_to_compare() {
+    let lines = [
+        r#"{"method":"item/started","params":{"threadId":"demo","turnId":"t","item":{"type":"commandExecution","id":"c","command":"echo LINE","status":"inProgress"}}}"#,
+        r#"{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"demo","turnId":"t","itemId":"c","startedAtMs":1,"kind":"command","command":"echo LINE","cwd":"/x"}}"#,
+        "?",
+        r#"{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"t","status":"completed"}}}"#,
+    ];
+    let test = "codex_asks_about_a_line_that_is_too_tangled_to_compare";
+    let yes = r#""decision":"accept""#;
+    too_tangled(test, Connection::Codex, &lines, yes);
+}
+#[test]
+fn an_acp_agent_with_full_access_asks_about_a_line_that_is_too_tangled_to_compare() {
+    let asks = acp_asks(1, "echo LINE");
+    let test = "an_acp_agent_with_full_access_asks_about_a_line_that_is_too_tangled_to_compare";
+    let agent = Connection::LocalAcp(Profile::OpenCode);
+    too_tangled(test, agent, &[&asks, "?"], r#""optionId":"evet""#);
+}
+/// The user gives full access while two cards are open. It answers the plain one.
+#[test]
+fn full_access_does_not_answer_the_card_of_a_tangled_line() {
+    let lines = [
+        &acp_asks(1, &format!("echo {TANGLED}")),
+        &acp_asks(2, "ls"),
+        "?",
+        "?",
+    ];
+    let test = "rules::full_access_does_not_answer_the_card_of_a_tangled_line";
+    if !inside(test, &lines.join("\n"), &[]) {
+        return;
+    }
+    let home = huddlemux_core::system::own().unwrap();
+    let rules = Rules {
+        deny: vec!["git push".into()],
+        ..Rules::default()
+    };
+    rules.save().unwrap();
+    let agent = Connection::LocalAcp(Profile::OpenCode);
+    let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
+    let no = Say::After(Duration::from_secs(1), Answer::Deny);
+    let mut window = Window::new(&chat, vec![no, Say::Late(Answer::Deny)], Some(LIMIT));
+    window.pick = Some(Mode::Full);
+    let end = Engine::default().send(&mut chat, &home, "dene", &mut window);
+    assert_eq!(end, Ok(()));
+    let answers = window.answers();
+    let of = |id: usize| {
+        let id = format!(r#""id":{id},"#);
+        answers.iter().find(|a| a.contains(&id)).unwrap()
+    };
+    assert!(of(2).contains(r#""optionId":"evet""#), "{answers:?}");
+    assert!(of(1).contains(r#""optionId":"hayır""#), "{answers:?}");
+}
+fn acp_asks(id: usize, command: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"session/request_permission","params":{{"sessionId":"demo","toolCall":{{"toolCallId":"{id}","kind":"execute","title":"Çalıştır","rawInput":{{"command":"{command}"}}}},"options":[{{"optionId":"evet","name":"Yes","kind":"allow_once"}},{{"optionId":"hayır","name":"No","kind":"reject_once"}}]}}}}"#
+    )
 }

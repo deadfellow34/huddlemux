@@ -162,10 +162,16 @@ impl App {
             }
         }
     }
-    /// The next new chat starts with what was picked in this one.
-    pub(super) fn keep_choice(&mut self) -> Task<Msg> {
-        let chat = &self.tabs[self.active].chat;
-        self.prefs.usual.keep(chat);
+    /// The next new chat starts with what is picked in this one, also while it still answers.
+    pub(super) fn keep_choice(&mut self, key: &str, value: &str) -> Task<Msg> {
+        let t = self.current();
+        if t.ssh.is_some() || t.chat.connection.profile().is_some() {
+            return Task::none();
+        }
+        let Ok(chat) = t.picks_too(key, value, &self.library.catalog) else {
+            return Task::none();
+        };
+        self.prefs.usual.keep(&chat);
         self.save()
     }
     /// A model that the account may not use is not taken for the next chat.

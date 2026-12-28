@@ -15,6 +15,7 @@ mod paint;
 mod portable;
 mod reader;
 mod remote_cli;
+mod shells_view;
 mod ssh_setup;
 mod terminal;
 mod transcript;

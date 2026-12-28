@@ -33,7 +33,7 @@ fn small_and_regular_windows_keep_the_tool_actions_separate_in_both_languages() 
         for (language, history, resources, inbox, open, close) in [
             (
                 Language::Turkish,
-                "Zaman Makinesi",
+                "Geri dönüş noktaları",
                 "Kaynaklar ve süreçler",
                 "Gelen kutusu",
                 "Aç",
@@ -41,7 +41,7 @@ fn small_and_regular_windows_keep_the_tool_actions_separate_in_both_languages() 
             ),
             (
                 Language::English,
-                "Time Machine",
+                "Restore points",
                 "Resources and processes",
                 "Inbox",
                 "Open",
@@ -68,7 +68,14 @@ fn small_and_regular_windows_keep_the_tool_actions_separate_in_both_languages() 
                 ("/historypoints", history),
                 ("/inbox", inbox),
                 ("/resources", resources),
-                ("/xray", "Context X-Ray"),
+                (
+                    "/xray",
+                    if language == Language::Turkish {
+                        "Bağlamda ne var"
+                    } else {
+                        "What the context holds"
+                    },
+                ),
             ] {
                 let _ = app.slash(cmd);
                 let heading = visible(&mut w, &app, size, label);
@@ -97,7 +104,7 @@ fn tool_commands_use_a_separate_column_only_when_there_is_room() {
         for width in [560., 1080.] {
             let size = Size::new(width, 600.);
             let (mut app, mut w) = screen(size, language);
-            let _ = app.slash("/tools");
+            let _ = app.slash("/tools /inbox");
             if width < 600. {
                 visible(&mut w, &app, size, note);
             } else {
@@ -113,7 +120,7 @@ fn tool_commands_use_a_separate_column_only_when_there_is_room() {
 }
 
 #[test]
-fn pinning_from_search_deduplicates_recent_items_and_shortcuts_stay_project_local() {
+fn a_tool_is_pinned_from_the_search_and_shortcuts_stay_project_local() {
     let (mut app, mut w) = screen(Size::new(900., 680.), Language::English);
     let _ = app.slash("/inbox");
     let _ = app.slash("/tools /inbox");
@@ -122,7 +129,8 @@ fn pinning_from_search_deduplicates_recent_items_and_shortcuts_stay_project_loca
     let _ = app.slash("/tools");
     let labels = w.texts(&app);
     assert!(labels.iter().any(|s| s.contains("Favorites")));
-    assert_eq!(labels.iter().filter(|s| s.as_str() == "Inbox").count(), 1);
+    // On top, and in its family.
+    assert_eq!(labels.iter().filter(|s| s.as_str() == "Inbox").count(), 2);
     let _ = app.slash("/tools 1");
     assert!(matches!(
         app.extra.card,
@@ -143,27 +151,19 @@ fn pinning_from_search_deduplicates_recent_items_and_shortcuts_stay_project_loca
 }
 
 #[test]
-fn category_browsing_keeps_pinned_items_and_search_still_reaches_other_categories() {
+fn a_pinned_tool_stands_on_top_and_its_family_stays_whole() {
     let size = Size::new(560., 530.);
     let (mut app, mut w) = screen(size, Language::English);
     let _ = app.slash("/tools");
+    let xray = DialogKind::Xray.title();
+    let xray = crate::lang::say(xray).into_owned();
+    let count = |labels: &[String]| labels.iter().filter(|s| **s == xray).count();
+    assert_eq!(count(&w.texts(&app)), 1);
     let _ = app.suite_act(Act::Launcher(Change::Favorite(DialogKind::Xray)));
-    w.settle_on(&mut app, "Context");
-    let labels = w.texts(&app);
-    assert_eq!(
-        labels
-            .iter()
-            .filter(|s| s.as_str() == "Context X-Ray")
-            .count(),
-        1
-    );
-    assert!(!labels.iter().any(|s| s == "Inbox"));
+    assert_eq!(count(&w.texts(&app)), 2);
     let _ = app.suite_act(Act::FilterTools("/inbox".into()));
     visible(&mut w, &app, size, "Inbox");
-    let _ = app.suite_act(Act::FilterTools(String::new()));
-    assert!(!w.texts(&app).iter().any(|s| s == "Inbox"));
-    w.settle_on(&mut app, "All");
-    assert!(w.texts(&app).iter().any(|s| s == "Inbox"));
+    assert_eq!(count(&w.texts(&app)), 0);
 }
 
 #[test]
@@ -211,64 +211,34 @@ fn on_small_screens_edit_actions_sit_below_the_clickable_description() {
 }
 
 #[test]
-fn tool_dialog_blocks_the_focused_settings_search_and_its_tab_stops() {
+fn a_tool_over_the_settings_blocks_their_tab_stops() {
     use crate::{app::SettingsTab, extra::Act as Extra};
-    use iced::{
-        advanced::widget::operation::focusable,
-        keyboard::{Modifiers, key::Named},
-    };
 
     let (mut app, mut w) = screen(Size::new(1280., 800.), Language::Turkish);
     let _ = app.update(Msg::Preferences(SettingsTab::Tools));
-    w.settle_on(&mut app, "Araç merkezi");
-    let _ = app.suite_act(Act::FilterTools("/inbox".into()));
-    let mut focus = focusable::focus::<()>("suite-tools-filter".into());
-    w.operate(&app, &mut focus);
-    let filters = |msg: &Msg| matches!(msg, Msg::Extra(Extra::Suite(Act::FilterTools(_))));
-    assert!(w.press(&app, "x", Modifiers::empty()).iter().any(filters));
-    for msg in w.key(&app, Named::Enter, Modifiers::empty()) {
-        let _ = app.update(msg);
-    }
-    assert!(matches!(
-        app.extra.card,
-        Some(Card::Suite(DialogKind::Inbox))
-    ));
-    assert!(!w.press(&app, "y", Modifiers::empty()).iter().any(filters));
+    let behind = |msg: &Msg| matches!(msg, Msg::Tools(_) | Msg::Preferences(_));
+    assert!(w.stops(&app).iter().any(behind));
+    let _ = app.suite_act(Act::Open(DialogKind::Inbox));
     let stops = w.stops(&app);
-    assert!(
-        stops
-            .iter()
-            .any(|msg| matches!(msg, Msg::Extra(Extra::Leave)))
-    );
-    assert!(!stops.iter().any(|msg| matches!(
-        msg,
-        Msg::Tools(_)
-            | Msg::Preferences(_)
-            | Msg::Extra(Extra::Suite(Act::Open(DialogKind::Inbox)))
-    )));
+    let leaves = |msg: &Msg| matches!(msg, Msg::Extra(Extra::Leave));
+    assert!(stops.iter().any(leaves));
+    assert!(!stops.iter().any(behind));
     let _ = app.update(Extra::Leave.into());
-    assert!(w.texts(&app).iter().any(|s| s == "Araç merkezi"));
-    assert_eq!(app.extra.suite.hub_filter, "/inbox");
+    assert!(w.stops(&app).iter().any(behind));
 }
 
 #[test]
-fn tools_filter_stays_visible_and_a_category_change_starts_at_the_top() {
+fn the_search_stays_visible_while_the_families_scroll() {
     let size = Size::new(560., 530.);
     let (mut app, mut w) = screen(size, Language::Turkish);
     let _ = app.slash("/tools");
-    let before = visible(&mut w, &app, size, "Otomasyon");
+    let edit = visible(&mut w, &app, size, "Düzenle");
+    let close = visible(&mut w, &app, size, "Kapat");
     let inbox = visible(&mut w, &app, size, "Gelen kutusu");
     let next = app.update(Msg::Further(crate::dialog::BODY));
     w.carry(&app, next);
     assert!(w.spot(&app, "Gelen kutusu").unwrap().y < inbox.y);
-    assert_eq!(visible(&mut w, &app, size, "Otomasyon"), before);
-    for action in w.clicked(&app, "Otomasyon") {
-        let reset = app.update(action);
-        w.carry(&app, reset);
-    }
-    assert_eq!(visible(&mut w, &app, size, "Gelen kutusu").y, inbox.y);
-    let close = visible(&mut w, &app, size, "Kapat");
-    let edit = visible(&mut w, &app, size, "Düzenle");
+    assert_eq!(visible(&mut w, &app, size, "Düzenle"), edit);
     for filter in ["/inbox", "xyz-no-such-tool"] {
         let _ = app.suite_act(Act::FilterTools(filter.into()));
         assert_eq!(visible(&mut w, &app, size, "Kapat").y, close.y);

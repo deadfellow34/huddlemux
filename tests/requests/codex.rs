@@ -28,7 +28,8 @@ fn mcp(id: usize, persist: &str) -> String {
 /// Every request is followed by the wait for its answer.
 fn script(lines: &[String]) -> String {
     let answered = |l: &String| {
-        let wait = if l.contains(r#""id":"#) && !l.contains("item/started") {
+        let step = l.contains("item/started") || l.contains("item/completed");
+        let wait = if l.contains(r#""id":"#) && !step {
             "\n?"
         } else {
             ""
@@ -300,4 +301,127 @@ fn whatever_is_said_while_the_user_thinks_arrives_in_order() {
     );
     // Both are far too long for a message that could be read.
     assert!(turn.text.trim_end() == said.concat().trim_end());
+}
+
+#[test]
+fn a_change_with_an_empty_file_is_shown_like_any_other() {
+    let change = |id: &str, changes: &str| {
+        format!(
+            r#"{{"method":"item/started","params":{{"threadId":"demo","turnId":"t","item":{{"type":"fileChange","id":"{id}","status":"inProgress","changes":[{changes}]}}}}}}"#
+        )
+    };
+    let new = r#"{"path":"/x/paket/__init__.py","kind":{"type":"add"},"diff":""},{"path":"/x/paket/a.py","kind":{"type":"add"},"diff":"x = 1\n"}"#;
+    let gone = r#"{"path":"/x/paket/__init__.py","kind":{"type":"delete"},"diff":""}"#;
+    // Here something is missing: nobody could say what becomes of the file.
+    let unsaid = r#"{"path":"/x/a.py","kind":{"type":"update","move_path":null},"diff":""}"#;
+    let ask = |id: usize, item: &str| {
+        let params = format!(r#""itemId":"{item}","reason":null,"grantRoot":null"#);
+        asks(id, "item/fileChange/requestApproval", &params)
+    };
+    let lines = [
+        change("f", new),
+        ask(1, "f"),
+        change("g", gone),
+        ask(2, "g"),
+        change("h", unsaid),
+        ask(3, "h"),
+        END.into(),
+    ];
+    let Some(turn) = play(
+        "codex::a_change_with_an_empty_file_is_shown_like_any_other",
+        Connection::Codex,
+        &script(&lines),
+        vec![Say::Now(Answer::Allow), Say::Now(Answer::Allow)],
+    ) else {
+        return;
+    };
+    assert_eq!(turn.end, Ok(()));
+    let answer = |id: u8, word: &str| format!(r#"{{"id":{id},"result":{{"decision":"{word}"}}}}"#);
+    assert_eq!(
+        turn.answers(),
+        [
+            answer(1, "accept"),
+            answer(2, "accept"),
+            answer(3, "decline")
+        ]
+    );
+    assert!(turn.asked[0].detail.contains("__init__.py"));
+}
+
+#[test]
+fn a_sub_agent_asks_the_user_as_well() {
+    // As the real app server tells it: the sub-agent has a thread and a turn of its own.
+    let of = |text: String| {
+        let text = text.replace(r#""threadId":"demo""#, r#""threadId":"alt""#);
+        text.replace(r#""turnId":"t""#, r#""turnId":"alt-t""#)
+    };
+    let born = r#"{"method":"item/started","params":{"threadId":"demo","turnId":"t","item":{"type":"subAgentActivity","id":"s","kind":"started","agentThreadId":"alt","agentPath":"/root/isci"}}}"#;
+    let change = r#"{"method":"item/started","params":{"threadId":"demo","turnId":"t","item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":"bir"}]}}}"#;
+    let huge = change
+        .replace(r#""id":"f""#, r#""id":"g""#)
+        .replace("bir", &"x".repeat(70_000));
+    let file = |id: usize, item: &str| {
+        let params = format!(r#""itemId":"{item}""#);
+        of(asks(id, "item/fileChange/requestApproval", &params))
+    };
+    let lines = [
+        born.into(),
+        of(STARTED.into()),
+        of(command(1, "ls")),
+        of(change.into()),
+        file(2, "f"),
+        // This one cannot be shown, and the user hears why.
+        of(huge),
+        file(3, "g"),
+        // Its step is over.
+        of(STARTED.replace("item/started", "item/completed")),
+        of(command(4, "ls")),
+        END.into(),
+    ];
+    let Some(turn) = play(
+        "codex::a_sub_agent_asks_the_user_as_well",
+        Connection::Codex,
+        &script(&lines),
+        vec![Say::Now(Answer::Allow), Say::Now(Answer::Allow)],
+    ) else {
+        return;
+    };
+    assert_eq!(turn.end, Ok(()));
+    let answer = |id: u8, word: &str| format!(r#"{{"id":{id},"result":{{"decision":"{word}"}}}}"#);
+    assert_eq!(
+        turn.answers(),
+        [
+            answer(1, "accept"),
+            answer(2, "accept"),
+            answer(3, "decline"),
+            answer(4, "decline")
+        ]
+    );
+    assert_eq!(turn.actions(), ["Komut", "Dosya değişikliği"]);
+    let step = turn.steps.last().unwrap();
+    assert_eq!(
+        (step.id.as_str(), step.status.as_str()),
+        ("g", "Reddedildi")
+    );
+    assert!(step.reason.starts_with("Değişikliğin tamamı"), "{step:?}");
+}
+
+#[test]
+fn a_long_change_is_shown_or_the_user_reads_why_not() {
+    let change = format!(
+        r#"{{"method":"item/started","params":{{"threadId":"demo","turnId":"t","item":{{"type":"fileChange","id":"f","status":"inProgress","changes":[{{"path":"a.txt","kind":{{"type":"add"}},"diff":"{}"}}]}}}}}}"#,
+        "satır\\n".repeat(3000)
+    );
+    let ask = |id| asks(id, "item/fileChange/requestApproval", r#""itemId":"f""#);
+    let test = "codex::a_long_change_is_shown_or_the_user_reads_why_not";
+    let lines = script(&[change, ask(1), END.into()]);
+    let says = vec![Say::Now(Answer::Allow)];
+    let Some(turn) = play(test, Connection::Codex, &lines, says) else {
+        return;
+    };
+    assert_eq!(turn.asked[0].detail.matches("satır").count(), 3000);
+    assert_eq!(
+        turn.answers(),
+        [r#"{"id":1,"result":{"decision":"accept"}}"#]
+    );
 }

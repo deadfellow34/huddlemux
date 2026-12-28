@@ -5,6 +5,7 @@ use super::*;
 use crate::turn::Attempt;
 use huddlemux_core::{
     chores::{Chore, MAX},
+    mode::Mode,
     remote::bridge::{END_AGENT, OWN_TURNS},
 };
 use std::time::{Duration, Instant};
@@ -36,6 +37,10 @@ pub(crate) struct Resting {
     changed: usize,
     seen: (u64, bool),
     beside: Beside,
+    /// The mode that counts for what works there.
+    mode: Mode,
+    counts: Option<Mode>,
+    sent: Mode,
 }
 
 impl Link {
@@ -48,6 +53,23 @@ impl Target {
     /// The sub-agents of the last answer go on there, whatever is sent next.
     pub(crate) fn keeps_crew(&self) -> bool {
         self.hears && !self.lost && self.beside != Beside::Nothing
+    }
+    /// Something of the last message still runs there, or may do so behind a connection that
+    /// is gone.
+    pub(crate) fn goes_on(&self) -> bool {
+        let unknown = self.uncertain && self.delivery.live_ticket().is_some();
+        unknown || !self.lost && self.beside != Beside::Nothing
+    }
+    /// An answer that runs there ends with the connection. A persistent one and a terminal
+    /// do not need it.
+    pub(crate) fn needs_connection(&self) -> bool {
+        !self.lost && self.terminal.is_empty() && self.delivery.live_ticket().is_none()
+    }
+    #[cfg(test)]
+    pub(crate) fn runs_alone(&mut self) {
+        self.delivery.enabled = true;
+        let mut ask = json!({"op":"send"});
+        self.delivery.issue(&mut ask, true).unwrap()
     }
     /// The host is asked again and again, so what it told of its commands still counts.
     pub(crate) fn tells_of_commands(&self, busy: bool) -> bool {
@@ -78,6 +100,9 @@ impl Tab {
             changed: s.changed,
             seen: s.steps.so_far(),
             beside: s.beside,
+            mode: self.chat.mode,
+            counts: s.counts.take(),
+            sent: s.sent_mode,
         };
         s.resting = (works || s.beside != Beside::Nothing).then_some(now)
     }
@@ -91,6 +116,7 @@ impl Tab {
             return;
         };
         (s.offset, s.changed, s.beside) = (was.offset, was.changed, was.beside);
+        (self.chat.mode, s.counts, s.sent_mode) = (was.mode, was.counts, was.sent);
         s.steps.go_back(was.seen);
         for a in self.crews() {
             if let Some((_, rows)) = crews.iter().find(|(id, _)| *id == a.id) {
@@ -104,6 +130,16 @@ impl Tab {
         let last = self.docs.last().and_then(|d| d.attempt.as_deref());
         let live = |a: &Attempt| a.agents.iter().any(|row| row.status.live());
         last.is_some_and(|a| a.id == self.turn) && self.own_chain().any(live)
+    }
+    /// Which mode counts there. An older host does not tell, and when an agent goes on by
+    /// itself after the answer, that host goes back to the mode of the last message.
+    pub(super) fn counts_there(&mut self, v: &Value) {
+        let Some(s) = &mut self.ssh else { return };
+        s.counts = v["rights"].as_str().and_then(Mode::picked);
+        let over = v["reply"]["active"] == false;
+        if s.counts.is_none() && over && self.chat.connection.profile().is_some() {
+            self.chat.mode = s.sent_mode
+        }
     }
     /// The commands that run there in the background. An older host tells of none.
     pub(super) fn left_there(&mut self, v: &Value) {
@@ -122,7 +158,9 @@ impl Tab {
         self.leave_terminal();
         self.steps_begin();
         self.begin_own();
+        self.arm_own();
         self.error.clear();
+        let mode = self.own_mode_there().name();
         let s = self.ssh.as_mut()?;
         s.follow.step_back();
         (s.offset, s.changed, s.steer_serial) = (0, 0, 0);
@@ -130,14 +168,21 @@ impl Tab {
         s.tokens.clear();
         s.polling = true;
         s.beside = Beside::Nothing;
-        Some(json!({"op":"listen"}))
+        Some(json!({"op":"listen","mode":mode}))
     }
     /// The host has begun to tell it, or it was over by then.
     pub(super) fn listens(&mut self, told: Result<&Value, &str>) -> bool {
         let Some(s) = &mut self.ssh else { return false };
         s.polling = false;
-        if told.is_ok_and(|v| number(v, "revision") == s.revision + 1) {
+        if let Ok(v) = told
+            && number(v, "revision") == s.revision + 1
+        {
             s.revision += 1;
+            s.counts = v["rights"].as_str().and_then(Mode::picked);
+            // The host has heard the mode of this window as well.
+            if s.counts.is_some() && self.chat.connection != Connection::Codex {
+                self.chat.mode = self.own_mode_there()
+            }
             return true;
         }
         // Nothing of it was seen, so nobody has to know.

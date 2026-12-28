@@ -64,6 +64,8 @@ pub(crate) struct Between {
     /// Since when nothing works.
     quiet: Instant,
     worked: bool,
+    /// When something worked last that comes to an end.
+    unfinished: Option<Instant>,
     /// Since when the assistant waits for somebody who listens.
     spoke: Option<Instant>,
 }
@@ -74,6 +76,7 @@ impl Between {
             beside: Beside::Nothing,
             quiet: Instant::now(),
             worked: false,
+            unfinished: None,
             spoke: None,
         }
     }
@@ -93,6 +96,9 @@ impl Between {
         if engine.works(crew) {
             (self.quiet, self.worked) = (Instant::now(), true)
         }
+        if engine.unfinished(crew) {
+            self.unfinished = Some(Instant::now())
+        }
         self.beside = if engine.speaks() {
             Beside::Speaks
         } else if self.worked && self.quiet.elapsed() < self.limits.wakes {
@@ -101,6 +107,17 @@ impl Between {
             Beside::Nothing
         };
         changed
+    }
+    /// Ends all that works. The assistant ends with it, so nobody is left who could speak of it.
+    pub fn stop(&mut self, engine: &mut Engine, hud: &mut Hud) {
+        engine.stop(&mut hud.progress.agents);
+        (self.worked, self.unfinished) = (false, None)
+    }
+    /// Something works that comes to an end by itself, or the assistant may be about to speak
+    /// of it. A server never ends.
+    pub fn unfinished(&self) -> bool {
+        let lately = |at: Instant| at.elapsed() < self.limits.wakes;
+        self.unfinished.is_some_and(lately)
     }
     /// Nothing works, and nobody has written for a while.
     pub fn over(&self) -> bool {

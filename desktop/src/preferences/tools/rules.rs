@@ -232,7 +232,7 @@ impl App {
 
         let allow_card = rule_box(
             "İzinli komutlar",
-            "Onay sormadan çalışmasına izin verilen komut desenleri",
+            "Onay sormadan çalışmasına izin verilen komut desenleri. Komut başka bir klasörde çalışacaksa ya da dosya yazan, veri gönderen veya program başlatan bir seçenek içeriyorsa yine sorulur.",
             c.mint,
             true,
             &self.tools.rules.allow,

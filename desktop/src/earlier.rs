@@ -9,6 +9,7 @@ use crate::{
 };
 use huddlemux_core::{chat::Chat, handoff};
 use iced::Task;
+use std::ops::Range;
 
 /// What stands before the messages that are here, in the logs of other assistants.
 #[derive(Default)]
@@ -75,12 +76,23 @@ impl Part {
         for doc in docs {
             doc.into_transcript(&mut rows)
         }
+        // What it was told when the chat came back to it stands in the logs of the others.
+        let first = quotes(&rows);
+        let mut place = 0..;
+        rows.retain(|d| place.next().is_some_and(|i| i < first) || !d.quote);
         rows.iter_mut().for_each(|d| d.lent = true);
         Self {
             docs: past::Page::new(rows),
             at,
         }
     }
+}
+/// A quote that made room for the message itself. The next assistant may still hear of it.
+pub(crate) struct Told {
+    pub(crate) user: bool,
+    pub(crate) text: String,
+    /// The message that it went along with.
+    pub(crate) with: Option<u64>,
 }
 /// The quotes a session begins with.
 fn quotes(docs: &[Doc]) -> usize {
@@ -145,7 +157,7 @@ impl Tab {
                 (Some(here), Some(there)) => {
                     let later =
                         |k: &usize| here[*k] > there[i] || here[*k] == there[i] && own[*k].user;
-                    match (0..top).find(later) {
+                    match (0..top).filter(|k| !own[*k].quote).find(later) {
                         Some(k) => k,
                         None if end => top,
                         None => continue,
@@ -167,10 +179,21 @@ impl Tab {
             next.held = groups.remove(0).1;
             next.under = self.docs.first().map(|d| d.key)
         }
-        let reader = self.stands_at().map(|i| (i, self.docs[i].key));
+        let mut reader = self.stands_at().map(|i| (i, self.docs[i].key));
         let mut under = false;
         for (at, mut docs) in groups.into_iter().rev() {
-            let below = quoted + at;
+            let mut below = quoted + at;
+            let told = self.docs[quoted..below].iter().rev();
+            let told = told.take_while(|d| d.quote).count();
+            if told > 0 {
+                below -= told;
+                self.unquote(below..below + told);
+                reader = reader.map(|(i, key)| match i {
+                    _ if i < below => (i, key),
+                    _ if i < below + told => (below, self.docs[below].key),
+                    _ => (i - told, key),
+                })
+            }
             let joins = self
                 .docs
                 .get(below)
@@ -194,7 +217,7 @@ impl Tab {
             if at > 0 {
                 self.put_at(below, docs)
             } else {
-                self.unquote(quoted);
+                self.unquote(0..quoted);
                 self.put_before(docs)
             }
         }
@@ -204,14 +227,16 @@ impl Tab {
         }
     }
     /// The messages themselves come in the place of what was quoted from them.
-    fn unquote(&mut self, n: usize) {
-        if n == 0 {
+    fn unquote(&mut self, places: Range<usize>) {
+        if places.is_empty() {
             return;
         }
-        for d in self.docs.drain(..n).filter(|d| !d.lent) {
-            self.quoted.push((d.user, d.raw))
+        let with = self.docs.get(places.end).map(|d| d.key);
+        for d in self.docs.drain(places.clone()).filter(|d| !d.lent) {
+            let (user, text) = (d.user, d.raw);
+            self.quoted.push(Told { user, text, with })
         }
-        self.moves(|i| i.saturating_sub(n));
+        self.moves(|i| i.min(places.start) + i.saturating_sub(places.end));
         self.reflow()
     }
 }

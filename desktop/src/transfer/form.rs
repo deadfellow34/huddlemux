@@ -24,6 +24,8 @@ use iced::{
 
 /// Keep a few lines per message in the picker. The exact preview has no such cut.
 const SHOWN: usize = 170;
+/// A list as short as this is chosen from with its ticks alone.
+const SHORT: usize = 8;
 /// Space for dialog chrome, explanation and controls, before optional notices.
 const AROUND: f32 = 290.;
 const LINE: f32 = 32.;
@@ -42,7 +44,8 @@ fn shortened(e: &Excerpt, c: Ink) -> String {
         // This runs during redraw. Parse just the opening of a long answer.
         let end = e.text.floor_char_boundary(SHOWN * 6);
         let opening = &e.text[..end];
-        let page = markdown::Content::parse(&crate::paths::kept("", opening));
+        let page =
+            markdown::Content::parse(&crate::markup::whole(&crate::paths::kept("", opening)));
         let spots = crate::prose::read(page.items(), c);
         let words: Vec<_> = spots.iter().map(|part| part.text()).collect();
         let mut words = words.join(" ");
@@ -139,9 +142,13 @@ impl App {
             (title, what, Some(small(facts, c.muted)))
         };
         let what = text(what).size(13.5).line_height(1.5).color(c.fg);
+        let gone =
+            !to.api() && far.is_none() && self.diagnostics.state(to, &t.chat.cwd) == State::Missing;
+        // What goes along with the next message can still be changed.
+        let absent = gone && !change.review;
         let warning = if to.api() {
             Some(PRICE.into())
-        } else if far.is_none() && self.diagnostics.state(to, &t.chat.cwd) == State::Missing {
+        } else if gone {
             Some(format!(
                 "{} bu bilgisayarda bulunamadı. Önce Ayarlar → Bağlantılar sayfasından ekle.",
                 to.label()
@@ -198,6 +205,16 @@ impl App {
                 "Hepsini seç"
             };
             let count = format!("{} / {} seçili", plan.count, plan.excerpts.len());
+            // About four letters are one token, and only two where they are not Latin.
+            let bytes = plan.prefix.len();
+            let count = match plan.count {
+                0 => count,
+                _ => format!(
+                    "{count} · ~{}–{} token",
+                    bytes.div_ceil(4),
+                    bytes.div_ceil(2)
+                ),
+            };
             let tabs = segmented(views, c);
             let count = small(count, c.muted);
             let all = press_small(title, Look::Outline, Some(act(Act::All(!all))));
@@ -235,8 +252,10 @@ impl App {
                     .as_ref()
                     .filter(|_| change.review)
                     .map_or(t.chat.connection, |p| p.from);
-                let mut groups = row![].spacing(4);
+                // Ways to choose a part of a long talk. A short one has its ticks.
+                let mut groups = Vec::new();
                 for (kind, title) in [
+                    (Topic::Summary, pick("Özet", "Summary")),
                     (Topic::Goal, pick("Hedef", "Goal")),
                     (Topic::Decision, pick("Kararlar", "Decisions")),
                     (
@@ -250,32 +269,16 @@ impl App {
                     let total = matching.clone().count();
                     if total != 0 {
                         let n = matching.filter(|e| e.selected).count();
-                        groups = groups.push(press_small(
+                        groups.push(press_small(
                             format!("{title} {n}/{total}"),
                             Look::Outline,
                             Some(act(Act::Group(kind))),
                         ));
                     }
                 }
-                let bytes = if plan.count == 0 {
-                    0
-                } else {
-                    plan.prefix.len()
-                };
-                let estimate = format!(
-                    "{} · {}–{} token · {} / {} B",
-                    pick("Tahmini metin", "Estimated text"),
-                    bytes.div_ceil(4),
-                    bytes.div_ceil(2),
-                    bytes,
-                    plan.available(
-                        change
-                            .start
-                            .as_ref()
-                            .map_or(t.pictures.len(), super::Start::attachments)
-                    )
-                );
-                let mut list = column![groups.wrap(), small(estimate, c.muted)].spacing(5);
+                let many = groups.len() > 1 && plan.excerpts.len() > SHORT;
+                let groups = many.then(|| Row::with_children(groups).spacing(4).wrap());
+                let mut list = column![groups].spacing(5);
                 for (i, e) in plan.excerpts.iter().enumerate() {
                     let item = excerpt(e, from, act(Act::Toggle(i)), narrow, c);
                     let source = e
@@ -321,7 +324,15 @@ impl App {
                 warning.map(|words| notice("warn", c.gold, words, c)),
                 facts
             ],
-            bar: actions(change, t.id, self.width),
+            bar: if absent {
+                // It could not answer there, so its program comes first.
+                row![
+                    press("Vazgeç", Look::Outline, Some(Msg::Escape)),
+                    press("Kurulumu aç", Look::Primary, Some(Msg::Program(to)))
+                ]
+            } else {
+                actions(change, t.id, self.width)
+            },
             width: 680.,
             leave: Msg::Escape,
         };
@@ -383,9 +394,9 @@ fn actions<'a>(change: &Change, id: u64, width: f32) -> Row<'a, Msg> {
             return press("Seçimi kaydet", Look::Primary, save);
         }
         // As wide as for all of them, so the other buttons stay where they are.
-        let widest = with_messages(plan.excerpts.len(), verb);
+        let widest = with_messages(plan.messages(), verb);
         press_as(
-            with_messages(plan.count, verb),
+            with_messages(plan.chosen(), verb),
             &widest,
             Look::Primary,
             save,
@@ -414,7 +425,7 @@ fn actions<'a>(change: &Change, id: u64, width: f32) -> Row<'a, Msg> {
 }
 
 fn excerpt<'a>(e: &Excerpt, from: Connection, msg: Msg, narrow: bool, c: Ink) -> El<'a> {
-    let who = if huddlemux_core::chat::recap(&e.text) {
+    let who = if e.topic == Topic::Summary {
         "Özet"
     } else if e.user {
         "Sen"

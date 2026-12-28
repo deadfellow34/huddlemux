@@ -1,0 +1,31 @@
+{"id":5,"result":{"turn":{"id":"t2","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"d","turn":{"id":"t2","items":[],"status":"inProgress","error":null}}}
+{"method":"thread/goal/updated","params":{"threadId":"d","turnId":"t2","goal":{"threadId":"d","objective":"üç dosyayı düzelt","status":"active","tokenBudget":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","text":"","phase":"final_answer"},"threadId":"d","turnId":"t2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"Hedefi"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":" koydu"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"m, bir"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"inci a"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"dım bi"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"tti."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"Hedefi koydum, birinci adım bitti.","phase":"final_answer"},"threadId":"d","turnId":"t2"}}
+{"method":"thread/goal/updated","params":{"threadId":"d","turnId":"t2","goal":{"threadId":"d","objective":"üç dosyayı düzelt","status":"active","tokenBudget":null}}}
+{"method":"turn/completed","params":{"threadId":"d","turn":{"id":"t2","items":[],"status":"completed","error":null}}}
+{"method":"turn/started","params":{"threadId":"d","turn":{"id":"g1","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m2","text":"","phase":"final_answer"},"threadId":"d","turnId":"g1"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g1","itemId":"m2","delta":"İkinci"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g1","itemId":"m2","delta":" adım "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g1","itemId":"m2","delta":"(kendi"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g1","itemId":"m2","delta":"liğind"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g1","itemId":"m2","delta":"en)."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"İkinci adım (kendiliğinden).","phase":"final_answer"},"threadId":"d","turnId":"g1"}}
+{"method":"thread/goal/updated","params":{"threadId":"d","turnId":"g1","goal":{"threadId":"d","objective":"üç dosyayı düzelt","status":"active","tokenBudget":null}}}
+{"method":"turn/completed","params":{"threadId":"d","turn":{"id":"g1","items":[],"status":"completed","error":null}}}
+{"method":"turn/started","params":{"threadId":"d","turn":{"id":"g2","items":[],"status":"inProgress","error":null}}}
+{"method":"thread/goal/updated","params":{"threadId":"d","turnId":"g2","goal":{"threadId":"d","objective":"üç dosyayı düzelt","status":"active","tokenBudget":null}}}
+{"method":"thread/goal/updated","params":{"threadId":"d","turnId":"g2","goal":{"threadId":"d","objective":"üç dosyayı düzelt","status":"complete","tokenBudget":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m3","text":"","phase":"final_answer"},"threadId":"d","turnId":"g2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g2","itemId":"m3","delta":"Hedef "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"g2","itemId":"m3","delta":"tamam."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m3","text":"Hedef tamam.","phase":"final_answer"},"threadId":"d","turnId":"g2"}}
+{"method":"turn/completed","params":{"threadId":"d","turn":{"id":"g2","items":[],"status":"completed","error":null}}}

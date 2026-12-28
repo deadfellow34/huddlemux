@@ -115,6 +115,50 @@ fn the_model_and_the_effort_stay_as_they_were_picked() {
     assert!(effort(&a) == "high" && a.current().chat.model.is_none());
 }
 #[test]
+fn the_effort_of_the_log_does_not_go_with_another_model_that_was_picked() {
+    let home = Home::new("other-model");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    a.tab().chat.model = Some("gpt-6.3-astra".into());
+    let mut a = again(a, &home);
+    archive(&mut a, &[("kargo", "Kargo")]);
+    let id = a.current().id;
+    let _ = a.update(Event::Looked(id, HERE).into());
+    loaded(&mut a, "max");
+    assert_eq!(a.current().chat.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(a.current().chat.effort, None);
+}
+#[test]
+fn an_older_page_does_not_undo_the_effort_that_was_picked_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.jsonl");
+    let row = |i: usize| {
+        let text = format!("Bölüm {i} {}", "uzun ".repeat(2000));
+        let said = match i % 2 {
+            0 => serde_json::json!({"type":"user","message":{"role":"user","content":text}}),
+            _ => serde_json::json!({"type":"assistant","isSidechain":false,"effort":"max",
+                "message":{"role":"assistant","model":"claude-opus-5-6",
+                    "content":[{"type":"text","text":text}]}}),
+        };
+        said.to_string()
+    };
+    let rows: Vec<_> = (0..400).map(row).collect();
+    std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+    let mut a = App::new().0;
+    a.tab().chat = chat(Connection::Claude, "uzun");
+    a.tab().chat.cwd = dir.path().into();
+    a.tab().chat.source = Some(file);
+    let read = |a: &mut App, first| {
+        let task = App::load_history(a.tab(), first);
+        crate::testing::run(a, task, |m| matches!(m, Msg::Loaded(..)));
+        a.current().chat.effort.clone()
+    };
+    assert_eq!(read(&mut a, true).as_deref(), Some("max"));
+    assert!(a.current().end.is_some());
+    a.tab().chat.effort = Some("low".into());
+    assert_eq!(read(&mut a, false).as_deref(), Some("low"));
+}
+#[test]
 fn an_archive_that_cannot_be_read_does_not_keep_a_chat_waiting() {
     let home = Home::new("scan");
     let mut a = three(&home);
@@ -184,6 +228,19 @@ fn a_chat_whose_record_is_gone_loses_no_word() {
     assert_eq!(a.tabs.len(), count - 1);
     assert!(a.current().chat.id.is_none() && a.current().error.is_empty());
     assert!(texts(&a).contains(&"kargo taslağı".into()));
+}
+/// A chat of agy exists as soon as its models were looked at. No list shows it.
+#[test]
+fn a_chat_in_which_nothing_was_said_yet_comes_back_as_well() {
+    let home = Home::new("silent");
+    let mut a = three(&home);
+    archive(&mut a, &[("kargo", "Kargo"), ("rapor", "Rapor")]);
+    let mut library = (*a.library).clone();
+    let mut a = again(a, &home);
+    library.silent = std::mem::take(&mut library.rows);
+    let _ = a.update(Msg::Indexed(0, Ok(Arc::new(library))));
+    assert_eq!(a.current().chat.id.as_deref(), Some("rapor"));
+    assert!(a.current().error.is_empty());
 }
 #[test]
 fn a_record_that_could_not_be_read_is_not_gone() {

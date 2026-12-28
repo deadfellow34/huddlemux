@@ -3,7 +3,6 @@ use super::*;
 use crate::{
     elsewhere::tests as log,
     testing::Window,
-    turn::Phase,
     worker::{Handle, Output, Wire},
 };
 use huddlemux_core::{
@@ -158,6 +157,7 @@ fn agent(number: u64, status: &str) -> Agent {
 #[test]
 fn what_the_assistant_says_by_itself_is_a_turn_without_a_message() {
     let (mut a, asked) = app();
+    a.tab().chat.connection = Connection::Claude;
     let rows = vec![agent(1, "Tamamlandı"), agent(2, "Çalışıyor")];
     arrive(&mut a, 1, Output::Notice(Agents(rows)));
     a.tab().busy = true;
@@ -196,6 +196,93 @@ fn what_the_assistant_says_by_itself_is_a_turn_without_a_message() {
     assert_eq!(status(&a, 1), [Status::Complete, Status::Complete]);
     assert!(status(&a, 2).is_empty());
     assert_eq!(status(&a, 4), [Status::Running]);
+}
+#[test]
+fn an_answer_that_nobody_has_asked_for_says_why_it_came() {
+    for (connection, why) in [(Connection::Claude, OWN), (Connection::Codex, GOAL)] {
+        let (mut a, _asked) = app();
+        a.tab().chat.connection = connection;
+        a.tab().begin_own();
+        assert!(sees(&a, why), "{why}");
+    }
+}
+#[test]
+fn a_permission_between_two_answers_leaves_no_empty_answer() {
+    let (mut a, asked) = app();
+    a.tab().chat.connection = Connection::Claude;
+    let rows = |status: &str| Output::Notice(Agents(vec![agent(1, status)]));
+    arrive(&mut a, 1, rows("Çalışıyor"));
+    arrive(&mut a, 1, Output::Speaks);
+    assert_eq!(asked.try_recv().unwrap().turn, 2);
+    assert!(!sees(&a, ASKED), "nobody knows that yet");
+    let id = a.current().id;
+    let ask = huddlemux_core::stream::Ask::new("Bash", r#"{"command":"touch bir.txt"}"#);
+    let request = crate::worker::Request::of(id, 2, 1, ask, None);
+    arrive(&mut a, 2, Output::Ask(request));
+    assert!(sees(&a, ASKED) && !sees(&a, OWN) && a.current().waiting());
+    arrive(&mut a, 2, Output::Withdraw(1));
+    let chat = a.current().chat.clone();
+    let t = a.tab();
+    t.fresh = true;
+    t.apply_output(Output::Done(Box::new(chat.clone()), Ok(())));
+    assert_eq!((t.busy, t.docs.len()), (false, 2));
+    assert!(t.followups.ready, "what waits in the queue may go");
+    assert!(t.fresh, "the answer before it is still unread");
+    assert!(!sees(&a, ASKED));
+    // The worker goes on to tell of the sub-agent under the number of that turn.
+    arrive(&mut a, 2, rows("Tamamlandı"));
+    assert_eq!(crew(&a, 1), [(1, Status::Complete)]);
+    // The next one is a turn with words again.
+    arrive(&mut a, 2, Output::Speaks);
+    assert_eq!(asked.try_recv().unwrap().turn, 3);
+    arrive(&mut a, 3, Output::Delta("Bitti.".into()));
+    arrive(&mut a, 3, Output::Done(Box::new(chat), Ok(())));
+    assert!(a.current().docs.len() == 3 && sees(&a, OWN));
+}
+#[test]
+fn a_permission_that_was_refused_or_stopped_between_two_answers_stays_to_be_read() {
+    let (mut a, _asked) = app();
+    arrive(&mut a, 1, Output::Speaks);
+    let tool = huddlemux_core::stream::Tool {
+        id: "x".into(),
+        kind: "Bash".into(),
+        input: "touch bir.txt".into(),
+        status: "Reddedildi".into(),
+        reason: "Neden".into(),
+        ..Default::default()
+    };
+    arrive(
+        &mut a,
+        2,
+        Output::Notice(huddlemux_core::stream::Event::Tool(tool)),
+    );
+    let chat = a.current().chat.clone();
+    arrive(&mut a, 2, Output::Done(Box::new(chat.clone()), Ok(())));
+    assert!(a.current().docs.len() == 3 && sees(&a, ASKED));
+    arrive(&mut a, 2, Output::Speaks);
+    a.tab().cancelled = true;
+    arrive(
+        &mut a,
+        3,
+        Output::Done(Box::new(chat), Err("İstek durduruldu.".into())),
+    );
+    assert_eq!(a.current().docs.len(), 4);
+}
+#[test]
+fn an_own_turn_that_ends_before_its_first_word_does_not_claim_that_someone_asked() {
+    for (connection, why) in [(Connection::Claude, OWN), (Connection::Codex, GOAL)] {
+        for stopped in [true, false] {
+            let (mut a, _asked) = app();
+            a.tab().chat.connection = connection;
+            arrive(&mut a, 1, Output::Speaks);
+            a.tab().cancelled = stopped;
+            let chat = a.current().chat.clone();
+            let end = Err("Kullanım sınırına ulaşıldı.".into());
+            arrive(&mut a, 2, Output::Done(Box::new(chat), end));
+            assert!(!a.current().busy);
+            assert!(!sees(&a, ASKED) && sees(&a, why), "{why} {stopped}");
+        }
+    }
 }
 /// How the sub-agents of a turn stand.
 fn crew(a: &App, turn: u64) -> Vec<(u64, Status)> {

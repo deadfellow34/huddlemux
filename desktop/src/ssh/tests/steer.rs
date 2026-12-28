@@ -114,6 +114,69 @@ fn interrupt_needs_a_saved_head_and_the_final_poll_before_it_claims_the_message(
 }
 
 #[test]
+fn a_stop_that_does_not_arrive_can_be_pressed_again() {
+    let mut a = running();
+    let heard = a.far_hears();
+    let ask = |a: &mut App| {
+        let page = json!({"reply":{"v":1,"revision":0,"active":true,"offset":0},
+            "permits":[{"token":"a".repeat(24),"action":"Komut","detail":"cargo test"}]});
+        reply(a, Op::Poll, Ok(page));
+        a.current().pending.len()
+    };
+    assert_eq!(ask(&mut a), 1);
+    let _ = answers(a.update(Msg::Cancel));
+    assert!(a.current().cancelled && a.current().pending.is_empty());
+    reply(
+        &mut a,
+        Op::Cancel,
+        Err("Kalıcı göreve erişilemiyor.".into()),
+    );
+    let t = a.current();
+    assert!(t.busy && !t.cancelled && t.notice.is_empty());
+    assert_eq!(t.error, "Kalıcı göreve erişilemiyor.");
+    // The assistant still waits for the answer.
+    assert_eq!(ask(&mut a), 1);
+    let _ = answers(a.update(Msg::Cancel));
+    assert!(a.current().cancelled);
+    let messages = heard.lock().unwrap();
+    let stops = messages.iter().filter(|m| m["op"] == "cancel").count();
+    assert_eq!(stops, 2);
+}
+
+#[test]
+fn a_stop_that_was_lost_with_the_connection_is_sent_again() {
+    for stopped in [true, false] {
+        let mut a = running();
+        let bin = a.current().chat.connection.provider().bin();
+        let s = a.tab().ssh.as_mut().unwrap();
+        s.delivery.enabled = true;
+        s.delivery.issue(&mut json!({"op":"send"}), true).unwrap();
+        let space = s.space.clone();
+        if stopped {
+            // The connection is gone before anybody has read it.
+            let _ = a.update(Msg::Cancel);
+        }
+        while a.current().busy {
+            reply(&mut a, Op::Poll, Err("lost".into()));
+        }
+        let row = json!({"key":8,"session":"uzak","provider":bin});
+        assert!(moved::rejoin(a.tab(), &space, &[row]));
+        a.tab().ssh.as_mut().unwrap().reattach = true;
+        let heard = a.far_hears();
+        let attached = json!({"key":8,"revision":1,"session":"uzak","provider":bin,"active":true});
+        reply(&mut a, Op::Reattach, Ok(attached));
+        assert!(a.current().busy && a.current().cancelled == stopped);
+        let messages = heard.lock().unwrap();
+        let mut stops = messages.iter().filter(|m| m["op"] == "cancel");
+        assert_eq!(
+            stops.next().map(|m| m["key"].clone()),
+            stopped.then(|| json!(8))
+        );
+        assert!(stops.next().is_none());
+    }
+}
+
+#[test]
 fn interrupt_does_not_cancel_before_the_exact_draft_is_saved() {
     let mut a = running();
     let id = a.current().id;
@@ -393,4 +456,276 @@ fn an_old_host_cannot_turn_a_queued_delivery_into_an_untracked_instruction() {
     assert!(a.current().followups.queue.paused);
     assert_eq!(a.current().followups.queue.rows().len(), 2);
     assert!(a.current().error.contains("güncelle"));
+}
+
+/// An answer of the host as it comes in the window, with all that follows it.
+fn arrives(a: &mut App, op: Op, result: Result<Value, String>) {
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    let (space, id, turn, seq) = (s.space.clone(), t.id, t.turn, s.seq + 1);
+    let result = result.map(|v| (seq, v));
+    let _ = answers(a.update(message(Ui::Result(0, space, id, turn, op, result))));
+}
+fn added(heard: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+    let heard = heard.lock().unwrap();
+    let adds = heard.iter().filter(|v| v["change"] == "add");
+    adds.map(|v| v["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+fn holds(rows: &[(u64, &str)]) -> Result<Value, String> {
+    let rows = rows
+        .iter()
+        .map(|(id, text)| json!({"id":id,"turn":1,"text":text}));
+    let rows: Vec<_> = rows.collect();
+    Ok(json!({"serial":3,"paused":false,"version":"updated","rows":rows}))
+}
+fn starting() -> App {
+    let mut a = running();
+    a.prefs.direct = false;
+    a.tab().followups.queue = Default::default();
+    a.tab().followups.can_steer = false;
+    a.tab().ssh.as_mut().unwrap().starting = true;
+    a
+}
+
+#[test]
+fn enter_in_the_moment_a_turn_starts_puts_the_message_into_the_queue() {
+    let mut a = starting();
+    let heard = a.far_hears();
+    a.tab().draft = Content::with_text("Sonra özetle");
+    let _ = answers(a.update(Msg::Send));
+    assert_eq!(a.current().error, "");
+    assert!(added(&heard).is_empty());
+    // The user writes on before the host has the turn.
+    a.tab().draft = Content::with_text("Sonra özetle\nve yenisi");
+    arrives(&mut a, Op::Run, Ok(json!({"_key":7,"revision":1})));
+    assert_eq!(added(&heard), ["Sonra özetle"]);
+    arrives(&mut a, Op::Queue, holds(&[(1, "Sonra özetle")]));
+    let t = a.current();
+    assert_eq!(t.followups.queue.rows()[0].text, "Sonra özetle");
+    assert_eq!(t.draft.text().trim_end(), "ve yenisi");
+    assert_eq!((t.error.as_str(), t.notice.as_str()), ("", ""));
+    assert_eq!(added(&heard).len(), 1);
+}
+
+#[test]
+fn enter_while_the_last_addition_is_on_its_way_adds_the_next_message_after_it() {
+    let mut a = starting();
+    a.tab().ssh.as_mut().unwrap().starting = false;
+    let heard = a.far_hears();
+    a.tab().draft = Content::with_text("Bir");
+    // The key is pressed twice, and the next message is written before the box is empty.
+    let _ = answers(a.update(Msg::Send));
+    let _ = answers(a.update(Msg::Send));
+    assert_eq!(a.current().error, "");
+    a.tab().draft = Content::with_text("Bir\nİki");
+    let _ = answers(a.update(Msg::Send));
+    assert_eq!(a.current().error, "");
+    assert_eq!(added(&heard), ["Bir"]);
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir")]));
+    assert_eq!(added(&heard), ["Bir", "İki"]);
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir"), (2, "İki")]));
+    let t = a.current();
+    assert_eq!(t.draft.text().trim(), "");
+    assert_eq!((t.followups.queue.rows().len(), t.error.as_str()), (2, ""));
+    assert_eq!(added(&heard).len(), 2);
+}
+
+#[test]
+fn a_message_that_waited_for_a_turn_that_never_began_stays_in_the_box() {
+    let mut a = starting();
+    let heard = a.far_hears();
+    a.tab().draft = Content::with_text("Sonra özetle");
+    let _ = answers(a.update(Msg::Send));
+    arrives(
+        &mut a,
+        Op::Run,
+        Err("Uzak bilgisayarda asistan bulunamadı.".into()),
+    );
+    let t = a.tab();
+    assert!(!t.busy && added(&heard).is_empty());
+    assert_eq!(t.draft.text().trim_end(), "Sonra özetle");
+    assert!(!t.error.is_empty());
+    // The next turn does not send it by itself.
+    let t = a.tab();
+    t.draft = Content::with_text("Sonra özetle, ama kısa");
+    (t.turn, t.busy) = (2, true);
+    t.begin_attempt("Başka".into(), None);
+    let _ = answers(a.update(Msg::Tick));
+    assert!(added(&heard).is_empty());
+}
+
+/// The answer runs, and a change of the queue has not come back yet.
+fn changing() -> (App, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let mut a = running();
+    let heard = a.far_hears();
+    let _ = answers(a.update(Msg::Queue(Action::Remove(1))));
+    assert!(a.current().followups.pending.is_some());
+    (a, heard)
+}
+fn enters(a: &mut App, words: &str) {
+    a.tab().draft = Content::with_text(words);
+    let _ = answers(a.update(Msg::Send));
+}
+fn directed(heard: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+    let heard = heard.lock().unwrap();
+    let steers = heard.iter().filter(|v| v["op"] == "steer");
+    steers.map(|v| get(v, "text")).collect()
+}
+fn stands(a: &App) -> String {
+    a.current().draft.text().trim_end().to_owned()
+}
+
+#[test]
+fn a_message_for_the_running_answer_that_waited_goes_once_and_leaves_the_box() {
+    let (mut a, heard) = changing();
+    enters(&mut a, "Dur, önce bunu yap");
+    assert!(directed(&heard).is_empty());
+    arrives(&mut a, Op::Queue, holds(&[(2, "İlk")]));
+    assert_eq!(directed(&heard), ["Dur, önce bunu yap"]);
+    assert_eq!(stands(&a), "");
+    let _ = answers(a.update(Msg::Send));
+    assert_eq!(directed(&heard).len(), 1);
+    assert!(added(&heard).is_empty());
+}
+
+#[test]
+fn what_is_written_after_such_a_message_stays_and_a_refusal_brings_it_back_once() {
+    let (mut a, heard) = changing();
+    enters(&mut a, "Dur");
+    a.tab().draft = Content::with_text("Dur\nve sonra");
+    arrives(&mut a, Op::Queue, holds(&[(2, "İlk")]));
+    assert_eq!(directed(&heard), ["Dur"]);
+    assert_eq!(stands(&a), "ve sonra");
+    arrives(&mut a, Op::Steer(1), Err("Olmadı.".into()));
+    assert_eq!(stands(&a), "Dur\n\nve sonra");
+    // One that does not even leave this window stays where it is.
+    let (mut a, heard) = changing();
+    enters(&mut a, "Dur");
+    a.ssh.links.values_mut().for_each(|link| link.steer = false);
+    arrives(&mut a, Op::Queue, holds(&[(2, "İlk")]));
+    assert!(directed(&heard).is_empty() && !a.current().error.is_empty());
+    assert_eq!(stands(&a), "Dur");
+}
+
+#[test]
+fn an_addition_and_then_a_message_for_the_running_answer_go_out_once_each() {
+    let mut a = running();
+    a.prefs.direct = false;
+    a.tab().followups.queue = Default::default();
+    let heard = a.far_hears();
+    enters(&mut a, "Bir");
+    a.tab().draft = Content::with_text("Bir\nİki");
+    let _ = answers(a.update(Msg::Queue(Action::Now)));
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir")]));
+    assert_eq!(
+        (added(&heard), directed(&heard)),
+        (vec!["Bir".into()], vec!["İki".into()])
+    );
+    assert_eq!(stands(&a), "");
+}
+
+#[test]
+fn a_command_behind_a_message_on_its_way_does_not_become_a_message() {
+    let mut a = starting();
+    a.tab().ssh.as_mut().unwrap().starting = false;
+    let heard = a.far_hears();
+    enters(&mut a, "Bir");
+    // It would run here, in a shell.
+    enters(&mut a, "Bir\n!ls");
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir")]));
+    assert_eq!(added(&heard), ["Bir"]);
+    assert_eq!(stands(&a), "!ls");
+    assert!(!a.current().error.is_empty());
+}
+
+#[test]
+fn only_what_stood_beside_the_box_at_enter_goes_with_the_message_that_waited() {
+    let note = |words: &str| crate::along::sample(words);
+    let left = |a: &App| -> Vec<String> {
+        let notes = a.current().along.written();
+        notes.map(|n| n.text.clone()).collect()
+    };
+    let mut a = starting();
+    a.tab().ssh.as_mut().unwrap().starting = false;
+    let heard = a.far_hears();
+    enters(&mut a, "Bir");
+    // Nothing but a note is added to it.
+    a.tab().along = note("Neden iki?");
+    let _ = answers(a.update(Msg::Send));
+    a.tab().along = note("Neden iki?").join(note("Sonradan"));
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir")]));
+    let sent = added(&heard);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("Neden iki?") && !sent[1].contains("Sonradan"));
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir"), (2, &sent[1])]));
+    assert_eq!(
+        (stands(&a).as_str(), left(&a)),
+        ("", vec!["Sonradan".to_owned()])
+    );
+    // The same with a message that goes into the running answer.
+    let (mut a, heard) = changing();
+    a.tab().along = note("Neden iki?");
+    enters(&mut a, "Dur");
+    a.tab().along = note("Neden iki?").join(note("Sonradan"));
+    arrives(&mut a, Op::Queue, holds(&[(2, "İlk")]));
+    let sent = directed(&heard);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Neden iki?") && !sent[0].contains("Sonradan"));
+    assert_eq!(
+        (stands(&a).as_str(), left(&a)),
+        ("", vec!["Sonradan".to_owned()])
+    );
+}
+
+#[test]
+fn a_picture_alone_goes_with_the_enter_that_waited_and_a_later_one_does_not() {
+    let dir = std::env::temp_dir().join(format!("hx-entered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let adds = |a: &mut App, name: &str| {
+        let path = dir.join(name);
+        image::RgbImage::new(6, 4).save(&path).unwrap();
+        let task = a.update(Msg::Dropped(vec![path]));
+        crate::testing::run(a, task, |m| matches!(m, Msg::Picture(_)))
+    };
+    let mut a = starting();
+    a.tab().ssh.as_mut().unwrap().starting = false;
+    let links = a.ssh.links.values_mut();
+    links.for_each(|link| {
+        link.features
+            .push(huddlemux_core::remote::bridge::QUEUE_FILES.into())
+    });
+    let heard = a.far_hears();
+    enters(&mut a, "Bir");
+    adds(&mut a, "bir.png");
+    let _ = answers(a.update(Msg::Send));
+    adds(&mut a, "iki.png");
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir")]));
+    let sent = added(&heard);
+    assert_eq!(sent.len(), 2, "{}", a.current().error);
+    assert_eq!(heard.lock().unwrap().last().unwrap()["expected_files"], 1);
+    arrives(&mut a, Op::Queue, holds(&[(1, "Bir"), (2, &sent[1])]));
+    let names = |shots: &[crate::pictures::Shot]| -> Vec<_> {
+        shots.iter().map(|shot| shot.file.name()).collect()
+    };
+    let t = a.current();
+    assert_eq!(names(t.followups.pictures(2)), ["bir.png"]);
+    assert_eq!(names(&t.pictures), ["iki.png"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_note_does_not_overtake_the_message_before_it_that_was_refused() {
+    let mut a = starting();
+    a.tab().ssh.as_mut().unwrap().starting = false;
+    let heard = a.far_hears();
+    enters(&mut a, "Bir");
+    a.tab().along = crate::along::sample("Neden iki?");
+    let _ = answers(a.update(Msg::Send));
+    arrives(&mut a, Op::Queue, Err("Sıra dolu (16 mesaj).".into()));
+    assert_eq!(added(&heard), ["Bir"]);
+    assert_eq!(
+        (stands(&a).as_str(), a.current().along.is_empty()),
+        ("Bir", false)
+    );
 }

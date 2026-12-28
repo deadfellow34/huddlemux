@@ -76,6 +76,10 @@ pub struct State {
     pub unsure: String,
     /// What was typed of it, without the notes and texts beside the box.
     pub(crate) typing: String,
+    /// It was written in the panel, so the box of the chat never had it.
+    pub(crate) beside: bool,
+    /// Enter came before the other computer could take the message.
+    pub(crate) entered: Option<crate::ssh::entered::Entered>,
     /// A previous, unconfirmed draft restored ahead of an SSH queue addition.
     pub(crate) restored: String,
     pub(crate) editing: Option<(u64, text_editor::Content)>,
@@ -98,6 +102,10 @@ impl State {
         self.paused_live.clear();
         self.queue.pause();
         self.held = false
+    }
+    /// Something is on its way into the running answer, or waits for that.
+    pub(crate) fn directs(&self) -> bool {
+        self.direction.is_some() || !self.live.is_empty()
     }
     pub(crate) fn wants_steer(&self, id: u64) -> bool {
         self.live.contains(&id)
@@ -473,6 +481,8 @@ impl Attachment {
             .map_err(|_| "Dosyalar okunamadı.")?
     }
 }
+const QUOTES_WAIT: &str =
+    "Önceki konuşma ilk mesajınla birlikte gidecek. Komut bitince gönder, yazdığın kutuda duruyor.";
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Internal ownership markers. Only the handoff form starts these writes.
@@ -1030,6 +1040,18 @@ impl App {
             Action::Now => Action::Add,
             other => other,
         };
+        // The quotes wait for the first message. Whatever goes into the running command, or
+        // into the queue of the other computer, would go there without them.
+        let waits = t.busy && t.quotes_wait();
+        let action = match action {
+            Action::Add if waits && t.ssh.is_none() => Action::Add,
+            Action::Steer | Action::AddLive if waits && t.ssh.is_none() => Action::Add,
+            Action::Add | Action::Steer | Action::AddLive | Action::Into(_) if waits => {
+                self.tab().error = QUOTES_WAIT.into();
+                return Task::none();
+            }
+            other => other,
+        };
         if f.staged {
             match action {
                 Action::Toggle
@@ -1084,7 +1106,7 @@ impl App {
         }
         let t = self.current();
         let f = &t.followups;
-        let waiting = f.direction.is_some() || !f.live.is_empty();
+        let waiting = f.directs();
         let action = match action {
             Action::Steer | Action::AddLive if !t.steers_draft() => return Task::none(),
             // Stage pictures with a row ID before handing them off. Until the
@@ -1225,7 +1247,8 @@ impl App {
         if t.waiting()
             || t.loading
             || t.transfer.is_some()
-            || t.carry.is_some()
+            // Only behind a command nobody has to look at the quotes once more.
+            || t.carry.is_some() && !(t.quotes_wait() && t.ssh.is_none())
             || t.cancelled && restart.is_none()
             || t.followups.editing.is_some()
         {

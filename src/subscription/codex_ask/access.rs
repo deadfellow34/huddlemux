@@ -232,7 +232,7 @@ mod tests {
         }
         let long = format!(
             r#"{{"fileSystem":{{"read":[{}]}}}}"#,
-            quote(&"x".repeat(8192))
+            quote(&"x".repeat(crate::stream::ROOM))
         );
         assert_eq!(ask(&long), Err(crate::refusal::LONG));
         for rest in [

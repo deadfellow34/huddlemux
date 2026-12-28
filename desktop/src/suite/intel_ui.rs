@@ -330,7 +330,7 @@ impl App {
                 let msg = v["message"]
                     .as_str()
                     .or_else(|| v["name"].as_str())
-                    .unwrap_or("Sandbox güncellendi.")
+                    .unwrap_or("Deneme kopyası güncellendi.")
                     .to_owned();
                 Task::batch([
                     self.toast(Toast::new(msg)),
@@ -627,10 +627,15 @@ impl App {
             IntelAct::ClipPulled(Ok(v)) => {
                 let text = v["text"].as_str().unwrap_or_default().to_owned();
                 self.extra.suite.intel.clip_preview = text.chars().take(400).collect();
-                Task::batch([
-                    iced::clipboard::write(text),
-                    self.toast(Toast::new("Uzak pano bu bilgisayara çekildi.")),
-                ])
+                let told = if v["cut"] == true {
+                    let size = text.len() / 1024;
+                    Toast::error(format!(
+                        "Uzak panonun yalnızca ilk {size} KB’ı çekildi. Devamı burada yok."
+                    ))
+                } else {
+                    Toast::new("Uzak pano bu bilgisayara çekildi.")
+                };
+                Task::batch([iced::clipboard::write(text), self.toast(told)])
             }
             IntelAct::ClipPulled(Err(e)) => self.toast(Toast::error(e)),
             // Both sides of a local chat have the same clipboard.
@@ -773,7 +778,7 @@ impl App {
             return self.intel_review(review, c);
         }
         let tabs = [
-            (IntelTab::Sandbox, "Sandbox & Artıklar"),
+            (IntelTab::Sandbox, "Deneme kopyaları"),
             (IntelTab::RulesAndErrors, "Kural & Hata Hafızası"),
             (IntelTab::GuardAndBench, "Paket, Hız & A/B"),
             (IntelTab::BridgeAndReport, "Kod Nakli, Rapor & Pano"),
@@ -834,7 +839,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("tools", c.copper, 18.),
-                title: "Akıllı Araçlar & Sandbox".into(),
+                title: super::DialogKind::Intel.title().into(),
                 body: column![
                     container(tab_bar)
                         .padding(4)
@@ -852,17 +857,17 @@ impl App {
 
     fn intel_sandbox_view(&self, c: Ink) -> El<'_> {
         let st = &self.extra.suite.intel;
-        let name_in = field("Sandbox adı (ör. deney-ui)", &st.sandbox_name)
+        let name_in = field("Deneme kopyasının adı (ör. deneme-ui)", &st.sandbox_name)
             .on_input(|s| Act::Intel(IntelAct::SandboxName(s)).into())
             .on_submit(Act::Intel(IntelAct::SandboxCreate).into());
         let create_btn = press(
-            "Sandbox oluştur",
+            "Kopya oluştur",
             Look::Primary,
             (!st.busy).then(|| Act::Intel(IntelAct::SandboxCreate).into()),
         );
         let mut sb_col = Column::new().spacing(8);
         sb_col = sb_col
-            .push(text("Sandbox (Git çalışma ağacı)").size(13.5).font(weight(Weight::Semibold)).color(c.fg))
+            .push(text("Deneme kopyaları (Git çalışma ağacı)").size(13.5).font(weight(Weight::Semibold)).color(c.fg))
             .push(small("Ayrı bir Git dalında dene. Commit’leri, bekleyen ve yeni dosyaları ana projeye aktarmadan önce incele.", c.muted))
             .push(row![name_in, create_btn].spacing(8).align_y(Center));
         for (name, path, branch, changed) in &st.sandboxes {

@@ -4,8 +4,10 @@ use crate::{
     agents::public,
     allowance::Card,
     hud::Hud,
+    index::Stats,
     indicators::Context,
     json::{Value, quote},
+    model::Tokens,
     stream::Tool,
 };
 
@@ -13,7 +15,7 @@ use crate::{
 pub(super) struct Metrics {
     pub limits: Option<Vec<Card>>,
     context: Option<Context>,
-    stats: Option<crate::index::Stats>,
+    stats: Option<Stats>,
     model: String,
     effort: String,
     summary: String,
@@ -44,6 +46,31 @@ pub(super) fn gauge(ctx: Context) -> String {
         ctx.estimated,
         ctx.at.unwrap_or_default()
     )
+}
+/// What a chat has used, and back.
+pub(super) fn sum(s: &Stats) -> String {
+    let t = s.tokens;
+    let usd = if s.usd.is_finite() { s.usd } else { 0. };
+    format!(
+        r#"{{"in":{},"out":{},"read":{},"write":{},"total":{},"usd":{usd:.6},"unpriced":{}}}"#,
+        t.input, t.output, t.read, t.write, t.total, s.unpriced
+    )
+}
+pub(super) fn used(v: &Value<'_>) -> Option<Stats> {
+    let count = |name| v[name].number().unwrap_or(0);
+    Some(Stats {
+        tokens: Tokens {
+            input: count("in"),
+            output: count("out"),
+            read: count("read"),
+            write: count("write"),
+            total: v["total"].number()?,
+            hour: 0,
+        },
+        usd: v["usd"].number::<f64>().unwrap_or(0.),
+        unpriced: v["unpriced"].yes(),
+        ..Default::default()
+    })
 }
 /// Steps that only the window on this computer shows.
 fn local(kind: &str) -> bool {
@@ -149,22 +176,7 @@ impl Metrics {
             m.note = public(v["note"].text());
             m.events = v["events"].number();
         }
-        let st = &v["stats"];
-        if st.exists() && st["total"].number::<u64>().is_some() {
-            m.stats = Some(crate::index::Stats {
-                tokens: crate::model::Tokens {
-                    input: st["in"].number().unwrap_or(0),
-                    output: st["out"].number().unwrap_or(0),
-                    read: st["read"].number().unwrap_or(0),
-                    write: st["write"].number().unwrap_or(0),
-                    total: st["total"].number().unwrap_or(0),
-                    hour: 0,
-                },
-                usd: st["usd"].number::<f64>().unwrap_or(0.),
-                unpriced: st["unpriced"].yes(),
-                ..Default::default()
-            });
-        }
+        m.stats = used(&v["stats"]);
         if let Value::Array(cards) = &v["limits"] {
             m.limits = Some(
                 cards
@@ -230,21 +242,8 @@ impl Metrics {
         let events = self
             .events
             .map_or_else(String::new, |n| format!(r#""events":{n},"#));
-        let stats = self.stats.filter(|s| s.tokens.total > 0).map_or_else(
-            String::new,
-            |s| {
-                format!(
-                    r#""stats":{{"in":{},"out":{},"read":{},"write":{},"total":{},"usd":{:.6},"unpriced":{}}},"#,
-                    s.tokens.input,
-                    s.tokens.output,
-                    s.tokens.read,
-                    s.tokens.write,
-                    s.tokens.total,
-                    s.usd,
-                    s.unpriced
-                )
-            },
-        );
+        let stats = self.stats.filter(|s| s.tokens.total > 0);
+        let stats = stats.map_or_else(String::new, |s| format!(r#""stats":{},"#, sum(&s)));
         fields.push_str(&format!(
             r#""context":{context},{stats}"model":{},"effort":{},"summary":{},"thinking":{},"phase":{},"note":{},"tools":[{tools}],"plan":[{plan}],{events}"#,
             quote(&self.model),quote(&self.effort),quote(&self.summary),self.thinking,quote(&self.phase),quote(&self.note)

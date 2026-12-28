@@ -5,7 +5,9 @@ use crate::{
     app::{App, Msg, Tab},
     preferences::DEPTH,
     seek::plain,
+    suite::DialogKind,
     view::short_name,
+    worker::Command,
 };
 use huddlemux_core::{connection::Connection, jobs::SHELL_SIGN, stream::CommandInfo};
 
@@ -56,25 +58,25 @@ const LOCAL: &[Local] = &[
     ("/acp opencode", "OpenCode ile yeni sohbet", "frame"),
     ("/acp copilot", "Copilot ile yeni sohbet", "goggles"),
     ("/load", "Asistandaki geçmişi yükle", "pull"),
-    ("/resources", "Süreçler ve kaynaklar", "server"),
-    ("/timeline", "Proje zaman çizelgesi", "clock"),
-    ("/ghost", "Ghost Workspace", "branch"),
-    ("/continuity", "Cihazlar arası devam", "server"),
-    ("/xray", "Context X-Ray", "eye"),
-    ("/release", "Sürüm yöneticisi", "branch"),
-    ("/map", "Proje haritası", "branch"),
-    ("/conflicts", "Dosya çakışmaları", "branch"),
-    ("/inbox", "Gelen kutusu", "bell"),
-    ("/historypoints", "Zaman Makinesi", "clock"),
-    ("/tools", "Araçlar merkezi (otomasyon, SSH, proje)", "tools"),
+    ("/resources", DialogKind::Resources.title(), "server"),
+    ("/timeline", DialogKind::Timeline.title(), "clock"),
+    ("/ghost", DialogKind::Ghost.title(), "branch"),
+    ("/continuity", DialogKind::Continuity.title(), "server"),
+    ("/xray", DialogKind::Xray.title(), "eye"),
+    ("/release", DialogKind::Release.title(), "branch"),
+    ("/map", DialogKind::Map.title(), "branch"),
+    ("/conflicts", DialogKind::Conflicts.title(), "branch"),
+    ("/inbox", DialogKind::Inbox.title(), "bell"),
+    ("/historypoints", DialogKind::History.title(), "clock"),
+    ("/tools", DialogKind::Hub.title(), "tools"),
     ("/team", "Ekip sohbetini aç", "person"),
-    ("/sandbox", "Deney alanlarını aç", "branch"),
-    ("/intel", "Akıllı araçları aç", "tools"),
-    ("/standup", "Çalışma raporunu aç", "list"),
-    ("/split", "Çoklu bölünmüş ekran (2×1 / 2×2)", "columns"),
-    ("/term", "Projede komut çalıştır", "shell"),
-    ("/verify", "Otomatik doğrulama döngüsü", "check"),
-    ("/checkpoints", "Dosya anlık görüntüleri", "undo"),
+    ("/sandbox", DialogKind::Intel.title(), "branch"),
+    ("/intel", DialogKind::Intel.title(), "tools"),
+    ("/standup", "Çalışma raporu", "list"),
+    ("/split", DialogKind::Split.title(), "columns"),
+    ("/term", DialogKind::Terminal.title(), "shell"),
+    ("/verify", DialogKind::Verify.title(), "check"),
+    ("/checkpoints", DialogKind::Checkpoints.title(), "undo"),
     ("/api ", "API ile yeni sohbet", "link"),
     ("/sub ", "Abonelikle yeni sohbet", "person"),
     ("/acp ", "ACP ile yeni sohbet", "agent"),
@@ -84,31 +86,31 @@ const LOCAL: &[Local] = &[
     ("/output ", "Görev çıktısını göster", "list"),
     ("/stop ", "Görevi durdur", "tasks"),
     ("/wait ", "Görevin bitmesini bekle", "clock"),
-    ("/pipeline", "Orkestratör zinciri", "swap"),
-    ("/sprint", "Sprint panosu", "list"),
+    ("/pipeline", DialogKind::Pipeline.title(), "swap"),
+    ("/sprint", DialogKind::Sprint.title(), "list"),
     ("/issues", "GitHub sorunları", "branch"),
     ("/prs", "GitHub çekme istekleri", "branch"),
-    ("/ports", "Port yönlendirme", "server"),
-    ("/profile", "Proje profili", "person"),
-    ("/mcp", "MCP sunucuları", "server"),
+    ("/ports", DialogKind::Tunnels.title(), "server"),
+    ("/profile", DialogKind::Profile.title(), "person"),
+    ("/mcp", DialogKind::Mcp.title(), "server"),
     ("/voice", "Sesli dikte", "mic"),
-    ("/notify", "Bildirim bağlantılarını yönet", "bell"),
-    ("/decisions", "Karar günlüğü", "list"),
+    ("/notify", DialogKind::Webhook.title(), "bell"),
+    ("/decisions", DialogKind::Decisions.title(), "list"),
     ("/ci", "CI çalıştırmaları", "check"),
-    ("/logs", "Günlükleri incele", "list"),
-    ("/hunks", "Değişiklik blokları", "diff"),
-    ("/secrets", "Gizli bilgi taraması", "shield"),
-    ("/context", "Bağlam araçları", "eye"),
-    ("/files", "Dosyaları gez", "list"),
-    ("/fleet", "Makine filosu", "server"),
-    ("/services", "Servisleri incele", "server"),
-    ("/db", "Veritabanı araçları", "server"),
-    ("/prune", "Çalışma alanlarını temizle", "branch"),
-    ("/tags", "Git etiketleri", "branch"),
-    ("/backup", "Yedekleme", "pull"),
+    ("/logs", DialogKind::Logs.title(), "list"),
+    ("/hunks", DialogKind::Hunks.title(), "diff"),
+    ("/secrets", DialogKind::Secrets.title(), "shield"),
+    ("/context", DialogKind::Context.title(), "eye"),
+    ("/files", DialogKind::Files.title(), "list"),
+    ("/fleet", DialogKind::Fleet.title(), "server"),
+    ("/services", DialogKind::Services.title(), "server"),
+    ("/db", DialogKind::Db.title(), "server"),
+    ("/prune", DialogKind::Prune.title(), "branch"),
+    ("/tags", DialogKind::Tags.title(), "branch"),
+    ("/backup", DialogKind::Backup.title(), "pull"),
     ("/failover", "Yedek asistana geç", "swap"),
     ("/speak", "Yanıtı sesli oku", "mic"),
-    ("/guide", "Etkileşimli rehber", "info"),
+    ("/guide", DialogKind::Guide.title(), "info"),
     ("/health", "Bağlantı sağlığı", "pulse"),
     ("/layout", "Çalışma alanı düzeni", "columns"),
     ("/recovery", "Oturum kurtarma merkezi", "undo"),
@@ -116,6 +118,34 @@ const LOCAL: &[Local] = &[
     ("/simple", "Sade arayüz", "eye"),
     ("/expert", "Uzman arayüzü", "tools"),
 ];
+
+/// Offered before anything is typed. The others come with the first letter or a word of their
+/// title, and all tools stand in the tools centre.
+const EVERYDAY: [&str; 21] = [
+    "/new",
+    "/model",
+    "/effort",
+    MODE,
+    PLAN,
+    "/connect",
+    "/read",
+    "/history",
+    "/prompts",
+    "/queue",
+    "/diff",
+    "/git",
+    "/review",
+    "/undo ",
+    "/agents",
+    "/run ",
+    "/ask",
+    "/remember ",
+    "/status",
+    "/options",
+    "/tools",
+];
+/// They open what another command opens, so they only answer to their own name.
+const TWICE: [&str; 2] = ["/settings", "/intel"];
 
 fn first(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or_default()
@@ -147,20 +177,23 @@ pub(crate) fn spoken(text: String) -> String {
         None => text,
     }
 }
-/// Commands whose name begins with what was typed, then those with a word in
-/// their title that does.
+/// The everyday commands for the "/" alone. Then those whose name begins with what was typed,
+/// and after them those with a word in their title that does.
 pub(super) fn local(typed: &str) -> Vec<Choice> {
+    let all = typed.len() > 1;
     let word = plain(typed.trim_start_matches('/'));
     let row = |(name, title, sign): &Local| {
         Choice::new(name.trim_end(), Msg::Slash((*name).into()))
             .note(*title)
             .sign(Sign::Icon(sign))
     };
-    let named = |(name, ..): &&Local| name.starts_with(typed);
+    let named = |(name, ..): &&Local| name.starts_with(typed) && (all || EVERYDAY.contains(name));
     let titled =
         |(_, title, _): &&Local| starts(title, &word) || starts(&crate::lang::say(title), &word);
     let first = LOCAL.iter().filter(named);
-    let more = LOCAL.iter().filter(|e| !named(e) && titled(e));
+    let more = LOCAL
+        .iter()
+        .filter(|e| !named(e) && !TWICE.contains(&e.0) && titled(e));
     first.chain(more).map(row).collect()
 }
 /// The same for the commands of an assistant. Only what stands before the
@@ -222,6 +255,22 @@ impl App {
             Line::Unknown
         }
     }
+    /// An assistant only runs a command at the very beginning of a message. So quotes cannot
+    /// stand before it.
+    pub(crate) fn goes_alone(&self, order: &Command) -> bool {
+        let Command::Send(message) = order else {
+            return false;
+        };
+        let name = first(message.text.trim_start());
+        if huddlemux_core::queue::path_message(name) {
+            return false;
+        }
+        let name = name.strip_prefix('/').filter(|name| !name.starts_with('/'));
+        let known = self.their_commands();
+        // Until the assistant has told its commands every such name may be one.
+        let has = |name| known.iter().any(|c| c.name.trim_start_matches('/') == name);
+        name.is_some_and(|name| known.is_empty() || has(name))
+    }
     /// The same for what stands in the message box.
     pub(crate) fn drafted(&self) -> Line {
         let draft = &self.current().draft;
@@ -242,10 +291,9 @@ impl App {
     /// it reported in another chat stand in.
     pub(crate) fn their_commands(&self) -> &[CommandInfo] {
         let t = self.current();
-        if t.ssh.is_some() {
-            return &t.commands;
-        }
-        let same = |u: &&Tab| u.chat.connection == t.chat.connection && u.ssh.is_none();
+        let space = |u: &Tab| u.ssh.as_ref().map(|s| s.space.clone());
+        let here = space(t);
+        let same = |u: &&Tab| u.chat.connection == t.chat.connection && space(u) == here;
         let others = self.tabs.iter().rev().filter(same).map(|u| &u.commands);
         let mut lists = std::iter::once(&t.commands).chain(others);
         lists.find(|c| !c.is_empty()).map_or(&[], Vec::as_slice)
@@ -295,30 +343,40 @@ mod tests {
     }
 
     #[test]
-    fn the_slash_menu_includes_advanced_tools_and_help() {
+    fn the_slash_alone_offers_only_what_is_used_every_day() {
         let rows = local("/");
         let offered = titles(&rows);
-        for name in [
-            "/failover",
-            "/hunks",
-            "/pipeline",
-            "/files",
-            "/speak",
-            "/stop",
-            "/guide",
-            "/health",
-            "/layout",
-            "/recovery",
-            "/whatsnew",
-        ] {
-            assert!(offered.contains(&name), "{name}");
-            assert!(ours(name, true));
+        assert_eq!(offered.len(), EVERYDAY.len());
+        assert!(
+            EVERYDAY
+                .iter()
+                .all(|name| offered.contains(&name.trim_end()))
+        );
+        assert!(LOCAL.len() > 3 * EVERYDAY.len());
+    }
+
+    #[test]
+    fn a_tool_is_found_by_its_name_and_by_its_title() {
+        for (name, ..) in LOCAL {
+            let name = name.trim_end();
+            assert!(titles(&local(name)).contains(&name), "{name}");
+            assert!(ours(name, true), "{name}");
         }
+        assert!(titles(&local("/zincir")).contains(&"/pipeline"));
+        assert!(titles(&local("/kar")).contains(&"/ghost"));
+    }
+
+    #[test]
+    fn two_commands_for_one_page_are_not_offered_together() {
+        let rows = local("/ayarlar");
+        let offered = titles(&rows);
+        assert!(offered.contains(&"/options") && !offered.contains(&"/settings"));
+        assert_eq!(titles(&local("/settings")), ["/settings"]);
+        assert!(!titles(&local("/deneme")).contains(&"/intel"));
     }
 
     #[test]
     fn commands_are_found_by_name_and_by_turkish_title() {
-        assert_eq!(local("/").len(), LOCAL.len());
         assert_eq!(
             titles(&local("/mod")),
             ["/model", "/mode", "/plan"],

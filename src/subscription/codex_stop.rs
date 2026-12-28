@@ -63,6 +63,11 @@ impl Turns {
     pub(super) fn late(&self, turn: &str) -> bool {
         self.stopped.iter().any(|t| t == turn)
     }
+    /// The turn that runs in this thread and was not stopped. Empty when there is none.
+    pub(super) fn runs_in(&self, thread: &str) -> &str {
+        let turn = self.threads.get(thread).filter(|turn| !self.late(turn));
+        turn.map_or("", String::as_str)
+    }
     fn runs(&mut self, thread: &str, turn: &str) {
         self.changed = Some(Instant::now());
         if self.threads.len() < MAX || self.threads.contains_key(thread) {
@@ -349,6 +354,10 @@ pub(super) mod tests {
             chores: Default::default(),
             heeded: false,
             own: Default::default(),
+            helpers: Default::default(),
+            ruled: Vec::new(),
+            goal: Default::default(),
+            stead: Default::default(),
             quiet: Instant::now(),
             gone: false,
             lock: None,

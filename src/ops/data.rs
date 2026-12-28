@@ -267,7 +267,7 @@ fn ask(
     env: &[(&str, &str)],
     time: Duration,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(crate::discovery::tool(bin, dir));
     let mut child = system::background(cmd.envs(env.iter().copied()))
         .current_dir(dir)
         .args(args)

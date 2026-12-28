@@ -4,10 +4,16 @@
 use crate::{
     json::{Value, quote},
     model::clean,
+    subscription::codex_steps::script,
 };
 use std::time::Instant;
 
-mod agy;
+pub(crate) mod agy;
+mod does;
+mod planned;
+mod shown;
+pub use does::does;
+pub use shown::Shown;
 
 /// Nobody reads a longer list.
 pub const MAX: usize = 32;
@@ -52,31 +58,21 @@ pub(crate) struct Chores {
     rows: Vec<Chore>,
     commands: Vec<Command>,
     asked: agy::Asked,
+    planned: planned::Planned,
+    workflow: bool,
 }
-/// A line that only prepares the command after it. A name that begins with it says nothing.
-pub fn prepares(line: &str) -> bool {
-    let line = line.trim_start();
-    let alone = || !line.contains("&&") && !line.contains("; ");
-    let sets = || {
-        ["export ", "set -"]
-            .iter()
-            .any(|start| line.starts_with(start))
-    };
-    line.is_empty() || line.starts_with('#') || sets() && alone()
-}
-fn title(text: &str) -> String {
-    let after: Vec<_> = text.lines().skip_while(|line| prepares(line)).collect();
-    let text = if after.is_empty() {
-        text.to_owned()
-    } else {
-        after.join(" ")
-    };
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// A command in one line, without what only prepares it.
+pub fn title(text: &str) -> String {
+    let text = does(text).split_whitespace().collect::<Vec<_>>().join(" ");
     clean(&text).chars().take(TITLE).collect()
 }
 impl Chores {
     pub(crate) fn rows(&self) -> &[Chore] {
         &self.rows
+    }
+    /// A workflow of Claude Code runs. It comes to an end, and nobody knows that of a command.
+    pub(crate) fn workflow(&self) -> bool {
+        self.workflow
     }
     pub(crate) fn clear(&mut self) {
         *self = Self::default()
@@ -91,10 +87,12 @@ impl Chores {
         if v["type"].text() != "system" || v["subtype"].text() != "background_tasks_changed" {
             return false;
         }
-        // Agents have a list of their own.
+        // Agents have a list of their own. The one of a workflow does not name them, so it
+        // stands here as a whole.
         let command = |t: &&Value<'_>| {
             let kind = t["task_type"].text();
-            !t["ambient"].yes() && (kind == "local_bash" || kind.starts_with("monitor"))
+            let known = matches!(kind, "local_bash" | "local_workflow");
+            !t["ambient"].yes() && (known || kind.starts_with("monitor"))
         };
         let row = |t: &Value<'_>| {
             let id = t["task_id"].text();
@@ -106,8 +104,11 @@ impl Chores {
                 ends: true,
             })
         };
+        let workflow = |t: &Value<'_>| t["task_type"].text() == "local_workflow";
+        self.workflow = v["tasks"].items().iter().any(workflow);
         let tasks = v["tasks"].items().iter().filter(command);
-        let rows = tasks.filter_map(row).take(MAX).collect();
+        let mut rows: Vec<_> = tasks.filter_map(row).take(MAX).collect();
+        rows.extend(self.planned.chores());
         self.set(rows)
     }
     /// Codex tells of each command when it starts and when it has ended. What still runs
@@ -122,7 +123,7 @@ impl Chores {
                     self.commands.push(Command {
                         chore: Chore {
                             id: item["id"].text().into(),
-                            title: title(item["command"].text()),
+                            title: title(&script(item["command"].text())),
                             since: Instant::now(),
                             ends: !process.is_empty(),
                         },
@@ -191,6 +192,15 @@ mod tests {
         assert!(!chores.claude(&v));
     }
     #[test]
+    fn a_workflow_runs_in_the_background_like_a_command() {
+        let line = br#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"w1f0hc80v","run_id":"0my787tfm-050c7f0f","task_type":"local_workflow","description":"iki ajan","start_time":1798459274434}]}"#;
+        let mut chores = Chores::default();
+        assert!(chores.claude(&json::parse(line).unwrap()));
+        assert_eq!(titles(&chores), ["iki ajan"]);
+        let request = r#"{"subtype":"stop_task","task_id":"w1f0hc80v"}"#;
+        assert_eq!(chores.end("w1f0hc80v"), Some(End::Request(request.into())));
+    }
+    #[test]
     fn a_name_begins_with_the_command_and_not_with_what_prepares_it() {
         for (text, name) in [
             (
@@ -198,11 +208,22 @@ mod tests {
                 "npm test ls",
             ),
             ("export A=1", "export A=1"),
-            ("export A=1 && make\nls", "export A=1 && make ls"),
+            ("export A=1 && make\nls", "make ls"),
+            ("d=\"/var/T/x\"; npm\ttest", "npm test"),
             ("", ""),
         ] {
             assert_eq!(title(text), name)
         }
+    }
+    #[test]
+    fn a_command_of_codex_is_named_without_the_shell_that_runs_it() {
+        let mut chores = Chores::default();
+        let begun = r#"{"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"a","processId":"7","command":"/bin/zsh -lc 'd=\"/var/T/x\"; npm run dev'"}}}"#;
+        let over = r#"{"method":"turn/completed","params":{"turn":{"id":"u"}}}"#;
+        for line in [begun, over] {
+            chores.codex(&json::parse(line.as_bytes()).unwrap());
+        }
+        assert_eq!(titles(&chores), ["npm run dev"]);
     }
     #[test]
     fn a_command_of_codex_is_a_chore_after_its_turn() {

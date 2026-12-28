@@ -4,7 +4,8 @@
 use super::*;
 use crate::stream::detail::{PACE, Tail, call, input, json};
 
-const COMMAND: [&str; 5] = [
+/// The names that the known agents have for a command line.
+pub(crate) const COMMAND: [&str; 5] = [
     "command",
     "cmd",
     "CommandLine",

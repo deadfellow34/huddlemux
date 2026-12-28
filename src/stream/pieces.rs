@@ -37,10 +37,25 @@ impl Pieces {
         }
     }
 }
+/// The sign that ends a block of code which `text` leaves open. Without it the block would
+/// take in all that follows.
+pub(crate) fn open_fence(text: &str) -> Option<&str> {
+    let mut open = None::<&str>;
+    for line in text.lines().map(str::trim) {
+        let sign = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let long = sign.map_or(0, |c| line.len() - line.trim_start_matches(c).len());
+        match open {
+            None if long >= 3 => open = Some(&line[..long]),
+            Some(fence) if line.len() == long && line.starts_with(fence) => open = None,
+            _ => (),
+        }
+    }
+    open
+}
 
 #[cfg(test)]
 mod tests {
-    use super::Pieces;
+    use super::*;
 
     /// `|` stands for a split.
     fn put_together(texts: &[&str]) -> String {
@@ -70,6 +85,20 @@ mod tests {
             (&["a", "|", "", "b"], "a\n\nb"),
         ] {
             assert_eq!(put_together(texts), all, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_block_of_code_that_is_open_has_to_end() {
+        for (text, sign) in [
+            ("bir iki", None),
+            ("```rust\nfn a() {", Some("```")),
+            ("```\na\n```\nsonra", None),
+            ("````md\n```\na\n```\n", Some("````")),
+            ("~~~\n```", Some("~~~")),
+            ("a `b` ve ``c", None),
+        ] {
+            assert_eq!(open_fence(text), sign, "{text}")
         }
     }
 }

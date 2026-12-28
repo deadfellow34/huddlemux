@@ -36,6 +36,8 @@ const NAME: usize = 60;
 const CHATS: usize = 6;
 /// A question of Codex stands in its log twice, one right after the other.
 const TWICE: i64 = 2;
+/// So long a message waits until what the chat has used before is counted.
+const SOON: Duration = Duration::from_secs(2);
 /// The assistant does not work while it waits for the answer to these.
 const WAITS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
@@ -169,6 +171,32 @@ impl Ledgers {
         let partial = rollouts.as_ref().is_some_and(|scanner| scanner.truncated)
             || logs[log].activity_days.len() == super::crew::KNOWN;
         Ok(sum(&logs[log], logs, whole, partial))
+    }
+}
+/// A list that was read quickly does not know what a chat has used. This counts it when the
+/// chat goes on, so that the next answers add to the right sum.
+pub fn catch_up(chat: &mut Chat) {
+    if chat.stats.tokens.total > 0 || session_id(chat).is_none() {
+        return;
+    }
+    let log = chat.source.clone().filter(|log| log.is_file());
+    let Some(log) = log.or_else(|| log_of(chat)) else {
+        return;
+    };
+    let ledger = match chat.connection.provider() {
+        // It tells its own sum with each answer, and there the sub-agents are not in it.
+        Provider::Codex => {
+            let mut main = Log::new(&log, Provider::Codex, false);
+            let whole = main.read(&log, Instant::now() + SOON);
+            whole.map(|whole| sum(&main, &HashMap::new(), whole, false))
+        }
+        _ => Ledgers::default().read(&log, chat, SOON),
+    };
+    // A part of it would look like all of it.
+    if let Ok(ledger) = ledger
+        && ledger.whole
+    {
+        chat.stats = ledger.stats
     }
 }
 /// Adds up what is known. `main` is the log of the chat itself, which is among `logs`.
@@ -356,7 +384,7 @@ impl Log {
         let agy = self.provider == Provider::Acp(crate::connection::Profile::Antigravity);
         let kind = row["type"].text();
         let mut asked = false;
-        if !self.sub && !injected(row) {
+        if !self.sub && !injected(row) && kind != "CHECKPOINT" {
             chat::message(row, false, self.provider, |user, text, _| {
                 asked |= user && !text.trim().is_empty()
             })

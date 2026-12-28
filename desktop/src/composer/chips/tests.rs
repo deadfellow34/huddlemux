@@ -100,6 +100,11 @@ fn simple_mode_keeps_permissions_and_effort_selection_available() {
     assert!(a.mode_shown().is_some());
     assert!(count(&a) < all);
     assert!(a.effort_level().is_some());
+    // The same switch stands in the settings.
+    let _ = a.update(crate::preferences::Set::Simple(false).into());
+    assert_eq!(count(&a), all);
+    let _ = a.update(crate::preferences::Set::Simple(true).into());
+    assert!(a.prefs.simple && count(&a) < all);
     let _ = a.slash("/expert");
     assert_eq!(count(&a), all);
 }

@@ -102,6 +102,13 @@ pub(crate) fn fit(patch: &str, most: usize) -> String {
     safe(&out)
 }
 
+/// Whether a patch has all of its lines. A line of a file has a sign in front of it, so none
+/// can look like the words that say something is missing.
+pub(crate) fn whole(patch: &str) -> bool {
+    !patch
+        .lines()
+        .any(|line| counts(line) || line == CUT.trim_start())
+}
 /// The line says how many lines of a file there are.
 fn counts(line: &str) -> bool {
     line.starts_with(COUNT) || line.starts_with(LONG)

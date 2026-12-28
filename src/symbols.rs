@@ -347,10 +347,7 @@ pub fn fetch_web_doc(url: &str) -> Result<String, String> {
             clean(&String::from_utf8_lossy(&out.stderr))
         ));
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let cleaned = html_to_clean_text(&raw);
-    let body: String = cleaned.chars().take(MAX_WEB_BYTES).collect();
-    let doc = format!("Kaynak: {url}\n\n{body}");
+    let doc = web_doc(url, &String::from_utf8_lossy(&out.stdout));
     if let Some(ref p) = cache_file
         && let Some(parent) = p.parent()
     {
@@ -358,6 +355,21 @@ pub fn fetch_web_doc(url: &str) -> Result<String, String> {
         let _ = system::atomic(p, doc.as_bytes());
     }
     Ok(doc)
+}
+
+/// What of a page goes into the chat. The assistant reads there as well that it was cut.
+fn web_doc(url: &str, html: &str) -> String {
+    let cleaned = html_to_clean_text(html);
+    let body: String = cleaned.chars().take(MAX_WEB_BYTES).collect();
+    let cut = if body.len() < cleaned.len() {
+        crate::lang::pick(
+            "\n\n[Sayfa burada kesildi. Devamı bu metinde yok.]",
+            "\n\n[The page was cut here. The rest is not in this text.]",
+        )
+    } else {
+        ""
+    };
+    format!("Kaynak: {url}\n\n{body}{cut}")
 }
 
 fn fresh(file: &Path) -> bool {
@@ -477,6 +489,21 @@ fn git_quick(dir: &Path, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_that_was_cut_says_so_to_whoever_reads_it() {
+        let short = web_doc("https://a.b", "<p>kısa</p>");
+        assert_eq!(short, "Kaynak: https://a.b\n\nkısa");
+        let page = format!("<p>{}</p>", "ş".repeat(MAX_WEB_BYTES));
+        assert!(web_doc("https://a.b", &page).ends_with('ş'));
+        let long = web_doc("https://a.b", &page.replace("</p>", "son</p>"));
+        assert!(!long.contains("son"));
+        assert!(
+            long.contains("Sayfa burada kesildi"),
+            "{}",
+            &long[long.len() - 80..]
+        );
+    }
 
     #[test]
     fn finds_and_extracts_rust_symbol_without_whole_file() {

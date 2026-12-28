@@ -352,6 +352,21 @@ pub fn dirs() -> Vec<(PathBuf, &'static str)> {
     all.truncate(256);
     all
 }
+/// A program that is no assistant, such as `gh` or `docker`. A host that was started over SSH
+/// has a short PATH, without the folders of Homebrew. One that the project brings is not taken.
+pub fn tool(name: &str, project: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return name.into();
+    }
+    tool_in(dirs().into_iter().map(|(dir, _)| dir), name, project)
+}
+fn tool_in(dirs: impl Iterator<Item = PathBuf>, name: &str, project: &Path) -> PathBuf {
+    let mut files = dirs
+        .filter(|dir| !dir.starts_with(project))
+        .map(|dir| dir.join(name));
+    let found = files.find(|file| system::valid(file));
+    found.unwrap_or_else(|| name.into())
+}
 
 fn manifest(dir: &Path, name: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -372,6 +387,38 @@ fn package(p: Provider) -> Option<(&'static str, &'static str)> {
         Provider::Claude => Some(("@anthropic-ai/claude-code", "cli.js")),
         _ => None,
     }
+}
+/// The programs of a provider in the packages that npm keeps below `dir` on Windows. The
+/// `.cmd` beside them only starts one of them.
+fn npm_native(p: Provider, dir: &Path, arm: bool) -> Vec<PathBuf> {
+    let (all, scope) = match p {
+        Provider::Codex => (system::npm_codex(dir, arm), "@openai"),
+        Provider::Claude => (system::npm_claude(dir, arm), "@anthropic-ai"),
+        _ => return Vec::new(),
+    };
+    // The package that a program lies in has to be the one that its folder is called after.
+    let own = |path: &PathBuf| {
+        let mut above = path.ancestors().skip(1);
+        let root = above.find(|dir| dir.parent().is_some_and(|dir| dir.ends_with(scope)));
+        let Some(root) = root.filter(|_| path.is_file()) else {
+            return false;
+        };
+        let name = root.file_name().unwrap_or_default().to_string_lossy();
+        let real = root.canonicalize().ok().zip(path.canonicalize().ok());
+        let named = manifest(root, &format!("{scope}/{name}")).is_some()
+            || p == Provider::Codex && one_of_codex(root, &name);
+        named && real.is_some_and(|(root, exe)| exe.starts_with(root))
+    };
+    all.into_iter().filter(own).collect()
+}
+/// The packages of Codex for one processor are all called like Codex itself. Only their
+/// version and the folder in which npm puts them tell them apart.
+fn one_of_codex(root: &Path, folder: &str) -> bool {
+    let bytes = manifest(root, "@openai/codex");
+    let meta = bytes.as_deref().and_then(json::parse);
+    let version = meta.as_ref().map_or("", |meta| meta["version"].text());
+    let system = folder.strip_prefix("codex-");
+    system.is_some_and(|system| version.ends_with(&format!("-{system}")))
 }
 fn node_spec(
     p: Provider,
@@ -470,31 +517,9 @@ pub fn discover(p: Provider, cwd: &Path) -> Report {
             continue;
         }
         push(path, source);
-        #[cfg(windows)]
-        if p == Provider::Codex {
-            for path in system::npm_codex(dir, cfg!(target_arch = "aarch64")) {
-                let Some(root) = path.ancestors().nth(4) else {
-                    continue;
-                };
-                if !path.is_file() {
-                    continue;
-                }
-                let name = if root.ends_with("codex") {
-                    "@openai/codex"
-                } else if cfg!(target_arch = "aarch64") {
-                    "@openai/codex-win32-arm64"
-                } else {
-                    "@openai/codex-win32-x64"
-                };
-                if manifest(root, name).is_some()
-                    && root
-                        .canonicalize()
-                        .ok()
-                        .zip(path.canonicalize().ok())
-                        .is_some_and(|(root, exe)| exe.starts_with(root))
-                {
-                    push(path, "npm-native")
-                }
+        if cfg!(windows) {
+            for path in npm_native(p, dir, cfg!(target_arch = "aarch64")) {
+                push(path, "npm-native")
             }
         }
     }
@@ -567,7 +592,78 @@ fn cli_version_requires_a_single_huddlemux_banner() {
     assert_eq!(cli_banner("huddlemux 1\nextra"), None);
 }
 
+#[test]
+fn npm_programs_of_windows_are_found_in_their_packages() {
+    let npm = env::temp_dir().join(format!("huddlemux-npm-ş {}", std::process::id()));
+    let put = |path: &str, text: &str| {
+        let path = npm.join("node_modules").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap()
+    };
+    let found = |p| npm_native(p, &npm, false);
+    assert!(found(Provider::Claude).is_empty());
+    // As npm leaves it: the setup puts the program of the second package into the first.
+    let exe = "@anthropic-ai/claude-code/bin/claude.exe";
+    let own = r#"{"name":"@anthropic-ai/claude-code","version":"2.1.358","bin":{"claude":"bin/claude.exe"}}"#;
+    put(exe, "MZ");
+    assert!(found(Provider::Claude).is_empty(), "no package");
+    put("@anthropic-ai/claude-code/package.json", own);
+    let other = "@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-x64";
+    put(&format!("{other}/claude.exe"), "MZ");
+    let name = r#"{"name":"@anthropic-ai/claude-code-win32-x64","version":"2.1.358"}"#;
+    put(&format!("{other}/package.json"), name);
+    let all = [exe.to_owned(), format!("{other}/claude.exe")];
+    let all = all.map(|path| npm.join("node_modules").join(path));
+    assert_eq!(found(Provider::Claude), all);
+    let vendor = "vendor/x86_64-pc-windows-msvc/codex/codex.exe";
+    let codex = format!("@openai/codex/{vendor}");
+    put(&codex, "MZ");
+    let name = r#"{"name":"@openai/codex","version":"0.179.0"}"#;
+    put("@openai/codex/package.json", name);
+    // The one for this processor has the same name, and stands in a folder with another.
+    let own = "@openai/codex/node_modules/@openai/codex-win32-x64";
+    put(&format!("{own}/{vendor}"), "MZ");
+    put(&format!("{own}/package.json"), name);
+    let modules = npm.join("node_modules");
+    assert_eq!(
+        found(Provider::Codex),
+        [modules.join(&codex)],
+        "another one"
+    );
+    let name = r#"{"name":"@openai/codex","version":"0.179.0-win32-x64"}"#;
+    put(&format!("{own}/package.json"), name);
+    let all = [format!("{own}/{vendor}"), codex].map(|path| modules.join(path));
+    assert_eq!(found(Provider::Codex), all);
+    fs::remove_dir_all(npm).unwrap()
+}
+
 pub fn resolve(p: Provider, cwd: &Path) -> Result<LaunchSpec, String> {
     let report = discover(p, cwd);
     report.selected.clone().ok_or_else(|| report.message(p))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_found_outside_of_path_but_never_in_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = env::temp_dir().join(format!("hm-tool-{}", std::process::id()));
+        let [project, brew] = ["project/bin", "brew"].map(|dir| base.join(dir));
+        for dir in [&project, &brew] {
+            fs::create_dir_all(dir).unwrap();
+            let file = dir.join("gh-test");
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let find = |name| {
+            let dirs = [project.clone(), base.join("none"), brew.clone()];
+            tool_in(dirs.into_iter(), name, &base.join("project"))
+        };
+        assert_eq!(find("gh-test"), brew.join("gh-test"));
+        // The message then names the program as people know it.
+        assert_eq!(find("gh-none"), Path::new("gh-none"));
+        fs::remove_dir_all(base).unwrap();
+    }
 }

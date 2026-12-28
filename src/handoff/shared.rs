@@ -88,11 +88,12 @@ fn joined(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Nothing that somebody wrote is longer without a space.
+const LONGEST: usize = 1024;
+
 /// The beginning of a text in at most `limit` bytes. It ends between two words where it can,
 /// so that no key is cut in half.
 pub fn head(text: &str, limit: usize) -> &str {
-    /// Nothing that somebody wrote is longer without a space.
-    const LONGEST: usize = 1024;
     let end = boundary(text, limit);
     if end == text.len() {
         return text;
@@ -100,6 +101,34 @@ pub fn head(text: &str, limit: usize) -> &str {
     let word = text[..end].rfind(char::is_whitespace);
     let word = word.filter(|at| end - at <= LONGEST.min(limit / 2));
     &text[..word.unwrap_or(end)]
+}
+/// The end of a text in at most `limit` bytes. It begins between two words where it can.
+fn tail(text: &str, limit: usize) -> &str {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
+        start += 1
+    }
+    let rest = &text[start..];
+    if text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace)
+    {
+        return rest;
+    }
+    let word = rest.find(char::is_whitespace);
+    let word = word.filter(|at| *at <= LONGEST.min(limit / 2));
+    &rest[word.unwrap_or(0)..]
+}
+/// The beginning and the end of a text that has more than `most` bytes, with `gap` in the place
+/// of what is left out between them.
+pub fn ends<'a>(text: &'a str, most: usize, gap: &str) -> Cow<'a, str> {
+    if text.len() <= most {
+        return Cow::Borrowed(text);
+    }
+    let half = most.saturating_sub(gap.len()) / 2;
+    let (first, last) = (head(text, half), tail(text, half));
+    Cow::Owned(format!("{}{gap}{}", first.trim_end(), last.trim_start()))
 }
 
 #[cfg(test)]
@@ -189,5 +218,17 @@ mod tests {
         assert_eq!(head("bir", 0), "");
         // One word that fills nearly all of it is not given up for the space before it.
         assert_eq!(head(" abcdefgh", 8), " abcdefg");
+    }
+    #[test]
+    fn of_a_long_text_the_beginning_and_the_end_stay() {
+        assert_eq!(ends("bir iki üç", 12, "…"), "bir iki üç");
+        assert_eq!(ends("bir iki üç dört beş", 15, "…"), "bir…beş");
+        assert_eq!(ends("İşlemİşlem", 9, "…"), "İ…lem");
+        // A line that begins just there keeps its first word.
+        assert_eq!(
+            ends("bir iki üç dört\nbeş altı", 23, "…"),
+            "bir iki…beş altı"
+        );
+        assert_eq!(ends("bir iki", 0, "…"), "…");
     }
 }

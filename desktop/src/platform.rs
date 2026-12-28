@@ -926,6 +926,9 @@ pub fn point_at(path: &Path) -> Result<(), String> {
 #[cfg(windows)]
 fn explorer(path: &Path, order: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    if path.to_string_lossy().contains('"') {
+        return Err("Hedef açılamadı.".into());
+    }
     let mut line = std::ffi::OsString::from(format!("{order}\""));
     line.push(path);
     line.push("\"");
@@ -950,13 +953,15 @@ pub fn web_address(url: &str) -> bool {
     rest.is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric() || c == '['))
         && !url.contains(|c: char| c.is_control() || c.is_whitespace() || "\"<>\\^`{|}".contains(c))
 }
+#[cfg(windows)]
+pub fn open_target(value: std::ffi::OsString) -> Result<(), String> {
+    explorer(Path::new(&value), "")
+}
+#[cfg(not(windows))]
 pub fn open_target(value: std::ffi::OsString) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let bin = PathBuf::from("/usr/bin/open");
-    #[cfg(windows)]
-    let bin = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows yolu bulunamadı.")?)
-        .join("explorer.exe");
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let bin = PathBuf::from("/usr/bin/xdg-open");
     system::background(&mut std::process::Command::new(bin))
         .arg(value)

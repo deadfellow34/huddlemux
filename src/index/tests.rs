@@ -2,6 +2,8 @@ use super::*;
 use crate::json;
 use std::io::Write;
 mod agents;
+mod partial;
+mod silent;
 
 fn index(home: &Path) -> Index {
     Index {

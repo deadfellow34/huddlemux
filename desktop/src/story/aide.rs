@@ -97,7 +97,16 @@ impl App {
             .then(|| self.aide_room())
             .flatten()
     }
+    /// A pinned one belongs beside the chat. The page of the changes has no place for it,
+    /// so it waits there until the chat is shown again.
+    pub(crate) fn aide_rests(&self) -> bool {
+        let aides = &self.current().aides;
+        aides.open.is_some() && aides.pinned && self.git_there()
+    }
     pub(crate) fn aide_sheet(&self, c: Ink, pinned: bool) -> Option<El<'_>> {
+        if self.aide_rests() {
+            return None;
+        }
         let sheet = self.current().aides.open.as_deref()?;
         let dock = self.aide_dock();
         if dock.is_some() != pinned {

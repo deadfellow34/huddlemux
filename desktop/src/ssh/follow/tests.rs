@@ -395,6 +395,145 @@ fn a_message_goes_out_when_the_terminal_over_there_is_done() {
     assert_eq!(sent["text"], "Bir de şu");
     assert!(a.current().held.is_none());
 }
+/// After a new connection the chat is read and followed at once. Each answer is brought by a
+/// thread of its own, so the window may take the later one first.
+#[test]
+fn what_a_running_answer_has_said_is_there_once_whichever_answer_is_taken_first() {
+    let mut wrong = Vec::new();
+    for (asked, swapped) in [
+        (["read", "follow"], false),
+        (["read", "follow"], true),
+        (["follow", "read"], false),
+        (["follow", "read"], true),
+    ] {
+        let (mut a, _) = app(true);
+        let said = told("runs", &[(true, "Uzun iş"), (false, "Bakıyorum.")]);
+        // The program there tells the running answer once, and again after each read.
+        let mut fresh = true;
+        let pipe = Pipe::to(move |v| {
+            Ok(match v["op"].as_str() {
+                Some("read") if v["before"] == "" => {
+                    fresh = true;
+                    history(&[(true, "Eski"), (false, "Eski yanıt")])
+                }
+                Some("read") => page(&[], 0),
+                Some("follow") if std::mem::take(&mut fresh) => said.clone(),
+                _ => json!({}),
+            })
+        });
+        let mut answers = asked.map(|op| {
+            let answer = pipe.exchange(json!({"op":op,"before":""}));
+            let op = match op {
+                "read" => Op::Read(false),
+                _ => Op::Follow,
+            };
+            (op, answer)
+        });
+        if swapped {
+            answers.reverse()
+        }
+        let link = a.ssh.links.values_mut().next().unwrap();
+        (link.pipe, link.last_check) = (pipe, Instant::now());
+        let generation = link.generation;
+        // Both are on their way. What they bring was asked above, in this order.
+        let id = a.current().id;
+        drop(a.ssh_read(id, false));
+        let t = a.tab();
+        let turn = t.turn;
+        let s = t.ssh.as_mut().unwrap();
+        // A new connection counts from the beginning.
+        (s.seq, s.follow.waits) = (0, true);
+        let space = s.space.clone();
+        for (op, answer) in answers {
+            let answer = Ui::Result(generation, space.clone(), id, turn, op, answer);
+            let task = a.ssh_event(answer);
+            settle(&mut a, task)
+        }
+        pulse(&mut a);
+        pulse(&mut a);
+        let seen = [
+            (true, "Eski"),
+            (false, "Eski yanıt"),
+            (true, "Uzun iş"),
+            (false, "Bakıyorum."),
+        ];
+        if texts(&a) != seen {
+            wrong.push((asked, swapped, format!("{:?}", texts(&a))))
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The program there finishes an answer whose window was gone without a word.
+#[test]
+fn after_a_new_connection_an_answer_that_goes_on_there_is_followed_and_the_next_message_waits() {
+    let (mut a, host) = app(true);
+    host.asked();
+    let t = a.tab();
+    (t.turn, t.busy) = (t.turn + 1, true);
+    t.begin_attempt("Uzun iş".into(), None);
+    a.ssh_link().unwrap().pipe.close();
+    pulse(&mut a);
+    assert!(!a.current().busy);
+
+    let news = Host::default();
+    news.says(told("runs", &[(true, "Uzun iş"), (false, "Bakıyorum.")]));
+    let (peer, heard) = (news.clone(), host.clone());
+    a.ssh.abort();
+    a.ssh.form = a.ssh_link().unwrap().profile.clone();
+    let mut last = None;
+    a.ssh.candidate = Some(Pipe::to(move |v| {
+        heard.0.lock().unwrap().0.push(v.clone());
+        Ok(match v["op"].as_str() {
+            Some("read") if v["before"] == "" => {
+                // After each read the running answer is told from its beginning again.
+                peer.0.lock().unwrap().1.extend(last.take());
+                history(&[(true, "Eski"), (false, "Eski yanıt")])
+            }
+            Some("read") => page(&[], 0),
+            Some("follow") => {
+                let news = peer.0.lock().unwrap().1.pop();
+                last = news.clone().or(last.take());
+                news.unwrap_or(json!({}))
+            }
+            Some("grant") => json!({"write":true}),
+            _ => json!({"revision":1,"active":true}),
+        })
+    }));
+    let link = a.ssh_link().unwrap();
+    let (dir, generation) = (link.dir.clone(), a.ssh.generation);
+    let id = a.current().ssh.as_ref().unwrap().space.clone();
+    let id = id.rsplit('#').next().unwrap().to_owned();
+    a.ssh.hello =
+        json!({"version":"0.23.0","features":["follow"],"projects":[{"id":id,"dir":dir}]});
+    let row = json!({"key":9,"session":"terminal","provider":"claude","title":"Eski"});
+    let claude = json!([{"bin":"claude","installed":true}]);
+    let data = json!({"dir":dir,"providers":claude,"list":{"sessions":[row]}});
+    let task = a.ssh_event(Ui::Selected(generation, id, Ok(data)));
+    settle(&mut a, task);
+    let allowed = a.ssh_event(Ui::Grant(true));
+    settle(&mut a, allowed);
+    pulse(&mut a);
+    let seen = [
+        (true, "Eski"),
+        (false, "Eski yanıt"),
+        (true, "Uzun iş"),
+        (false, "Bakıyorum."),
+    ];
+    assert_eq!(texts(&a), seen);
+    assert!(a.current().runs_there() && !a.current().busy);
+    draft(&mut a, "Bir de şu");
+    assert!(a.current().held.is_some());
+    pulse(&mut a);
+    assert!(host.asked().iter().all(|v| v["op"] != "send"), "not yet");
+    news.says(told("done", &[(false, "Bitti.")]));
+    pulse(&mut a);
+    pulse(&mut a);
+    let asked = host.asked();
+    let sent: Vec<_> = asked.iter().filter(|v| v["op"] == "send").collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["text"], "Bir de şu");
+}
 #[test]
 fn writing_can_be_allowed_while_a_terminal_works_and_the_message_goes_then() {
     let (mut a, host) = working();

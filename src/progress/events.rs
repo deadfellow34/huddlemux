@@ -53,3 +53,95 @@ fn quiet_turn_lines_still_count_as_events() {
     p.thinking();
     assert_ne!(p.events, before, "ACP thought chunks");
 }
+
+/// The lines of a recorded turn whose connection broke while a call was being written.
+#[test]
+fn a_call_of_claude_that_broke_off_no_longer_counts_as_running() {
+    let mut p = Progress::new(Detail::Medium);
+    let event = |p: &mut Progress, event: &str| {
+        claude(p, &format!(r#"{{"type":"stream_event","event":{event}}}"#));
+    };
+    let call = |id: &str| {
+        format!(
+            r#"{{"type":"content_block_start","index":1,"content_block":{{"type":"tool_use","id":"{id}","name":"Bash","input":{{}}}}}}"#
+        )
+    };
+    let start = |id: &str| {
+        format!(
+            r#"{{"type":"message_start","message":{{"id":"{id}","model":"claude-haiku-5-5"}}}}"#
+        )
+    };
+    let stop = r#"{"type":"message_stop"}"#;
+    event(&mut p, &start("m1"));
+    event(&mut p, &call("yarim"));
+    assert_eq!((p.active.len(), p.tools), (1, 1));
+    event(&mut p, stop);
+    assert_eq!((p.active.len(), p.tools), (0, 0));
+    assert_eq!(p.phase, "Yanıt bekleniyor");
+    // The next try begins without an end of the one before.
+    event(&mut p, &call("yine"));
+    event(&mut p, &start("m2"));
+    assert!(p.active.is_empty());
+    // A whole call runs on after its message, until its result is there.
+    event(&mut p, &call("tam"));
+    event(&mut p, r#"{"type":"content_block_stop","index":1}"#);
+    event(&mut p, stop);
+    event(&mut p, &start("m3"));
+    assert_eq!((p.active.len(), p.tools), (1, 1));
+    claude(
+        &mut p,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tam","content":"bir"}]}}"#,
+    );
+    assert!(p.active.is_empty() && p.finished.len() == 1);
+}
+
+/// Codex tries again for as long as there is no network, which can take hours.
+#[test]
+fn a_lost_connection_of_codex_is_named_until_it_goes_on() {
+    let mut p = Progress::new(Detail::Medium);
+    let writes = r#"{"item":{"type":"agentMessage","id":"m"}}"#;
+    let lost = |again: bool| {
+        format!(
+            r#"{{"error":{{"message":"Reconnecting... waiting for network"}},"willRetry":{again}}}"#
+        )
+    };
+    codex(&mut p, "item/started", writes);
+    assert!(codex(&mut p, "error", &lost(true)));
+    assert_eq!(p.phase, RECONNECTS);
+    codex(&mut p, "item/started", writes);
+    assert_eq!(p.phase, "Yanıt yazılıyor");
+    // The end of the turn says why it failed for good.
+    codex(&mut p, "error", &lost(false));
+    assert_eq!(p.phase, "Yanıt yazılıyor");
+}
+
+/// Its tool `sleep` may take hours without a line, which is no silence to give up on.
+#[test]
+fn codex_that_sleeps_on_purpose_waits_and_is_not_given_up() {
+    let mut p = Progress::new(Detail::Medium);
+    let sleep = r#"{"item":{"type":"sleep","id":"s","durationMs":7200000}}"#;
+    codex(&mut p, "item/started", sleep);
+    assert_eq!((p.phase.as_str(), p.active.len()), ("Bekliyor", 1));
+    codex(&mut p, "item/completed", sleep);
+    assert_eq!((p.phase.as_str(), p.active.len()), ("Yanıt bekleniyor", 0));
+}
+
+/// Claude Code tries again up to ten times, which takes minutes. Nothing else comes meanwhile.
+#[test]
+fn claude_says_why_it_waits_until_the_answer_begins() {
+    let mut p = Progress::new(Detail::Medium);
+    for (status, says) in [
+        ("529", "Claude sunucusu yanıt veremiyor, yeniden deneniyor"),
+        ("null", "Claude bağlantısı koptu, yeniden deneniyor"),
+        ("401", "Claude oturumu doğrulanamadı, yeniden deneniyor"),
+    ] {
+        let line = format!(
+            r#"{{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":563,"error_status":{status}}}"#
+        );
+        assert!(claude(&mut p, &line));
+        assert_eq!(p.phase, says);
+        let begins = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#;
+        claude(&mut p, begins);
+        assert_eq!(p.phase, "Yanıt yazılıyor");
+    }
+}

@@ -139,9 +139,15 @@ impl App {
                 "info",
                 "Bir proje ya da projesiz sohbet seç, yazdıkların kalır".into(),
             )
+        } else if self.panel_tells("chat") && !self.picks_place() {
+            ("", String::new())
         } else {
             self.place_words()
         }
+    }
+    /// The open panel shows this part, so the line does not repeat it.
+    pub(super) fn panel_tells(&self, part: &str) -> bool {
+        self.panel_shows(crate::panel::Tab::Details) && !self.detail_folded(part)
     }
     pub(super) fn foot(&self, c: Ink) -> El<'_> {
         let t = self.current();
@@ -188,7 +194,6 @@ impl App {
             None
         };
         let aside = self.drafts_aside(c);
-        let heat = self.cache_heat(c);
         let rule_pill = self.has_suggested_rule().then(|| {
             let btn = button(
                 row![glyph("plus", c.mint, 11.), small("Kurala ekle", c.mint)]
@@ -208,7 +213,7 @@ impl App {
             )
         });
         container(
-            row![left, rule_pill, heat, aside, right]
+            row![left, rule_pill, aside, right]
                 .spacing(12)
                 .align_y(Center),
         )
@@ -217,45 +222,6 @@ impl App {
         .center_y(FOOT_H)
         .clip(true)
         .into()
-    }
-    /// #1 Prompt Cache Heat Timer: shows warm 5-minute prompt-cache countdown (0 extra tokens).
-    fn cache_heat(&self, c: Ink) -> Option<El<'_>> {
-        let t = self.current();
-        if t.busy || t.docs.is_empty() || self.chat_width() < NARROW {
-            return None;
-        }
-        let last_at = t.docs.iter().rev().find_map(|d| {
-            d.attempt
-                .as_ref()
-                .and_then(|a| a.ended)
-                .or_else(|| (!d.user).then_some(d.at).flatten())
-        })?;
-        let elapsed = huddlemux_core::time::now().saturating_sub(last_at);
-        if !(0..300).contains(&elapsed) {
-            return None;
-        }
-        let left = (300 - elapsed) as u64;
-        let urgent = left < 60;
-        let tone = if urgent { c.gold } else { c.mint };
-        let label = if left >= 60 {
-            format!(
-                "{} ≈ {}{}",
-                crate::lang::say("Önbellek"),
-                left.div_ceil(60),
-                crate::lang::say("dk")
-            )
-        } else {
-            format!(
-                "{} ≈ {left}{}",
-                crate::lang::say("Önbellek"),
-                crate::lang::say("sn")
-            )
-        };
-        let hint = "Tahmini 5 dakikalık önbellek süresi. Gerçek süre ve tasarruf sağlayıcıya göre değişir.";
-        let dot = container(space().width(6).height(6))
-            .style(move |_| surface(tone, Color::TRANSPARENT, 3.));
-        let pill = row![dot, small(label, tone)].spacing(5).align_y(Center);
-        Some(tip(pill, hint, tooltip::Position::Top))
     }
     /// Nothing is on its way to the assistant that the line has to tell first.
     fn followups_still(&self) -> bool {
@@ -278,16 +244,17 @@ impl App {
         let face = tip(focusable(face.into(), msg), hint, tooltip::Position::Top);
         bleed(face, 7.)
     }
-    fn quotas(&self, c: Ink) -> Option<El<'_>> {
+    pub(super) fn quotas(&self, c: Ink) -> Option<El<'_>> {
         let width = self.chat_width();
         let bars = self.prefs.gauges == 0 && width >= BARS;
         let count = if width >= PAIR { 2 } else { 1 };
-        let detailed = self.panel_shows(crate::panel::Tab::Details) && !self.detail_folded("quota");
+        if self.panel_tells("quota") {
+            return None;
+        }
         let mut rights: Vec<_> = self
             .rights()
             .into_iter()
             .filter_map(|r| r.used.map(|used| (100. - used, r)))
-            .filter(|(left, _)| !detailed || *left <= 20.)
             .take(2)
             .collect();
         // One place goes to the quota that runs out first.

@@ -13,7 +13,9 @@ use crate::{
 };
 use huddlemux_core::{
     checkpoint::Checkpoint,
+    connection::Connection,
     mcp_manage,
+    model::Provider,
     profile::{DecisionLog, ProjectProfile},
     sysinfo::HostHealth,
     time,
@@ -169,11 +171,7 @@ impl App {
             Act::CpRestore(id) => {
                 let t = self.current();
                 let works = match &t.ssh {
-                    // Every chat of that project works on the same files.
-                    Some(far) => self.tabs.iter().any(|t| {
-                        let there = t.ssh.as_ref().is_some_and(|s| s.space == far.space);
-                        there && (t.busy || t.helpers() > 0)
-                    }),
+                    Some(_) => self.far_at_work(),
                     // A checkpoint is of the whole repository, whatever folder is open.
                     None => {
                         let dir = &t.chat.cwd;
@@ -233,7 +231,7 @@ impl App {
                 return self.checkpoint_hook();
             }
             Act::CpSilentLoaded(_, Err(e)) => {
-                if self.extra.suite.checkpoint_failed != e {
+                if !e.is_empty() && self.extra.suite.checkpoint_failed != e {
                     self.extra.suite.checkpoint_failed = e.clone();
                     let title = "Otomatik anlık görüntü alınamadı.";
                     return self.toast(Toast::error(format!("{title} {e}")));
@@ -306,7 +304,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("undo", c.fg, 18.),
-                title: "Dosya anlık görüntüleri (Checkpoint)".into(),
+                title: super::DialogKind::Checkpoints.title().into(),
                 body: column![
                     small(
                         "Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).",
@@ -433,7 +431,10 @@ impl App {
                     return self.toast(Toast::error("Doğrulama çalışıyor…"));
                 }
                 if !p.assistant.is_empty() {
-                    match huddlemux_core::connection::Connection::slash("/sub", &p.assistant) {
+                    // Its subscription, or the program itself for one that has none, like agy.
+                    let to =
+                        Provider::parse(&p.assistant).and_then(|p| Connection::resolve(p, None));
+                    match to {
                         Ok(to) if to.provider() != self.current().chat.connection.provider() => {
                             return Task::batch([
                                 self.switch_provider(to),
@@ -447,6 +448,8 @@ impl App {
                     }
                 }
                 let mut tasks = Vec::new();
+                let asked = [&p.held_mode, &p.mode].into_iter().find(|m| !m.is_empty());
+                let asked = asked.cloned().unwrap_or_default();
                 if !p.model.is_empty() {
                     tasks.push(self.update(Msg::Pick("model".into(), p.model)));
                 }
@@ -461,7 +464,8 @@ impl App {
                     let _ = self.verify_act(Act::VerifyCmd(p.verify));
                     let _ = self.verify_act(Act::VerifyRetries(p.verify_retries));
                 }
-                tasks.push(self.toast(Toast::new("Proje profili bu sohbete uygulandı.")));
+                let told = self.profile_applied(&asked);
+                tasks.push(self.toast(told));
                 Task::batch(tasks)
             }
             Act::ProfileRules(approve) => {
@@ -507,6 +511,26 @@ impl App {
         }
     }
 
+    /// A file never gives the mode that asks for nothing any more, and not every assistant has
+    /// every mode. Then the profile was applied without the mode that it `asked` for.
+    fn profile_applied(&self, asked: &str) -> Toast {
+        use huddlemux_core::mode::{Mode, offered};
+        let t = self.current();
+        if asked.is_empty() || t.rights.mode.name() == asked {
+            return Toast::new("Proje profili bu sohbete uygulandı.");
+        }
+        let mode = Mode::picked(asked);
+        let name = mode.map_or(asked.into(), |mode| crate::lang::say(mode.label()));
+        let here = |mode| t.governed() && offered(t.chat.connection).contains(&mode);
+        Toast::error(if mode.is_some_and(here) {
+            format!(
+                "Proje profili uygulandı, ama “{name}” izni açılmadı. Bunu bir dosya açamaz, mesaj kutusundaki izin menüsünden kendin seç."
+            )
+        } else {
+            format!("Proje profili uygulandı, ama “{name}” izni bu sohbette yok.")
+        })
+    }
+
     pub(super) fn profile_card(&self, c: Ink) -> El<'_> {
         let trusted = self.trusts_profile(&self.profile_key());
         let prof = self.extra.suite.profiles.get(&self.profile_key());
@@ -516,7 +540,11 @@ impl App {
                 small(format!("Asistan: {}", if p.assistant.is_empty() { "—" } else { &p.assistant }), c.fg),
                 small(format!("Model: {}", if p.model.is_empty() { "—" } else { &p.model }), c.fg),
                 small(format!("Çaba: {}", if p.effort.is_empty() { "—" } else { &p.effort }), c.fg),
-                small(format!("İzin modu: {}", if p.mode.is_empty() { "—" } else { &p.mode }), c.fg),
+                if p.held_mode.is_empty() {
+                    small(format!("İzin modu: {}", if p.mode.is_empty() { "—" } else { &p.mode }), c.fg)
+                } else {
+                    small(format!("İzin modu: {} · Dosyadan alınmaz", p.held_mode), c.gold)
+                },
                 small(format!("Doğrulama komutu: {}", if p.verify.is_empty() { "—" } else { &p.verify }), c.fg),
                 small(
                     format!(
@@ -572,7 +600,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("settings", c.fg, 18.),
-                title: "Proje profili (huddlemux.toml)".into(),
+                title: super::DialogKind::Profile.title().into(),
                 body: column![body],
                 bar: row![
                     super::back_to_hub(),
@@ -773,7 +801,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("tools", c.fg, 18.),
-                title: "MCP & Beceri yöneticisi".into(),
+                title: super::DialogKind::Mcp.title().into(),
                 body: column![
                     small(
                         "Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).",
@@ -869,16 +897,22 @@ impl App {
     pub(super) fn hook_act(&mut self, act: Act) -> Task<Msg> {
         let h = &mut self.extra.suite.hook;
         match act {
-            Act::HookEnabled(v) => h.enabled = v,
+            Act::HookEnabled(v) => {
+                h.enabled = v;
+                return self.keep_hook_switches();
+            }
             Act::HookKind(k) => h.kind = k,
             Act::HookUrl(s) => h.url = s,
             Act::HookToken(s) => h.bot_token = s,
             Act::HookChatId(s) => h.chat_id = s,
-            Act::HookTrigger(which, v) => match which {
-                0 => h.on_done = v,
-                1 => h.on_error = v,
-                _ => h.on_approval = v,
-            },
+            Act::HookTrigger(which, v) => {
+                match which {
+                    0 => h.on_done = v,
+                    1 => h.on_error = v,
+                    _ => h.on_approval = v,
+                }
+                return self.keep_hook_switches();
+            }
             Act::HookSave => match self.extra.suite.hook.save() {
                 Ok(()) => return self.toast(Toast::new("Dış bildirim ayarları kaydedildi.")),
                 Err(e) => return self.toast(Toast::error(e)),
@@ -905,6 +939,17 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// They work at once, so they also have to be there after the next start.
+    fn keep_hook_switches(&mut self) -> Task<Msg> {
+        if !crate::platform::keeps() {
+            return Task::none();
+        }
+        match self.extra.suite.hook.save_switches() {
+            Ok(()) => Task::none(),
+            Err(why) => self.toast(Toast::error(why)),
+        }
     }
 
     pub(super) fn webhook_card(&self, c: Ink) -> El<'_> {
@@ -963,7 +1008,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("bell", c.fg, 18.),
-                title: "Telegram / Discord / Webhook bildirimleri".into(),
+                title: super::DialogKind::Webhook.title().into(),
                 body: column![
                     row![
                         small("Dış bildirimleri aç", c.fg),
@@ -1122,7 +1167,7 @@ impl App {
         self.dialog(
             Dialog {
                 sign: glyph("list", c.fg, 18.),
-                title: "Proje karar defteri".into(),
+                title: super::DialogKind::Decisions.title().into(),
                 body: column![
                     small(
                         "Projedeki mimari kararları saklar; yanıtlardaki “Karar:” satırlarını otomatik çıkarabilir (yerel ve SSH).",

@@ -259,6 +259,7 @@ impl App {
     }
     fn carry_out(&mut self, i: usize, plan: &str) -> Task<Msg> {
         let old = self.current();
+        let far = old.ssh.as_ref().map(|s| s.space.clone());
         let (dir, model) = (old.chat.cwd.clone(), old.chat.model.clone());
         let mut chat = match Chat::at(old.chat.connection, dir, model) {
             Ok(chat) => chat,
@@ -274,7 +275,18 @@ impl App {
         if let Some(a) = self.tab().docs[i].attempt.as_mut() {
             a.carried = true
         }
-        let shown = self.new_tab(chat, name.clone());
+        let shown = match far {
+            // On the computer that the plan is for.
+            Some(space) => {
+                let id = self.far_chat(&space, chat.connection);
+                let shown = self.update(Msg::Focus(id));
+                let t = self.tab();
+                (t.chat.model, t.chat.effort) = (chat.model, chat.effort);
+                t.title.clone_from(&name);
+                shown
+            }
+            None => self.new_tab(chat, name.clone()),
+        };
         let t = self.tab();
         t.named = true;
         t.rights.mode = mode;

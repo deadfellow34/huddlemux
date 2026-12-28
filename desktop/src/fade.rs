@@ -426,7 +426,7 @@ fn tab_and_shift_tab_reveal_tool_actions_without_moving_the_toolbar() {
     let mut window = Window::of(size);
     let first = |w: &mut Window, a: &App| w.spot(a, "Gelen kutusu").unwrap().y;
     let start = first(&mut window, &app);
-    let toolbar = window.spot(&app, "Tümü").unwrap();
+    let toolbar = window.spot(&app, "Düzenle").unwrap();
     let step = |w: &mut Window, app: &mut App, back| {
         let task = app.update(Msg::NextFocus(back));
         w.carry(app, task);
@@ -436,12 +436,12 @@ fn tab_and_shift_tab_reveal_tool_actions_without_moving_the_toolbar() {
     }
     let down = first(&mut window, &app);
     assert!(down < start - 50.);
-    assert_eq!(window.spot(&app, "Tümü"), Some(toolbar));
+    assert_eq!(window.spot(&app, "Düzenle"), Some(toolbar));
     for _ in 0..14 {
         step(&mut window, &mut app, true);
     }
     assert!(first(&mut window, &app) > down + 50.);
-    assert_eq!(window.spot(&app, "Tümü"), Some(toolbar));
+    assert_eq!(window.spot(&app, "Düzenle"), Some(toolbar));
     assert_eq!(app.current().draft.text(), "/ti");
 }
 

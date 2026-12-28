@@ -40,6 +40,7 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         // answer a new card for the same tab and turn.
         serial: old.serial,
         previous_agents,
+        effort_known: old.effort_known,
         uncertain: old.uncertain,
         unsure: !old.delivery.tracked()
             && old.delivery.claimed.is_none()

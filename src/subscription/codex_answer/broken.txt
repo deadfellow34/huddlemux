@@ -1,0 +1,18 @@
+{"id":5,"result":{"turn":{"id":"t2","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"d","turn":{"id":"t2","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","text":"","phase":"final_answer"},"threadId":"d","turnId":"t2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"Merhab"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"a, bu "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"yanıt "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m1","delta":"ik"}}
+{"method":"error","params":{"error":{"message":"Reconnecting... 1/2","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}},"additionalDetails":"stream disconnected before completion: stream closed before response.completed"},"willRetry":true,"threadId":"d","turnId":"t2"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m2","text":"","phase":"final_answer"},"threadId":"d","turnId":"t2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"Merhab"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"a, bu "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"yanıt "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"iki ke"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"z yazı"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"lmamal"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"d","turnId":"t2","itemId":"m2","delta":"ı."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"Merhaba, bu yanıt iki kez yazılmamalı.","phase":"final_answer"},"threadId":"d","turnId":"t2","contentTokenCount":null}}
+{"method":"turn/completed","params":{"threadId":"d","turn":{"id":"t2","items":[],"status":"completed","error":null}}}

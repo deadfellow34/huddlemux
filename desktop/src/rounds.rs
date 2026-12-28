@@ -11,6 +11,7 @@ use crate::{
     tasks::handed,
     theme::Ink,
     toast::Toast,
+    turn::Phase,
     view::{El, glyph, short_name, small},
     worker::{Command, Message},
 };
@@ -32,6 +33,7 @@ mod tests;
 
 pub(crate) const TITLE: &str = "Kendi kendine sürdür…";
 const FIELD: &str = "rounds-command";
+const BROKE_OFF: &str = "Yanıt yarıda kaldı, durdu.";
 /// So many rounds can be asked for.
 const MOST: u8 = 20;
 
@@ -55,7 +57,7 @@ enum Stage {
     Begins,
     Looks(usize),
     Reads,
-    /// Its message waits until the other computer has told what it was asked for.
+    /// Its message waits until the chat can take one.
     Sends,
 }
 #[derive(Clone, Debug)]
@@ -170,14 +172,15 @@ impl App {
                 self.serial += 1;
                 let serial = self.serial;
                 let t = self.tab();
-                let runs = t.busy || t.runs_there();
+                let works = t.busy || t.helpers() > 0;
+                let runs = works || t.runs_there();
                 t.rounds = Some(Rounds {
                     kind: f.kind,
                     command: f.command.trim().to_owned(),
                     most: f.most,
                     round: 0,
                     stage: Stage::Waits,
-                    turn: t.turn - u64::from(t.busy).min(t.turn),
+                    turn: t.turn - u64::from(works).min(t.turn),
                     seal: None,
                     next: String::new(),
                     serial,
@@ -321,8 +324,14 @@ impl App {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return Task::none();
         };
-        if self.tabs[i].ssh.as_ref().is_some_and(|s| s.asks()) {
+        let t = &self.tabs[i];
+        // Somebody has written meanwhile, or the assistant goes on by itself.
+        if t.occupied() || t.ssh.as_ref().is_some_and(|s| s.asks()) {
             return Task::none();
+        }
+        let since = t.rounds.as_ref().map_or(t.turn, |r| r.turn);
+        if t.turn > since && !t.answered_well() {
+            return self.round_ends(id, Some(BROKE_OFF.into()));
         }
         let open = std::mem::replace(&mut self.active, i);
         self.behind = i != open;
@@ -385,10 +394,10 @@ impl App {
             let Some(r) = &t.rounds else { continue };
             match r.stage {
                 Stage::Waits if t.answer_over(r.turn) => {
-                    if !t.followups.ready {
-                        let words = "Yanıt yarıda kaldı, durdu.".to_owned();
-                        tasks.push(self.round_ends(id, Some(words)))
-                    } else if t.followups.queue.rows().is_empty() {
+                    if !t.answered_well() {
+                        tasks.push(self.round_ends(id, Some(BROKE_OFF.into())))
+                    } else if t.followups.queue.rows().is_empty() && t.helpers() == 0 {
+                        // What its sub-agents still work on is not done yet.
                         tasks.push(self.round_looks(id))
                     }
                 }
@@ -495,5 +504,11 @@ impl Tab {
     /// The answer after this turn has come to its end, whatever that was.
     fn answer_over(&self, turn: u64) -> bool {
         self.turn > turn && !self.busy && !self.runs_there() && !self.waiting() && !self.loading
+    }
+    /// The last answer did not break off. The queue takes its own mark away at once, and
+    /// sub-agents may still work long after that.
+    fn answered_well(&self) -> bool {
+        let last = self.docs.iter().rev().find_map(|d| d.attempt.as_ref());
+        self.followups.ready || last.is_some_and(|a| a.status == Phase::Complete)
     }
 }

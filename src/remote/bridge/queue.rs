@@ -9,11 +9,19 @@ use crate::{
     queue::Queue,
     system,
 };
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 const IO: &str = "Uzak mesaj sırası kaydedilemedi. Geçmişi yeniden aç.";
 const CONFLICT: &str = "Uzak sıra değişti. Yeniden bağlanıp mesajları denetle.";
 const MAX: usize = 400 * 1024;
 const RECENT: usize = 16;
+/// Far longer than a change takes. Whoever holds the queue for longer hangs.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Receipts {
@@ -164,6 +172,20 @@ pub(super) fn awaits(ticket: &Path) -> bool {
     }
 }
 
+/// Another connection reads or changes the same queue for a moment. That is no conflict: only
+/// the version tells whether anything has changed.
+fn own_turn(lock: &Path) -> Result<system::Lock, String> {
+    let start = Instant::now();
+    loop {
+        match system::lock(lock, false) {
+            Err(e) if e == system::HELD && start.elapsed() < PATIENCE => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            other => return other.map_err(|_| CONFLICT.into()),
+        }
+    }
+}
+
 pub(super) fn transact(
     root: &Root,
     chat: &Chat,
@@ -192,7 +214,7 @@ pub(super) fn transact(
     if path.is_symlink() || lock.is_symlink() {
         return Err(IO.into());
     }
-    let _guard = system::lock(&lock, false).map_err(|_| CONFLICT)?;
+    let _guard = own_turn(&lock)?;
     let mut q = Queue::default();
     let mut version = String::new();
     match fs::File::open(&path) {
@@ -317,8 +339,8 @@ pub(super) fn transact(
                 } else {
                     0
                 };
-                q.set_expected(key, files, revision)?;
-                q.pause()
+                // Only a window sends what waits here, and never while it edits.
+                q.set_expected(key, files, revision)?
             }
             "remove" => {
                 q.remove(key);

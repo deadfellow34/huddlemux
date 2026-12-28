@@ -13,6 +13,19 @@ fn delta(steps: &mut Steps, id: &str, text: &str) {
 }
 
 #[test]
+fn a_known_command_is_named_although_a_shell_runs_it() {
+    for (command, detail) in [
+        ("/bin/zsh -lc 'cargo test'", "cargo test"),
+        ("/bin/zsh -lc 'cargo test PRIVATE'", ""),
+    ] {
+        let json = format!(
+            r#"{{"type":"commandExecution","id":"c","command":{}}}"#,
+            quote(command)
+        );
+        assert_eq!(once(false, &json).detail, detail, "{command}");
+    }
+}
+#[test]
 fn a_command_shows_what_ran_and_what_it_printed() {
     let mut steps = Steps::new(Path::new("/proje"));
     let started = item(

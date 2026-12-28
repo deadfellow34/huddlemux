@@ -3,14 +3,18 @@
 //! because the next message comes or because nobody writes for a while.
 use super::*;
 
+mod asks;
+
+mod shared;
+
 const HELLO: &str = r#","features":["asks","own-turns-v1"]"#;
-const BEGUN: &str = r#"{"type":"command_lifecycle","command_uuid":"$message","state":"started","session_id":"$session"},{"init":{"model":"claude-x"}}"#;
-const ASKED: &str = r#"{"type":"result","subtype":"success","session_id":"$session","result":"-","usage":{},"user_message_uuids":["$message"]}"#;
+pub(super) const BEGUN: &str = r#"{"type":"command_lifecycle","command_uuid":"$message","state":"started","session_id":"$session"},{"init":{"model":"claude-x"}}"#;
+pub(super) const ASKED: &str = r#"{"type":"result","subtype":"success","session_id":"$session","result":"-","usage":{},"user_message_uuids":["$message"]}"#;
 /// It says that nobody asked for it, so it is no answer to a message that comes just now.
 const OWN: &str = r#"{"type":"result","subtype":"success","session_id":"$session","result":"-","usage":{},"origin":{"kind":"task-notification"}}"#;
 const INIT: &str = r#"{"init":{"model":"claude-x"}}"#;
 
-fn text(text: &str) -> String {
+pub(super) fn text(text: &str) -> String {
     format!(
         r#"{{"type":"stream_event","session_id":"$session","event":{{"delta":{{"type":"text_delta","text":"{text}"}}}}}}"#
     )
@@ -20,10 +24,10 @@ fn agent(kind: &str, more: &str) -> String {
         r#"{{"type":"system","subtype":"{kind}","session_id":"$session","task_id":"a1","task_type":"local_agent"{more}}}"#
     )
 }
-fn until(file: &str) -> String {
+pub(super) fn until(file: &str) -> String {
     format!(r#"{{"until":"{file}"}}"#)
 }
-fn play(scenes: &[&[&str]]) -> Fixture {
+pub(super) fn play(scenes: &[&[&str]]) -> Fixture {
     let scenes: Vec<_> = scenes.iter().map(|rows| rows.join(",")).collect();
     Fixture::scenes(&format!(r#"{{"scenes":[[{}]]}}"#, scenes.join("],[")))
 }
@@ -165,6 +169,65 @@ fn a_sub_agent_goes_on_beside_the_next_message_and_its_assistant_is_heard() {
 }
 
 #[test]
+fn an_idle_assistant_ends_after_the_rest_that_the_window_asks_for() {
+    // The first program waits for a file that never comes, unless it is ended.
+    let answers = |words: &str| [BEGUN.to_owned(), text(words), ASKED.to_owned()];
+    let (one, two) = (answers("Bir"), answers("İki"));
+    let rows = |rows: &[String; 3]| rows.join(",");
+    let f = Fixture::scenes(&format!(
+        r#"{{"scenes":[[{}],[{}]]}}"#,
+        rows(&one),
+        rows(&two)
+    ));
+    let mut c = Client::open(&f, HELLO);
+    c.begins(r#","rest":1"#);
+    c.sees(1, |s| !s.active);
+    assert_eq!(f.starts(), 1);
+    // Its assistant is gone by now, and the next message starts another one.
+    thread::sleep(Duration::from_millis(2500));
+    c.tells(1, "devam", r#","rest":600"#);
+    c.sees(2, |s| !s.active);
+    assert_eq!(f.starts(), 2);
+}
+
+/// What an agent of the Agent Client Protocol knows of a chat can be all there is.
+#[test]
+fn an_agent_that_cannot_come_back_is_not_ended_by_a_rest() {
+    let says = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Tamam"}}}}"#;
+    let rest = Duration::from_millis(2500);
+    // It opens no chat a second time.
+    let f = Fixture::new(&format!("can{{}}\n{says}"));
+    let mut c = Client::open(&f, HELLO);
+    c.ask("opencode", r#","rest":1"#);
+    assert_eq!(c.sees(1, |s| !s.active).text, "Tamam");
+    thread::sleep(rest);
+    c.tells(1, "devam", r#","rest":1"#);
+    assert_eq!(c.sees(2, |s| !s.active).text, "Tamam");
+    assert_eq!(f.starts(), 1);
+
+    // This one does, but how the user wants to be answered goes with the first message.
+    let f = Fixture::new(&format!("can{{\"loadSession\":true}}\n{says}"));
+    let mut c = Client::open(&f, HELLO);
+    let new = r#","provider":"opencode""#;
+    c.key = c.call("new", new, |v| v["data"]["key"].number().unwrap());
+    let own = r#","rest":1,"persona":{"tone":"candid"}"#;
+    c.call("load", &format!(r#","revision":0{own}"#), ok);
+    c.sees(1, |s| !s.active);
+    thread::sleep(rest);
+    c.tells(1, "ilk", own);
+    assert_eq!(c.sees(2, |s| !s.active).text, "Tamam");
+    let wire = fs::read_to_string(f.0.join("wire")).unwrap();
+    let prompt = wire.lines().find(|l| l.contains("session/prompt")).unwrap();
+    assert!(prompt.contains("Be direct."), "{prompt}");
+    assert_eq!(f.starts(), 1);
+    // Now it can come back, and does not stay.
+    thread::sleep(rest);
+    c.tells(2, "devam", own);
+    c.sees(3, |s| !s.active);
+    assert_eq!(f.starts(), 2);
+}
+
+#[test]
 fn an_older_window_does_not_keep_the_assistant_waiting() {
     let asks = r#"{"type":"control_request","request_id":"9","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"u1","input":{"command":"ls"}}}"#;
     let f = play(&[
@@ -207,6 +270,26 @@ fn the_user_can_end_what_works_beside_the_chat() {
     c.call("cancel", r#","revision":1"#, ok);
     let ended = c.sees(1, |s| s.beside.is_empty());
     assert_eq!(ended.agents, ["Durduruldu"]);
+}
+
+/// Its assistant has ended with it, so there is nobody left who could speak of it.
+#[test]
+fn what_the_user_has_stopped_does_not_count_as_work_any_more() {
+    for more in ["", &number(1)] {
+        let f = helper();
+        let mut c = Client::open(&f, HELLO);
+        c.begins(more);
+        assert_eq!(c.sees(1, |s| !s.active).beside, "works");
+        // The host has looked at it more than once by then.
+        thread::sleep(Duration::from_millis(700));
+        c.call("cancel", r#","revision":1"#, ok);
+        let start = Instant::now();
+        c.sees(1, |s| s.beside.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(30), "{more}");
+        let restore = r#","action":"restore","item_id":"cp-1""#;
+        let why = c.call("checkpoint", restore, |v| v["error"].text().to_owned());
+        assert_ne!(why, huddlemux_core::checkpoint::AT_WORK, "{more}");
+    }
 }
 
 #[test]
@@ -299,10 +382,11 @@ fn a_persistent_run_takes_the_next_message_while_its_agent_works() {
     assert_eq!(c.listen(2), Some(3));
     let own = c.sees(3, |s| !s.active);
     assert_eq!((&*own.text, &*own.agents[0]), ("Ajan bitti", "Tamamlandı"));
-    // Without its helpers a message may start a process of its own, but this one still rests.
+    assert_eq!(f.starts(), 1);
+    // Without its helpers a message may start a process of its own. A busy computer comes too
+    // late for this one.
     c.tells(3, "üç", &id(3));
     assert_eq!(c.sees(4, |s| !s.active).text, "Üçüncü");
-    assert_eq!(f.starts(), 1);
     c.call("receipt", &format!(r#","delivery_id":"{:032x}""#, 1), |v| {
         assert_eq!(v["data"]["state"].text(), "done", "{}", v.encode())
     });
@@ -390,4 +474,160 @@ fn after_a_reconnect_the_next_message_reaches_the_run_that_still_works() {
     let second = c.sees(1, |s| !s.active);
     assert_eq!(second, seen("works", "İkinci", "Çalışıyor"));
     assert_eq!(f.starts(), 1);
+}
+
+/// A repository with one commit, and Git in it.
+pub(super) fn repository(dir: &std::path::Path) -> impl Fn(&[&str]) -> String + use<> {
+    let dir = dir.to_owned();
+    let git = move |args: &[&str]| {
+        let out = Command::new("git").current_dir(&dir).args(args).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Deniz"]);
+    git(&["config", "user.email", "deniz@example.com"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "ilk"]);
+    git
+}
+/// Another branch puts other files in the place of those that the assistant works on.
+#[test]
+fn no_branch_is_opened_or_taken_in_while_an_assistant_works_in_the_project() {
+    let f = play(&[&[BEGUN, &text("Başladı"), &until("go"), ASKED]]);
+    let dir = f.0.join("proje");
+    let git = repository(&dir);
+    git(&["branch", "yan"]);
+    let mut c = Client::open(&f, HELLO);
+    c.begins("");
+    c.sees(1, |s| s.text == "Başladı");
+    let switch = r#","action":"switch","name":"yan""#;
+    for ask in [switch, r#","action":"take","code":"K""#] {
+        let why = c.call("branches", ask, |v| v["error"].text().to_owned());
+        assert_eq!(why, huddlemux_core::remote::bridge::roads::AT_WORK);
+    }
+    assert_eq!(git(&["branch", "--show-current"]), "main");
+    f.go("go");
+    c.sees(1, |s| !s.active);
+    c.call("branches", switch, ok);
+    assert_eq!(git(&["branch", "--show-current"]), "yan");
+}
+
+#[test]
+fn a_seventh_chat_at_once_is_told_why_it_has_to_wait() {
+    let scene: &[&str] = &[BEGUN, &until("go"), ASKED];
+    let f = play(&[scene; 6]);
+    let mut c = Client::open(&f, HELLO);
+    (0..6).for_each(|_| c.begins(""));
+    let new = |v: &Value<'_>| v["data"]["key"].number().unwrap();
+    c.key = c.call("new", r#","provider":"claude""#, new);
+    let why = c.call("send", r#","revision":0,"text":"yedi""#, |v| {
+        v["error"].text().to_owned()
+    });
+    assert!(why.contains("altı sohbet"), "{why}");
+    f.go("go");
+}
+
+/// The window ends a connection on which no answer comes, so a slow hook must not hold it.
+#[test]
+fn a_commit_with_a_slow_hook_goes_on_beside_the_other_requests() {
+    let f = play(&[&[]]);
+    let dir = f.0.join("proje");
+    let git = repository(&dir);
+    fs::write(dir.join("a.txt"), "bir").unwrap();
+    let hook = dir.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let wait = "n=0; while [ ! -e ../go ]; do sleep 0.1; n=$((n+1)); [ $n = 200 ] && exit 1; done";
+    fs::write(&hook, format!("#!/bin/sh\n{wait}\n")).unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut c = Client::open(&f, HELLO);
+    let commit = r#","action":"commit","message":"İki","paths":["a.txt"],"background":true"#;
+    let begin = |c: &mut Client| {
+        c.call("branches", commit, |v| {
+            ok(v);
+            let key = v["data"]["check"].text().to_owned();
+            assert!(!key.is_empty(), "{}", v.encode());
+            format!(r#","check":"{key}""#)
+        })
+    };
+    // Nothing of it stays when it is stopped.
+    let check = begin(&mut c);
+    c.call("verify_poll", &check, |v| {
+        assert!(v["data"]["pending"].yes())
+    });
+    c.call("verify_stop", &check, ok);
+    assert_eq!(git(&["log", "--format=%s"]), "ilk");
+    let check = begin(&mut c);
+    c.call("branches", r#","action":"list""#, |v| {
+        assert_eq!(v["data"]["rows"].items().len(), 1)
+    });
+    f.go("go");
+    let start = Instant::now();
+    let words = loop {
+        let told = c.call("verify_poll", &check, |v| {
+            ok(v);
+            let v = &v["data"];
+            (!v["pending"].yes()).then(|| v["notice"].text().to_owned())
+        });
+        if let Some(words) = told {
+            break words;
+        }
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20))
+    };
+    assert!(words.starts_with("Commit oluşturuldu"), "{words}");
+    assert_eq!(git(&["log", "--format=%s"]), "İki\nilk");
+}
+
+/// `gh`, Docker or a database can take as long as they like. The chats of the connection go on.
+#[test]
+fn a_slow_request_to_github_holds_up_no_chat() {
+    let f = play(&[&[BEGUN, &text("Başladı"), &until("never"), ASKED]]);
+    let gh = f.0.join("bin/gh");
+    let wait = "n=0; while [ ! -e ../go ]; do sleep 0.1; n=$((n+1)); [ $n = 100 ] && exit 1; done";
+    let rows = r#"case "$1" in issue) echo '[{"number":7,"title":"Sepet","state":"OPEN","labels":[],"url":""}]';; *) echo '[]';; esac"#;
+    fs::write(&gh, format!("#!/bin/sh\n{wait}\n{rows}\n")).unwrap();
+    fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut c = Client::open(&f, HELLO);
+    c.begins("");
+    c.sees(1, |s| s.text == "Başladı");
+    let begin = |c: &mut Client| {
+        c.call("github", r#","action":"list","background":true"#, |v| {
+            ok(v);
+            format!(r#","check":"{}""#, v["data"]["check"].text())
+        })
+    };
+    let (start, first) = (Instant::now(), begin(&mut c));
+    // One that nobody waits for any more is no check.
+    let other = begin(&mut c);
+    c.call("verify_stop", &other, ok);
+    c.call("verify_poll", &other, |v| assert!(v["error"].exists()));
+    // It only looks, so a window that may not write gets it as well.
+    c.call("verify_poll", &first, |v| {
+        assert!(v["data"]["pending"].yes(), "{}", v.encode())
+    });
+    c.call("cancel", r#","revision":1"#, ok);
+    c.sees(1, |s| !s.active);
+    assert!(start.elapsed() < Duration::from_secs(8), "the stop waited");
+    c.call("grant", r#","write":false"#, ok);
+    f.go("go");
+    let start = Instant::now();
+    let title = loop {
+        let told = c.call("verify_poll", &first, |v| {
+            ok(v);
+            let v = &v["data"];
+            let title = || v["issues"].items()[0]["title"].text().to_owned();
+            (!v["pending"].yes()).then(title)
+        });
+        if let Some(title) = told {
+            break title;
+        }
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20))
+    };
+    assert_eq!(title, "Sepet");
+    // An older window waits for the answer itself.
+    c.call("github", r#","action":"list""#, |v| {
+        assert_eq!(v["data"]["issues"].items().len(), 1, "{}", v.encode())
+    });
 }

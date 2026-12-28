@@ -105,12 +105,33 @@ pub fn file_button<'a>(path: &str, line: Option<u32>, c: Ink) -> El<'a> {
     let msg = Open::File(path.to_owned(), line).into();
     tool("external", "Düzenleyicide aç", msg, c)
 }
+/// The line that "L12", "L12-L20" and "L12C5" behind a "#" mean.
+fn marked_line(mark: &str) -> Option<u32> {
+    let place = |text: &str| {
+        let (line, column) = text.split_once(['C', 'c']).unwrap_or((text, "0"));
+        let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        (number(line) && number(column) && !column.is_empty()).then(|| line.parse().ok())?
+    };
+    let (from, to) = mark.strip_prefix(['L', 'l'])?.split_once('-').unzip();
+    let from = from.unwrap_or(&mark[1..]);
+    if let Some(to) = to {
+        let _: u32 = place(to.strip_prefix(['L', 'l']).unwrap_or(to))?;
+    }
+    place(from)
+}
 /// "a.rs:12", "a.rs:12:5", "a.rs:12-20" and "a.rs#L12" name a line.
 pub(crate) fn split_line(text: &str) -> (&str, Option<u32>) {
-    if let Some((path, mark)) = text.split_once('#') {
-        let mark = mark.trim_start_matches(['L', 'l']);
-        let end = mark.find(|c: char| !c.is_ascii_digit());
-        return (path, mark[..end.unwrap_or(mark.len())].parse().ok());
+    // The name of a folder or a file can have the sign in it as well: "C#", "notes#1.md".
+    if let Some((path, mark)) = text.rsplit_once('#') {
+        if let Some(line) = marked_line(mark) {
+            return (path, Some(line));
+        }
+        // A heading of a page, or a bare number: only behind what is a file already.
+        let file = Path::new(path);
+        let file = path.is_empty() || [KNOWN, NOTES, SHOWN].iter().any(|all| ends(file, all));
+        if file && !mark.is_empty() && !mark.contains(['/', '\\', '.']) {
+            return (path, mark.parse().ok());
+        }
     }
     let (mut path, mut line) = (text, None);
     for _ in 0..2 {

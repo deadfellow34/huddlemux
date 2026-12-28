@@ -196,7 +196,7 @@ impl App {
     /// Compares what the chats have to say with what they said before.
     pub(crate) fn tell(&mut self) -> Task<Msg> {
         let covered = self.sheet() || self.palette_open();
-        let front = self.focused && self.page == Page::Chat;
+        let front = self.focused && self.page == Page::Chat && !self.is_mini();
         let open = (front && !covered).then(|| self.current().id);
         let before = std::mem::take(&mut self.alerts.told);
         let (mut tasks, mut toast) = (Vec::new(), None);

@@ -8,7 +8,14 @@ use super::{
     frame, fs, json, quote, roots, seen, system,
     worker::{Able, MODES, Rights},
 };
-use crate::{agents::Agent, between::Beside, git::opinion::Proof, picture::Picture};
+use crate::{
+    agents::Agent, between::Beside, git::opinion::Proof, picture::Picture, remote::metrics,
+};
+mod former;
+mod start;
+pub(super) use former::went_on;
+use former::{Former, Past};
+pub(super) use start::remember;
 use std::{
     collections::VecDeque,
     io::{BufReader, Write},
@@ -26,6 +33,9 @@ use std::{
 
 const LOST: &str = "Kalıcı göreve erişilemiyor. Teslim kaydını denetle. Mesaj tekrar gönderilmedi.";
 const LIMIT: Duration = Duration::from_secs(3);
+/// How an order is written. An owner that does not know the form leaves it alone. More fields
+/// are no other form: whoever does not know them goes on without.
+const FORM: u64 = 1;
 /// So long the owner stays after everything is done.
 const LINGER: Duration = Duration::from_secs(30);
 /// A command that was left running keeps the owner for so long without any window.
@@ -64,7 +74,7 @@ fn wire(chat: &Chat) -> String {
         format!(r#"{{"id":{},"at":{}}}"#, quote(&f.id), opt(&f.at))
     });
     format!(
-        r#"{{"session":{},"model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"context_window":{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork}}}"#,
+        r#"{{"session":{},"model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"context_window":{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork},"stats":{},"context":{}}}"#,
         opt(&chat.id),
         opt(&chat.model),
         opt(&chat.effort),
@@ -82,7 +92,10 @@ fn wire(chat: &Chat) -> String {
         ),
         opt(&chat.acp_choice.model),
         opt(&chat.acp_choice.effort),
-        opt(&chat.acp_choice.mode)
+        opt(&chat.acp_choice.mode),
+        metrics::sum(&chat.stats),
+        chat.context
+            .map_or_else(|| "null".into(), |n| n.to_string())
     )
 }
 fn restore(chat: &mut Chat, v: &Value<'_>) -> Result<(), String> {
@@ -97,6 +110,11 @@ fn restore(chat: &mut Chat, v: &Value<'_>) -> Result<(), String> {
     chat.acp_choice.model = optional(&v["acp_model"]);
     chat.acp_choice.effort = optional(&v["acp_effort"]);
     chat.acp_choice.mode = optional(&v["acp_mode"]);
+    // An older version on the other side does not tell them.
+    if let Some(used) = metrics::used(&v["stats"]) {
+        chat.stats = used;
+        chat.context = v["context"].number()
+    }
     let f = &v["fork"];
     chat.fork = if f.exists() {
         Some(crate::fork::Fork::new(f["id"].text(), optional(&f["at"]).as_deref()).ok_or(BAD)?)
@@ -114,6 +132,31 @@ fn window_survives_the_persistent_handoff() {
     chat.requested_window = None;
     restore(&mut chat, &json::parse(raw.as_bytes()).unwrap()).unwrap();
     assert_eq!(chat.requested_window, Some(128000));
+}
+#[test]
+fn a_persistent_answer_counts_on_from_what_the_chat_has_used() {
+    let mut chat = Chat::new(crate::model::Provider::Claude, None).unwrap();
+    // As recorded: the sum of a chat before an answer that outlived its connection.
+    chat.stats.tokens = crate::model::Tokens {
+        input: 555_026,
+        output: 2288,
+        read: 530_209,
+        write: 24787,
+        total: 557_314,
+        hour: 0,
+    };
+    chat.stats.usd = 0.012_61;
+    chat.context = Some(46881);
+    let data = wire(&chat);
+    let mut there = Chat::new(crate::model::Provider::Claude, None).unwrap();
+    restore(&mut there, &json::parse(data.as_bytes()).unwrap()).unwrap();
+    assert_eq!(there.stats.tokens.output, 2288);
+    assert_eq!(wire(&there), data);
+    // An owner of an older version does not tell them. They stay as they were.
+    let old = json::parse(br#"{"session":"s1"}"#).unwrap();
+    restore(&mut there, &old).unwrap();
+    assert_eq!(there.stats.tokens.total, 557_314);
+    assert_eq!(there.context, Some(46881));
 }
 #[test]
 fn subagent_limit_survives_the_persistent_handoff() {
@@ -153,7 +196,7 @@ pub(super) fn launch(
         .as_ref()
         .map_or("null".into(), |p| p.encode());
     let input = format!(
-        r#"{{"project":{},"provider":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{},"hears":{},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
+        r#"{{"form":{FORM},"project":{},"provider":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{},"long":{},"hears":{},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
         quote(&root.id),
         quote(&ticket.provider),
         quote(&ticket.id),
@@ -161,6 +204,7 @@ pub(super) fn launch(
         quote(&text),
         capacity.unwrap_or_default(),
         able.asks,
+        able.long,
         able.hears,
         quote(rights.0.name()),
         rights.1,
@@ -173,45 +217,27 @@ pub(super) fn launch(
     if let Some(owner) = slot.detached.as_ref().filter(|t| t.rests()) {
         // What still works there would end with another owner.
         let taken = hand_on(owner, &input);
+        if let Err(why) = &taken
+            && ticket.path.join("aborted").exists()
+        {
+            // The chat stays where it is, and so does the answer that this window knows.
+            ticket.give_up();
+            return Err(why.clone());
+        }
+        // One that has begun is only slow to say so. It would go out twice.
         if taken.is_ok() || ticket.path.join("started").exists() {
             slot.revision = ticket.revision;
             slot.detached = Some(ticket);
-            return taken.map(|()| begun);
+            slot.over = false;
+            return Ok(begun);
         }
-    }
-    let path = socket(&ticket)?;
-    let program = std::env::current_exe().map_err(|_| IO)?;
-    let mut cmd = Command::new(program);
-    cmd.args(["remote", "turn-owner"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe extern "C" {
-        fn setsid() -> i32;
-    }
-    // SAFETY: setsid is async-signal-safe and does not allocate.
-    unsafe {
-        cmd.pre_exec(|| match setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
     }
     // A warm engine may still hold this session's writer lock.
     slot.release();
-    let mut child = cmd.spawn().map_err(|_| IO)?;
-    let mut pipe = child.stdin.take().ok_or(IO)?;
-    thread::spawn(move || child.wait());
-    writeln!(pipe, "{input}").map_err(|_| IO)?;
-    drop(pipe);
-    let start = Instant::now();
-    while !path.exists() || !ticket.path.join("active").exists() {
-        if start.elapsed() > LIMIT || ticket.path.join("aborted").exists() {
-            return Err(LOST.into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    start::run(&ticket, input)?;
     slot.revision = ticket.revision;
     slot.detached = Some(ticket);
+    slot.over = false;
     Ok(begun)
 }
 /// Gives the next message to the owner of the last one, whose helpers still work.
@@ -245,12 +271,17 @@ pub(super) fn proxy(slot: &mut Slot, v: &Value<'_>, write: bool) -> Result<Strin
     let body = match forward(slot, &v.encode(), &mut false) {
         // It ended with its last helper. Their logs are still there.
         Err(_) if v["op"].text() == aide::FEATURE && !slot.active() => return left(slot, v),
+        // Another window has gone on with the chat, and this one knows its answer.
+        Err(_) if v["op"].text() == "poll" && slot.over && former::went_on(slot) => {
+            return former::last(slot, v);
+        }
         body => body?,
     };
     if v["op"].text() == "listen" {
         // The owner counts the turns that its assistant begins by itself as well.
         let told = json::parse(body.as_bytes()).ok_or(BAD)?;
         slot.revision = told["revision"].number().ok_or(BAD)?;
+        slot.over = false
     }
     Ok(body)
 }
@@ -367,6 +398,7 @@ fn exchange(
     }
     if reply["chat"].exists() {
         restore(&mut slot.chat, &reply["chat"])?;
+        slot.over = matches!(reply["body"]["reply"]["active"], Value::Bool(false));
         slot.chat.last_diff = Proof::read(&reply["proof"]).map(Arc::new);
         let rows = reply["body"]["agents"].items().iter();
         let mut rows: Vec<_> = rows.filter_map(Agent::decode).collect();
@@ -378,32 +410,6 @@ fn exchange(
         }
     }
     Ok(reply["body"].encode())
-}
-
-#[test]
-fn the_page_of_a_helper_outlives_its_owner() {
-    use crate::{agents::Roster, model::Provider};
-    let mut roster = Roster::default();
-    let start = br#"{"threadId":"root","item":{"type":"subAgentActivity","kind":"started","agentThreadId":"child","task":"Bak"}} "#;
-    roster.codex("root", &json::parse(start).unwrap());
-    let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
-    slot.detached = Some(gone());
-    let (mut client, mut owner) = UnixStream::pair().unwrap();
-    let (chat, rows) = (wire(&slot.chat), crate::agents::encode(&roster.rows));
-    let names = names(&roster.rows);
-    writeln!(
-        owner,
-        r#"{{"body":{{"agents":[{rows}]}},"chat":{chat},"names":[{names}]}}"#
-    )
-    .unwrap();
-    exchange(&mut slot, &mut client, "{}", &mut false).unwrap();
-    assert_eq!(slot.progress.lock().unwrap().agents[0].id(), "child");
-    let ask = |slot: &mut Slot, first: bool| {
-        let v = format!(r#"{{"op":"aide","agent":1,"first":{first}}}"#);
-        proxy(slot, &json::parse(v.as_bytes()).unwrap(), false).unwrap()
-    };
-    assert!(ask(&mut slot, true).contains(r#""none":true"#));
-    assert_eq!(ask(&mut slot, false), r#"{"anew":true}"#);
 }
 
 #[cfg(test)]
@@ -532,7 +538,7 @@ fn command(
             })
         }
         MODES => slot.pick(v["mode"].text()),
-        "listen" => slot.listen(root),
+        "listen" => slot.listen(root, v["mode"].text()),
         END_AGENT => slot.end(v),
         "cancel" => {
             slot.stop();
@@ -548,7 +554,7 @@ fn handle(
     root: &Root,
     ticket: &Ticket,
     slot: &mut Slot,
-    readers: &mut Readers,
+    (readers, former): (&mut Readers, &mut Former),
     mut stream: UnixStream,
 ) -> Result<Option<Door>, String> {
     settings(&stream)?;
@@ -558,17 +564,41 @@ fn handle(
         return Err(STALE.into());
     }
     let v = &request["request"];
-    let mut door = None;
-    let body = match v["op"].text() {
+    let op = v["op"].text();
+    if op == "poll"
+        && let Some(past) = former.find(&ticket.id, v["revision"].number())
+    {
+        let body = command(root, past, readers, v);
+        return respond(&mut stream, past, true, body).map(|()| None);
+    }
+    let (mut door, past) = (None, Past::of(slot));
+    let body = match op {
+        _ if former.closed(&ticket.id) => Err(STALE.into()),
         "send" => begin(root, slot, &v["order"]).map(|new| {
+            former::mark(ticket, &new.ticket);
             door = Some(new);
             "{}".to_owned()
         }),
         _ => command(root, slot, readers, v),
     };
+    if door.is_some() || op == "listen" && body.is_ok() {
+        former.keep(&ticket.id, past)
+    }
+    // Whoever asked may be gone by now. The message is here all the same.
+    let told = respond(&mut stream, slot, op == "poll", body);
+    if door.is_none() {
+        told?
+    }
+    Ok(door)
+}
+fn respond(
+    stream: &mut UnixStream,
+    slot: &Slot,
+    polls: bool,
+    body: Result<String, String>,
+) -> Result<(), String> {
     let response = match body {
         Ok(body) => {
-            let polls = v["op"].text() == "poll";
             let chat = polls.then(|| wire(&slot.chat));
             let chat = chat.as_deref().unwrap_or("null");
             // What the turn has changed, for a second opinion once this process is gone.
@@ -584,12 +614,7 @@ fn handle(
         }
         Err(error) => format!(r#"{{"error":{}}}"#, quote(&error)),
     };
-    // Whoever asked may be gone by now. The message is here all the same.
-    let told = writeln!(stream, "{response}").map_err(|_| IO.to_owned());
-    if door.is_none() {
-        told?
-    }
-    Ok(door)
+    writeln!(stream, "{response}").map_err(|_| IO.to_owned())
 }
 
 struct Bound(PathBuf, PathBuf);
@@ -617,10 +642,27 @@ impl Door {
             _bound: bound,
         })
     }
+    /// Somebody who asks, if there is one just now.
+    fn next(&self) -> std::io::Result<Option<UnixStream>> {
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                // On a Mac it does not wait either, like its listener. A request on its way
+                // would be dropped, and an answer longer than the buffer cut.
+                stream.set_nonblocking(false)?;
+                Ok(Some(stream))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Starts the message of an order. A second process cannot do that again.
 fn begin(root: &Root, slot: &mut Slot, v: &Value<'_>) -> Result<Door, String> {
+    // Before it is taken: the program can be another version than the one that asks.
+    if v["form"].number::<u64>().is_some_and(|form| form != FORM) {
+        return Err(STALE.into());
+    }
     let (ticket, status) = Ticket::read(root, v["delivery_id"].text())?;
     if !ticket.persistent || !status.contains(r#""state":"starting""#) {
         return Err(STALE.into());
@@ -648,11 +690,20 @@ fn start(root: &Root, slot: &mut Slot, ticket: Ticket, v: &Value<'_>) -> Result<
     let window = v["capacity"].number::<u64>().filter(|&n| n > 0);
     let able = Able {
         asks: v["asks"].yes(),
+        long: v["long"].yes(),
         hears: v["hears"].yes(),
+        // Its owner ends soon after the chat has nothing to do.
+        rest: None,
     };
-    slot.chat = chat;
-    slot.revision = ticket.revision.checked_sub(1).ok_or(BAD)?;
-    slot.launch(action, root, window, able, rights, Some(ticket.clone()))?;
+    let revision = ticket.revision.checked_sub(1).ok_or(BAD)?;
+    // Windows still ask about the last answer when this one cannot begin.
+    let before = (std::mem::replace(&mut slot.chat, chat), slot.revision);
+    slot.revision = revision;
+    let begun = slot.launch(action, root, window, able, rights, Some(ticket.clone()));
+    if begun.is_err() {
+        (slot.chat, slot.revision) = before
+    }
+    begun?;
     system::atomic(&ticket.path.join("active"), b"").map_err(|_| IO)?;
     Ok(door)
 }
@@ -673,7 +724,7 @@ fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
     let mut checked = Instant::now();
     let mut last_client = Instant::now();
     let mut finished = None;
-    let mut readers = Readers::default();
+    let (mut readers, mut former) = (Readers::default(), Former::default());
     loop {
         if checked.elapsed() >= Duration::from_secs(1) {
             if !root.valid()
@@ -685,6 +736,7 @@ fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
                 return Err(super::DENIED.into());
             }
             readers.expire();
+            former.expire();
             checked = Instant::now();
         }
         if !over(&slot, last_client) {
@@ -692,15 +744,18 @@ fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
         } else if finished.get_or_insert_with(Instant::now).elapsed() > LINGER {
             break;
         }
-        match door.listener.accept() {
-            Ok((stream, _)) => {
-                let next = handle(&root, &door.ticket, &mut slot, &mut readers, stream);
+        let asked = door.next().map_err(|_| IO)?;
+        let asked = asked.map(|stream| (door.ticket.clone(), stream));
+        match asked.or_else(|| former.next()) {
+            Some((ticket, stream)) => {
+                let kept = (&mut readers, &mut former);
+                let next = handle(&root, &ticket, &mut slot, kept, stream);
                 if let Ok(Some(next)) = next {
-                    door = next
+                    former.close(std::mem::replace(&mut door, next))
                 }
                 last_client = Instant::now();
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            None => {
                 let delay = if last_client.elapsed() < Duration::from_secs(4) {
                     10
                 } else {
@@ -708,7 +763,6 @@ fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
                 };
                 thread::sleep(Duration::from_millis(delay))
             }
-            Err(_) => return Err(IO.into()),
         }
     }
     Ok(())
@@ -724,3 +778,6 @@ pub fn serve() -> Result<(), String> {
         .ok_or(super::DENIED)?;
     owner(root, &v)
 }
+
+#[cfg(test)]
+mod tests;

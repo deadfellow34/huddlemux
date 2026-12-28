@@ -25,10 +25,12 @@ use iced::{
 mod local;
 mod question;
 mod reply;
-pub(crate) mod suggestions;
+mod standing;
 mod wish;
 pub(crate) use local::shell_sign;
 pub use reply::{Act, Key, Reply};
+pub use standing::Act as StandingAct;
+pub(crate) use standing::Standing;
 pub use wish::Wish;
 
 /// Room at the sides of the card; the scrollbar of its fields lies in it.
@@ -166,6 +168,7 @@ fn title(action: &str) -> Option<&'static str> {
         "Ağ erişimi" => "ağdaki bir sunucuya bağlanmak",
         "Ek izinler" => "bu tur için ek izin",
         "MCP aracı" => "bir MCP aracını kullanmak",
+        "other" => "bir aracını kullanmak",
         _ => return None,
     })
 }

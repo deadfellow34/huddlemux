@@ -45,7 +45,9 @@ Masaüstünü açtıktan sonra **Yardım → Etkileşimli rehber**’i seç veya
 
 ### Görünüm ve düzen
 
-`/simple` ile **Sade arayüz**’e geç. Çaba, dikte ve plan düğmeleri gizlenir. Bunlara `/effort`, `/voice` ve `/plan` ile ulaşabilirsin. Etkin izinler görünür kalır. `/expert` ile tüm denetimleri geri getir.
+**Ayarlar → Görünüm → Sade arayüz** veya `/simple` ile daha az düğme gör. Çaba, dikte, plan ve alt ajan düğmeleri ile **Araçlar** satırı gizlenir. Bunlara `/effort`, `/voice`, `/plan` ve `/tools` ile ulaşabilirsin. Etkin izinler görünür kalır. `/expert` ile tüm denetimleri geri getir.
+
+`/` yazınca her gün kullanılan komutlar listelenir. Diğerleri bir harf ya da adından bir kelime yazınca çıkar. **Araçlar merkezi** (`/tools`) bütün araçları konularına göre gruplar, açtığın aracın üstünde aynı işe yarayan diğerleri de durur. Arama eski adları da bulur. **Düzenle** ile araçları sabitleyebilir veya gizleyebilirsin.
 
 `/layout` ile bir çalışma düzeni seç. Seçim hemen uygulanır ve sonraki açılış için saklanır. Dar pencerelerde panelleri elle açabilirsin. Proje seçilmemişse dosyaların yerinde ayrıntılar görünür.
 
@@ -58,7 +60,7 @@ Masaüstünü açtıktan sonra **Yardım → Etkileşimli rehber**’i seç veya
 
 ### Kesintiden sonra
 
-- `/recovery` açık ve geri yüklenen sekmelerde yarım kalan yanıtları, bağlantı ve teslim sorunlarını, izin isteklerini, taslakları ve bekleyen sırayı gösterir. **Sohbete git** ile kaydı incele. **Gelen kutusu**, **Orkestratör zinciri** ve **Cihazlar arası devam** bağlantılarından diğer işlerini açabilirsin.
+- `/recovery` açık ve geri yüklenen sekmelerde yarım kalan yanıtları, bağlantı ve teslim sorunlarını, izin isteklerini, taslakları ve bekleyen sırayı gösterir. **Sohbete git** ile kaydı incele. **Gelen kutusu**, **Asistan zinciri** ve **Cihazlar arası devam** bağlantılarından diğer işlerini açabilirsin.
 - `/health` yerleşik motorun sürümünü ve etkin SSH bağlantısının bildirdiği uzak CLI sürümünü karşılaştırır. Bilgisayardaki ayrı kurulumu da görmek için **Yerel CLI sürümünü denetle** düğmesine bas. Bu işlem yalnızca yerel Huddlemux programına `--version` komutunu verir. Son gecikmeyi, yazma iznini ve **Teslim takibi**, **Korumalı sıra**, **Sıra aktarımı** gibi özellikleri kontrol et. Çevrimdışı bilgiler son bağlantıdan kalır. Araç yeni SSH oturumu başlatmaz.
 
 ### Göndermeden önce bağlam bütçesi
@@ -138,7 +140,7 @@ Masaüstü aynı HTTPS kökeni, kullanıcı izin listesi, ayrı tarayıcı sırr
 
 ### Terminalden açılan ayrı arşiv paylaşımı
 
-Eski `remote serve` komutuyla başlatılan arşiv paylaşımı kendine ait geçici kodu ve proje kapsamını kullanır. Masaüstünün açık sekmelerini izlemek için üstteki cihaz eşleştirme akışını kullan. CLI paylaşımında `--write` gerçek ajanı ve proje hook’larını başlatabilir. Güvenmediğin bir projede bu seçeneği açma.
+Eski `remote serve` komutuyla başlatılan arşiv paylaşımı kendine ait 6 haneli geçici kodu ve proje kapsamını kullanır. Masaüstünün açık sekmelerini izlemek için üstteki cihaz eşleştirme akışını kullan. CLI paylaşımında `--write` gerçek ajanı ve proje hook’larını başlatabilir. Güvenmediğin bir projede bu seçeneği açma.
 
 CLI’da proje klasöründe aşağıdaki komutlardan birini çalıştır. Enter veya Ctrl+C ile paylaşımı kapat.
 
@@ -167,10 +169,10 @@ CLI’da `/ara METİN` ile filtrele ve satır numarasını gir. `/önceki` eski 
 ### Terminal paylaşımının sınırları
 
 - Huddlemux, [Serve komutunu](https://tailscale.com/docs/reference/tailscale-cli/serve) yalnızca paylaşım süresince ön planda çalıştırır. Dinleyici `127.0.0.1` üzerindedir. Funnel açılmaz. Zaten kullanımda olan 8743 yapılandırması korunur. Sorun varsa `tailscale status` ve `tailscale serve status` ile oturumu, HTTPS yetkisini ve bağlantı noktasını kontrol et. Adresin tamamını, sonundaki `:8743` ile gir.
-- HTTPS isteklerinde ana cihazın Tailscale kullanıcı kimliği ve geçici kod birlikte doğrulanır. Kod URL’ye yazılmaz. Anahtarlar ve asistan oturumu ana bilgisayarda kalır. Oturum açıkken kodu bilen aynı hesaptaki diğer cihazlar da seçilen kapsama erişebilir.
+- HTTPS isteklerinde ana cihazın Tailscale kullanıcı kimliği ve geçici kod birlikte doğrulanır. Kod URL’ye yazılmaz. Altı yanlış denemeden sonra her yeni deneme 30 saniyeden 15 dakikaya kadar bekletir, bu sırada doğru kod da kabul edilmez. 100 yanlış denemede paylaşım kapanır. Anahtarlar ve asistan oturumu ana bilgisayarda kalır. Oturum açıkken kodu bilen aynı hesaptaki diğer cihazlar da seçilen kapsama erişebilir.
 - **Yazma** gerçek asistanı ana bilgisayarda başlatabilir. Ücret, proje hook’ları ve asistanın önceden izin verdiği araçlar geçerlidir. Yeni araç izinleri reddedilir. Huddlemux’un yerel komut çalıştırma, Git ve görev yönetimi işlevleri uzak istemciye açılmaz. Güvenmediğin bir proje için yazma açma.
 - Kayıtlı oturumun asistanı, dizini ve kimliği korunur. Başka bir terminalin açık ekranı aktarılmaz. Arşivde en güncel 200 eşleşme gösterilir. Daha eski konuşmalar için aramayı daralt. Bir seferde 100 mesaj parçasına veya 256 KiB’a kadar geçmiş getirilir. Gönderim sınırı 96 KiB’tır. ACP geçmişi ancak asistan desteklerse gelir.
-- Aynı konuşma meşgulse veya başka cihazdan değişmişse yeniden açıp son yanıtı kontrol et. Bağlantı kopunca mesaj otomatik tekrarlanmaz. Uzak asistan işçisi 45 saniye boşta kaldığında kilidi bırakır. İptal, daha önce yapılmış dosya değişikliklerini geri almaz.
+- Aynı konuşma meşgulse veya başka cihazdan değişmişse yeniden açıp son yanıtı kontrol et. Bağlantı kopunca mesaj otomatik tekrarlanmaz. Uzak asistan, senin **Bellek tasarrufu** ayarındaki süre kadar boşta kalınca kapanır ve kilidi bırakır. İptal, daha önce yapılmış dosya değişikliklerini geri almaz.
 
 ## Windows x64 kurulumu
 
@@ -242,7 +244,7 @@ Bir satırın **…** menüsünden sohbeti yeniden adlandır, sabitle, arşivle,
 
 **Ayrı pencerede aç** sohbeti taslağı, notları ve sıradaki mesajlarıyla ikinci bir Huddlemux penceresine taşır; sıra duraklatılmış gelir. Yanıt sürerken, bir istek beklerken ya da arka planda iş varken yapılamaz. O sohbeti ilk pencerede açmak istersen kendi penceresi öne gelir. Ayrı pencereyi kapatınca göndermediğin yazılar ilk pencereye döner. İzin seçimin ve plan modu da taşınır; **Otomatik** ve **Tam yetki** taşınmaz, yeni pencerede yeniden seçersin. SSH sohbetlerinin zaten kendi penceresi vardır.
 
-**Ayarlar → Araçlar** Claude ve Codex’in bu projede ve kullanıcı klasöründe bulduğu talimat dosyalarını, becerileri, alt ajanları, komutları, MCP sunucularını, eklentileri ve kalıcı izinleri listeler. Her satır geldiği dosyayı gösterir ve onu düzenleyicide açar. Huddlemux bu dosyaları yalnızca okur, gizli olabilecek değerleri göstermez.
+**Ayarlar → Talimatlar ve bakım** Claude ve Codex’in bu projede ve kullanıcı klasöründe bulduğu talimat dosyalarını, becerileri, alt ajanları, komutları, MCP sunucularını, eklentileri ve kalıcı izinleri listeler. Her satır geldiği dosyayı gösterir ve onu düzenleyicide açar. Huddlemux bu dosyaları yalnızca okur, gizli olabilecek değerleri göstermez.
 
 Huddlemux’u kapatıp açtığında kaldığın yerden devam edersin: açık sohbetler sırasıyla, göndermediğin yazılar ve görseller, sırada bekleyen mesajlar ve pencerenin boyutu geri gelir. Kapattığın bir sohbet adımlarıyla, planlarıyla ve gönderdiğin görsellerle açılır. Mesajlar sohbetin kendi kaydından okunur, bu yüzden açık bir sohbet ne kadar uzun olursa olsun geri gelir. Göndermediğin yazıların toplamı 2 MiB’ı aşarsa en yenileri saklanır, eksik kalan sohbette bu yazar. Bekleyen mesajlar duraklatılmış gelir, sen sürdürmeden gönderilmez. Kapattığın sohbette kalan yazı, sohbeti yeniden açınca kutuya döner. Hiç gönderilmemiş bir sohbeti kapatırsan çıkan bildirimdeki **Geri al** onu geri getirir. Uzak bilgisayardaki sohbetin yazısı bağlanıp o sohbeti açınca gelir, Huddlemux kendiliğinden bağlanmaz. **Ayarlar → Genel → Kaldığım yerden devam et** kapalıyken hiçbiri saklanmaz.
 
@@ -277,7 +279,7 @@ Huddlemux’u kapatıp açtığında kaldığın yerden devam edersin: açık so
    Claude Code’da bağlam dolunca konuşmanın o ana kadarki bölümünün yerini bir özet alır. Sohbette o yerde **Konuşma özetlendi** satırı durur, tıklayınca özet açılır. Bu özet senin mesajın sayılmaz.
 
    `Tüm sohbetlerde ara` başlıkların yanında bu bilgisayardaki bütün sohbetlerin mesajlarına da bakar. En son kullandığın sohbetten geriye gider ve buldukça sözün geçtiği satırı listeler. Sonuca basınca sohbet açılır, `Sohbette ara` o sözle dolu gelir. Arama sırasında hiçbir şey bilgisayarından çıkmaz. Uzak bilgisayarda yalnızca başlıklar aranır.
-4. Bir asistan izin istediğinde veya soru sorduğunda kart yazma alanının üstünde açılır. Komut, dosya farkı ve gerekçe kartta olduğu gibi görünür. **Bu sohbette izin ver** yalnızca asistan sunduğunda çıkar ve neyin artık sorulmayacağını yazar. İzin sohbetten uzun yaşayabiliyorsa aynı düğme **Her zaman izin ver** olur. Projenin dışındaki bir klasörde çalışacak istek, klasörünü başlığın altında altın renkle gösterir. Claude Code’da **Nedeniyle reddet** gerekçeni ajana iletir. Soruda bir seçeneğe tıkla, kutu boşken numarasına bas veya kendi yanıtını yaz. Verdiğin yanıt sohbette kalır, gizli yanıtın metni saklanmaz. Yeni açılan kart ilk 0,7 saniyede yanıt almaz; böylece o anda başka yere yaptığın tıklama izne dönüşmez. Bu bilgisayardaki istekler süre dolunca kapanmaz.
+4. Bir asistan izin istediğinde veya soru sorduğunda kart yazma alanının üstünde açılır. Komut, dosya farkı ve gerekçe kartta olduğu gibi görünür. **Bu sohbette izin ver** yalnızca asistan sunduğunda çıkar ve neyin artık sorulmayacağını yazar. İzin sohbetten uzun yaşayabiliyorsa aynı düğme **Her zaman izin ver** olur. Projenin dışındaki bir klasörde çalışacak istek, klasörünü başlığın altında altın renkle gösterir. Claude Code’da **Nedeniyle reddet** gerekçeni ajana iletir. Soruda bir seçeneğe tıkla, kutu boşken numarasına bas veya kendi yanıtını yaz. Verdiğin yanıt sohbette kalır, gizli yanıtın metni saklanmaz. Yeni açılan kart ilk 0,7 saniyede yanıt almaz; böylece o anda başka yere yaptığın tıklama izne dönüşmez. Bir istek sen yanıtlayana kadar bekler, SSH sohbetinde de. Hiçbir pencere açık değilken uzak bilgisayardaki istek yaklaşık 12 saat sonra reddedilir. Oradaki Huddlemux eskiyse süre 2 dakikadır.
 
    Huddlemux arka plandayken bir sohbet izin veya yanıt beklediğinde, hatayla durduğunda ya da yanıtı hazır olduğunda sistem bildirimi gelir. Bildirimde sohbetin başlığı ve kısa bir durum yazar. Tıklayınca o sohbet açılır, sohbeti açınca bildirim kalkar. Windows’ta isteği bildirimden reddedebilir veya hazır yanıta karşılık yazabilirsin. **Ayarlar → Genel → Bildirimler** ile yalnızca gerekince gösterilir, sessize alınır veya kapanır. İçeriği göstermek başta kapalıdır; açarsan kilit ekranında da görünebilir. Açıkken kısa ve tamamı görünen bir komuta bildirimden **İzin ver** diyebilirsin; asistan bir gerekçe yazdıysa isteği sohbette okuyup yanıtlarsın. Pencere başlığı bekleyen sohbetlerin sayısını da gösterir.
    **Çaba düzeyi → Otomatik** satırı asistanın bildirdiği düzeyi gösterir. Yanıt başlamadan önce varsa modelin ayarlardaki varsayılanını görürsün. SSH sohbetlerinde bu bilgi uzak bilgisayardan gelir. Düzeyi belirleyemediğinde Huddlemux “Düzey bildirilmedi” yazar.
@@ -304,7 +306,7 @@ Huddlemux’u kapatıp açtığında kaldığın yerden devam edersin: açık so
 7. Kendi mesajının menüsünden **Düzenle ve yeniden gönder** o mesajı, **Buradan yeni sohbet** konuşmanın devamını yeni bir sohbete taşır. Eski sohbet değişmez, projedeki dosyalar da şu anki halinde kalır. Codex ve Claude Code (2.1.354 veya sonrası) konuşmayı o noktaya kadar kendisi bilir. Ötekilerde önceki mesajlar, hangilerinin gideceğini senin seçtiğin alıntılar olarak ilk mesaja eklenir. Asistan eski sohbeti o noktadan açamazsa karttaki **Alıntılarla sürdür** aynısını yapar.
 8. `Kullanım` bölümünde önce kalan kotalar, altında kullanılan token durur. Sayfa bütün projelerle açılır, istersen tek projeye geçersin. Dönemi, projeyi ve hesabı üstteki satırdan seç. Bir modele tıklayınca yalnızca o model sayılır, bir güne tıklayınca o günün dökümü yazılır. Günler bilgisayarının saatine göredir. Oturum bağlamı ve hesap kotası ayrı göstergelerdir. Tahmini API karşılığı fatura değildir. Fiyatı bilinmeyen modeller bu tahmine katılmaz ve sayfada adlarıyla yazılır.
 
-Kota dolduğu için gitmeyen mesajı **Yenilenince gönder** ile bekletebilirsin. Huddlemux açık kalmalı; bilgisayar o sırada uyuduysa göndermeden önce, o sohbeti kapatırsan kapatmadan önce sorar. Bir yanıt veya görev çalışırken bilgisayar uyumaz, **Ayarlar → Genel**’den kapatabilirsin. Windows’ta proje klasörünü, bir sohbetin devamını ve asistanların giriş komutlarını tek basışta terminalde açarsın.
+Kota dolduğu için gitmeyen mesajı **Yenilenince gönder** ile bekletebilirsin. Huddlemux açık kalmalı; bilgisayar o sırada uyuduysa göndermeden önce, o sohbeti kapatırsan kapatmadan önce sorar. Bir yanıt veya görev çalışırken bilgisayar uyumaz, **Ayarlar → Genel**’den kapatabilirsin. SSH’deki bir yanıt da sayılır, çünkü bağlantı kesilince biter; kalıcı oturumlar sayılmaz. Windows’ta proje klasörünü, bir sohbetin devamını ve asistanların giriş komutlarını tek basışta terminalde açarsın.
 
 ### Klavye kısayolları
 
@@ -437,7 +439,7 @@ Sohbet terminal genişliğini kullanır. Pencerenin genişliği değişince konu
 
 Giriş alanı normal boyuttaki bir terminalde üç veya dört satırla başlar ve yazdıkça büyür. Çok satırlı metin yapıştırabilir veya destekleyen terminallerde `Alt+Enter` ile satır ekleyebilirsin. Yanıtlarda başlıklar, kalın, eğik ve üstü çizili yazı, iç içe ve numaralı listeler, alıntılar, satır içi kod, bağlantılar ve kod blokları biçimlenir. `diff` bloklarında eklenen satırlar yeşil, silinenler kırmızıdır. Açık renk terminal için `HUDDLEMUX_THEME=light huddlemux`, koyu terminal için `HUDDLEMUX_THEME=dark huddlemux` kullan. `NO_COLOR=1` renkleri kapatır. `TERM=dumb` ve etkileşimsiz kullanım düz metin modunu kullanır.
 
-Yanıt gelirken `TASLAK` alanına sonraki mesajını yazabilirsin. Bu sırada `Enter` satır ekler. Yanıt bittikten sonra göndermek için tekrar `Enter` tuşuna bas. `Ctrl+C` etkin yanıtı durdurur ve taslağını korur. Başlamış bir araç işleminin etkilerini geri almaz. İzin soruları ayrı açılır.
+Yanıt gelirken `TASLAK` alanına sonraki mesajını yazabilirsin. Bu sırada `Enter` satır ekler. Yanıt bittikten sonra göndermek için tekrar `Enter` tuşuna bas. `Ctrl+C` etkin yanıtı durdurur ve taslağını korur. Boş kutuda iki kez, `/usage` gibi bir komut sürerken üç kez basarsan Huddlemux’tan çıkarsın. Başlamış bir araç işleminin etkilerini geri almaz. İzin soruları ayrı açılır.
 
 ### Tablolar ve şemalar
 
@@ -473,6 +475,8 @@ Mesaj kutusundaki **Alt ajanlar** menüsünden bu sohbet için 1, 3, 5, 10 veya 
 Sınır değiştiğinde Huddlemux, Claude Code ve Codex oturumunu sonraki mesaj için yeni bir süreçte sürdürür. [Claude Code](https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit) standart alt ajanları, [Codex](https://developers.openai.com/codex/subagents/) ana ajan dışındaki açık alt ajanları sayar. [Antigravity](https://antigravity.google/docs/subagents/?tab=cli) için Huddlemux sayıyı normal mesajlara ayrı bir talimat olarak ekler. agy bu sınırı aşabilir. Eğik çizgiyle başlayan komutlara talimat eklenmez. Doğrudan API bağlantıları ve sağlayıcıların kendi ayar dosyaları değişmez.
 
 **Ctrl+B** ile canlı ajan listesini aç. Oklarla bir göreve git, Enter ile ayrıntıyı aç, Esc ile ana ajana ve taslağa dön. **Ctrl+T** işlemleri açıp kapatır. Terminal bu tuşları tüketiyorsa `HUDDLEMUX_AGENTS_KEY=ctrl+g` ve `HUDDLEMUX_ACTIVITY_KEY=ctrl+o` seçilebilir. `/subagents` son turun ajanlarını, `/activity` işlem geçmişini açar. Etkileşimsiz çıktıda bu paneller yazılmaz.
+
+Asistanın arkada bıraktığı komutlar (`npm run dev` gibi) terminalde mesaj kutusunun üstünde süresiyle yazar ve Ctrl+B listesinde alt ajanların altında durur. Orada bir komutu seçip **Ctrl+X** ile durdurabilirsin. `/shells` aynı komutları numarasıyla listeler, `/shells stop 1` birini durdurur. İkisi de yanıt yazılırken Ctrl+B üzerinden çalışır. Antigravity tek bir komutu durdurmaya izin vermez, onun komutları sohbetle birlikte kapanır.
 
 Masaüstünde yanıttaki alt ajan satırını veya **Ayrıntılar** panelini aç. Satıra basınca kayıtta bulunan görev bilgilerini, adımları ve yanıtı ayrı bir pencerede görebilirsin. Huddlemux’un bu bilgisayarda yönettiği ve tek başına durdurmayı destekleyen ajanlar için **Durdur** kullanılabilir. Arkada çalışan bir alt ajan sen yeni mesaj yazınca da sürer, satırı yeni yanıtın altına geçer.
 
@@ -518,9 +522,11 @@ Masaüstünde adımlar yanıtın içinde, gerçekleştikleri sırada durur. Tur 
 
 **Arka plandaki asistanlar.** Masaüstünde **Ayarlar → Genel → Bilgisayar** bölümünden kota sorgularını ve bellek kullanımını yönetebilirsin. Varsayılan olarak ek kota sorguları yalnızca **Kullanım** sayfasında yapılır. Yerel sorgular sırayla çalışır. **Elle** seçeneğiyle otomatik sorguları kapatabilirsin. Sohbetten gelen bilgiler her durumda gösterilir.
 
-**Bellek tasarrufu** bir dakika boşta kalan ve güvenle sürdürülebilen yerel asistanları kapatır. Bekleme süresini değiştirebilir, özelliği kapatabilir veya **Şimdi kapat** ile uygun asistanları hemen durdurabilirsin. Sohbetler ve taslaklar korunur. Sonraki mesajı göndermek birkaç saniye daha sürebilir. Bu ayar çalışan işleri, onay bekleyen işlemleri ve SSH oturumlarını durdurmaz.
+**Bellek tasarrufu** bir dakika boşta kalan ve güvenle sürdürülebilen asistanları kapatır. Bekleme süresini değiştirebilir, özelliği kapatabilir veya **Şimdi kapat** ile uygun asistanları hemen durdurabilirsin. Sohbetler ve taslaklar korunur. Sonraki mesajı göndermek birkaç saniye daha sürebilir. Bu ayar çalışan işleri ve onay bekleyen işlemleri durdurmaz. Bir SSH sohbetinde yeni süre sonraki mesajla geçerli olur. Uzak bilgisayarda bu özelliği tanımayan bir Huddlemux varsa süre orada beş dakikadır.
 
-**Göndermeden önce.** Bağlam kartındaki taslak tahmini yalnız yazdığın metni, yapıştırılan metinleri, eklenen eski sohbetleri ve satır notlarını sayar. Ayrıntılar için değerin üstüne gel. Hesaplama yereldir. Gerçek token sayısı modele göre değişir. Orkestratör, Sprint ve otomatik düzeltme gibi ajan çağıran araçlar ek kullanım oluşturabilir.
+Her sohbet kendi Codex veya Claude programını çalıştırır ve konuşma uzadıkça bu program daha çok bellek kullanır. Aynı anda birkaç sohbet açıyorsan **Tasarruf** profilini seç. Kullanmadığın MCP sunucularını kapat, çünkü her sohbet onları ayrıca başlatır. En çok bellek kullanan programları **Kaynaklar ve süreçler** (`/resources`) gösterir.
+
+**Göndermeden önce.** Bağlam kartındaki taslak tahmini yalnız yazdığın metni, yapıştırılan metinleri, eklenen eski sohbetleri ve satır notlarını sayar. Ayrıntılar için değerin üstüne gel. Hesaplama yereldir. Gerçek token sayısı modele göre değişir. **Ajan çağrısı** yazan araçlar ek kullanım oluşturabilir.
 
 `/activity` son yanıtın işlem kaydını açar. Geniş özetin son yaklaşık 4 KiB bölümü ve son 32 araç sonucu bellekte tutulur. Küçük pencerelerde sohbet için yer açmak üzere özet kısalır. İşlem kaydı yeni istekle sıfırlanır ve Huddlemux API sohbet dosyasına yazılmaz.
 
@@ -560,6 +566,7 @@ Fiyatlar 20 Aralık 2026 tarihinde [OpenAI](https://developers.openai.com/api/do
 | `/usage --all --api` | Tüm klasörlerdeki Huddlemux API kullanımını göster |
 | `/agent codex GÖREV`, `/agent claude GÖREV` | Bağımsız arka plan ajanı başlat |
 | `/agents` | Canlı görev panelini aç |
+| `/shells`, `/shells stop N` | Asistanın arkada çalıştırdığı komutları göster veya birini durdur |
 | `/run cargo test` | Komutu incele, onaylarsan arka planda çalıştır |
 | `/wait`, `/stop N`, `/output N` | Bekle, numaralı görevi durdur veya çıktısını aç |
 | `/git`, `/git log`, `/git stat` | Çalışma ağacı, son 25 commit ve değişiklik özeti |
@@ -577,10 +584,10 @@ Yukarı ve aşağı oklar geçerli sohbetteki önceki girdileri getirir. Başı 
 Masaüstünde **+ → Bağlam seç** menüsünü, bağlam doluluk halkasını veya `/context` komutunu kullan.
 
 - **Seçim** sekmesinde yüklenmiş mesajları işaretle ve **Taslağa ekle** düğmesine bas. Alıntılar konuşma sırasıyla eklenir. Alıntı bütçesi yalnızca eklediğin metnin yaklaşık boyutunu sınırlar. Var olan geçmiş korunur.
-- **Dosya seç**, **Sembol** ve **Web** seçenekleriyle içerik ekleyebilirsin. Göndermeden önce **Context X-Ray** ile taslağı inceleyebilirsin.
+- **Dosya seç**, **Sembol** ve **Web** seçenekleriyle içerik ekleyebilirsin. Göndermeden önce **Bağlamda ne var** ile taslağı inceleyebilirsin.
 - Codex sohbetinde **Otomatik** veya istediğin bağlam penceresini seç. Ayar bu sekmedeki sonraki mesajlarda kullanılır. Gerçek kapasite modele ve sağlayıcıya bağlıdır. SSH üzerinden bu ayar için uzak CLI’nin de güncel olması gerekir.
 
-Asistan bir soru formu gönderdiğinde seçenekler sohbetin üzerinde açılır. Yanıtın doğrudan forma gider. Asistan soruyu düz metin ve seçenek listesi olarak yazarsa **Taslağa ekle** ile seçimlerini düzenleyebilir, ardından kendin gönderebilirsin. Bu işlem komutlara izin vermez.
+Asistan bir soru formu gönderdiğinde seçenekler sohbetin üzerinde açılır. Yanıtın doğrudan forma gider. Codex veya Antigravity yanıtını beklemeden çalışırken soru sorarsa kart mesaj kutusunun üzerinde durur; **Taslağa ekle** ile seçimlerini düzenleyebilir, ardından kendin gönderebilirsin. Bu işlem komutlara izin vermez. Yanıttaki soru işaretli bir başlık veya liste kart açmaz.
 
 ## Mesaj sırası, geçiş ve ikinci görüş
 
@@ -604,11 +611,11 @@ Canlı akışı yenileyebilir veya boştaki sohbeti sırasıyla birlikte yeniden
 
 ### Asistan değişimi ve bekleyen mesajlar
 
-Masaüstünde model menüsünden veya `/connect` ile başka bir asistan seç. Mevcut sohbetin geçmişi ve taslağın sekmede kalır. Sohbeti sonradan yeniden açtığında önceki asistanla yazışmaların da aynı listede, üstte görünür. Daha eskisi için yukarı kaydır veya **Önceki mesajları yükle**’ye tıkla. Her asistan ilk kullanımda kendi oturumunu başlatır. Aynı açık sekmede önceki asistana döndüğünde oturumu hâlâ erişilebilirse kaldığın yerden devam eder. Yalnızca arada eklenen mesajlardan alıntılar hazırlanır. Alıntılar ancak sen mesajı gönderince isteğe eklenir.
+Masaüstünde model menüsünden veya `/connect` ile başka bir asistan seç. Mevcut sohbetin geçmişi ve taslağın sekmede kalır. Sohbeti sonradan yeniden açtığında önceki asistanla yazışmaların da aynı listede, üstte görünür. Daha eskisi için yukarı kaydır veya **Önceki mesajları yükle**’ye tıkla. Her asistan ilk kullanımda kendi oturumunu başlatır. Aynı açık sekmede önceki asistana döndüğünde oturumu hâlâ erişilebilirse kaldığın yerden devam eder. Yalnızca arada eklenen mesajlardan alıntılar hazırlanır. Alıntılar ancak sen mesajı gönderince isteğe eklenir. İlk gönderdiğin `/compact` gibi bir asistan komutuysa komut tek başına gider, alıntılar ondan sonraki ilk mesajını bekler. Bağlamı dolduğu için Claude Code veya Antigravity konuşmayı özetlediyse son özet de alıntılarla gider.
 
-**İncele** ile seçimi değiştir. **Eklenecek metin** yeni asistanın okuyacağı alıntıları gösterir. En çok 24 mesaj ve 48 KiB aktarılabilir. Uzun bir sohbetin yalnızca son bölümü açıksa ilk isteğin de eklenir. Mesajlardaki parola ve anahtarlar `[REDACTED]` olarak gizlenir. Bağlantılar ve dosya yolları olduğu gibi gider, yani yeni asistanın sağlayıcısı onları da görür. Sınıra sığmayan ve yalnızca gizli bilgi içeren mesajlar dışarıda kalır. Kaç mesajın dışarıda kaldığı mesaj kutusunun üstünde yazar. Gizleme her parolayı tanıyamayabilir, göndermeden önce içeriği kendin de kontrol et. **Alıntıları çıkar** ile geçmişi paylaşmadan devam edebilirsin. Elle aktarım penceresinde **N mesajla geç** seçili mesajları, **Mesajsız geç** yalnızca taslağı taşır.
+**İncele** ile seçimi değiştir. **Eklenecek metin** yeni asistanın okuyacağı alıntıları gösterir. En çok 23 mesaj ve 48 KiB aktarılabilir. Uzun bir mesajın başı ve sonu gider, arasında **ortası kısaltıldı** yazar. Uzun bir sohbetin yalnızca son bölümü açıksa ilk isteğin de eklenir. Mesajlardaki parola ve anahtarlar `[REDACTED]` olarak gizlenir. Konuşmada değişen dosyaların adları da eklenir: en yenileri önce, sığmayanların yalnızca sayısı. Dosyaların içeriği gitmez. Bağlantılar ve dosya yolları olduğu gibi gider, yani yeni asistanın sağlayıcısı onları da görür. Sınıra sığmayan ve yalnızca gizli bilgi içeren mesajlar dışarıda kalır. Kaç mesajın dışarıda kaldığı mesaj kutusunun üstünde yazar, yeni asistana da bildirilir. Gizleme her parolayı tanıyamayabilir, göndermeden önce içeriği kendin de kontrol et. **Alıntıları çıkar** ile geçmişi paylaşmadan devam edebilirsin. Elle aktarım penceresinde **N mesajla geç** seçili mesajları, **Mesajsız geç** yalnızca taslağı taşır.
 
-İnceleme ekranında hedefi, kararları, metinde geçen test hatalarını ve açık işleri gruplar halinde seçebilirsin. Gruplama, Türkçe ve İngilizce mesajlardaki ifadelerden yararlanır. Komut çıktıları aktarılmaz. Kaynak mesaj hâlâ açıksa **Kaydet ve git** seni o mesaja götürür. Tahmini metin bütçesinde her görsel için 1.536 bayt ayrılır. Gerçek token kullanımı modele ve görsele bağlıdır.
+İnceleme ekranında hedefi, kararları, metinde geçen test hatalarını ve açık işleri gruplar halinde seçebilirsin. Grup düğmeleri uzun konuşmalarda görünür. Gruplama, Türkçe ve İngilizce mesajlardaki ifadelerden yararlanır. Komut çıktıları aktarılmaz. Kaynak mesaj hâlâ açıksa **Kaydet ve git** seni o mesaja götürür. Tahmini metin bütçesinde her görsel için 1.536 bayt ayrılır. Gerçek token kullanımı modele ve görsele bağlıdır.
 
 Sırada mesaj varsa nereye bırakacağını seç.
 
@@ -618,7 +625,7 @@ Sırada mesaj varsa nereye bırakacağını seç.
 
 Doğrudan API sohbetine yalnızca metin aktarılabilir. SSH’ta hedef asistan uzak bilgisayarda kurulu olmalı ve yazma izni açık olmalı. Sırayı SSH üzerinden taşımak için **Kaldığım yerden devam et** ayarını aç. Ayar kapalıysa sırayı eski sohbette bırakabilirsin. Desktop ile uzak CLI’yi aynı güncel sürüme getir. `/health` içinde **Sıra aktarımı** desteğini kontrol et. Hedef oturum oluşana kadar **Duraklatıldı · bu cihazda** yazan sıra yerelde bekler. Gerektiğinde **Uzağa kaydet** ile uzak oturuma kaydet. Aktarım doğrulanamazsa tekrar denemeden önce iki sohbetin sırasını da kontrol et.
 
-Terminalde yazdığın bir taslak varsa `Ctrl+K` ile komut satırına geç ve `/handoff claude` veya `/handoff codex` seç. İstersen model adını ekle. Numarayla alıntı çıkarabilir veya `0` ile geçmişsiz geçebilirsin. İlk istek ve son kullanıcı düzeltmeleri öncelikli. Hedef kapasite biliniyorsa yanıt için yarısı ayrılır. Alıntılar en çok 48 KiB tutar. Bu ihtiyatlı bayt sınırı kesin token ölçümü sağlamaz. Taslağı, hedef hesabı ve alıntılarda hassas bilgi kalmadığını göndermeden önce denetle.
+Terminalde yazdığın bir taslak varsa `Ctrl+K` ile komut satırına geç ve `/handoff claude`, `/handoff codex` veya `/handoff agy` seç. İstersen model adını ekle. Numarayla alıntı çıkarabilir veya `0` ile geçmişsiz geçebilirsin. İlk istek ve son kullanıcı düzeltmeleri öncelikli. Hedef kapasite biliniyorsa yanıt için yarısı ayrılır. Alıntılar en çok 48 KiB tutar. Değişen dosyaların adları terminalde eklenmez, bunu masaüstü uygulaması yapar. Bu ihtiyatlı bayt sınırı kesin token ölçümü sağlamaz. Taslağı, hedef hesabı ve alıntılarda hassas bilgi kalmadığını göndermeden önce denetle.
 
 ### İkinci görüş
 
@@ -673,9 +680,9 @@ Aynı Huddlemux penceresinde aşağıdaki komutları sırayla gönder. Her göre
 
 ### Paralel görevleri ayırma
 
-Masaüstündeki orkestratörde aynı aşamada dosya yazan adımlar için **Ayrı Git çalışma ağacı** seçebilirsin. Her kopya aşamanın başladığı yerel commit’ten açılır. Commit edilmemiş düzenlemeler kopyaya geçmez. Duraklatıp sürdürdüğünde başlangıç sürümü korunur. Doğrulama sonucunda testin çalıştığı klasörü incele. İş bitince dallar ve klasörler kalır. Hangi değişikliklerin birleşeceğine sen karar verirsin. Ajanların ortak özeti 2.000 karakteri aralarında paylaştırır.
+Masaüstündeki asistan zincirinde aynı aşamada dosya yazan adımlar için **Ayrı Git çalışma ağacı** seçebilirsin. Her kopya aşamanın başladığı yerel commit’ten açılır. Commit edilmemiş düzenlemeler kopyaya geçmez. Duraklatıp sürdürdüğünde başlangıç sürümü korunur. Doğrulama sonucunda testin çalıştığı klasörü incele. İş bitince dallar ve klasörler kalır. Hangi değişikliklerin birleşeceğine sen karar verirsin. Ajanların ortak özeti 2.000 karakteri aralarında paylaştırır.
 
-**Ghost Workspace → Fark ve birleştirme etkisi** üzerinden değişiklikleri incele. Aynı depodaki commit’ler için Git’in bildirdiği metin çakışmalarını görebilirsin. Kaydedilmemiş değişiklikler varsa sonuç belirsiz kalır. Değişiklikten sonra kontrolü yenile. Bu işlem dalları birleştirmez.
+**İki asistanı karşılaştır → Fark ve birleştirme etkisi** üzerinden değişiklikleri incele. Aynı depodaki commit’ler için Git’in bildirdiği metin çakışmalarını görebilirsin. Kaydedilmemiş değişiklikler varsa sonuç belirsiz kalır. Değişiklikten sonra kontrolü yenile. Bu işlem dalları birleştirmez.
 
 ## Git farkı, geri alma ve inceleme
 
@@ -727,7 +734,7 @@ Bir birleştirme, rebase, cherry-pick, geri alma ya da yama çakışmada durunca
 
 SSH projesinde iki hal de görünür ama seçim yapılamaz. Orada **Claude’a bırak** işi mesaj kutusuna yazar.
 
-### Zaman Makinesi’nde iki kaydı karşılaştırma
+### Geri dönüş noktalarında iki kaydı karşılaştırma
 
 Projede kalıcı geçmiş açıksa iki kayıt oluştuktan sonra ilkinde **Seç**, diğerinde **Karşılaştır**’a bas. Kayıtların sırası otomatik belirlenir. Arada değişip eski haline dönen dosyalar net farkta görünmez. Eksik kayıtlar ayrı belirtilir. Uygun metin dosyalarını açarak eklenen ve silinen satırları incele. Zaman aralığına düşen proje doğrulamaları ile açık sohbetlerde hatalı komut içeren ilk tura bağlantı da gösterilir. Aynı anda birden fazla iş çalışmışsa hangi değişikliğin hataya yol açtığını ayrıca incele.
 
@@ -844,15 +851,25 @@ huddlemux resume --all KİMLİK -- --agent denetci
 
 ### Engelli komutlar
 
-**Ayarlar → Araçlar → Komut kuralları** sayfasındaki **Engelli komutlar** listesine `git push --force`, `rm -rf` veya `curl | sh` gibi satırlar yaz. Huddlemux kuralı kelime kelime karşılaştırır:
+**Ayarlar → Talimatlar ve bakım → Komut kuralları** sayfasındaki **Engelli komutlar** listesine `git push --force`, `rm -rf` veya `curl | sh` gibi satırlar yaz. Huddlemux kuralı kelime kelime karşılaştırır:
 
 - Seçenekler satırın herhangi bir yerinde olabilir. `rm -rf` kuralı `rm -r -f`, `rm -fr` ve `rm --recursive --force` için de geçerlidir. `git push --force` kuralı `-f`, `--force-with-lease` ve `+dal` yazımlarını da durdurur.
 - Program ile yapacağı iş arasında yalnızca seçenekler bulunabilir. `git push` kuralı `git -C klasör push` komutunu durdurur, `git stash push` komutunu durdurmaz. `make` gibi birkaç işi arka arkaya yapan programlarda `make deploy` kuralı `make clean deploy` için de geçerlidir.
 - Büyük yazılan kısa seçenek küçüğünden ayrılır. `git branch -D` kuralı `git branch -d` komutuna izin verir.
 - Boru işaretiyle yazılan kural, aynı boru hattındaki iki komutu arar. `curl | sh` kuralı `bash` için ve `sh -c "$(curl …)"` yazımında da geçerlidir.
 - Kural yazıldığı biçimiyle bir metnin içinde geçerse komut yine durur. `git push --force` kuralı, commit mesajında aynen bu yazı bulunan komutu da durdurur.
+- Tırnak, açıklama, yönlendirme, süslü parantez veya kısaltılmış seçenek kuralı atlatmaz. Bir komut kurallarla karşılaştırılamayacak kadar karışık yazılmışsa sana sorulur. İzinli komutlar listesi ve ACP ajanlarında tam yetki böyle bir komutu kendiliğinden onaylamaz.
 
 Claude Code kuralları kendisi de uygular, bu yüzden tam yetkide de geçerlidir. Boru işaretli bir kural orada yalnızca izin sorulan komutlarda çalışır. Codex ve ACP ajanlarında yalnızca izin istedikleri komutlar durdurulur. Bu liste yanlışlıklara karşıdır. Değişken veya başka bir betik içine gizlenen komutu bulmaz.
+
+### İzinli komutlar
+
+Aynı sayfadaki **İzinli komutlar** listesine yazdığın komutlar Claude Code, Codex ve Antigravity’de sorulmadan çalışır. Kural komutun başıyla karşılaştırılır: `cargo test` kuralı `cargo test --lib` için de geçerlidir. Şu durumlarda izin yine sorulur:
+
+- Satırda birden fazla komut varsa veya komut sohbetin klasöründen başka bir yerde çalışacaksa.
+- Bir seçenek dosya yazıyor, veri gönderiyor, program başlatıyor ya da başka bir klasör, ayar dosyası veya sunucu gösteriyorsa. `cargo test --manifest-path başka/Cargo.toml` buna örnektir. Böyle bir satırı hep kullanıyorsan listeye tamamını yaz.
+
+Engelli komutlar her zaman önce gelir.
 
 ## Kullanım ve kota
 

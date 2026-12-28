@@ -68,6 +68,8 @@ pub struct Hud {
     pub measured: Option<i64>,
     pub estimated: bool,
     pub capacity: Option<u64>,
+    /// The sum of all tokens that Codex told last.
+    counted: Option<u64>,
     pub quota: Option<Quota>,
     pub limits: Vec<crate::allowance::Card>,
     pub visible: bool,
@@ -75,6 +77,8 @@ pub struct Hud {
     pub project: String,
     pub notice: String,
     pub progress: crate::progress::Progress,
+    /// The commands that run on, for the terminal. The window has a list of its own.
+    pub left: crate::chores::Shown,
 }
 impl Hud {
     pub fn new(chat: &Chat, catalog: &Catalog) -> Self {
@@ -87,6 +91,7 @@ impl Hud {
             measured: None,
             estimated: chat.connection.provider() == crate::model::Provider::Claude,
             capacity: chat.capacity.or(m.window),
+            counted: None,
             quota: chat.quota.clone(),
             limits: vec![],
             visible: true,
@@ -94,6 +99,7 @@ impl Hud {
             project: clean(&chat.cwd.file_name().unwrap_or_default().to_string_lossy()),
             notice: String::new(),
             progress: crate::progress::Progress::new(chat.thinking),
+            left: Default::default(),
         }
     }
     pub fn snapshot(&self) -> crate::indicators::Context {
@@ -110,11 +116,11 @@ impl Hud {
         self.estimated = false;
     }
     pub fn model_changed(&mut self, model: String) {
-        if model != self.model {
+        if !crate::catalog::means(&self.model, &model) {
             self.invalidate();
             self.capacity = None;
-            self.model = model;
         }
+        self.model = model;
     }
     pub fn cards(&self) -> Vec<crate::allowance::Card> {
         if self.connection.api() {
@@ -132,18 +138,29 @@ impl Hud {
         self.stats.record(&self.model, t)
     }
     pub fn codex_usage(&mut self, v: &Value<'_>) {
-        if breakdown(&v["total"]).is_some_and(|t| t.total < self.stats.tokens.total) {
+        let total = breakdown(&v["total"]);
+        let window = v["modelContextWindow"].number::<u64>().filter(|n| *n > 0);
+        // When the context was too full for an answer, Codex sets its sum to the size of the
+        // window, with nothing in it, and counts on from there.
+        let full = total.is_some_and(|t| t.input == 0 && Some(t.total) == window);
+        // Only its own sums say what is late: that of a chat from the list has the
+        // sub-agents in it as well, which Codex counts elsewhere.
+        let sum = total.map(|t| t.total);
+        if !full
+            && sum
+                .zip(self.counted)
+                .is_some_and(|(now, before)| now < before)
+        {
             return;
         }
-        if let Some(window) = v["modelContextWindow"].number::<u64>().filter(|n| *n > 0) {
-            self.capacity = Some(window)
-        }
+        self.counted = sum.or(self.counted);
+        self.capacity = window.or(self.capacity);
         let Some(last) = breakdown(&v["last"]) else {
             return;
         };
         self.measured = Some(crate::time::now());
-        self.context = Some(last.total);
-        if let Some(total) = breakdown(&v["total"]) {
+        self.context = if full { window } else { Some(last.total) };
+        if let Some(total) = total {
             if total.total <= self.stats.tokens.total {
                 return;
             }

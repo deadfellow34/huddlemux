@@ -5,6 +5,7 @@ use super::{
     WINDOW,
     follow::{grown, speaks},
     story::{Entry, Reader, first},
+    whole::Whole,
 };
 use crate::{
     agents::{MAX_ASSIGNMENT, assignment_text, placeholder},
@@ -52,6 +53,7 @@ pub struct Aide {
     reader: Reader,
     cut: bool,
     task: Task,
+    whole: Option<Whole>,
 }
 
 /// The log of a sub-agent of this chat, by the name that the assistant gave it.
@@ -144,6 +146,7 @@ impl Aide {
             reader: Reader::within(chat, &head),
             cut: false,
             task: Task::Unknown,
+            whole: Whole::beside(path, chat.connection.provider()),
         })
     }
     /// The log is so long that its middle was left out.
@@ -169,6 +172,10 @@ impl Aide {
             self.begin(&mut file, len)?
         }
         while let Some((bytes, next)) = grown(&mut file, self.at, len)? {
+            let bytes = match &mut self.whole {
+                Some(whole) => whole.restore(bytes),
+                None => bytes,
+            };
             for line in bytes.split(|&b| b == b'\n').filter(|line| speaks(line)) {
                 if let Some(row) = json::parse(line) {
                     self.row(row)

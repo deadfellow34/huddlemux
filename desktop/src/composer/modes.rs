@@ -62,6 +62,14 @@ pub struct Rights {
     /// None inside: one that only the provider has a name for.
     told: Option<(Mode, Option<Mode>)>,
 }
+/// A mode that the host of an SSH chat was asked for in a turn, or after it, and has not
+/// taken yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Asked {
+    turn: u64,
+    mode: Mode,
+    refused: bool,
+}
 impl Rights {
     /// The mode in force, where it is not the one the user picked.
     pub fn other(&self) -> Option<Option<Mode>> {
@@ -98,15 +106,104 @@ impl Tab {
     /// The next message goes with what the user picked.
     pub(crate) fn arm(&mut self) {
         self.rights.full_turn = None;
+        let picked = (self.wanted(), self.rights.plan && self.plans());
+        let picked = self.governed().then_some(picked);
+        (self.chat.mode, self.chat.plan) = picked.unwrap_or_default()
+    }
+    /// What the user picked, as far as the assistant of the chat has it.
+    fn wanted(&self) -> Mode {
         let known = offered(self.chat.connection).contains(&self.rights.mode);
-        let mode = if known {
+        if known {
             self.rights.mode
         } else {
             Mode::Provider
+        }
+    }
+    /// The assistant goes on by itself. That keeps to what the user has picked since the last
+    /// message, as if it had been picked in the middle of the turn.
+    pub(crate) fn arm_own(&mut self) {
+        self.rights.full_turn = None;
+        let mode = self.wanted();
+        if !self.governed() || self.chat.mode == mode {
+            return;
+        }
+        if mode == Mode::Full && self.chat.connection.subscription() {
+            self.rights.full_turn = Some(self.turn)
+        } else if self.ssh.is_none() && self.chat.connection != Connection::Codex {
+            self.chat.mode = mode
+        }
+    }
+    /// What the host is told when the assistant there goes on by itself. It makes that never
+    /// freer than what counts there already.
+    pub(crate) fn own_mode_there(&self) -> Mode {
+        if self.rights.full_turn == Some(self.turn) {
+            self.chat.mode
+        } else {
+            self.wanted()
+        }
+    }
+    /// Something of the last message runs, or can still go on by itself.
+    fn goes_on(&self) -> bool {
+        let beside = match &self.ssh {
+            Some(s) => s.goes_on(),
+            None => self.worker.as_ref().is_some_and(|w| w.attends()),
         };
-        let picked = (mode, self.rights.plan && self.plans());
-        let picked = self.governed().then_some(picked);
-        (self.chat.mode, self.chat.plan) = picked.unwrap_or_default()
+        self.busy || beside || self.helpers() > 0
+    }
+    /// The mode that counts for what runs now, when that is not the one that the user has
+    /// picked since and allows more. A turn of Codex keeps its own, a host can be too old to
+    /// take another one, and the pick may still be on its way to it.
+    fn outlasts(&self) -> Option<Mode> {
+        let picked = self.rights.mode;
+        if !self.governed() || !self.goes_on() || self.upgraded() {
+            return None;
+        }
+        // Another window with the same chat has picked something else.
+        let other = |real: &Mode| *real != picked && self.chat.mode == picked;
+        if let Some(real) = self.ssh.as_ref().and_then(|s| s.counts).filter(other) {
+            return Some(real);
+        }
+        if self.ssh.is_none() && self.chat.connection != Connection::Codex {
+            return None;
+        }
+        let told = self
+            .rights
+            .told
+            .filter(|(asked, _)| *asked == self.chat.mode);
+        let real = told.map_or(Some(self.chat.mode), |(_, real)| real);
+        real.filter(|real| self.chat.mode != picked && real.exceeds(picked))
+    }
+    /// What the host has to be told now, so that the mode in the box counts there. None when
+    /// it knows, cannot do it, or has said no to that in this turn.
+    pub(crate) fn mode_request(&mut self) -> Option<serde_json::Value> {
+        let mode = self.wanted();
+        let free = mode == Mode::Full && self.chat.connection.subscription();
+        if free || !self.governed() || !self.changes_now() || self.chat.mode == mode {
+            return None;
+        }
+        let turn = self.turn;
+        let s = self.ssh.as_mut()?;
+        let known = s.asked.is_some_and(|a| (a.turn, a.mode) == (turn, mode));
+        if s.key == 0 || s.starting || s.lost || self.busy && self.cancelled || known {
+            return None;
+        }
+        s.asked = Some(Asked {
+            turn,
+            mode,
+            refused: false,
+        });
+        Some(serde_json::json!({"op":"modes","mode":mode.name()}))
+    }
+    /// The host has answered that. After a no the mode of before goes on there.
+    pub(crate) fn mode_heard(&mut self, taken: bool) {
+        let Some(s) = self.ssh.as_mut() else { return };
+        let Some(asked) = &mut s.asked else { return };
+        asked.refused = !taken;
+        if taken {
+            self.chat.mode = asked.mode;
+            s.counts = s.counts.map(|_| asked.mode);
+            s.asked = None
+        }
     }
     pub(crate) fn mode_told(&mut self, real: Option<Mode>) {
         self.rights.told = Some((self.chat.mode, real))
@@ -155,26 +252,32 @@ impl Tab {
                 _ => false,
             }
     }
+    /// What waits and needs no word of the user. A plan has a card of its own in the turn.
     pub(crate) fn granted_tools(&self) -> Option<Vec<u64>> {
         let keys: Vec<_> = self
             .pending
             .iter()
-            .filter(|r| self.grants_tool(r))
+            .filter(|r| r.ask.plan || self.grants_tool(r))
             .map(|r| r.key)
             .collect();
         (!keys.is_empty()).then_some(keys)
     }
-    /// A local plan has its own card. SSH answers go through the host's token check.
+    /// The same for a request that has just come. SSH answers go through the host's token
+    /// check, so they are given once the request is known here.
     pub(crate) fn lets_pass(&self, r: &Request) -> bool {
         let worker = self.worker.as_ref().filter(|_| self.ssh.is_none());
         let mine = r.id == self.id && r.turn == self.turn;
         mine && (r.ask.plan || self.grants_tool(r))
             && worker.is_some_and(|w| w.answer(r, Answer::Allow))
     }
-    /// Claude Code changes its mode in the middle of a turn, and for an agent it is Ortak
-    /// that says yes to its steps.
+    /// Claude Code changes its mode in the middle of a turn and after it, and for an agent it
+    /// is Ortak that says yes to its steps. An older host takes one only during a turn.
     fn changes_now(&self) -> bool {
-        self.busy && self.chat.connection != Connection::Codex
+        let beside = match &self.ssh {
+            Some(s) => s.rules && s.beside != crate::ssh::own::Beside::Nothing,
+            None => self.worker.is_some(),
+        };
+        (self.busy || beside) && self.chat.connection != Connection::Codex
     }
 }
 
@@ -191,7 +294,7 @@ impl App {
     /// The mode in force and its name. None where this window does not choose it.
     pub(super) fn mode_shown(&self) -> Option<(Mode, &str)> {
         let t = self.current();
-        let shown = match t.rights.other() {
+        let shown = match t.outlasts().map(Some).or(t.rights.other()) {
             Some(Some(real)) => (real, real.label()),
             Some(None) => (Mode::Provider, "Asistanın modu"),
             // The mode that an agent brought says more than that it is its own.
@@ -206,8 +309,17 @@ impl App {
     /// the one that was picked.
     pub(super) fn mode_refused(&self) -> Option<String> {
         let t = self.current();
-        let real = t.rights.other().filter(|_| t.governed())?;
         let picked = t.rights.mode.label();
+        if let Some(real) = t.outlasts() {
+            // It takes a moment until the host has it.
+            let asked = t.ssh.as_ref().and_then(|s| s.asked);
+            let soon = asked.is_some_and(|a| a.turn == t.turn && !a.refused);
+            let real = real.label();
+            return (!soon).then(|| {
+                format!("Şu an “{real}” sürüyor, “{picked}” sonraki mesajında geçerli olur")
+            });
+        }
+        let real = t.rights.other().filter(|_| t.governed())?;
         Some(match real {
             Some(real) => format!(
                 "“{}” geçerli, {} “{picked}” seçimini kabul etmedi",
@@ -223,7 +335,8 @@ impl App {
             return vec![];
         };
         let r = &self.current().rights;
-        let ink = if mode == Mode::Full || r.other().is_some() {
+        let another = self.current().outlasts().is_some() || r.other().is_some();
+        let ink = if mode == Mode::Full || another {
             c.gold
         } else {
             c.muted
@@ -253,7 +366,7 @@ impl App {
         let t = self.current();
         let r = &t.rights;
         let mut hint = format!("{NAME}: {}", r.mode.label());
-        match r.other() {
+        match t.outlasts().map(Some).or(r.other()) {
             Some(Some(real)) => hint.push_str(&format!("\nŞu an geçerli olan: {}", real.label())),
             Some(None) => hint.push_str("\nŞu an asistanın kendi belirlediği bir mod geçerli."),
             None => {}
@@ -390,9 +503,9 @@ impl App {
             let allow = self.allow_tools(t.id, t.turn, keys);
             return Task::batch([allow, focus()]);
         }
-        if t.ssh.is_some() && t.changes_now() && t.chat.mode == t.rights.mode {
-            let ask = serde_json::json!({"op":"modes","mode":t.rights.mode.name()});
-            let told = self.ssh_request(t.id, crate::ssh::Op::Mode, ask);
+        let id = t.id;
+        if let Some(ask) = self.tab().mode_request() {
+            let told = self.ssh_request(id, crate::ssh::Op::Mode, ask);
             return Task::batch([told, focus()]);
         }
         focus()
@@ -459,10 +572,18 @@ impl Tab {
             // Keep attributing their reports to the mode they actually received.
             return;
         }
-        if self.changes_now() && (self.ssh.is_some() || self.worker.is_some()) {
-            if let Some(worker) = self.worker.as_ref().filter(|_| self.ssh.is_none()) {
-                worker.pick(self.turn, mode)
-            }
+        if let Some(s) = &mut self.ssh {
+            // The host may have said no to this one before. `mode_request` tells it.
+            s.asked = None;
+            return;
+        }
+        // Between two turns Claude Code cannot be set free. `arm_own` sees to that.
+        let later = mode == Mode::Full && !self.busy && self.chat.connection.subscription();
+        if self.changes_now()
+            && !later
+            && let Some(worker) = &self.worker
+        {
+            worker.pick(self.turn, mode);
             self.chat.mode = mode
         }
     }

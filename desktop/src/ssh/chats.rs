@@ -455,7 +455,10 @@ impl App {
         };
         let runs = |t: &Tab| {
             let far = t.ssh.as_ref().filter(|s| s.space == space);
-            far.is_some_and(|s| t.busy || t.approval.is_some() || s.starting || s.working)
+            // Sub-agents and commands that an answer has left running end with it as well.
+            let left = |s: &Target| s.beside != own::Beside::Nothing || t.works();
+            let asked = t.busy || t.approval.is_some();
+            far.is_some_and(|s| asked || s.starting || s.working || left(s))
         };
         if link.list.active > 0 || self.tabs.iter().any(runs) {
             return Task::none();

@@ -1,6 +1,6 @@
 //! The plan of a turn as one text for the window.
 use super::{
-    ask::{PLAN, prose},
+    ask::{ROOM, prose},
     detail::head,
 };
 
@@ -12,10 +12,10 @@ const CUT: &str =
 /// None when the plan says nothing that could be seen.
 pub(crate) fn proposal(plan: &str) -> Option<String> {
     let text = prose(plan);
-    if text.len() <= PLAN {
+    if text.len() <= ROOM {
         return (!text.is_empty()).then_some(text);
     }
-    Some(head(&text, PLAN - CUT.len()).to_owned() + CUT)
+    Some(head(&text, ROOM - CUT.len()).to_owned() + CUT)
 }
 
 #[cfg(test)]
@@ -36,10 +36,10 @@ mod tests {
 
     #[test]
     fn a_long_plan_is_cut_and_says_so() {
-        let whole = "ş".repeat(PLAN / 2);
+        let whole = "ş".repeat(ROOM / 2);
         assert_eq!(proposal(&whole).as_deref(), Some(whole.as_str()));
         let cut = proposal(&(whole + "ş")).unwrap();
-        assert!(cut.len() <= PLAN && cut.len() > PLAN - 8, "{}", cut.len());
+        assert!(cut.len() <= ROOM && cut.len() > ROOM - 8, "{}", cut.len());
         assert!(cut.starts_with("şş") && cut.ends_with(CUT));
     }
 }

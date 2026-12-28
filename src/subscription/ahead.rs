@@ -23,24 +23,53 @@ const BYTES: usize = 4 * 1024 * 1024;
 pub(super) const ANSWER: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
-pub(super) struct Ahead {
-    lines: VecDeque<Line>,
+pub(super) struct Lines {
+    rows: VecDeque<Line>,
     bytes: usize,
+}
+impl Lines {
+    fn push(&mut self, line: Line) {
+        self.bytes += line.as_ref().map_or(0, Vec::len);
+        self.rows.push_back(line)
+    }
+    fn pop(&mut self) -> Option<Line> {
+        let line = self.rows.pop_front()?;
+        self.bytes -= line.as_ref().map_or(0, Vec::len);
+        Some(line)
+    }
+    fn taken(&mut self, is: &dyn Fn(&Value<'_>) -> bool) -> Option<Vec<u8>> {
+        let ours = |line: &Line| {
+            let line = line.as_ref().ok().and_then(|l| json::parse(l));
+            line.is_some_and(|v| is(&v))
+        };
+        let at = self.rows.iter().position(ours)?;
+        let line = self.rows.remove(at)?.ok()?;
+        self.bytes -= line.len();
+        Some(line)
+    }
+    fn full(&self) -> bool {
+        self.rows.len() >= LINES || self.bytes >= BYTES
+    }
+}
+#[derive(Default)]
+pub(super) struct Ahead {
+    /// For the turn. Between two turns these are what was kept for the next one, and whoever
+    /// looks there has seen them.
+    lines: Lines,
+    /// What came behind those, and nobody has looked at yet.
+    fresh: Lines,
     /// When the user last answered. Nobody read on while the card was open.
     answered: Option<Instant>,
 }
 impl Ahead {
-    fn push(&mut self, line: Line) {
-        self.bytes += line.as_ref().map_or(0, Vec::len);
-        self.lines.push_back(line)
-    }
     fn pop(&mut self) -> Option<Line> {
-        let line = self.lines.pop_front()?;
-        self.bytes -= line.as_ref().map_or(0, Vec::len);
-        Some(line)
+        self.lines.pop().or_else(|| self.fresh.pop())
     }
-    fn full(&self) -> bool {
-        self.lines.len() >= LINES || self.bytes >= BYTES
+    /// From here on a turn reads, and new lines come behind all of these.
+    fn join(&mut self) {
+        while let Some(line) = self.fresh.pop() {
+            self.lines.push(line)
+        }
     }
 }
 /// A line that cannot be read is the last one, so nobody waits behind it.
@@ -72,8 +101,11 @@ impl Pipe {
             None => self.fresh(wait),
         }
     }
-    /// A line that has just come. Those that were read ahead stay for the turn.
+    /// A line that nobody has looked at. Those that were kept stay for the turn.
     pub(super) fn fresh(&mut self, wait: Duration) -> Result<Line, TryRecvError> {
+        if let Some(line) = self.ahead.fresh.pop() {
+            return Ok(line);
+        }
         self.lines.recv_timeout(wait).map_err(|e| match e {
             RecvTimeoutError::Timeout => TryRecvError::Empty,
             RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
@@ -81,9 +113,34 @@ impl Pipe {
     }
     /// Keeps a line for the next turn, as long as there is room.
     pub(super) fn keep(&mut self, line: Vec<u8>) {
-        if !self.ahead.full() {
-            self.ahead.push(Ok(line))
+        if !self.ahead.lines.full() {
+            self.ahead.lines.push(Ok(line))
         }
+    }
+    /// Gives a line back that came just now, as if nobody had looked at it.
+    pub(super) fn give_back(&mut self, line: Vec<u8>) {
+        self.ahead.fresh.bytes += line.len();
+        self.ahead.fresh.rows.push_front(Ok(line))
+    }
+    /// Asks the user while no turn is open. What comes meanwhile is looked at after that,
+    /// and what was kept for the next turn stays with it.
+    pub(super) fn between<T>(&mut self, ask: impl FnOnce(&mut Self) -> T) -> T {
+        let kept = std::mem::take(&mut self.ahead.lines);
+        let done = ask(self);
+        self.behind();
+        self.ahead.lines = kept;
+        done
+    }
+    /// The turn is over. While a card was open, lines behind its end can have been read ahead,
+    /// and nobody has looked at them. They come first when somebody does.
+    pub(super) fn behind(&mut self) {
+        self.ahead.join();
+        self.ahead.fresh = std::mem::take(&mut self.ahead.lines)
+    }
+    /// Such a line among those that were read ahead.
+    pub(super) fn taken(&mut self, is: &dyn Fn(&Value<'_>) -> bool) -> Option<Vec<u8>> {
+        let kept = self.ahead.lines.taken(is);
+        kept.or_else(|| self.ahead.fresh.taken(is))
     }
     /// The next line, or None when nothing came for a moment.
     pub(super) fn tick(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -102,7 +159,7 @@ impl Pipe {
         is: &dyn Fn(&Value<'_>) -> bool,
     ) -> Result<Option<Vec<u8>>, String> {
         let start = Instant::now();
-        while start.elapsed() < limit && !self.ahead.full() {
+        while start.elapsed() < limit && !self.ahead.fresh.full() {
             out.refresh();
             if out.cancelled() {
                 return Err(STOPPED.into());
@@ -111,7 +168,7 @@ impl Pipe {
                 Ok(Ok(line)) if json::parse(&line).is_some_and(|v| is(&v)) => {
                     return Ok(Some(line));
                 }
-                Ok(Ok(line)) => self.ahead.push(Ok(line)),
+                Ok(Ok(line)) => self.ahead.fresh.push(Ok(line)),
                 Ok(Err(why)) => return Err(why),
                 Err(RecvTimeoutError::Timeout) => (),
                 Err(RecvTimeoutError::Disconnected) => return Err(ENDED.into()),
@@ -168,14 +225,14 @@ impl Pipe {
     }
     /// Whether the provider still runs and has said nothing that ends the wait.
     fn waits(&mut self, gone: Gone<'_>) -> bool {
-        while !self.ahead.full() {
+        while !self.ahead.lines.full() {
             let line = match self.lines.try_recv() {
                 Ok(line) => line,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return false,
             };
             let over = ends(&line, gone);
-            self.ahead.push(line);
+            self.ahead.lines.push(line);
             if over {
                 return false;
             }
@@ -185,8 +242,9 @@ impl Pipe {
     /// Shows the request and gives the answer that counts. One that does not fit
     /// it, or comes when nobody waits any more, is a no.
     pub(super) fn ask(&mut self, out: &mut dyn Sink, ask: &Ask, gone: Gone<'_>) -> Answer {
+        self.ahead.join();
         // The end can already lie among the lines an earlier request read.
-        let mut open = !self.ahead.lines.iter().any(|line| ends(line, gone));
+        let mut open = !self.ahead.lines.rows.iter().any(|line| ends(line, gone));
         let mut alive = || {
             open = open && self.waits(gone);
             open
@@ -208,7 +266,7 @@ mod tests {
 
     #[test]
     fn only_so_much_is_read_ahead_and_it_comes_out_in_order() {
-        let mut ahead = Ahead::default();
+        let mut ahead = Lines::default();
         for n in 0..LINES {
             assert!(!ahead.full());
             ahead.push(Ok(n.to_string().into_bytes()))
@@ -274,6 +332,22 @@ mod tests {
         assert!(pipe.ignored(asked) + wait <= asked.elapsed());
         let later = Instant::now();
         assert!(pipe.ignored(later) <= later.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_big_file_that_claude_reads_does_not_end_the_turn() {
+        use std::process::{Command, Stdio};
+        // Two copies of a PDF file of 9 MB.
+        let long = 2 * 12 * 1024 * 1024;
+        let mut talks = Command::new("sh");
+        let script = format!("head -c {long} /dev/zero | tr '\\0' a; echo; echo son; exec cat");
+        talks.args(["-c", &script]);
+        talks.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut pipe = Pipe::from_child(talks.spawn().unwrap()).unwrap();
+        let mut next = || pipe.next(Duration::from_secs(60)).unwrap();
+        assert_eq!(next().map(|line| line.len()), Ok(long + 1));
+        assert_eq!(next(), Ok(b"son\n".to_vec()));
     }
 
     #[test]

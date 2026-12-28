@@ -136,6 +136,14 @@ const CLAUDE: [&str; 6] = [
 pub fn newest(id: &str) -> bool {
     FAMILIES.contains(&id)
 }
+/// Whether a model that was asked for as `picked` can be the one that tells `name` as its
+/// own. Claude Code takes "opus" and "claude-opus-5-6[1m]" and says "claude-opus-5-6".
+pub fn means(picked: &str, name: &str) -> bool {
+    let plain = |s| str::strip_suffix(s, "[1m]").unwrap_or(s);
+    let (picked, name) = (plain(picked), plain(name));
+    let family = || name.strip_prefix("claude-")?.strip_prefix(picked);
+    picked == name || newest(picked) && family().is_some_and(|rest| rest.starts_with('-'))
+}
 /// Levels for a model the catalog does not list: the provider's usual set.
 fn unlisted(chat: &Chat) -> String {
     match (chat.connection.provider(), chat.connection.api()) {

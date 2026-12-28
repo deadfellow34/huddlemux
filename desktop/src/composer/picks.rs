@@ -45,6 +45,17 @@ impl Tab {
         }
         chat
     }
+    /// The same with one more choice. Err: this model does not have it.
+    pub(super) fn picks_too(
+        &self,
+        key: &str,
+        value: &str,
+        catalog: &Catalog,
+    ) -> Result<Chat, String> {
+        let mut chat = self.next_chat();
+        select(&mut chat, key, value)?;
+        catalog.validate(&chat).map(|()| chat)
+    }
     /// The effort the next message runs with; `model` is that message's model.
     pub(crate) fn effort(&self, model: &Choice) -> String {
         if self.picks.is_empty() && !matches!(self.state.effort.as_str(), "" | "auto") {
@@ -53,14 +64,14 @@ impl Tab {
             model.default.clone()
         }
     }
-    /// Applies a pick to an idle chat on this computer. False when it was refused.
-    pub(super) fn pick(&mut self, key: &str, value: &str, catalog: &Catalog) -> bool {
+    /// Applies a pick to an idle chat on this computer.
+    pub(super) fn pick(&mut self, key: &str, value: &str, catalog: &Catalog) {
         let mut next = self.chat.clone();
         let picked = select(&mut next, key, value).and_then(|()| catalog.validate(&next));
         if let Err(e) = picked {
             self.followups.halt();
             self.error = e;
-            return false;
+            return;
         }
         let model = catalog.current(&next);
         if self.state.model != model.id {
@@ -71,8 +82,7 @@ impl Tab {
         }
         self.state.model = model.id;
         self.state.effort = model.default;
-        self.chat = next;
-        true
+        self.chat = next
     }
 }
 impl App {
@@ -133,6 +143,7 @@ impl App {
                 value = id.clone();
             }
         }
+        let kept = self.keep_choice(&key, &value);
         let t = self.current();
         // An agent is asked for the change, and a message is on its way or waits for a copy.
         let sends = t.makes() && t.chat.connection.profile().is_some();
@@ -140,10 +151,10 @@ impl App {
             t.chat.connection.profile().is_some() && t.ssh.is_some() && !self.ssh_writable();
         if t.busy || sends || read_only_acp || t.ssh.as_ref().is_some_and(Target::asks) {
             self.tab().pick_later(key, value);
-            return focus();
+            return Task::batch([focus(), kept]);
         }
         self.tab().followups.halt();
-        self.apply_pick(key, value)
+        Task::batch([self.apply_pick(key, value), kept])
     }
     fn apply_pick(&mut self, key: String, value: String) -> Task<Msg> {
         let t = self.current();
@@ -154,10 +165,8 @@ impl App {
             return self.ssh_pick(key, value);
         }
         let catalog = self.library.catalog.clone();
-        if !self.tab().pick(&key, &value, &catalog) {
-            return focus();
-        }
-        Task::batch([focus(), self.keep_choice()])
+        self.tab().pick(&key, &value, &catalog);
+        focus()
     }
     /// After a turn: what was picked meanwhile, then the next queued message.
     /// Chats behind the open one go on in the same way.

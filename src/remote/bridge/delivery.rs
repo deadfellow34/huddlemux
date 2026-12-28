@@ -5,6 +5,7 @@ use super::{
     time,
 };
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -13,6 +14,12 @@ const DISK: &str =
     "SSH teslim kaydı yazılamadı. Mesajı yeniden göndermeden önce durumunu kontrol et.";
 const ALREADY: &str = "Bu mesaj için zaten bir teslim kaydı var. Tekrar gönderilmedi.";
 const TTL: u64 = 14 * 86400;
+/// So long the owner of a message may take to start. The computer can be busy, and a Mac first
+/// checks a program that is new. A window waits 25 seconds for an answer.
+pub(super) const START: Duration = Duration::from_secs(15);
+/// After that nobody takes a message any more that still waits for its owner. A slow one has to
+/// find it waiting until the very end, and whoever started it asks for a moment longer.
+const ABANDONED: u64 = 2 * START.as_secs();
 
 #[derive(Clone, Debug)]
 pub(super) struct Ticket {
@@ -46,6 +53,16 @@ fn old(path: &Path, seconds: u64) -> bool {
         .ok()
         .and_then(|at| at.elapsed().ok())
         .is_some_and(|age| age > Duration::from_secs(seconds))
+}
+
+/// A disk that is full, or a folder that takes nothing more, has no place for a new file. What
+/// is there keeps its place, and a reader takes the spaces behind the words for nothing.
+fn write_over(path: &Path, mut text: String) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    let old = file.metadata()?.len() as usize;
+    text.extend(std::iter::repeat_n(' ', old.saturating_sub(text.len())));
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 fn prune(dir: &Path) -> Result<(), String> {
@@ -140,7 +157,26 @@ impl Ticket {
             quote(session.unwrap_or(&self.session)),
             time::now()
         );
-        system::atomic(&self.path.join("status"), wire.as_bytes()).map_err(|_| DISK.to_owned())
+        let status = self.path.join("status");
+        system::atomic(&status, wire.as_bytes())
+            .or_else(|_| write_over(&status, wire))
+            .map_err(|_| DISK.to_owned())
+    }
+    /// Makes sure that nobody takes the message any more, so that it can be sent again without
+    /// a doubt. False when somebody has begun with it.
+    #[cfg(unix)]
+    pub fn give_up(&self) -> bool {
+        let untouched = || {
+            let raw = fs::read(self.path.join("status")).unwrap_or_default();
+            json::parse(&raw).is_some_and(|v| v["state"].text() == "starting")
+        };
+        let free = fs::File::create_new(self.path.join("started")).is_ok()
+            || self.path.join("aborted").exists() && untouched();
+        if free {
+            // Without it the window hears that nobody knows, and gives the message back too.
+            let _ = self.record("failed", "failed", None);
+        }
+        free
     }
     fn following(&self) -> bool {
         self.persistent
@@ -156,6 +192,17 @@ impl Ticket {
     }
     pub fn lock(&self) -> Result<system::Lock, String> {
         system::lock(&self.path.join("live"), false)
+    }
+    /// What its process has told since.
+    #[cfg(unix)]
+    pub fn now(&self) -> Option<Self> {
+        let (now, _) = Self::read_in(self.path.parent()?, &self.id).ok()?;
+        Some(now)
+    }
+    /// Another run that the chat of this one belongs to by now.
+    #[cfg(unix)]
+    pub fn successor(&self, chat: &Chat) -> Option<Self> {
+        owner_in(self.path.parent()?, chat).filter(|next| next.id != self.id)
     }
     pub fn read(root: &Root, id: &str) -> Result<(Self, String), String> {
         Self::read_in(&store(root)?, id)
@@ -187,7 +234,7 @@ impl Ticket {
             own: v["own"].yes(),
         };
         let suspect = match v["state"].text() {
-            "starting" => old(&file, 10),
+            "starting" => old(&file, ABANDONED),
             "running" => true,
             _ => false,
         };
@@ -367,9 +414,6 @@ impl Tracker {
             accepted: false,
         })
     }
-    pub fn persistent(&self) -> bool {
-        self.ticket.persistent
-    }
     /// The assistant says something by itself after the answer.
     pub fn goes_on(&mut self) {
         self.ticket.revision += 1;
@@ -435,6 +479,35 @@ fn the_run_of_a_chat_is_found_by_its_session_for_as_long_as_it_goes_on() {
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn a_message_whose_owner_starts_slowly_is_not_taken_for_lost() {
+    let dir = std::env::temp_dir().join(super::random_code().unwrap());
+    let id = "a".repeat(32);
+    let ticket = Ticket {
+        id: id.clone(),
+        path: dir.join(&id),
+        persistent: true,
+        provider: "codex".into(),
+        revision: 1,
+        session: String::new(),
+        own: false,
+    };
+    fs::create_dir_all(&ticket.path).unwrap();
+    ticket.record("starting", "received", None).unwrap();
+    let state = |age: u64| {
+        let status = ticket.path.join("status");
+        let status = fs::OpenOptions::new().write(true).open(status).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(age);
+        status.set_modified(at).unwrap();
+        let (_, status) = Ticket::read_in(&dir, &id).unwrap();
+        let v = json::parse(status.as_bytes()).unwrap();
+        v["state"].text().to_owned()
+    };
+    // The longest start, and as long as an answer about it may take on top.
+    assert_eq!(state(18), "starting");
+    assert_eq!(state(60), "interrupted");
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
 fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard() {
     let path = std::env::temp_dir().join(super::random_code().unwrap());
     fs::create_dir(&path).unwrap();
@@ -469,4 +542,37 @@ fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard(
     drop(guard);
     assert!(!ticket.following());
     fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answered_message_does_not_look_cut_off_when_nothing_new_can_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(super::random_code().unwrap());
+    let id = "a".repeat(32);
+    let ticket = Ticket {
+        id: id.clone(),
+        path: dir.join(&id),
+        persistent: true,
+        provider: "codex".into(),
+        revision: 1,
+        session: String::new(),
+        own: false,
+    };
+    fs::create_dir_all(&ticket.path).unwrap();
+    let rights = |mode| fs::set_permissions(dir.join(&id), fs::Permissions::from_mode(mode));
+    let mut receipt = Tracker::begin(ticket).unwrap();
+    // No other file finds a place in the folder, as on a disk that is full.
+    rights(0o500).unwrap();
+    receipt.session("s1");
+    receipt.accepted();
+    receipt.finish("done", "accepted", Some("s1"));
+    drop(receipt);
+    let (ticket, status) = Ticket::read_in(&dir, &id).unwrap();
+    rights(0o700).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let status = json::parse(status.as_bytes()).unwrap();
+    assert_eq!(status["state"].text(), "done", "{}", status.encode());
+    assert_eq!(status["delivery"].text(), "accepted");
+    assert_eq!(ticket.session, "s1");
 }

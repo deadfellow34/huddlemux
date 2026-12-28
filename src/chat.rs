@@ -12,9 +12,12 @@ use std::{
     borrow::Cow,
     env,
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+
+mod context;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AcpChoice {
     pub model: Option<String>,
@@ -54,6 +57,8 @@ pub struct Chat {
     /// How the user wants to be answered, as a window over SSH has said. Without it counts
     /// what this computer keeps.
     pub persona: Option<std::sync::Arc<crate::persona::Persona>>,
+    /// What the assistant has said about its settings and tool servers.
+    pub(crate) told: crate::subscription::Told,
 }
 
 impl Chat {
@@ -80,17 +85,25 @@ impl Chat {
             effort: None,
             acp_choice: Default::default(),
             thinking: Default::default(),
-            stats: s.usage,
+            // Codex tells its own sum, and the sub-agents are not in it. What is missing here is
+            // counted when the chat goes on (`archive::ledger::catch_up`).
+            stats: if s.partial || s.log.connection == Connection::Codex && s.agents > 0 {
+                Stats::default()
+            } else {
+                s.usage
+            },
             context: if s.log.connection.profile().is_some()
                 && s.log.connection != Connection::LocalAcp(crate::connection::Profile::Antigravity)
             {
                 None
             } else {
-                s.log.calls.last().map(|c| {
-                    if s.log.connection.provider() == Provider::Claude
-                        || s.log.connection
-                            == Connection::LocalAcp(crate::connection::Profile::Antigravity)
-                    {
+                let agy = s.log.connection.profile().is_some();
+                // What Claude Code says itself, for example about an error, has no tokens.
+                let last = s.log.calls.iter().rev().find(|c| c.tokens.total > 0);
+                // Without its log only the sums of whole turns are known of agy.
+                let last = last.filter(|c| !agy || c.key.is_some());
+                last.map(|c| {
+                    if s.log.connection.provider() == Provider::Claude || agy {
                         c.tokens.input
                     } else {
                         c.tokens.total
@@ -122,6 +135,7 @@ impl Chat {
             fork: None,
             interrupted: s.log.connection.api() && s.log.skipped > 0,
             persona: None,
+            told: Default::default(),
         };
         Ok(chat)
     }
@@ -142,6 +156,11 @@ impl Chat {
                 row["effort"].text()
             } else if row["type"].text() == "turn_context" {
                 p["effort"].text()
+            } else if chat.connection == Connection::Claude
+                && row["type"].text() == "assistant"
+                && !row["isSidechain"].yes()
+            {
+                row["effort"].text()
             } else {
                 ""
             };
@@ -150,6 +169,9 @@ impl Chat {
             }
             if row["type"].text() == "compacted" {
                 chat.context = None;
+            }
+            if chat.connection == Connection::Claude {
+                chat.context = context::after(row, chat.context)
             }
             if p["type"].text() == "token_count" {
                 if let Some(n) = p["info"]["model_context_window"].number() {
@@ -160,6 +182,12 @@ impl Chat {
                 }
             }
         });
+        // Claude Code does not start with a level that it does not know.
+        if chat.connection == Connection::Claude
+            && crate::catalog::Catalog::default().validate(&chat).is_err()
+        {
+            chat.effort = None
+        }
         Ok(chat)
     }
     pub fn new(provider: Provider, model: Option<String>) -> Result<Self, String> {
@@ -197,6 +225,7 @@ impl Chat {
             fork: None,
             interrupted: false,
             persona: None,
+            told: Default::default(),
         })
     }
     /// The provider may resume a session with its defaults. Reapply only
@@ -213,6 +242,14 @@ impl Chat {
             effort: current(&settings.effort),
             mode: current(&settings.mode),
         };
+    }
+    /// The own mode of its agent that this chat had in an earlier connection. What was picked
+    /// in this one counts more.
+    pub(crate) fn had_mode(&mut self, id: &str) {
+        let known = self.connection.profile().is_some() && (1..=256).contains(&id.len());
+        if known && self.acp_choice.mode.is_none() {
+            self.acp_choice.mode = Some(id.into())
+        }
     }
     pub fn select(&mut self, model: Option<String>, effort: Option<String>) -> Result<(), String> {
         if self.connection.profile().is_some() {
@@ -315,23 +352,31 @@ pub fn validate(value: &str) -> Result<(), String> {
     }
 }
 
-fn tail(file: &Path, mut visit: impl FnMut(&json::Value<'_>)) {
-    const TAIL: u64 = 2 * 1024 * 1024;
-    let Ok(file) = File::open(file) else { return };
-    let mut reader = BufReader::new(file);
-    if reader.get_ref().metadata().is_ok_and(|m| m.len() > TAIL)
-        && (reader.seek(SeekFrom::End(-(TAIL as i64))).is_err()
-            || reader.skip_until(b'\n').is_err())
-    {
-        return;
-    }
-    let mut bytes = Vec::new();
-    while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
-        if let Some(v) = json::parse(&bytes) {
-            visit(&v)
+/// So much of the end of a log is read for its last messages.
+const TAIL: u64 = 2 * 1024 * 1024;
+/// Whether that is not all of it.
+pub fn longer(file: &Path) -> bool {
+    file.metadata().is_ok_and(|log| log.len() > TAIL)
+}
+/// The last lines of a log. None of one that cannot be read.
+fn end(file: &Path) -> Vec<u8> {
+    let read = || {
+        let mut reader = BufReader::new(File::open(file)?);
+        if reader.get_ref().metadata()?.len() > TAIL {
+            reader.seek(SeekFrom::End(-(TAIL as i64)))?;
+            reader.skip_until(b'\n')?;
         }
-        bytes.clear();
-    }
+        let mut lines = Vec::new();
+        reader.read_to_end(&mut lines)?;
+        std::io::Result::Ok(lines)
+    };
+    read().unwrap_or_default()
+}
+fn rows(lines: &[u8]) -> impl Iterator<Item = json::Value<'_>> {
+    lines.split(|&b| b == b'\n').filter_map(json::parse)
+}
+fn tail(file: &Path, mut visit: impl FnMut(&json::Value<'_>)) {
+    rows(&end(file)).for_each(|v| visit(&v))
 }
 /// One visible message of a conversation log. `at` is the provider's own
 /// time in Unix seconds; None when the log has none (never guessed).
@@ -347,7 +392,7 @@ pub struct Message {
 }
 /// How Claude Code begins the summary that takes the place of a conversation once its
 /// context is full. It stands in the log as a message of the user.
-const RECAP: &str = "This session is being continued from a previous conversation";
+pub(crate) const RECAP: &str = "This session is being continued from a previous conversation";
 /// The program wrote this message of the user, to go on after a full context. Only the
 /// text tells it: older programs on another computer hand over nothing else.
 pub fn recap(text: &str) -> bool {
@@ -359,22 +404,37 @@ pub fn recap(text: &str) -> bool {
     let head = &text[..end];
     head.lines().any(|line| line.starts_with(RECAP))
 }
+/// It writes each message once. The others repeat one in several records.
+pub(crate) const ONCE: Provider = Provider::Acp(crate::connection::Profile::Antigravity);
 pub fn excerpt(file: &Path, api: bool, provider: Provider) -> Vec<(bool, String)> {
+    last(file, api, provider, |_| ())
+}
+/// The last messages of a log. `before` gets those that stand before them, as far as they
+/// were read.
+pub fn last(
+    file: &Path,
+    api: bool,
+    provider: Provider,
+    mut before: impl FnMut((bool, String)),
+) -> Vec<(bool, String)> {
     let mut lines = std::collections::VecDeque::new();
     let mut push = |user: bool, text: &str, _: Option<i64>| {
         let text = crate::model::safe(text);
         let text = text.trim_matches('\n');
-        if text.trim().is_empty() || lines.back().is_some_and(|(u, t)| *u == user && t == text) {
+        let again = provider != ONCE && lines.back().is_some_and(|(u, t)| *u == user && t == text);
+        if text.trim().is_empty() || again {
             return;
         }
         while lines.len() >= 12 {
-            lines.pop_front();
+            lines.pop_front().into_iter().for_each(&mut before)
         }
-        // tail() already bounds the input. Cutting in the middle of a message
+        // end() already bounds the input. Cutting in the middle of a message
         // splits Markdown tables and makes duplicate provider events look distinct.
         lines.push_back((user, text.to_owned()));
     };
-    tail(file, |v| message(v, api, provider, &mut push));
+    // Antigravity cuts long messages in this log and has them whole in one beside it.
+    let whole = crate::archive::restored(file, provider, end(file));
+    rows(&whole).for_each(|v| message(&v, api, provider, &mut push));
     lines.into_iter().collect()
 }
 fn plausible(at: &i64) -> bool {
@@ -390,6 +450,27 @@ pub(crate) fn logged(v: &json::Value<'_>) -> Option<i64> {
     };
     crate::time::parse(raw).filter(plausible)
 }
+/// Where agy keeps the logs of its chats.
+fn antigravity_brain() -> Option<PathBuf> {
+    let set = std::env::var_os("HUDDLEMUX_AGY_BRAIN").filter(|v| !v.is_empty());
+    set.map(PathBuf::from).or_else(|| {
+        let home = PathBuf::from(crate::model::home()?);
+        Some(home.join(".gemini").join("antigravity-cli").join("brain"))
+    })
+}
+/// Whether the log of an Antigravity chat has no question. A session is there as soon as its
+/// models were looked at. Without the folder of the logs nobody can tell.
+pub(crate) fn antigravity_unasked(log: Option<&Path>) -> bool {
+    let Some(log) = log else {
+        return antigravity_brain().is_some_and(|dir| dir.is_dir());
+    };
+    let Ok(file) = std::fs::File::open(log) else {
+        return false;
+    };
+    let mark = b"\"USER_INPUT\"";
+    let mut lines = std::io::BufRead::split(std::io::BufReader::new(file), b'\n');
+    !lines.any(|line| line.map_or(true, |line| line.windows(mark.len()).any(|w| w == mark)))
+}
 /// On-disk transcript file written by Antigravity CLI for a conversation ID, if present.
 pub fn antigravity_transcript(remote: &str) -> Option<PathBuf> {
     if remote.is_empty()
@@ -399,18 +480,7 @@ pub fn antigravity_transcript(remote: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let root = std::env::var_os("HUDDLEMUX_AGY_BRAIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            Some(
-                PathBuf::from(crate::model::home()?)
-                    .join(".gemini")
-                    .join("antigravity-cli")
-                    .join("brain"),
-            )
-        })?;
-    let path = root
+    let path = antigravity_brain()?
         .join(remote)
         .join(".system_generated")
         .join("logs")
@@ -419,10 +489,10 @@ pub fn antigravity_transcript(remote: &str) -> Option<PathBuf> {
 }
 /// Extracts the user's message body from an Antigravity `USER_INPUT` record.
 pub(crate) fn antigravity_user_text(raw: &str) -> &str {
-    if let Some((_, rest)) = raw.split_once("<USER_REQUEST>")
-        && let Some((body, _)) = rest.split_once("</USER_REQUEST>")
-    {
-        return body.trim();
+    if let Some((_, rest)) = raw.split_once("<USER_REQUEST>") {
+        // The end is missing where agy has cut a long message in its log.
+        let body = rest.split_once("</USER_REQUEST>");
+        return crate::persona::unframed(body.map_or(rest, |(body, _)| body).trim());
     }
     let body = raw
         .split_once("<ADDITIONAL_METADATA>")
@@ -430,7 +500,15 @@ pub(crate) fn antigravity_user_text(raw: &str) -> &str {
     let body = body
         .split_once("<SYSTEM_MESSAGE>")
         .map_or(body, |(head, _)| head);
-    body.trim()
+    crate::persona::unframed(body.trim())
+}
+/// What agy has written down when its context was full. It stands in the log among notes for
+/// the model. It is told like the summary of Claude Code, which every window knows.
+pub(crate) fn antigravity_summary(raw: &str) -> Option<String> {
+    let (_, rest) = raw.split_once("<summary>")?;
+    let summary = rest.rfind("</summary>").map_or(rest, |end| &rest[..end]);
+    let summary = summary.trim();
+    (!summary.is_empty()).then(|| format!("{RECAP} that ran out of context.\n\n{summary}"))
 }
 /// Whose message a record of Claude Code is: the user's or not. None for what
 /// belongs to no message of the main conversation.
@@ -478,6 +556,16 @@ pub(crate) fn pictures<'v>(
     let p = &v["payload"];
     let content = match provider {
         _ if api => return Vec::new(),
+        Provider::Acp(crate::connection::Profile::Antigravity)
+            if v["type"].text() == "USER_INPUT" =>
+        {
+            // It keeps a copy of its own of every file that went with a message.
+            let media = v["media"].items().iter();
+            return media
+                .filter(|m| m["mime_type"].text().starts_with("image/"))
+                .map(|m| Named::Path(m["uri"].text()))
+                .collect();
+        }
         Provider::Codex if v["type"].text() != "event_msg" => return Vec::new(),
         Provider::Codex if p["type"].text() == "user_message" => {
             let web = p["images"].items().iter();
@@ -544,6 +632,11 @@ pub fn message(
                     push(true, text)
                 }
             }
+            "CHECKPOINT" => {
+                if let Some(text) = antigravity_summary(v["content"].text()) {
+                    push(true, &text)
+                }
+            }
             "PLANNER_RESPONSE" => {
                 let text = v["content"].text().trim();
                 if !text.is_empty() {
@@ -583,15 +676,68 @@ pub fn message(
         }
     } else if let Some(user) = speaker(v) {
         let content = content(v);
-        if let Some(text) = words(content.text()) {
-            push(user, &text)
-        }
-        for part in content.items() {
-            if part["type"].text() == "text" {
-                push(user, part["text"].text())
+        let texts = content.items().iter();
+        let texts = texts.filter(|part| part["type"].text() == "text");
+        let texts = texts.map(|part| part["text"].text());
+        for text in [content.text()].into_iter().chain(texts) {
+            // Of what the program wrote in the place of the user only the summary is shown.
+            if injected(v) && !recap(text) {
+                continue;
+            }
+            if let Some((user, text)) = told(user, text) {
+                push(user, &text)
             }
         }
     }
+}
+/// Written by Claude Code in the place of the user or the assistant, and marked so: the
+/// summary after a compaction, the news of a finished background task, and the answer that
+/// it puts after a stopped turn when the chat goes on in a new process.
+pub(crate) fn injected(row: &json::Value<'_>) -> bool {
+    let filler = || {
+        let mut parts = content(row).items().iter();
+        row["message"]["model"].text() == "<synthetic>"
+            && parts.any(|part| part["text"].text() == "No response requested.")
+    };
+    row["isCompactSummary"].yes() || row["origin"]["kind"].text() == "task-notification" || filler()
+}
+/// Claude Code writes this in the place of the user where a turn was stopped.
+pub(crate) fn stopped(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+    )
+}
+/// Who says a text of a Claude Code log, and how. The log has no place of its own for what a
+/// command has printed or that a turn was stopped, so both stand there as if the user had
+/// written them.
+pub(crate) fn told(user: bool, text: &str) -> Option<(bool, Cow<'_, str>)> {
+    if !user {
+        return Some((user, text.into()));
+    }
+    if stopped(text) {
+        return None;
+    }
+    let words = words(text)?;
+    match printed(text) {
+        Some(output) => (!output.is_empty()).then(|| (false, output.into())),
+        None => Some((user, words)),
+    }
+}
+/// What a command has printed that the user typed in Claude Code.
+fn printed(text: &str) -> Option<String> {
+    const TAGS: [&str; 4] = [
+        "local-command-stdout",
+        "local-command-stderr",
+        "bash-stdout",
+        "bash-stderr",
+    ];
+    let begins = |tag: &&&str| text.strip_prefix('<').is_some_and(|t| t.starts_with(**tag));
+    TAGS.iter().find(begins)?;
+    let parts = TAGS.iter().filter_map(|tag| within(text, tag));
+    let parts = parts.map(crate::jobs::bare).map(|s| s.trim().to_owned());
+    let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
+    Some(parts.join("\n"))
 }
 /// A text of a Claude Code log as somebody would say it. None for what Claude Code itself
 /// writes there when its model is changed: nobody has typed that.
@@ -611,17 +757,34 @@ pub(crate) fn commands(text: &str) -> bool {
 }
 /// The parts of a command stand between tags in the log.
 fn command(text: &str) -> Option<String> {
-    let within = |tag: &str| {
-        let (_, rest) = text.split_once(&format!("<{tag}>"))?;
-        Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
-    };
-    let name = within("command-name").filter(|name| commands(text) && !name.is_empty())?;
-    let words = within("command-args").unwrap_or_default();
+    if text.starts_with("<bash-input>") {
+        return Some(format!("!{}", within(text, "bash-input")?));
+    }
+    let name = within(text, "command-name").filter(|name| commands(text) && !name.is_empty())?;
+    let words = within(text, "command-args").unwrap_or_default();
     Some(format!("{name} {words}").trim_end().to_owned())
+}
+fn within<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_of_an_earlier_connection_never_replaces_one_that_was_picked_since() {
+        let agy = Connection::LocalAcp(crate::connection::Profile::Antigravity);
+        let mut chat = Chat::at(agy, "/".into(), None).unwrap();
+        chat.had_mode("");
+        assert_eq!(chat.acp_choice.mode, None);
+        chat.had_mode("accept-edits");
+        chat.had_mode("auto");
+        assert_eq!(chat.acp_choice.mode.as_deref(), Some("accept-edits"));
+        let mut claude = Chat::at(Connection::Claude, "/".into(), None).unwrap();
+        claude.had_mode("auto");
+        assert_eq!(claude.acp_choice.mode, None);
+    }
 
     #[test]
     fn a_summary_of_the_program_is_no_message_of_the_user() {
@@ -658,11 +821,67 @@ mod tests {
         for (text, typed) in [(skill, "/review src çok dikkatli"), (clear, "/clear")] {
             assert_eq!(read(&row(text), false, Provider::Claude)[0].text, typed);
         }
-        // What another command has printed is still there.
-        let cost = "<local-command-stdout>Total cost: $0.12</local-command-stdout>";
-        for text in ["Modeli değiştir", "<b>Soru</b>", "/model", cost] {
+        for text in ["Modeli değiştir", "<b>Soru</b>", "/model"] {
             let read = read(&row(text), false, Provider::Claude);
             assert_eq!((read.len(), read[0].text.as_str()), (1, text));
+        }
+    }
+    #[test]
+    fn what_the_program_wrote_is_no_message_of_the_user() {
+        let row = |text: &str, more: &str| {
+            let text = json::quote(text);
+            let row = format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text","text":{text}}}]}}{more}}}"#
+            );
+            read(&row, false, Provider::Claude)
+        };
+        // The news of a background task, and where a turn was stopped.
+        let news = "<task-notification>\n<task-id>b1</task-id>\n</task-notification>";
+        let origin = r#","origin":{"kind":"task-notification"}"#;
+        assert!(row(news, origin).is_empty());
+        for text in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+            "<local-command-stdout></local-command-stdout>",
+        ] {
+            assert!(row(text, "").is_empty(), "{text}");
+        }
+        assert_eq!(
+            row(&format!("{RECAP}. Özet"), r#","isCompactSummary":true"#).len(),
+            1
+        );
+        // Stands after a stopped turn when the chat goes on in a new process.
+        let filler = |model: &str| {
+            let row = format!(
+                r#"{{"type":"assistant","message":{{"model":"{model}","content":[{{"type":"text","text":"No response requested."}}]}},"isApiErrorMessage":false}}"#
+            );
+            read(&row, false, Provider::Claude).len()
+        };
+        assert_eq!((filler("<synthetic>"), filler("claude-haiku-5-5")), (0, 1));
+        // What a command has printed is still there, as an answer.
+        for (text, user, told) in [
+            (
+                "<local-command-stdout>Total cost: \u{1b}[1m$0.12\u{1b}[0m</local-command-stdout>",
+                false,
+                "Total cost: $0.12",
+            ),
+            (
+                "<bash-stdout>a.rs</bash-stdout><bash-stderr>yok</bash-stderr>",
+                false,
+                "a.rs\nyok",
+            ),
+            ("<bash-input>ls src</bash-input>", true, "!ls src"),
+            (
+                "[Request interrupted by user] ne demek?",
+                true,
+                "[Request interrupted by user] ne demek?",
+            ),
+        ] {
+            let read = row(text, "");
+            assert_eq!(
+                (read.len(), read[0].user, read[0].text.as_str()),
+                (1, user, told)
+            );
         }
     }
 
@@ -673,6 +892,42 @@ mod tests {
         (chat.mode, chat.plan) = (Mode::Full, true);
         chat.restrain();
         assert_eq!((chat.mode, chat.plan), (Mode::Provider, false));
+    }
+
+    #[test]
+    fn a_reopened_claude_chat_keeps_the_effort_of_its_last_answer() {
+        let dir = env::temp_dir();
+        let file = dir.join(format!("hmux-effort-{}.jsonl", std::process::id()));
+        let row = |effort: &str, side: bool| {
+            format!(
+                r#"{{"isSidechain":{side},"message":{{"model":"claude-opus-5-6","role":"assistant","content":[]}},"type":"assistant","effort":"{effort}"}}"#
+            )
+        };
+        // What Claude Code writes itself, for example about an error, names none.
+        let own = r#"{"isSidechain":false,"message":{"model":"<synthetic>","content":[]},"type":"assistant"}"#;
+        let asked = r#"{"type":"user","effort":"low","message":{"role":"user","content":"Soru"}}"#;
+        for (rows, effort) in [
+            (vec![row("high", false), row("max", false)], Some("max")),
+            (
+                vec![row("max", false), own.into(), asked.into()],
+                Some("max"),
+            ),
+            (vec![row("max", false), row("low", true)], Some("max")),
+            // A level that Claude Code does not start with.
+            (vec![row("turbo", false)], None),
+            (vec![own.into()], None),
+        ] {
+            std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+            let mut chat = Chat::at(Connection::Claude, dir.clone(), None).unwrap();
+            chat.model = Some("claude-opus-5-6".into());
+            chat.source = Some(file.clone());
+            assert_eq!(
+                chat.restore().unwrap().effort.as_deref(),
+                effort,
+                "{rows:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

@@ -73,8 +73,8 @@ pub fn day_breaks(
 pub fn turn_footer(a: &Attempt) -> Option<String> {
     let end = time::clock(a.ended?);
     Some(match a.started {
-        Some(_) => format!("{} sürdü · {end}", time::elapsed(a.seconds())),
-        None => end,
+        Some(_) if a.seconds() > 0 => format!("{} sürdü · {end}", time::elapsed(a.seconds())),
+        _ => end,
     })
 }
 

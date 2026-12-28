@@ -25,6 +25,7 @@ use huddlemux_core::{
     connection::Connection,
     model::Provider,
     progress::Detail,
+    stream::needed,
     time,
 };
 use iced::{
@@ -126,6 +127,7 @@ impl App {
         match piece.kind {
             Kind::Answer | Kind::Word | Kind::Reply => true,
             Kind::Proposal => !piece.text.trim().is_empty(),
+            Kind::Remark if needed(&piece.text) => true,
             // Claude Code sums up its steps in remarks.
             Kind::Remark => {
                 let steps = p.steps || a.connection.provider() != Provider::Claude;
@@ -213,7 +215,7 @@ impl App {
         let steps = p.show_summary(a.connection) && p.steps;
         let folds = self.folds(d, a);
         let open = !folds || self.unfolded(a);
-        page = page.push(a.own.then(|| small(crate::chores::OWN, c.muted)));
+        page = page.push(crate::chores::begun_by(d, a).map(|words| small(words, c.muted)));
         if folds || live && d.raw.is_empty() {
             let waits = live && self.current().wants().is_some();
             let told = Told {
@@ -370,6 +372,8 @@ impl App {
                 None if note => self.remark(i, d, n, c),
                 None => self.prose(i, d, n, c),
             },
+            // It is a word of Huddlemux, and is in its language.
+            Kind::Remark if needed(&piece.text) => small(piece.text.as_str(), c.muted),
             Kind::Remark if a.connection.provider() == Provider::Claude => self.aside(i, d, n, c),
             Kind::Remark if note => self.remark(i, d, n, c),
             Kind::Remark => self.prose(i, d, n, c),
