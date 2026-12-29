@@ -1,5 +1,5 @@
-//! The choice of the shell that runs the lines of "Komut satırı", and that opens with
-//! "Terminalde aç". Every computer keeps its own, so over SSH the one over there is chosen.
+//! The choice of the shell that a terminal opens with, in the panel and in a window of its
+//! own. Every computer keeps its own, so over SSH the one over there is chosen.
 use crate::{
     app::{App, Msg, blocking},
     extra,
@@ -159,16 +159,17 @@ impl App {
     pub(crate) fn shell_settings(&self, c: Ink) -> [Option<El<'_>>; 2] {
         let words = match cfg!(windows) {
             true => {
-                "“Terminalde aç” ve “Komut satırı” bunu açar. Otomatik: varsa PowerShell 7, yoksa Windows’un PowerShell’i."
+                "Yeni terminaller bununla açılır. Otomatik: varsa PowerShell 7, yoksa Windows’un PowerShell’i."
             }
-            false => "“Komut satırı” ve ! ile yazdığın satırlar bunda çalışır.",
+            false => "Yeni terminaller bununla açılır, ! ile yazdığın satırlar da bunda çalışır.",
         };
         let here = self.shell_picker(String::new(), c);
         let here = here.map(|pick| setting(TITLE, words, pick, c));
         let place = self.shell_place().filter(|place| !place.is_empty());
         let there = place.and_then(|place| self.shell_picker(place, c));
         let there = there.zip(self.far_place()).map(|(pick, (_, _, name))| {
-            let words = "Bu bilgisayarın “Komut satırı” bunda çalışır. Seçimi o bilgisayar tutar.";
+            let words =
+                "Bu bilgisayardaki yeni terminaller bununla açılır. Seçimi o bilgisayar tutar.";
             setting(format!("{TITLE}: {name}"), words, pick, c)
         });
         [here, there]

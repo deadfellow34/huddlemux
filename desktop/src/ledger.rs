@@ -14,6 +14,8 @@ use std::{
     sync::PoisonError,
     time::{Duration, Instant},
 };
+pub(crate) mod kept;
+pub(crate) mod past;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +39,10 @@ pub enum Act {
     Seek(u64, i64),
     /// The log of a chat was read, for the tab with this number.
     Told(u64, String, Option<Box<Ledger>>),
+    /// The same for one that the chat has left, by its key.
+    Before(u64, String, past::Told),
+    /// Shows the numbers of this assistant alone, or those of all again.
+    Pick(huddlemux_core::connection::Connection),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -53,6 +59,10 @@ pub struct Spent {
 #[derive(Default)]
 pub struct Book {
     pub(crate) told: Option<Box<Ledger>>,
+    /// The logs of the assistants before this one, the newest first.
+    pub(crate) before: Vec<past::Before>,
+    chain: Option<past::Stamp>,
+    pub(crate) picked: Option<huddlemux_core::connection::Connection>,
     seek: Option<(i64, usize)>,
     /// The chat that it is about, whether an answer was written, and how many messages
     /// there were when that was looked at last.
@@ -85,6 +95,17 @@ pub(crate) fn hotspot_doc(docs: &[Doc], at: i64) -> Option<&Doc> {
     best
 }
 
+impl Book {
+    /// Another log is read from now on. What came before it stays.
+    fn anew(&mut self) -> Self {
+        let mut old = std::mem::take(self);
+        self.before = std::mem::take(&mut old.before);
+        self.chain = old.chain.take();
+        self.picked = old.picked;
+        old
+    }
+}
+
 /// Adds what was used on top.
 fn join(sum: &mut Stats, more: &Stats) {
     sum.tokens += more.tokens;
@@ -113,8 +134,9 @@ fn nearest_turn(turns: &[Turn], sorted: bool, at: i64) -> Option<usize> {
 }
 
 /// Gives each answer what was used between its question and the next one. It stands at the
-/// last message of the answer.
-pub(crate) fn share(docs: &mut [Doc], turns: &[Turn], live: bool) {
+/// last message of the answer. The first `kept` messages came from another assistant: what is
+/// known of them stays when their turn is not found.
+pub(crate) fn share(docs: &mut [Doc], turns: &[Turn], live: bool, kept: usize) {
     let asked: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].asked()).collect();
     let sorted = turns.is_sorted_by_key(|t| t.at);
     let place = |i: usize| {
@@ -124,7 +146,8 @@ pub(crate) fn share(docs: &mut [Doc], turns: &[Turn], live: bool) {
         (turns[candidate].at.abs_diff(at) <= limit as u64).then_some(candidate)
     };
     let places: Vec<_> = asked.iter().map(|&i| place(i)).collect();
-    docs.iter_mut().for_each(|doc| doc.spent = None);
+    let own = docs.iter_mut().skip(kept);
+    own.for_each(|doc| doc.spent = None);
     for (n, (&i, from)) in asked.iter().zip(&places).enumerate() {
         let end = asked.get(n + 1).copied().unwrap_or(docs.len());
         // Of the running answer nothing is said before it has ended.
@@ -166,8 +189,15 @@ impl Tab {
     }
     fn shares(&mut self) {
         let live = self.live().is_some();
-        if let Some(told) = &self.book.told {
-            share(&mut self.docs, &told.turns, live)
+        let kept = self.continuation.as_ref().map_or(0, |c| c.through);
+        let turns = self.book.turns();
+        if self.book.told.is_some() {
+            share(&mut self.docs, &turns, live, kept)
+        } else if !turns.is_empty() {
+            // The own log is not read yet, or there is none. What its answers used stands
+            // already, or nobody knows it, and the earlier logs do not know it either.
+            let earlier = kept.min(self.docs.len());
+            share(&mut self.docs[..earlier], &turns, false, earlier)
         }
     }
     /// Looks whether something has happened that changes the numbers.
@@ -181,7 +211,7 @@ impl Tab {
         if self.book.seen.as_ref() != Some(&now) {
             let other = self.book.seen.as_ref().is_none_or(|seen| seen.0 != now.0);
             if other {
-                self.book = Book::default()
+                self.book.anew();
             }
             self.book.seen = Some(now);
             self.shares();
@@ -200,13 +230,8 @@ impl Tab {
             true => Some(self.book.base.unwrap_or(now)),
             false => None,
         };
-        let before = std::mem::replace(
-            &mut self.book,
-            Book {
-                base,
-                ..Default::default()
-            },
-        );
+        let before = self.book.anew();
+        (self.book.base, self.book.seek) = (base, before.seek);
         let Some(from) = before.base.filter(|_| !live) else {
             return;
         };
@@ -247,6 +272,14 @@ impl Tab {
 }
 impl App {
     pub(crate) fn ledger_act(&mut self, act: Act) -> Task<Msg> {
+        let act = match act {
+            Act::Before(id, key, told) => return self.past_told(id, &key, told),
+            Act::Pick(conn) => {
+                self.picks_spender(conn);
+                return Task::none();
+            }
+            act => act,
+        };
         if let Act::Seek(tab, at) = act
             && self.current().id == tab
         {
@@ -261,12 +294,16 @@ impl App {
         }
         Task::none()
     }
+    fn picks_spender(&mut self, conn: huddlemux_core::connection::Connection) {
+        let book = &mut self.tab().book;
+        book.picked = (book.picked != Some(conn)).then_some(conn)
+    }
     fn seek_hotspot(&mut self) -> Task<Msg> {
         let t = self.current();
         let Some((at, previous)) = t.book.seek else {
             return Task::none();
         };
-        if t.loading {
+        if t.reads_older() || t.settles_older() {
             return Task::none();
         }
         if let Some(doc) = hotspot_doc(&t.docs, at) {
@@ -276,7 +313,7 @@ impl App {
         }
         let count = t.docs.len();
         if !t.busy
-            && t.end.is_some()
+            && t.has_older()
             && count != previous
             && t.docs
                 .iter()
@@ -306,6 +343,7 @@ impl App {
         self.tab().turns_page(seen);
         let mut tasks = vec![
             self.seek_hotspot(),
+            self.past_follows(),
             match self.current().ssh {
                 Some(_) => self.ssh_ledger(),
                 None => self.reads_book(self.active),
@@ -370,10 +408,8 @@ impl App {
                 tools: tools.map(|(name, n)| (name.to_owned(), n)).into(),
                 agents: 26,
                 seconds: 140_137,
-                skipped_turns: 0,
-                partial_coverage: false,
-                turns: Vec::new(),
                 whole: true,
+                ..Default::default()
             })),
             seen: Some((name, false, t.docs.len())),
             ..Book::default()
@@ -389,6 +425,7 @@ impl App {
         let t = self.current();
         let live = t.keeps_book() && t.live().is_some() && self.book_shown();
         let waits = t.book.due.is_some();
-        (live || waits).then(|| iced::time::every(PULSE).map(|_| Act::Pulse.into()))
+        let pulse = (live || waits).then_some(PULSE).or(t.book.looks_back());
+        pulse.map(|pulse| iced::time::every(pulse).map(|_| Act::Pulse.into()))
     }
 }

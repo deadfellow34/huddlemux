@@ -1,6 +1,6 @@
 //! Takes back what a turn changed, or makes it again. Later edits can be
 //! preserved if they merge cleanly. Show the result before writing.
-use super::{Act, At};
+use super::{Act, At, Proposal};
 use crate::lang::text;
 use crate::{
     app::{App, Msg, Page, blocking, focus},
@@ -13,8 +13,9 @@ use crate::{
     view::{El, cut, glyph, small},
 };
 use huddlemux_core::{
-    git::snapshot::{FileChange, Kind, Restore},
+    git::snapshot::{FileChange, Kind},
     model::clean,
+    turns::{Done, Row, Shown},
 };
 use iced::{
     Color,
@@ -22,8 +23,6 @@ use iced::{
     Padding, Task,
     widget::{Column, column, container, row},
 };
-use std::path::PathBuf;
-
 /// Files the question lists. All of them stand in the window with the lines.
 const ROWS: usize = 40;
 const WIDTH: f32 = 560.;
@@ -33,20 +32,16 @@ const AROUND: f32 = 222.;
 const LINE: f32 = 34.;
 const TALL: f32 = 420.;
 
+/// The answers were read again while the question stood there.
+pub(crate) const ANEW: &str = "Sohbet yenilendi. Bir daha dene.";
+
 /// The question before files are written.
 pub struct Ask {
     at: At,
     /// The change is made again.
     again: bool,
     /// It can also be that no file can be put back.
-    plan: Result<Box<Restore>, String>,
-}
-/// To make a change again, the turn is read backwards: a file that it renamed goes
-/// by its old name there, and by its new one on the card. This leads from one to
-/// the other.
-fn named(file: &FileChange, again: bool) -> String {
-    let other = file.from.as_ref().filter(|_| again);
-    other.unwrap_or(&file.path).clone()
+    plan: Result<Box<Proposal>, String>,
 }
 fn verb(kind: Kind, again: bool, c: Ink) -> (&'static str, Color) {
     match (kind, again) {
@@ -61,42 +56,33 @@ fn verb(kind: Kind, again: bool, c: Ink) -> (&'static str, Color) {
 
 impl App {
     pub(super) fn ask_back(&mut self, at: At, path: Option<String>, again: bool) -> Task<Msg> {
-        let records = self.records.clone();
+        if let Some(why) = self.refuses_back(at.tab) {
+            return why;
+        }
+        let way = self.way_to(at);
         let Some(t) = self.touched_at(at).filter(|t| !t.busy) else {
             return Task::none();
         };
-        let Some((before, after)) = t.kept.clone() else {
-            return Task::none();
-        };
-        let dir = t.dir.clone();
-        let files = t.files.iter().filter(|f| {
+        let there = t.files.iter().any(|f| {
             let meant = path.as_ref().is_none_or(|p| *p == f.path);
             meant && t.back.contains(&f.path) == again
         });
-        let paths: Vec<_> = files.map(|f| named(f, again)).collect();
-        if paths.is_empty() {
+        if t.kept.is_none() || !there {
             return Task::none();
         }
-        if self.at_work(&dir) {
+        let turn = t.turn();
+        if self.works_at(&turn.dir) {
             return self.toast(Toast::error(BUSY));
         }
         if let Some(t) = self.touched_at(at) {
             t.busy = true
         }
         blocking(
-            move || {
-                let (from, to) = if again {
-                    (&after, &before)
-                } else {
-                    (&before, &after)
-                };
-                let plan = |store: &_| Restore::selective(store, &dir, from, to, &paths);
-                records.with(plan).map(Box::new)
-            },
+            move || way?.look(turn, path, again).map(Box::new),
             move |plan| Act::Ready(at, again, plan).into(),
         )
     }
-    pub(super) fn back_asked(&mut self, at: At, again: bool, plan: Result<Box<Restore>, String>) {
+    pub(super) fn back_asked(&mut self, at: At, again: bool, plan: Result<Box<Proposal>, String>) {
         if let Some(t) = self.touched_at(at) {
             t.busy = false
         }
@@ -109,80 +95,85 @@ impl App {
         let Some(Ask { at, again, plan }) = ask.filter(|_| yes) else {
             return focus();
         };
-        let Some(plan) = plan.ok().filter(|p| !p.files().is_empty()) else {
+        let Some(plan) = plan.ok().filter(|p| p.shown.count > 0) else {
             return focus();
         };
         let Some(dir) = self.touched_at(at).map(|t| t.dir.clone()) else {
-            return focus();
+            return self.toast(Toast::error(ANEW));
         };
         // A turn may have begun since the question was asked.
-        if self.at_work(&dir) {
+        if self.works_at(&dir) {
             return self.toast(Toast::error(BUSY));
         }
         if let Some(t) = self.touched_at(at) {
             t.busy = true
         }
-        let paths: Vec<_> = plan.files().iter().map(|f| named(f, again)).collect();
         let write = blocking(
-            move || plan.run(),
-            move |done| Act::Ended(at, again, paths.clone(), done).into(),
+            move || plan.run().map(Box::new),
+            move |done| Act::Ended(at, again, done).into(),
         );
         Task::batch([focus(), write])
+    }
+    /// Looks again at what is different in this project, wherever it is.
+    pub(crate) fn files_changed(&mut self, dir: std::path::PathBuf) -> Task<Msg> {
+        match crate::reader::space_of(&dir) {
+            None => self.look_at(dir, true),
+            Some(space)
+                if self
+                    .current()
+                    .ssh
+                    .as_ref()
+                    .is_some_and(|s| s.space == space) =>
+            {
+                self.far_again()
+            }
+            Some(_) => Task::none(),
+        }
     }
     pub(super) fn back_ended(
         &mut self,
         at: At,
         again: bool,
-        paths: Vec<String>,
-        result: Result<(usize, Option<PathBuf>), String>,
+        result: Result<Box<Done>, String>,
     ) -> Task<Msg> {
         let mut dir = None;
         if let Some(t) = self.touched_at(at) {
             t.busy = false;
             dir = Some(t.dir.clone());
-            if result.is_ok() {
-                for path in paths {
-                    if again {
-                        t.back.remove(&path);
-                    } else {
-                        t.back.insert(path);
-                    }
-                }
+            if let Ok(done) = &result {
+                t.back.clone_from(&done.turn.back)
             }
         }
         // The card and the window with the lines say it themselves.
         let seen = self.page == Page::Chat && self.current().id == at.tab;
+        let look = dir.map_or_else(Task::none, |dir| self.files_changed(dir));
         let toast = match result {
             Err(why) => Toast::error(why),
-            Ok((_, None)) if seen => {
-                self.toast = None;
-                return dir.map_or_else(Task::none, |dir| self.look_at(dir, true));
-            }
-            Ok((count, rest)) => {
+            Ok(all) => {
+                let count = all.count;
                 let done = if again {
                     format!("{count} dosyadaki değişiklik yeniden uygulandı.")
                 } else {
                     format!("{count} dosya eski haline döndü.")
                 };
-                match rest {
-                    // The words are the only trace of that folder.
-                    Some(rest) => Toast::error(format!(
-                        "{done} Geçici klasör silinemedi, onu elle sil: {}",
-                        rest.display()
-                    )),
+                match all.rest {
+                    None if seen => {
+                        self.toast = None;
+                        return look;
+                    }
+                    Some(rest) => Toast::error(leftover(&done, &rest)),
                     None if again => Toast::new(done),
                     None => Toast::new(done).action("Yeniden uygula", Act::Redo(at, None).into()),
                 }
             }
         };
-        let look = dir.map_or_else(Task::none, |dir| self.look_at(dir, true));
         Task::batch([self.toast(toast), look])
     }
     /// Files are being put back. They would stay half done if Ortak ended now.
     pub(crate) fn puts_back(&self) -> bool {
         let turns = self.tabs.iter().flat_map(|t| &t.docs);
         let turns = turns.filter_map(|d| d.attempt.as_ref()?.touched.as_ref());
-        turns.into_iter().any(|t| t.busy)
+        turns.into_iter().any(|t| t.busy) || self.returned.writes()
     }
     pub(crate) fn restore_form(&self, c: Ink) -> Option<El<'_>> {
         let ask = self.current().restore.as_ref()?;
@@ -198,22 +189,23 @@ impl App {
                 let why = column![notice("warn", c.gold, why, c)];
                 (format!("Bu değişiklik {not}"), why, close())
             }
-            Ok(plan) if plan.files().is_empty() => match plan.left() {
+            Ok(plan) if plan.shown.count == 0 => match &plan.shown.left[..] {
                 [one] => {
                     let title = format!("{} {not}", cut(name(&one.path), 40));
-                    let why = text(one.why()).size(13).line_height(1.45).color(c.fg);
+                    let why = text(one.why.as_str())
+                        .size(13)
+                        .line_height(1.45)
+                        .color(c.fg);
                     (title, column![place(&one.path, c), why], close())
                 }
                 all => {
-                    let title = format!("{} dosya {not}", all.len());
-                    (
-                        title,
-                        column![self.plan_list(plan, ask.again, 0., c)],
-                        close(),
-                    )
+                    let title = format!("{} dosya {not}", plan.shown.stay.max(all.len()));
+                    let list = self.plan_list(&plan.shown, ask.again, 0., c);
+                    (title, column![list], close())
                 }
             },
             Ok(plan) => {
+                let plan = &plan.shown;
                 let (act, look) = match ask.again {
                     true => ("Yeniden uygula", Look::Primary),
                     false => ("Geri al", Look::Danger),
@@ -223,8 +215,9 @@ impl App {
                     press(act, look, Some(Act::Answer(true).into()))
                 ];
                 let about = |words| text(words).size(13).line_height(1.45).color(c.muted);
-                if let ([one], []) = (plan.files(), plan.left()) {
-                    let [mut to, mixed] = remarks(plan, one);
+                if let ([row], []) = (&plan.files[..], &plan.left[..]) {
+                    let one = &row.file;
+                    let [mut to, mixed] = remarks(row);
                     // The title has both names, so only another folder is news.
                     to = to.filter(|_| {
                         let from = one.from.as_deref().unwrap_or_default();
@@ -233,7 +226,7 @@ impl App {
                     let notes = [to, mixed].into_iter().flatten();
                     let notes = notes.map(|note| small(note, c.muted));
                     let notes = Column::with_children(notes).spacing(4);
-                    let (title, detail) = if plan.merge_preview(&one.path).is_some() {
+                    let (title, detail) = if row.merge.is_some() {
                         (act.to_owned(), MERGE)
                     } else {
                         (question(one, ask.again), alone(ask.again))
@@ -241,31 +234,15 @@ impl App {
                     let body = column![place(&one.path, c).push(notes), about(detail)];
                     (title, body, bar)
                 } else {
-                    let count = plan.files().len();
-                    let title = if plan
-                        .files()
-                        .iter()
-                        .any(|f| plan.merge_preview(&f.path).is_some())
-                    {
+                    let count = plan.count;
+                    let title = if plan.files.iter().any(|row| row.merge.is_some()) {
                         act.to_owned()
                     } else if ask.again {
                         format!("{count} dosyadaki değişiklik yeniden uygulansın mı?")
                     } else {
                         format!("{count} dosya bu turdan önceki haline dönsün mü?")
                     };
-                    // What does not go along is said first.
-                    let stay = match plan.left() {
-                        [] => None,
-                        [one] => Some(format!(
-                            "1 dosya aynı kalacak: {}. {}",
-                            clean(&one.path),
-                            one.why()
-                        )),
-                        all => Some(format!(
-                            "{} dosya aynı kalacak, nedenleri listenin başında.",
-                            all.len()
-                        )),
-                    };
+                    let stay = staying(plan);
                     let line = if stay.is_some() { LINE } else { 0. };
                     let stay =
                         stay.map(|words| text(words).size(13).line_height(1.45).color(c.gold));
@@ -286,22 +263,33 @@ impl App {
     }
     /// What happens to every file, those that stay first. `line`: room for what is said
     /// over the list.
-    fn plan_list<'a>(&'a self, plan: &'a Restore, again: bool, line: f32, c: Ink) -> El<'a> {
+    pub(crate) fn plan_list<'a>(
+        &'a self,
+        plan: &'a Shown,
+        again: bool,
+        line: f32,
+        c: Ink,
+    ) -> El<'a> {
         let mut list = Column::new().spacing(7);
-        for left in plan.left().iter().take(ROWS) {
-            let notes = [Some(left.reason.to_owned()), None];
+        for left in plan.left.iter().take(ROWS) {
+            let notes = [Some(left.reason.clone()), None];
             list = list.push(entry("Aynı kalacak", c.gold, &left.path, notes, c))
         }
-        for file in plan.files().iter().take(ROWS) {
-            let (what, tone) = if plan.merge_preview(&file.path).is_some() {
+        for row in plan.files.iter().take(ROWS) {
+            let file = &row.file;
+            let (what, tone) = if row.merge.is_some() {
                 ("Birleştirme", c.fg)
             } else {
                 verb(file.kind, again, c)
             };
-            list = list.push(entry(what, tone, &file.path, remarks(plan, file), c))
+            let [first, mut second] = remarks(row);
+            if plan.between.contains(&file.path) {
+                second = Some(BETWEEN.into())
+            }
+            list = list.push(entry(what, tone, &file.path, [first, second], c))
         }
         let more = |count: usize| count.saturating_sub(ROWS);
-        let hidden = more(plan.files().len()) + more(plan.left().len());
+        let hidden = more(plan.count) + more(plan.stay);
         if hidden > 0 {
             list = list.push(small(format!("ve {hidden} dosya daha"), c.muted))
         }
@@ -312,6 +300,13 @@ impl App {
             .style(move |_| surface(c.sunken, c.edge, 8.))
             .into()
     }
+}
+/// The words are the only trace of that folder.
+pub(crate) fn leftover(done: &str, rest: &std::path::Path) -> String {
+    format!(
+        "{done} Geçici klasör silinemedi, onu elle sil: {}",
+        rest.display()
+    )
 }
 fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -349,15 +344,32 @@ fn question(file: &FileChange, again: bool) -> String {
 }
 const MERGE: &str =
     "Sonraki bağımsız düzenlemeler korunacak. İlk değişen satır yukarıda gösteriliyor.";
-/// What else happens to a file.
-fn remarks(plan: &Restore, file: &FileChange) -> [Option<String>; 2] {
-    if let Some(preview) = plan.merge_preview(&file.path) {
-        return [None, Some(preview.to_owned())];
+const BETWEEN: &str = "Yanıtlar arasında senin yaptığın değişiklik de geri alınır";
+/// What does not go along is said first.
+pub(crate) fn staying(plan: &Shown) -> Option<String> {
+    match (&plan.left[..], plan.stay) {
+        ([], _) => None,
+        ([one], 0..=1) => Some(format!(
+            "1 dosya aynı kalacak: {}. {}",
+            clean(&one.path),
+            one.why
+        )),
+        (_, all) => Some(format!(
+            "{} dosya aynı kalacak, nedenleri listenin başında.",
+            all
+        )),
     }
-    let to = file.from.as_ref();
+}
+/// What else happens to a file.
+fn remarks(row: &Row) -> [Option<String>; 2] {
+    if let Some(preview) = &row.merge {
+        return [None, Some(preview.clone())];
+    }
+    let to = row.file.from.as_ref();
     let to = to.map(|to| format!("{} olacak", clean(to)));
-    let mixed = plan.mixed(file);
-    let mixed = mixed.then(|| "Karışık satır sonları tek türe çevrilecek".to_owned());
+    let mixed = row
+        .mixed
+        .then(|| "Karışık satır sonları tek türe çevrilecek".to_owned());
     [to, mixed]
 }
 /// Where the only file of the question lies.

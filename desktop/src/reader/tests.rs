@@ -135,13 +135,11 @@ fn another_computer_and_no_folder_are_told() {
     a.prefs = Default::default();
     let _ = a.update(Msg::Do(Do::OpenFile));
     assert!(!a.palette_open() && sees(&a, "Önce klasör aç."));
-    a.far("Ofis", "/home/deniz/magaza".into());
+    // An older one there cannot tell its files, but it has its plain list.
+    a.far_from("Ofis", "/home/deniz/magaza".into(), true);
     let _ = a.update(Msg::Size(Size::new(1366., 768.)));
     show(&mut a);
-    assert!(sees(
-        &a,
-        "Dosyalar sekmesi bu bilgisayardaki projeler içindir."
-    ));
+    assert!(sees(&a, "Dosyalar burada açılamıyor"));
     let _ = a.update(Msg::Do(Do::OpenFile));
     assert!(!a.palette_open());
 }

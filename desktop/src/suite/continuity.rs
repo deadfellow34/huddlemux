@@ -1,20 +1,14 @@
 //! Explicit project-local hand-offs. Never replay a queue, prompt or permission.
-use super::{
-    Act, App, Dialog, El, Ink, Look, Msg, Tab, Task, blocking, extra, glyph, press, press_small,
-    small,
-};
+use super::{Act, App, Msg, Tab, Task, blocking, extra};
 use crate::{pictures, ssh};
 use huddlemux_core::{
     chat::Chat,
     json as wire,
     picture::{self, Picture},
     remote::bridge::{continuity, files},
-    system, time,
+    system,
 };
-use iced::widget::{
-    column, row,
-    text_editor::{Content, Cursor, Position},
-};
+use iced::widget::text_editor::{Content, Cursor, Position};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -22,27 +16,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIMIT: &str = "En çok 24 sekme ve 568 KB kodlanmış veri kaydedilebilir.";
-const FAILED: &str = "Çalışma alanı okunamadı.";
+const LIMIT: &str = "Kayıt fazla büyük. Görselleri veya bir sohbeti çıkar.";
+const FAILED: &str = "Kayıt okunamadı.";
 #[derive(Default)]
 pub struct State {
-    project: String,
-    photos: bool,
-    choices: Vec<Choice>,
-    report: Vec<Outcome>,
-    pending: bool,
-    epoch: u64,
-    versions: Value,
-    remove: String,
-    error: String,
+    pub(super) project: String,
+    pub(super) photos: bool,
+    pub(super) bare: bool,
+    pub(super) choices: Vec<Choice>,
+    pub(super) report: Vec<Outcome>,
+    pub(super) pending: bool,
+    pub(super) epoch: u64,
+    pub(super) versions: Value,
+    pub(super) remove: String,
+    pub(super) error: String,
 }
-struct Choice {
-    id: u64,
-    edit: bool,
-    title: String,
-    selected: bool,
-    bytes: usize,
-    images: Vec<(Picture, usize, bool)>,
+pub(super) struct Choice {
+    pub(super) id: u64,
+    pub(super) edit: bool,
+    pub(super) title: String,
+    pub(super) selected: bool,
+    pub(super) bytes: usize,
+    pub(super) images: Vec<(Picture, usize, bool)>,
 }
 impl Choice {
     fn new(tab: &Tab, edit: bool) -> Self {
@@ -88,7 +83,7 @@ impl Choice {
         }
         Ok((data, selected))
     }
-    fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         let mut count = 0usize;
         let mut size = self.bytes;
         for (_, bytes, selected) in &self.images {
@@ -100,11 +95,11 @@ impl Choice {
         size
     }
 }
-struct Outcome {
-    name: String,
-    status: &'static str,
-    recovery: String,
-    opened: bool,
+pub(super) struct Outcome {
+    pub(super) name: String,
+    pub(super) status: &'static str,
+    pub(super) recovery: String,
+    pub(super) opened: bool,
 }
 type ImageSet = Vec<Vec<u8>>;
 type WorkspaceResult = Result<(Value, Vec<ImageSet>), String>;
@@ -112,14 +107,16 @@ type WorkspaceResult = Result<(Value, Vec<ImageSet>), String>;
 pub enum Action {
     Open,
     Photos,
-    Select(usize, Option<usize>),
+    Select(usize),
+    /// Whether a record brings only its chats, without the drafts.
+    Bare(bool),
     Recover(usize),
     Save,
     Load(String, bool),
     Remove(String),
     Done(String, u64, bool, WorkspaceResult),
 }
-fn msg(a: Action) -> Msg {
+pub(super) fn msg(a: Action) -> Msg {
     Act::Continuity(a).into()
 }
 fn capture(t: &Tab, editing: bool, photos: bool) -> (Value, Vec<Picture>) {
@@ -273,23 +270,23 @@ fn keep_images(dir: &Path, images: ImageSet) -> Result<Vec<PathBuf>, String> {
     result
 }
 impl App {
-    fn continuation_key(&self) -> String {
+    pub(super) fn continuation_key(&self) -> String {
         format!(
             "{}:{}",
             self.profile_key(),
             self.ssh_link().map_or(0, |l| l.generation)
         )
     }
-    fn continuity_problem(&self) -> Option<&'static str> {
+    pub(super) fn continuity_problem(&self) -> Option<&'static str> {
         let s = self.current().ssh.as_ref()?;
         match self.ssh_link() {
             Some(l) if !s.lost && !l.pipe.closed() => {
                 if !l.knows(continuity::FEATURE) {
-                    Some("Uzak CLI bu özelliği desteklemiyor.")
+                    Some("O bilgisayardaki Huddlemux bunun için eski. Önce onu güncelle.")
                 } else if !l.write {
-                    Some("Devam etmek için sohbette Yazmayı aç düğmesini kullan.")
+                    Some("Kayıt için bu SSH sohbetinde yazmayı aç.")
                 } else if !self.may_work() {
-                    Some("Bu SSH sohbeti şu anda yazmaya uygun değil.")
+                    Some("Kayıt için bu SSH sohbetinde yazma izni gerekiyor.")
                 } else {
                     None
                 }
@@ -354,6 +351,10 @@ impl App {
         let mut full = false;
         let mut req = match a {
             Action::Open => json!({"action":"list"}),
+            Action::Bare(bare) => {
+                s.bare = bare;
+                return Task::none();
+            }
             Action::Photos => {
                 s.photos = !s.photos;
                 for tab in &mut s.choices {
@@ -363,15 +364,9 @@ impl App {
                 }
                 return Task::none();
             }
-            Action::Select(i, image) => {
+            Action::Select(i) => {
                 if let Some(choice) = s.choices.get_mut(i) {
-                    if let Some(j) = image {
-                        if let Some(entry) = choice.images.get_mut(j) {
-                            entry.2 = !entry.2;
-                        }
-                    } else {
-                        choice.selected = !choice.selected;
-                    }
+                    choice.selected = !choice.selected;
                 }
                 return Task::none();
             }
@@ -476,7 +471,7 @@ impl App {
                     report.len() + 1,
                     item["provider"].as_str().unwrap_or("?")
                 ),
-                status: "Atlandı · desteklenmeyen sağlayıcı",
+                status: "Atlandı, bu asistan burada desteklenmiyor",
                 recovery: if full { draft.into() } else { String::new() },
                 opened: false,
             });
@@ -487,7 +482,7 @@ impl App {
             let Some(conn) = ssh::provider(bin) else {
                 continue;
             };
-            row.status = "Atlandı · API kullanılamıyor";
+            row.status = "Atlandı, bu asistanın API’si burada kullanılamıyor";
             let conn = if item["api"] == true {
                 if space.is_some() {
                     continue;
@@ -502,7 +497,7 @@ impl App {
                 conn
             };
             let session = item["session"].as_str().filter(|s| !s.is_empty());
-            row.status = "Atlandı · oturum bulunamadı";
+            row.status = "Atlandı, sohbetin kaydı burada bulunamadı";
             let has = full && (!draft.is_empty() || !photos.is_empty());
             let mut found = None;
             if let Some(session) = session {
@@ -543,7 +538,8 @@ impl App {
                         !t.draft.is_empty() || t.laden() || t.busy || t.followups.editing.is_some()
                     }));
             let existing_missing = existing.is_none();
-            row.status = "Atlandı · sekme açılamadı";
+            let account = existing.map(|t| t.chat.account);
+            row.status = "Atlandı, sekme açılamadı";
             let id = if copy {
                 if let Some(host) = &space {
                     self.far_chat(host, conn)
@@ -552,8 +548,9 @@ impl App {
                         continue;
                     };
                     self.serial += 1;
-                    self.tabs
-                        .push(Tab::new(self.serial, chat, "Taslak kopyası".into()));
+                    let mut tab = Tab::new(self.serial, chat, "Taslak kopyası".into());
+                    self.begin_mode(&mut tab);
+                    self.tabs.push(tab);
                     self.serial
                 }
             } else if let Some(id) = found {
@@ -564,14 +561,17 @@ impl App {
             let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
                 continue;
             };
+            if let Some(account) = account.filter(|_| copy) {
+                t.chat.account = account
+            }
             row.opened = true;
             row.recovery.clear();
             row.status = if copy && item["edit"] == true {
-                "Kopyalandı · düzenlenen mesaj"
+                "Düzenlenen mesaj ayrı bir taslak oldu"
             } else if copy && existing_missing {
-                "Kopyalandı · oturum bulunamadı"
+                "Sohbetin kaydı bulunamadı, taslağı kopyalandı"
             } else if copy {
-                "Kopyalandı · mevcut taslak veya görev korundu"
+                "Buradaki taslağa dokunulmadı, kayıttaki ayrı bir taslak oldu"
             } else {
                 "Açıldı"
             };
@@ -595,7 +595,7 @@ impl App {
                         Ok(paths) => t.pictures = pictures::kept(paths),
                         Err(why) => {
                             t.error = why;
-                            row.status = "Açıldı · görsel kaydedilemedi";
+                            row.status = "Açıldı ama görseller kaydedilemedi";
                         }
                     }
                 }
@@ -609,213 +609,6 @@ impl App {
         self.extra.suite.continuity.report = report;
         self.extra.card = Some(extra::Card::Suite(super::DialogKind::Continuity));
         Task::batch(jobs)
-    }
-    pub(super) fn continuity_card(&self, c: Ink) -> El<'_> {
-        let s = &self.extra.suite.continuity;
-        let problem = self.continuity_problem();
-        let ready = !s.pending && s.project == self.continuation_key() && problem.is_none();
-        let send = |a| ready.then(|| msg(a));
-        let mut body=column![
-            small("Bu projedeki sekmeleri ve taslakları proje bilgisayarında saklar. Yazma izni olan cihazlar okuyabilir. Her kayıt ayrı tutulur.",c.fg),
-            small("Çakışmalar ve düzenlenen sıra mesajları ayrı taslak olur. Hiçbir mesaj gönderilmez.",c.muted),
-            small(LIMIT,c.muted),
-            problem.map(|reason| small(reason, c.gold)),
-            self.ssh_link().is_some_and(|l| !l.pipe.closed() && !l.knows(continuity::FEATURE)).then(|| press_small("Uzak CLI sürümünü denetle", Look::Outline, Some(super::guide::Page::Health.message()))),
-
-            s.pending.then(||small("Bekleniyor…",c.muted)),
-            (!s.error.is_empty()).then(||small(&s.error,c.red))
-        ].spacing(8);
-        if !s.report.is_empty() {
-            let opened = s.report.iter().filter(|r| r.opened).count();
-            body = body.push(small(format!("{opened}/{}", s.report.len()), c.fg));
-            for (i, result) in s.report.iter().enumerate() {
-                body = body.push(small(
-                    format!("{} · {}", result.name, crate::lang::say(result.status)),
-                    if result.opened { c.fg } else { c.gold },
-                ));
-                if !result.recovery.is_empty() {
-                    body = body.push(press_small(
-                        "Taslağı kopyala",
-                        Look::Outline,
-                        send(Action::Recover(i)),
-                    ));
-                }
-            }
-        }
-        let target = self
-            .ssh_link()
-            .map(|l| format!("SSH · {}", l.profile.id()))
-            .unwrap_or_else(|| crate::lang::say("Bu bilgisayar").into_owned());
-        let count = s.choices.iter().filter(|t| t.selected).count();
-        let used = s
-            .choices
-            .iter()
-            .filter(|t| t.selected)
-            .fold(2 + count.saturating_sub(1), |n, t| {
-                n.saturating_add(t.size())
-            });
-        let left = continuity::LIMIT as i128 - used as i128;
-        let valid = (1..=24).contains(&count) && left >= 0;
-        let label = crate::lang::say(if left < 0 {
-            "Sınır aşımı"
-        } else {
-            "Kalan alan"
-        });
-        let kb = |bytes: usize| {
-            if bytes > 0 && bytes < 11 {
-                "<0.01 KB".to_owned()
-            } else {
-                format!("{:.2} KB", bytes as f64 / 1024.)
-            }
-        };
-        let remaining = kb(left.unsigned_abs() as usize);
-        body = body.push(small(
-            format!("{target} · {count}/24 · {label} {remaining}"),
-            if valid { c.fg } else { c.red },
-        ));
-        body = body.push(
-            row![
-                press_small(
-                    if s.photos {
-                        "Görselleri çıkar"
-                    } else {
-                        "Görselleri dahil et"
-                    },
-                    Look::Outline,
-                    send(Action::Photos)
-                ),
-                press_small(
-                    "Yeni kayıt",
-                    Look::Primary,
-                    send(Action::Save).filter(|_| valid)
-                )
-            ]
-            .spacing(8),
-        );
-        let mark = |on: bool| if on { "✓" } else { "○" };
-        for (i, tab) in s.choices.iter().enumerate() {
-            let title: String = tab.title.chars().take(36).collect();
-            let edit = if tab.edit {
-                crate::lang::say("Düzenle")
-            } else {
-                "".into()
-            };
-            body = body.push(press_small(
-                format!(
-                    "{} {} · {title} {edit} · {}",
-                    mark(tab.selected),
-                    i + 1,
-                    kb(tab.size())
-                ),
-                Look::Outline,
-                send(Action::Select(i, None)),
-            ));
-            if tab.selected {
-                for (j, (picture, bytes, on)) in tab.images.iter().enumerate() {
-                    let name: String = picture.name().chars().take(36).collect();
-                    body = body.push(press_small(
-                        format!("   {} {name} · {}", mark(*on), kb(*bytes)),
-                        Look::Outline,
-                        send(Action::Select(i, Some(j))),
-                    ));
-                }
-            }
-        }
-        for v in s.versions["versions"].as_array().into_iter().flatten() {
-            let Some(id) = v["id"].as_str() else { continue };
-            let short = id.chars().take(8).collect::<String>();
-            if v["damaged"] == true {
-                let label = if crate::lang::english() {
-                    "Damaged record"
-                } else {
-                    "Bozuk kayıt"
-                };
-                body = body.push(
-                    row![
-                        small(format!("{label} · {short}"), c.fg),
-                        press_small(
-                            if s.remove == id {
-                                "Silmeyi onayla"
-                            } else {
-                                "Sil"
-                            },
-                            Look::Danger,
-                            send(Action::Remove(id.into()))
-                        )
-                    ]
-                    .spacing(6),
-                );
-                continue;
-            }
-            let device = v["device"].as_str().unwrap_or_default();
-            let at = v["at"].as_i64().unwrap_or(0);
-            body = body
-                .push(small(
-                    {
-                        let words = if crate::lang::english() {
-                            ["tabs", "drafts", "images", "running", "pending"]
-                        } else {
-                            ["sekme", "taslak", "görsel", "çalışıyor", "bekliyor"]
-                        };
-                        let counts = ["tabs", "drafts", "photos", "running", "pending"]
-                            .iter()
-                            .zip(words)
-                            .filter(|(k, _)| v[**k] != 0)
-                            .map(|(k, w)| format!("{} {w}", v[*k]))
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        format!(
-                            "{} · {} · {device} #{short}   {counts}",
-                            time::calendar(at),
-                            time::clock(at)
-                        )
-                    },
-                    c.fg,
-                ))
-                .push(
-                    row![
-                        press_small(
-                            "Burada devam et",
-                            Look::Primary,
-                            send(Action::Load(id.into(), true))
-                        ),
-                        press_small(
-                            "Yalnızca sohbetler",
-                            Look::Outline,
-                            send(Action::Load(id.into(), false))
-                        ),
-                        press_small(
-                            if s.remove == id {
-                                "Silmeyi onayla"
-                            } else {
-                                "Sil"
-                            },
-                            Look::Danger,
-                            send(Action::Remove(id.into()))
-                        )
-                    ]
-                    .spacing(6),
-                );
-        }
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Continuity.title().into(),
-                sign: glyph("swap", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press(
-                        "Yenile",
-                        Look::Outline,
-                        (!s.pending).then(|| msg(Action::Open))
-                    ),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 660.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 }
 

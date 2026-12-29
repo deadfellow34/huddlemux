@@ -14,7 +14,7 @@ const FORM: &str =
     "Adres https:// ya da ssh:// ile başlamalı veya git@sunucu:yol biçiminde olmalı.";
 const LOGIN: &str =
     "Adreste parola ya da erişim anahtarı var, depo ayarlarında açıkça dururdu. Adresi onsuz yaz.";
-const ASKS: &str = "Uzak depo giriş istiyor, ama bu bilgisayarda kayıtlı bir giriş yok. Terminalde bir kez git ls-remote ADRES çalıştırıp giriş yap, sonra tekrar bağla.";
+pub(super) const ASKS: &str = "Uzak depo giriş istiyor, ama bu bilgisayarda kayıtlı bir giriş yok. Terminalde bir kez git ls-remote ADRES çalıştırıp giriş yap, sonra tekrar bağla.";
 
 /// What somebody typed or pasted as an address, in the form that Git gets. Only forms that lead
 /// to another computer are taken: others can start a program or name an option.

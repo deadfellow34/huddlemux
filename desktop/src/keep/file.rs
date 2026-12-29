@@ -2,8 +2,10 @@
 use super::over::Rights;
 use crate::{along::Along, apart::Place, pictures::Selection};
 use huddlemux_core::{
+    accounts::Account,
     chat::validate,
     connection::Connection,
+    context_size::Size,
     json::{self, Value, quote},
     model::title,
     picture,
@@ -125,6 +127,7 @@ pub(crate) struct Words {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     pub connection: Connection,
+    pub account: Account,
     /// None for a chat that was never sent.
     pub id: Option<String>,
     pub dir: PathBuf,
@@ -133,6 +136,8 @@ pub(crate) struct Entry {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub agent_limit: Option<std::num::NonZeroU8>,
+    /// Only for a chat that was never sent. The others have a file of their own for it.
+    pub context_size: Option<Size>,
     pub title: String,
     /// The user gave the title.
     pub named: bool,
@@ -374,6 +379,7 @@ impl Entry {
     fn bare(&self) -> Self {
         Self {
             connection: self.connection,
+            account: self.account,
             id: self.id.clone(),
             dir: self.dir.clone(),
             space: self.space.clone(),
@@ -403,8 +409,16 @@ impl Entry {
         let limit = self
             .agent_limit
             .map_or_else(String::new, |n| format!(r#","agent_limit":{n}"#));
+        let size = self.context_size.filter(|_| self.id.is_none());
+        let size = size.map_or_else(String::new, |size| {
+            format!(r#","context_size":{}"#, quote(&size.word()))
+        });
+        let account = match self.account.usual() {
+            true => String::new(),
+            false => format!(r#","account":"{}""#, self.account),
+        };
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit}{size}{account},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -469,6 +483,8 @@ impl Entry {
         };
         Some(Self {
             connection: Connection::slash(verb, name).ok()?,
+            // A chat with words in it is worth more than this.
+            account: Account::parse(v["account"].text()).unwrap_or_default(),
             id,
             // Never a folder that depends on where Ortak was started.
             dir: Some(PathBuf::from(v["dir"].text()))
@@ -478,6 +494,7 @@ impl Entry {
             model: choice("model"),
             effort: choice("effort"),
             agent_limit: v["agent_limit"].number(),
+            context_size: Size::parse(v["context_size"].text()),
             title: title(v["title"].text()),
             named: v["named"].yes(),
             place: Place::read(v["place"].text()),
@@ -631,12 +648,14 @@ mod tests {
     fn entry(id: &str, text: &str, at: i64) -> Entry {
         Entry {
             connection: Connection::Codex,
+            account: Account::USUAL,
             id: Some(id.to_owned()).filter(|s| !s.is_empty()),
             dir: std::env::temp_dir().join("kargo \"takip\""),
             space: None,
             model: None,
             effort: None,
             agent_limit: None,
+            context_size: None,
             title: "Kargo takibi".into(),
             named: false,
             place: None,
@@ -677,6 +696,7 @@ mod tests {
     fn everything_comes_back_as_it_was() {
         let far = Entry {
             connection: Connection::LocalAcp(Profile::Copilot),
+            account: Account::parse("00000000000000aa").unwrap(),
             space: Some("deniz@ofis:22#/home/deniz/iş".into()),
             model: Some("gpt-6.3".into()),
             effort: Some("high".into()),
@@ -718,6 +738,7 @@ mod tests {
         };
         let new = Entry {
             connection: Connection::Anthropic,
+            account: Account::USUAL,
             active: true,
             ..entry("", "Yarım kalan", 12)
         };
@@ -735,6 +756,7 @@ mod tests {
         for connection in Connection::ALL {
             let one = kept(vec![Entry {
                 connection: *connection,
+                account: Account::USUAL,
                 ..entry("a", "", 1)
             }]);
             assert_eq!(read(&one), one);

@@ -1,6 +1,7 @@
 //! A question beside a chat that goes to a copy of it, so the answer knows what was said.
 use super::Jobs;
 use crate::{
+    accounts::Account,
     chat::Chat,
     fork::{self, Fork},
     model::Provider,
@@ -9,12 +10,20 @@ use crate::{
 /// The word in `/agent codex --chat …` for such a question.
 pub const KNOWS: &str = "--chat";
 
+/// Between an assistant and its account.
+const OF: char = '@';
+
 /// What a worker is started with. A question for the assistant of the chat goes to the same
-/// model.
+/// model and the same account.
 pub(super) fn args(chat: &Chat, provider: Provider, api: bool, from: Option<&Fork>) -> Vec<String> {
     let bill = if api { "api" } else { "sub" };
-    let mut args = vec!["__worker".into(), provider.bin().into(), bill.into()];
-    if provider == chat.connection.provider() && api == chat.connection.api() {
+    let same = provider == chat.connection.provider() && api == chat.connection.api();
+    let who = match same && !chat.account.usual() {
+        true => format!("{}{OF}{}", provider.bin(), chat.account),
+        false => provider.bin().into(),
+    };
+    let mut args = vec!["__worker".into(), who, bill.into()];
+    if same {
         args.push(chat.model.clone().unwrap_or_default());
         args.push(chat.effort.clone().unwrap_or_default());
         args.extend(from.map(|from| from.id.clone()))
@@ -28,6 +37,11 @@ pub(super) fn origin(args: &[String]) -> Option<Option<Fork>> {
         [_, bill, _, _, id] if bill == "sub" => Fork::new(id, None).map(Some),
         _ => None,
     }
+}
+/// The assistant and the account that a worker is told.
+pub(super) fn who(told: &str) -> Option<(Provider, Account)> {
+    let (provider, account) = told.split_once(OF).unwrap_or((told, ""));
+    Some((Provider::parse(provider).ok()?, Account::parse(account)?))
 }
 impl Jobs {
     /// `from` is the chat as it was when the user was asked.
@@ -74,6 +88,20 @@ mod tests {
         ] {
             assert_eq!(origin(&wrong), None, "{wrong:?}");
         }
+    }
+    #[test]
+    fn a_question_takes_the_quota_of_the_account_of_the_chat() {
+        let mut chat = chat(Connection::Claude);
+        chat.account = Account::parse("00000000000000aa").unwrap();
+        let told = args(&chat, Provider::Claude, false, None);
+        assert_eq!(told[1], "claude@00000000000000aa");
+        assert_eq!(who(&told[1]), Some((Provider::Claude, chat.account)));
+        // Another assistant, or a key, has nothing to do with it.
+        for (provider, api) in [(Provider::Codex, false), (Provider::Claude, true)] {
+            let told = args(&chat, provider, api, None);
+            assert_eq!(who(&told[1]), Some((provider, Account::USUAL)));
+        }
+        assert_eq!(who("claude@../x"), None);
     }
     #[test]
     fn a_question_goes_to_the_chat_the_user_was_asked_about() {

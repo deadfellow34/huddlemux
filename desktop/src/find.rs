@@ -474,6 +474,10 @@ impl App {
             // It has a window of its own.
             return open;
         }
+        Task::batch([open, self.find_there(text)])
+    }
+    /// The same in the chat that is in view, or comes into it now.
+    pub(crate) fn find_there(&mut self, text: String) -> Task<Msg> {
         self.show_chat();
         self.leave_find();
         let words = Words::new(&text);
@@ -483,7 +487,7 @@ impl App {
             coming: true,
             ..Default::default()
         }));
-        Task::batch([open, operation::focus(FIELD)])
+        operation::focus(FIELD)
     }
     pub(crate) fn find(&mut self, ask: Ask) -> Task<Msg> {
         match ask {

@@ -231,7 +231,7 @@ fn four_tabs_stand_in_one_line_also_in_a_narrow_list() {
         send(&mut a, Call::Pane(pane));
         // The list of chats stands beside the page in the wide window.
         let left = a.left_width();
-        let (list, mut last) = (view::list_width(width - left), left);
+        let (list, mut last) = (super::width::list_width(width - left, 0.), left);
         for title in titles {
             let spot = Window::new().spot(&a, title).expect(title);
             assert!(

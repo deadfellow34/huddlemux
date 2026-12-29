@@ -75,6 +75,9 @@ impl App {
     /// Letters that were typed while nothing had the keyboard belong into
     /// the message.
     pub(crate) fn type_on(&mut self, text: &str) -> Task<Msg> {
+        if let Some(task) = self.sought_typed(text) {
+            return task;
+        }
         let t = self.current();
         let behind = self.settings_open()
             || self.page != crate::app::Page::Chat

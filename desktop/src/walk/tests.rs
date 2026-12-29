@@ -208,3 +208,49 @@ fn an_empty_chat_has_no_messages_to_list() {
     assert_eq!(line("\n  \n  İlk satır  \nikinci"), "İlk satır");
     assert_eq!(line("  \n"), "Görsel");
 }
+/// A question, and an answer with a message in its middle.
+fn steered() -> (App, Window) {
+    use crate::worker::Output;
+    use huddlemux_core::stream::Steering;
+    let (mut a, _) = App::new();
+    let _ = a.update(Msg::Size(crate::testing::WINDOW));
+    a.prefs.clock = false;
+    let t = a.tab();
+    t.chat.cwd = "/proje".into();
+    (t.turn, t.busy) = (1, true);
+    t.begin_attempt("Soru 0.".into(), None);
+    t.apply_output(Output::Delta("Bir satır.\n\n".repeat(60)));
+    t.on_way("Soru 1.".into(), None);
+    t.apply_output(Output::Steering(Steering::Accepted));
+    t.apply_output(Output::Delta("Bir satır.\n\n".repeat(60)));
+    let mut w = Window::new();
+    w.texts(&a);
+    w.come_to_rest(&mut a);
+    (a, w)
+}
+#[test]
+fn a_message_inside_an_answer_is_a_step_of_its_own() {
+    let (mut a, mut w) = steered();
+    let mut step = |a: &mut App, down: bool| {
+        let task = a.walk(Act::Own(down));
+        w.carry(a, task);
+        w.come_to_rest(a);
+        top(a, &mut w)
+    };
+    assert_eq!(step(&mut a, false), Some(1));
+    assert_eq!(step(&mut a, false), Some(0));
+    assert_eq!(step(&mut a, true), Some(1));
+    // After the last one comes the end.
+    step(&mut a, true);
+    assert!(a.current().follow);
+}
+#[test]
+fn the_list_leads_to_the_message_and_not_to_the_top_of_its_answer() {
+    let (mut a, mut w) = steered();
+    let _ = a.update(crate::palette::Move::Open(Level::Own, String::new()).into());
+    assert_eq!(titles(&a), ["Soru 1.", "Soru 0."]);
+    let task = a.update(crate::palette::Move::Enter.into());
+    w.carry(&a, task);
+    w.come_to_rest(&mut a);
+    assert_eq!(top(&a, &mut w), Some(1));
+}

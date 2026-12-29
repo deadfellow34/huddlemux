@@ -917,6 +917,10 @@ const SCENES: &[Scene] = &[
         let _ = app.update(crate::preferences::News::Facts.into());
         app.update(crate::preferences::About::sample())
     }),
+    scene("show-settings-about-loads", |app| {
+        app.about.sample_loading();
+        app.update(Msg::Preferences(SettingsTab::About))
+    }),
     scene("show-settings-chat-off", |app| {
         let _ = app.update(Msg::Preferences(SettingsTab::Chat));
         app.update(Depth::Off.set(&app.prefs).into())
@@ -933,7 +937,14 @@ const SCENES: &[Scene] = &[
         let _ = app.update(Msg::Page(Page::Connections));
         let dir = app.current().chat.cwd.clone();
         app.diagnostics = crate::probes::Probes::sample(&dir, huddlemux_core::time::now());
+        app.versions.sample();
         Task::none()
+    }),
+    scene("show-settings-connection-versions", |_| {
+        operation::snap_to(
+            crate::preferences::PREFERENCES,
+            scrollable::RelativeOffset { x: 0., y: 0.8 },
+        )
     }),
     scene("show-settings-connection-open", |app| {
         app.update(Msg::ProbeDetail(Connection::Codex))
@@ -1024,6 +1035,7 @@ pub fn run(app: &mut App) -> Task<Msg> {
     let scenes = scenes.chain(crate::git::below::scenes::SCENES);
     let scenes = scenes.chain(super::diffs::SCENES);
     let scenes = scenes.chain(super::far::SCENES);
+    let scenes = scenes.chain(super::active::SCENES);
     let scenes = scenes.chain(super::desk::SCENES);
     let scenes = scenes.chain(super::plans::SCENES);
     let scenes = scenes.chain(super::forms::SCENES);
@@ -1035,17 +1047,30 @@ pub fn run(app: &mut App) -> Task<Msg> {
     let scenes = scenes.chain(crate::apart::SCENES);
     let scenes = scenes.chain(crate::shelf::scenes::SCENES);
     let scenes = scenes.chain(super::branch::SCENES);
+    let scenes = scenes.chain(crate::returned::scenes::SCENES);
     let scenes = scenes.chain(crate::quote::SCENES);
     let scenes = scenes.chain(crate::along::SCENES);
     let scenes = scenes.chain(crate::renewed::scenes::SCENES);
     let scenes = scenes.chain(super::daily::SCENES);
     let scenes = scenes.chain(super::aides::SCENES);
+    let scenes = scenes.chain(super::works::SCENES);
+    let scenes = scenes.chain(super::beside::SCENES);
     let scenes = scenes.chain(super::tools::SCENES);
+    let scenes = scenes.chain(crate::composer::tidy::scenes::SCENES);
     let scenes = scenes.chain(super::newest::SCENES);
     let scenes = scenes.chain(crate::shell::scenes::SCENES);
     let scenes = scenes.chain(super::keys::SCENES);
     let scenes = scenes.chain(crate::keep::SCENES);
     let scenes = scenes.chain(super::depth::SCENES);
+    let scenes = scenes.chain(crate::storage::scenes::SCENES);
+    let scenes = scenes.chain(crate::sketch::scenes::SCENES);
+    let scenes = scenes.chain(crate::preview::scenes::SCENES);
+    let scenes = scenes.chain(crate::size::scenes::SCENES);
+    let scenes = scenes.chain(crate::alike::scenes::SCENES);
+    let scenes = scenes.chain(crate::preferences::search::scenes::SCENES);
+    let scenes = scenes.chain(crate::welcome::scenes::SCENES);
+    let scenes = scenes.chain(crate::drawing::scenes::SCENES);
+    let scenes = scenes.chain(crate::accounts::scenes::SCENES);
     // Last, for they change the window.
     let scenes = scenes.chain(super::bar::SCENES);
     // HUDDLEMUX_FROM begins with a scene that needs none of those before it.

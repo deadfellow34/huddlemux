@@ -85,6 +85,8 @@ impl Way {
     }
 }
 
+const SENT: &str = "Gönderilecek commit yok.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub mood: Mood,
@@ -117,7 +119,7 @@ pub fn state(s: &Status) -> State {
         let words = format!("{n} dosyada çakışma çözülmeli.");
         return say(Mood::Care, words, Some(Way::Hand));
     }
-    let branch = match &s.head {
+    match &s.head {
         Head::Unborn(_) => {
             // The repository was tied to one that has commits already.
             if let Some(there) = s.upstream.as_deref().filter(|_| !s.gone).map(clean) {
@@ -131,21 +133,17 @@ pub fn state(s: &Status) -> State {
             let words = format!("Hiçbir dalda değilsin ({id}). Yeni commit’ler kaybolabilir.");
             return say(Mood::Care, words, Some(Way::Branch));
         }
-        Head::Branch(name) => clean(name),
-    };
-    let Some(remote) = s.remote.as_deref().map(clean) else {
-        let words = "Uzak depo bağlı değil, commit’ler yalnızca bu bilgisayarda.";
+        Head::Branch(_) => {}
+    }
+    if s.remote.is_none() {
+        let words = "Uzak depo bağlı değil, commit’ler yalnızca burada.";
         return say(Mood::Note, words.into(), Some(Way::Tie));
-    };
+    }
     let Some(there) = s.upstream.as_deref().map(clean) else {
         return match s.ahead {
-            0 => {
-                let words = format!("{branch} dalında {remote} deposuna gidecek commit yok.");
-                say(Mood::Calm, words, Some(Way::Fetch))
-            }
+            0 => say(Mood::Calm, SENT.into(), Some(Way::Fetch)),
             n => {
-                let words =
-                    format!("{branch} dalı henüz gönderilmedi. {n} commit yalnızca burada.");
+                let words = format!("Dal henüz gönderilmedi, {n} commit yalnızca burada.");
                 say(Mood::Up, words, Some(Way::Push))
             }
         };
@@ -154,21 +152,20 @@ pub fn state(s: &Status) -> State {
         let words = format!("{there} artık yok. Dal birleştirilip silinmiş olabilir.");
         return say(Mood::Care, words, Some(Way::Branch));
     }
+    // The bar over it names the branch, and the question before a push the place.
     match (s.ahead, s.behind) {
-        (0, 0) => say(Mood::Calm, format!("{there} ile aynı."), Some(Way::Fetch)),
-        (n, 0) => say(
-            Mood::Up,
-            format!("{n} commit henüz {there} dalına gönderilmedi."),
-            Some(Way::Push),
-        ),
-        (0, n) => say(
-            Mood::Down,
-            format!("{there} dalında {n} yeni commit var."),
-            Some(Way::Pull),
-        ),
+        (0, 0) => say(Mood::Calm, SENT.into(), Some(Way::Fetch)),
+        (n, 0) => {
+            let words = format!("{n} commit gönderilmedi.");
+            say(Mood::Up, words, Some(Way::Push))
+        }
+        (0, n) => {
+            let words = format!("Uzakta {n} yeni commit var.");
+            say(Mood::Down, words, Some(Way::Pull))
+        }
         (ours, theirs) => say(
             Mood::Care,
-            format!("Dallar ayrıştı: burada {ours}, {there} dalında {theirs} farklı commit var."),
+            format!("Dallar ayrıştı: burada {ours}, uzakta {theirs} farklı commit var."),
             Some(Way::Join),
         ),
     }
@@ -239,14 +236,14 @@ mod tests {
     fn every_state_has_its_sentence_and_the_right_way_on() {
         let calm = status();
         let table = [
-            (calm.clone(), Mood::Calm, "ile aynı", Some(Way::Fetch)),
+            (calm.clone(), Mood::Calm, SENT, Some(Way::Fetch)),
             (
                 Status {
                     ahead: 3,
                     ..calm.clone()
                 },
                 Mood::Up,
-                "3 commit henüz origin/iş",
+                "3 commit gönderilmedi.",
                 Some(Way::Push),
             ),
             (
@@ -255,7 +252,7 @@ mod tests {
                     ..calm.clone()
                 },
                 Mood::Down,
-                "2 yeni commit",
+                "Uzakta 2 yeni commit",
                 Some(Way::Pull),
             ),
             (
@@ -265,7 +262,7 @@ mod tests {
                     ..calm.clone()
                 },
                 Mood::Care,
-                "burada 3, origin/iş dalında 2",
+                "burada 3, uzakta 2",
                 Some(Way::Join),
             ),
             (
@@ -284,7 +281,7 @@ mod tests {
                     ..calm.clone()
                 },
                 Mood::Calm,
-                "gidecek commit yok",
+                SENT,
                 Some(Way::Fetch),
             ),
             (
@@ -304,7 +301,7 @@ mod tests {
                     ..calm.clone()
                 },
                 Mood::Note,
-                "yalnızca bu bilgisayarda",
+                "yalnızca burada",
                 Some(Way::Tie),
             ),
             (
@@ -396,12 +393,10 @@ mod tests {
     fn a_name_from_outside_cannot_break_the_sentence() {
         let odd = Status {
             upstream: Some("origin/a\u{202e}b\nc".into()),
-            ahead: 1,
+            gone: true,
             ..status()
         };
-        assert_eq!(
-            state(&odd).words,
-            "1 commit henüz origin/a b c dalına gönderilmedi."
-        );
+        let words = "origin/a b c artık yok. Dal birleştirilip silinmiş olabilir.";
+        assert_eq!(state(&odd).words, words);
     }
 }

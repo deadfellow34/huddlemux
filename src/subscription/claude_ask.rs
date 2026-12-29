@@ -14,6 +14,27 @@ const OPEN: &str = "Kullanıcı soruyu yanıtlamadı.";
 const PLANNED: &str =
     "Plan kullanıcıya ulaştı. Uygulamaya başlama. Kullanıcının bir sonraki mesajını bekle.";
 
+/// The tools of Claude in Chrome.
+const BROWSER: &str = "mcp__claude-in-chrome__";
+/// The name of another server can begin like that one.
+fn browser(tool: &str) -> bool {
+    let name = tool.strip_prefix(BROWSER);
+    name.is_some_and(|name| !name.is_empty() && !name.contains("__"))
+}
+/// The details of a card. A click in the browser is only a place on the page. What it does and
+/// on which site stands in the words of Claude Code, so those come first.
+fn detail(req: &Value<'_>) -> String {
+    let input = req["input"].encode();
+    let words = req["description"].text().trim();
+    let more = input.strip_prefix('{').filter(|_| !words.is_empty());
+    match more.filter(|_| browser(req["tool_name"].text())) {
+        Some(more) => {
+            let next = if more == "}" { "" } else { "," };
+            format!(r#"{{"description":{}{next}{more}"#, quote(words))
+        }
+        None => input,
+    }
+}
 /// The card for a control request, or why there is none.
 fn read(event: &Value<'_>) -> Result<Ask, Why> {
     let req = &event["request"];
@@ -51,7 +72,7 @@ fn read(event: &Value<'_>) -> Result<Ask, Why> {
     }
     Ok(Ask {
         session: rules::offer(req).map(|offer| offer.text),
-        ..Ask::new(tool, &card(&input.encode())?)
+        ..Ask::new(tool, &card(&detail(req))?)
     })
 }
 /// One line that reads exactly as it is.

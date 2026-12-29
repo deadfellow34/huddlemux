@@ -4,14 +4,16 @@
 use super::{
     chats::{Event, Others, Row, Want},
     computers::folder,
+    shelves::{Part, ShelfList, There, fold_key},
     *,
 };
 use crate::{
     app::Popup,
-    layout::{CARD, HEADER, Heights},
+    layout::{CARD, HEADER},
     navigation::entry,
     sidebar::{
-        LAMP, LIST_TOP, Line, Standing, act::Act, chat_row, fold, heading, name_card, order::when,
+        LIST_TOP, Line, Standing, act::Act, chat_row, fold, heading, more_line, name_card,
+        order::when, with_plus,
     },
     theme::Ink,
     view::{El, short_name, small},
@@ -22,7 +24,7 @@ use iced::{
     Padding,
     widget::{Column, container, space},
 };
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::cmp::Reverse;
 
 /// Room of the longest menu of a row.
 const MENU_H: f32 = 420.;
@@ -38,13 +40,11 @@ pub struct Far {
     pub current: bool,
     pub msg: Msg,
     /// The name of its session, empty as long as it has none.
-    session: String,
-    /// An assistant works on it over there.
-    runs: bool,
-    /// An answer has come to it that was not seen yet.
-    news: bool,
+    pub(super) session: String,
+    /// What goes on in it over there.
+    pub(super) there: There,
     /// When it was used last. The lowest number where nobody has told.
-    last: i64,
+    pub(super) last: i64,
 }
 /// A chat of the list whose menu is open.
 #[derive(Debug)]
@@ -57,43 +57,12 @@ pub struct Chosen {
 }
 pub(super) type Shelves = Arc<ShelfList>;
 
-/// The sorted chats and their visible order form one snapshot. Part indices
-/// only point into this snapshot, never into a subsequent host response.
-#[derive(Default)]
-pub(super) struct ShelfList {
-    shelves: Vec<Shelf>,
-    sources: HashMap<String, Msg>,
-    parts: Vec<Part>,
-    heights: Heights,
-}
-impl std::ops::Deref for ShelfList {
-    type Target = [Shelf];
-    fn deref(&self) -> &[Shelf] {
-        &self.shelves
-    }
-}
-enum Part {
-    Name(String),
-    Empty,
-    Away(usize),
-    Chat(usize, usize),
-}
-impl Part {
-    fn height(&self) -> f32 {
-        if matches!(self, Self::Chat(..)) {
-            CARD
-        } else {
-            HEADER
-        }
-    }
-}
-
 /// A folder of the computer with its chats.
 pub(super) struct Shelf {
-    name: String,
-    dir: String,
-    project: String,
-    chats: Vec<Far>,
+    pub name: String,
+    pub dir: String,
+    pub project: String,
+    pub chats: Vec<Far>,
 }
 impl Shelf {
     /// One without a chat is the open one, where the next begins.
@@ -248,8 +217,7 @@ impl App {
             current: self.current().id == t.id,
             msg: Msg::Focus(t.id),
             session: t.listed_id().unwrap_or_default().to_owned(),
-            runs: false,
-            news: false,
+            there: There::default(),
             last,
         }
     }
@@ -258,11 +226,14 @@ impl App {
         let tab = self.tabs.iter().find(|t| r.chat.is(t, &space));
         let last = self.used(tab, Some(r.last), Some(others));
         let last = last.unwrap_or(r.last);
-        let runs = r.runs;
+        let mut there = There::of(r, others);
+        if self.far_unheard() {
+            there = there.unheard()
+        }
         if let Some(t) = tab {
             return Far {
                 terminal: r.terminal,
-                runs,
+                there,
                 ..self.tab_row(t, last)
             };
         }
@@ -274,8 +245,7 @@ impl App {
             current: false,
             msg: message(Ui::Chats(Event::Open(r.chat.clone()))),
             session: r.chat.session.clone(),
-            runs,
-            news: others.news(r),
+            there,
             last,
         }
     }
@@ -333,8 +303,7 @@ impl App {
                     current: false,
                     msg: message(Ui::Open(key)),
                     session,
-                    runs: false,
-                    news: false,
+                    there: There::default(),
                     last: below,
                 },
             };
@@ -394,10 +363,11 @@ impl App {
         self.ready.hash(&mut h);
         self.notes.revision().hash(&mut h);
         self.shelf.hash(&mut h);
+        self.layout_key(&mut h);
         h.finish()
     }
     /// Every chat of the computer that is in view, by folder (cached across 60fps frames).
-    fn shelves(&self) -> Shelves {
+    pub(super) fn shelves(&self) -> Shelves {
         let Some((link, own)) = self.ssh_link().zip(self.current().ssh.as_ref()) else {
             return Shelves::default();
         };
@@ -490,95 +460,6 @@ impl App {
             .on_scroll(|v| Msg::ArchiveScroll(v.absolute_offset().y));
         crate::smooth::smooth(list, self.moves())
     }
-    /// Classify rows only when the shelf cache changes. Scrolling and status
-    /// updates just look up the visible range and rebuild its widgets.
-    fn layout_shelves(&self, mut shelves: Vec<Shelf>, own: &str) -> ShelfList {
-        let keys = shelves
-            .iter()
-            .flat_map(|s| &s.chats)
-            .filter_map(|far| {
-                // One that is open or at work has no time of its own yet.
-                let now = far.tab.is_some() || far.runs || far.terminal;
-                let last = if now { i64::MAX } else { far.last };
-                Some((note_key(own, far.conn, &far.session)?, last))
-            })
-            .collect::<Vec<_>>();
-        let previous = self.handoff_sources(keys.iter().map(|(key, last)| (&**key, *last)));
-        let mut sources = HashMap::new();
-        let mut parts = Vec::new();
-        let mut filed: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
-        let mut normal = Vec::with_capacity(shelves.len());
-        let mut away = Vec::new();
-        let mut top = Vec::new();
-        for (i, shelf) in shelves.iter_mut().enumerate() {
-            shelf.chats.retain(|far| {
-                if far.tab.is_none()
-                    && !far.terminal
-                    && !far.runs
-                    && !far.news
-                    && let Some(key) = note_key(own, far.conn, &far.session)
-                    && previous.contains(key.as_str())
-                {
-                    // Keep "previous chat" working even when its row is folded.
-                    sources.insert(key, far.msg.clone());
-                    return false;
-                }
-                true
-            });
-            let mut lifted = false;
-            let mut ordinary = Vec::with_capacity(shelf.chats.len());
-            for (j, far) in shelf.chats.iter_mut().enumerate() {
-                let key = note_key(own, far.conn, &far.session);
-                let key = key.as_deref();
-                if let Some(name) = key.and_then(|k| self.notes.name(k)) {
-                    name.clone_into(&mut far.title);
-                }
-                let row = (i, j);
-                let tab = far.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id));
-                if !far.current && key.is_some_and(|k| self.shelved(k, far.last)) {
-                    away.push(row);
-                } else if self.pinned_as(tab, key).is_some() {
-                    top.push(row);
-                    lifted = true;
-                } else if let Some(folder) = key.and_then(|k| self.chat_folder(k)) {
-                    filed.entry(folder).or_default().push(row);
-                    lifted = true;
-                } else {
-                    ordinary.push(row);
-                }
-            }
-            normal.push((i, lifted, ordinary));
-        }
-        // What is pinned stands over all folders, the newest first.
-        top.sort_by_key(|&(i, j)| Reverse(shelves[i].chats[j].last));
-        let top = (!top.is_empty()).then_some(("Sabitlenenler", top));
-        let chat = |(i, j)| Part::Chat(i, j);
-        for (name, chats) in top.into_iter().chain(filed) {
-            parts.push(Part::Name(name.to_owned()));
-            parts.extend(chats.into_iter().map(chat));
-        }
-        for (i, lifted, chats) in normal {
-            parts.push(Part::Name(shelves[i].name.clone()));
-            if chats.is_empty() && !lifted {
-                parts.push(Part::Empty)
-            }
-            parts.extend(chats.into_iter().map(chat));
-        }
-        if !away.is_empty() {
-            parts.push(Part::Away(away.len()));
-            if self.shelf {
-                parts.extend(away.into_iter().map(chat));
-            }
-        }
-        let mut heights = Heights::default();
-        heights.rebuild(parts.iter().map(Part::height));
-        ShelfList {
-            shelves,
-            sources,
-            parts,
-            heights,
-        }
-    }
     /// Only the rows that are in view become widgets: there can be hundreds.
     fn shelf_rows<'a>(
         &'a self,
@@ -594,11 +475,22 @@ impl App {
         let now = time::now();
         col = col.push(space().height(before));
         let mut y = LIST_TOP + above + before - self.archive_offset;
+        let numbers = self.numbers.shown && self.heeds(&Msg::Nth(0));
+        let chat = |part: &&Part| matches!(part, Part::Chat(..));
+        let mut nth = shelves.parts[..range.start].iter().filter(chat).count();
         for part in &shelves.parts[range] {
             let at = y;
             y += part.height();
             col = col.push(match part {
-                Part::Name(name) => heading(name, c),
+                Part::Name(name) => heading(*name, c),
+                Part::Made(name, n, open) => {
+                    fold(name, *n, *open, Act::Close(name.clone()).into(), c)
+                }
+                Part::Project(i, n, open) => self.shelf_name(&shelves[*i], *n, *open, own, c),
+                Part::More(i, n) => {
+                    let key = fold_key(own, &shelves[*i].project);
+                    more_line(*n, Act::Whole(key).into(), c)
+                }
                 Part::Away(n) => fold("Arşiv", *n, self.shelf, Act::Shelf.into(), c),
                 Part::Empty => container(small("Bu projede henüz sohbet yok.", c.muted))
                     .padding([0, 9])
@@ -613,14 +505,26 @@ impl App {
                             && (n.tab.is_some() && n.tab == far.tab
                                 || n.key.is_some() && n.key == key)
                     });
+                    nth += 1;
+                    let number = (numbers && nth <= 9).then_some(nth);
                     match naming {
                         Some(naming) => name_card(naming, far.conn.provider(), c),
-                        None => chat_row(self.shelf_line(far, (&shelf.dir, at), link, now, c), c),
+                        None => {
+                            let line = self.shelf_line(far, (&shelf.dir, at), link, now, c);
+                            chat_row(Line { number, ..line }, c)
+                        }
                     }
                 }
             })
         }
         col.push(space().height(after))
+    }
+    /// A project over its chats. The plus begins a new one there.
+    fn shelf_name(&self, s: &Shelf, chats: usize, open: bool, own: &str, c: Ink) -> El<'static> {
+        let key = fold_key(own, &s.project);
+        let face = fold(s.name.clone(), chats, open, Act::Fold(key).into(), c);
+        let new = places::Act::Begin(s.project.clone()).into();
+        with_plus(face, plain(&s.dir), new, c)
     }
     fn shelf_line(&self, far: &Far, (dir, y): (&str, f32), link: &Link, now: i64, c: Ink) -> Line {
         let space = self.current().ssh.as_ref().map_or("", |s| &s.space);
@@ -630,7 +534,7 @@ impl App {
         let tint = key.as_ref().map_or(0, |key| self.chat_tint(key));
         let y = y.min(self.height - MENU_H).max(12.) as u32;
         let pin = self.pin_act(tab, key.as_deref());
-        let works = far.runs || tab.is_some_and(|t| t.busy || t.waiting());
+        let works = far.there.works() || tab.is_some_and(|t| t.at_work() || t.waiting());
         let put = key.clone().filter(|_| !works).map(|key| {
             match (self.shelved(&key, far.last), far.tab) {
                 (true, _) => (true, Act::BringBack(key).into()),
@@ -663,13 +567,12 @@ impl App {
             }
             _ => false,
         };
-        let state = tab.and_then(|t| t.standing(c)).unwrap_or_else(|| {
+        let there = far.there.standing(tab.is_some(), far.conn.provider(), c);
+        let there = there.filter(|_| !opens);
+        let state = tab.and_then(|t| t.standing(c)).or(there);
+        let state = state.unwrap_or_else(|| {
             if opens {
                 Standing::plain("Açılıyor…", c)
-            } else if far.runs {
-                Standing::new(LAMP, "Çalışıyor", c.provider(far.conn.provider()))
-            } else if far.news {
-                Standing::new("check", "Yanıt hazır", c.success)
             } else if far.terminal {
                 Standing::plain("Terminalde", c)
             } else if far.last == i64::MIN {
@@ -694,7 +597,7 @@ impl App {
             place: route.unwrap_or_else(|| short_name(far.conn).into()),
             apart: false,
             state,
-            fresh: far.news || tab.is_some_and(Tab::calls),
+            fresh: far.there.calls() || tab.is_some_and(Tab::calls),
             current: far.current,
             open: far.msg.clone(),
             pin,

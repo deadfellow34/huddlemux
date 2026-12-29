@@ -4,8 +4,7 @@
 use super::{Access, Profile, Ui, devices, message, way};
 use crate::{
     app::{App, Msg, blocking},
-    fit::fit,
-    kit::{Look, badge, press},
+    kit::{Look, badge, press, tip},
     post::{LOOK, Post, leave},
     preferences::{SCROLL_GAP, SCROLLBAR},
     theme::{Ink, surface, weight},
@@ -19,7 +18,7 @@ use iced::{
     Length::Fill,
     Padding, Task,
     font::Weight,
-    widget::{column, container, row},
+    widget::{column, container, row, tooltip},
 };
 use std::{
     env, fs,
@@ -197,7 +196,7 @@ impl App {
         if !self.ssh.opening.insert(profile.id()) {
             return Task::none();
         }
-        let words = format!("{} yeni pencerede açılıyor.", profile.place());
+        let words = format!("{} yeni pencerede açılıyor.", profile.name);
         let told = self.toast(Toast::new(words));
         let id = profile.id();
         let opened = blocking(
@@ -213,7 +212,7 @@ impl App {
         projects: bool,
         done: Result<bool, String>,
     ) -> Task<Msg> {
-        let place = profile.place();
+        let place = profile.name.clone();
         self.ssh.opening.remove(&profile.id());
         match done {
             Ok(true) => Task::none(),
@@ -277,23 +276,21 @@ impl App {
         let Some(there) = self.there() else {
             return small("", c.muted);
         };
-        let name = fit(there.place())
+        let name = crate::fit::raw(there.name.as_str())
             .size(20.)
             .font(weight(Weight::Semibold))
             .color(c.fg);
         let name = row![name, badge("SSH", c.copper)]
             .spacing(10)
             .align_y(Center);
-        let about = match there.name == there.place() {
-            true => there.address(),
-            false => format!("{} · {}", there.name, there.address()),
-        };
+        let name = tip(name, there.hint(), tooltip::Position::Bottom);
         // The steps are there for what went wrong and for the choice of a project.
         let opens = s.testing && (s.direct || s.hello.is_null());
         let steps = !opens && (!s.hello.is_null() || s.access == Access::Ssh);
-        let page: El = if steps {
-            let head = column![name, small(about, c.muted)].spacing(4);
-            let head = row![glyph("server", c.copper, 26.), head].spacing(14);
+        let page: El = if self.sleeping() {
+            self.asleep_page(c)
+        } else if steps {
+            let head = row![glyph("server", c.copper, 26.), name].spacing(14);
             let page = column![head.align_y(Center), self.way_page(c)].spacing(24);
             container(container(page).max_width(WIDTH))
                 .center_x(Fill)
@@ -309,8 +306,7 @@ impl App {
             let page = column![
                 glyph("server", c.copper, 34.),
                 name,
-                small(about, c.muted),
-                container(small(words, c.fg)).padding(Padding::ZERO.top(10)),
+                container(small(words, c.muted)).padding(Padding::ZERO.top(2)),
                 act
             ];
             container(page.spacing(8).align_x(Center))

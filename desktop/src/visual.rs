@@ -1,7 +1,9 @@
 //! Native, isolated acceptance runner. Never compiled into the shipped app.
+mod active;
 mod aides;
 mod asks;
 mod bar;
+mod beside;
 mod branch;
 mod busy;
 mod daily;
@@ -9,6 +11,7 @@ mod depth;
 pub(crate) mod desk;
 mod diffs;
 mod effort;
+pub(crate) mod fail;
 mod far;
 mod first;
 mod forms;
@@ -23,6 +26,7 @@ mod times;
 mod tools;
 mod turns;
 mod usage_age;
+mod works;
 use crate::{
     app::{App, Msg},
     palette::{Level, Move},
@@ -111,6 +115,7 @@ pub fn shot(app: &mut App, name: &'static str) -> Task<Msg> {
     .map(move |s| Msg::Visual(Frame::Shot(name, s)))
 }
 pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
+    fail::look(app);
     if let Ok(mode) = setting("PERF") {
         return perf(app, event, &mode);
     }
@@ -130,6 +135,7 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
             "{name} {}x{} scale {}",
             s.size.width, s.size.height, s.scale_factor
         );
+        fail::taken(name);
         app.visual.taking = false;
         app.visual.stage += 1;
         return Task::none();
@@ -157,7 +163,7 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
         .start
         .insert(start.unwrap_or_else(|| (stage, Instant::now())));
     if since.elapsed().as_secs() > 32 {
-        panic!("stage {} failed, {}", app.visual.stage, app.current().error)
+        panic!("stage {stage} failed, what it waits for did not come within 32 s")
     }
     let cmd = |s: &str| {
         Msg::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -179,6 +185,7 @@ pub fn process(app: &mut App, event: Frame) -> Task<Msg> {
         "pictures" => return crate::pictures::live(app),
         "touched" => return crate::touched::live(app),
         "showcase" => return showcase::run(app),
+        "fail-stage" | "fail-assert" | "fail-thread" => return fail::run(app, &case),
         _ => {}
     }
     if case == "summaries-reopen" {
@@ -627,8 +634,9 @@ fn perf(app: &mut App, event: Frame, mode: &str) -> Task<Msg> {
 }
 
 /// Whether a script has put made-up assistants in place. Nobody else may be asked.
+/// Unit tests ask nobody: they give the answers themselves (usage/ask.rs, `next_check`).
 pub(crate) fn has_peers() -> bool {
-    setting("CASE").as_deref() == Ok("agents")
+    cfg!(test) || setting("CASE").as_deref() == Ok("agents")
 }
 pub fn is_browser() -> bool {
     setting("CASE").as_deref() == Ok("browser")
@@ -972,6 +980,11 @@ fn layout_cases(app: &mut App) -> Task<Msg> {
     app.visual.stage += 1;
     app.update(msg)
 }
+/// What stands in the place of OpenSSH. scripts/ssh_window_smoke.py has no second computer.
+#[cfg(not(windows))]
+pub(crate) fn ssh_program() -> Option<PathBuf> {
+    env::var_os("TEST_SSH_PROGRAM").map(PathBuf::from)
+}
 fn ssh_cases(app: &mut App) -> Task<Msg> {
     use crate::ssh::{Access, Ui, message};
     if app.is_far() {
@@ -1293,8 +1306,10 @@ fn agent_cases(app: &mut App) -> Task<Msg> {
         app.tab().draft = text_editor::Content::with_text("Değişen dosyaları incele.");
         return app.update(Msg::Send);
     }
+    // The page counts the archive first and then asks one assistant after the other.
+    let asking = app.usage.loading || app.asked.busy();
     if stage >= 8 {
-        if app.usage.loading {
+        if asking {
             return Task::none();
         }
         if stage == 8 {
@@ -1334,8 +1349,13 @@ fn agent_cases(app: &mut App) -> Task<Msg> {
             return shot(app, "activity");
         }
         3 => Msg::AgentList(id),
-        4 => Msg::AgentChoice(id, Some(4)),
-        5 => return shot(app, "agents"),
+        // A press on a row opens the sheet of that sub-agent.
+        4 => crate::aide::Act::Open(id, 4).into(),
+        5 => {
+            let sheet = t.aides.open.as_ref().unwrap();
+            assert_eq!((sheet.turn, sheet.row.number), (id, 4));
+            return shot(app, "agents");
+        }
         6 => {
             if t.busy || a.agents[3].status != huddlemux_core::agents::Status::Complete {
                 return Task::none();
@@ -1344,7 +1364,7 @@ fn agent_cases(app: &mut App) -> Task<Msg> {
             Msg::Page(Page::Usage)
         }
         7 => {
-            if app.usage.loading {
+            if asking {
                 return Task::none();
             }
             Msg::QuotaRefresh

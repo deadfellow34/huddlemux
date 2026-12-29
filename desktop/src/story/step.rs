@@ -13,6 +13,7 @@ use crate::{
     diff,
     fit::fit,
     kit::{ink, scroll},
+    motion::Veil,
     navigation::tool,
     open::file_button,
     theme::{Ink, mono, surface},
@@ -87,7 +88,7 @@ fn read(s: &Step) -> Option<&str> {
     (reads && !path.is_empty()).then_some(path)
 }
 /// A row of the text column that can be pressed.
-pub(super) fn pressed<'a>(words: impl Into<El<'a>>, above: f32, msg: Msg) -> El<'a> {
+pub(crate) fn pressed<'a>(words: impl Into<El<'a>>, above: f32, msg: Msg) -> El<'a> {
     let row = button(words)
         .padding([above, SIDE])
         .style(quiet)
@@ -141,6 +142,7 @@ impl App {
             0
         };
         let mut rows = Column::new().width(Fill).spacing(1);
+        let dir = self.chat_dir();
         if earlier > 0 {
             let (sign, words) = if first.whole {
                 ("down", "Eski adımları gizle".to_owned())
@@ -157,14 +159,16 @@ impl App {
         }
         let skipped = if first.whole { 0 } else { earlier };
         for step in &steps[skipped..] {
-            rows = rows.push(self.step(a, step, c));
+            // Only what begins now comes. A chat that is opened has all of its steps.
+            let new = (State::of(step) == State::Going).then_some(step.start);
+            rows = rows.push(self.settles(self.step(a, step, &dir, c), 10., Veil(c.bg, 0.), new));
             if step.shown(self.prefs.detail) {
                 rows = rows.push(self.behind(a, step, width, c))
             }
         }
         rows.into()
     }
-    fn step<'a>(&'a self, a: &'a Attempt, s: &'a Step, c: Ink) -> El<'a> {
+    fn step<'a>(&'a self, a: &'a Attempt, s: &'a Step, dir: &str, c: Ink) -> El<'a> {
         let (deed, state) = (Deed::of(&s.name), State::of(s));
         let tone = match state {
             State::Going => c.provider(a.connection.provider()),
@@ -181,11 +185,12 @@ impl App {
             State::Refused => Some("reddedildi".to_owned()),
             State::Halted => Some("yarıda kaldı".to_owned()),
         };
-        let about: El = match about(s, &self.current().chat.cwd) {
+        let about: El = match about(s, dir) {
             words if words.is_empty() => space().width(Fill).into(),
             words => fit(words)
                 .size(12.5)
                 .font(mono())
+                .beside(13.)
                 .color(c.muted)
                 .width(Fill)
                 .into(),
@@ -197,12 +202,11 @@ impl App {
         let count =
             |of: fn(&diff::File) -> u32| s.files.iter().map(of).fold(0, u32::saturating_add);
         let (added, removed) = (count(|f| f.added), count(|f| f.removed));
+        let says = text(deed.says(state)).size(13).color(c.fg);
+        let says = says.wrapping(text::Wrapping::None);
         let words = row![
             glyph(deed.icon(), tone, LANE),
-            text(deed.says(state))
-                .size(13)
-                .color(c.fg)
-                .wrapping(text::Wrapping::None),
+            self.gleams(says, state == State::Going, c),
             about,
             (added.max(removed) > 0).then(|| diff::counts(added, removed, c)),
             began.map(|t| small(t, c.muted)),

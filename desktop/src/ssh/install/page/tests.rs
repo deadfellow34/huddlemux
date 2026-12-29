@@ -162,31 +162,60 @@ fn an_older_ortak_is_updated_from_its_projects() {
     assert_eq!(w.clicked(&a, "Güncelle").len(), 1);
 }
 #[test]
-fn the_way_to_an_update_leads_back_to_the_open_project() {
+fn one_press_beside_the_chats_renews_the_computer_and_connects_again() {
     let mut a = app();
     a.left = true;
     a.far_from("Ofis", "/srv/proje".into(), true);
     a.far_tells(json!({"version":"0.9.3"}), None);
     let mut w = Window::of(iced::Size::new(1300., 900.));
     assert!(!has(&w.texts(&a), "orada Huddlemux’u güncelleyip"));
-    w.settle_on(&mut a, "Huddlemux’u güncelle…");
-    assert!(a.ssh.testing && a.page == Page::Remote && !a.ssh.install.runs());
-    a.ssh_hello();
-    a.ssh.testing = false;
-    a.ssh.access = Access::Ssh;
-    w.click(&mut a, "Güncelle");
-    // Whoever has left the page is told and not called back.
-    a.page = Page::Chat;
-    let turn = a.ssh.install.turn;
-    let _ = a.install_ends(Ok(""));
-    assert!(!a.ssh.testing && a.page == Page::Chat && a.toast.is_some());
-    assert_eq!(turn, a.ssh.install.turn);
-    send(&mut a, Event::Go);
-    a.toast = None;
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let open = |a: &App| !a.ssh.links[&space].pipe.closed();
+    // Not while an answer runs there: it would end with the connection.
+    a.tab().busy = true;
+    w.settle_on(&mut a, "Huddlemux’u güncelle");
+    assert!(!a.ssh.install.runs() && a.toast.take().unwrap().words().contains("iş sürüyor"));
+    a.tab().busy = false;
+    w.settle_on(&mut a, "Huddlemux’u güncelle");
+    // The chat stays in view and the line tells how it goes.
+    assert!(a.ssh.install.runs() && a.page == Page::Chat && !a.ssh.testing && open(&a));
+    a.install_at(42);
+    assert!(has(&w.texts(&a), "Huddlemux kopyalanıyor · %42"));
     let _ = a.install_ends(Err("Oraya yazılamadı."));
-    assert!(a.toast.is_some() && a.ssh.error.is_empty());
-    a.page = Page::Remote;
-    send(&mut a, Event::Go);
+    let told = a.toast.take().unwrap().words();
+    assert!(told.contains("Ofis: Oraya yazılamadı.") && a.ssh.error.is_empty() && open(&a));
+    // An answer has begun meanwhile: the old program goes on until it is over.
+    w.settle_on(&mut a, "Huddlemux’u güncelle");
+    a.tab().busy = true;
     let _ = a.install_ends(Ok(""));
-    assert!(a.ssh.testing && a.ssh.direct);
+    assert!(open(&a) && a.toast.take().unwrap().words().contains("Süren iş bitip"));
+    a.tab().busy = false;
+    w.settle_on(&mut a, "Huddlemux’u güncelle");
+    let _ = a.install_ends(Ok(""));
+    assert!(
+        !open(&a) && a.page == Page::Chat,
+        "it connects again by itself"
+    );
+}
+#[test]
+fn a_message_about_an_older_program_there_has_the_button() {
+    const WORDS: &str = "Sıradan canlı iletmek için uzak bilgisayardaki Huddlemux’u güncelle.";
+    let mut a = app();
+    a.far_from("Ofis", "/srv/proje".into(), true);
+    a.far_tells(json!({"version":"0.9.3"}), None);
+    a.tab().error = WORDS.into();
+    let mut w = Window::of(iced::Size::new(1300., 900.));
+    w.click(&mut a, "Güncelle");
+    assert!(a.ssh.install.runs());
+    // Not twice, not for other words, and not when there is nothing newer in this window.
+    assert!(a.renews_for(WORDS).is_none());
+    let _ = a.install_ends(Err("Oraya yazılamadı."));
+    assert!(a.renews_for(WORDS).is_some());
+    assert!(a.renews_for("Uzak bilgisayar yanıt vermedi.").is_none());
+    let _ = a.toast(Toast::error(WORDS));
+    assert!(!a.toast.as_ref().unwrap().passing(), "it has a button");
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.version = "99.0.0".into();
+    assert!(a.renews_for(WORDS).is_none());
 }

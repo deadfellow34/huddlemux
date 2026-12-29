@@ -2,8 +2,8 @@
 //! process owns the engine/session lock. A dropped SSH connection drops a proxy,
 //! not the owner. The private local socket never listens on a network interface.
 use super::{
-    Action, BAD, Chat, END_AGENT, IO, MAX_FRAME, MAX_REQUEST, Mode, Persona, QUEUE_STEER,
-    READ_ONLY, Root, STALE, STEER_IMAGES, Slot, Value, aide, ask, connection,
+    Action, BAD, CHORE_LOG, Chat, END_AGENT, IO, MAX_FRAME, MAX_REQUEST, MCP, Mode, Persona,
+    QUEUE_STEER, READ_ONLY, Root, STALE, STEER_IMAGES, Slot, Value, aide, ask, connection,
     delivery::Ticket,
     frame, fs, json, quote, roots, seen, system,
     worker::{Able, MODES, Rights},
@@ -13,6 +13,7 @@ use crate::{
 };
 mod former;
 mod start;
+mod warm;
 pub(super) use former::went_on;
 use former::{Former, Past};
 pub(super) use start::remember;
@@ -30,13 +31,17 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(super) use warm::let_go;
 
 const LOST: &str = "Kalıcı göreve erişilemiyor. Teslim kaydını denetle. Mesaj tekrar gönderilmedi.";
 const LIMIT: Duration = Duration::from_secs(3);
 /// How an order is written. An owner that does not know the form leaves it alone. More fields
 /// are no other form: whoever does not know them goes on without.
 const FORM: u64 = 1;
-/// So long the owner stays after everything is done.
+/// The same for a chat of a further account. Whoever does not know it must not take the
+/// ordinary one instead.
+const OWN: u64 = 2;
+/// So long the owner stays after everything is done and its assistant is gone.
 const LINGER: Duration = Duration::from_secs(30);
 /// A command that was left running keeps the owner for so long without any window.
 const ALONE: Duration = Duration::from_secs(12 * 60 * 60);
@@ -74,16 +79,18 @@ fn wire(chat: &Chat) -> String {
         format!(r#"{{"id":{},"at":{}}}"#, quote(&f.id), opt(&f.at))
     });
     format!(
-        r#"{{"session":{},"model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"context_window":{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork},"stats":{},"context":{}}}"#,
+        r#"{{"session":{},"account":"{}","model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"no_agents":{},"suggests":{},{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork},"stats":{},"context":{}}}"#,
         opt(&chat.id),
+        chat.account,
         opt(&chat.model),
         opt(&chat.effort),
         opt(&chat.remote),
         opt(&chat.native),
         chat.subagent_limit
             .map_or_else(|| "null".into(), |n| n.to_string()),
-        chat.requested_window
-            .map_or_else(|| "null".into(), |n| n.to_string()),
+        chat.no_agents,
+        chat.suggests,
+        super::size::wire(chat),
         quote(
             chat.source
                 .as_ref()
@@ -100,12 +107,15 @@ fn wire(chat: &Chat) -> String {
 }
 fn restore(chat: &mut Chat, v: &Value<'_>) -> Result<(), String> {
     chat.id = optional(&v["session"]);
+    chat.account = super::accounts::of(v)?;
     chat.model = optional(&v["model"]);
     chat.effort = optional(&v["effort"]);
     chat.remote = optional(&v["remote"]);
     chat.native = optional(&v["native"]);
     chat.subagent_limit = super::subagent_limit(v)?;
-    chat.requested_window = super::requested_window(v, chat.connection)?;
+    chat.requested_window = super::size::restore(v, chat.connection)?;
+    chat.no_agents = v["no_agents"].yes();
+    chat.suggests = v["suggests"].yes();
     chat.source = optional(&v["source"]).map(PathBuf::from);
     chat.acp_choice.model = optional(&v["acp_model"]);
     chat.acp_choice.effort = optional(&v["acp_effort"]);
@@ -127,11 +137,11 @@ fn restore(chat: &mut Chat, v: &Value<'_>) -> Result<(), String> {
 #[test]
 fn window_survives_the_persistent_handoff() {
     let mut chat = Chat::new(crate::model::Provider::Codex, None).unwrap();
-    chat.requested_window = Some(128000);
+    (chat.requested_window, chat.suggests) = (Some(128000), true);
     let raw = wire(&chat);
-    chat.requested_window = None;
+    (chat.requested_window, chat.suggests) = (None, false);
     restore(&mut chat, &json::parse(raw.as_bytes()).unwrap()).unwrap();
-    assert_eq!(chat.requested_window, Some(128000));
+    assert_eq!((chat.requested_window, chat.suggests), (Some(128000), true));
 }
 #[test]
 fn a_persistent_answer_counts_on_from_what_the_chat_has_used() {
@@ -168,6 +178,14 @@ fn subagent_limit_survives_the_persistent_handoff() {
         restore(&mut chat, &json::parse(data.as_bytes()).unwrap()).unwrap();
         assert_eq!(chat.subagent_limit, limit);
     }
+    // Switched off stays switched off, and an older owner says nothing about it.
+    chat.no_agents = true;
+    let data = wire(&chat);
+    chat.no_agents = false;
+    restore(&mut chat, &json::parse(data.as_bytes()).unwrap()).unwrap();
+    assert!(chat.no_agents);
+    restore(&mut chat, &json::parse(b"{}").unwrap()).unwrap();
+    assert!(!chat.no_agents);
 }
 
 fn encode_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Result<String, String> {
@@ -196,7 +214,8 @@ pub(super) fn launch(
         .as_ref()
         .map_or("null".into(), |p| p.encode());
     let input = format!(
-        r#"{{"form":{FORM},"project":{},"provider":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{},"long":{},"hears":{},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
+        r#"{{"form":{},"project":{},"provider":{},"delivery_id":{},"chat":{},"text":{},"files":[{paths}],"capacity":{},"asks":{},"long":{},"hears":{},"awake":{},"{}":{},"mode":{},"plan":{},"persona":{persona},"english":{}}}"#,
+        if slot.chat.account.usual() { FORM } else { OWN },
         quote(&root.id),
         quote(&ticket.provider),
         quote(&ticket.id),
@@ -206,6 +225,9 @@ pub(super) fn launch(
         able.asks,
         able.long,
         able.hears,
+        able.awake,
+        warm::REST,
+        able.rest.unwrap_or_default(),
         quote(rights.0.name()),
         rights.1,
         crate::lang::english()
@@ -214,8 +236,8 @@ pub(super) fn launch(
         return Err(BAD.into());
     }
     let begun = format!(r#"{{"revision":{},"active":true}}"#, ticket.revision);
-    if let Some(owner) = slot.detached.as_ref().filter(|t| t.rests()) {
-        // What still works there would end with another owner.
+    if let Some(owner) = slot.detached.as_ref().filter(|t| warm::takes_next(t)) {
+        // What still works there would end with another owner, and its assistant is warm.
         let taken = hand_on(owner, &input);
         if let Err(why) = &taken
             && ticket.path.join("aborted").exists()
@@ -228,7 +250,7 @@ pub(super) fn launch(
         if taken.is_ok() || ticket.path.join("started").exists() {
             slot.revision = ticket.revision;
             slot.detached = Some(ticket);
-            slot.over = false;
+            (slot.over, slot.found) = (false, false);
             return Ok(begun);
         }
     }
@@ -237,10 +259,10 @@ pub(super) fn launch(
     start::run(&ticket, input)?;
     slot.revision = ticket.revision;
     slot.detached = Some(ticket);
-    slot.over = false;
+    (slot.over, slot.found) = (false, false);
     Ok(begun)
 }
-/// Gives the next message to the owner of the last one, whose helpers still work.
+/// Gives the next message to the owner of the last one.
 fn hand_on(owner: &Ticket, order: &str) -> Result<(), String> {
     let mut stream = UnixStream::connect(socket(owner)?).map_err(|_| LOST)?;
     settings(&stream)?;
@@ -265,7 +287,12 @@ fn settings(stream: &UnixStream) -> Result<(), String> {
 }
 
 pub(super) fn proxy(slot: &mut Slot, v: &Value<'_>, write: bool) -> Result<String, String> {
-    if !write && !matches!(v["op"].text(), "poll" | aide::FEATURE) {
+    let reads = match v["op"].text() {
+        "poll" | aide::FEATURE | CHORE_LOG => true,
+        MCP => !v["server"].exists(),
+        _ => false,
+    };
+    if !write && !reads {
         return Err(READ_ONLY.into());
     }
     let body = match forward(slot, &v.encode(), &mut false) {
@@ -423,6 +450,7 @@ fn gone() -> Ticket {
         provider: "codex".into(),
         revision: 1,
         session: "s1".into(),
+        account: Default::default(),
         own: false,
     }
 }
@@ -459,16 +487,19 @@ fn an_owner_refusal_releases_images_but_a_lost_reply_does_not() {
 }
 
 pub(super) fn revoke(t: &Ticket) {
-    if let Ok(mut stream) =
-        socket(t).and_then(|p| UnixStream::connect(p).map_err(|_| IO.to_owned()))
-    {
-        let _ = settings(&stream);
-        let _ = writeln!(
-            stream,
-            r#"{{"run":{},"request":{{"op":"cancel"}}}}"#,
-            quote(&t.id)
-        );
-    }
+    tell(t, "cancel");
+}
+/// Says one word to an owner. It waits until that has it: on a Mac nobody can read any more
+/// what somebody has asked who is gone again. False when the owner was not reached.
+fn tell(t: &Ticket, op: &str) -> bool {
+    let stream = socket(t).and_then(|p| UnixStream::connect(p).map_err(|_| IO.to_owned()));
+    let Ok(mut stream) = stream else {
+        return false;
+    };
+    let run = quote(&t.id);
+    settings(&stream).is_ok()
+        && writeln!(stream, r#"{{"run":{run},"request":{{"op":"{op}"}}}}"#).is_ok()
+        && frame(&mut BufReader::new(stream), MAX_REQUEST).is_ok_and(|told| told.is_some())
 }
 
 /// Each SSH bridge has its own server nonce. A reader holds unconsumed log
@@ -540,8 +571,17 @@ fn command(
         MODES => slot.pick(v["mode"].text()),
         "listen" => slot.listen(root, v["mode"].text()),
         END_AGENT => slot.end(v),
+        CHORE_LOG => slot.tell_chore(v),
+        // Whoever may only read was turned away before.
+        MCP => slot.tell_servers(v, true),
         "cancel" => {
             slot.stop();
+            Ok("{}".into())
+        }
+        warm::RELEASE => {
+            if !slot.active() && slot.beside() == Beside::Nothing {
+                slot.release()
+            }
             Ok("{}".into())
         }
         _ => Err(BAD.into()),
@@ -660,7 +700,10 @@ impl Door {
 /// Starts the message of an order. A second process cannot do that again.
 fn begin(root: &Root, slot: &mut Slot, v: &Value<'_>) -> Result<Door, String> {
     // Before it is taken: the program can be another version than the one that asks.
-    if v["form"].number::<u64>().is_some_and(|form| form != FORM) {
+    if v["form"]
+        .number::<u64>()
+        .is_some_and(|form| !(FORM..=OWN).contains(&form))
+    {
         return Err(STALE.into());
     }
     let (ticket, status) = Ticket::read(root, v["delivery_id"].text())?;
@@ -692,8 +735,9 @@ fn start(root: &Root, slot: &mut Slot, ticket: Ticket, v: &Value<'_>) -> Result<
         asks: v["asks"].yes(),
         long: v["long"].yes(),
         hears: v["hears"].yes(),
-        // Its owner ends soon after the chat has nothing to do.
-        rest: None,
+        accounts: true,
+        rest: warm::asked(v),
+        awake: v[crate::awake::WISH].yes(),
     };
     let revision = ticket.revision.checked_sub(1).ok_or(BAD)?;
     // Windows still ask about the last answer when this one cannot begin.
@@ -741,7 +785,7 @@ fn owner(root: Root, v: &Value<'_>) -> Result<(), String> {
         }
         if !over(&slot, last_client) {
             finished = None
-        } else if finished.get_or_insert_with(Instant::now).elapsed() > LINGER {
+        } else if finished.get_or_insert_with(Instant::now).elapsed() > warm::stays(&slot) {
             break;
         }
         let asked = door.next().map_err(|_| IO)?;

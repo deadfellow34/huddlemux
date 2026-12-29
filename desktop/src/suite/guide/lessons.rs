@@ -1,12 +1,11 @@
 use super::*;
-use iced::widget::column;
 
-pub(super) struct Lesson {
-    title: &'static str,
+pub(in crate::suite) struct Lesson {
+    pub(in crate::suite) title: &'static str,
     keywords: &'static str,
-    question: &'static str,
-    pub(super) answers: &'static [(&'static str, &'static str)],
-    pub(super) command: &'static str,
+    pub(in crate::suite) question: &'static str,
+    pub(in crate::suite) answers: &'static [(&'static str, &'static str)],
+    pub(in crate::suite) command: &'static str,
 }
 impl Lesson {
     pub(super) fn matches(&self, s: &str) -> bool {
@@ -23,7 +22,7 @@ impl Lesson {
     }
 }
 
-pub(super) const LESSONS: &[Lesson] = &[
+pub(in crate::suite) const LESSONS: &[Lesson] = &[
     Lesson {
         title: "İlk sohbet",
         keywords: "start project assistant provider model proje ilk sohbet",
@@ -67,7 +66,7 @@ pub(super) const LESSONS: &[Lesson] = &[
             ),
             (
                 "Çalışırken",
-                "Çalışan yanıta ilet. Sağlayıcı ne zaman işleyeceğine karar verir. Her araç arasında okunması garanti edilmez.",
+                "Mesaj yanıtı kesmez. Asistan onu bir sonraki adımdan önce okur, bazen daha geç.",
             ),
             (
                 "Hemen kes",
@@ -126,100 +125,10 @@ pub(super) const LESSONS: &[Lesson] = &[
     },
 ];
 
-pub(super) fn results(filter: &str) -> Vec<usize> {
+pub(in crate::suite) fn results(filter: &str) -> Vec<usize> {
     LESSONS
         .iter()
         .enumerate()
         .filter_map(|(i, l)| l.matches(filter).then_some(i))
         .collect()
-}
-
-impl App {
-    pub(super) fn lessons(&self, c: Ink) -> Column<'_, Msg> {
-        let s = &self.extra.suite.guide;
-        let compact = self.height < 600.;
-        let browse = !compact || s.topics || !LESSONS[s.lesson].matches(&s.filter);
-        let mut body = column![
-            compact.then(|| button(
-                format!("{} · {}", say("Konular"), say(LESSONS[s.lesson].title)),
-                browse,
-                event(Action::Topics)
-            )),
-            browse.then(|| searching(
-                field("Konu ara · kota, SSH, token…", &s.filter)
-                    .on_input(|q| event(Action::Search(q))),
-                c
-            ))
-        ]
-        .spacing(if compact { 8 } else { 12 });
-        let mut tabs = row![].spacing(6);
-        let matches = results(&s.filter);
-        for &i in &matches {
-            let mark = if self.prefs.guide.done[i] { "✓ " } else { "" };
-            let title = format!("{mark}{}", say(LESSONS[i].title));
-            tabs = tabs.push(button(title, s.lesson == i, event(Action::Lesson(i))));
-        }
-        let Some(position) = matches.iter().position(|&i| i == s.lesson) else {
-            return body.push(small(
-                "Konu bulunamadı. Daha kısa bir sözcük dene.",
-                c.muted,
-            ));
-        };
-        if browse {
-            body = body.push(tabs.wrap());
-        }
-        let l = &LESSONS[s.lesson];
-        body = body
-            .push(small(
-                format!(
-                    "{} / {} · {}",
-                    position + 1,
-                    matches.len(),
-                    say("Örnek çalışma · Mesaj gönderilmez, dosyalar değişmez.")
-                ),
-                c.muted,
-            ))
-            .push(heading(l.question, c));
-        let mut answers = row![].spacing(6);
-        for (i, (label, _)) in l.answers.iter().enumerate() {
-            answers = answers.push(button(
-                *label,
-                s.choice == Some(i),
-                event(Action::Choose(i)),
-            ));
-        }
-        body = body.push(answers.wrap());
-        if let Some(i) = s.choice {
-            body = body.push(small(l.answers[i].1, c.fg));
-        }
-        if l.command == "/recovery" {
-            body = body
-                .push(small("1. Bağlantı kesildiyse sohbetin üstündeki Yeniden bağlan düğmesini kullan.", c.muted))
-                .push(small("2. Geçmişi yenile veya sıradaki Geçmişi incele ile son isteği ara. Emin değilsen tekrar gönderme.", c.muted));
-        }
-        body.push(small(
-            "Gerçek araç açılır. Örnek yanıtın gönderilmez.",
-            c.muted,
-        ))
-        .push(
-            row![
-                button(
-                    format!("{} · {}", say("Bana göster"), l.command),
-                    false,
-                    event(Action::Show(l.command))
-                ),
-                (matches.len() > 1).then(|| button(
-                    if position + 1 == matches.len() {
-                        "Başa dön"
-                    } else {
-                        "Sonraki örnek"
-                    },
-                    true,
-                    event(Action::Lesson(matches[(position + 1) % matches.len()]))
-                ))
-            ]
-            .spacing(8)
-            .wrap(),
-        )
-    }
 }

@@ -79,6 +79,8 @@ pub struct Window {
     size: Size,
     /// Whether something in the window took the last event for itself.
     pub taken: bool,
+    /// When the window wanted its next frame after the last event.
+    pub redraw: iced::window::RedrawRequest,
 }
 
 impl Window {
@@ -92,6 +94,7 @@ impl Window {
             tree: None,
             size,
             taken: false,
+            redraw: iced::window::RedrawRequest::Wait,
         }
     }
     /// Builds the app's whole view, diffs the kept tree against it, lays it
@@ -115,6 +118,33 @@ impl Window {
             &mut black_box::<T, ()>(op),
         );
     }
+    /// The pixels of the frame at this time, four bytes each, `scale` of them in a row.
+    pub fn frame(&mut self, a: &App, now: std::time::Instant, scale: u32) -> Vec<u8> {
+        let redraw = Event::Window(iced::window::Event::RedrawRequested(now));
+        // The first look builds the window.
+        self.texts(a);
+        self.send(a, &redraw, mouse::Cursor::Unavailable);
+        let c = a.ink();
+        let whole = Rectangle::with_size(self.size);
+        let mut el = a.view();
+        let tree = self.tree.as_mut().expect("a window that was drawn");
+        tree.diff(&el);
+        let limits = Limits::new(Size::ZERO, self.size);
+        let node = el.as_widget_mut().layout(tree, &self.r, &limits);
+        iced::advanced::Renderer::reset(&mut self.r, whole);
+        el.as_widget().draw(
+            tree,
+            &mut self.r,
+            &a.theme().unwrap_or(iced::Theme::Dark),
+            &iced::advanced::renderer::Style { text_color: c.fg },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &whole,
+        );
+        let side = |v: f32| v as u32 * scale;
+        let size = Size::new(side(self.size.width), side(self.size.height));
+        self.r.screenshot(size, scale as f32, c.bg)
+    }
     /// The messages an event leads to with the pointer at this place.
     pub fn send(&mut self, a: &App, event: &Event, pointer: mouse::Cursor) -> Vec<Msg> {
         let mut el = a.view();
@@ -136,6 +166,7 @@ impl Window {
             &Rectangle::with_size(self.size),
         );
         self.taken = shell.is_event_captured();
+        self.redraw = shell.redraw_request();
         messages
     }
     /// Draws frames until nothing in the window asks for another change.
@@ -149,6 +180,24 @@ impl Window {
             }
             for msg in messages {
                 let _ = a.update(msg);
+            }
+        }
+        panic!("the window never comes to rest")
+    }
+    /// The same for what a message asks of the window itself, until nothing is left of it.
+    pub fn come_to_rest(&mut self, a: &mut App) {
+        for _ in 0..20 {
+            let now = std::time::Instant::now();
+            let frame = Event::Window(iced::window::Event::RedrawRequested(now));
+            let messages = self.send(a, &frame, mouse::Cursor::Unavailable);
+            if messages.is_empty() {
+                return;
+            }
+            for msg in messages {
+                let task = a.update(msg);
+                for msg in self.carry(a, task) {
+                    let _ = a.update(msg);
+                }
             }
         }
         panic!("the window never comes to rest")

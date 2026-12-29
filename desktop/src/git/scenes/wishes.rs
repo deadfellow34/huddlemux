@@ -3,7 +3,7 @@
 use super::{Call, Pane, come, dir, git, page, planned, quiet, read, rests, shows, with, write};
 use crate::{
     app::{App, Msg, Page, Popup},
-    git::request::{Ask, Hub},
+    git::request::{Ask, Eye, Hub},
     touched::Records,
     visual::showcase::{Scene, scene},
 };
@@ -72,6 +72,11 @@ const REQUEST: &str = r#"[{"number":12,"title":"Ödünçteki kitapları aramada 
 {"name":"Birim testleri (Linux)","workflowName":"Denetim","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/elif/kitaplik/actions/runs/1/job/4"},
 {"name":"Yayın paketi","workflowName":"Denetim","status":"IN_PROGRESS","conclusion":"","detailsUrl":"https://github.com/elif/kitaplik/actions/runs/1/job/5"},
 {"context":"lisans","state":"SUCCESS","targetUrl":"https://example.org/lisans"}]}]"#;
+const WATCH: &str = r#"{"data":{"repository":{"autoMergeAllowed":true,"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":true,"viewerPermission":"ADMIN","pullRequest":{"number":12,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"CHANGES_REQUESTED","headRefOid":"4f1c2a90be5d7731c2a90be5d7731c2a90be5d77","autoMergeRequest":null,"commits":{"nodes":[{"commit":{"oid":"4f1c2a90be5d7731c2a90be5d7731c2a90be5d77","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[
+{"__typename":"CheckRun","name":"Birim testleri (Windows)","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/elif/kitaplik/actions/runs/1/job/3","checkSuite":{"workflowRun":{"workflow":{"name":"Denetim"}}}},
+{"__typename":"CheckRun","name":"Birim testleri (Linux)","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/elif/kitaplik/actions/runs/1/job/4","checkSuite":{"workflowRun":{"workflow":{"name":"Denetim"}}}}]}}}}]},"reviewThreads":{"nodes":[
+{"isResolved":false,"isOutdated":false,"path":"src/liste.ts","line":4,"comments":{"nodes":[{"author":{"login":"mert"},"body":"Ödünçteki kitap aramada hiç mi çıkmasın, yoksa soluk mu görünsün?"}]}},
+{"isResolved":false,"isOutdated":false,"path":"README.md","line":3,"comments":{"nodes":[{"author":{"login":"zeynep"},"body":"Bu cümle kılavuzda da var."}]}}]}}}}}"#;
 /// A script that answers in the place of GitHub's program.
 #[cfg(unix)]
 fn pretended(app: &mut App, list: &str) {
@@ -80,8 +85,10 @@ fn pretended(app: &mut App, list: &str) {
     fs::create_dir_all(&place).unwrap();
     write(&place, "view", VIEW);
     write(&place, "list", list);
+    write(&place, "graphql", WATCH);
     let gh = place.join("gh");
-    let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase $2 in view|list) cat $2;; esac\n";
+    let script =
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase $2 in view|list|graphql) cat $2;; esac\n";
     fs::write(&gh, script).unwrap();
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
     app.forge.find = Arc::new(move |_| Some(Gh::at(gh.clone())))
@@ -216,8 +223,22 @@ pub const SCENES: &[Scene] = &[
         ready: |app| read(app) && app.repo().is_some_and(|r| r.hub.settled()),
     },
     Scene {
+        name: "show-git-watch",
+        setup: |app| {
+            let _ = app.update(Ask::Checks.into());
+            app.update(Eye::Show.into())
+        },
+        ready: |app| app.repo().is_some_and(|r| app.forge.has_seen(&r.hub)),
+    },
+    Scene {
+        name: "show-git-merge",
+        setup: |app| app.update(Eye::Merge.into()),
+        ready: |app| app.git_asks(),
+    },
+    Scene {
         name: "show-git-boxes",
         setup: |app| {
+            let _ = app.update(Ask::Answer(false).into());
             with(app, |r| {
                 r.hub = Hub::default();
                 r.last = None;

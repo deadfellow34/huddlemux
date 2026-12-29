@@ -504,4 +504,40 @@ fn work_on_another_computer_is_stopped_there_first() {
     t.ssh.as_mut().unwrap().terminal = "tty1".into();
     t.busy = true;
     assert!(there(&a, id) && !a.runs());
+    // Neither does an answer that needs no connection, once that computer has the message.
+    let s = a.tab().ssh.as_mut().unwrap();
+    s.terminal.clear();
+    s.runs_alone();
+    assert!(a.runs(), "the message is on its way");
+    a.tab().ssh.as_mut().unwrap().arrived();
+    assert!(
+        !a.runs() && a.current().works(),
+        "closing the chat still stops it"
+    );
+}
+#[test]
+fn a_setup_that_asks_twice_gets_no_yes_by_that() {
+    let (mut a, _) = working();
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    // It tries again after a minute, and nobody has answered yet.
+    a.look_long();
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    a.ask_answer(false);
+    assert!(!a.asks_stop() && !a.keep.leaves);
+}
+#[test]
+fn a_setup_does_not_take_words_that_are_not_kept() {
+    let (mut a, _) = App::new();
+    a.prefs.resume = false;
+    a.tab().draft = iced::widget::text_editor::Content::with_text("yarım söz");
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    let mut w = Window::new();
+    assert!(has(&w.texts(&a), "göndermediğin yazılar silinir"));
+    a.ask_answer(false);
+    // Whoever ends it knows that.
+    let _ = a.update(Msg::Quit);
+    assert!(!a.asks_stop());
 }

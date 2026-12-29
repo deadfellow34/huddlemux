@@ -26,7 +26,7 @@ use iced::{
 /// More than any host sends.
 const MOST: usize = 256;
 const UNREAD: &str = "Klasör listesi okunamadı. Yeniden dene.";
-const MEANS: &str = "Bu hesaba SSH ile Huddlemux’tan giren her cihaz oradaki sohbetleri görür ve yazmayı açarsa asistan çalıştırabilir. Geri almak için orada, klasörde huddlemux remote remove çalıştır.";
+pub(super) const MEANS: &str = "Bu hesaba SSH ile Huddlemux’tan giren her cihaz oradaki sohbetleri görür ve yazmayı açarsa asistan çalıştırabilir. Geri almak için orada, klasörde huddlemux remote remove çalıştır.";
 
 struct Folder {
     id: String,
@@ -94,6 +94,18 @@ impl Folders {
     /// Says no to what is asked, if something is.
     pub(crate) fn unask(&mut self) -> bool {
         !std::mem::take(&mut self.doubt).is_empty()
+    }
+    /// The user has said yes to that once in this window.
+    pub(super) fn agreed(&self) -> bool {
+        self.sure
+    }
+    pub(super) fn agree(&mut self) {
+        self.sure = true
+    }
+    /// The closed folders that are known of a computer: the id and the path of each.
+    pub(super) fn closed_names(&self, computer: &str) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.closed(computer).into_iter().flatten();
+        all.map(|f| (f.id.as_str(), f.dir.as_str()))
     }
     fn closed(&self, computer: &str) -> Option<Vec<&Folder>> {
         let all = self.all.as_ref().filter(|_| self.of == computer)?;

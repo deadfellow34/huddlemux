@@ -23,14 +23,15 @@ use iced::{
     widget::{Column, Row, column, container, row, space, tooltip},
 };
 mod local;
+mod own;
 mod question;
 mod reply;
 mod standing;
+mod straight;
 mod wish;
 pub(crate) use local::shell_sign;
 pub use reply::{Act, Key, Reply};
-pub use standing::Act as StandingAct;
-pub(crate) use standing::Standing;
+pub(crate) use standing::{OPEN, Standing};
 pub use wish::Wish;
 
 /// Room at the sides of the card; the scrollbar of its fields lies in it.
@@ -94,6 +95,12 @@ impl Want {
 }
 /// Characters of these names that a title has room for.
 const SERVER: usize = 40;
+/// How Claude Code calls Claude in Chrome.
+const BROWSER: &str = "claude-in-chrome";
+/// The name of another server can begin like that one.
+fn browser(server: &str, tool: &str) -> bool {
+    server == BROWSER && !tool.contains("__")
+}
 const TOOL: usize = 60;
 /// Characters of a command or a path in one line of the chat.
 const LINE: usize = 160;
@@ -110,6 +117,9 @@ fn headline(who: &str, r: &Request) -> String {
     }
     if let Some((server, tool)) = r.wish.tool().or_else(|| server_tool(action)) {
         let (server, tool) = (cut(server, SERVER), cut(tool, TOOL));
+        if browser(&server, &tool) {
+            return format!("{who} Chrome’u kullanmak istiyor: {tool}");
+        }
         return format!("{who}, {server} sunucusunun {tool} aracını kullanmak istiyor");
     }
     let named = match action {
@@ -139,6 +149,9 @@ pub(crate) fn subject(r: &Request) -> Option<String> {
     }
     if let Some((server, tool)) = wish.tool().or_else(|| server_tool(action)) {
         let (server, tool) = (cut(server, SERVER), cut(tool, TOOL));
+        if browser(&server, &tool) {
+            return Some(format!("Chrome: {tool}"));
+        }
         return Some(format!("{server} sunucusunun {tool} aracı"));
     }
     let named = wish
@@ -304,7 +317,7 @@ impl App {
     /// The first request of the open chat, above the composer.
     pub(crate) fn permit(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
-        let r = t.pending.first()?;
+        let r = t.front()?;
         let who = crate::view::short_name(t.chat.connection);
         let head = head(
             mark(t.chat.connection.provider(), 17., c),
@@ -318,7 +331,7 @@ impl App {
             0 | 1 => head,
             _ => head.push(diff::counts(sum(|f| f.added), sum(|f| f.removed), c)),
         };
-        let more = t.pending.len() - 1;
+        let more = t.pending.len().saturating_sub(1);
         let head = match more {
             0 => head,
             _ => head.push(small(format!("{more} istek daha bekliyor"), c.gold)),

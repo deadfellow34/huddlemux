@@ -1,6 +1,6 @@
 [package]
 name = "huddlemux-desktop"
-version = "0.23.4"
+version = "0.23.5"
 edition = "2024"
 rust-version = "1.96"
 
@@ -34,10 +34,23 @@ arboard = { version = "3.6", default-features = false, features = ["image-data",
 flate2 = "1"
 log = "0.4"
 memchr = "2"
+# The terminal in the panel (console.rs): what programs write becomes a screen. Its own way to
+# start programs is not used.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 # The version that iced reads Markdown with (markup.rs).
 pulldown-cmark = { version = "0.12.2", default-features = false }
+# Formulas (drawing/formula.rs): they are read and set as KaTeX does it, with its fonts, in
+# Rust alone. The features left out would only read chemistry.
+ratex-katex-fonts = "=0.1.16"
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
 rfd = "0.18"
 tempfile = "3"
+# Drawings become pixels beside the window (drawing/raster.rs), and lines on pictures as well
+# (sketch/). Both are the versions that iced has already.
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 png = { version = "0.17", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
@@ -67,7 +80,12 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

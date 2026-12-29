@@ -3,7 +3,7 @@
 | Kısayol | Eylem |
 | --- | --- |
 | Enter | Gönder, yanıt sürerken sıraya ekle |
-| Ctrl/Cmd+Enter | Çalışan yanıta ilet |
+| Ctrl/Cmd+Enter | Yanıta ilet |
 | Shift+Enter | Yeni satır |
 | @ | Projeden dosya veya eski sohbet ekle |
 | / | Komut seç |
@@ -17,6 +17,7 @@
 | Shift+Tab | Mesaj kutusunda plan modu |
 | Ctrl/Cmd+Shift+C | Son yanıtı kopyala |
 | Ctrl/Cmd+S | Taslağı kenara koy veya geri getir |
+| Ctrl/Cmd+Shift+S | Mesaja ekran görüntüsü ekle |
 | Ctrl/Cmd+Shift+E | Seçili yazıyı mesaja alıntıla |
 | Ctrl/Cmd+Shift+V | Metni olduğu gibi kutuya yapıştır |
 | N | Farkta seçili satırlara not yaz |
@@ -39,6 +40,7 @@
 | Ctrl/Cmd+Shift+D | Değişiklikleri sohbetin yanında aç veya kapat |
 | Ctrl/Cmd+E | Projeden dosya aç |
 | Ctrl/Cmd+J | Görevleri aç veya kapat |
+| Ctrl/Cmd+Shift+T | Terminali aç |
 | Ctrl/Cmd+Shift+G | Git değişiklikleri |
 | Ctrl/Cmd+O | Projeyi düzenleyicide aç |
 | Ctrl/Cmd+Shift+A | Alt ajanlar |

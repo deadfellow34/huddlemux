@@ -19,6 +19,12 @@ pub enum Card {
     Board(crate::board::Form),
     Week(crate::usage::week::Form),
     Suite(crate::suite::DialogKind),
+    Storage(crate::storage::Sure),
+    Sketch(Box<crate::sketch::Sketch>),
+    /// Full access for every new chat, asked before it counts.
+    Full,
+    Drawing(crate::drawing::Large),
+    Account(crate::accounts::Form),
 }
 #[derive(Default)]
 pub struct Extra {
@@ -31,6 +37,8 @@ pub struct Extra {
     pub mini: Option<crate::mini::Mini>,
     /// Chats that are offered no cheaper model any more.
     pub dear: std::collections::HashSet<u64>,
+    /// Messages that are put into clear words, by their chat.
+    pub tidy: std::collections::HashMap<u64, crate::composer::tidy::Desk>,
     /// Questions about a line so far.
     pub tries: u64,
     pub board: crate::board::Board,
@@ -45,9 +53,19 @@ pub struct Extra {
     pub bypass_session: std::collections::HashSet<String>,
     /// Project keys where full-access (bypass) is remembered (policy = 2).
     pub bypass_projects: std::collections::HashSet<String>,
+    /// The computers where new chats may begin with full access in this run.
+    pub begin_full: std::collections::HashSet<String>,
     pub persona: crate::preferences::Own,
     pub bar: crate::titlebar::Bar,
     pub suite: crate::suite::Suite,
+    pub storage: crate::storage::Own,
+    pub preview: crate::preview::Preview,
+    pub drawings: crate::sketch::Drawings,
+    pub snip: crate::pictures::snip::Taking,
+    pub alike: crate::alike::Own,
+    pub sought: crate::preferences::Sought,
+    pub welcome: crate::welcome::Own,
+    pub accounts: crate::accounts::Own,
 }
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -66,10 +84,21 @@ pub enum Act {
     Board(crate::board::Act),
     Week(crate::usage::week::Act),
     Cheaper(crate::composer::cheaper::Act),
+    Tidy(crate::composer::tidy::Act),
+    /// Takes what the assistant thinks comes next into the box.
+    Next,
     Mini(crate::mini::Act),
     Sheet(crate::sheets::Act),
     Bar(crate::titlebar::Act),
     Suite(crate::suite::Act),
+    Storage(crate::storage::Act),
+    Preview(crate::preview::Act),
+    Sketch(crate::sketch::Act),
+    Alike(crate::alike::Act),
+    Sought(crate::preferences::SoughtAct),
+    Welcome(crate::welcome::Act),
+    Drawing(crate::drawing::Act),
+    Account(crate::accounts::Act),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -89,6 +118,8 @@ impl App {
             Act::Board(act) => self.board_act(act),
             Act::Week(act) => self.week_act(act),
             Act::Cheaper(act) => self.cheaper_act(act),
+            Act::Tidy(act) => self.tidy_act(act),
+            Act::Next => self.next_takes(),
             Act::Mini(act) => self.mini_act(act),
             Act::Sheet(act) => self.sheet_act(act),
             Act::Bar(act) => self.bar_act(act),
@@ -101,6 +132,14 @@ impl App {
             Act::Colors(act) => self.colors_act(act),
             Act::Persona(act) => self.persona_act(act),
             Act::Suite(act) => self.suite_act(act),
+            Act::Storage(act) => self.storage_act(act),
+            Act::Preview(act) => self.preview_do(act),
+            Act::Sketch(act) => self.sketch_act(act),
+            Act::Alike(act) => self.alike_act(act),
+            Act::Sought(act) => self.sought_act(act),
+            Act::Welcome(act) => self.welcome_act(act),
+            Act::Drawing(act) => self.drawing_act(act),
+            Act::Account(act) => self.account_act(act),
         }
     }
     pub(crate) fn extra_window(&self, c: Ink) -> Option<El<'_>> {
@@ -115,6 +154,11 @@ impl App {
             Card::Before(form) => self.before_card(form, c),
             Card::Remind(form) => self.remind_card(form, c),
             Card::Suite(kind) => self.suite_card(*kind, c),
+            Card::Storage(sure) => self.storage_card(sure, c),
+            Card::Sketch(sketch) => self.sketch_card(sketch, c),
+            Card::Full => self.begin_full_card(c),
+            Card::Drawing(large) => self.drawing_card(large, c),
+            Card::Account(form) => self.account_card(form, c),
         })
     }
 }

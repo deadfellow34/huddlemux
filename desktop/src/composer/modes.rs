@@ -10,7 +10,7 @@ use crate::{
     dialog::Dialog,
     kit::{Look, notice, press},
     shortcuts::spelled,
-    theme::Ink,
+    theme::{Ink, RADIUS, surface},
     view::{El, glyph, short_name, small, to_name},
     worker::Request,
 };
@@ -21,11 +21,13 @@ use huddlemux_core::{
 };
 use iced::{
     Task,
-    widget::{column, row, text_editor},
+    widget::{column, container, row, text_editor},
 };
 
 /// Keys of plan mode, in the message box.
 pub(crate) const PLAN_KEYS: &str = "Shift Tab";
+/// The word of its chip.
+pub(super) const PLAN: &str = "Plan";
 /// What the choice is called: here, and where an ACP agent brings modes of its own.
 const NAME: &str = "İzinler";
 /// Letters of the name of a mode on its chip. An agent may call one as it likes.
@@ -61,6 +63,8 @@ pub struct Rights {
     /// What the provider told last: the mode it was asked for and the one in force.
     /// None inside: one that only the provider has a name for.
     told: Option<(Mode, Option<Mode>)>,
+    /// What came from the settings for new chats.
+    pub(crate) begin: super::usual::begin::Part,
 }
 /// A mode that the host of an SSH chat was asked for in a turn, or after it, and has not
 /// taken yet.
@@ -106,14 +110,17 @@ impl Tab {
     /// The next message goes with what the user picked.
     pub(crate) fn arm(&mut self) {
         self.rights.full_turn = None;
+        if self.awaits_yes() {
+            self.rights.mode = Mode::Provider
+        }
         let picked = (self.wanted(), self.rights.plan && self.plans());
         let picked = self.governed().then_some(picked);
         (self.chat.mode, self.chat.plan) = picked.unwrap_or_default()
     }
     /// What the user picked, as far as the assistant of the chat has it.
-    fn wanted(&self) -> Mode {
+    pub(crate) fn wanted(&self) -> Mode {
         let known = offered(self.chat.connection).contains(&self.rights.mode);
-        if known {
+        if known && !self.awaits_yes() {
             self.rights.mode
         } else {
             Mode::Provider
@@ -281,7 +288,7 @@ impl Tab {
     }
 }
 
-fn sign(mode: Mode) -> &'static str {
+pub(crate) fn sign(mode: Mode) -> &'static str {
     match mode {
         Mode::Provider => "shield",
         Mode::Ask => "ask",
@@ -309,6 +316,9 @@ impl App {
     /// the one that was picked.
     pub(super) fn mode_refused(&self) -> Option<String> {
         let t = self.current();
+        if let Some(words) = t.lacks().or_else(|| self.agents_stay()) {
+            return Some(words);
+        }
         let picked = t.rights.mode.label();
         if let Some(real) = t.outlasts() {
             // It takes a moment until the host has it.
@@ -353,19 +363,29 @@ impl App {
         if !self.current().plans() || (self.prefs.simple && !r.plan) {
             return vec![mode];
         }
-        let ink = if r.plan { c.fg } else { c.muted };
-        let plan = row![drawing("list", ink), words.plan.then(|| label("Plan", ink))];
+        let ink = if r.plan { c.link() } else { c.muted };
+        let plan = row![drawing("list", ink), words.plan.then(|| label(PLAN, ink))];
         let state = if r.plan { "açık" } else { "kapalı" };
         let hint = format!(
             "Plan modu {state} ({})\nAçıkken yalnızca plan hazırlanır, uygulamak için onayın beklenir.",
             spelled(PLAN_KEYS)
         );
-        vec![mode, chip(plan, Act::Plan.into(), r.plan, hint)]
+        let plan = chip(plan, Act::Plan.into(), false, hint);
+        let plan = match r.plan {
+            true => container(plan)
+                .style(move |_| surface(ink.scale_alpha(0.14), ink.scale_alpha(0.45), RADIUS))
+                .into(),
+            false => plan,
+        };
+        vec![mode, plan]
     }
     fn mode_hint(&self) -> String {
         let t = self.current();
         let r = &t.rights;
         let mut hint = format!("{NAME}: {}", r.mode.label());
+        if t.awaits_yes() {
+            hint.push_str("\nİlk mesajında bir kez sorulur.")
+        }
         match t.outlasts().map(Some).or(r.other()) {
             Some(Some(real)) => hint.push_str(&format!("\nŞu an geçerli olan: {}", real.label())),
             Some(None) => hint.push_str("\nŞu an asistanın kendi belirlediği bir mod geçerli."),
@@ -432,6 +452,16 @@ impl App {
         if tab.chat.id.is_some() || tab.chat.source.is_some() {
             return;
         }
+        self.begin_mode(tab);
+        if self.remembers_full(tab) {
+            tab.begin_full()
+        }
+    }
+    /// A new chat like this one begins with full access.
+    pub(crate) fn remembers_full(&self, tab: &Tab) -> bool {
+        if tab.chat.id.is_some() || tab.chat.source.is_some() {
+            return false;
+        }
         let remember = match self.prefs.bypass_policy {
             1 => self.extra.bypass_session.contains(&computer_of(tab)),
             2 => self
@@ -440,10 +470,7 @@ impl App {
                 .contains(&project_bypass_key(tab)),
             _ => false,
         };
-        if remember && offered(tab.chat.connection).contains(&Mode::Full) {
-            tab.rights.mode = Mode::Full;
-            tab.chat.mode = Mode::Full;
-        }
+        remember && offered(tab.chat.connection).contains(&Mode::Full)
     }
     pub(crate) fn allow_tools(&mut self, id: u64, turn: u64, keys: Vec<u64>) -> Task<Msg> {
         Task::batch(
@@ -457,10 +484,11 @@ impl App {
         }
         self.menu = None;
         self.cursor = None;
+        let mut kept = Task::none();
         let t = self.tab();
         match act {
             // Asked every time, because nothing holds the assistant back after it.
-            Act::Pick(Mode::Full) if t.rights.mode != Mode::Full => {
+            Act::Pick(Mode::Full) if t.rights.mode != Mode::Full || t.awaits_yes() => {
                 t.rights.asks = true;
                 return Task::none();
             }
@@ -469,9 +497,13 @@ impl App {
                 t.set_mode(mode);
                 // Whoever wants to be asked here again takes the yes back.
                 let (computer, project) = (computer_of(t), project_bypass_key(t));
+                let id = t.id;
                 self.extra.bypass_session.remove(&computer);
+                self.extra.begin_full.remove(&computer);
                 self.extra.bypass_projects.remove(&project);
+                kept = self.keep_full(id, false)
             }
+            Act::Full(yes) if t.awaits_yes() => return self.first_answer(yes),
             Act::Full(yes) => {
                 if std::mem::take(&mut t.rights.asks) && yes {
                     if t.can_upgrade() {
@@ -479,12 +511,14 @@ impl App {
                     }
                     t.set_mode(Mode::Full);
                     let (computer, key) = (computer_of(t), project_bypass_key(t));
+                    let id = t.id;
                     match self.prefs.bypass_policy {
                         1 => {
                             self.extra.bypass_session.insert(computer);
                         }
                         2 => {
                             self.extra.bypass_projects.insert(key);
+                            kept = self.keep_full(id, true)
                         }
                         _ => {}
                     }
@@ -501,14 +535,14 @@ impl App {
             && (t.ssh.is_none() || self.ssh_writable())
         {
             let allow = self.allow_tools(t.id, t.turn, keys);
-            return Task::batch([allow, focus()]);
+            return Task::batch([allow, kept, focus()]);
         }
         let id = t.id;
         if let Some(ask) = self.tab().mode_request() {
             let told = self.ssh_request(id, crate::ssh::Op::Mode, ask);
-            return Task::batch([told, focus()]);
+            return Task::batch([told, kept, focus()]);
         }
-        focus()
+        Task::batch([kept, focus()])
     }
     /// "/plan" turns plan mode on or off. Words behind it are what to plan.
     pub(crate) fn plan_line(&mut self, words: &str) -> Task<Msg> {
@@ -543,8 +577,15 @@ impl App {
             notice("warn", c.gold, words, c)
         });
         let scope = match self.prefs.bypass_policy {
-            1 => "Bu oturumda açılan yeni sohbetlerde hatırlanır, Huddlemux kapanınca sıfırlanır.",
-            2 => "Bu projede açılan yeni sohbetlerde (yerel ve SSH) hatırlanır.",
+            _ if self.current().awaits_yes() => {
+                "Yeni sohbetler için bunu sen seçtin. Bu bilgisayarda Huddlemux kapanana kadar bir daha sorulmaz."
+            }
+            1 => {
+                "Bu bilgisayarda açacağın yeni sohbetler de tam yetkiyle başlar, program kapanana kadar."
+            }
+            2 => {
+                "Bu projede açacağın yeni sohbetler de tam yetkiyle başlar, program kapansa da. Geri almak için sohbette başka bir izin seç."
+            }
             _ => "Yalnızca bu sohbet içindir ve Huddlemux kapanınca unutulur.",
         };
         let leave = Msg::from(Act::Full(false));
@@ -563,7 +604,13 @@ impl App {
     }
 }
 impl Tab {
+    pub(crate) fn begin_full(&mut self) {
+        self.rights.begin = Default::default();
+        self.rights.mode = Mode::Full;
+        self.chat.mode = Mode::Full
+    }
     fn set_mode(&mut self, mode: Mode) {
+        self.rights.begin.pick();
         self.rights.mode = mode;
         if mode != Mode::Full {
             self.rights.full_turn = None;
@@ -589,15 +636,21 @@ impl Tab {
     }
 }
 /// A yes for this computer is none for another one.
-fn computer_of(t: &Tab) -> String {
+pub(super) fn computer_of(t: &Tab) -> String {
     let space = t.ssh.as_ref().map(|far| &*far.space);
     space.map_or("", crate::ssh::list::computer_of).to_owned()
 }
 fn project_bypass_key(t: &Tab) -> String {
     match &t.ssh {
-        Some(far) => format!("ssh:{}", far.space),
-        None => format!("local:{}", t.chat.cwd.display()),
+        Some(far) => far_key(&far.space),
+        None => local_key(&t.chat.cwd.display().to_string()),
     }
+}
+pub(crate) fn far_key(space: &str) -> String {
+    format!("ssh:{space}")
+}
+pub(crate) fn local_key(dir: &str) -> String {
+    format!("local:{dir}")
 }
 
 #[cfg(test)]

@@ -33,6 +33,21 @@ pub fn due(now: i64, at: u32, days: u8, last: i64) -> Option<i64> {
     let missed = last != 0 && last < day - 1 && days & before != 0;
     (missed && late((minute + 24 * 60).checked_sub(at))).then_some(day - 1)
 }
+/// The same for one that goes out only once: its day is the one after `last`, as `begin` has
+/// set it.
+pub fn due_once(now: i64, at: u32, last: i64) -> Option<i64> {
+    let late = since(now, at, last);
+    (0..=i64::from(LATE)).contains(&late).then_some(last + 1)
+}
+/// Its hour has gone by, and nobody could send it.
+pub fn missed(now: i64, at: u32, last: i64) -> bool {
+    since(now, at, last) > i64::from(LATE)
+}
+/// Minutes since the only time of such a one. Less than none: it is still to come.
+fn since(now: i64, at: u32, last: i64) -> i64 {
+    let (day, _, minute) = moment(now);
+    (day - last - 1) * 24 * 60 + i64::from(minute) - i64::from(at)
+}
 /// What counts as the last day of a new one: a time that has gone by is meant for the next
 /// day.
 pub fn begin(now: i64, at: u32) -> i64 {
@@ -66,5 +81,22 @@ mod tests {
         if moment(later).2 == evening {
             assert_eq!(due(later, evening, ALL_DAYS, day - 1), Some(day));
         }
+    }
+    #[test]
+    fn what_goes_out_once_has_one_day() {
+        let now = time::now();
+        let (day, _, minute) = moment(now);
+        let noon = now + (12 * 60 - i64::from(minute)) * 60;
+        let at = 12 * 60;
+        // Its hour is still to come today, or has just gone by.
+        assert_eq!(begin(noon - 3600, at), day - 1);
+        let tomorrow = begin(noon + 60, at);
+        assert_eq!(tomorrow, day);
+        assert_eq!(due_once(noon - 60, at, day - 1), None);
+        assert_eq!(due_once(noon, at, day - 1), Some(day));
+        assert_eq!(due_once(noon + 1800, at, day - 1), Some(day));
+        assert_eq!(due_once(noon + 1800, at, tomorrow), None);
+        assert!(!missed(noon + 1800, at, day - 1) && missed(noon + 7200, at, day - 1));
+        assert!(!missed(noon + 7200, at, tomorrow));
     }
 }

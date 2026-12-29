@@ -3,11 +3,14 @@
 //! back. Somebody else may have written there too: nothing here says that it was
 //! the assistant.
 mod back;
+mod far;
 #[cfg(feature = "visual-test")]
 pub(crate) mod scenes;
+mod since;
 #[cfg(test)]
 mod tests;
 mod view;
+mod way;
 
 use crate::{
     app::{App, Msg, Tab, blocking, focus},
@@ -16,61 +19,75 @@ use crate::{
     turn::Attempt,
 };
 pub use back::Ask;
+pub(crate) use back::{ANEW, leftover, staying};
+pub(crate) use huddlemux_core::turns::Shown;
 use huddlemux_core::{
     chat::Chat,
-    git::snapshot::{self, FileChange, Restore, Skip, Snapshot, Store},
+    git::snapshot::{FileChange, Skip, Snapshot, Store},
     system,
+    turns::{self, Done, Shelf, Turn},
 };
 use iced::Task;
 #[cfg(feature = "visual-test")]
 pub(crate) use scenes::{SCENES, live};
+pub(crate) use since::Later;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
+pub(crate) use way::{Proposal, There, read};
 
 /// Why nothing is known about a folder outside of any repository. The Git page can
 /// begin one there.
 pub(crate) const BARE: &str =
     "Bu klasörde Git deposu yok, bu yüzden değişen dosyalar gösterilemiyor.";
-/// Turns of a chat whose files stay recorded. An older one keeps the names.
+/// Turns of a chat whose files stay in the records of this window. Those of an older one are
+/// on the disk.
 const KEPT: usize = 20;
 
-/// Where the files of all chats of this window are recorded.
+/// Where the files of all chats of this window are recorded. The second is the folder that
+/// they are kept in for a while, if that is not the one of the program.
 #[derive(Clone, Debug, Default)]
-pub struct Records(Arc<RwLock<Place>>);
+pub struct Records(Arc<RwLock<Place>>, Option<PathBuf>);
 #[derive(Debug, Default)]
 enum Place {
     #[default]
     New,
-    Open(Store),
+    Open(Arc<Store>),
     Closed,
 }
 impl Records {
+    fn store(&self) -> Result<Arc<Store>, String> {
+        let read = || self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*read(), Place::New) {
+            let mut place = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*place, Place::New) {
+                *place = Place::Open(Arc::new(Store::open(&system::own()?.join("turns"))?))
+            }
+        }
+        match &*read() {
+            Place::Open(store) => Ok(store.clone()),
+            _ => Err("Huddlemux kapanıyor.".into()),
+        }
+    }
     /// Runs Git and waits for it, so this is nothing for the thread of the window.
     pub(super) fn with<T>(
         &self,
         work: impl FnOnce(&Store) -> Result<T, String>,
     ) -> Result<T, String> {
-        let read = || self.0.read().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*read(), Place::New) {
-            let mut place = self.0.write().unwrap_or_else(PoisonError::into_inner);
-            if matches!(*place, Place::New) {
-                *place = Place::Open(Store::open(&system::own()?.join("turns"))?)
-            }
-        }
-        match &*read() {
-            Place::Open(store) => work(store),
-            _ => Err("Huddlemux kapanıyor.".into()),
+        work(&*self.store()?)
+    }
+    /// Where the turns stay when the window is closed.
+    pub(crate) fn shelf(&self) -> Result<Shelf, String> {
+        match &self.1 {
+            Some(home) => Ok(Shelf::of(home)),
+            None => Shelf::own(),
         }
     }
-    fn shot(&self, dir: &Path) -> Result<Snapshot, String> {
-        self.with(|store| match store.attempt(dir)? {
-            snapshot::Attempt::Taken(shot) => Ok(shot),
-            snapshot::Attempt::Skipped(Skip::NoRepository) => Err(BARE.into()),
-            snapshot::Attempt::Skipped(why) => Err(why.message().into()),
-        })
+    /// The folder of the program, where the snapshots lie as well.
+    pub(crate) fn home(&self) -> Result<PathBuf, String> {
+        self.1.clone().map_or_else(system::own, Ok)
     }
     /// Deletes what was recorded. If somebody still reads it, the next start does.
     pub fn close(&self) {
@@ -79,80 +96,96 @@ impl Records {
         }
     }
     #[cfg(any(test, feature = "visual-test"))]
-    pub fn at(base: &Path) -> Self {
+    pub fn at(base: &std::path::Path) -> Self {
         let store = Store::open(base).expect("a folder for the records");
-        Self(Arc::new(RwLock::new(Place::Open(store))))
+        let place = Place::Open(Arc::new(store));
+        Self(
+            Arc::new(RwLock::new(place)),
+            Some(base.with_extension("ev")),
+        )
     }
 }
 
 /// The folder of a chat around one turn.
-pub struct Watch {
-    records: Records,
-    dir: PathBuf,
-    before: Result<Snapshot, String>,
-    after: Result<Snapshot, String>,
-}
+pub struct Watch(turns::Watch);
 impl Watch {
     /// Records the folder before a turn. A direct API has no tools that write.
     pub fn begin(records: &Records, chat: &Chat) -> Option<Self> {
         if chat.connection.api() {
             return None;
         }
-        Some(Self {
-            before: records.shot(&chat.cwd),
-            records: records.clone(),
-            dir: chat.cwd.clone(),
-            after: Err(String::new()),
-        })
+        let shelf = records.shelf().ok()?;
+        turns::Watch::with(shelf, records.store(), &chat.cwd).map(Self)
     }
     /// The turn has ended. Nothing may write between this and the next turn.
     pub fn end(&mut self) {
-        if self.before.is_ok() {
-            self.after = self.records.shot(&self.dir)
-        }
+        self.0.stop()
     }
-    pub fn compare(self) -> Touched {
-        let pair = self.before.and_then(|before| Ok((before, self.after?)));
-        let found = pair.and_then(|(before, after)| {
-            let files = self.records.with(|store| {
-                let files = store.changes(&before, &after)?;
-                // The archive reports errors on its status page. A failed save
-                // must not disable in-session diff, undo or redo.
-                let _ = store.archive_turn(&self.dir, &before, &after, files.len());
-                Ok(files)
-            })?;
-            Ok((files, (before, after)))
-        });
-        match found {
-            Ok((files, pair)) => Touched {
-                kept: (!files.is_empty()).then_some(pair),
-                files,
-                dir: self.dir,
-                ..Touched::default()
-            },
-            Err(why) => Touched {
-                unknown: Some(why),
-                ..Touched::default()
-            },
-        }
+    pub fn compare(self, chat: &Chat) -> Touched {
+        // The archive reports errors on its status page. A failed save
+        // must not disable in-session diff, undo or redo.
+        let _ = self.0.archive();
+        let session = chat.id.as_deref().unwrap_or_default();
+        let (turn, ends) = self.0.end(chat.connection.provider().bin(), session);
+        let ends = ends.filter(|_| !turn.files.is_empty());
+        Touched::of(turn, ends.map(|(before, after)| Kept::Here(before, after)))
     }
 }
 
+/// Where the content of a turn is, as it was before and after it.
+#[derive(Clone, Debug)]
+enum Kept {
+    Here(Snapshot, Snapshot),
+    /// On the disk of this computer.
+    Shelf,
+    /// With the program on the computer of the chat.
+    There,
+}
 /// The files that one turn left different.
 #[derive(Clone, Debug, Default)]
 pub struct Touched {
     pub files: Vec<FileChange>,
     /// Why nobody knows what changed.
     pub unknown: Option<String>,
+    /// Its name on the shelf of the computer that it ran on.
+    id: String,
+    /// The folder of the chat, or what stands for it (reader/far.rs).
     dir: PathBuf,
-    /// The folder before the turn and after it.
-    kept: Option<(Snapshot, Snapshot)>,
+    kept: Option<Kept>,
+    /// The disk has it as well. One that is very large it does not have.
+    stays: bool,
     /// Files whose change was taken back, by their path.
     back: BTreeSet<String>,
     /// All rows of the card are shown.
     whole: bool,
     /// Files are being put back, or it is looked at which ones can be.
     busy: bool,
+}
+impl Touched {
+    fn of(turn: Turn, kept: Option<Kept>) -> Self {
+        let bare = turn.unknown == Skip::NoRepository.message();
+        let unknown = if bare { BARE.into() } else { turn.unknown };
+        Self {
+            files: turn.files,
+            unknown: Some(unknown).filter(|why| !why.is_empty()),
+            id: turn.id,
+            dir: turn.dir,
+            kept,
+            stays: turn.kept,
+            back: turn.back,
+            ..Self::default()
+        }
+    }
+    /// The same for whoever works on the files.
+    fn turn(&self) -> Turn {
+        Turn {
+            id: self.id.clone(),
+            dir: self.dir.clone(),
+            files: self.files.clone(),
+            back: self.back.clone(),
+            ..Turn::default()
+        }
+    }
 }
 /// Added and removed lines. Those of some files cannot be counted.
 fn counted<'a>(files: impl Iterator<Item = &'a FileChange>) -> (u32, u32) {
@@ -162,6 +195,13 @@ fn counted<'a>(files: impl Iterator<Item = &'a FileChange>) -> (u32, u32) {
     })
 }
 impl Touched {
+    /// The one file that the turn has changed, if it is in this folder.
+    pub(crate) fn only(&self, dir: &Path) -> Option<&str> {
+        match &self.files[..] {
+            [one] if self.dir == dir => Some(&one.path),
+            _ => None,
+        }
+    }
     /// The files whose change is still there.
     fn still(&self) -> impl Iterator<Item = &FileChange> {
         self.files.iter().filter(|f| !self.back.contains(&f.path))
@@ -211,14 +251,13 @@ pub enum Act {
     Undo(At, Option<String>),
     /// Makes it again.
     Redo(At, Option<String>),
-    Ready(At, bool, Result<Box<Restore>, String>),
+    Ready(At, bool, Result<Box<Proposal>, String>),
     Answer(bool),
-    Ended(
-        At,
-        bool,
-        Vec<String>,
-        Result<(usize, Option<PathBuf>), String>,
-    ),
+    Ended(At, bool, Result<Box<Done>, String>),
+    /// What the computer of a chat over SSH tells of a turn that has just ended.
+    Told(At, Result<Box<Turn>, String>),
+    /// The turns of a chat that was opened again, as far as they are still kept.
+    Known(u64, Vec<Turn>),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -234,8 +273,10 @@ impl Tab {
         }
         let known = self.docs.iter_mut().rev();
         let known = known.filter_map(|d| d.attempt.as_mut()?.touched.as_mut());
-        for old in known.filter(|t| t.kept.is_some()).skip(KEPT) {
-            old.kept = None
+        let here = known.filter(|t| matches!(t.kept, Some(Kept::Here(..))));
+        for old in here.skip(KEPT) {
+            // It is read from the disk again when somebody wants it.
+            old.kept = old.stays.then_some(Kept::Shelf)
         }
     }
     fn touched(&mut self, turn: u64) -> Option<&mut Touched> {
@@ -321,18 +362,19 @@ impl App {
             Act::Redo(at, path) => return self.ask_back(at, path, true),
             Act::Ready(at, again, plan) => self.back_asked(at, again, plan),
             Act::Answer(yes) => return self.back_answer(yes),
-            Act::Ended(at, again, paths, result) => {
-                return self.back_ended(at, again, paths, result);
-            }
+            Act::Ended(at, again, result) => return self.back_ended(at, again, result),
+            Act::Told(at, turn) => return self.told_there(at, turn),
+            Act::Known(tab, turns) => self.turns_known(tab, turns),
         }
         Task::none()
     }
     fn show_lines(&mut self, at: At, path: String) -> Task<Msg> {
-        let records = self.records.clone();
+        let way = self.way_to(at);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == at.tab) else {
             return Task::none();
         };
-        let Some((before, after)) = tab.touched(at.turn).and_then(|t| t.kept.clone()) else {
+        let turn = tab.touched(at.turn).filter(|t| t.kept.is_some());
+        let Some(turn) = turn.map(|t| t.turn()) else {
             return Task::none();
         };
         let list = tab.lines.take().filter(|l| l.turn == at.turn);
@@ -348,7 +390,7 @@ impl App {
         let what = path.clone();
         let read = blocking(
             move || {
-                let patch = records.with(|store| store.patch(&before, &after, Some(&what)))?;
+                let patch = way?.patch(&turn, &what)?;
                 let file = diff::read(&patch).0.into_iter().next();
                 let mut file = file.ok_or("Bu dosyanın satırları okunamadı.")?;
                 // The patch may write the name with escapes.

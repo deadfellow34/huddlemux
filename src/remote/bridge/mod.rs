@@ -2,13 +2,16 @@
 //! The caller authenticates the OS account via OpenSSH. Paths are accepted
 //! only by the local registration command. Wire requests use opaque handles, except for
 //! `fetch`, which gives only files of the project and those that the chat has named.
+pub mod accounts;
 pub mod aide;
 pub mod ask;
 pub mod branch;
 pub mod chats;
 pub mod commands;
 pub mod continuity;
+pub mod copies;
 mod delivery;
+pub mod errands;
 pub mod fetch;
 pub mod files;
 pub mod follow;
@@ -22,9 +25,13 @@ pub mod persistent;
 mod queue;
 pub mod roads;
 pub mod rounds;
+pub mod search;
 pub mod silence;
+pub mod size;
 pub mod slow;
 pub mod story;
+pub mod tree;
+pub mod turns;
 mod verify;
 pub mod work;
 mod worker;
@@ -34,15 +41,15 @@ use crate::{
     catalog::Catalog,
     chat::Chat,
     connection::Connection,
-    git::focus,
     git::leaks::FEATURE as STAGED,
+    git::{focus, message::tidy},
     index::Index,
     json::{self, Value, quote},
     mode::Mode,
     model::{clean, safe_id},
     ops::REPLACE,
     persona::{self, Persona},
-    system, time,
+    renewal, system, time,
 };
 use std::{
     collections::HashMap,
@@ -72,6 +79,9 @@ fn requested_window(
 }
 
 pub const SUBAGENT_LIMIT: &str = "subagent_limit";
+/// The host tells after an answer what the user could write next, if the message asked for it
+/// and the assistant offers that.
+pub const NEXT: &str = "next-v1";
 /// In the hello of a window and of a host that tell each other what still works after an
 /// answer, and what the assistant says by itself then.
 pub const OWN_TURNS: &str = "own-turns-v1";
@@ -82,7 +92,8 @@ pub const RULES: &str = "own-turns-mode-v1";
 /// `CHORES` it also ends a command that runs on in the background.
 pub const END_AGENT: &str = "end-agent";
 pub use worker::RESTS;
-pub use worker::left::FEATURE as CHORES;
+pub use worker::left::{FEATURE as CHORES, LOG as CHORE_LOG};
+pub use worker::servers::FEATURE as MCP;
 pub const STEER_IMAGES: &str = "steer-images-v1";
 /// A separate operation prevents an old detached owner from silently
 /// forwarding the text without reserving the queue entry.
@@ -113,7 +124,10 @@ pub(super) struct Root {
     pub dir: PathBuf,
 }
 pub(super) fn roots() -> Result<Vec<Root>, String> {
-    let file = system::own()?.join("ssh-projects.json");
+    roots_in(&system::own()?)
+}
+fn roots_in(base: &Path) -> Result<Vec<Root>, String> {
+    let file = base.join("ssh-projects.json");
     let data = match fs::read(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Ok(data) if data.len() <= 1024 * 1024 && !file.is_symlink() => data,
@@ -159,11 +173,17 @@ pub fn registered(path: &Path) -> Result<bool, String> {
     let path = path.canonicalize().map_err(|_| DENIED)?;
     Ok(roots()?.iter().any(|r| r.dir == path))
 }
+#[cfg(test)]
+fn registered_in(base: &Path, dir: &Path) -> bool {
+    roots_in(base).is_ok_and(|all| all.iter().any(|root| root.dir == dir))
+}
 pub fn register(path: &Path, allow: bool) -> Result<PathBuf, String> {
-    let base = system::own()?;
-    system::private(&base).map_err(|_| STORE)?;
+    register_in(&system::own()?, path, allow)
+}
+fn register_in(base: &Path, path: &Path, allow: bool) -> Result<PathBuf, String> {
+    system::private(base).map_err(|_| STORE)?;
     let _guard = system::lock(&base.join("ssh-projects.lock"), true)?;
-    let mut roots = roots()?;
+    let mut roots = roots_in(base)?;
     let dir = if allow {
         path.canonicalize().map_err(|_| DENIED)?
     } else {
@@ -224,11 +244,17 @@ struct Project {
     board: Board,
     jobs: work::Workspace,
     roads: roads::Roads,
+    errands: errands::Errands,
     files: files::Files,
     loans: fetch::Loans,
     books: ledger::Books,
     checks: verify::Checks,
     slow: slow::Asked,
+    /// The answer to the request that takes this very project away.
+    leaves: String,
+    tree: tree::Tree,
+    turns: turns::Turns,
+    copies: copies::Copies,
     catalog: Catalog,
     slots: HashMap<u64, Slot>,
     write: bool,
@@ -252,11 +278,12 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
                 .map(|m| {
                     format!(
                         // An older host takes ultracode only in place of a level.
-                        r#"{{"name":{},"levels":{},"default_effort":{},"both":{}}}"#,
+                        r#"{{"name":{},"levels":{},"default_effort":{},"both":{}{}}}"#,
                         quote(&m.id),
                         quote(&m.levels.join(" ")),
                         quote(cat.default_effort(&chat, &m)),
-                        m.levels.iter().any(|l| l == crate::catalog::ULTRACODE)
+                        m.levels.iter().any(|l| l == crate::catalog::ULTRACODE),
+                        size::limits(cat, &chat, Some(&m.id))
                     )
                 })
                 .collect::<Vec<_>>()
@@ -268,13 +295,14 @@ fn providers(dir: &Path, cat: &Catalog) -> String {
                 .map(|s| format!(r#","options":{}"#, crate::registry::encode_settings(&s)))
                 .unwrap_or_default();
             format!(
-                r#"{{"default":{},"default_effort":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]{options}}}"#,
+                r#"{{"default":{},"default_effort":{},"window":{},"bin":{},"installed":{},"account":"unchecked","models":[{}]{options}{}}}"#,
                 quote(&current.id),
                 quote(&current.default),
                 current.window.unwrap_or(0),
                 quote(c.provider().bin()),
                 available(c, dir),
-                models
+                models,
+                size::limits(cat, &chat, None)
             )
         })
         .collect::<Vec<_>>()
@@ -350,7 +378,12 @@ impl Project {
                 .unwrap_or(s.key);
             let terminal = terminals.iter().find(|v| v.matches(&chat));
             listed.push(k);
+            let there = (chat.account, chat.source.clone());
             let slot = self.slots.entry(k).or_insert_with(|| Slot::new(chat));
+            if slot.chat.account != there.0 && !slot.active() {
+                // It has gone on with another account in a terminal or in another window.
+                (slot.chat.account, slot.chat.source) = there
+            }
             let mut entry = row(k, &s.title, slot, terminal.map_or("", |v| &v.tag));
             if s.silent {
                 entry.insert_str(entry.len() - 1, r#","silent":true"#)
@@ -385,7 +418,20 @@ impl Project {
     }
     /// Something here comes to its end without the user, and only with this program.
     fn unfinished(&self) -> bool {
-        self.checks.running() || self.slots.values().any(Slot::unfinished)
+        self.checks.running()
+            || self.errands.running()
+            || renewal::runs()
+            || self.slots.values().any(Slot::unfinished)
+    }
+    /// A chat or a task works with this program, here or for another connection.
+    fn uses(&self, bin: &str) -> bool {
+        let same = |s: &Slot| s.chat.connection.provider().bin() == bin;
+        let task = |c: Connection| c.provider().bin() == bin && self.jobs.uses(c.provider());
+        self.slots
+            .values()
+            .any(|s| same(s) && (s.active() || s.works()))
+            || renewal::known().any(task)
+            || delivery::uses(bin)
     }
     /// An assistant or a helper of it works on the files of the repository that this folder is
     /// in: in a chat of this window or of another one, or in a terminal.
@@ -394,11 +440,22 @@ impl Project {
             || delivery::busy(dir)
             || live::works_in(dir)
     }
+    /// The repository that a request is about: that of the project, or one below it.
+    fn repo(&self, v: &Value<'_>) -> Result<PathBuf, String> {
+        match v["repo"].text() {
+            "" => Ok(self.root.dir.clone()),
+            name => crate::git::nested::place(&self.root.dir, name)
+                .ok_or_else(|| crate::git::status::NONE.into()),
+        }
+    }
     fn route(&mut self, v: &Value<'_>) -> Result<String, String> {
-        if v["project"].text() != self.root.id || !self.check() {
+        let op = v["op"].text();
+        // A copy of a project that takes itself away still tells how that went.
+        let check = v["check"].text();
+        let awaited = op == "verify_poll" && self.slow.has(check) && self.leaves.contains(check);
+        if v["project"].text() != self.root.id || !awaited && !self.check() {
             return Err(DENIED.into());
         }
-        let op = v["op"].text();
         match op {
             "rules" => {
                 if v["set"].yes() {
@@ -441,10 +498,16 @@ impl Project {
                 for slot in self.slots.values() {
                     slot.merge_limits(&mut report);
                 }
+                let knows = self.able.accounts;
                 if v["refresh"].yes() {
-                    return self.slow.measured(v, &self.root.dir, report);
+                    return self.slow.measured(v, &self.root.dir, report, knows);
                 }
+                accounts::seen(&mut report, knows);
                 return Ok(report.encode());
+            }
+            renewal::FEATURE => {
+                let used = self.uses(v["bin"].text());
+                return self.slow.renewal(v, &self.root.dir, self.write, used);
             }
             op if slow::knows(op) => return self.slow.answer(v, &self.root.dir, self.write),
             "release-idle-v1" if self.write => {
@@ -461,8 +524,10 @@ impl Project {
                 self.write = v["write"].yes();
                 if !self.write {
                     self.checks.revoke();
+                    self.errands.revoke();
                     self.jobs.revoke();
-                    for slot in self.slots.values_mut() {
+                    // What another window has begun goes on, and can still be read here.
+                    for slot in self.slots.values_mut().filter(|slot| !slot.found) {
                         #[cfg(unix)]
                         if let Some(t) = slot.detached.take() {
                             persistent::revoke(&t);
@@ -488,12 +553,14 @@ impl Project {
                 let source = slot.map(|s| &s.chat);
                 return self.jobs.request(v, &self.root, source, own.as_ref());
             }
+            errands::FEATURE => {
+                let dir = self.repo(v)?;
+                // Other windows and terminals work on the same files.
+                let busy = self.errands.moves(v) && self.at_work(&dir);
+                return self.errands.answer(v, &dir, self.write, busy);
+            }
             roads::FEATURE if self.write || roads::looks(v["action"].text()) => {
-                let dir = match v["repo"].text() {
-                    "" => self.root.dir.clone(),
-                    name => crate::git::nested::place(&self.root.dir, name)
-                        .ok_or(crate::git::status::NONE)?,
-                };
+                let dir = self.repo(v)?;
                 // Other windows and terminals work on the same files.
                 if roads::moves(v["action"].text()) && self.at_work(&dir) {
                     return Err(roads::AT_WORK.into());
@@ -530,11 +597,46 @@ impl Project {
                 let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
                 return self.jobs.round(v, &self.root.dir, slot.map(|s| &s.chat));
             }
+            tidy::FEATURE if self.write => {
+                let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
+                let mut chat = Chat::at(
+                    connection(v["provider"].text())?,
+                    self.root.dir.clone(),
+                    None,
+                )?;
+                chat.model = slot.and_then(|s| s.chat.model.clone());
+                let work = tidy::answer(v, chat, self.catalog.clone())?;
+                return self.checks.beside(Box::new(work));
+            }
             fetch::FEATURE => {
                 let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
                 let chat = slot.map(Slot::named);
                 let log = || chat.as_ref().and_then(log_of);
                 return self.loans.request(v, &self.root.dir, &log);
+            }
+            tree::FEATURE => {
+                let (loans, slow) = (&mut self.loans, &mut self.slow);
+                return self.tree.answer(v, &self.root.dir, loans, slow);
+            }
+            turns::FEATURE => {
+                let at_work = || self.at_work(&self.root.dir);
+                let work = self.turns.work(v, &self.root.dir, self.write, &at_work)?;
+                return self.slow.run(v, work);
+            }
+            copies::FEATURE => {
+                let chat = branch::source(self, v);
+                let at_work = |dir: &Path| {
+                    let here = dir.canonicalize();
+                    let here = here.is_ok_and(|dir| self.root.dir.starts_with(dir));
+                    here && self.at_work(dir) || copies::busy(dir)
+                };
+                let (dir, write) = (&self.root.dir, self.write);
+                let work = self.copies.work(v, dir, write, chat, &at_work)?;
+                let told = self.slow.run(v, work)?;
+                if v["action"].text() == "clear" {
+                    self.leaves.clone_from(&told)
+                }
+                return Ok(told);
             }
             ledger::FEATURE => {
                 let slot = v["key"].number::<u64>().and_then(|k| self.slots.get(&k));
@@ -741,11 +843,21 @@ impl Project {
             }
             "intel" => return crate::intelligence::bridge_dispatch(&self.root.dir, v, self.write),
             "file" if self.write => return self.files.request(v),
-            "work" | "file" | rounds::FEATURE | roads::FEATURE | keeper::FEATURE => {
+            "work"
+            | "file"
+            | rounds::FEATURE
+            | roads::FEATURE
+            | keeper::FEATURE
+            | tidy::FEATURE => {
                 return Err(READ_ONLY.into());
             }
-            "list" => return self.sessions(v["query"].text()),
+            "list" => {
+                let mut list = self.sessions(v["query"].text())?;
+                list.insert_str(list.len() - 1, &accounts::told());
+                return Ok(list);
+            }
             branch::FEATURE => return branch::ask(self, v, connection(v["provider"].text())?),
+            accounts::FEATURE => return accounts::change(self, v),
             "new" => {
                 if self.slots.len() >= 512 {
                     return Err("Oturum sınırına ulaşıldı.".into());
@@ -753,6 +865,7 @@ impl Project {
                 let c = connection(v["provider"].text())?;
                 let mut chat = Chat::at(c, self.root.dir.clone(), None)?;
                 chat.fork = branch::origin(self, v, c)?;
+                accounts::begins(self, v, &mut chat)?;
                 self.next += 1;
                 let slot = Slot::new(chat);
                 let result = row(self.next, "Yeni sohbet", &slot, "");
@@ -773,6 +886,7 @@ impl Project {
             false => 0,
         };
         let slot = self.slots.get_mut(&key).ok_or(STALE)?;
+        slot.keep_size();
         if slot.chat.cwd.canonicalize().ok().as_ref() != Some(&self.root.dir) {
             return Err(DENIED.into());
         }
@@ -790,7 +904,14 @@ impl Project {
         if slot.detached.is_some()
             && (matches!(
                 op,
-                "poll" | "cancel" | "answer" | "listen" | END_AGENT | worker::MODES
+                "poll"
+                    | "cancel"
+                    | "answer"
+                    | "listen"
+                    | END_AGENT
+                    | CHORE_LOG
+                    | MCP
+                    | worker::MODES
             ) || op == aide::FEATURE && !v["there"].yes())
         {
             return persistent::proxy(slot, v, self.write);
@@ -828,6 +949,7 @@ impl Project {
                         self.write
                     );
                     out.push_str(&last_effort(&self.catalog, &slot.chat));
+                    out.push_str(&slot.tell_size());
                     if slot.chat.id.is_some() {
                         let state = queue::transact(&self.root, &slot.chat, None, None)
                             .unwrap_or_else(|_| "null".into());
@@ -874,6 +996,7 @@ impl Project {
                         .unwrap_or_else(|_| "null".into());
                     encoded.pop();
                     encoded.push_str(&last_effort(&self.catalog, &slot.chat));
+                    encoded.push_str(&slot.tell_size());
                     encoded.push_str(&format!(r#","queue":{state}}}"#));
                 }
                 if follows.is_some() {
@@ -886,6 +1009,8 @@ impl Project {
             }
             follow::FEATURE => return self.follow(key, v),
             aide::FEATURE => return slot.tell_aide(v),
+            CHORE_LOG => return slot.tell_chore(v),
+            MCP => return slot.tell_servers(v, self.write),
             "poll" => return slot.poll(v["offset"].number().ok_or(BAD)?, seen(v)),
             "release" if !slot.active() => {
                 slot.release();
@@ -956,7 +1081,7 @@ impl Project {
             }
         };
         let limit = subagent_limit(v)?;
-        let window = requested_window(v, c)?;
+        let (window, size) = (requested_window(v, c)?, size::asked(v, c)?);
         let able = self.able.resting(v);
         let action = match op {
             "send" => {
@@ -978,19 +1103,22 @@ impl Project {
         }
         slot.chat.had_mode(v[crate::mode::OWN].text());
         slot.chat.subagent_limit = limit;
-        slot.chat.requested_window = window;
+        slot.sized(size, &self.catalog, window);
+        slot.chat.no_agents = v[crate::subagents::FEATURE].yes();
+        slot.chat.suggests = v["suggests"].yes();
         // How the user of the window wants to be answered. Without a word of theirs
         // counts what this computer keeps.
         slot.chat.persona = match &v[persona::FEATURE] {
             sent @ Value::Object(_) => Some(Persona::parse(sent).into()),
-            _ => None,
+            _ => Some(persona::unwatched().into()),
         };
         // Reserve before binding the queue head to its receipt. A claim
         // survives launch failure and never authorizes an automatic retry.
         let ticket = if op == "send" {
             // Whoever runs the helpers of the last answer goes on with the chat. Another
             // process would end them.
-            let persistent = rests || v["persistent"].yes() && !slot.works();
+            let asks = v["persistent"].yes() && slot.comes_back();
+            let persistent = rests || asks && !slot.works();
             delivery::Ticket::reserve(&self.root, &slot.chat, slot.revision + 1, v, persistent)?
         } else {
             None
@@ -1046,12 +1174,13 @@ fn row(key: u64, title: &str, slot: &Slot, tag: &str) -> String {
     let chat = &slot.chat;
     let revision = slot.revision;
     format!(
-        r#"{{"key":{key},"revision":{revision},"title":{},"provider":{},"session":{},"model":{},"terminal":{}}}"#,
+        r#"{{"key":{key},"revision":{revision},"title":{},"provider":{},"session":{},"model":{},"terminal":{}{}}}"#,
         quote(title),
         quote(chat.connection.provider().bin()),
         quote(chat.id.as_deref().unwrap_or("")),
         quote(chat.model.as_deref().unwrap_or("")),
-        quote(tag)
+        quote(tag),
+        accounts::mark(chat.account)
     )
 }
 #[derive(Default)]
@@ -1061,13 +1190,17 @@ struct Server {
     /// So long the window is silent at most.
     silent: Option<std::time::Duration>,
     chats: chats::Look,
+    search: search::Search,
     project: Option<Project>,
 }
 /// The words for all that a window may ask of this host.
 pub fn features() -> Vec<&'static str> {
     let mut all = vec![
         CONTEXT_WINDOW,
+        size::FEATURE,
         SUBAGENT_LIMIT,
+        NEXT,
+        crate::subagents::FEATURE,
         "delivery-v1",
         "queue-claims-v1",
         QUEUE_STEER,
@@ -1101,6 +1234,8 @@ pub fn features() -> Vec<&'static str> {
         OWN_TURNS,
         RULES,
         worker::left::FEATURE,
+        CHORE_LOG,
+        MCP,
         REPLACE,
         STAGED,
         CHECKS,
@@ -1111,19 +1246,29 @@ pub fn features() -> Vec<&'static str> {
         crate::rules::FEATURE,
         crate::jobs::shells::FEATURE,
         persona::FEATURE,
+        persona::CHROME,
         crate::takeover::FEATURE,
         roads::FEATURE,
         roads::COMMITS,
+        errands::FEATURE,
         author::FEATURE,
         keeper::FEATURE,
+        keeper::ONCE,
         week::FEATURE,
         rounds::FEATURE,
         rounds::ASKS,
+        tidy::FEATURE,
         ask::FEATURE,
         focus::FEATURE,
         chats::FEATURE,
+        search::FEATURE,
+        crate::awake::FEATURE,
+        super::folders::PATHS,
         files::FEATURE,
         fetch::FEATURE,
+        tree::FEATURE,
+        turns::FEATURE,
+        copies::FEATURE,
         follow::FEATURE,
         ledger::FEATURE,
         commands::FEATURE,
@@ -1135,6 +1280,10 @@ pub fn features() -> Vec<&'static str> {
         work::NESTED,
         story::FEATURE,
         silence::FEATURE,
+        crate::storage::FEATURE,
+        renewal::FEATURE,
+        crate::alike::FEATURE,
+        accounts::FEATURE,
     ];
     if cfg!(unix) {
         all.push(PERSISTENT)
@@ -1160,7 +1309,8 @@ impl Server {
                 asks: can(ask::FEATURE),
                 long: can(ask::LONG),
                 hears: can(OWN_TURNS),
-                rest: None,
+                accounts: can(accounts::FEATURE),
+                ..Default::default()
             };
             self.silent = silence::promised(v);
             // An older window says none.
@@ -1195,6 +1345,9 @@ impl Server {
         if v["op"].text() == chats::FEATURE {
             return self.chats.list(roots()?);
         }
+        if v["op"].text() == search::FEATURE {
+            return self.search.answer(v, &mut self.chats, roots);
+        }
         if v["op"].text() == crate::marks::FEATURE {
             return chats::mark(v);
         }
@@ -1203,6 +1356,25 @@ impl Server {
         }
         if v["op"].text() == persona::FEATURE {
             return persona::answer(v);
+        }
+        if v["op"].text() == crate::storage::FEATURE {
+            // It can delete chats of every project. Whoever has closed every folder for SSH
+            // wants nothing changed that way either.
+            if v["action"].text() == "set" {
+                if roots()?.is_empty() {
+                    return Err(DENIED.into());
+                }
+                if !self.project.as_ref().is_some_and(|open| open.write) {
+                    return Err(READ_ONLY.into());
+                }
+            }
+            return crate::storage::answer(v);
+        }
+        if v["op"].text() == crate::alike::FEATURE {
+            if roots()?.is_empty() {
+                return Err(DENIED.into());
+            }
+            return crate::alike::answer(v);
         }
         if v["op"].text() == "select" && self.project.is_none() {
             let root = roots()?
@@ -1216,11 +1388,16 @@ impl Server {
             let mut project = Project {
                 jobs: Default::default(),
                 roads: Default::default(),
+                errands: Default::default(),
                 files: files::Files::new()?,
                 loans: Default::default(),
                 books: Default::default(),
                 checks: Default::default(),
                 slow: Default::default(),
+                leaves: String::new(),
+                tree: Default::default(),
+                turns: Default::default(),
+                copies: Default::default(),
                 root,
                 board,
                 slots: Default::default(),
@@ -1231,9 +1408,10 @@ impl Server {
             };
             let list = project.sessions("")?;
             let result = format!(
-                r#"{{"dir":{},"providers":{},"list":{list}}}"#,
+                r#"{{"dir":{},"providers":{},"list":{list}{}}}"#,
                 quote(&project.root.dir.to_string_lossy()),
-                providers(&project.root.dir, &project.catalog)
+                providers(&project.root.dir, &project.catalog),
+                accounts::told()
             );
             self.project = Some(project);
             return Ok(result);
@@ -1241,7 +1419,13 @@ impl Server {
         self.project.as_mut().ok_or(DENIED)?.route(v)
     }
 }
-pub fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> Result<(), String> {
+pub fn serve(input: impl Read + Send + 'static, output: impl Write) -> Result<(), String> {
+    let end = serves(input, output);
+    // The window is gone. An assistant that is being replaced must not stay in half.
+    renewal::finish();
+    end
+}
+fn serves(input: impl Read + Send + 'static, mut output: impl Write) -> Result<(), String> {
     #[cfg(not(test))]
     crate::git::snapshot::history::maintain();
     #[cfg(unix)]

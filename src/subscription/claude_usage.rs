@@ -3,6 +3,7 @@
 //! experimental, so an answer of another shape becomes a sentence and never ends a chat.
 use super::{Pipe, UNPROVEN, ahead, claude_ask, claude_start};
 use crate::{
+    accounts::Account,
     agents::public,
     allowance::{Card, Window, reset},
     json::{self, Value},
@@ -42,7 +43,7 @@ pub(super) fn read(v: &Value<'_>, account: Option<u64>) -> Result<Vec<Card>, Str
             return Err(LATER.into());
         }
         // This is an answer: what the account before had left is not true any more.
-        let mut card = Card::cleared(Provider::Claude, time::now());
+        let mut card = Card::cleared((Provider::Claude, Account::USUAL), time::now());
         (card.account, card.note) = (account, NONE.into());
         return Ok(vec![card]);
     }
@@ -92,7 +93,7 @@ fn card(told: &Value<'_>, at: i64) -> Card {
 /// Asks a Claude Code that was started for this alone.
 pub(super) fn ask(pipe: &mut Pipe) -> Result<Vec<Card>, String> {
     let lost = |why: String| if why == UNPROVEN { why } else { LOST.into() };
-    claude_start(pipe, None, None).map_err(lost)?;
+    claude_start(pipe, None, false, None).map_err(lost)?;
     pipe.send(ASK).map_err(lost)?;
     let start = Instant::now();
     loop {

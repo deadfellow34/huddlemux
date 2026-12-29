@@ -6,6 +6,7 @@ use super::{classify_token, redact, scan};
 use std::{borrow::Cow, ops::Range};
 
 mod address;
+mod command;
 mod look;
 mod named;
 mod spoken;
@@ -61,6 +62,7 @@ pub fn mask(text: &str) -> Cow<'_, str> {
         all: Vec::new(),
     };
     blocks(&mut spots);
+    command::commands(&mut spots);
     let told = look::names_a_secret(text);
     let known = KEYS.iter().filter(|(begin, _)| text.contains(begin));
     let known: Vec<_> = known.collect();
@@ -70,7 +72,6 @@ pub fn mask(text: &str) -> Cow<'_, str> {
         start += whole.len();
         keys(&mut spots, line.clone(), &known);
         let links = address::addresses(&mut spots, line.clone());
-        spoken::options(&mut spots, line.clone());
         if told {
             named::values(&mut spots, line.clone());
             spoken::sentences(&mut spots, line.clone());

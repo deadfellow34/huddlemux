@@ -11,17 +11,16 @@ use huddlemux_core::{
     stream::Event::{Agents, Chores as Left},
 };
 
-fn chore(id: &str, title: &str, minutes: u64) -> Chore {
+pub(super) fn chore(id: &str, title: &str, minutes: u64) -> Chore {
     let past = Duration::from_secs(minutes * 60 + 5);
     Chore {
-        id: id.into(),
-        title: title.into(),
         since: Instant::now().checked_sub(past).unwrap(),
         ends: true,
+        ..Chore::new(id, title)
     }
 }
 /// A chat whose answer is there and whose assistant still runs.
-fn app() -> (App, std::sync::mpsc::Receiver<Input>) {
+pub(super) fn app() -> (App, std::sync::mpsc::Receiver<Input>) {
     let (mut a, _) = App::new();
     a.prefs = Default::default();
     a.page = crate::app::Page::Chat;
@@ -35,7 +34,7 @@ fn app() -> (App, std::sync::mpsc::Receiver<Input>) {
     t.worker = Some(worker);
     (a, asked)
 }
-fn arrive(a: &mut App, turn: u64, value: Output) {
+pub(super) fn arrive(a: &mut App, turn: u64, value: Output) {
     let _ = a.update(Msg::Wire(Wire {
         #[cfg(feature = "visual-test")]
         arrived: Instant::now(),
@@ -44,7 +43,7 @@ fn arrive(a: &mut App, turn: u64, value: Output) {
         value,
     }));
 }
-fn sees(a: &App, words: &str) -> bool {
+pub(super) fn sees(a: &App, words: &str) -> bool {
     Window::new().texts(a).iter().any(|t| t.contains(words))
 }
 
@@ -55,10 +54,23 @@ fn a_command_that_runs_on_stands_over_the_box_and_in_the_panel() {
     let one = chore("b1", "npm run dev", 12);
     arrive(&mut a, 1, Output::Notice(Left(vec![one.clone()])));
     assert!(sees(&a, "Arkada çalışıyor: npm run dev"));
+    // The line only leads on. What ends a command stands in its window and in the panel.
+    a.right = false;
     let mut w = Window::new();
+    assert!(!w.texts(&a).iter().any(|t| t == "Durdur"));
+    w.settle_on(&mut a, "Göster");
+    assert!(a.current().looks_at_chore());
+    let ended = |a: &App| a.current().worker.as_ref().unwrap().ended();
+    // It has run for a while, so one press is not enough.
     w.settle_on(&mut a, "Durdur");
-    assert_eq!(a.current().worker.as_ref().unwrap().ended(), ["b1"]);
+    assert!(ended(&a).is_empty() && sees(&a, "12 dakikadır çalışıyor. Durdurulsun mu?"));
+    w.settle_on(&mut a, "Vazgeç");
+    assert!(ended(&a).is_empty() && !sees(&a, "Durdurulsun mu?"));
+    w.settle_on(&mut a, "Durdur");
+    w.settle_on(&mut a, "Evet, durdur");
+    assert_eq!(ended(&a), ["b1"]);
     assert!(sees(&a, "Durduruluyor…"));
+    let _ = a.update(Act::Leave.into());
     // Another one: the line leads to the list.
     arrive(
         &mut a,
@@ -78,6 +90,45 @@ fn a_command_that_runs_on_stands_over_the_box_and_in_the_panel() {
     }
     arrive(&mut a, 1, Output::Notice(Left(vec![])));
     assert!(!sees(&a, "Arkada") && a.tab().chores.ending.is_none());
+}
+#[test]
+fn a_young_command_ends_at_once_and_a_workflow_never() {
+    let (mut a, _asked) = app();
+    let flow = Chore {
+        workflow: true,
+        ..chore("w1", "iki ajan", 0)
+    };
+    let rows = vec![chore("b1", "npm test", 0), flow];
+    arrive(&mut a, 1, Output::Notice(Left(rows)));
+    let ended = |a: &App| a.current().worker.as_ref().unwrap().ended();
+    let _ = a.update(Act::End("b1".into()).into());
+    assert_eq!(ended(&a), ["b1"]);
+    let _ = a.update(Act::End("w1".into()).into());
+    assert_eq!(ended(&a), ["b1"]);
+    assert_eq!(a.current().chores.asks.as_deref(), Some("w1"));
+    // It has ended by itself meanwhile, and the question goes with it.
+    arrive(&mut a, 1, Output::Notice(Left(Vec::new())));
+    assert!(a.current().chores.asks.is_none());
+}
+#[test]
+fn show_unfolds_the_list_and_scrolls_to_it_also_in_an_open_panel() {
+    let (mut a, _asked) = app();
+    let _ = a.update(Msg::Size(iced::Size::new(1366., 420.)));
+    a.right = true;
+    a.prefs.details_folded = vec!["chores".into()];
+    let rows = (0..9).map(|n| chore(&format!("b{n}"), &format!("iş {n}"), 0));
+    let rows: Vec<_> = rows.collect();
+    arrive(&mut a, 1, Output::Notice(Left(rows)));
+    let mut w = Window::of(iced::Size::new(1366., 420.));
+    let seen = |a: &App, w: &mut Window| {
+        let place = w.place(a, "details-chores").unwrap();
+        (place.y, place.height)
+    };
+    let task = a.update(Act::Show.into());
+    assert!(!a.detail_folded("chores") && a.right);
+    let _ = w.carry(&a, task);
+    let (top, _) = seen(&a, &mut w);
+    assert!(top < 420., "{top}");
 }
 /// An answer is being written, and this step of it runs.
 fn answering(a: &mut App, kind: &str, input: &str, detail: &str) {

@@ -1,7 +1,7 @@
 //! The keyboard moves through a chat: a page at a time, to its start or its end,
 //! and from one message of the user to the next.
 use crate::{
-    app::{App, Msg, Page, Tab},
+    app::{App, Doc, Msg, Page, Tab},
     palette::{End, Entry, Go, Item, Level, Sign},
     steady::LIST,
 };
@@ -37,6 +37,8 @@ pub enum Act {
     Own(bool),
     /// To the message with this key in the chat of this tab.
     To(u64, u64),
+    /// To a piece of such a message.
+    Into(u64, u64, usize),
     /// Reads back until the list has older messages of the user.
     Older,
 }
@@ -101,36 +103,33 @@ fn line(text: &str) -> String {
 
 impl Tab {
     /// How far the top of docs[i] is from the end of the list.
-    fn rise(&self, i: usize) -> f32 {
-        let before = |i| self.heights.after(i);
-        let below = crate::busy_line::list_bottom(self.live().is_some());
-        i.checked_sub(1).map_or(self.heights.total() as f32, before) + below
+    fn starts_at(&self, i: usize) -> f32 {
+        self.edge(i) + crate::busy_line::list_bottom(self.lined())
     }
     /// Where the view stands is known at once, so the next key goes on from there.
     pub(crate) fn stand_at(&mut self, i: usize) -> Task<Msg> {
         let show = self.show(i);
-        self.scroll = (self.rise(i) - self.viewport).max(0.);
+        self.scroll = (self.starts_at(i) - self.viewport).max(0.);
         show
     }
     /// The message at the top of the view. None while the end is followed.
     pub(crate) fn stands_at(&self) -> Option<usize> {
         // One of which not even this much shows does not count.
         let hair = 2.;
-        let below = crate::busy_line::list_bottom(self.live().is_some());
+        let below = crate::busy_line::list_bottom(self.lined());
         let top = self
             .heights
             .first(self.scroll - below - hair, self.viewport);
         (!self.follow && top < self.docs.len()).then_some(top)
     }
     /// The nearest message of the user under or over the top of the view.
-    fn own(&self, down: bool) -> Option<usize> {
+    fn own(&self, down: bool) -> Option<crate::own::Asked> {
         let anchor = if self.follow { 0. } else { self.scroll };
         let top = anchor + self.viewport;
-        let own = |i: &usize| self.docs[*i].asked();
-        let mut all = (0..self.docs.len()).filter(own);
+        let mut all = (0..self.docs.len()).flat_map(|i| self.own_at(i));
         match down {
-            true => all.find(|&i| self.rise(i) < top - NEAR),
-            false => all.rfind(|&i| self.rise(i) > top + NEAR),
+            true => all.find(|own| self.rise(own) < top - NEAR),
+            false => all.rfind(|own| self.rise(own) > top + NEAR),
         }
     }
 }
@@ -143,12 +142,17 @@ impl App {
         chat && !covered && !list && !self.current().docs.is_empty()
     }
     pub(crate) fn walk(&mut self, act: Act) -> Task<Msg> {
-        if let Act::To(tab, key) = act {
+        let to = match act {
+            Act::To(tab, key) => Some((tab, key, None)),
+            Act::Into(tab, key, piece) => Some((tab, key, Some(piece))),
+            _ => None,
+        };
+        if let Some((tab, key, piece)) = to {
             let t = self.tab();
             let at = t.docs.iter().position(|d| d.key == key);
             return match at.filter(|_| t.id == tab) {
                 Some(i) => {
-                    let show = t.stand_at(i);
+                    let show = t.stand_on(i, piece);
                     self.show_chat();
                     show
                 }
@@ -173,15 +177,15 @@ impl App {
             Act::Edge(true) => self.update(Msg::Latest),
             Act::Edge(false) => {
                 t.follow = false;
-                t.scroll = (t.rise(0) - t.viewport).max(0.);
+                t.scroll = (t.starts_at(0) - t.viewport).max(0.);
                 operation::scroll_to(LIST, AbsoluteOffset { x: 0., y: START })
             }
             Act::Own(down) => match t.own(down) {
-                Some(i) => t.stand_at(i),
+                Some(own) => t.stand_on(own.doc, own.piece),
                 None if down => self.update(Msg::Latest),
                 None => Task::none(),
             },
-            Act::To(..) | Act::Older => Task::none(),
+            Act::To(..) | Act::Into(..) | Act::Older => Task::none(),
         }
     }
     /// Keeps the open list in step with the chat.
@@ -225,21 +229,34 @@ impl App {
     pub(crate) fn own_entries(&self) -> Vec<Entry> {
         let t = self.current();
         let now = time::now();
-        let entry = |d: &crate::app::Doc, n: usize, text: &str| {
+        let entry = |d: &Doc, piece: Option<usize>, text: &str| {
             // The time of an answer is not the time of a message that went into it.
             let at = d.at.filter(|_| d.user);
+            let go = match piece {
+                Some(piece) => Act::Into(t.id, d.key, piece),
+                None => Act::To(t.id, d.key),
+            };
             let item = Item {
-                id: format!("own:{}:{n}", d.key),
+                id: format!("own:{}:{}", d.key, piece.unwrap_or(0)),
                 end: at.map_or(End::Nothing, |at| End::Text(time::told(at, now))),
-                ..Item::say(Sign::Icon("chat"), line(text), Act::To(t.id, d.key).into())
+                ..Item::say(Sign::Icon("chat"), line(text), go.into())
             };
             // Words further down find it too.
             let rest: String = text.chars().take(4 * LINE).collect();
             Entry::new(item).also(&rest, 0.4)
         };
-        let own = |d| {
-            let words = Vec::into_iter(crate::app::Doc::own_words(d)).enumerate();
-            words.map(move |(n, text)| entry(d, n, text)).rev()
+        let own = |d: &Doc| {
+            let inside = d.words().map(|(n, text)| entry(d, Some(n), text));
+            let mut all: Vec<_> = match d.user {
+                true => d
+                    .own_words()
+                    .iter()
+                    .map(|text| entry(d, None, text))
+                    .collect(),
+                false => inside.collect(),
+            };
+            all.reverse();
+            all
         };
         t.docs.iter().rev().flat_map(own).collect()
     }

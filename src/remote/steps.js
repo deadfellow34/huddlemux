@@ -1,7 +1,7 @@
 "use strict"
 // What an assistant did between the words of its answer, the same on both pages.
-// A step comes with its name and at most with a file or a well known command,
-// never with what is in it.
+// The computer says in one line what a step was about, and sends all of it along for
+// whoever opens the step. Without that line only the kind of the step is told.
 
 /** The deeds with their signs and words, as in desktop/src/story/deed.rs. */
 const DEEDS = {
@@ -40,22 +40,47 @@ function elapsed(seconds) {
   if (seconds < 3600) return both([m, "dk"], [s, "sn"])
   return seconds < 86400 ? both([h, "sa"], [m, "dk"]) : both([d, "g"], [h, "sa"])
 }
-/** The file or the command of a step, without the word in front of it. */
-const hint = ({ detail = "" }) => detail.replace(/^\S+ · /, "").replaceAll(" · ", ", ")
+/** The command, the file or what was looked for, in one line. */
+const hint = ({ about, detail = "" }) => about || detail.replace(/^\S+ · /, "").replaceAll(" · ", ", ")
 /** "3 komut çalıştırdı, 2 dosya okudu" */
 function summed(steps) {
   const counts = new Map()
   for (const { kind } of steps) counts.set(deedOf(kind), (counts.get(deedOf(kind)) ?? 0) + 1)
   return [...counts].map(([deed, count]) => `${count} ${DEEDS[deed][3]}`).join(", ")
 }
-function stepRow(step) {
-  const [picture, going, done] = DEEDS[deedOf(step.kind)]
+/** One step in a line. A command speaks for itself, so its verb is only for ears. */
+function stepLine(step) {
+  const deed = deedOf(step.kind)
+  const [picture, going, done] = DEEDS[deed]
   const bad = FAILED.includes(step.status)
-  const words = make("span", "", step.status === GOING ? going : done)
+  const verb = make("span", deed === "run" && hint(step) ? "sr" : "", step.status === GOING ? going : done)
+  const words = make("span", "", verb)
   if (hint(step)) words.append(" ", make("code", "", hint(step)))
   const seconds = Math.round((step.duration ?? 0) / 1000)
   const more = bad ? step.status : seconds > 0 ? elapsed(seconds) : ""
-  return make("li", bad ? "bad" : "", sign(picture, bad ? "bad" : "muted"), words, make("small", "", more))
+  return [sign(picture, bad ? "bad" : "muted"), words, make("small", "", more)]
+}
+/** A step that opens when there is more to see: all of the command and what it printed. */
+function stepPiece() {
+  const line = make("summary")
+  const asked = make("pre", "asked")
+  const came = make("pre", "came")
+  const more = make("details", "step", line, asked, came)
+  const node = make("li")
+  const set = (step) => {
+    const { input = "", output = "" } = step
+    const opens = !!(input || output)
+    node.className = [opens && "opens", FAILED.includes(step.status) && "bad"].filter(Boolean).join(" ")
+    if (!opens) return node.replaceChildren(...stepLine(step))
+    line.replaceChildren(...stepLine(step), sign("down", "turn"))
+    asked.textContent = input
+    came.textContent = output
+    asked.hidden = !input
+    came.hidden = !output
+    // One that is open stays open while its command goes on.
+    if (more.parentNode !== node) node.replaceChildren(more)
+  }
+  return { node, set }
 }
 
 /* The pieces of an answer. Each one can be given its next state. */
@@ -78,11 +103,14 @@ function planPiece() {
   }
   return { node, set: ({ rows }) => node.replaceChildren(...rows.map(row)) }
 }
+/** So few steps are shown at once, more of them in one line. */
+const FEW = 4
 /** Steps in one line. It is open while they are done, or for as long as the reader wants. */
 function deedsPiece() {
   const line = make("summary")
   const list = make("ul")
   const node = make("details", "think deeds", line, list)
+  let rows = []
   let own = null
   line.onclick = () => (own = !node.open)
   const set = ({ steps }, live) => {
@@ -90,8 +118,18 @@ function deedsPiece() {
     const [picture] = DEEDS[deedOf((now || steps[0]).kind)]
     const words = now ? [DEEDS[deedOf(now.kind)][1], hint(now)].filter(Boolean).join(": ") : summed(steps)
     line.replaceChildren(sign(picture, now ? "who" : ""), make("span", "", words), sign("down", "turn"))
-    list.replaceChildren(...steps.map(stepRow))
-    node.open = own ?? live
+    rows = steps.map((step, i) => {
+      const row = rows[i] ?? stepPiece()
+      const state = JSON.stringify(step)
+      if (state !== row.state) row.set(step)
+      if (!rows[i]) list.append(row.node)
+      return { ...row, state }
+    })
+    while (list.children.length > rows.length) list.lastElementChild.remove()
+    // One alone needs no line that counts it.
+    line.hidden = steps.length === 1
+    node.classList.toggle("one", line.hidden)
+    node.open = line.hidden || (own ?? (live || steps.length <= FEW))
   }
   return { node, set }
 }
@@ -134,8 +172,8 @@ const said = (parts) =>
 function tale(entries) {
   const list = []
   for (const entry of entries) {
-    const { user, at } = entry
-    if (user) list.push({ user, at, text: entry.text ?? "" })
+    const { user, at, place, files, lost } = entry
+    if (user) list.push({ user, at, text: entry.text ?? "", place, files, lost })
     else {
       if (list.at(-1)?.user !== false) list.push({ user: false, parts: [] })
       const answer = list.at(-1)

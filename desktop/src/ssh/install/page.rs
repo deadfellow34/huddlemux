@@ -3,7 +3,6 @@ use super::*;
 use crate::{
     fit::fit,
     kit::{Act, Look, fold, notice, press, steps},
-    navigation::entry,
     ssh::way::{RELEASES, title},
     theme::Ink,
     view::{El, glyph, small},
@@ -18,7 +17,6 @@ use iced::{
 #[cfg(test)]
 mod tests;
 
-const UPDATE: &str = "Huddlemux’u güncelle";
 const UNSEEN: &str = "Huddlemux oraya kuruldu, ama bağlantı onu başlatamadı. Orada bir komut satırında huddlemux --version çalıştırıp ne dediğine bak, sonra yeniden bağlan.";
 
 /// Why no connection came about.
@@ -30,6 +28,9 @@ enum Need {
 struct Run {
     stop: Cancel,
     gauge: Arc<Gauge>,
+    profile: Profile,
+    /// The press was beside the chats of an open project. Nothing else changes for it.
+    beside: bool,
 }
 pub struct Install {
     stock: &'static [Program],
@@ -38,8 +39,6 @@ pub struct Install {
     turn: u64,
     /// It was just put there, and the connection begins anew.
     fresh: bool,
-    /// The press was beside a project that is open, so the way leads back to it.
-    back: bool,
     /// The way without this window is unfolded.
     hand: bool,
 }
@@ -56,15 +55,14 @@ impl Default for Install {
             run: None,
             turn: 0,
             fresh: false,
-            back: false,
             hand: false,
         }
     }
 }
 #[derive(Clone)]
 pub enum Event {
-    /// To the page of a computer with an older Ortak. Nothing is changed by this yet.
-    Come(Profile),
+    /// The press beside the chats of a computer with an older program.
+    Renew(Profile),
     /// The press on “Kur” or “Güncelle”.
     Go,
     Stop,
@@ -74,10 +72,12 @@ pub enum Event {
     Told(u64, Result<Done, String>),
 }
 impl Install {
-    /// Nobody waits any more.
+    /// Nobody waits any more. What was begun beside the chats has nothing to do with the page.
     pub(in crate::ssh) fn rest(&mut self) {
-        self.stop();
-        (self.need, self.fresh, self.back, self.hand) = (None, false, false, false)
+        if self.run.as_ref().is_none_or(|run| !run.beside) {
+            self.stop();
+        }
+        (self.need, self.fresh, self.hand) = (None, false, false)
     }
     fn stop(&mut self) {
         self.turn += 1;
@@ -87,6 +87,11 @@ impl Install {
     }
     pub(in crate::ssh) fn runs(&self) -> bool {
         self.run.is_some()
+    }
+    /// How far it is, if it was begun beside the chats of this computer.
+    pub(super) fn beside(&self, id: &str) -> Option<String> {
+        let run = self.run.as_ref()?;
+        (run.beside && run.profile.id() == id).then(|| run.gauge.words())
     }
     /// Whether this page stands where the steps would be. `testing`: a connection begins.
     pub(in crate::ssh) fn shows(&self, testing: bool) -> bool {
@@ -140,27 +145,11 @@ impl App {
     pub(in crate::ssh) fn install_event(&mut self, event: Event) -> Task<Msg> {
         let s = &mut self.ssh;
         match event {
-            Event::Come(profile) => {
-                let come = self.ssh_event(Ui::Projects(profile));
-                self.ssh.install.back = self.ssh.testing;
-                return come;
-            }
+            Event::Renew(profile) => return self.renew_there(profile),
             Event::Go if !s.busy() && s.install.stocked() => {
                 let profile = s.form.clone();
                 s.error.clear();
-                let run = Run {
-                    stop: Cancel::default(),
-                    gauge: Arc::default(),
-                };
-                let (stop, gauge) = (run.stop.clone(), run.gauge.clone());
-                let i = &mut s.install;
-                i.turn += 1;
-                i.run = Some(run);
-                let (turn, stock) = (i.turn, i.stock);
-                return blocking(
-                    move || super::run(&profile, stock, &gauge, &stop),
-                    move |r| message(Ui::Install(Event::Told(turn, r))),
-                );
+                return self.install_begin(profile, false);
             }
             Event::Stop => s.install.stop(),
             Event::Hand => s.install.hand = !s.install.hand,
@@ -169,19 +158,40 @@ impl App {
         }
         Task::none()
     }
+    /// Copies the program to a computer and tells how it ended.
+    pub(super) fn install_begin(&mut self, profile: Profile, beside: bool) -> Task<Msg> {
+        let run = Run {
+            stop: Cancel::default(),
+            gauge: Arc::default(),
+            profile: profile.clone(),
+            beside,
+        };
+        let (stop, gauge) = (run.stop.clone(), run.gauge.clone());
+        let i = &mut self.ssh.install;
+        i.turn += 1;
+        i.run = Some(run);
+        let (turn, stock) = (i.turn, i.stock);
+        blocking(
+            move || super::run(&profile, stock, &gauge, &stop),
+            move |r| message(Ui::Install(Event::Told(turn, r))),
+        )
+    }
     fn installed(&mut self, answer: Result<Done, String>) -> Task<Msg> {
         let s = &mut self.ssh;
-        s.install.run = None;
-        let name = s.form.name.clone();
+        let run = s.install.run.take();
+        let beside = run.filter(|run| run.beside).map(|run| run.profile);
+        let name = beside.as_ref().unwrap_or(&s.form).name.clone();
         // It goes on by itself, but it does not call anybody back who has left the page.
         let empty = self.is_far() && !self.tabs.iter().any(|t| t.ssh.is_some());
-        let watched = self.page == Page::Remote || empty;
+        let watched = beside.is_none() && (self.page == Page::Remote || empty);
         let s = &mut self.ssh;
         let why = match answer {
             Ok(done) if done.first.is_empty() => String::new(),
             Ok(done) => {
                 // Another press would change nothing about this.
-                s.install.need = None;
+                if beside.is_none() {
+                    s.install.need = None;
+                }
                 format!(
                     "Huddlemux {} oradaki kullanıcı klasörüne kuruldu, ama orada önce {} bulunuyor ve o bu sürüm değil. Onu orada kaldır ya da güncelle, sonra yeniden bağlan.",
                     ours(),
@@ -197,6 +207,9 @@ impl App {
             s.error = why;
             return Task::none();
         }
+        if let Some(profile) = beside {
+            return self.renewed_there(&profile);
+        }
         let told = self.toast(Toast::new(format!(
             "{name} üzerinde Huddlemux {} kuruldu.",
             ours()
@@ -205,10 +218,8 @@ impl App {
             return told;
         }
         // The connection to the old one ends when its project is opened again (ssh_outgrow).
-        let back = self.ssh.install.back;
-        let again = self.ssh_test(None, back);
+        let again = self.ssh_test(None, false);
         self.ssh.install.fresh = true;
-        self.ssh.install.back = back;
         Task::batch([told, again])
     }
     pub(crate) fn install_beat(&self) -> Option<iced::Subscription<Msg>> {
@@ -218,7 +229,7 @@ impl App {
     }
     /// How it goes, in the room of the buttons.
     pub(in crate::ssh) fn install_goes<'a>(&self, c: Ink) -> Option<El<'a>> {
-        let run = self.ssh.install.run.as_ref()?;
+        let run = self.ssh.install.run.as_ref().filter(|run| !run.beside)?;
         let stop = message(Ui::Install(Event::Stop));
         let line = row![
             glyph("clock", c.muted, 15.),
@@ -292,21 +303,6 @@ impl App {
             press("Güncelle", Look::Primary, go)
         ];
         Some(line.spacing(12).align_y(Center).into())
-    }
-    /// The way to the offer from the list of chats of a computer.
-    pub(in crate::ssh) fn update_entry<'a>(&self, link: &Link, c: Ink) -> Option<El<'a>> {
-        self.outdated(link)
-            .map(|come| entry("install", format!("{UPDATE}…"), come, false, c))
-    }
-    /// The same among the other actions of a computer.
-    pub(crate) fn update_act<'a>(&self, link: Option<&Link>) -> Option<El<'a>> {
-        let come = self.outdated(link?)?;
-        Some(press(UPDATE, Look::Outline, Some(come)))
-    }
-    fn outdated(&self, link: &Link) -> Option<Msg> {
-        let come = || message(Ui::Install(Event::Come(link.profile.clone())));
-        let updates = self.ssh.install.updates(&link.version, &link.features);
-        updates.then(come)
     }
 }
 fn by_hand<'a>(busy: bool, c: Ink) -> El<'a> {

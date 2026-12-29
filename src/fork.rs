@@ -117,7 +117,7 @@ pub fn precise(chat: &Chat) -> bool {
 fn recent(spec: &LaunchSpec, cwd: &Path) -> bool {
     acp::remembered(spec, cwd, &["--version"]).is_ok_and(|told| version(&told) >= Some(PRECISE))
 }
-fn version(told: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn version(told: &str) -> Option<(u32, u32, u32)> {
     told.split_whitespace().find_map(|word| {
         let mut n = word.trim_start_matches('v').split('.').map(str::parse);
         Some((n.next()?.ok()?, n.next()?.ok()?, n.next()?.ok()?))
@@ -136,6 +136,7 @@ pub(crate) fn told(words: &str) -> bool {
 /// How Claude Code is started for a chat that comes from another one.
 pub(crate) fn flags(from: &Fork, spec: &LaunchSpec, chat: &Chat) -> Result<Vec<String>, String> {
     let from = Fork::new(&from.id, from.at.as_deref()).ok_or(LOST)?;
+    crate::storage::back(chat.account, &from.id)?;
     let mut flags = vec!["--resume".into(), from.id, "--fork-session".into()];
     if let Some(at) = from.at {
         // An older one could go on from the end without a word.

@@ -12,7 +12,6 @@ use crate::{
     pair, panel,
     preferences::{DEPTH, Goal, PAGES, Set},
     quote, rounds,
-    seek::plain,
     shortcuts::Do,
     side,
     sidebar::act::Act,
@@ -196,6 +195,12 @@ const ORDERS: &[Order] = &[
         |_| branch::Act::Last(false).into(),
         "dallan ayır kopya fork çatalla",
     ),
+    says(
+        "undo",
+        crate::returned::LAST,
+        |_| crate::returned::Act::Last.into(),
+        "buraya dön geri al dosyalar mesaj rewind undo",
+    ),
     keyed("stop", Do::Stop, "iptal kes"),
     keyed("rename", Do::Rename, "ad başlık değiştir"),
     says(
@@ -240,7 +245,7 @@ const ORDERS: &[Order] = &[
         "aside",
         "Yan sohbeti göster",
         |_| panel::Act::Show(panel::Tab::Pair).into(),
-        "iki sohbet yan yana böl split",
+        "iki sohbet yan yana böl bölünmüş ekran split",
     ),
     says(
         "clock",
@@ -279,6 +284,17 @@ const ORDERS: &[Order] = &[
         "prompt şablon hazır metin kaydet snippet",
     ),
     keyed("archive", Do::Aside, "stash sakla beklet"),
+    keyed(
+        "camera",
+        Do::Snip,
+        "ekran alıntısı kırp görsel resim screenshot snip",
+    ),
+    says(
+        "globe",
+        "Sayfayı önizle",
+        |_| crate::preview::begin(),
+        "önizleme localhost sunucu site tarayıcı öğe seç preview browser",
+    ),
     says(
         "clock",
         crate::renewed::ORDER,
@@ -334,7 +350,7 @@ const ORDERS: &[Order] = &[
         "shell",
         crate::terminal::HERE,
         |_| crate::terminal::Act::Here.into(),
-        "konsol komut satırı powershell cmd kabuk",
+        "konsol windows terminal powershell cmd kabuk",
     ),
     says(
         "shell",
@@ -368,21 +384,21 @@ const ORDERS: &[Order] = &[
     ),
     says(
         "undo",
-        "Oturum kurtarma merkezi",
+        "Yarım kalanlar",
         |_| crate::suite::guide::Page::Recovery.message(),
-        "recover queue draft interrupted kurtarma taslak",
+        "recover queue draft interrupted oturum kurtarma merkezi taslak",
     ),
     says(
         "pulse",
-        "Bağlantı sağlığı",
+        "Sürüm ve bağlantı",
         |_| crate::suite::guide::Page::Health.message(),
-        "health ssh latency version",
+        "health ssh latency version bağlantı sağlığı",
     ),
     says(
         "columns",
-        "Çalışma alanı düzeni",
+        "Pencere düzeni",
         |_| crate::suite::guide::Page::Layout.message(),
-        "layout simple expert sade uzman",
+        "layout simple expert sade uzman çalışma alanı düzeni",
     ),
     says(
         "bell",
@@ -434,13 +450,17 @@ const ORDERS: &[Order] = &[
         |_| crate::remind::Act::Open(None).into(),
         "hatırlat hatırlatma sonra saat alarm",
     ),
-    says(
+    keyed(
         "shell",
-        crate::console::ORDER,
-        |_| crate::panel::Act::Show(crate::panel::Tab::Console).into(),
-        "terminal konsol çalıştır run shell ssh uzak",
+        Do::Terminal,
+        "konsol komut satırı kabuk çalıştır run shell powershell cmd ssh uzak terminal proje terminali",
     ),
-    keyed("branch", Do::Git, "fark diff commit dosya").first(),
+    keyed(
+        "branch",
+        Do::Git,
+        "fark diff commit dosya değişiklik blokları hunk",
+    )
+    .first(),
     leads(
         "branch",
         "Dal değiştir veya aç…",
@@ -562,7 +582,7 @@ const ORDERS: &[Order] = &[
         "folder",
         TREE,
         |_| panel::Act::Show(panel::Tab::Files).into(),
-        "ağaç klasör gezgin explorer panel yan",
+        "ağaç klasör gezgin explorer panel yan proje dosyaları",
     ),
     says(
         "diff",
@@ -687,7 +707,7 @@ impl App {
             Do::Effort if self.effort_level().is_none() => "Bu modelde düzey yok",
             Do::NextChat | Do::PreviousChat if self.tabs.len() < 2 => "Başka açık sohbet yok",
             Do::Waiting if self.no_call() => "Bekleyen sohbet yok",
-            Do::Git | Do::Open | Do::Changes if nowhere => "Önce klasör aç",
+            Do::Git | Do::Open | Do::Changes | Do::Terminal if nowhere => "Önce klasör aç",
             Do::Git | Do::Changes if t.free() => crate::free::NO_GIT,
             Do::OpenFile => return self.no_reader(),
             Do::Open if self.editor().is_none() => "Kurulu düzenleyici bulunamadı",
@@ -707,6 +727,7 @@ impl App {
             crate::aide::ORDER if !t.has_aides() => crate::aide::NONE,
             EDIT => return self.no_branch(true),
             branch::HERE => return self.no_branch(false),
+            crate::returned::LAST => return self.no_return(),
             TREE if nowhere && !far => "Önce klasör aç",
             NOTE if !self.notable() => "Önce bir farkta satır seç",
             NOTES if t.along.written().next().is_none() => "Henüz satır notu yok",
@@ -790,8 +811,7 @@ impl App {
     /// the page only offers.
     pub(super) fn setting_entries(&self) -> Vec<Entry> {
         let entry = |row: crate::preferences::Row| {
-            let names = [(&*row.title, 0.8), (&row.words, 0.4), (row.page.title, 0.3)];
-            let names = names.map(|(name, weight)| (plain(name), weight)).to_vec();
+            let names = row.names();
             let goal = Goal {
                 tab: row.page.tab?,
                 title: row.title.clone(),

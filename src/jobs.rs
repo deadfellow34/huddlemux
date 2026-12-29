@@ -598,12 +598,12 @@ fn on_termination() {
         CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
     }
     // SAFETY: the worker is a separate process. This signal handler only
     // touches a lock-free static and is reset to the default on provider exec.
     unsafe {
-        signal(15, request_stop);
+        signal(15, Some(request_stop));
     }
 }
 
@@ -685,8 +685,9 @@ pub fn worker(
     }
     let data = Index::new()?;
     let cat = Catalog::load(&data);
-    let mut chat = Chat::new(Provider::parse(&args[0])?, None)?;
-    (chat.background, chat.fork) = (true, from);
+    let (provider, account) = aside::who(&args[0]).ok_or(BAD)?;
+    let mut chat = Chat::new(provider, None)?;
+    (chat.background, chat.fork, chat.account) = (true, from, account);
     chat.connection =
         crate::connection::Connection::resolve(chat.connection.provider(), Some(args[1] == "api"))?;
     let option = |i| args.get(i).filter(|v: &&String| !v.is_empty()).cloned();

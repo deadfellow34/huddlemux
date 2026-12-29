@@ -38,6 +38,9 @@ const CHATS: usize = 6;
 const TWICE: i64 = 2;
 /// So long a message waits until what the chat has used before is counted.
 const SOON: Duration = Duration::from_secs(2);
+/// The turns that used the most are told with so many letters of what was asked.
+pub const HEAVY: usize = 5;
+const WORDS: usize = 90;
 /// The assistant does not work while it waits for the answer to these.
 const WAITS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
@@ -62,6 +65,9 @@ pub struct Ledger {
     /// Earlier entries omitted when a remote response is bounded.
     pub skipped_turns: usize,
     pub turns: Vec<Turn>,
+    /// What was asked in the turns that used the most, by their times. A window may not have
+    /// loaded them.
+    pub words: Vec<(i64, String)>,
     /// The discovery budget omitted possible child logs. Unlike an unfinished
     /// read, a hard limit should not cause the client to poll again immediately.
     pub partial_coverage: bool,
@@ -72,6 +78,28 @@ impl Ledger {
     pub fn calls(&self) -> u64 {
         self.tools.iter().map(|(_, count)| count).sum()
     }
+}
+/// The places of the turns that used the most, the first one of equals before the others.
+pub fn heaviest(turns: &[Turn], most: usize) -> Vec<usize> {
+    let total = |i: usize| turns[i].stats.tokens.total;
+    let mut top: Vec<usize> = Vec::with_capacity(most.min(turns.len()) + 1);
+    for i in (0..turns.len()).filter(|&i| total(i) > 0) {
+        let at = top.partition_point(|&t| total(t) >= total(i));
+        if at < most {
+            top.insert(at, i);
+            top.truncate(most)
+        }
+    }
+    top
+}
+/// The first line of what the user wrote, without what was handed over with it.
+fn opening(text: &str) -> String {
+    let own = crate::handoff::own(crate::handoff::new_message(text));
+    let line = own.lines().map(str::trim).find(|line| !line.is_empty());
+    clean(line.unwrap_or_default())
+        .chars()
+        .take(WORDS)
+        .collect()
 }
 
 /// The chat that was looked at last comes last.
@@ -201,7 +229,7 @@ pub fn catch_up(chat: &mut Chat) {
 }
 /// Adds up what is known. `main` is the log of the chat itself, which is among `logs`.
 fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: bool) -> Ledger {
-    let mut turns: Vec<Turn> = main.starts.iter().map(|&at| Turn::of(at)).collect();
+    let mut turns: Vec<Turn> = main.starts.iter().map(|(at, _)| Turn::of(*at)).collect();
     let mut stats = Stats::default();
     let mut tools: HashMap<&str, u64> = HashMap::new();
     let mut seen = HashSet::new();
@@ -231,6 +259,10 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: 
     }
     let mut tools: Vec<_> = tools.into_iter().map(|(n, c)| (n.to_owned(), c)).collect();
     tools.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let words = heaviest(&turns, HEAVY)
+        .into_iter()
+        .map(|i| main.starts[i].clone());
+    let words = words.filter(|(_, words)| !words.is_empty()).collect();
     Ledger {
         stats,
         tools,
@@ -238,6 +270,7 @@ fn sum(main: &Log, logs: &HashMap<PathBuf, Log>, whole: bool, partial_coverage: 
         seconds: main.busy,
         skipped_turns: 0,
         turns,
+        words,
         partial_coverage,
         whole,
     }
@@ -265,8 +298,8 @@ struct Log {
     names: Vec<String>,
     /// When a tool was called, the place of its name, and what tells one call from another.
     used: Vec<(i64, usize, Option<u64>)>,
-    /// When the user asked something.
-    starts: Vec<i64>,
+    /// When the user asked something, and how it begins.
+    starts: Vec<(i64, String)>,
     /// Local dates with parent activity, including turns that run for days.
     activity_days: Vec<i64>,
     /// The time of the last record, and whether the assistant waits for the user since.
@@ -369,12 +402,16 @@ impl Log {
             }
             Provider::Acp(_) => false,
         };
-        let again = self.starts.last().is_some_and(|last| at - last <= TWICE);
-        let asked = asked && !self.sub && !(codex && again);
+        let asked = asked && !self.sub && !(codex && self.again(at));
         self.passes(at, works && !asked);
         if asked {
-            self.starts.push(at)
+            self.starts.push((at, String::new()))
         }
+    }
+    /// The question stands there already.
+    fn again(&self, at: i64) -> bool {
+        let last = self.starts.last();
+        last.is_some_and(|(last, _)| at - last <= TWICE)
     }
     fn row(&mut self, row: &Value<'_>, at: i64) {
         if !self.calls.row(row, at) {
@@ -383,14 +420,16 @@ impl Log {
         let codex = self.provider == Provider::Codex;
         let agy = self.provider == Provider::Acp(crate::connection::Profile::Antigravity);
         let kind = row["type"].text();
-        let mut asked = false;
+        let (mut asked, mut words) = (false, String::new());
         if !self.sub && !injected(row) && kind != "CHECKPOINT" {
             chat::message(row, false, self.provider, |user, text, _| {
-                asked |= user && !text.trim().is_empty()
+                asked |= user && !text.trim().is_empty();
+                if user && words.is_empty() {
+                    words = opening(text)
+                }
             })
         }
-        let again = self.starts.last().is_some_and(|last| at - last <= TWICE);
-        let asked = asked && !(codex && again);
+        let asked = asked && !(codex && self.again(at));
         let rests = match (codex, agy) {
             (true, _) => asked || kind == "turn_context",
             (_, true) => kind == "USER_INPUT",
@@ -399,7 +438,7 @@ impl Log {
         };
         self.passes(at, !rests);
         if asked {
-            self.starts.push(at)
+            self.starts.push((at, words))
         }
         if agy {
             if kind == "PLANNER_RESPONSE" {

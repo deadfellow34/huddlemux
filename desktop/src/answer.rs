@@ -53,6 +53,13 @@ impl App {
     /// Hands over the answer to a waiting request. What it is worth is decided by
     /// `Ask::settle` on the way, not here. The card stays when nobody took it.
     pub(crate) fn respond(&mut self, id: u64, turn: u64, key: u64, answer: Answer) -> Task<Msg> {
+        // Nobody waits for it in the program, so it goes there as a message.
+        if key == crate::permit::OPEN {
+            return match self.current().id == id {
+                true => self.answer_open(turn, answer),
+                false => Task::none(),
+            };
+        }
         let mut tabs = self.tabs.iter_mut();
         let Some(t) = tabs.find(|t| t.id == id && t.turn == turn && t.busy) else {
             return Task::none();
@@ -208,6 +215,7 @@ mod tests {
                 "{}",
                 "github sunucusunun create_issue aracı",
             ),
+            ("mcp__claude-in-chrome__navigate", "{}", "Chrome: navigate"),
             (
                 "WebFetch",
                 r#"{"url":"https://ornek.dev"}"#,

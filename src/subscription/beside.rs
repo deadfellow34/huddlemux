@@ -22,7 +22,11 @@ const MOST: usize = 32;
 
 /// Whether a notice is one of these, which an SSH host passes on.
 pub(crate) fn told(notice: &str) -> bool {
-    notice.starts_with(CONFIG) || notice.starts_with(MANY) || notice.contains(ONE)
+    notice.starts_with(CONFIG) || told_of_servers(notice)
+}
+/// Whether a notice is about servers that are not there. `servers` tells the same as a list.
+pub(crate) fn told_of_servers(notice: &str) -> bool {
+    notice.starts_with(MANY) || notice.contains(ONE)
 }
 /// What a chat has heard of it. It counts for all processes that the chat gets in turn, so
 /// nothing is said again with each of them.
@@ -69,8 +73,12 @@ impl Heard {
         })
     }
 }
+/// The reason of Codex, without the name of the server in front of it.
+pub(super) fn reason(why: &str) -> &str {
+    why.split_once(STARTS).map_or(why, |(_, why)| why)
+}
 /// Words of a program in one line, without what signs somebody in.
-fn shown(words: &str, most: usize) -> String {
+pub(super) fn shown(words: &str, most: usize) -> String {
     let words = bare(&secrets::mask(&clean(words)));
     match words.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", words[..end].trim_end()),
@@ -116,8 +124,7 @@ impl Pipe {
                 let words = format!("{} {}", p["summary"].text(), p["details"].text());
                 told.hear(|heard| heard.warning(&words), out)
             } else {
-                let why = p["error"].text();
-                let why = why.split_once(STARTS).map_or(why, |(_, why)| why);
+                let why = reason(p["error"].text());
                 told.hear(|heard| heard.failed(p["name"].text(), why), out)
             }
         }

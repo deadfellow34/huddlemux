@@ -33,9 +33,10 @@ fn turn(a: &mut App, work: impl FnOnce()) -> At {
     let mut watch = Watch::begin(&records, &t.chat).unwrap();
     work();
     watch.end();
-    let chat = Box::new(t.chat.clone());
+    let who = t.chat.clone();
+    let chat = Box::new(who.clone());
     tell(a, at, Output::Done(chat, Ok(())));
-    tell(a, at, Output::Touched(Box::new(watch.compare())));
+    tell(a, at, Output::Touched(Box::new(watch.compare(&who))));
     at
 }
 fn tell(a: &mut App, at: At, value: Output) {
@@ -454,7 +455,7 @@ fn nothing_is_written_while_a_turn_runs_in_the_folder() {
 }
 
 #[test]
-fn old_turns_keep_the_names_only() {
+fn old_turns_are_read_from_the_disk() {
     let p = Project::new();
     let mut a = app(&p);
     for n in 0..KEPT + 2 {
@@ -462,7 +463,7 @@ fn old_turns_keep_the_names_only() {
     }
     let kept = |a: &mut App, turn: u64| {
         let t = a.tab().turn(turn).unwrap().touched.as_ref().unwrap();
-        (t.files.len(), t.kept.is_some())
+        (t.files.len(), matches!(t.kept, Some(Kept::Here(..))))
     };
     assert_eq!(kept(&mut a, 2), (1, false));
     assert_eq!(kept(&mut a, 3), (1, true));
@@ -471,7 +472,12 @@ fn old_turns_keep_the_names_only() {
         turn: 2,
     };
     act(&mut a, Act::Show(at, "a.txt".into()));
-    assert!(a.current().lines.is_none());
+    let lines = a.current().lines.as_ref().unwrap();
+    assert!(matches!(lines.file, Some(Ok(_))));
+    // One that the disk does not have keeps the names only.
+    a.touched_at(at).unwrap().stays = false;
+    turn(&mut a, || p.write("a.txt", "son\n"));
+    a.touched_at(at).unwrap().kept = None;
     act(&mut a, Act::Undo(at, None));
     assert!(a.current().restore.is_none());
 }
@@ -496,6 +502,10 @@ fn another_computer_only_tells_the_number() {
     t.add_doc(crate::app::Doc::new(false, "Bitti.".into()));
     t.ssh.as_mut().unwrap().changed = 4;
     assert!(sees(&a, "4 dosya değişti") && !sees(&a, "Geri al"));
+    assert!(!holds(&a, "güncelle"));
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.features.retain(|f| f != "turn-files-v1");
+    assert!(holds(&a, "uzak bilgisayarda Huddlemux’u güncelle"));
     let mut w = Window::new();
     w.texts(&a);
     let beside = |m: &Msg| matches!(m, Msg::Panel(panel::Act::Show(panel::Tab::Changes)));

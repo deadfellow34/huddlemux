@@ -205,6 +205,18 @@ fn an_agent_that_cannot_come_back_is_not_ended_by_a_rest() {
     assert_eq!(c.sees(2, |s| !s.active).text, "Tamam");
     assert_eq!(f.starts(), 1);
 
+    // An answer that is to go on without the connection does not move the chat to a process
+    // that could not open it.
+    let f = Fixture::new(&format!("can{{}}\n{says}"));
+    let mut c = Client::open(&f, HELLO);
+    let alone = |n: u64| format!(r#","rest":1,"persistent":true,"delivery_id":"{n:032x}""#);
+    c.ask("opencode", &alone(1));
+    assert_eq!(c.sees(1, |s| !s.active).text, "Tamam");
+    thread::sleep(rest);
+    c.tells(1, "devam", &alone(2));
+    assert_eq!(c.sees(2, |s| !s.active).text, "Tamam");
+    assert_eq!(f.starts(), 1);
+
     // This one does, but how the user wants to be answered goes with the first message.
     let f = Fixture::new(&format!("can{{\"loadSession\":true}}\n{says}"));
     let mut c = Client::open(&f, HELLO);
@@ -390,6 +402,32 @@ fn a_persistent_run_takes_the_next_message_while_its_agent_works() {
     c.call("receipt", &format!(r#","delivery_id":"{:032x}""#, 1), |v| {
         assert_eq!(v["data"]["state"].text(), "done", "{}", v.encode())
     });
+}
+
+/// Answers that outlive the connection would each wait for an assistant of their own.
+#[test]
+fn a_persistent_run_keeps_its_assistant_for_the_next_message_until_the_chat_is_closed() {
+    let f = play(&[
+        &[BEGUN, &text("Bir"), ASKED],
+        &[BEGUN, &text("İki"), ASKED],
+        &[BEGUN, &text("Üç"), ASKED],
+    ]);
+    let id = |n: u64| format!(r#"{},"rest":600"#, number(n));
+    let mut c = Client::open(&f, HELLO);
+    c.begins(&id(1));
+    assert_eq!(c.sees(1, |s| !s.active).text, "Bir");
+    c.tells(1, "iki", &id(2));
+    assert_eq!(c.sees(2, |s| !s.active).text, "İki");
+    assert_eq!(f.starts(), 1);
+    // Its owner looks once more whether anything still works for the answer.
+    let start = Instant::now();
+    while !c.call("release", r#","revision":2"#, |v| v["data"].exists()) {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20))
+    }
+    c.tells(2, "üç", &id(3));
+    assert_eq!(c.sees(3, |s| !s.active).text, "Üç");
+    assert_eq!(f.starts(), 2);
 }
 
 fn number(n: u64) -> String {

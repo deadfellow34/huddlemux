@@ -11,8 +11,9 @@ use huddlemux_core::{
     model::safe,
     remote::{
         Reply,
-        bridge::{QUEUE_FILES, QUEUE_STEER, RESTS},
+        bridge::{NEXT, QUEUE_FILES, QUEUE_STEER, RESTS},
     },
+    servers,
     stream::{Event, OptionList, Settings, Tool},
 };
 use iced::widget::text_editor::{Action, Content, Motion};
@@ -178,7 +179,7 @@ fn lost(t: &mut Tab) {
     t.followups.typing.clear();
     t.followups.pending_pictures.clear();
     t.followups.ready = false;
-    t.followups.later = None;
+    t.drop_later();
     if !t.busy
         && t.ssh.as_ref().is_some_and(|s| s.live_turn != 0)
         && let Some(a) = t.attempt()
@@ -194,6 +195,7 @@ fn fail(t: &mut Tab, reason: &str, uncertain: bool) {
     let following = t.crew_goes_on();
     // What the assistant said by itself stands in the log, and no message is in doubt.
     let sent = t.busy && !t.open_attempt().is_some_and(|a| a.own);
+    let queue_goes = uncertain && t.queue_goes();
     lost(t);
     t.loading = false;
     if let Some(s) = &mut t.ssh {
@@ -201,6 +203,7 @@ fn fail(t: &mut Tab, reason: &str, uncertain: bool) {
         s.cache_pending = false;
         s.tokens.clear();
         s.uncertain |= uncertain && (sent || following && s.delivery.live_ticket().is_some());
+        s.delivery.queue_went |= queue_goes;
         if std::mem::take(&mut s.replay_pending) {
             s.replay_pages.clear();
             t.busy = false;
@@ -317,7 +320,7 @@ fn begin_replay(t: &mut Tab) -> Result<(), String> {
     if let Some(sheet) = t.aides.open.as_mut().filter(|a| a.turn == t.turn) {
         sheet.far = Default::default();
         sheet.source = crate::aide::Source::Waits;
-        sheet.docs.clear();
+        sheet.anew();
     }
     Ok(())
 }
@@ -396,6 +399,10 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     }
     t.counts_there(v);
     t.left_there(v);
+    t.servers_there(v);
+    if let Some(words) = v["next"].as_str().filter(|_| !r.active && !t.busy) {
+        t.next_told(words)
+    }
     if !t.busy {
         agents(t, v);
         return Ok(());
@@ -537,7 +544,9 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     }
     if s.told != r.notice {
         s.told.clone_from(&r.notice);
-        if !r.notice.is_empty() {
+        // A host that knows the list of servers sends it as well.
+        let listed = v["servers"].is_array() && servers::told(&r.notice);
+        if !r.notice.is_empty() && !listed {
             t.notice.clone_from(&r.notice)
         }
     }
@@ -587,6 +596,7 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     if r.active {
         return Ok(());
     }
+    t.changed_there(v);
     if t.followups.direction.is_some() {
         // The final poll can overtake an in-flight image upload or receipt.
         // Done will restore the row and ignore any stale transfer result.
@@ -643,6 +653,12 @@ fn update(t: &mut Tab, v: &Value) -> Result<(), String> {
     restore_claim(t);
     if t.followups.pending.is_some() || t.followups.queue.paused {
         t.followups.ready = false;
+    }
+    if t.chat.suggests && code.is_empty() {
+        t.next_hoped();
+        if let Some(words) = v["next"].as_str() {
+            t.next_told(words)
+        }
     }
     if v["locked"] == true {
         t.error = "Öbür pencere bu sohbeti bırakmadı. Orada yanıt sürüyorsa bitince yeniden gönder, sürmüyorsa oradaki Huddlemux’u güncelle.".into()
@@ -973,7 +989,7 @@ impl App {
     }
     pub fn ssh_subscription(&self) -> Option<iced::Subscription<Msg>> {
         let mut interval = 1000;
-        let mut need = false;
+        let mut need = self.waits_for_sleeper();
         for t in &self.tabs {
             if let Some(s) = &t.ssh {
                 if !s.lost {
@@ -1189,20 +1205,6 @@ impl App {
             // Only the worker of this computer tells that an assistant speaks.
             Command::Listen => return Task::none(),
         };
-        if t.chat.connection == Connection::Codex
-            && let Some(window) = t.chat.requested_window
-        {
-            let key = huddlemux_core::remote::bridge::CONTEXT_WINDOW;
-            if !self.ssh_link().is_some_and(|l| l.knows(key)) {
-                self.tab().error = crate::lang::pick(
-                    "Bağlam penceresi için uzak Huddlemux’u güncelle veya Otomatik’i seç.",
-                    "Update remote Huddlemux or choose Auto for the context window.",
-                )
-                .into();
-                return Task::none();
-            }
-            req[key] = json!(window);
-        }
         if matches!(cmd, Command::Send(_))
             && let Some(limit) = self.agent_limit()
         {
@@ -1212,6 +1214,10 @@ impl App {
                 return Task::none();
             }
             req[key] = json!(limit);
+        }
+        // An older host starts them as before. The page of a new chat says so.
+        if matches!(cmd, Command::Send(_)) && self.agents_off() {
+            req[huddlemux_core::subagents::FEATURE] = json!(true)
         }
         if self.files_first(&cmd) {
             return self.bring_files(cmd, retry);
@@ -1231,8 +1237,13 @@ impl App {
         req["effort"] = json!(t.chat.effort.as_deref().unwrap_or("auto"));
         // Over there runs the program, so its memory is the one that counts.
         req[RESTS] = json!(crate::suite::resources::rest(self.prefs.idle_minutes));
+        if self.wants_next(t) && self.ssh_link().is_some_and(|l| l.knows(NEXT)) {
+            req["suggests"] = json!(true)
+        }
+        // An older host leaves it alone.
+        req[huddlemux_core::awake::WISH] = json!(self.prefs.far.awake);
         if t.governed() && matches!(cmd, Command::Send(_)) {
-            req["mode"] = json!(t.rights.mode.name());
+            req["mode"] = json!(t.wanted().name());
             req["plan"] = json!(t.rights.plan)
         }
         let own = &t.options.mode.current;
@@ -1245,7 +1256,8 @@ impl App {
         }
         let track = matches!(cmd, Command::Send(_))
             && self.ssh_link().is_some_and(|l| l.knows("delivery-v1"));
-        let persistent = self.ssh_link().is_some_and(|l| l.knows("persistent-v1"));
+        let persistent = self.lasts();
+        self.size_goes_far(&mut req, matches!(cmd, Command::Send(_)));
         let t = self.tab();
         if track && let Err(e) = t.ssh.as_mut().unwrap().delivery.issue(&mut req, persistent) {
             t.error = e;
@@ -1256,6 +1268,7 @@ impl App {
             _ => None,
         };
         t.leave_terminal();
+        t.chat.suggests = req["suggests"] == true;
         t.rest_begins();
         if matches!(cmd, Command::Send(_)) {
             t.arm();
@@ -1301,7 +1314,7 @@ impl App {
         t.state.thinking = false;
         if let Command::Send(message) = cmd {
             if t.docs.is_empty() && !t.named {
-                t.title = huddlemux_core::model::title(&message.text)
+                t.title = huddlemux_core::naming::of(&message.text)
             }
             t.quotes_leave(alone);
             t.follow = true;
@@ -1343,7 +1356,7 @@ impl App {
     }
     pub(super) fn ssh_pulse(&mut self) -> Task<Msg> {
         // A chat that is followed is asked for with each pulse. It waits for the next one.
-        let look = self.ssh_look_again();
+        let look = Task::batch([self.ssh_look_again(), self.wake_again()]);
         let mut queue = Vec::new();
         let mut reconnect_profile: Option<Profile> = None;
         let spaces = self.ssh.links.keys();
@@ -1355,10 +1368,11 @@ impl App {
             // The end of the turn is known, so the next one can be told.
             let over = t.open_attempt().is_none();
             let crew = !watched && t.crew_goes_on();
+            let hopes = t.hopes();
             let Some(s) = t.ssh.as_mut() else { continue };
             let closed = self.ssh.links.get(&s.space).is_none_or(|l| l.pipe.closed());
             if closed {
-                if matches!(self.popup, Some(Popup::SshAccess(id) | Popup::SshSync(id) | Popup::SshRuns(id)) if id == t.id)
+                if matches!(self.popup, Some(Popup::SshAccess(id) | Popup::SshRuns(id)) if id == t.id)
                 {
                     self.popup = None;
                     self.popup_at = None;
@@ -1432,7 +1446,7 @@ impl App {
                     "op":"watch","turn":s.live_turn,"terminal":s.terminal,"offset":s.offset,"over":over
                 });
                 queue.push((t.id, Op::Watch, ask))
-            } else if t.busy || crew || s.beside != own::Beside::Nothing {
+            } else if t.busy || crew || s.beside != own::Beside::Nothing || hopes {
                 s.polling = true;
                 queue.push((
                     t.id,
@@ -1467,6 +1481,9 @@ impl App {
         let shown = Task::batch([self.ssh_late(), self.ssh_again()]);
         queue.extend(self.ssh_due());
         queue.extend(self.aide_due());
+        queue.extend(self.far_chore_due());
+        queue.extend(self.far_servers_due());
+        queue.extend(self.runs_due());
         let asked = queue
             .into_iter()
             .map(|(id, op, req)| self.ssh_request(id, op, req));
@@ -1511,6 +1528,9 @@ impl App {
         let bin = t.chat.connection.provider().bin();
         let mut new = json!({"op":"new","provider":bin,"project":root});
         t.names_origin(&mut new);
+        if !t.chat.account.usual() {
+            new["account"] = json!(t.chat.account.to_string())
+        }
         req["project"] = json!(root);
         req["key"] = json!(s.key);
         req["revision"] = json!(s.revision);
@@ -1574,9 +1594,14 @@ impl App {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        let link = t.ssh.as_ref().and_then(|s| self.ssh.links.get(&s.space));
+        let claims = link.is_some_and(|l| l.knows(lasting::CLAIMS));
         match restore_queue(t, queue, true) {
             Ok(deferred) => {
                 added_after_all(t);
+                if deferred.is_empty() && t.notice != QUEUE_CHANGED {
+                    t.queue_again(queue, claims)
+                }
                 self.keep.defer_queue_edits(t, deferred);
                 self.keep.queue_read(id);
             }
@@ -1635,7 +1660,7 @@ impl App {
                     .delivery
                     .live_ticket()
                     .filter(|_| writable)
-                    .map(str::to_owned);
+                    .map(|id| s.delivery.attaches(id));
                 if ticket.is_none() {
                     s.reattach = false;
                     tab.loading = false;
@@ -1643,11 +1668,7 @@ impl App {
                 actions.push((tab.id, ticket));
             }
             return Task::batch(actions.into_iter().map(|(tab, ticket)| match ticket {
-                Some(ticket) => self.ssh_request(
-                    tab,
-                    Op::Reattach,
-                    json!({"op":"attach","delivery_id":ticket}),
-                ),
+                Some(ticket) => self.ssh_request(tab, Op::Reattach, ticket),
                 None => self.ssh_read(tab, false),
             }));
         }
@@ -1687,12 +1708,26 @@ impl App {
                 && let Ok((_, v)) = result
                 && resume_worker(t, &v)
             {
+                t.taken_up();
                 let stop = t.stop_unheard().then(|| self.ssh_interrupt(id));
                 self.attached_queue(id, &v);
                 let stop = stop.unwrap_or_else(Task::none);
                 return Task::batch([stop, self.ssh_pulse()]);
             }
+            t.not_taken_up();
             return self.ssh_read(id, false);
+        }
+        if op == Op::Runs {
+            return match result {
+                Ok((_, told)) => self.runs_told(id, &told),
+                // Its log is followed all the same. What never went out is asked again.
+                Err(why) => {
+                    if why == transport::FULL {
+                        t.ssh.as_mut().unwrap().sought = 0
+                    }
+                    Task::none()
+                }
+            };
         }
         if matches!(op, Op::Receipt | Op::PriorReceipt) {
             let d = &mut t.ssh.as_mut().unwrap().delivery;
@@ -1824,6 +1859,15 @@ impl App {
         }
         if let Op::Aide(sheet) = op {
             self.aide_told(id, sheet, result.map(|(_, v)| v));
+            return Task::none();
+        }
+        if let Op::ChoreLog(look) = op {
+            self.chore_told(id, look, result.map(|(_, v)| v));
+            return Task::none();
+        }
+        if let Op::Servers(order) = op {
+            let told = result.as_ref().map(|(_, v)| v).map_err(String::as_str);
+            self.servers_told(id, order, told);
             return Task::none();
         }
         if op == Op::Queue {
@@ -1982,6 +2026,11 @@ impl App {
                     t.ssh.as_mut().unwrap().polling = false;
                     return Task::none();
                 }
+                // Only what could come next was asked for. That is no loss.
+                if op == Op::Poll && t.hope_fails() {
+                    t.ssh.as_mut().unwrap().polling = false;
+                    return Task::none();
+                }
                 if op == Op::Cancel && t.followups.interrupt.is_some() {
                     t.followups.halt();
                 }
@@ -2092,10 +2141,18 @@ impl App {
         match op {
             Op::List => {
                 link.rows = items(&v["sessions"]).to_vec();
+                link.accounts = crate::accounts::Known::told(&v);
                 if t.busy {
                     return Task::none();
                 }
                 if let Some(r) = link.rows.iter().find(|r| number(r, "key") == s.key) {
+                    // Another window can have changed the account.
+                    let account = crate::accounts::named(r);
+                    if t.chat.account != account {
+                        (t.chat.account, t.chat.quota) = (account, None);
+                        t.limits.clear();
+                        t.limits_known = false
+                    }
                     let tag = get(r, "terminal");
                     if tag != s.taken {
                         s.taken.clear()
@@ -2126,10 +2183,11 @@ impl App {
                     // Older hosts remove the head on receipt. Recovery there
                     // must use the draft, never a nonexistent remote row.
                     s.delivery.legacy_claim =
-                        !link.knows("queue-claims-v1") && !v["queue"]["claimed"].is_string();
+                        !link.knows(lasting::CLAIMS) && !v["queue"]["claimed"].is_string();
                 }
                 s.key = number(&v, "_key");
                 s.starting = false;
+                t.size.arrived(&s.space, &self.sizes);
                 s.delivery.settle_run(&v);
                 if s.delivery.pending_send() {
                     s.delivery
@@ -2152,7 +2210,8 @@ impl App {
             }
             Op::Read(older) => {
                 if !older {
-                    t.goes_on_with(v["effort"].as_str())
+                    t.goes_on_with(v["effort"].as_str());
+                    t.size_told(&v, &self.sizes)
                 }
                 if !older && v["unchanged"] == true {
                     t.loading = false;
@@ -2259,6 +2318,7 @@ impl App {
             }
             Op::Watch => watch(t, &v),
             Op::Reattach
+            | Op::Runs
             | Op::Receipt
             | Op::PriorReceipt
             | Op::RefreshJobs
@@ -2268,7 +2328,10 @@ impl App {
             | Op::Release
             | Op::Follow
             | Op::Aide(_)
+            | Op::ChoreLog(_)
+            | Op::Servers(_)
             | Op::Ledger
+            | Op::Account(..)
             | Op::Cancel
             | Op::Mode
             | Op::Listen
@@ -3694,7 +3757,7 @@ mod tests {
         assert_eq!(answer("accepted"), ("Test ekle".into(), String::new()));
         let (text, error) = answer("unknown");
         assert_eq!(text, "Kısa tut\n\nTest ekle");
-        assert!(error.contains("doğrulanamadı"));
+        assert!(error.contains("bilinmiyor"), "{error}");
     }
     #[test]
     fn ssh_acp_handoff_can_span_replay_chunks() {
@@ -3865,7 +3928,6 @@ mod tests {
         let s = t.ssh.as_mut().unwrap();
         let space = s.space.clone();
         let mut send = json!({"op":"send"});
-        s.delivery.enabled = true;
         s.delivery.issue(&mut send, true).unwrap();
         s.delivery.accepted();
         fail(t, "", true);
@@ -3926,7 +3988,6 @@ mod tests {
         t.followups
             .insert_pictures(1, crate::pictures::kept(vec!["later.png".into()]));
         let d = &mut t.ssh.as_mut().unwrap().delivery;
-        d.enabled = true;
         d.issue(&mut json!({"op":"send"}), true).unwrap();
         fail(t, "offline", true);
         moved::rejoin(t, "", &[]);
@@ -4033,7 +4094,6 @@ mod tests {
             t.busy = true;
             t.begin_attempt("prompt".into(), None);
             let s = t.ssh.as_mut().unwrap();
-            s.delivery.enabled = true;
             s.delivery
                 .issue(&mut json!({"op":"send"}), persistent)
                 .unwrap();
@@ -4090,7 +4150,6 @@ mod tests {
         let mut t = busy_tab();
         let mut send = json!({"op":"send"});
         let d = &mut t.ssh.as_mut().unwrap().delivery;
-        d.enabled = true;
         d.issue(&mut send, true).unwrap();
         let run = d.live_ticket().unwrap().to_owned();
         d.issue(&mut json!({"op":"steer"}), false).unwrap();

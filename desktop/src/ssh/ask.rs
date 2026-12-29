@@ -2,6 +2,7 @@
 //! answer back. An older host sends and takes no more than a yes or no.
 use super::*;
 use huddlemux_core::{
+    accounts,
     remote::bridge::{OWN_TURNS, ask, silence},
     stream::{Answer, Ask, Question},
 };
@@ -16,6 +17,9 @@ const GONE: Duration = Duration::from_secs(60);
 /// What this client can show and answer, for its first message to a host.
 pub(super) fn hello() -> Value {
     let mut hello = json!({"op":"hello","features":[ask::FEATURE, ask::LONG, OWN_TURNS]});
+    if let Some(all) = hello["features"].as_array_mut() {
+        all.push(accounts::FEATURE.into())
+    }
     hello[silence::ALIVE] = json!(GONE.as_secs());
     // What a review or a question tells an assistant over there is in this language too.
     if crate::lang::english() {
@@ -170,7 +174,7 @@ mod tests {
     fn both_ends_say_what_they_can_do() {
         assert_eq!(
             hello(),
-            json!({"op":"hello","alive":60,"features":["asks","long-asks","own-turns-v1"]})
+            json!({"op":"hello","alive":60,"features":["asks","long-asks","own-turns-v1","accounts-v1"]})
         );
         crate::lang::choose(crate::lang::Language::English);
         assert_eq!(hello()["lang"], "en");

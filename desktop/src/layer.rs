@@ -335,14 +335,22 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
             )));
         }
         if self.blocked {
-            // A button that was pressed before the dialog came is still let go: the list
-            // would go on with the pointer when the dialog has gone.
-            let let_go = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle));
-            if redraw || *event == let_go {
+            // A button or a key that was pressed before the dialog came is still let go: the
+            // list would go on with the pointer when the dialog has gone, and the terminal
+            // would take a click for one with the key.
+            let let_go = matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(
+                    mouse::Button::Left | mouse::Button::Middle
+                )) | Event::Keyboard(keyboard::Event::ModifiersChanged(_))
+                    | Event::Window(iced::window::Event::Focused | iced::window::Event::Unfocused)
+            );
+            if redraw || let_go {
                 // It is still in view, and a menu stands where it says that the message
                 // box is. The caret and the input method are not its business now, so
-                // nothing but its messages gets out.
+                // nothing but its messages gets out, and when it moves on.
                 let mut messages = Vec::new();
+                let mut inner = Shell::new(&mut messages);
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
                     event,
@@ -350,9 +358,10 @@ impl Widget<Msg, Theme, Renderer> for Scope<'_> {
                     mouse::Cursor::Unavailable,
                     r,
                     clipboard,
-                    &mut Shell::new(&mut messages),
+                    &mut inner,
                     viewport,
                 );
+                shell.request_redraw_at(inner.redraw_request());
                 for msg in messages {
                     shell.publish(msg)
                 }

@@ -4,9 +4,8 @@
 //! themselves when one is done. The assistant can be on another computer (`ssh::own`).
 use crate::{
     app::{App, Doc, Msg, Tab},
-    details,
-    fit::fit,
-    kit::{Look, press},
+    details, server,
+    story::{hint::named, pressed},
     theme::Ink,
     turn::{Attempt, Phase},
     view::{El, glyph, small},
@@ -23,9 +22,14 @@ use iced::{
     widget::{Column, column, container, row},
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
+mod end;
+mod line;
+pub(crate) mod look;
+mod pages;
 #[cfg(test)]
 mod tests;
 
@@ -60,9 +64,22 @@ pub(crate) fn begun_by(d: &Doc, a: &Attempt) -> Option<&'static str> {
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    /// Ends this one, or asks first.
     End(String),
-    /// Opens the panel that lists them.
+    EndNow(String),
+    /// It was not meant to end.
+    Keep,
+    /// Opens the panel at the part that lists them.
     Show,
+    /// The page that this one shows, by its chat.
+    Page(u64, String, String),
+    /// All of this one, and what it prints.
+    Look(String),
+    /// What was read for the window with this number.
+    Seen(u64, u64, Arc<look::Seen>),
+    CopyCommand,
+    CopyOutput,
+    Leave,
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -74,7 +91,15 @@ pub(crate) struct Chores {
     rows: Vec<Chore>,
     /// The user has just ended this one.
     ending: Option<(String, Instant)>,
+    /// The one that the user looks at.
+    look: Option<Box<look::Open>>,
+    /// The one that the user was asked about, before it ends.
+    asks: Option<String>,
+    /// The pages that servers among them show.
+    pages: HashMap<String, String>,
 }
+/// Another sign than the one of the tasks of a project.
+pub(crate) const SIGN: &str = "pulse";
 fn since(at: Instant) -> String {
     match at.elapsed().as_secs() / 60 {
         0 => "yeni başladı".into(),
@@ -117,6 +142,11 @@ impl Tab {
     pub(crate) fn left_running(&mut self, rows: Vec<Chore>) {
         let runs = |id: &String| rows.iter().any(|c| c.id == *id);
         self.chores.ending = self.chores.ending.take().filter(|(id, _)| runs(id));
+        self.chores.asks = self.chores.asks.take().filter(runs);
+        self.chores.pages.retain(|id, _| runs(id));
+        if let Some(look) = &mut self.chores.look {
+            look.follow(&rows)
+        }
         self.chores.rows = rows
     }
     /// The last turn, and those before it back to the one that the user asked for. All
@@ -331,27 +361,34 @@ impl Tab {
 impl App {
     pub(crate) fn chore_act(&mut self, act: Act) -> Task<Msg> {
         match act {
-            Act::End(id) => {
-                let t = self.tab();
-                let there = t.ssh.is_some().then_some(t.id);
-                match &t.worker {
-                    _ if there.is_some() => {}
-                    Some(worker) => worker.end(id.clone()),
-                    None => return Task::none(),
-                }
-                t.chores.ending = Some((id.clone(), Instant::now()));
-                there.map_or_else(Task::none, |tab| self.far_ends_chore(tab, &id))
+            Act::End(id) => self.chore_end(id),
+            Act::EndNow(id) => self.chore_ends(id),
+            Act::Keep => {
+                self.tab().chores.asks = None;
+                Task::none()
             }
-            Act::Show => self.detail_act(details::Act::Open),
+            Act::Show => {
+                let open = self.detail_act(details::Act::Open);
+                Task::batch([open, self.reveal_part("chores")])
+            }
+            Act::Page(tab, id, url) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.shows_page(id, url)
+                }
+                Task::none()
+            }
+            Act::Look(id) => self.look_at_chore(&id),
+            Act::Seen(tab, serial, seen) => {
+                self.chore_seen(tab, serial, &seen);
+                Task::none()
+            }
+            Act::CopyCommand => self.chore_copy(false),
+            Act::CopyOutput => self.chore_copy(true),
+            Act::Leave => {
+                self.tab().leaves_chore();
+                Task::none()
+            }
         }
-    }
-    fn end_button(&self, chore: &Chore) -> Option<El<'_>> {
-        let ending = self.current().chores.ending.as_ref();
-        let ends = ending.is_some_and(|(id, at)| *id == chore.id && at.elapsed() < ENDS);
-        let words = if ends { "Durduruluyor…" } else { "Durdur" };
-        let msg = Msg::from(Act::End(chore.id.clone()));
-        let msg = (!ends).then_some(msg);
-        chore.ends.then(|| press(words, Look::Outline, msg))
     }
     /// The part of the panel.
     pub(crate) fn chores_part(&self, c: Ink) -> Option<El<'_>> {
@@ -359,20 +396,34 @@ impl App {
         if all.is_empty() {
             return None;
         }
+        let dir = self.chat_dir();
         let rows = all.iter().map(|chore| {
             let title: El = match chore.title.is_empty() {
                 true => small(many(1), c.fg),
-                false => crate::fit::own(&chore.title)
+                false => crate::fit::own(named(&chore.title, &dir))
                     .size(13.)
                     .color(c.fg)
                     .width(Fill)
                     .into(),
             };
-            let words = column![title, small(since(chore.since), c.muted)];
-            let row = row![words.spacing(2).width(Fill), self.end_button(chore)];
-            row.spacing(10).align_y(Center).into()
+            let state = self.current().flow_state(chore);
+            let words = column![
+                title,
+                small(since(chore.since), c.muted),
+                state.map(|state| small(state, c.muted))
+            ];
+            let arrow = glyph("next", c.muted, 12.);
+            let words = row![words.spacing(2).width(Fill), arrow].align_y(Center);
+            let words = pressed(words, 4., Act::Look(chore.id.clone()).into());
+            let row = row![container(words).width(Fill), self.end_button(chore, false)];
+            let page = self.current().page_of(chore);
+            let page = page.map(|url| server::button(&chore.id, url, true));
+            let asks = self.end_question(chore, true, c);
+            column![row.spacing(10).align_y(Center), page, asks]
+                .spacing(6)
+                .into()
         });
-        let rows = Column::with_children(rows).spacing(10);
+        let rows = Column::with_children(rows).spacing(4);
         let count = small(all.len().to_string(), c.muted);
         let why = if self.current().ssh.is_some() {
             THERE
@@ -381,27 +432,5 @@ impl App {
         };
         let body = column![rows, small(why, c.muted)].spacing(10);
         self.details_section("chores", "Arkada çalışanlar", Some(count), body, c)
-    }
-    /// The line over the message box. An assistant can go on with its answer, or wait for
-    /// the command without a word.
-    pub(crate) fn chores_line(&self, c: Ink) -> Option<El<'_>> {
-        let (words, age, button) = match self.current().chores() {
-            [] => return None,
-            [one] => {
-                let words = match one.title.is_empty() {
-                    true => many(1),
-                    false => format!("Arkada çalışıyor: {}", one.title),
-                };
-                (words, Some(since(one.since)), self.end_button(one))
-            }
-            all => {
-                let show = press("Göster", Look::Outline, Some(Act::Show.into()));
-                (many(all.len()), None, Some(show))
-            }
-        };
-        let words = container(fit(words).size(13.).color(c.muted)).width(Fill);
-        let age = age.map(|age| small(age, c.muted));
-        let line = row![glyph("tasks", c.muted, 15.), words, age, button];
-        Some(line.spacing(10).align_y(Center).into())
     }
 }

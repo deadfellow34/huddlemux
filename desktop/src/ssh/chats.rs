@@ -5,7 +5,7 @@ use crate::{
     theme::Ink,
     view::{El, small},
 };
-use huddlemux_core::{remote::bridge::chats::FEATURE, time};
+use huddlemux_core::{remote::bridge::chats::FEATURE, stands::Mood, time};
 use iced::{
     Length::Fill,
     widget::{Column, container},
@@ -20,7 +20,7 @@ const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 const STALE_ASK: std::time::Duration = std::time::Duration::from_secs(120);
 const GONE: &str =
     "Bu klasör orada artık açık değil. Orada, klasörde huddlemux remote allow çalıştır.";
-const UNLISTED: &str = "Bu sohbet artık listede yok. Sohbetleri yenileyip yeniden dene.";
+pub(super) const UNLISTED: &str = "Bu sohbet artık listede yok. Sohbetleri yenileyip yeniden dene.";
 
 /// A chat by what stays the same from one connection to the next.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +44,12 @@ pub(super) struct Row {
     /// Colour label (0..=6) and folder synced from the remote host.
     pub tint: u8,
     pub folder: String,
+    /// What it waits for there, and when it broke off.
+    pub waits: Option<Mood>,
+    failed: Option<i64>,
+    /// Sub-agents at work, and since when it runs.
+    pub agents: usize,
+    pub since: Option<i64>,
     /// When its last answer was complete, if that was not long ago.
     answered: Option<i64>,
 }
@@ -58,6 +64,8 @@ impl Want {
 #[derive(Default)]
 pub(super) struct Others {
     pub rows: Vec<Row>,
+    /// Every open project there with its folder, also one without a chat.
+    pub projects: Vec<(String, String)>,
     /// Index into the current snapshot. Marks may change in place between snapshots.
     by_key: HashMap<String, usize>,
     cache: crate::fast_cache::ChatCache,
@@ -80,8 +88,10 @@ pub struct Chats {
     pub(super) of: HashMap<String, Others>,
     /// The chat that is being opened, and the tab and page where it was pressed.
     pub(super) want: Option<Want>,
-    result_ticket: Option<String>,
-    from: Option<(u64, Page)>,
+    pub(super) result_ticket: Option<String>,
+    pub(super) from: Option<(u64, Page)>,
+    /// A chat that was found by its messages, and the words. They are shown when it is open.
+    pub(super) words: Option<(Want, String)>,
 }
 /// Why a project did not open.
 #[derive(Clone)]
@@ -100,6 +110,10 @@ pub enum Event {
     Arrived(u64, Result<(Arc<Pipe>, Value, Value), Miss>),
     /// Its project was connected already. This is its list as it is now.
     Found(u64, String, Result<Value, String>),
+    /// A chat that was found by these words in its messages.
+    Hit(Want, String),
+    /// The list of a project did not have the wanted chat. This is the answer about it.
+    Sought(u64, String, Result<Value, String>),
 }
 
 impl Others {
@@ -107,6 +121,11 @@ impl Others {
     pub fn news(&self, r: &Row) -> bool {
         let seen = self.seen.get(&r.chat).copied().unwrap_or(i64::MIN);
         !r.runs && r.answered.is_some_and(|at| at > seen)
+    }
+    /// It broke off, and nobody has seen that yet.
+    pub fn failed(&self, r: &Row) -> bool {
+        let seen = self.seen.get(&r.chat).copied().unwrap_or(i64::MIN);
+        !r.runs && r.failed.is_some_and(|at| at > seen)
     }
     /// Takes what was told. A chat with a tab says itself what is new in it.
     fn hear(&mut self, v: &Value, open: impl Fn(&Want) -> bool) {
@@ -119,11 +138,13 @@ impl Others {
             }
             self.rows = rows;
         }
+        self.projects = projects(v);
         self.more = v["more"] == true;
         let first = self.at == 0;
         self.at = time::now();
         for r in &self.rows {
-            if let Some(at) = r.answered.filter(|_| first || open(&r.chat)) {
+            let last = r.answered.max(r.failed);
+            if let Some(at) = last.filter(|_| first || open(&r.chat)) {
                 self.seen.insert(r.chat.clone(), at);
             }
         }
@@ -149,9 +170,14 @@ pub(super) fn tells(hello: &Value) -> bool {
 pub(super) fn version(hello: &Value) -> String {
     get(hello, "version").chars().take(24).collect()
 }
+fn projects(v: &Value) -> Vec<(String, String)> {
+    let all = items(&v["projects"]).iter().take(FOLDERS);
+    let all = all.map(|p| (get(p, "id"), get(p, "dir")));
+    all.filter(|(id, dir)| safe_id(id) && !dir.is_empty())
+        .collect()
+}
 fn read(v: &Value) -> Vec<Row> {
-    let dirs = items(&v["projects"]).iter().take(FOLDERS);
-    let dirs: HashMap<_, _> = dirs.map(|p| (get(p, "id"), get(p, "dir"))).collect();
+    let dirs: HashMap<_, _> = projects(v).into_iter().collect();
     let row = |r: &Value| {
         let project = get(r, "project");
         Some(Row {
@@ -169,6 +195,10 @@ fn read(v: &Value) -> Vec<Row> {
             away: r["away"] == true,
             tint: (r["tint"].as_u64().unwrap_or(0) as u8).min(6),
             folder: get(r, "folder").chars().take(80).collect(),
+            waits: Mood::parse(&get(r, "waits")).filter(|mood| mood.waits()),
+            failed: r["failed"].as_i64(),
+            agents: r["agents"].as_u64().unwrap_or(0).min(999) as usize,
+            since: r["since"].as_i64(),
             answered: r["answered"].as_i64(),
         })
     };
@@ -176,7 +206,7 @@ fn read(v: &Value) -> Vec<Row> {
     rows.filter_map(row).collect()
 }
 /// Connects to a project. A closed one is told apart from a computer that is away.
-fn reach(p: &Profile, stop: Cancel) -> Result<(Arc<Pipe>, Value, Value), Miss> {
+pub(super) fn reach(p: &Profile, stop: Cancel) -> Result<(Arc<Pipe>, Value, Value), Miss> {
     let (pipe, hello) = Pipe::connect(p, stop).map_err(Miss::Way)?;
     if !items(&hello["projects"]).iter().any(|x| x["id"] == p.last) {
         return Err(Miss::Project(GONE.into()));
@@ -453,20 +483,13 @@ impl App {
         let Some(link) = link.filter(|l| !l.tells && tells(hello) || newer(l)) else {
             return Task::none();
         };
-        let runs = |t: &Tab| {
-            let far = t.ssh.as_ref().filter(|s| s.space == space);
-            // Sub-agents and commands that an answer has left running end with it as well.
-            let left = |s: &Target| s.beside != own::Beside::Nothing || t.works();
-            let asked = t.busy || t.approval.is_some();
-            far.is_some_and(|s| asked || s.starting || s.working || left(s))
-        };
-        if link.list.active > 0 || self.tabs.iter().any(runs) {
+        if self.space_runs(space) {
             return Task::none();
         }
         link.pipe.close();
         self.ssh_pulse()
     }
-    fn in_view(&self) -> Option<(u64, Page)> {
+    pub(super) fn in_view(&self) -> Option<(u64, Page)> {
         Some((self.current().id, self.page))
     }
     pub(super) fn chats_event(&mut self, event: Event) -> Task<Msg> {
@@ -505,15 +528,24 @@ impl App {
                 }
                 Task::none()
             }
-            Event::Open(want) => self.ssh_visit(want, None),
-            Event::Arrived(turn, _) | Event::Found(turn, ..) if turn != self.ssh.generation => {
+            Event::Open(want) => {
+                self.ssh.chats.words = None;
+                self.ssh_visit(want, None)
+            }
+            Event::Hit(want, words) => self.ssh_visit_at(want, words),
+            Event::Arrived(turn, _) | Event::Found(turn, ..) | Event::Sought(turn, ..)
+                if turn != self.ssh.generation =>
+            {
                 Task::none()
             }
-            Event::Arrived(..) | Event::Found(..) if self.ssh.chats.from != self.in_view() => {
+            Event::Arrived(..) | Event::Found(..) | Event::Sought(..)
+                if self.ssh.chats.from != self.in_view() =>
+            {
                 self.ssh.abort();
                 Task::none()
             }
             Event::Arrived(turn, there) => self.ssh_arrived(turn, there),
+            Event::Sought(_, space, told) => self.ssh_sought(&space, told),
             Event::Found(_, space, answer) => {
                 let want = self.ssh.chats.want.take();
                 let link = self.ssh.links.get_mut(&space);
@@ -545,20 +577,35 @@ impl App {
         if there.is_some() && self.ssh_row(&space, &want).is_some() {
             return self.ssh_land(&space, Some(want), ticket);
         }
-        let from = self.in_view();
-        let s = &mut self.ssh;
-        s.abort();
-        s.chats.want = Some(want.clone());
-        s.chats.result_ticket = ticket;
-        s.chats.from = from;
-        let turn = s.generation;
         if let Some(pipe) = there {
+            let turn = self.ssh_wants(Some(want.clone()), ticket);
             let ask = json!({"op":"list","project":want.project});
             return blocking(
                 move || pipe.exchange(ask).map(|(_, v)| v),
                 move |r| message(Ui::Chats(Event::Found(turn, space.clone(), r))),
             );
         }
+        self.ssh_reach(profile, Some(want), ticket)
+    }
+    /// What is to be opened when its project is there. Whatever was on its way is given up.
+    fn ssh_wants(&mut self, want: Option<Want>, ticket: Option<String>) -> u64 {
+        let from = self.in_view();
+        let s = &mut self.ssh;
+        s.abort();
+        s.chats.want = want;
+        s.chats.result_ticket = ticket;
+        s.chats.from = from;
+        s.generation
+    }
+    /// Connects to another project of the computer. What is in view stays until it is there.
+    pub(super) fn ssh_reach(
+        &mut self,
+        profile: Profile,
+        want: Option<Want>,
+        ticket: Option<String>,
+    ) -> Task<Msg> {
+        let turn = self.ssh_wants(want, ticket);
+        let s = &mut self.ssh;
         s.error.clear();
         s.flaw = None;
         s.edit = None;
@@ -581,6 +628,15 @@ impl App {
         let want = self.ssh.chats.want.take();
         let project = self.ssh.form.last.clone();
         match there {
+            // The chat in view stays: the other computer is only away for now.
+            Err(Miss::Way(e)) if transport::passes(&e) => {
+                let words = format!(
+                    "{} yanıt vermiyor. Birazdan yeniden dene.",
+                    self.ssh.form.name
+                );
+                self.ssh.abort();
+                self.toast(Toast::error(words))
+            }
             // What helps against it stands where a computer is connected to.
             Err(Miss::Way(e)) => {
                 let told = self.ssh_event(Ui::Tested(turn, Err(e)));
@@ -609,12 +665,17 @@ impl App {
         let same = |r: &&Value| r["provider"] == bin && r["session"] == want.session;
         rows.iter().find(same).map(|r| number(r, "key"))
     }
-    fn ssh_land(&mut self, space: &str, want: Option<Want>, ticket: Option<String>) -> Task<Msg> {
+    pub(super) fn ssh_land(
+        &mut self,
+        space: &str,
+        want: Option<Want>,
+        ticket: Option<String>,
+    ) -> Task<Msg> {
         let Some(want) = want.filter(|_| self.ssh.links.contains_key(space)) else {
             return Task::none();
         };
         let Some(key) = self.ssh_row(space, &want) else {
-            return self.toast(Toast::error(UNLISTED));
+            return self.ssh_seek(space, want, ticket);
         };
         // A chat is opened from another one of its project.
         let there = |t: &Tab| t.ssh.as_ref().is_some_and(|s| s.space == space);
@@ -625,6 +686,7 @@ impl App {
             self.active = self.tabs.iter().rposition(there).unwrap_or(self.active)
         }
         let open = self.ssh_open(key);
+        let open = Task::batch([open, self.ssh_words(space)]);
         let Some(ticket) = ticket.filter(|_| want.is(self.current(), space)) else {
             return open;
         };
@@ -948,6 +1010,8 @@ mod tests {
         });
         let told = json!({"projects":[{"id":"not","dir":"/notlar"}],"rows":rows.collect::<Vec<_>>(),"more":true});
         a.far_tells(json!({"features":["chats"]}), Some(told));
+        let own = a.current().ssh.as_ref().unwrap().space.clone();
+        a.whole.push(super::shelves::fold_key(&own, "not"));
         let mut w = Window::new();
         let drawn = |w: &mut Window, a: &App| -> Vec<String> {
             let texts = w.texts(a).into_iter();

@@ -6,7 +6,8 @@ use super::{
     list::{INSIDE, ROW, fold_row, rows, sum},
     order::Row,
     sheet::{HEAD, hollow},
-    view::{WIDE, edge, list_width},
+    view::{WIDE, edge},
+    width::list_width,
 };
 use crate::lang::text;
 use crate::{
@@ -230,7 +231,7 @@ impl App {
             container(list).padding(Padding::ZERO.bottom(6))
         });
         if wide {
-            let width = list_width(room);
+            let width = list_width(room, self.prefs.git_list);
             let left = column![bar, list];
             let side = self.git_side(repo, room - width - 1., c);
             return row![container(left).width(width), edge(c), ground(side, c)].into();

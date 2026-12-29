@@ -150,6 +150,7 @@ impl Entry {
     fn tab(self, id: u64) -> Option<(Tab, String)> {
         let mut chat = Chat::at(self.connection, self.dir, self.model).ok()?;
         chat.effort = self.effort;
+        chat.account = self.account;
         chat.id = self.id;
         let title = if self.title.is_empty() {
             TITLE.into()
@@ -158,6 +159,9 @@ impl Entry {
         };
         let mut tab = Tab::new(id, chat, title);
         tab.agent_limit = self.agent_limit;
+        // One with a name finds its size under that.
+        let unsent = tab.chat.id.is_none();
+        tab.size = crate::size::State::of(self.context_size.filter(|_| unsent));
         tab.named = self.named && tab.chat.id.is_none();
         tab.place = self.place;
         let told = give(&mut tab, self.words);
@@ -274,6 +278,7 @@ impl App {
                 continue;
             };
             tab.chat.thinking = self.prefs.detail;
+            self.begin_mode(&mut tab);
             let mark = Mark {
                 print,
                 at,
@@ -515,6 +520,9 @@ impl App {
         let t = &mut self.tabs[self.active];
         if t.chat.connection == e.connection && t.agent_limit.is_none() {
             t.agent_limit = e.agent_limit.take();
+        }
+        if t.chat.connection == e.connection && t.chat.id.is_none() && t.size.picked().is_none() {
+            t.size = crate::size::State::of(e.context_size.take());
         }
         if e.words.is_empty() && !e.words.short {
             return Task::none();

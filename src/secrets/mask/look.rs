@@ -18,7 +18,7 @@ pub(super) fn fold(text: &str) -> String {
 pub(super) fn names_a_secret(text: &str) -> bool {
     const STEMS: [&str; 19] = [
         "pass",
-        "pwd",
+        "pw",
         "secret",
         "token",
         "key",

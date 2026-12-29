@@ -6,6 +6,9 @@ use super::{Path, Result, together};
 use crate::model::{safe, title};
 use std::collections::{HashMap, HashSet};
 
+mod search;
+pub use search::{Found, Query, search};
+
 /// As many are read at once at most.
 const MOST: u32 = 200;
 /// And as many when the ones of a chat are looked for among them.
@@ -241,21 +244,24 @@ fn entries(
     run::records(git, &mut |field| {
         row.push(String::from_utf8_lossy(field).into_owned());
         if row.len() == FIELDS {
-            // Every row but the first starts with the line break that ends the one before.
-            let id = row[0].trim_ascii_start().to_owned();
-            let entry = Entry {
-                unsent: unsent.contains(&id),
-                merge: row[1].contains(' '),
-                at: row[2].parse().unwrap_or_default(),
-                author: title(&row[3]),
-                subject: title(&row[4]),
-                id,
-            };
-            each(entry, row[5].parse().unwrap_or_default());
+            each(self::row(&row, unsent), row[5].parse().unwrap_or_default());
             row.clear();
         }
         true
     })
+}
+/// A commit from the fields of `FORMAT`.
+fn row(fields: &[String], unsent: &HashSet<String>) -> Entry {
+    // Every row but the first starts with the line break that ends the one before.
+    let id = fields[0].trim_ascii_start().to_owned();
+    Entry {
+        unsent: unsent.contains(&id),
+        merge: fields[1].contains(' '),
+        at: fields[2].parse().unwrap_or_default(),
+        author: title(&fields[3]),
+        subject: title(&fields[4]),
+        id,
+    }
 }
 
 /// `id` is one from `log`.
@@ -307,7 +313,7 @@ const PATCH: [&str; 7] = [
     "--dst-prefix=b/",
 ];
 /// Anything else than an id could be read as an option or as a range.
-fn known(id: &str) -> Result<()> {
+pub(super) fn known(id: &str) -> Result<()> {
     if !(7..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Commit bulunamadı. Listeyi yenile.".into());
     }

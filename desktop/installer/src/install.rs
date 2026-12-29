@@ -411,6 +411,16 @@ impl EnvInfo {
             })
     }
 
+    /// What an update that Huddlemux itself has started renews: all that is installed. None
+    /// when there is nothing, or something newer: then the user looks at the page and decides.
+    pub fn renewal(&self) -> Option<Mode> {
+        let mode = match (self.has_gui, self.has_cli) {
+            (true, true) => Mode::Both,
+            (true, false) => Mode::Gui,
+            _ => return None,
+        };
+        (self.action(mode) != DOWNGRADE).then_some(mode)
+    }
     pub fn action(&self, mode: Mode) -> &'static str {
         let parts = self.components(mode);
         if mode == Mode::Remove {
@@ -451,6 +461,11 @@ fn component_action(
     } else {
         "Güncelle"
     }
+}
+
+/// Whether the menu of a folder offers the installed program. An update leaves it as it is.
+pub fn in_menu() -> bool {
+    root().is_ok_and(|root| menu::offers(&RegKey::predef(HKEY_CURRENT_USER), &gui(&root)))
 }
 
 /// Probe the current Windows installation environment (called asynchronously on startup).
@@ -1339,6 +1354,28 @@ mod tests {
         assert!(env.plan(Mode::Gui)[0].contains(DOWNGRADE));
         assert!(env.plan(Mode::Gui)[1].contains("Değişmez"));
         assert_eq!(env.action(Mode::Cli), "Kur");
+    }
+
+    #[test]
+    fn an_update_renews_what_is_there_and_never_goes_back() {
+        let env = |gui: Option<&str>, cli: Option<&str>| EnvInfo {
+            has_gui: gui.is_some(),
+            has_cli: cli.is_some(),
+            gui_version: gui.map(Into::into),
+            cli_version: cli.map(Into::into),
+            ..Default::default()
+        };
+        let old = Some("0.1.0");
+        assert_eq!(env(old, old).renewal(), Some(Mode::Both));
+        assert_eq!(env(old, None).renewal(), Some(Mode::Gui));
+        for other in [
+            env(None, None),
+            env(None, old),
+            env(Some("999.0.0"), None),
+            env(old, Some("999.0.0")),
+        ] {
+            assert_eq!(other.renewal(), None);
+        }
     }
 
     #[test]

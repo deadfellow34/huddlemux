@@ -20,7 +20,7 @@ exit 0
 "#;
 
 /// A branch with a commit that GitHub has.
-fn branch() -> Project {
+pub(super) fn branch() -> Project {
     let p = Project::new();
     p.git(&["remote", "add", "origin", "git@github.com:ali/proje.git"]);
     p.git(&["update-ref", "refs/remotes/origin/main", "main"]);
@@ -41,14 +41,14 @@ fn branch() -> Project {
     fs::set_permissions(p.base.join("gh/gh"), mode).unwrap();
     p
 }
-fn page(p: &Project) -> App {
+pub(super) fn page(p: &Project) -> App {
     let mut a = p.app();
     let gh = p.base.join("gh/gh");
     a.forge.find = Arc::new(move |_| Some(Gh::at(gh.clone())));
     open(&mut a);
     a
 }
-fn read(p: &Project, name: &str) -> String {
+pub(super) fn read(p: &Project, name: &str) -> String {
     fs::read_to_string(p.base.join("gh").join(name)).unwrap_or_default()
 }
 
@@ -73,7 +73,7 @@ fn a_pull_request_is_opened_from_a_card_that_shows_everything() {
     let calls = read(&p, "calls");
     let want = "pr|create|--repo=github.com/ali/proje|--title=Başlık|--body-file=-|--base=main|--head=iş|--draft|";
     assert!(calls.contains(want), "{calls}");
-    for words in ["#7 İşi yap", "Taslak", "1 denetim başarısız", "CI / biçim"] {
+    for words in ["#7 İşi yap", "Taslak", "1 kontrol başarısız", "CI / biçim"] {
         assert!(sees(&a, words), "{words}");
     }
 }
@@ -89,7 +89,7 @@ fn a_failed_check_goes_into_the_message() {
     assert!(!a.git_asks());
     click(&mut a, "Mesaja ekle");
     let words = a.current().draft.text();
-    assert!(words.contains("“CI / test” denetimi başarısız"), "{words}");
+    assert!(words.contains("“CI / test” kontrolü başarısız"), "{words}");
     assert!(words.contains("hata burada") && a.page == Page::Chat);
     // It belongs to this branch, and is read anew only on request.
     let calls = read(&p, "calls");
@@ -157,7 +157,7 @@ fn the_assistant_writes_the_text_and_the_own_words_come_back() {
         })
     });
     send(&mut a, Ask::Look(true));
-    click(&mut a, "Metni yaz");
+    click(&mut a, "Codex yazsın");
     assert_eq!(repo(&a).hub.typed_title(), "Yazılan başlık");
     assert!(sees(&a, "1 dosya gösterilmedi.") && !read(&p, "calls").contains("create"));
     click(&mut a, "Önceki metne dön");

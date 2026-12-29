@@ -29,7 +29,7 @@ pub use discard::{Discard, Fate, Thrown};
 pub use halt::{Finish, GiveUp};
 pub use join::{Land, Merge, Source};
 pub use stash::{Aside, PutAside};
-pub use sync::{BEHIND, Fetch, Pull, Push, pull_request_page, tags};
+pub use sync::{BEHIND, Fetch, Pull, Push, pull_request_page, tags, told_away};
 pub(super) use sync::{count, subjects};
 
 /// Commit and push run the hooks of the project, and those run tests.

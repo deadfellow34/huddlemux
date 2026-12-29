@@ -4,7 +4,9 @@ use super::{
     Kind, Piece,
     deed::{Told, sentence},
     first_block, fold,
+    sent::READ,
     step::{LANE, ROOM, pressed},
+    thought,
 };
 use crate::lang::text;
 use crate::{
@@ -42,10 +44,11 @@ pub const PART: f32 = 13.;
 /// Height of the line over a turn.
 const LINE: f32 = 28.;
 
-/// The line over a turn. `open` is None when nothing is behind it.
+/// The line over a turn. `open` is None when nothing is behind it. `lit`: a light goes over
+/// the words of one that is live.
 fn headline<'a>(
     connection: Connection,
-    live: bool,
+    (live, lit): (bool, bool),
     words: String,
     open: Option<(bool, Msg)>,
     room: f32,
@@ -58,6 +61,7 @@ fn headline<'a>(
         crate::kit::mark_in(provider, 16., c.muted)
     };
     let sentence = container(fit(words).size(13.5).color(c.muted)).max_width(room - 48.);
+    let sentence = crate::motion::gleam(sentence, live && lit, c.bg);
     let mut words = row![container(sign).center_x(LANE), sentence]
         .spacing(ROOM)
         .align_y(Center)
@@ -133,7 +137,7 @@ impl App {
                 let steps = p.steps || a.connection.provider() != Provider::Claude;
                 shown && steps && !piece.text.trim().is_empty()
             }
-            Kind::Thought => shown && !piece.text.trim().is_empty(),
+            Kind::Thought => shown && p.reading.thoughts && !piece.text.trim().is_empty(),
             Kind::Plan => shown && !a.plan.is_empty(),
             Kind::Agents => !a.agents.is_empty() && (p.subagents || a.roster_open),
         }
@@ -190,10 +194,11 @@ impl App {
             a.expanded = Some(true)
         }
         let d = &mut self.tab().docs[i];
-        let plan = d
-            .pieces
-            .get(piece)
-            .is_some_and(|p| p.kind == Kind::Proposal);
+        let kind = d.pieces.get_mut(piece).map(|p| {
+            p.open |= p.kind == Kind::Thought;
+            p.kind
+        });
+        let plan = kind == Some(Kind::Proposal);
         if let Some(a) = d.attempt.as_mut().filter(|_| plan) {
             a.spread = Some(true)
         }
@@ -206,7 +211,14 @@ impl App {
                 let words = format!("{count} ara mesaj");
                 let conn = self.current().chat.connection;
                 let open = Some((open, Msg::Unfold(i)));
-                page = page.push(headline(conn, false, words, open, self.chat_width(), c))
+                page = page.push(headline(
+                    conn,
+                    (false, false),
+                    words,
+                    open,
+                    self.chat_width(),
+                    c,
+                ))
             }
             return self.texts(page, i, d, c);
         };
@@ -232,7 +244,7 @@ impl App {
             // The mark is lit while the assistant works.
             page = page.push(headline(
                 a.connection,
-                live && !waits,
+                (live && !waits, self.lit()),
                 words,
                 open,
                 self.chat_width(),
@@ -244,7 +256,7 @@ impl App {
             let words = format!("{} yanıt yazmadan bitirdi", short_name(a.connection));
             page = page.push(headline(
                 a.connection,
-                false,
+                (false, false),
                 words,
                 None,
                 self.chat_width(),
@@ -264,28 +276,8 @@ impl App {
         if live {
             page = page.push(self.repetition(a, c));
         }
-        if live
-            && self.current().response == Some(i)
-            && let Some(direction) = self.current().followups.direction.as_deref()
-        {
-            let preview: String = direction
-                .split_whitespace()
-                .take(12)
-                .map(|word| word.chars().take(80).collect::<String>())
-                .collect::<Vec<_>>()
-                .join(" ");
-            page = page.push(
-                row![
-                    glyph("push", c.gold, 14.),
-                    small("Kabul bekleniyor", c.gold),
-                    crate::fit::raw(preview)
-                        .size(13.)
-                        .color(c.muted)
-                        .width(Fill),
-                ]
-                .spacing(6)
-                .align_y(Center),
-            );
+        if live && self.current().response == Some(i) {
+            page = page.push(self.on_its_way(c));
         }
         if open && folds && p.detail >= Detail::High {
             let model = if a.model.is_empty() {
@@ -318,21 +310,11 @@ impl App {
             return page.push(self.source(i, body));
         }
         let t = self.current();
-        let aside = t.aside(i);
         page = page.push(t.concludes(i).then(|| line(c)));
         for n in 0..d.pieces.len() {
-            page = page.push(match aside {
-                true => self.remark(i, d, n, c),
-                false => self.prose(i, d, n, c),
-            })
+            page = page.push(self.prose(i, d, n, c))
         }
         page
-    }
-    /// Words said along the way, once the answer they led to is there. They stay as
-    /// large, so nothing moves when a turn ends.
-    fn remark<'a>(&'a self, i: usize, d: &'a Doc, n: usize, c: Ink) -> El<'a> {
-        let words = self.prose(i, d, n, c.quiet());
-        container(words).width(Fill).style(quieter(c)).into()
     }
     fn source<'a>(&'a self, i: usize, body: &'a text_editor::Content) -> El<'a> {
         text_editor(body)
@@ -364,38 +346,28 @@ impl App {
     }
     fn piece<'a>(&'a self, i: usize, d: &'a Doc, n: usize, a: &'a Attempt, c: Ink) -> El<'a> {
         let piece = &d.pieces[n];
-        // Only the end of the turn tells which words were the answer.
-        let note = a.end.is_some() && Some(n) != d.final_part();
         match piece.kind {
             Kind::Answer => match &d.selection {
                 Some(body) => self.source(i, body),
-                None if note => self.remark(i, d, n, c),
                 None => self.prose(i, d, n, c),
             },
             // It is a word of Huddlemux, and is in its language.
             Kind::Remark if needed(&piece.text) => small(piece.text.as_str(), c.muted),
-            Kind::Remark if a.connection.provider() == Provider::Claude => self.aside(i, d, n, c),
-            Kind::Remark if note => self.remark(i, d, n, c),
+            // What was said along the way is read like the answer, a line stands above that.
             Kind::Remark => self.prose(i, d, n, c),
-            Kind::Thought => self.aside(i, d, n, c),
+            Kind::Thought if d.thinks(a, n) => self.aside(i, d, n, c),
+            Kind::Thought => thought::line(d.key, n, piece, self.aside(i, d, n, c), c),
             Kind::Word => {
                 let tone = c.provider(a.connection.provider());
                 let marks = self.sought(i, n).map(|s| s.marks(&piece.text));
                 let marks = marks.unwrap_or_default();
                 let words = tint::words(&piece.text, self.prefs.font as f32, tone, &marks, c);
                 let images = crate::pictures::line(&piece.pictures, c);
-                container(bubble(
-                    column![
-                        small("Canlı talimat · sağlayıcı kabul etti", c.muted),
-                        images,
-                        words
-                    ]
-                    .spacing(5),
-                    self.chat_width(),
-                    c,
-                ))
-                .align_right(Fill)
-                .into()
+                let id = crate::steady::piece(self.current().place(i), n);
+                let told = crate::lang::say(READ).into_owned();
+                container(self.own_word(images, words, told, c))
+                    .id(id)
+                    .into()
             }
             Kind::Reply => {
                 let marks = self.sought(i, n).map(|s| s.marks(&piece.text));

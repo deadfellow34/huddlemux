@@ -48,7 +48,7 @@ pub(super) fn write(m: &Material) -> (String, String) {
 }
 /// A word that the material does not have, so that nothing in it can end the material. The
 /// first one that is free from `n` on.
-fn mark(data: &str, mut n: u64) -> String {
+pub(super) fn mark(data: &str, mut n: u64) -> String {
     loop {
         let mark = format!("HUDDLEMUX-{n:016x}");
         if !data.contains(&mark) {

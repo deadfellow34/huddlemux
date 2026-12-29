@@ -143,7 +143,7 @@ fn a_full_context_offers_to_make_room_and_keeps_the_draft() {
     a.tab().add_doc(Doc::new(true, "Merhaba".into()));
     a.tab().state.context = Some(164_000);
     a.tab().state.capacity = Some(200_000);
-    assert!(sees(&a, "%82 dolu") && !sees(&a, "Sohbeti özetle"));
+    assert!(sees(&a, "%18 kaldı") && !sees(&a, "Sohbeti özetle"));
     a.tab().commands = vec![CommandInfo {
         name: "compact".into(),
         ..Default::default()
@@ -259,7 +259,7 @@ fn draft_impact_uses_only_unsent_text_and_the_active_context() {
     a.tab().state.context = Some(200);
     a.tab().draft = Content::with_text(&"x".repeat(300));
     let (title, _) = a.draft_impact().unwrap();
-    assert!(title.contains("75–150") && title.contains("%30"), "{title}");
+    assert!(title.contains("75–150") && title.contains("%70"), "{title}");
     a.tab().along = crate::along::sample("Yerel açıklama");
     let (_, hint) = a.draft_impact().unwrap();
     assert!(hint.contains("a.rs"));

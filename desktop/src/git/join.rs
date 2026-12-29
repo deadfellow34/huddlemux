@@ -43,10 +43,11 @@ fn next(whole: &Whole) -> (String, String, Call) {
 }
 
 impl App {
-    /// The foot of the list. On another computer it only tells how things are.
+    /// The foot of the list. A computer that cannot do it only tells how things are.
     pub(super) fn join_box<'a>(&self, repo: &Repo, c: Ink) -> Option<El<'a>> {
         let whole = repo.whole().filter(|_| !repo.halted())?;
-        if repo.far && whole.behind == 0 {
+        let able = !repo.far || self.far_locked().is_none();
+        if !able && whole.behind == 0 {
             return None;
         }
         let (words, title, call) = next(whole);
@@ -56,7 +57,7 @@ impl App {
             .color(c.muted)
             .width(Fill);
         let free = repo.run.is_none();
-        let button = (!repo.far).then(|| {
+        let button = able.then(|| {
             let msg = free.then(|| Msg::from(call));
             press_wide(title, Look::Primary, msg)
         });
@@ -69,29 +70,22 @@ impl App {
     }
     /// Nobody works in the folder whose files would change.
     pub(super) fn free(&self, plan: Plan) -> Result<Plan, String> {
-        match &plan {
-            Plan::Land(land) if land.home.as_ref().is_some_and(|dir| self.at_work(dir)) => {
-                Err(THERE.into())
-            }
-            _ => Ok(plan),
+        let home = plan.lands().and_then(|(_, home)| home);
+        match home.is_some_and(|dir| self.at_work(&dir)) {
+            true => Err(THERE.into()),
+            false => Ok(plan),
         }
     }
     /// The user said yes. An answer may have begun since the question came.
     pub(super) fn agreed_to(&mut self, dir: PathBuf, plan: Plan) -> Task<Msg> {
         let what = plan.what();
-        let plan = match plan {
-            Plan::Take(_) | Plan::Throw(_) | Plan::Aside(_) if self.at_work(&dir) => {
-                Err(BUSY.into())
-            }
-            plan => self.free(plan),
+        let plan = match plan.moves() && self.busy_at(&dir) {
+            true => Err(BUSY.into()),
+            false => self.free(plan),
         };
         match plan {
             Ok(plan) => self.set_off(dir, Errand::Plan(plan), false),
-            Err(why) => {
-                let repo = self.repos.entry(dir).or_default();
-                repo.say(what, Err(why.into()));
-                Task::none()
-            }
+            Err(why) => self.refuse(&dir, what, why),
         }
     }
     /// The main branch has the commits now. Its folder looks different, and the

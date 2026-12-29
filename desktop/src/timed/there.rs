@@ -1,6 +1,10 @@
 //! Timed messages that the computer of an SSH project sends by itself, so that no window has
 //! to be connected to it then.
-use super::{Act, Form, Window, days, past::word};
+use super::{
+    Act, Form, Window,
+    past::word,
+    when::{self, How},
+};
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
@@ -45,7 +49,7 @@ impl From<To> for Msg {
 fn put(order: &Order) -> Value {
     json!({
         "id":order.id,"provider":order.provider,"text":order.text,"edits":order.edits,
-        "at":order.at,"days":order.days,"on":order.on
+        "at":order.at,"days":order.days,"once":order.once,"on":order.on
     })
 }
 
@@ -130,6 +134,7 @@ impl App {
                     connection: conn.unwrap_or(huddlemux_core::connection::Connection::Codex),
                     text: Content::with_text(&order.text),
                     at: format!("{:02}:{:02}", order.at / 60, order.at % 60),
+                    how: How::of(order.days, order.once),
                     days: order.days,
                     there: true,
                     edits: order.edits,
@@ -150,10 +155,8 @@ impl App {
         let rows = self.there_orders().map(|o| {
             let who = crate::ssh::provider(&o.provider).map_or("", short_name);
             let about = format!(
-                "{} {:02}:{:02} · {who} · uzakta kendisi çalışır{}",
-                days(o.days),
-                o.at / 60,
-                o.at % 60,
+                "{} · {who} · uzakta kendisi çalışır{}",
+                when::there(o),
                 match crate::ssh::provider(&o.provider) {
                     _ if o.edits => "",
                     // Nothing tells what such an agent does without asking.

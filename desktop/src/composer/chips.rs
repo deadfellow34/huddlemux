@@ -38,8 +38,8 @@ const BADGE: f32 = 42.;
 const PLUS: f32 = 3. * 34. + 2. * BETWEEN;
 const ANSWERS: f32 = 70.;
 const RING: f32 = 17.;
-/// Behind the number of the ring: it counts what is used, the quota what is left.
-const FULL: &str = " dolu";
+/// Behind the number of the ring: it counts what is left, as the quota does.
+const LEFT: &str = " kaldı";
 
 /// Which words the line has room for. A chip without its words keeps its sign.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,6 +52,8 @@ pub(super) struct Words {
     pub full: bool,
     /// The arrows of all chips that open a menu.
     pub arrows: bool,
+    /// The button that puts the message into clear words.
+    pub tidy: bool,
 }
 /// Shares out what is free. The needs stand in the order of `Words`; the first one is
 /// served first.
@@ -71,6 +73,7 @@ fn share(mut free: f32, needs: [f32; 5]) -> Words {
         plan,
         full,
         arrows,
+        tidy: false,
     }
 }
 fn wide(words: &str) -> f32 {
@@ -172,6 +175,7 @@ impl App {
             bar = bar.push(chip)
         }
         bar.push(space().width(Fill))
+            .push(self.tidy_chip(words.tidy, c))
             .push(self.context_ring(words, c))
             .push(self.answers(c))
             .into()
@@ -187,6 +191,12 @@ impl App {
             None => short_name(t.chat.connection).into(),
         }
     }
+    /// Whose account answers, where there is more than one and room to say it.
+    fn whose(&self) -> Option<String> {
+        let most = if self.chat_width() < NARROW { 0 } else { 14 };
+        let name = self.account_name(self.current()).filter(|_| most > 0);
+        name.map(|name| crate::view::cut(name, most))
+    }
     /// The gauges stand in the line, or come with the first answer.
     fn gauges(&self) -> bool {
         self.current().show_hud && self.prefs.gauges != 2
@@ -197,9 +207,10 @@ impl App {
         let width = self.chat_width();
         let bare = 2. * SIDE + SIGN + BETWEEN;
         let api = t.chat.connection.api();
-        let who = bare + APART + wide(&self.who()) + if api { BADGE } else { 0. };
+        let account = self.whose().map_or(0., |name| APART + wide(&name));
+        let who = bare + APART + wide(&self.who()) + account + if api { BADGE } else { 0. };
         let (mut taken, mut arrows) = (who, 1.);
-        let mut needs = [0.; 5];
+        let (mut needs, mut kept) = ([0.; 5], false);
         let agents = !self.prefs.simple && self.can_limit_agents();
         if agents {
             taken += bare;
@@ -218,16 +229,20 @@ impl App {
         if let Some((_, name)) = self.mode_shown() {
             let plan = t.plans() && (!self.prefs.simple || t.rights.plan);
             taken += if plan { 2. * bare } else { bare };
+            // Whoever plans has to see it, so the others give up their words first.
+            kept = plan && (t.rights.plan || width >= NARROW);
+            let word = if plan { APART + wide(modes::PLAN) } else { 0. };
+            taken += if kept { word } else { 0. };
             arrows += 1.;
             needs[0] = APART + wide(&crate::view::cut(name, modes::NAMED));
-            needs[2] = if plan { APART + wide("Plan") } else { 0. }
+            needs[2] = if kept { 0. } else { word }
         }
         if self.gauges() && !t.docs.is_empty() && t.state.context_snapshot().percent().is_some() {
             taken += 2. * SIDE + RING + BETWEEN;
             if width >= NARROW && self.show_context_percent() {
                 let number = |words: &str| measure(words, 12., crate::theme::face());
                 taken += APART + number("%88");
-                needs[3] = number(FULL)
+                needs[3] = number(LEFT)
             }
         }
         needs[4] = arrows * (APART + ARROW);
@@ -244,7 +259,19 @@ impl App {
         } else {
             0.
         };
-        let free = width - rest - taken - live - force;
+        let mut free = width - rest - taken - live - force;
+        // It keeps its room, or the others would lose their words while somebody writes. Only
+        // a very short line gives it none before it is there.
+        let own = self.prefs.reading.tidy;
+        let left = free - needs[0] - needs[1];
+        if own && (left >= bare || self.tidies()) {
+            free -= bare
+        }
+        let name = APART + wide(super::tidy::NAME);
+        let named = own && left >= bare + name;
+        if named {
+            free -= name
+        }
         let label = if agents {
             APART + wide(&self.limit_label())
         } else {
@@ -262,7 +289,9 @@ impl App {
             0.
         };
         let mut words = share(free - used, needs);
+        words.tidy = named;
         words.agents = show;
+        words.plan |= kept;
         words.agent_count = count.filter(|_| room >= short);
         words
     }
@@ -276,9 +305,12 @@ impl App {
             "\nÇalışan yanıt değişmez, sonraki mesajda geçerli olur."
         };
         let hint = |what: String| format!("{what}{later}");
+        let account = self.account_name(t);
+        let account = account.map_or_else(String::new, |whose| format!("\n{whose} hesabı"));
         let model = row![
             mark(conn.provider(), SIGN, c),
             label(self.who(), c.fg),
+            self.whose().map(|name| label(name, c.muted)),
             conn.api().then(|| badge("API", c.gold)),
             arrow(words, c)
         ];
@@ -288,8 +320,8 @@ impl App {
             Msg::Menu(Menu::Model),
             open(Menu::Model) || open(Menu::Providers),
             hint(Do::Model.hint(&match t.model_id() {
-                Some(id) => format!("Asistan ve model: {}, {id}", conn.label()),
-                None => format!("Asistan ve model: {}", conn.label()),
+                Some(id) => format!("Asistan ve model: {}, {id}{account}", conn.label()),
+                None => format!("Asistan ve model: {}{account}", conn.label()),
             })),
         )];
         if let Some(level) = self.chip_effort() {
@@ -410,7 +442,7 @@ impl App {
                 .percent()
                 .is_some_and(|used| used >= 80.)
     }
-    /// How full the context window is. It belongs to the chat, so it has no colour of
+    /// How much room the context window has left. It belongs to the chat, so it has no colour of
     /// an assistant.
     fn context_ring(&self, words: Words, c: Ink) -> Option<El<'_>> {
         let t = self.current();
@@ -419,20 +451,21 @@ impl App {
         }
         let context = t.state.context_snapshot();
         let used = context.percent()?;
+        let left = (100. - used).clamp(0., 100.);
         let tone = foot::tone(used, c);
         let ink = if tone == c.muted { c.fg } else { tone };
         let number = (self.chat_width() >= NARROW && self.show_context_percent()).then(|| {
-            let full = if words.full { FULL } else { "" };
-            small(format!("%{used:.0}{full}"), tone)
+            let after = if words.full { LEFT } else { "" };
+            small(format!("%{left:.0}{after}"), tone)
         });
-        let body = row![ring(used as f32 / 100., ink, c.edge, RING), number];
+        let body = row![ring(left as f32 / 100., ink, c.edge, RING), number];
         Some(chip(
             body,
             crate::suite::Act::Open(crate::suite::DialogKind::Context).into(),
             false,
             format!(
                 "{} · {}",
-                crate::lang::pick("Bağlam seç", "Choose context"),
+                crate::lang::pick("Bağlam boyutu", "Context size"),
                 context.label(false)
             ),
         ))
@@ -452,16 +485,17 @@ impl App {
             .boxed()
             .or_else(|| self.asked().filter(|_| t.draft.is_empty()));
         if let (Some((key, _)), false) = (asked, command) {
-            let last = t.pending.first().is_none_or(|r| t.reply.last(&r.ask));
+            let last = t.front().is_none_or(|r| t.reply.last(&r.ask));
             let keys = self.prefs.send_keys();
             let (sign, hint) = if last {
                 ("up", format!("Soruyu yanıtla ({keys})"))
             } else {
                 ("next", format!("Sonraki soru ({keys})"))
             };
-            // The card has its own button for what was chosen there.
-            let go = self.settled() && !t.draft.is_empty();
-            let go = go.then_some(Msg::Permit(key, Act::Go));
+            // What stands in the box counts before what was chosen above it.
+            let boxed = !t.draft.is_empty();
+            let go = boxed.then_some(Msg::Send);
+            let go = go.or_else(|| self.settled().then_some(Msg::Permit(key, Act::Go)));
             return self.ending(sign, hint, go, c);
         }
         let (sign, hint) = match command {
@@ -496,7 +530,7 @@ impl App {
             let action = Msg::Queue(crate::follow::Action::SteerHere(t.id, t.turn));
             tip(
                 round("push", false, Some(action), c),
-                format!("Çalışan yanıta ilet ({keys})"),
+                format!("Yanıta ilet ({keys})"),
                 tooltip::Position::Top,
             )
         });

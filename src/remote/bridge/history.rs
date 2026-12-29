@@ -1,8 +1,7 @@
 //! Per-project time machine controls. Only the authenticated bridge chooses the root.
 use crate::{
-    git::snapshot::{Snapshot, Store, history},
+    git::snapshot::history,
     json::{Value, quote},
-    system,
 };
 use std::path::Path;
 
@@ -170,23 +169,4 @@ pub fn handle(dir: &Path, v: &Value<'_>, remote: bool) -> Result<String, String>
         quote(&output),
         rows
     ))
-}
-
-pub(super) fn before(dir: &Path) -> Option<(Store, Snapshot)> {
-    if !history::enabled(dir).ok()? {
-        return None;
-    }
-    let store = Store::open(&system::own().ok()?.join("turns")).ok()?;
-    let before = store.take(dir).ok()??;
-    Some((store, before))
-}
-
-pub(super) fn finish(dir: &Path, (store, before): (Store, Snapshot)) -> Result<(), String> {
-    if let Some(after) = store.take(dir)? {
-        let files = store.changes(&before, &after)?;
-        if !files.is_empty() {
-            store.archive_turn(dir, &before, &after, files.len())?
-        }
-    }
-    Ok(())
 }

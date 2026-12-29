@@ -1,6 +1,6 @@
-//! A terminal in the folder of the project, with the command that goes on with a chat there,
-//! with a line of the user, or to sign in to a program. For a chat over SSH it stands on the
-//! other computer. Only Windows has it, elsewhere the commands are copied.
+//! A window of the terminal program of Windows in the folder of the project, also with the
+//! command that goes on with a chat there. For a chat over SSH it stands on the other
+//! computer. The terminal inside of the window is in `console.rs`; signing in runs there.
 use crate::{
     app::{App, Msg, blocking},
     kit::{Look, press, tip},
@@ -9,6 +9,7 @@ use crate::{
     view::El,
 };
 use huddlemux_core::{
+    accounts::{self, Account, Shelf},
     connection::Connection,
     discovery::{self, Entry},
     model::Provider,
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 mod tests;
 mod typed;
 
-pub const HERE: &str = "Terminalde aç";
+pub const HERE: &str = "Ayrı terminal penceresinde aç";
 pub const RESUME: &str = "Sohbeti terminalde sürdür";
 /// Longer names than this are not ours.
 const WORD: usize = 260;
@@ -38,14 +39,9 @@ impl From<Act> for Msg {
         Self::Terminal(act)
     }
 }
-/// What runs in it.
+/// What runs in it: a command of ours, and whose program it is.
 #[derive(Debug, PartialEq)]
-enum Run {
-    /// A command of ours, and whose program it is.
-    Ours(String, Provider),
-    /// A line of the user, which a shell reads as it stands.
-    Typed(String),
-}
+struct Run(String, Provider);
 /// Where it opens.
 #[derive(Debug, PartialEq)]
 enum Seat {
@@ -66,17 +62,6 @@ struct Way {
     args: Vec<std::ffi::OsString>,
     /// It is a program of the console and needs a window of its own.
     console: bool,
-}
-/// The shell with a line of the user in it. None where `usual_ways` does it.
-#[cfg(any(windows, test))]
-fn typed_args(id: &str, line: &str) -> Option<Vec<std::ffi::OsString>> {
-    let own = |words: &[&str]| words.iter().map(Into::into).collect();
-    Some(match id {
-        "pwsh" | "powershell" => typed::power(line).map(Into::into).into(),
-        "bash" => own(&["--login", "-i", "-c", &typed::bash(line)]),
-        "wsl" => own(&["-e", "sh", "-c", &typed::linux(line)]),
-        _ => return None,
-    })
 }
 /// What the shell that the user chose is given. None where it cannot take the line: a
 /// program of Windows is not found by a Linux.
@@ -141,20 +126,6 @@ fn both(alias: Option<PathBuf>, dir: &Path, bin: &Path, args: Vec<std::ffi::OsSt
     };
     tab.into_iter().chain([console]).collect()
 }
-/// The same for a line of the user. The shell that reads it is the one of "Komut satırı".
-#[cfg(any(windows, test))]
-fn typed_ways(
-    alias: Option<PathBuf>,
-    system: &Path,
-    dir: &Path,
-    line: &str,
-    (id, bin): (&str, &Path),
-) -> Vec<Way> {
-    match typed_args(id, line) {
-        Some(args) => both(alias, dir, bin, args),
-        None => usual_ways(alias, system, dir, Some(line)),
-    }
-}
 /// Windows Terminal takes a ";" for the end of an order, also inside of a name.
 #[cfg(any(windows, test))]
 fn escaped(word: &str) -> std::ffi::OsString {
@@ -164,16 +135,15 @@ fn escaped(word: &str) -> std::ffi::OsString {
 fn usual_ways(alias: Option<PathBuf>, system: &Path, dir: &Path, line: Option<&str>) -> Vec<Way> {
     let shell = system.join("cmd.exe");
     // A program of the same name in the project must not run instead.
-    let line = line.map(|line| format!("set NoDefaultCurrentDirectoryInExePath=1&{line}"));
+    let line = line.map(|line| format!("{ONLY_KNOWN}{line}"));
     let run = line.map(|line| ["/k".into(), line.into()]);
     let mut all = Vec::new();
     if let Some(bin) = alias {
         let mut args = vec!["-d".into(), escaped(&dir.to_string_lossy())];
         if let Some(run) = &run {
-            let words = run.iter().map(|word: &std::ffi::OsString| {
-                // What the user has typed may hold one.
-                escaped(&word.to_string_lossy())
-            });
+            let words = run
+                .iter()
+                .map(|word: &std::ffi::OsString| escaped(&word.to_string_lossy()));
             args.push(shell.clone().into());
             args.extend(words)
         }
@@ -218,10 +188,29 @@ fn spelled(line: &str, program: Option<&Path>) -> Option<String> {
         .then(|| words.join(" "))
 }
 /// Without the `\\?\` that some logs put in front of a folder: no shell starts there.
-fn usual(dir: PathBuf) -> PathBuf {
+pub(crate) fn usual(dir: PathBuf) -> PathBuf {
     let rest = dir.to_str().and_then(|dir| dir.strip_prefix(r"\\?\"));
     let rest = rest.filter(|rest| !rest.starts_with("UNC"));
     rest.map(PathBuf::from).unwrap_or(dir)
+}
+/// The command as a shell can take it. Looks for the program, so it runs on a worker.
+fn ours(Run(line, provider): Run, dir: &Path) -> Result<String, String> {
+    let found = discovery::resolve(provider, dir).ok();
+    let own = found.filter(|spec| spec.entry == Entry::Native);
+    let line = spelled(&line, own.as_ref().map(|spec| spec.exe.as_path()));
+    line.ok_or("Bu komut terminalde açılamıyor. Kopyalayıp kendin çalıştır.".into())
+}
+/// In front of a line for cmd: it would look for a program in the folder of the project first.
+const ONLY_KNOWN: &str = "set NoDefaultCurrentDirectoryInExePath=1&";
+/// The same for the shell of Windows that the user has chosen.
+fn readable(line: String, shell: Option<&str>) -> String {
+    match shell {
+        // A "\\" means something to it.
+        Some("bash") => line.replace('\\', "/"),
+        // A program of the same name in the project must not run instead.
+        Some("cmd") => format!("{ONLY_KNOWN}{line}"),
+        _ => line,
+    }
 }
 /// Runs on a worker.
 fn open(seat: Seat) -> Result<(), String> {
@@ -233,16 +222,7 @@ fn open(seat: Seat) -> Result<(), String> {
         return Err("Klasör bulunamadı.".into());
     }
     let dir: PathBuf = usual(dir).components().collect();
-    let line = match run {
-        Some(Run::Typed(line)) => return start_typed(&dir, &line),
-        Some(Run::Ours(line, provider)) => {
-            let found = discovery::resolve(provider, &dir).ok();
-            let own = found.filter(|spec| spec.entry == Entry::Native);
-            let line = spelled(&line, own.as_ref().map(|spec| spec.exe.as_path()));
-            Some(line.ok_or("Bu komut terminalde açılamıyor. Kopyalayıp kendin çalıştır.")?)
-        }
-        None => None,
-    };
+    let line = run.map(|run| ours(run, &dir)).transpose()?;
     start(&dir, line.as_deref())
 }
 /// Windows Terminal, if it is here, and the folder with the programs of Windows.
@@ -292,13 +272,6 @@ fn start(dir: &Path, line: Option<&str>) -> Result<(), String> {
     go(ways(alias, &system, dir, line, own), dir)
 }
 #[cfg(windows)]
-fn start_typed(dir: &Path, line: &str) -> Result<(), String> {
-    let (alias, system) = places()?;
-    let own = huddlemux_core::jobs::shell_reader().ok_or("PowerShell bulunamadı.")?;
-    let own = (own.id, own.exe.as_path());
-    go(typed_ways(alias, &system, dir, line, own), dir)
-}
-#[cfg(windows)]
 fn start_far(bin: &Path, args: &[String]) -> Result<(), String> {
     let (alias, system) = places()?;
     let dir = platform::home().unwrap_or(system);
@@ -307,10 +280,6 @@ fn start_far(bin: &Path, args: &[String]) -> Result<(), String> {
 }
 #[cfg(not(windows))]
 const ONLY: &str = "Terminal buradan yalnızca Windows’ta açılıyor.";
-#[cfg(not(windows))]
-fn start_typed(_: &Path, _: &str) -> Result<(), String> {
-    Err(ONLY.into())
-}
 #[cfg(not(windows))]
 fn start_far(_: &Path, _: &[String]) -> Result<(), String> {
     Err(ONLY.into())
@@ -323,6 +292,34 @@ fn start(_: &Path, _: Option<&str>) -> Result<(), String> {
 fn first<const N: usize>(reasons: [(bool, &'static str); N]) -> Option<&'static str> {
     let found = reasons.into_iter().find(|(holds, _)| *holds);
     found.map(|(_, why)| why)
+}
+
+/// Opens the program of an account in a window of its own, and signs in there. It is started
+/// itself, no shell stands between, so nothing has to be written in the way of one.
+pub(crate) fn sign_in(shelf: &Shelf, p: Provider, id: Account) -> Result<(), String> {
+    start_own(shelf.signing(p, id, accounts::Way::In)?)
+}
+/// The same for going on with a chat of a further account.
+fn resume_own(p: Provider, id: Account, dir: &Path, chat: &str) -> Result<(), String> {
+    let words: &[&str] = match p {
+        Provider::Claude => &["--resume", chat],
+        _ => &["resume", chat],
+    };
+    let shelf = Shelf::here()?;
+    // Somebody who took the account away would sign in to it again.
+    shelf.open(p, id)?;
+    start_own(shelf.program(p, id, dir, words)?)
+}
+#[cfg(windows)]
+fn start_own(mut cmd: std::process::Command) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const NEW_CONSOLE: u32 = 0x10;
+    let opened = cmd.creation_flags(NEW_CONSOLE).spawn();
+    opened.map(drop).map_err(|_| "Terminal açılamadı.".into())
+}
+#[cfg(not(windows))]
+fn start_own(_: std::process::Command) -> Result<(), String> {
+    Err(ONLY.into())
 }
 
 impl App {
@@ -343,7 +340,10 @@ impl App {
         let known = matches!(t.chat.connection, Connection::Codex | Connection::Claude);
         let reasons = [
             (!known, "Bu asistanda yok"),
-            (self.resume().is_none(), "Sohbet henüz boş"),
+            (
+                t.chat.id.as_deref().is_none_or(str::is_empty),
+                "Sohbet henüz boş",
+            ),
             (t.busy || t.waiting(), "Yanıt sürüyor"),
             (t.runs_there(), "Zaten terminalde çalışıyor"),
         ];
@@ -353,22 +353,41 @@ impl App {
         let refused = match act {
             Act::Here => self.no_terminal(),
             Act::Resume => self.no_resume(),
+            // Without a folder there is no terminal in the window.
+            Act::Login(..) if !offered() && !self.console_here() => {
+                Some("Önce bu bilgisayarda bir klasör aç")
+            }
             Act::Login(..) => None,
         };
         if let Some(why) = refused {
             return self.toast(Toast::error(format!("{why}.")));
         }
+        let chat = &self.current().chat;
+        let own = act == Act::Resume && self.current().ssh.is_none() && !chat.account.usual();
+        if let Some(id) = chat.id.clone().filter(|_| own) {
+            let (p, account, dir) = (chat.connection.provider(), chat.account, chat.cwd.clone());
+            return blocking(
+                move || resume_own(p, account, &dir, &id),
+                |done| done.map_or_else(|e| Msg::Say(Toast::error(e)), |()| Msg::Seen),
+            );
+        }
         let seat = match act {
+            Act::Login(conn, line) if self.console_here() => {
+                let dir = self.current().chat.cwd.clone();
+                let run = Run(line.to_owned(), conn.provider());
+                let shell = huddlemux_core::jobs::shells::now().filter(|_| cfg!(windows));
+                return self.console_runs(move || Ok(readable(ours(run, &dir)?, shell)));
+            }
             Act::Here => self.terminal_seat(None),
             Act::Resume => {
                 let provider = self.current().chat.connection.provider();
-                self.terminal_seat(self.resume().map(|line| Run::Ours(line, provider)))
+                self.terminal_seat(self.resume().map(|line| Run(line, provider)))
             }
             // To sign in belongs to no project.
             Act::Login(conn, line) => {
                 let home = platform::home();
                 let home = home.unwrap_or_else(|| self.current().chat.cwd.clone());
-                let run = Run::Ours(line.to_owned(), conn.provider());
+                let run = Run(line.to_owned(), conn.provider());
                 Ok(Seat::Here(home, Some(run)))
             }
         };
@@ -380,31 +399,21 @@ impl App {
             },
         )
     }
-    /// Opens one with a line that the user has typed.
-    pub(crate) fn terminal_runs(
-        &self,
-        line: String,
-        done: impl Fn(Result<(), String>) -> Msg + Send + 'static,
-    ) -> Task<Msg> {
-        let seat = match line.chars().any(char::is_control) {
-            true => Err("Komut tek satır olmalı.".into()),
-            false => self.terminal_seat(Some(Run::Typed(line))),
-        };
-        blocking(move || seat.and_then(open), done)
-    }
     /// Where the open chat has its terminal.
     fn terminal_seat(&self, run: Option<Run>) -> Result<Seat, String> {
         if self.current().ssh.is_none() {
             return Ok(Seat::Here(self.current().chat.cwd.clone(), run));
         }
-        let link = self.ssh_link().ok_or("Önce bağlan.")?;
-        let line = run.as_ref().map(|run| match run {
-            Run::Ours(line, _) | Run::Typed(line) => line.as_str(),
-        });
-        let shell = self.shell_of(&link.computer());
-        let order = typed::order(&link.place(), line, shell)?;
-        let (bin, args) = link.profile.seat(&order)?;
+        let line = run.as_ref().map(|Run(line, _)| line.as_str());
+        let (bin, args) = self.far_seat(line)?;
         Ok(Seat::There(bin, args))
+    }
+    /// OpenSSH and what it is given for a terminal in the project over there.
+    pub(crate) fn far_seat(&self, line: Option<&str>) -> Result<(PathBuf, Vec<String>), String> {
+        let link = self.ssh_link().ok_or("Önce bağlan.")?;
+        let shell = self.shell_of(&link.computer());
+        link.profile
+            .seat(&typed::order(&link.place(), line, shell)?)
     }
     /// The button under the command that goes on with the chat.
     pub(crate) fn resume_button(&self) -> Option<El<'_>> {

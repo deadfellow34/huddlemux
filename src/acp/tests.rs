@@ -188,13 +188,11 @@ fn subagent_limit_guides_only_ordinary_agy_prompts() {
         c.profile = profile;
         c.words = Some("Keep it brief.".into());
         let mut out = crate::subscription::window::Window::new();
-        c.send_with_limit(
-            text,
-            &[],
-            limit.and_then(std::num::NonZeroU8::new),
-            &mut out,
-        )
-        .unwrap();
+        let connection = crate::connection::Connection::LocalAcp(profile);
+        let mut chat = crate::chat::Chat::at(connection, dir.clone(), None).unwrap();
+        chat.subagent_limit = limit.and_then(std::num::NonZeroU8::new);
+        let asked = crate::subagents::asked(&chat);
+        c.send_with_limit(text, &[], asked, &mut out).unwrap();
         let bytes = fs::read(dir.join("prompt")).unwrap();
         let req = json::parse(&bytes).unwrap();
         let parts = req["params"]["prompt"].items();

@@ -124,12 +124,15 @@ impl Project {
             .record
             .and_then(|record| self.board.snapshot(record))
             .and_then(|chat| chat.source)
+            .and_then(|p| crate::storage::ready(&p).ok())
             .filter(|p| p.is_file())
         {
             return Some(source);
         }
-        if let Some(source) = slot.chat.source.as_ref().filter(|p| p.is_file()) {
-            return Some(source.clone());
+        let source = slot.chat.source.as_ref();
+        let source = source.and_then(|p| crate::storage::ready(p).ok());
+        if let Some(source) = source.filter(|p| p.is_file()) {
+            return Some(source);
         }
         let chat = &slot.chat;
         if chat.connection

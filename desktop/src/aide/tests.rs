@@ -97,7 +97,7 @@ fn a_plain_codex_assignment_is_visible_before_the_log_and_not_repeated() {
     let check = |a: &App| {
         let shown = Window::new().texts(a).join("\n");
         assert_eq!(shown.matches("Review the CPU panel").count(), 1, "{shown}");
-        assert!(shown.contains("Görev") && !shown.contains("ilk talimat görünmüyor"));
+        assert!(shown.contains("Görev") && !shown.contains("şifreli saklıyor"));
     };
     check(&a);
     tell(
@@ -129,12 +129,11 @@ fn unavailable_task_instructions_leave_a_factual_summary_in_both_languages() {
     let en = Window::new().texts(&a).join("\n");
     choose(Language::Turkish);
     assert!(
-        tr.contains("Bu kayıtta alt ajana verilen ilk talimat görünmüyor.")
-            && tr.contains("Codex 2 komut çalıştırdı"),
+        tr.contains("ilk talimatı şifreli saklıyor") && tr.contains("Codex 2 komut çalıştırdı"),
         "{tr}"
     );
     assert!(
-        en.contains("The initial instructions for this subagent are unavailable in this log.")
+        en.contains("Codex stores the initial instructions for this subagent encrypted")
             && !en.contains("komut çalıştırdı"),
         "{en}"
     );
@@ -189,7 +188,9 @@ fn requested_effort_is_marked_and_missing_effort_is_not_the_parents() {
         .read(a.agent_rows(turn, a.ink(), true))
         .join("\n");
     assert!(shown.contains("GPT-6.3 Astra · Düşük (istenen)"), "{shown}");
-    assert!(shown.contains("Opus · Çaba —"), "{shown}");
+    // What nobody told is left out, and not taken from the chat.
+    assert!(shown.contains("Opus") && !shown.contains("Çaba"), "{shown}");
+    assert!(!shown.contains("Yüksek"), "{shown}");
 }
 
 #[test]
@@ -559,11 +560,11 @@ fn fifteen_agents_filter_one_permission_without_reordering_the_open_row() {
     rows[13].status = Status::Waiting;
     rows[13].permission_wait = true;
     let mut roster = RosterView::default();
-    roster.select(&rows, Filter::Permission);
+    roster.select(&rows, "İzin bekliyor");
     assert_eq!(roster.tree(&rows), [(13, 0)]);
     rows[13].status = Status::Complete;
     assert_eq!(roster.tree(&rows), [(13, 0)]);
-    roster.select(&rows, Filter::Permission);
+    roster.select(&rows, "İzin bekliyor");
     roster.query = "wORkeR 15".into();
     assert_eq!(roster.tree(&rows), [(14, 0)]);
     roster.query.clear();
@@ -575,6 +576,61 @@ fn fifteen_agents_filter_one_permission_without_reordering_the_open_row() {
     roster.toggle(1);
     rows[0].parent = Some(3);
     assert_eq!(roster.tree(&rows).len(), 15);
+}
+
+#[test]
+fn a_long_list_folds_what_is_done_and_offers_only_states_that_occur() {
+    let mut a = app();
+    let states = ["Çalışıyor"; 3].into_iter().chain(["Tamamlandı"; 12]);
+    let rows = states.chain(["Hata"]).enumerate().map(|(i, state)| {
+        let data = format!(
+            r#"{{"number":{},"title":"İş {}.","status":"{state}","ms":5,"model":"claude-opus-5-6","effort":"xhigh","history":["cargo test"]}}"#,
+            i + 1,
+            i + 1
+        );
+        Agent::decode(&json::parse(data.as_bytes()).unwrap()).unwrap()
+    });
+    let rows: Vec<_> = rows.collect();
+    let words = [("Çalışıyor", 3), ("Hata", 1), ("Tamamlandı", 12)];
+    assert_eq!(chips(&rows), words);
+    a.tab().attempt().unwrap().agents = rows;
+    let turn = a.current().turn;
+    let mut w = Window::new();
+    let list = |a: &App, w: &mut Window| {
+        let attempt = a.current().docs.last().unwrap().attempt.as_ref().unwrap();
+        w.read(a.agent_rows(attempt, a.ink(), true))
+    };
+    let count = |all: &[String], words: &str| all.iter().filter(|s| *s == words).count();
+    let short = list(&a, &mut w);
+    assert_eq!(count(&short, "12 tamamlandı"), 1, "{short:?}");
+    // Every row that is shown names its model and its effort, and what runs its last step.
+    assert_eq!(count(&short, "Opus 5.6 · Çok yüksek"), 4, "{short:?}");
+    assert_eq!(count(&short, "cargo test"), 3, "{short:?}");
+    let _ = a.update(Act::Done(turn).into());
+    assert_eq!(count(&list(&a, &mut w), "Opus 5.6 · Çok yüksek"), 16);
+    let _ = a.update(Act::Done(turn).into());
+    // The window: the one that is open stays in the list, although it is done.
+    let _ = a.update(Msg::Size(Size::new(1366., 768.)));
+    let _ = a.update(Act::Open(turn, 9).into());
+    let mut w = Window::of(Size::new(1366., 768.));
+    let texts = w.texts(&a);
+    for words in [
+        "11 tamamlandı",
+        "Çalışıyor 3",
+        "Hata 1",
+        "Tamamlandı 12",
+        "İş 9.",
+    ] {
+        assert!(texts.iter().any(|t| t == words), "{words}: {texts:?}");
+    }
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "İş 8." || t.starts_with("Bekliyor"))
+    );
+    let _ = a.update(Act::Filter("Hata").into());
+    let texts = w.texts(&a);
+    assert!(texts.iter().any(|t| t == "İş 16.") && !texts.iter().any(|t| t == "İş 1."));
 }
 
 #[test]

@@ -86,7 +86,7 @@ impl Tab {
     /// All messages are in view at once.
     pub(crate) fn fits(&self) -> bool {
         let above = LIST_TOP + if self.has_older() { OLDER } else { 0. };
-        let below = crate::busy_line::list_bottom(self.live().is_some());
+        let below = crate::busy_line::list_bottom(self.lined());
         above + self.heights.total() as f32 + below <= self.viewport
     }
 }
@@ -159,27 +159,10 @@ impl App {
         let asked = self.asked_line(c).unwrap_or_else(|| space().into());
         let content = stack![content, latest, asked, self.find_bar(c)];
         // A long request may come close to the header, but does not touch it.
-        let mut permit = self.permit(c);
+        let permit = self.permit(c);
         // Keep the request readable even with a queue and an SSH status bar.
         // The draft and pending messages stay on the tab.
         let reviewing = permit.is_some() && self.height < 600.;
-        let question = match t.wants() {
-            Some(crate::permit::Want::Answer) => permit.take(),
-            _ => None,
-        };
-        // Nobody waits for these. They leave the conversation free.
-        let permit = permit.or_else(|| self.open_questions(c));
-        let content = stack![crate::layer::background(
-            content.into(),
-            question.is_some(),
-            false
-        )]
-        .push(question.map(|card| {
-            container(container(card).max_width(width.min(680.)))
-                .padding(12)
-                .center(Fill)
-                .style(move |_| container::Style::default().background(c.veil()))
-        }));
         let permit = permit.map(|card| container(card).padding(Padding::ZERO.top(8)).into());
         let below = match empty {
             true => 0.,
@@ -230,7 +213,8 @@ impl App {
         } else if back && t.homeless() {
             Some(press("Klasör seç", Look::Outline, Some(Msg::Choose)))
         } else {
-            None
+            let renew = self.renews_for(&t.error);
+            renew.map(|(name, msg)| press(name, Look::Outline, Some(msg)))
         };
         let close = tool("close", "Kapat", Msg::Dismiss, c);
         let (sign, tone) = if back {
@@ -248,7 +232,7 @@ impl App {
     fn no_messages(&self, c: Ink) -> El<'_> {
         let t = self.current();
         let sign = mark(t.chat.connection.provider(), 26., c);
-        let bottom = crate::busy_line::list_bottom(t.live().is_some());
+        let bottom = crate::busy_line::list_bottom(t.lined());
         let room = (self.list_viewport() - LIST_TOP - bottom).max(150.);
         let page = if t.loading {
             blank(sign, "Son mesajlar yükleniyor…", "", None, c)
@@ -321,7 +305,7 @@ impl App {
         let (start, end, above, below) = t.visible(self.list_viewport());
         let padding = Padding::ZERO
             .top(LIST_TOP)
-            .bottom(crate::busy_line::list_bottom(t.live().is_some()));
+            .bottom(crate::busy_line::list_bottom(t.lined()));
         // GAP separates the header rows; the messages carry their own gaps.
         let mut docs = Column::new().width(width).spacing(GAP).padding(padding);
         if t.docs.is_empty() {
@@ -372,7 +356,9 @@ impl App {
                 };
                 let content = container(content).align_right(Fill);
                 let bubble: El = match d.came {
-                    Some(at) => self.arrives_at(content, 12., Some(at)),
+                    Some(at) => {
+                        self.arrives_at(content, 18., crate::motion::Veil(c.bg, 0.), Some(at))
+                    }
                     None => content.into(),
                 };
                 if i + 1 == len && t.missing_reply() {
@@ -435,7 +421,8 @@ impl App {
                 t.place(i),
                 container(
                     sensor(msg)
-                        .key((id, i, len))
+                        // Another message of the same size is looked at as well.
+                        .key((id, i, len, d.key))
                         .on_show(move |s| Msg::Measure(id, len, i, s.height))
                         .on_resize(move |s| Msg::Measure(id, len, i, s.height))
                         .anticipate(f32::INFINITY),

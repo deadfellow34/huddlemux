@@ -11,8 +11,9 @@ const INPUT: usize = 4 * 1024;
 const OUTPUT: usize = 8 * 1024;
 /// Output can arrive in many small pieces. The window gets a copy this often.
 pub(crate) const PACE: Duration = Duration::from_millis(120);
-const REST_CUT: &str = "\n… Devamı kısaltıldı.";
-const START_CUT: &str = "… Önceki çıktı kısaltıldı.\n";
+/// Stands behind a text whose end is missing.
+pub(crate) const REST_CUT: &str = "\n… Devamı kısaltıldı.";
+pub(crate) const START_CUT: &str = "… Önceki çıktı kısaltıldı.\n";
 /// Read of a longer value, so that `input` still sees that something is missing.
 const VALUE: usize = INPUT + 4;
 /// Of one huge piece only this much is read; more cannot reach the kept end.

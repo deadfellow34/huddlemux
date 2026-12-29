@@ -3,13 +3,20 @@
 //! them with the same work that a host does.
 use super::*;
 use huddlemux_core::actions::{Action, Git, ResultView, Supervisor};
-use huddlemux_core::remote::bridge::work::NESTED;
+use huddlemux_core::remote::bridge::{
+    errands::{self, Errands, Tools},
+    work::NESTED,
+};
 use std::path::{Path, PathBuf};
 
 struct Host {
+    errands: Errands,
     roads: huddlemux_core::remote::bridge::roads::Roads,
     work: Supervisor,
     loans: huddlemux_core::remote::bridge::fetch::Loans,
+    tree: huddlemux_core::remote::bridge::tree::Tree,
+    turns: huddlemux_core::remote::bridge::turns::Turns,
+    copies: huddlemux_core::remote::bridge::copies::Copies,
     dir: PathBuf,
     /// It knows no more than 0.9.3 did.
     old: bool,
@@ -51,10 +58,10 @@ impl Host {
             && let Some(view) = git.view.as_mut().filter(|_| asked)
         {
             let files = view.status.changes.iter().map(|c| c.path.clone());
-            view.mine = Some(huddlemux_core::git::mine::Mine {
+            view.mine = Some(Ok(huddlemux_core::git::mine::Mine {
                 commits: huddlemux_core::git::log::log(dir, 0, 1).unwrap_or_default(),
                 files: files.take(1).collect(),
-            })
+            }))
         }
     }
     fn answer(&mut self, v: &Value) -> Result<Value, String> {
@@ -65,6 +72,41 @@ impl Host {
             let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
             let told = self.loans.request(&v, &self.dir, &|| None)?;
             return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == errands::FEATURE {
+            let mut dir = self.dir.clone();
+            if let Some(name) = v["repo"].as_str() {
+                let none = huddlemux_core::git::status::NONE;
+                dir = huddlemux_core::git::nested::place(&dir, name).ok_or(none)?
+            }
+            let v = v.to_string();
+            let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
+            let told = self.errands.answer(&v, &dir, true, false)?;
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == huddlemux_core::remote::bridge::tree::FEATURE {
+            let v = v.to_string();
+            let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
+            let told = self.tree.at_once(&v, &self.dir, &mut self.loans)?;
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == huddlemux_core::remote::bridge::turns::FEATURE {
+            let v = v.to_string();
+            let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
+            let told = self.turns.at_once(&v, &self.dir, true)?;
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == huddlemux_core::remote::bridge::copies::FEATURE {
+            let v = v.to_string();
+            let v = huddlemux_core::json::parse(v.as_bytes()).unwrap();
+            let told = self.copies.at_once(&v, &self.dir, true)?;
+            return Ok(serde_json::from_str(&told).unwrap());
+        }
+        if words("op") == huddlemux_core::remote::bridge::branch::FEATURE {
+            return Ok(json!({"can":true}));
+        }
+        if words("op") == "grant" {
+            return Ok(json!({"write":v["write"]}));
         }
         if words("op") == huddlemux_core::remote::bridge::roads::FEATURE {
             let v = v.to_string();
@@ -159,6 +201,121 @@ impl Host {
     }
 }
 
+/// No program of the user is started. A test can lay one beside the project.
+fn tools() -> Tools {
+    use huddlemux_core::git::message::{Failure, Suggestion};
+    let writes = |_: &_, _: Option<&str>, _: &_| {
+        Ok::<_, Failure>(Suggestion {
+            subject: "Uzaktan yazılan başlık".into(),
+            body: String::new(),
+            note: String::new(),
+            stamp: 0,
+        })
+    };
+    Tools {
+        gh: |dir| {
+            let program = dir.parent()?.join("gh/gh");
+            program
+                .exists()
+                .then(|| huddlemux_core::git::request::Gh::at(program))
+        },
+        writer: Arc::new(writes),
+        store: None,
+    }
+}
+/// The words with which the host tells what it can do.
+fn features() -> Vec<String> {
+    vec![
+        "modes".into(),
+        errands::FEATURE.into(),
+        crate::transfer::QUEUE_HANDOFF.into(),
+        huddlemux_core::remote::bridge::QUEUE_STEER.into(),
+        huddlemux_core::remote::bridge::QUEUE_FILES.into(),
+        huddlemux_core::mode::AGENTS.into(),
+        huddlemux_core::mode::OWN.into(),
+        huddlemux_core::remote::bridge::OWN_TURNS.into(),
+        huddlemux_core::remote::bridge::CHORE_LOG.into(),
+        huddlemux_core::remote::bridge::MCP.into(),
+        huddlemux_core::remote::bridge::RULES.into(),
+        huddlemux_core::jobs::shells::FEATURE.into(),
+        huddlemux_core::persona::FEATURE.into(),
+        huddlemux_core::persona::CHROME.into(),
+        huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),
+        huddlemux_core::subagents::FEATURE.into(),
+        huddlemux_core::takeover::FEATURE.into(),
+        huddlemux_core::remote::bridge::roads::FEATURE.into(),
+        huddlemux_core::remote::bridge::commands::FEATURE.into(),
+        huddlemux_core::remote::bridge::work::COMMITS.into(),
+        huddlemux_core::remote::bridge::work::MINE.into(),
+        NESTED.into(),
+        huddlemux_core::remote::bridge::fetch::FEATURE.into(),
+        huddlemux_core::remote::bridge::tree::FEATURE.into(),
+        huddlemux_core::remote::bridge::turns::FEATURE.into(),
+        huddlemux_core::remote::bridge::copies::FEATURE.into(),
+        huddlemux_core::remote::bridge::rounds::FEATURE.into(),
+        huddlemux_core::remote::bridge::roads::COMMITS.into(),
+        huddlemux_core::remote::bridge::rounds::ASKS.into(),
+        huddlemux_core::archive::author::FEATURE.into(),
+        huddlemux_core::remote::bridge::keeper::FEATURE.into(),
+        huddlemux_core::archive::week::FEATURE.into(),
+        huddlemux_core::ops::REPLACE.into(),
+        huddlemux_core::git::leaks::FEATURE.into(),
+        huddlemux_core::renewal::FEATURE.into(),
+        "v20".into(),
+    ]
+}
+impl Host {
+    fn of(dir: PathBuf, home: &Path, old: bool) -> Self {
+        let store = dir.parent().map(|above| above.join("kayıt-uzak"));
+        Self {
+            errands: Errands::with(Tools { store, ..tools() }),
+            roads: Default::default(),
+            work: Supervisor::default(),
+            loans: Default::default(),
+            tree: Default::default(),
+            turns: huddlemux_core::remote::bridge::turns::Turns::at(home.into()),
+            copies: huddlemux_core::remote::bridge::copies::Copies::at(home.into()),
+            dir,
+            old,
+            asked: None,
+        }
+    }
+}
+/// Reaches the projects that the program in this folder has opened, without a network.
+pub(crate) fn far_reach(home: PathBuf) -> crate::apart::far::Reach {
+    Arc::new(move |profile, project, write, _| {
+        let list = std::fs::read(home.join("ssh-projects.json")).map_err(|e| e.to_string())?;
+        let list: Value = serde_json::from_slice(&list).map_err(|e| e.to_string())?;
+        let root = items(&list).iter().find(|root| root["id"] == project);
+        let root = root.ok_or("Proje açık değil.")?.clone();
+        let mut host = Host::of(PathBuf::from(get(&root, "dir")), &home, false);
+        let hello = json!({"projects":[root],"features":features()});
+        let data = json!({
+            "dir":root["dir"],"providers":[{"bin":"claude","installed":true}],
+            "list":{"sessions":[]}
+        });
+        let mut profile = profile.clone();
+        profile.last = project.into();
+        let pipe = Pipe::to(move |v| host.answer(&v));
+        Ok(joined::Reached::sample(
+            &profile,
+            pipe,
+            (hello, data),
+            write,
+        ))
+    })
+}
+
+/// Where the project stands is asked at any time (apart/far.rs). That is not one of the
+/// questions that a test counts.
+#[cfg(test)]
+pub(crate) fn asks_place(v: &Value) -> bool {
+    v["op"] == huddlemux_core::remote::bridge::copies::FEATURE && v["action"] == "place"
+}
+/// Where the program there keeps what the turns of this project have changed.
+pub(crate) fn far_home(dir: &Path) -> PathBuf {
+    dir.with_file_name("uzak-ev")
+}
 fn computer(name: &str, user: &str, host: &str, port: &str) -> Profile {
     Profile {
         name: name.into(),
@@ -216,6 +373,12 @@ impl App {
         let id = self.ssh.generation;
         let _ = self.ssh_event(Ui::Tested(id, Err(error.words().into())));
     }
+    /// The computer that was tried does not answer.
+    #[cfg(feature = "visual-test")]
+    pub(crate) fn ssh_sleeps(&mut self) {
+        let id = self.ssh.generation;
+        let _ = self.ssh_event(Ui::Tested(id, Err(transport::asleep().into())));
+    }
     /// Its project was chosen after a connection to this computer.
     #[cfg(test)]
     pub(crate) fn ssh_chosen(&mut self, profile: Profile, sessions: Value) -> Task<Msg> {
@@ -244,7 +407,6 @@ impl App {
         self.far_tells_of(active, json!({ "permits": permits }))
     }
     /// The next word about the turn, with these fields beside the answer.
-    #[cfg(test)]
     pub(crate) fn far_tells_of(&mut self, active: bool, mut told: Value) -> Task<Msg> {
         let t = self.tab();
         t.busy = true;
@@ -292,6 +454,9 @@ impl App {
             self.current().ssh.as_ref().unwrap().space.clone(),
         );
         self.ssh.links.get_mut(&space).unwrap().pipe = Pipe::to(move |v| {
+            if asks_place(&v) {
+                return Ok(json!({}));
+            }
             told.lock().unwrap().push(v.clone());
             says(&v)
         });
@@ -307,20 +472,20 @@ impl App {
             .collect();
         self.ssh.links.get_mut(&space).unwrap().providers = json!(bins)
     }
+    /// The computer of the open chat tells this about its assistants.
+    #[cfg(test)]
+    pub(crate) fn ssh_has(&mut self, providers: Value) {
+        let space = self.current().ssh.as_ref().unwrap().space.clone();
+        self.ssh.links.get_mut(&space).unwrap().providers = providers
+    }
     /// Opens a chat of another computer, whose project is `dir`.
     pub(crate) fn far(&mut self, device: &str, dir: PathBuf) {
         self.far_from(device, dir, false)
     }
     /// The same, maybe with an Ortak there that is as old as 0.9.3.
     pub(crate) fn far_from(&mut self, device: &str, dir: PathBuf, old: bool) {
-        let mut host = Host {
-            roads: Default::default(),
-            work: Supervisor::default(),
-            loans: Default::default(),
-            dir,
-            old,
-            asked: None,
-        };
+        let home = far_home(&dir);
+        let mut host = Host::of(dir, &home, old);
         let profile = Profile {
             name: device.into(),
             host: device
@@ -345,43 +510,12 @@ impl App {
                 .flatten(),
             tells: false,
             follow: follow::There::Follows,
-            features: if old {
-                Vec::new()
-            } else {
-                vec![
-                    "modes".into(),
-                    crate::transfer::QUEUE_HANDOFF.into(),
-                    huddlemux_core::remote::bridge::QUEUE_STEER.into(),
-                    huddlemux_core::remote::bridge::QUEUE_FILES.into(),
-                    huddlemux_core::mode::AGENTS.into(),
-                    huddlemux_core::mode::OWN.into(),
-                    huddlemux_core::remote::bridge::OWN_TURNS.into(),
-                    huddlemux_core::remote::bridge::RULES.into(),
-                    huddlemux_core::jobs::shells::FEATURE.into(),
-                    huddlemux_core::persona::FEATURE.into(),
-                    huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),
-                    huddlemux_core::takeover::FEATURE.into(),
-                    huddlemux_core::remote::bridge::roads::FEATURE.into(),
-                    huddlemux_core::remote::bridge::commands::FEATURE.into(),
-                    huddlemux_core::remote::bridge::work::COMMITS.into(),
-                    huddlemux_core::remote::bridge::work::MINE.into(),
-                    NESTED.into(),
-                    huddlemux_core::remote::bridge::fetch::FEATURE.into(),
-                    huddlemux_core::remote::bridge::rounds::FEATURE.into(),
-                    huddlemux_core::remote::bridge::roads::COMMITS.into(),
-                    huddlemux_core::remote::bridge::rounds::ASKS.into(),
-                    huddlemux_core::archive::author::FEATURE.into(),
-                    huddlemux_core::remote::bridge::keeper::FEATURE.into(),
-                    huddlemux_core::archive::week::FEATURE.into(),
-                    huddlemux_core::ops::REPLACE.into(),
-                    huddlemux_core::git::leaks::FEATURE.into(),
-                    "v20".into(),
-                ]
-            },
+            features: if old { Vec::new() } else { features() },
             profile,
             root: "proje".into(),
             dir: "/home/deniz/magaza".into(),
             providers: json!([{"bin":"claude","installed":true}]),
+            accounts: Default::default(),
             rows: Vec::new(),
             pipe: Pipe::to(move |v| host.answer(&v)),
             generation: 0,

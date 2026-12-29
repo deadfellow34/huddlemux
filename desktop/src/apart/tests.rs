@@ -3,6 +3,7 @@ use crate::{
     app::{Doc, Page},
     data::{Library, Row},
     git::tests::Project,
+    platform::tilde,
     testing::Window,
     worker::{Command, Handle, Input, Output},
 };
@@ -12,6 +13,7 @@ use std::sync::mpsc::Receiver;
 
 mod all;
 mod along;
+mod far;
 mod onward;
 mod setup;
 
@@ -368,10 +370,8 @@ fn a_copy_goes_after_a_question_and_its_chats_stay_readable() {
     let (worker, _inbox) = crate::worker::Handle::idle();
     a.tab().worker = Some(worker);
     a.tab().left_running(vec![huddlemux_core::chores::Chore {
-        id: "s1".into(),
-        title: "npm run dev".into(),
-        since: Instant::now(),
         ends: true,
+        ..huddlemux_core::chores::Chore::new("s1", "npm run dev")
     }]);
     a.toast = None;
     send(&mut a, Act::Clear(dir.clone()));

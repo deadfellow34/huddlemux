@@ -7,6 +7,7 @@ use crate::{
     fit::fit,
     kit::{Look, press},
     pictures::Shot,
+    reader::space_of,
     theme::Ink,
     toast::Toast,
     view::{El, glyph},
@@ -74,6 +75,12 @@ pub struct Point {
     tab: u64,
     key: u64,
     anew: bool,
+}
+/// Whether the assistant can copy its session up to a point.
+pub(crate) enum Can {
+    Known(bool),
+    /// Finds it out and waits for it, so this is nothing for the thread of the window.
+    Asks(Box<dyn FnOnce() -> bool + Send>),
 }
 /// Where a new chat begins in the old one.
 pub(crate) struct Start {
@@ -166,6 +173,12 @@ impl Tab {
         };
         Fork::new(id, mark.at.as_deref())
     }
+    /// The first messages for another chat.
+    fn repeated(&self, count: usize) -> Vec<Doc> {
+        let docs = self.docs[..count].iter();
+        let docs = docs.filter_map(|d| Some((Some(d.key), d.again(self)?)));
+        self.lend(count, docs.collect())
+    }
     /// How many messages stay when message `i` is written anew, or when the new chat goes on
     /// after its answer.
     fn kept(&self, i: usize, anew: bool) -> usize {
@@ -225,7 +238,7 @@ impl Tab {
             instead: anew && last && self.spent(),
             count: self.kept(i, anew),
             text: taken.map_or(String::new(), |d| d.raw.clone()),
-            pictures: taken.map_or(Vec::new(), |d| d.pictures.clone()),
+            pictures: taken.map_or(Vec::new(), |d| crate::pictures::again(&d.pictures)),
             bare: anew && d.unseen > 0 && d.pictures.is_empty(),
         }
     }
@@ -265,18 +278,7 @@ impl App {
                 let last = self.current().docs.iter().rposition(Doc::asked);
                 last.map_or_else(Task::none, |i| self.branch_at(i, anew))
             }
-            Act::Checked(point, can) => {
-                let t = self.current();
-                let i = t.docs.iter().position(|d| d.key == point.key);
-                let Some(i) = i.filter(|_| t.id == point.tab) else {
-                    return Task::none();
-                };
-                let start = t.begins_at(i, point.anew);
-                match t.point(start.count).filter(|_| can) {
-                    Some(from) => self.branch_off(start, Some(from)),
-                    None => self.quote_until(start),
-                }
-            }
+            Act::Checked(point, can) => self.branch_on(point, can),
             Act::Quotes(input) => {
                 let t = self.current();
                 let sent = |d: &Doc| d.user && d.input == Some(input);
@@ -289,45 +291,88 @@ impl App {
         }
     }
     fn branch_at(&mut self, i: usize, anew: bool) -> Task<Msg> {
+        match self.branch_from(i, anew) {
+            Err(why) => self.toast(Toast::error(why)),
+            Ok((point, Can::Known(can))) => self.branch_on(point, can),
+            Ok((point, Can::Asks(ask))) => {
+                blocking(ask, move |can| Act::Checked(point, can).into())
+            }
+        }
+    }
+    /// The place of this message in the chat in view, or why no chat can begin there now.
+    pub(crate) fn branch_from(&self, i: usize, anew: bool) -> Result<(Point, Can), &'static str> {
         let t = self.current();
         let Some(d) = t.docs.get(i).filter(|d| d.asked()) else {
-            return Task::none();
+            return Err("Bu mesaj artık burada değil.");
         };
-        let start = t.begins_at(i, anew);
+        let count = t.kept(i, anew);
         let last = t.docs[i + 1..].iter().all(|d| !d.asked());
-        let why = if t.loading {
-            "Geçmiş yükleniyor, birazdan yeniden dene."
-        } else if !anew && last && (t.busy || t.runs_there()) {
-            "Bu mesajın yanıtı sürüyor. Bitince yeniden dene."
-        } else if start.count == 0 && t.has_older() {
-            "Bundan önceki mesajlar henüz yüklenmedi. Yukarı kaydırıp yeniden dene."
-        } else {
-            ""
-        };
-        if !why.is_empty() {
-            return self.toast(Toast::error(why));
+        if t.loading {
+            return Err("Geçmiş yükleniyor, birazdan yeniden dene.");
         }
-        if start.count == 0 {
-            return self.branch_off(start, None);
+        if !anew && last && (t.busy || t.runs_there()) {
+            return Err("Bu mesajın yanıtı sürüyor. Bitince yeniden dene.");
+        }
+        if count == 0 && t.has_older() {
+            return Err("Bundan önceki mesajlar henüz yüklenmedi. Yukarı kaydırıp yeniden dene.");
         }
         let point = Point {
             tab: t.id,
             key: d.key,
             anew,
         };
-        let Some(from) = t.point(start.count).filter(|_| !t.stuck()) else {
-            return self.quote_until(start);
+        let from = t.point(count).filter(|_| !t.stuck());
+        let can = match from {
+            // Nothing comes before it that anybody would have to know.
+            None => Can::Known(count == 0),
+            Some(from) if t.ssh.is_some() => match self.asks_there(&from) {
+                Some(ask) => Can::Asks(ask),
+                None => Can::Known(false),
+            },
+            Some(_) => {
+                let chat = t.chat.clone();
+                Can::Asks(Box::new(move || fork::precise(&chat)))
+            }
         };
-        if t.ssh.is_some() {
-            return self
-                .ask_there(point, &from)
-                .unwrap_or_else(|| self.quote_until(start));
+        Ok((point, can))
+    }
+    /// The same place after the messages of the chat in view were read again, as this message
+    /// says it.
+    pub(crate) fn branch_point(&self, point: Point, text: &str) -> Point {
+        let docs = &self.current().docs;
+        if docs.iter().any(|d| d.key == point.key) {
+            return point;
         }
-        let chat = t.chat.clone();
-        blocking(
-            move || fork::precise(&chat),
-            move |can| Act::Checked(point, can).into(),
-        )
+        let same = docs.iter().rev().find(|d| d.asked() && d.raw == text);
+        Point {
+            key: same.map_or(point.key, |d| d.key),
+            ..point
+        }
+    }
+    /// The new chat begins there. `can`: the assistant copies its session.
+    fn branch_on(&mut self, point: Point, can: bool) -> Task<Msg> {
+        let t = self.current();
+        let i = t.docs.iter().position(|d| d.key == point.key);
+        let Some(i) = i.filter(|_| t.id == point.tab) else {
+            return Task::none();
+        };
+        let start = t.begins_at(i, point.anew);
+        if start.count == 0 {
+            return self.branch_off(start, None);
+        }
+        match t.point(start.count).filter(|_| can) {
+            Some(from) => self.branch_off(start, Some(from)),
+            None => self.quote_until(start),
+        }
+    }
+    /// The same after a question that has told all of it, so quotes go along without another.
+    pub(crate) fn branch_now(&mut self, point: Point, can: bool) -> Task<Msg> {
+        self.tab().stays_behind();
+        let offered = self.branch_on(point, can);
+        if self.current().id != point.tab {
+            return offered;
+        }
+        Task::batch([offered, self.takes_quotes()])
     }
     fn quote_until(&mut self, start: Start) -> Task<Msg> {
         let t = self.current();
@@ -341,15 +386,15 @@ impl App {
     /// the assistant is copied with the first message.
     fn branch_off(&mut self, start: Start, from: Option<Fork>) -> Task<Msg> {
         let t = self.current();
-        let kept = t.docs[..start.count].iter();
-        let docs: Vec<_> = kept.filter_map(|d| d.again(t)).collect();
+        let docs = t.repeated(start.count);
         self.branch_tab(start, docs, |t| t.chat.fork = from)
     }
     /// The same with quotes, which go with the first message.
     pub(crate) fn branch_quoted(&mut self, start: Start, quotes: Option<Transfer>) -> Task<Msg> {
         let taken = quotes.iter().flat_map(|q| &q.excerpts);
         let docs = taken.filter(|e| e.selected);
-        let docs: Vec<_> = docs.map(|e| Doc::new(e.user, e.text.clone())).collect();
+        let docs = docs.map(|e| (e.source, Doc::new(e.user, e.text.clone())));
+        let docs = self.current().lend(start.count, docs.collect());
         self.branch_tab(start, docs, |t| t.carry = quotes)
     }
     /// All of this chat in another folder, with what waits in its box. The assistant copies its
@@ -368,18 +413,26 @@ impl App {
         let old = self.tab();
         let draft = std::mem::take(&mut old.draft);
         let (pictures, along) = old.unload();
+        let opening = old.opening.moved();
         let old = self.current();
         let docs: Vec<_> = match &quotes {
             Some(quotes) => {
                 let taken = quotes.excerpts.iter().filter(|e| e.selected);
-                taken.map(|e| Doc::new(e.user, e.text.clone())).collect()
+                let taken = taken.map(|e| (e.source, Doc::new(e.user, e.text.clone())));
+                old.lend(start.count, taken.collect())
             }
             None if whole.is_none() => Vec::new(),
-            None => old.docs.iter().filter_map(|d| d.again(old)).collect(),
+            None => old.repeated(start.count),
         };
         let kept = |t: &mut Tab| {
-            (t.chat.cwd, t.chat.fork, t.carry) = (dir, whole, quotes);
-            (t.draft, t.pictures, t.along) = (draft, pictures, along)
+            // The copy of a project on another computer is a project of its own there.
+            match (&mut t.ssh, space_of(&dir)) {
+                (Some(s), Some(space)) => s.space = space.to_owned(),
+                _ => t.chat.cwd = dir,
+            }
+            (t.chat.fork, t.carry) = (whole, quotes);
+            (t.draft, t.pictures, t.along) = (draft, pictures, along);
+            t.opening = opening
         };
         self.branch_tab(start, docs, kept)
     }
@@ -401,6 +454,7 @@ impl App {
             chat.effort.clone_from(&old.chat.effort)
         }
         chat.native.clone_from(&old.chat.native);
+        chat.account = old.chat.account;
         chat.thinking = old.chat.thinking;
         let instead = start.instead && old.spent() && old.held.is_none();
         let title = match docs.is_empty() {
@@ -414,6 +468,7 @@ impl App {
             ..Default::default()
         });
         (next.show_hud, next.wrap) = (old.show_hud, old.wrap);
+        next.size = crate::size::State::of(old.size.picked());
         let origin = old.origin.filter(|_| instead);
         next.origin = Some(Origin {
             tab: origin.map_or(old.id, |o| o.tab),
@@ -485,13 +540,9 @@ impl App {
     pub(crate) fn branched(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
         let origin = t.origin.as_ref().filter(|origin| !origin.sent)?;
-        let line = |sign, words, more: Option<El<'static>>| -> El<'static> {
-            let words = fit(words).size(13.).color(c.fg).width(Fill);
-            let line = row![glyph(sign, c.muted, 14.), words, more].spacing(8);
-            line.align_y(Center).padding([4, 6]).into()
-        };
+        let line = |sign, words, more| told(sign, words, more, c);
         let attach = (origin.anew && self.no_pictures().is_none() && !t.makes())
-            .then(|| small_press("Fotoğraf veya dosya ekle…", Msg::Attach(false), c));
+            .then(|| small_press("Fotoğraf veya dosya ekle…", Msg::Attach(false)));
         let knows = if t.chat.fork.is_some() {
             Some(line("branch", KNOWS.to_owned(), attach))
         } else if origin.anew {
@@ -499,7 +550,9 @@ impl App {
         } else {
             None
         };
-        let files = self.changed_there().map(|_| {
+        let returned = self.returned_line(c);
+        let there = self.changed_there().filter(|_| returned.is_none());
+        let files = there.map(|_| {
             let show = press(
                 "Değişiklikleri göster",
                 Look::Outline,
@@ -507,9 +560,20 @@ impl App {
             );
             line("diff", STAYS.to_owned(), Some(show))
         });
-        let lines: Vec<_> = knows.into_iter().chain(files).collect();
+        let lines: Vec<_> = knows.into_iter().chain(returned).chain(files).collect();
         (!lines.is_empty()).then(|| drawer(Column::with_children(lines), c))
     }
+}
+/// A line of what stands above the box.
+pub(crate) fn told(
+    sign: &'static str,
+    words: String,
+    more: Option<El<'static>>,
+    c: Ink,
+) -> El<'static> {
+    let words = fit(words).size(13.).color(c.fg).width(Fill);
+    let line = row![glyph(sign, c.muted, 14.), words, more].spacing(8);
+    line.align_y(Center).padding([4, 6]).into()
 }
 
 #[cfg(test)]

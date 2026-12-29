@@ -12,11 +12,23 @@ pub const SUPPORTED: [Connection; 3] = [
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentLimits(BTreeMap<(Connection, bool), NonZeroU8>);
+pub struct AgentLimits {
+    most: BTreeMap<(Connection, bool), NonZeroU8>,
+    /// No sub-agents at all: here, and over SSH.
+    off: [bool; 2],
+}
 
 impl AgentLimits {
     pub fn get(&self, conn: Connection, ssh: bool) -> Option<NonZeroU8> {
-        self.0.get(&(conn, ssh)).copied()
+        self.most.get(&(conn, ssh)).copied()
+    }
+
+    pub fn off(&self, ssh: bool) -> bool {
+        self.off[usize::from(ssh)]
+    }
+
+    pub fn set_off(&mut self, ssh: bool, off: bool) {
+        self.off[usize::from(ssh)] = off
     }
 
     pub fn set(&mut self, conn: Connection, ssh: bool, value: Option<NonZeroU8>) {
@@ -24,9 +36,9 @@ impl AgentLimits {
             return;
         }
         if let Some(n) = value {
-            self.0.insert((conn, ssh), n);
+            self.most.insert((conn, ssh), n);
         } else {
-            self.0.remove(&(conn, ssh));
+            self.most.remove(&(conn, ssh));
         }
     }
 
@@ -37,13 +49,17 @@ impl AgentLimits {
             limits.set(conn, false, v["local"][key].number());
             limits.set(conn, true, v["ssh"][key].number());
         }
+        limits.off = [v["off"]["local"].yes(), v["off"]["ssh"].yes()];
         limits
     }
 
     pub(super) fn encode(&self) -> serde_json::Value {
         let mut out = serde_json::json!({});
-        for (&(conn, ssh), n) in &self.0 {
+        for (&(conn, ssh), n) in &self.most {
             out[if ssh { "ssh" } else { "local" }][conn.provider().bin()] = serde_json::json!(n);
+        }
+        for ssh in [false, true].into_iter().filter(|ssh| self.off(*ssh)) {
+            out["off"][if ssh { "ssh" } else { "local" }] = serde_json::json!(true);
         }
         out
     }

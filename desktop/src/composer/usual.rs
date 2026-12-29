@@ -1,11 +1,13 @@
 //! What a new chat starts with: the assistant of the last chat, and the model and the
-//! effort that were picked last for it. How freely an assistant may work is never
-//! among them, that is chosen for one chat only.
+//! effort that were picked last for it, or what the user has fixed in the settings. How
+//! freely an assistant may work is never taken from the last chat.
 use crate::{
     app::{App, Msg, Tab},
     worker::Snapshot,
 };
 use huddlemux_core::{
+    accounts::Account,
+    allowance::Owner,
     catalog::{ULTRACODE, parts},
     chat::Chat,
     connection::Connection,
@@ -15,6 +17,8 @@ use huddlemux_core::{
 use iced::Task;
 use std::path::PathBuf;
 
+pub(crate) mod begin;
+
 /// Number of the chat every window starts with. Nobody chose anything for it.
 pub(crate) const FIRST: u64 = 1;
 /// Levels that use a quota up fast. Each of them is meant for the chat it was picked in.
@@ -23,6 +27,7 @@ const RARE: [&str; 4] = ["max", "ultra", ULTRACODE, "persistent"];
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     connection: Connection,
+    account: Account,
     /// None when the assistant decides.
     model: Option<String>,
     effort: Option<String>,
@@ -37,6 +42,10 @@ impl Usual {
     fn row(&self, connection: Connection) -> Option<&Row> {
         self.rows.iter().find(|r| r.connection == connection)
     }
+    fn pair(&self, connection: Connection) -> (Option<String>, Option<String>) {
+        let row = self.row(connection);
+        row.map_or((None, None), |r| (r.model.clone(), r.effort.clone()))
+    }
     /// Keeps what was picked in a chat of this computer.
     fn keep(&mut self, chat: &Chat) {
         let connection = chat.connection;
@@ -45,6 +54,7 @@ impl Usual {
         let rare = |level: &String| RARE.contains(&level.as_str());
         let row = Row {
             connection,
+            account: chat.account,
             model: chat.model.clone(),
             effort: match &chat.effort {
                 Some(effort) if rare(effort) => old,
@@ -61,10 +71,26 @@ impl Usual {
     /// A chat that has not begun.
     fn chat(&self, connection: Connection, dir: PathBuf) -> Chat {
         let mut chat = Chat::at(connection, dir, None).expect("a new chat");
-        if let Some(row) = self.row(connection) {
-            (chat.model, chat.effort) = (row.model.clone(), row.effort.clone())
-        }
+        (chat.model, chat.effort) = self.pair(connection);
+        chat.account = self.account(connection);
         chat
+    }
+    /// The account that a new chat with this assistant begins with.
+    pub(crate) fn account(&self, connection: Connection) -> Account {
+        self.row(connection)
+            .map_or(Account::USUAL, |row| row.account)
+    }
+    /// Accounts that nobody can use any more give way to the ordinary one. Whether there was
+    /// such a one.
+    pub(crate) fn leave_accounts(&mut self, lost: impl Fn(Owner) -> bool) -> bool {
+        let mut any = false;
+        for row in &mut self.rows {
+            if lost((row.connection.provider(), row.account)) {
+                row.account = Account::USUAL;
+                any = true
+            }
+        }
+        any
     }
     pub(crate) fn read(v: &json::Value) -> Self {
         let connection = |text: &str| {
@@ -76,11 +102,13 @@ impl Usual {
             let connection = connection(&words.next()?).filter(|c| c.profile().is_none())?;
             let mut word = || words.next().filter(|word| !word.is_empty());
             let (model, effort) = (word(), word());
+            let account = Account::parse(&word().unwrap_or_default());
             // They become arguments of a program, and a file can hold anything.
             let mut chat = Chat::at(connection, PathBuf::new(), None).ok()?;
             chat.select(model, effort).ok()?;
             Some(Row {
                 connection,
+                account: account.unwrap_or_default(),
                 model: chat.model,
                 effort: chat.effort,
             })
@@ -95,7 +123,13 @@ impl Usual {
         let word = |word: &Option<String>| quote(word.as_deref().unwrap_or_default());
         let rows = self.rows.iter().map(|r| {
             let connection = quote(&r.connection.command());
-            format!("[{connection},{},{}]", word(&r.model), word(&r.effort))
+            let (model, effort) = (word(&r.model), word(&r.effort));
+            // One account is the rule, and then the row says nothing of it.
+            let account = match r.account.usual() {
+                true => String::new(),
+                false => format!(r#","{}""#, r.account),
+            };
+            format!("[{connection},{model},{effort}{account}]")
         });
         format!(
             r#"{{"partner":{},"rows":[{}]}}"#,
@@ -117,7 +151,7 @@ impl Tab {
 impl App {
     /// A chat on this computer that has not begun.
     pub(crate) fn fresh_chat(&self, connection: Connection, dir: PathBuf) -> Chat {
-        let mut chat = self.prefs.usual.chat(connection, dir);
+        let mut chat = self.prefs.new_chat(connection, dir);
         chat.thinking = self.prefs.detail;
         if self.library.catalog.validate(&chat).is_err() {
             chat.effort = None
@@ -133,8 +167,9 @@ impl App {
             t.chat.cwd = dir;
             return;
         }
-        let usual = &self.prefs.usual;
-        t.starts_as(usual.chat(usual.partner.unwrap_or(t.chat.connection), dir))
+        let partner = self.prefs.first_partner().unwrap_or(t.chat.connection);
+        t.starts_as(self.prefs.new_chat(partner, dir));
+        self.begin_over(self.picked_mode())
     }
     /// The programs were looked for. An assistant that nobody chose and that is not
     /// there makes room for one that is.
@@ -146,8 +181,9 @@ impl App {
             return;
         }
         if let Some(here) = self.diagnostics.first() {
-            let chat = self.fresh_chat(here, t.chat.cwd.clone());
-            self.tab().starts_as(chat)
+            let (chat, mode) = (self.fresh_chat(here, t.chat.cwd.clone()), t.picked_mode());
+            self.tab().starts_as(chat);
+            self.begin_over(mode)
         }
     }
     /// The models were read. A level that a model has lost is left to the assistant.
@@ -164,13 +200,26 @@ impl App {
     }
     /// The next new chat starts with what is picked in this one, also while it still answers.
     pub(super) fn keep_choice(&mut self, key: &str, value: &str) -> Task<Msg> {
+        self.tab().chosen_here();
         let t = self.current();
         if t.ssh.is_some() || t.chat.connection.profile().is_some() {
             return Task::none();
         }
-        let Ok(chat) = t.picks_too(key, value, &self.library.catalog) else {
+        let Ok(mut chat) = t.picks_too(key, value, &self.library.catalog) else {
             return Task::none();
         };
+        // The account of this chat was not what was picked just now.
+        chat.account = self.prefs.usual.account(chat.connection);
+        self.prefs.usual.keep(&chat);
+        self.save()
+    }
+    /// The same for its account.
+    pub(crate) fn keep_account(&mut self) -> Task<Msg> {
+        let t = self.current();
+        if t.ssh.is_some() {
+            return Task::none();
+        }
+        let chat = t.next_chat();
         self.prefs.usual.keep(&chat);
         self.save()
     }

@@ -3,21 +3,27 @@
 //! look at the processes of the computer.
 use crate::{
     json::{Value, quote},
-    model::clean,
+    model::{clean, safe},
     subscription::codex_steps::script,
 };
 use std::time::Instant;
 
 pub(crate) mod agy;
+mod details;
 mod does;
+pub(crate) mod log;
+pub mod pages;
 mod planned;
 mod shown;
 pub use does::does;
+pub use log::{Log, Printed};
 pub use shown::Shown;
 
 /// Nobody reads a longer list.
 pub const MAX: usize = 32;
 const TITLE: usize = 300;
+/// Signs of a command that are shown when somebody looks at it.
+const WHOLE: usize = 8000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chore {
@@ -28,6 +34,31 @@ pub struct Chore {
     pub since: Instant,
     /// It can be ended by itself.
     pub ends: bool,
+    /// All of the command. Empty when nobody told it.
+    pub command: String,
+    pub log: Log,
+    /// Several agents that work after a plan. Each names it as its `flow`.
+    pub workflow: bool,
+}
+impl Chore {
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            since: Instant::now(),
+            ends: false,
+            command: String::new(),
+            log: Log::None,
+            workflow: false,
+        }
+    }
+}
+/// The name of a command for another computer. It says nothing, and the own one stays here.
+pub fn alias(id: &str) -> String {
+    format!("{:016x}", crate::cache::hash(id))
+}
+pub fn is_alias(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 /// A command of Codex. It is a chore from the end of its turn on.
 #[derive(Debug)]
@@ -59,12 +90,17 @@ pub(crate) struct Chores {
     commands: Vec<Command>,
     asked: agy::Asked,
     planned: planned::Planned,
+    details: details::Details,
     workflow: bool,
 }
 /// A command in one line, without what only prepares it.
 pub fn title(text: &str) -> String {
     let text = does(text).split_whitespace().collect::<Vec<_>>().join(" ");
     clean(&text).chars().take(TITLE).collect()
+}
+/// A command as it was written.
+fn whole(text: &str) -> String {
+    safe(text.trim()).chars().take(WHOLE).collect()
 }
 impl Chores {
     pub(crate) fn rows(&self) -> &[Chore] {
@@ -94,17 +130,22 @@ impl Chores {
             let known = matches!(kind, "local_bash" | "local_workflow");
             !t["ambient"].yes() && (known || kind.starts_with("monitor"))
         };
+        let workflow = |t: &Value<'_>| t["task_type"].text() == "local_workflow";
         let row = |t: &Value<'_>| {
             let id = t["task_id"].text();
             let known = self.rows.iter().find(|c| c.id == id);
-            (!id.is_empty() && id.len() <= 256).then(|| Chore {
-                id: id.into(),
-                title: title(t["description"].text()),
-                since: known.map_or_else(Instant::now, |c| c.since),
-                ends: true,
+            (!id.is_empty() && id.len() <= 256).then(|| {
+                let (command, log) = self.details.of(id);
+                Chore {
+                    since: known.map_or_else(Instant::now, |c| c.since),
+                    ends: true,
+                    workflow: workflow(t),
+                    command,
+                    log,
+                    ..Chore::new(id, title(t["description"].text()))
+                }
             })
         };
-        let workflow = |t: &Value<'_>| t["task_type"].text() == "local_workflow";
         self.workflow = v["tasks"].items().iter().any(workflow);
         let tasks = v["tasks"].items().iter().filter(command);
         let mut rows: Vec<_> = tasks.filter_map(row).take(MAX).collect();
@@ -120,18 +161,26 @@ impl Chores {
             "item/started" if item["type"].text() == "commandExecution" => {
                 if self.commands.len() < 256 {
                     let process = item["processId"].text();
+                    let command = script(item["command"].text());
                     self.commands.push(Command {
                         chore: Chore {
-                            id: item["id"].text().into(),
-                            title: title(&script(item["command"].text())),
-                            since: Instant::now(),
                             ends: !process.is_empty(),
+                            command: whole(&command),
+                            log: Log::Told(Default::default()),
+                            ..Chore::new(item["id"].text(), title(&command))
                         },
                         thread: p["threadId"].text().into(),
                         turn: p["turnId"].text().into(),
                         process: process.into(),
                         left: false,
                     })
+                }
+                return false;
+            }
+            "item/commandExecution/outputDelta" => {
+                let mut all = self.commands.iter();
+                if let Some(c) = all.find(|c| c.chore.id == p["itemId"].text()) {
+                    c.chore.log.tell(p["delta"].text())
                 }
                 return false;
             }
@@ -197,6 +246,7 @@ mod tests {
         let mut chores = Chores::default();
         assert!(chores.claude(&json::parse(line).unwrap()));
         assert_eq!(titles(&chores), ["iki ajan"]);
+        assert!(chores.rows()[0].workflow);
         let request = r#"{"subtype":"stop_task","task_id":"w1f0hc80v"}"#;
         assert_eq!(chores.end("w1f0hc80v"), Some(End::Request(request.into())));
     }
@@ -224,6 +274,26 @@ mod tests {
             chores.codex(&json::parse(line.as_bytes()).unwrap());
         }
         assert_eq!(titles(&chores), ["npm run dev"]);
+        let row = &chores.rows()[0];
+        assert_eq!(row.command, "d=\"/var/T/x\"; npm run dev");
+    }
+    #[test]
+    fn what_a_command_of_codex_prints_is_kept_also_after_its_turn() {
+        let mut chores = Chores::default();
+        let mut see = |line: &str| chores.codex(&json::parse(line.as_bytes()).unwrap());
+        see(
+            r#"{"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"a","processId":"7","command":"npm run dev"}}}"#,
+        );
+        let says = |id: &str, words: &str| {
+            format!(
+                r#"{{"method":"item/commandExecution/outputDelta","params":{{"itemId":"{id}","delta":"{words}\n"}}}}"#
+            )
+        };
+        assert!(!see(&says("a", "bir")) && !see(&says("b", "başka")));
+        see(r#"{"method":"turn/completed","params":{"turn":{"id":"u"}}}"#);
+        see(&says("a", "iki"));
+        let log = &chores.rows()[0].log;
+        assert_eq!(log.read().unwrap().text, "bir\niki");
     }
     #[test]
     fn a_command_of_codex_is_a_chore_after_its_turn() {

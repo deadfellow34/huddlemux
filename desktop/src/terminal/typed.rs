@@ -1,4 +1,4 @@
-//! A line that the user has typed, on its way to a terminal here or on another computer. It
+//! A command on its way to a terminal on another computer. It
 //! goes there in letters and digits only, so nothing on the way reads a sign of it: neither
 //! Windows Terminal, which takes a ";" for the end of an order and puts quotes around words
 //! without a look at those in them, nor the shell of the account over there. The folder goes
@@ -9,7 +9,8 @@ use huddlemux_core::picture::encode;
 const MOST: usize = 8000;
 const LONG: &str = "Komut terminal için çok uzun.";
 /// The usual places of programs, for a shell that was not told of them, and letters beyond
-/// ASCII, which most programs of a terminal refuse to start without.
+/// ASCII, which most programs of a terminal refuse to start without. OpenSSH tells the kind of
+/// the terminal, but not that it knows all colours.
 const BEGIN: &str = r#"unset IFS
 set +f
 PATH=$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin
@@ -17,6 +18,8 @@ if [ -z "$LC_ALL$LC_CTYPE$LANG" ]; then
 case $(uname) in Darwin) LANG=en_US.UTF-8;; *) LANG=C.UTF-8;; esac
 export LANG
 fi
+COLORTERM=truecolor
+export COLORTERM
 s=${SHELL:-/bin/sh}
 "#;
 
@@ -45,18 +48,6 @@ pub(super) fn power(line: &str) -> [String; 6] {
         "-EncodedCommand".into(),
         base64(&wide),
     ]
-}
-/// For a bash on this computer, which stays open after the line.
-#[cfg(any(windows, test))]
-pub(super) fn bash(line: &str) -> String {
-    carried(&format!(
-        "unset IFS\nset +f\n{line}\nexec bash --login -i\n"
-    ))
-}
-/// For the Linux on this computer.
-#[cfg(any(windows, test))]
-pub(super) fn linux(line: &str) -> String {
-    carried(&format!("{BEGIN}{}\nexec \"$s\" -l\n", runs(line)))
 }
 /// The line in the shell of the account, with all that it knows. A shell gives its place to
 /// the last program of a line, and nobody would take the terminal back from that: the shell
@@ -192,10 +183,6 @@ mod tests {
             // Not anywhere else.
             let told = run(shell, shell, &order("/yok/yok", Some(line), "").unwrap());
             assert!(!told.contains("a;  b"), "{shell}: {told}");
-            for own in [bash(line), linux(line)] {
-                let told = run(shell, shell, &own);
-                assert!(told.contains("a;  b|c'd|2|"), "{shell}: {told}");
-            }
         }
         fs::remove_dir_all(home).unwrap();
     }

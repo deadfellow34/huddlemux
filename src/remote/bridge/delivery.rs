@@ -4,6 +4,7 @@ use super::{
     BAD, Chat, Project, READ_ONLY, Root, STALE, Slot, Value, connection, fs, json, quote, system,
     time,
 };
+use crate::accounts::Account;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -29,6 +30,7 @@ pub(super) struct Ticket {
     pub provider: String,
     pub revision: u64,
     pub session: String,
+    pub account: Account,
     /// Its assistant has gone on by itself since the message was answered.
     pub own: bool,
 }
@@ -134,6 +136,7 @@ impl Ticket {
             provider: chat.connection.provider().bin().into(),
             revision,
             session: chat.id.clone().unwrap_or_default(),
+            account: chat.account,
             own: false,
         };
         this.record("starting", "received", None)?;
@@ -149,10 +152,11 @@ impl Ticket {
     pub fn record(&self, state: &str, delivery: &str, session: Option<&str>) -> Result<(), String> {
         let own = if self.own { r#""own":true,"# } else { "" };
         let wire = format!(
-            r#"{{{own}"delivery_id":"{}","persistent":{},"provider":{},"revision":{},"session":{},"state":"{state}","delivery":"{delivery}","at":{}}}"#,
+            r#"{{{own}"delivery_id":"{}","persistent":{},"provider":{}{},"revision":{},"session":{},"state":"{state}","delivery":"{delivery}","at":{}}}"#,
             self.id,
             self.persistent,
             quote(&self.provider),
+            super::accounts::mark(self.account),
             self.revision,
             quote(session.unwrap_or(&self.session)),
             time::now()
@@ -185,10 +189,14 @@ impl Ticket {
     }
     /// The answer is there, and something still works for it in its own process.
     pub fn rests(&self) -> bool {
+        self.following() && self.answered()
+    }
+    /// Its answer is there, or it ended without one.
+    pub fn answered(&self) -> bool {
         let over = |raw: Vec<u8>| {
             json::parse(&raw).is_some_and(|v| !matches!(v["state"].text(), "running" | "starting"))
         };
-        self.following() && fs::read(self.path.join("status")).is_ok_and(over)
+        fs::read(self.path.join("status")).is_ok_and(over)
     }
     pub fn lock(&self) -> Result<system::Lock, String> {
         system::lock(&self.path.join("live"), false)
@@ -231,6 +239,7 @@ impl Ticket {
             provider: v["provider"].text().into(),
             revision: v["revision"].number().ok_or(STALE)?,
             session: v["session"].text().into(),
+            account: Account::parse(v["account"].text()).ok_or(STALE)?,
             own: v["own"].yes(),
         };
         let suspect = match v["state"].text() {
@@ -283,9 +292,26 @@ pub(super) fn busy(folder: &Path) -> bool {
     near.any(|root| store(&root).is_ok_and(|dir| busy_in(&dir)))
 }
 fn busy_in(dir: &Path) -> bool {
+    live_in(dir).next().is_some()
+}
+/// The messages that are being answered, by the names of their tickets.
+fn live_in(dir: &Path) -> impl Iterator<Item = String> + use<> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut locks = entries.map(|e| e.path().join("live"));
-    locks.any(|lock| lock.exists() && system::lock(&lock, false).is_err_and(|e| e == system::HELD))
+    let held = |lock: &Path| system::lock(lock, false).is_err_and(|e| e == system::HELD);
+    let live = entries.filter(move |e| {
+        let lock = e.path().join("live");
+        lock.exists() && held(&lock)
+    });
+    live.filter_map(|e| e.file_name().into_string().ok())
+}
+/// A message of any project is being answered by this program.
+pub(super) fn uses(bin: &str) -> bool {
+    let all = super::roots().unwrap_or_default().into_iter();
+    let mut dirs = all.filter_map(|root| store(&root).ok());
+    dirs.any(|dir| uses_in(&dir, bin))
+}
+fn uses_in(dir: &Path, bin: &str) -> bool {
+    live_in(dir).any(|id| Ticket::read_in(dir, &id).is_ok_and(|(t, _)| t.provider == bin))
 }
 
 impl Project {
@@ -365,12 +391,14 @@ impl Project {
                     }
                     let mut chat =
                         Chat::at(connection(&ticket.provider)?, self.root.dir.clone(), None)?;
+                    chat.account = ticket.account;
                     if !ticket.session.is_empty() {
                         chat.id = Some(ticket.session.clone())
                     }
                     let mut slot = Slot::new(chat);
                     slot.revision = ticket.revision;
                     slot.detached = Some(ticket.clone());
+                    slot.found = v["found"].yes();
                     self.next += 1;
                     self.slots.insert(self.next, slot);
                     self.next
@@ -386,10 +414,11 @@ impl Project {
                     queue = format!(r#","queue":{state}"#);
                 }
                 Ok(format!(
-                    r#"{{"key":{key},"revision":{},"session":{},"provider":{},"active":true{queue}}}"#,
+                    r#"{{"key":{key},"revision":{},"session":{},"provider":{}{},"active":true{queue}}}"#,
                     ticket.revision,
                     quote(&ticket.session),
-                    quote(&ticket.provider)
+                    quote(&ticket.provider),
+                    super::accounts::mark(ticket.account)
                 ))
             }
             _ => Err(BAD.into()),
@@ -454,6 +483,7 @@ fn the_run_of_a_chat_is_found_by_its_session_for_as_long_as_it_goes_on() {
             provider: "codex".into(),
             revision: 1,
             session: session.into(),
+            account: Default::default(),
             own: false,
         };
         fs::create_dir_all(&ticket.path).unwrap();
@@ -474,7 +504,12 @@ fn the_run_of_a_chat_is_found_by_its_session_for_as_long_as_it_goes_on() {
     assert!(owner_in(&dir, &chat).is_none());
     chat.connection = Connection::Codex;
     assert!(busy_in(&dir));
+    // The ticket is written by its run, which this test does not start.
+    let told = |bin: &str| uses_in(&dir, bin);
+    assert!(!told("claude"));
+    assert_eq!(told("codex"), live_in(&dir).count() == 2);
     drop(guards);
+    assert!(!uses_in(&dir, "codex"));
     assert!(owner_in(&dir, &chat).is_none() && !busy_in(&dir));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -489,6 +524,7 @@ fn a_message_whose_owner_starts_slowly_is_not_taken_for_lost() {
         provider: "codex".into(),
         revision: 1,
         session: String::new(),
+        account: Default::default(),
         own: false,
     };
     fs::create_dir_all(&ticket.path).unwrap();
@@ -518,6 +554,7 @@ fn completed_receipt_is_attachable_only_until_the_last_agent_releases_the_guard(
         provider: "codex".into(),
         revision: 1,
         session: "s1".into(),
+        account: Default::default(),
         own: false,
     };
     let mut guard = Tracker::begin(ticket.clone()).unwrap();
@@ -557,6 +594,7 @@ fn an_answered_message_does_not_look_cut_off_when_nothing_new_can_be_written() {
         provider: "codex".into(),
         revision: 1,
         session: String::new(),
+        account: Default::default(),
         own: false,
     };
     fs::create_dir_all(&ticket.path).unwrap();

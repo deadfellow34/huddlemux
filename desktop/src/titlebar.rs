@@ -14,7 +14,7 @@ use crate::{
     palette::{End, Go, Item, Move, Sign},
     shortcuts::{Do, spelled},
     theme::{Ink, control, surface},
-    view::{El, glyph, line, small},
+    view::{El, cut, glyph, line, small},
 };
 use iced::{
     Alignment::Center,
@@ -113,11 +113,7 @@ const MENUS: [(&str, Groups); 4] = [
         &[
             &[crate::suite::guide::TITLE, "Yenilikler"],
             &["Komutlar", "Klavye kısayolları"],
-            &[
-                "Çalışma alanı düzeni",
-                "Oturum kurtarma merkezi",
-                "Bağlantı sağlığı",
-            ],
+            &["Pencere düzeni", "Yarım kalanlar", "Sürüm ve bağlantı"],
             &["Bağlantılar", "Kullanım"],
             &["Hakkında"],
         ],
@@ -341,8 +337,8 @@ impl App {
             }
         }
         let place = self.there().map(|there| {
-            let words = format!("{} · SSH", there.place());
-            row![glyph("server", c.muted, 13.), small(words, c.muted)]
+            let name = crate::fit::raw(cut(&there.name, 40)).size(12.5);
+            row![glyph("server", c.muted, 13.), name.color(c.muted)]
                 .spacing(6)
                 .align_y(Center)
         });
@@ -355,7 +351,14 @@ impl App {
             true => ("windows", "Önceki boyut"),
             false => ("square", "Ekranı kapla"),
         };
+        let bell = match rests {
+            true => still("bell", c),
+            false => self.bell(SMALL, c),
+        };
         let right = row![
+            container(bell)
+                .center_y(HIGH - 1.)
+                .padding(Padding::ZERO.right(6)),
             self.bar_button(
                 "minus",
                 "Simge durumuna küçült",

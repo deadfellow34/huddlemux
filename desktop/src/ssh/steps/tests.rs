@@ -856,8 +856,8 @@ fn a_question_that_codex_goes_on_without_is_seen_while_its_next_tool_runs() {
         assert!(labels.iter().any(|s| s == label), "{labels:?}");
     }
     assert!(asks(&a) && a.current().draft.is_empty());
-    let key = (a.current().id, a.current().turn);
-    a.standing_act(key, crate::permit::StandingAct::Close);
+    a.tab().reply.rest();
+    let _ = a.update(Msg::Escape);
     assert!(!asks(&a));
 }
 

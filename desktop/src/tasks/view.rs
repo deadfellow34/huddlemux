@@ -8,7 +8,7 @@ use crate::{
     fit,
     header::HEADER_H,
     kit::{
-        Look, SCROLL_LANE, empty, field, heading, ink, lamp, mark_in, press, scroll, scroll_both,
+        Look, SCROLL_LANE, field, heading, ink, lamp, mark_in, press, scroll, scroll_both,
         segmented, tip,
     },
     layer::focusable,
@@ -20,6 +20,7 @@ use crate::{
     view::{El, PRICE, glyph, line, small, to_name},
 };
 use huddlemux_core::{
+    chores::pages,
     connection::Connection,
     git::opinion::Question,
     jobs::{Brief, State},
@@ -101,7 +102,9 @@ impl App {
     /// It stands beside the sidebar, as wide as the chat with its margins.
     pub(crate) fn tasks_panel(&self, c: Ink) -> El<'_> {
         let width = self.pane_width();
-        let some = !self.task_list().briefs.is_empty() || !self.project_commands().is_empty();
+        let some = !self.task_list().briefs.is_empty()
+            || !self.project_commands().is_empty()
+            || !self.current().chores().is_empty();
         let list = match some {
             true if width < NARROW => 216.,
             true => 288.,
@@ -199,9 +202,12 @@ impl App {
         for b in &list.briefs {
             rows = rows.push(job(b, list.selected == Some(b.id), c))
         }
+        let beside = self.beside_rows(list.briefs.is_empty(), c);
+        let first = list.briefs.is_empty() && beside.is_none();
+        rows = rows.push(beside);
         let commands = self.project_commands();
         if !commands.is_empty() {
-            let above = if list.briefs.is_empty() { 2. } else { 12. };
+            let above = if first { 2. } else { 12. };
             let title = container(heading("Projenin komutları", c));
             rows = rows.push(title.padding(Padding::new(8.).top(above).bottom(4)))
         }
@@ -213,8 +219,7 @@ impl App {
     }
     fn task_page(&self, width: f32, c: Ink) -> El<'_> {
         let Some(b) = self.task() else {
-            let first = "Yukarıya bir komut yaz ya da Codex’e, Claude’a görev ver.\nSohbet sürerken çalışır, paneli kapatsan da durmaz.";
-            return empty("tasks", "Henüz görev yok", first, None, c);
+            return self.no_task(c);
         };
         let asking = self.desk.asking && self.may_ask(b);
         let ask = asking.then(|| self.task_question(b, c));
@@ -255,11 +260,10 @@ impl App {
         let output = !self.task_list().output.trim().is_empty();
         let done = self.just_copied(Copied::Output);
         let mut tools = row![].spacing(1).align_y(Center);
-        let page = (!b.agent() && self.current().ssh.is_none())
-            .then(|| super::page(&self.task_list().output));
+        let runs = !b.agent() && b.state == State::Running;
+        let page = runs.then(|| pages::page(&self.task_list().output));
         if let Some(url) = page.flatten() {
-            let hint = format!("Tarayıcıda aç\n{url}");
-            tools = tools.push(tool("external", hint, Act::Visit(url).into(), c))
+            tools = tools.push(crate::server::task_button(b.id, &url))
         }
         if output {
             tools = tools
@@ -461,7 +465,7 @@ fn answer(i: usize, doc: &Doc, size: f32, room: f32, c: Ink) -> El<'_> {
     Column::with_children(parts).spacing(12).width(Fill).into()
 }
 /// A row of the list.
-fn listed<'a>(words: impl Into<El<'a>>, chosen: bool, msg: Msg) -> El<'a> {
+pub(super) fn listed<'a>(words: impl Into<El<'a>>, chosen: bool, msg: Msg) -> El<'a> {
     let face = button(words)
         .width(Fill)
         .height(ROW)

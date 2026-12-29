@@ -6,7 +6,7 @@ use super::{BAD, HashMap, Path, READ_ONLY, Value, json, quote, random_code};
 use crate::{
     allowance,
     checkpoint::{self, Checkpoint},
-    github, ops, symbols, team,
+    github, ops, renewal, symbols, team,
 };
 use std::{
     sync::mpsc,
@@ -25,7 +25,7 @@ pub fn knows(op: &str) -> bool {
     matches!(
         op,
         "github" | "symbols" | "ci" | "services" | "db" | "logwatch" | "web" | "team"
-    )
+    ) || op == renewal::FEATURE
 }
 /// Needs nothing but the folder of the project.
 fn answer(v: &Value<'_>, dir: &Path, write: bool) -> Outcome {
@@ -98,11 +98,30 @@ impl Asked {
         v: &Value<'_>,
         dir: &Path,
         mut report: allowance::Dashboard,
+        knows: bool,
     ) -> Outcome {
         let dir = dir.to_owned();
         self.run(v, move || {
             allowance::refresh(&mut report.cards, &dir);
+            super::accounts::seen(&mut report, knows);
             Ok(report.encode())
+        })
+    }
+    /// How the assistants stand, or the update of one. `used`: a chat here works with it.
+    pub(super) fn renewal(
+        &mut self,
+        v: &Value<'_>,
+        dir: &Path,
+        write: bool,
+        used: bool,
+    ) -> Outcome {
+        if self.0.len() >= MOST {
+            return Err("Orada çok iş sürüyor. Biri bitince yeniden dene.".into());
+        }
+        let (sent, dir) = (v.encode(), dir.to_owned());
+        self.run(v, move || {
+            let v = json::parse(sent.as_bytes()).ok_or(BAD)?;
+            renewal::answer(&v, &dir, write, used)
         })
     }
     /// The files as they are now. The messages that come after this wait for it (worker.rs),
@@ -117,7 +136,11 @@ impl Asked {
         })
     }
     /// An older window waits for the answer itself.
-    fn run(&mut self, v: &Value<'_>, work: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
+    pub(super) fn run(
+        &mut self,
+        v: &Value<'_>,
+        work: impl FnOnce() -> Outcome + Send + 'static,
+    ) -> Outcome {
         self.0.retain(|_, (since, _)| since.elapsed() < KEPT);
         if !v["background"].yes() || self.0.len() >= MOST {
             return work();

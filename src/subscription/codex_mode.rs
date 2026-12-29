@@ -356,7 +356,7 @@ fn way_back(word: &str, config: &Value<'_>) -> String {
     };
     format!(r#""approvalsReviewer":"{reviewer}",{reach}"#)
 }
-fn config(pipe: &mut Pipe, cwd: &Path, out: &mut dyn Sink) -> Result<Vec<u8>, String> {
+pub(super) fn config(pipe: &mut Pipe, cwd: &Path, out: &mut dyn Sink) -> Result<Vec<u8>, String> {
     let params = format!(r#"{{"cwd":{}}}"#, quote(&cwd.to_string_lossy()));
     // Without an answer the narrowest settings count.
     Ok(pipe.query("config/read", &params, out)?.unwrap_or_default())

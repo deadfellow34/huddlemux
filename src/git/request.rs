@@ -17,7 +17,12 @@ use crate::{
 use std::sync::atomic::AtomicBool;
 
 mod gh;
+mod guard;
+mod watch;
+mod wire;
 pub use gh::{Gh, Trouble};
+pub use guard::{Agreed, Guard, News, Next, TRIES};
+pub use watch::{Fit, Kind, Review, Seen, Thread, combine, let_go, log, seen};
 
 const MOVED: &str = "Dal bu arada değişti. Yenile, sonra tekrar dene.";
 const NO_BRANCH: &str = "Hiçbir dalda değilsin. Önce bir dal aç.";
@@ -158,6 +163,17 @@ pub fn look(gh: &Gh, dir: &Path, cancel: &AtomicBool) -> std::result::Result<Kno
         request,
     })
 }
+/// Where the pull requests of a folder are: the host, and the repository there.
+pub type Home = (String, String);
+/// The same of one that somebody else names. It could be any that this login can see.
+pub fn home_of(known: &Known) -> Home {
+    (known.spot.host.clone(), known.goal.name.clone())
+}
+pub fn home(gh: &Gh, dir: &Path, cancel: &AtomicBool) -> std::result::Result<Home, Trouble> {
+    let spot = Spot::find(dir)?.ok_or("Bu deponun uzak adresi GitHub’da değil.")?;
+    let goal = goal(gh, &spot, cancel)?;
+    Ok((spot.host, goal.name))
+}
 /// The repository itself or, for a fork, the one it was made from.
 fn goal(gh: &Gh, spot: &Spot, cancel: &AtomicBool) -> std::result::Result<Goal, Trouble> {
     let view = |name: &str| {
@@ -228,11 +244,19 @@ fn request(
     let open = |r: &&Request| matches!(r.state, State::Open | State::Draft);
     Ok(all.iter().find(open).or(all.first()).cloned())
 }
+/// Not the rest of an address that somebody may open.
+fn odd(address: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<');
+    address.contains(odd)
+}
+/// A page that a browser may open.
+fn page(address: &str) -> bool {
+    address.starts_with("https://") && address.len() <= 500
+}
 fn read(v: &Value<'_>, host: &str) -> Option<Request> {
     let url = v["url"].text();
     let inside = url.strip_prefix(&format!("https://{host}/"))?;
-    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<');
-    if inside.contains(odd) || url.len() > 500 {
+    if odd(inside) || url.len() > 500 {
         return None;
     }
     Some(Request {
@@ -264,7 +288,11 @@ fn check(v: &Value<'_>, host: &str) -> Check {
             ("COMPLETED", _) => Outcome::Failed,
             _ => Outcome::Running,
         };
-        let (flow, name) = (v["workflowName"].text(), v["name"].text());
+        // The question for a list and the one for a commit call it differently.
+        let deep = v["checkSuite"]["workflowRun"]["workflow"]["name"].text();
+        let flow = [v["workflowName"].text(), deep];
+        let flow = flow.into_iter().find(|name| !name.is_empty());
+        let (flow, name) = (flow.unwrap_or_default(), v["name"].text());
         let name = match flow {
             "" => name.to_owned(),
             flow => format!("{flow} / {name}"),
@@ -278,14 +306,17 @@ fn check(v: &Value<'_>, host: &str) -> Check {
         };
         (context.to_owned(), outcome, v["targetUrl"].text())
     };
-    let web = page.starts_with("https://") && page.len() <= 500;
     let job = page.strip_prefix(&format!("https://{host}/"));
     let job = job.filter(|path| path.contains("/actions/runs/"));
     let job = job.and_then(|path| path.rsplit_once("/job/")?.1.parse().ok());
     Check {
         name: title(&name),
         outcome,
-        page: if web { clean(page) } else { String::new() },
+        page: if self::page(page) {
+            clean(page)
+        } else {
+            String::new()
+        },
         job,
     }
 }
@@ -343,22 +374,23 @@ pub fn create(
     })
 }
 
+/// The branch of the pull request is the one that is open in this folder.
+pub fn stands(dir: &Path, known: &Known) -> bool {
+    let spot = Spot::find(dir).ok().flatten();
+    spot.is_some_and(|spot| spot.local == known.spot.local && spot.branch == known.spot.branch)
+}
+
 /// A failed check in the words of a message, with the end of its log when there is one.
 pub fn report(gh: Option<&Gh>, known: &Known, check: &Check, cancel: &AtomicBool) -> String {
     let number = known.request.as_ref().map_or(0, |r| r.number);
     let mut words = format!(
-        "Pull request #{number} için “{}” denetimi başarısız oldu.",
+        "Pull request #{number} için “{}” kontrolü başarısız oldu.",
         check.name
     );
     if !check.page.is_empty() {
         words.push_str(&format!("\nSayfası: {}", check.page))
     }
-    let repo = format!("--repo={}/{}", known.spot.host, known.goal.name);
-    let log = gh.zip(check.job).map(|(gh, job)| {
-        let job = format!("--job={job}");
-        gh.ask(&["run", "view", &repo, &job, "--log-failed"], cancel)
-    });
-    let log = log.and_then(|log| log.ok()).map(|log| tail(&log));
+    let log = gh.map(|gh| self::log(gh, known, check, cancel));
     if let Some(log) = log.filter(|log| !log.is_empty()) {
         let fence = "`".repeat(ticks(&log).max(2) + 1);
         words.push_str(&format!(
@@ -374,7 +406,8 @@ pub fn report(gh: Option<&Gh>, known: &Known, check: &Check, cancel: &AtomicBool
 fn ticks(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
-/// The last lines, without the names of job and step and the time before each of them.
+/// The last lines, without the names of job and step and the time before each of them, and
+/// without what signs somebody in.
 fn tail(log: &str) -> String {
     let line = |line: &str| {
         let line = line.splitn(3, '\t').last().unwrap_or_default();
@@ -386,7 +419,15 @@ fn tail(log: &str) -> String {
             .to_owned()
     };
     let lines: Vec<_> = log.lines().map(line).collect();
-    let (mut from, mut left) = (lines.len(), LOG);
+    // A key has several lines, so more is looked at than goes on.
+    let some = last(&lines, LOG * 4).join("\n");
+    let safe = crate::secrets::mask(&some);
+    let lines: Vec<_> = safe.lines().map(str::to_owned).collect();
+    last(&lines, LOG).join("\n").trim().to_owned()
+}
+/// As many of the last lines as have so many letters together.
+fn last(lines: &[String], mut left: usize) -> &[String] {
+    let mut from = lines.len();
     while from > 0 {
         let long = lines[from - 1].chars().count() + 1;
         if long > left {
@@ -395,7 +436,7 @@ fn tail(log: &str) -> String {
         left -= long;
         from -= 1
     }
-    lines[from..].join("\n").trim().to_owned()
+    &lines[from..]
 }
 
 /// What the branch brings to the main one, as a start for the text.

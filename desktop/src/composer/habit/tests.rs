@@ -90,7 +90,7 @@ fn a_message_during_an_answer_goes_where_the_setting_says() {
     let (mut a, _inbox) = answering();
     let _ = a.update(Set::Direct(true).into());
     write(&mut a, "Kısa tut");
-    assert!(sees(&a, "Enter çalışan yanıta iletir"));
+    assert!(sees(&a, "Enter yanıta iletir"));
     enter(&mut a, NONE);
     assert_eq!(direction(&a), Some("Kısa tut"));
     a.tab().apply_output(Output::Steering(Steering::Accepted));
@@ -142,7 +142,7 @@ fn the_next_live_message_follows_the_receipt_in_the_same_turn() {
     enter(&mut a, NONE);
     // The box is free at once, and the words are still in view.
     assert!(a.current().draft.is_empty());
-    assert!(sees(&a, "Kısa tut") && sees(&a, "Yanıta iletiliyor"));
+    assert!(sees(&a, "Kısa tut") && sees(&a, "İletiliyor…"));
     write(&mut a, "Sonra özetle");
     enter(&mut a, Modifiers::COMMAND);
     write(&mut a, "Önce test et");
@@ -157,7 +157,7 @@ fn the_next_live_message_follows_the_receipt_in_the_same_turn() {
     assert_eq!(queue(&a), ["Sonra özetle"]);
     assert_eq!(a.current().turn, 1);
     assert_eq!(a.current().draft.text().trim_end(), "Bu da taslak");
-    assert!(!sees(&a, "Yanıta iletiliyor"));
+    assert!(!sees(&a, "İletiliyor…"));
 }
 #[test]
 fn words_that_were_not_read_come_back_to_the_box() {
@@ -179,7 +179,10 @@ fn words_that_were_not_read_come_back_to_the_box() {
             write(&mut a, since);
             lose(&mut a);
             assert_eq!(a.current().draft.text().trim_end(), back);
-            assert!(direction(&a).is_none() && a.current().error.contains("doğrulanamadı"));
+            assert!(
+                direction(&a).is_none()
+                    && a.current().error.contains("okuyup okumadığı bilinmiyor")
+            );
         }
     }
 }
@@ -215,7 +218,7 @@ fn a_waiting_message_on_its_way_stays_as_it_is() {
         .map(|e| e.id)
         .collect();
     let _ = a.update(Msg::Queue(Action::Into(ids[1])));
-    assert!(sees(&a, "Yanıta iletiliyor") && sees(&a, "Mesaj çalışan yanıta iletiliyor"));
+    assert!(sees(&a, "İletiliyor…"));
     for action in [
         Action::Remove(ids[1]),
         Action::Edit(ids[1]),
@@ -238,11 +241,11 @@ fn the_line_under_the_box_says_what_the_key_does() {
     write(&mut a, "Kısa tut");
     assert!(says(&a).starts_with("Enter sıraya ekler, ") && says(&a).ends_with("yanıta iletir"));
     let _ = a.update(Set::Direct(true).into());
-    assert!(says(&a).starts_with("Enter çalışan yanıta iletir, "));
+    assert!(says(&a).starts_with("Enter yanıta iletir, "));
     write(&mut a, "/help");
     assert_eq!(says(&a), "Enter komutu çalıştırır");
     write(&mut a, "/tmp/a.txt oku");
-    assert!(says(&a).starts_with("Enter çalışan yanıta iletir, "));
+    assert!(says(&a).starts_with("Enter yanıta iletir, "));
     assert!(matches!(a.during(), Action::Steer));
     write(&mut a, "Kısa tut");
     let input = r#"{"command":"ls"}"#.to_owned();
@@ -291,7 +294,7 @@ fn codex_takes_clicked_rows_in_click_order_once_each() {
     for n in [2, 2, 3, 3, 1, 0] {
         let _ = a.update(Msg::Queue(Action::Into(ids[n])));
     }
-    assert!(sees(&a, "Bu tura iletilecek"));
+    assert!(sees(&a, "İletilecek"));
     let _ = a.update(Msg::Queue(Action::Keep(ids[0])));
     for word in ["Bir", "İki", "Üç"] {
         assert_eq!(direction(&a), Some(word));
@@ -299,7 +302,7 @@ fn codex_takes_clicked_rows_in_click_order_once_each() {
     }
     assert!(direction(&a).is_none());
     assert_eq!(queue(&a), ["Sonraya kalsın"]);
-    assert!(sees(&a, "Asistan mesajı aldı"));
+    assert!(!sees(&a, "İletilecek"));
 }
 
 #[test]
@@ -309,10 +312,10 @@ fn codex_shortcut_reports_elapsed_wait_and_restores_unconfirmed_input() {
     write(&mut a, "Bekle");
     enter(&mut a, Modifiers::COMMAND);
     a.tab().followups.sent_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
-    assert!(sees(&a, "Kabul bekleniyor"));
+    assert!(sees(&a, "İletildi, asistan henüz okumadı · 8 sn"));
     write(&mut a, "A dosyasını atla");
     enter(&mut a, Modifiers::COMMAND);
-    assert!(sees(&a, "Bu tura iletilecek"));
+    assert!(sees(&a, "İletilecek"));
     write(&mut a, "Taslak");
     a.tab()
         .apply_output(Output::Steering(Steering::Unconfirmed));
@@ -321,8 +324,8 @@ fn codex_shortcut_reports_elapsed_wait_and_restores_unconfirmed_input() {
     assert_eq!(a.current().draft.text().trim_end(), "Bekle\n\nTaslak");
     assert_eq!(queue(&a), ["A dosyasını atla"]);
     assert!(a.current().followups.queue.paused);
-    assert!(!sees(&a, "Bu tura iletilecek"));
-    assert!(!sees(&a, "Asistan mesajı aldı"));
+    assert!(!sees(&a, "İletilecek"));
+    assert!(!sees(&a, "Yanıt sürerken gönderildi"));
 }
 
 #[test]
@@ -343,7 +346,7 @@ fn pausing_and_removing_pending_directions_respects_the_original_turn() {
             let chat = Box::new(a.current().chat.clone());
             a.tab().apply_output(Output::Done(chat, Ok(())));
             assert!(a.current().followups.queue.paused);
-            assert!(!sees(&a, "Bu tura iletilecek"));
+            assert!(!sees(&a, "İletilecek"));
         } else {
             let _ = a.update(Msg::Queue(Action::Toggle));
             assert_eq!(direction(&a), Some("Üç"));
@@ -404,7 +407,7 @@ fn queue_labels_live_steering_only_when_there_is_room_and_the_turn_can_take_it()
     let mut w = Window::new();
     a.width = crate::testing::WINDOW.width;
     assert_eq!(
-        w.texts(&a).iter().filter(|s| *s == "Bu tura ilet").count(),
+        w.texts(&a).iter().filter(|s| *s == "Yanıta ilet").count(),
         2
     );
     assert!(
@@ -418,12 +421,12 @@ fn queue_labels_live_steering_only_when_there_is_room_and_the_turn_can_take_it()
             .any(|m| matches!(m, Msg::Queue(Action::Into(3))))
     );
     assert!(
-        w.clicked(&a, "Bu tura ilet")
+        w.clicked(&a, "Yanıta ilet")
             .iter()
             .any(|msg| matches!(msg, Msg::Queue(Action::Into(1))))
     );
     a.width = 500.;
-    assert!(!sees(&a, "Bu tura ilet"));
+    assert!(!sees(&a, "Yanıta ilet"));
     assert!(
         w.stops(&a)
             .iter()
@@ -431,5 +434,5 @@ fn queue_labels_live_steering_only_when_there_is_room_and_the_turn_can_take_it()
     );
     a.width = crate::testing::WINDOW.width;
     a.tab().followups.can_steer = false;
-    assert!(!sees(&a, "Bu tura ilet"));
+    assert!(!sees(&a, "Yanıta ilet"));
 }

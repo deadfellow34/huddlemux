@@ -313,7 +313,7 @@ impl App {
     fn board_news(&self, v: &Value, c: Ink) -> Option<(&'static str, Color)> {
         let t = self.board_tab(v)?;
         Some(match () {
-            _ if t.waiting() => ("Senden yanıt bekliyor", c.gold),
+            _ if t.awaits_user() => ("Senden yanıt bekliyor", c.gold),
             _ if t.busy => ("Çalışıyor", c.copper),
             _ if t.cancelled => ("Durduruldu", c.muted),
             _ if crate::jobs::failed(t).is_some() => ("Hata oldu", c.red),

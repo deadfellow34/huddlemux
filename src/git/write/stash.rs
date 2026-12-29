@@ -180,6 +180,10 @@ pub struct Aside {
     pub more: usize,
 }
 impl Aside {
+    /// The commit in which Git keeps the changes.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// The newest one that Ortak has put aside.
     pub fn find(dir: &Path) -> Result<Option<Self>> {
         let place = Place::find(dir)?;

@@ -37,6 +37,7 @@ impl App {
         ];
         // Each of these opens at its top.
         let (shown, body) = match here {
+            Access::Connect if self.sleeping() => (30, self.asleep_page(c)),
             Access::Connect => (0, self.computer_page(c)),
             Access::Ssh => (1 + self.ssh.place(), self.way_page(c)),
             Access::Share => (10, self.share_page(c)),

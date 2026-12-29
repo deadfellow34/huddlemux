@@ -16,7 +16,7 @@ pub(super) fn room(connection: Connection) -> (Hub, String, Tab) {
     let id = hub.0.lock().unwrap().slots[0].id.clone();
     (hub, id, tab)
 }
-fn call(h: &Hub, path: &str, token: &str, csrf: &str, body: Value) -> Page {
+pub(super) fn call(h: &Hub, path: &str, token: &str, csrf: &str, body: Value) -> Page {
     let cookie = format!("__Host-huddlemux-8743={token}");
     let headers = HashMap::from([
         ("host".to_owned(), "pc.lab.ts.net:8743"),
@@ -30,7 +30,7 @@ fn call(h: &Hub, path: &str, token: &str, csrf: &str, body: Value) -> Page {
         body.to_string().as_bytes(),
     )
 }
-fn pair(h: &Hub, rights: Rights) -> (String, String) {
+pub(super) fn pair(h: &Hub, rights: Rights) -> (String, String) {
     let Page::Json(body, Some(key)) = call(h, "pair", "", "pair", json!({})) else {
         panic!()
     };
@@ -343,7 +343,6 @@ fn questions_and_plans_stay_at_the_computer() {
         let (h, id, mut tab) = room(Connection::Claude);
         (tab.busy, tab.turn) = (true, 7);
         tab.pending.push(Request::of(12, 7, 6, ask, None));
-        assert!(safe_read(&tab, &tab.pending[0]).is_none());
         let revision = |tab: &Tab| {
             let mut state = h.0.lock().unwrap();
             state.slots[0].sync(tab, true);
@@ -395,7 +394,11 @@ fn an_answer_from_the_web_never_counts_for_a_question_or_a_plan() {
         (Ask::with_questions("Read", vec![question]), false),
     ] {
         let (h, id, mut tab) = room(Connection::Claude);
-        let (t, _) = pair(&h, Rights::default());
+        let rights = Rights {
+            decide: true,
+            ..Default::default()
+        };
+        let (t, _) = pair(&h, rights);
         let (worker, given) = crate::worker::Handle::asking(4);
         (tab.busy, tab.turn, tab.worker) = (true, 7, Some(worker));
         let (mut app, _) = App::new();
@@ -414,7 +417,7 @@ fn an_answer_from_the_web_never_counts_for_a_question_or_a_plan() {
                 };
                 s.queue.push_back(intent)
             }
-            h.consume(&mut app);
+            let _ = h.consume(&mut app);
             let answer = if yes { Answer::Allow } else { Answer::Deny };
             assert_eq!(given.try_recv().ok(), counts.then_some((7, 6, answer)));
             assert_eq!(app.tabs[0].pending.is_empty(), counts, "{ask:?}");
@@ -429,6 +432,7 @@ fn a_web_device_never_starts_an_agent_and_picks_no_mode() {
         write: true,
         cancel: true,
         decide: true,
+        approve: true,
     };
     for connection in [Connection::Codex, Connection::Claude, Connection::OpenAI] {
         let (h, id, mut tab) = room(connection);
@@ -467,7 +471,7 @@ fn a_web_device_never_starts_an_agent_and_picks_no_mode() {
                     act,
                 })
             }
-            h.consume(&mut app);
+            let _ = h.consume(&mut app);
         }
         assert!(h.0.lock().unwrap().queue.is_empty());
         assert!(asked.try_recv().is_err() && !app.tabs[0].busy);
@@ -537,8 +541,9 @@ fn a_shared_chat_never_carries_the_details_of_a_step() {
         write: true,
         cancel: true,
         decide: true,
+        approve: true,
     };
-    let shared = format!("{} {:?}", slot.page(rights, usize::MAX), slot.ring);
+    let shared = format!("{} {:?}", slot.page(rights, "x", usize::MAX), slot.ring);
     assert_eq!(tab.tools[0].input, "GİRDİ");
     for local in ["YAMA", "GİRDİ", "ÇIKTI", "NEDEN", "KOMUT"] {
         assert!(!shared.contains(local), "{local}: {shared}");
@@ -619,10 +624,11 @@ fn a_turn_in_a_terminal_is_shown_to_its_last_word() {
         write: true,
         cancel: true,
         decide: true,
+        approve: true,
     };
     let page = |a: &App| {
         hub.sync(a);
-        let page = hub.0.lock().unwrap().slots[0].page(all, usize::MAX);
+        let page = hub.0.lock().unwrap().slots[0].page(all, "x", usize::MAX);
         let last = page["messages"].as_array().unwrap().last().unwrap()["text"].clone();
         (page, last)
     };
@@ -687,7 +693,7 @@ fn a_page_learns_how_its_chat_stands_without_a_path_or_a_secret() {
     let hub = Hub::new(&a.tabs, &[12], &a.prefs).unwrap();
     assert!(hub.watched().is_empty(), "nobody looks yet");
     hub.sync(&a);
-    let page = || hub.0.lock().unwrap().slots[0].page(Rights::default(), usize::MAX);
+    let page = || hub.0.lock().unwrap().slots[0].page(Rights::default(), "x", usize::MAX);
     let before = page();
     let facts = &before["facts"];
     assert_eq!(

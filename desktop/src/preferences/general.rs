@@ -76,7 +76,11 @@ impl App {
         column![
             group(
                 "Açılış",
-                [Some(self.language_setting(c)), Some(self.keep_setting(c))],
+                [
+                    Some(self.language_setting(c)),
+                    Some(self.keep_setting(c)),
+                    Some(self.welcome_setting(c))
+                ],
                 c
             ),
             self.tray_settings(c),
@@ -118,6 +122,7 @@ impl App {
                     c,
                 )),
                 crate::awake::offered().then(|| self.awake_setting(c)),
+                Some(self.far_awake_setting(c)),
             ], c),
             group("Depolama ve geçmiş", [Some(setting(crate::suite::DialogKind::History.title(), "Proje geçmişini aç, saklama süresini ve disk sınırını ayarla.", kit::press("Geçmişi yönet", kit::Look::Outline, Some(crate::suite::Act::Open(crate::suite::DialogKind::History).into())),c))], c),
             group("Proje", rows, c)
@@ -126,7 +131,7 @@ impl App {
         .into()
     }
     /// Every language stands there by its own name.
-    fn language_setting(&self, c: Ink) -> El<'_> {
+    pub(crate) fn language_setting(&self, c: Ink) -> El<'_> {
         let (all, now) = (Language::ALL.to_vec(), self.prefs.language);
         let picker = kit::pick(all, Some(now), |one| Set::Language(one).into(), c);
         let hint = "Pencere, bildirimler ve Huddlemux’un asistanlara yazdıkları bu dilde olur. Yanıtların dilini Kişiselleştirme’den seçersin.";

@@ -282,9 +282,9 @@ fn the_pictures_of_a_message_come_from_the_log_or_from_their_place() {
         [(2, vec![held("a")])]
     );
 
-    // Codex names the files, and its model got them as they were.
+    // Codex names the files, and its model got them as they were then.
     let file = std::env::temp_dir().join(format!("ortak-story-{}.png", std::process::id()));
-    std::fs::write(&file, bytes("b")).unwrap();
+    std::fs::write(&file, bytes("changed")).unwrap();
     let copies = |names: &[&str]| {
         let parts = names.iter().map(|name| {
             let data = encoded(name);
@@ -307,18 +307,35 @@ fn the_pictures_of_a_message_come_from_the_log_or_from_their_place() {
     let gone = Path::new("/yok/ortak/c.png");
     let log = copies(&["b", "c"])
         + &asks("İki", &[&file, gone])
-        + &asks("Yalnız yolu", &[gone])
+        + &asks("Yalnız yolu", &[&file, gone])
         + &asks("Hiç", &[]);
     let read = sent(Connection::Codex, &log);
     std::fs::remove_file(&file).unwrap();
     assert_eq!(
         read,
         [
-            (2, vec![Sent::File(file), held("c")]),
-            (1, vec![]),
+            (2, vec![held("b"), held("c")]),
+            (2, vec![Sent::File(file)]),
             (0, vec![])
         ]
     );
+}
+
+#[test]
+fn a_page_does_not_unpack_the_pictures_of_the_page_before_it() {
+    let row = r#"{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"Bak"}]}}"#;
+    let chat = chat(Connection::Claude);
+    let log = Log::new(&format!("{row}\n{row}\n"));
+    let mut archive = Archive::new(&log.0, &chat, "").unwrap();
+    let mut reader = Reader::new(&chat);
+    reader
+        .prepare(&mut archive, Some(row.len() as u64 + 1))
+        .unwrap();
+    let first = reader.border();
+    reader.read(row.as_bytes());
+    let sent = reader.draft.entries.iter();
+    let sent: Vec<_> = sent.map(|e| (e.pictures, e.sent.len())).collect();
+    assert_eq!((first, sent), (1, vec![(1, 0), (1, 1)]));
 }
 
 #[test]

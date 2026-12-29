@@ -5,7 +5,6 @@ use crate::lang::pick;
 use crate::suite::ghost::Review;
 use huddlemux_core::git::worktree::Worktree;
 use huddlemux_core::{cache, git, secrets, system};
-use iced::widget::mouse_area;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -19,22 +18,29 @@ use std::{
 
 type Receipt = (u64, Option<u64>);
 type Check = Result<(bool, i32, String, Option<Receipt>), String>;
-const RECOVERY: &str = "Kayıt bulunamadı veya bu projeye ait değil.";
-const LIMIT: &str = "Süre, token veya maliyet sınırına ulaşıldı.";
-const MISSING_COST: &str = "Fiyat eksik. Dolar toplamı eksik olabilir.";
-const NEED_AGENT: &str = "Sağlayıcı hazır değil. Bağlantıyı kontrol et veya asistanı değiştir.";
-const NEED_VERIFY: &str = "Doğrulama komutunu ve proje bağlantısını kontrol et.";
+const RECOVERY: &str = "Bu projede kayıtlı bir zincir bulunamadı.";
+const LIMIT: &str = "Adımın süre, token veya harcama sınırı doldu.";
+pub(in crate::suite) const MISSING_COST: &str =
+    "Bu modelin fiyatı bilinmiyor, bu yüzden dolar sınırı tam uygulanamaz.";
+const NEED_AGENT: &str =
+    "Asistan hazır değil. Kurulumunu ve girişini kontrol et veya başka bir asistan seç.";
+const NEED_VERIFY: &str = "Test komutunu ve proje bağlantısını kontrol et.";
 pub(in crate::suite) const MAX_ROWS: usize = 32;
-const ENGINES: [Connection; 3] = [
+pub(in crate::suite) const ENGINES: [Connection; 3] = [
     Connection::Claude,
     Connection::Codex,
     Connection::LocalAcp(Profile::Antigravity),
 ];
-const GATES: [&str; 3] = ["Başarılıysa", "Hata olursa", "Her durumda"];
-const SHARES: [&str; 3] = ["Tam yanıt", "Özet", "Yalnızca hedef"];
+pub(in crate::suite) const GATES: [&str; 3] =
+    ["Önceki başarılıysa", "Önceki hata verdiyse", "Her durumda"];
+pub(in crate::suite) const SHARES: [&str; 3] = [
+    "Yanıtın tamamını",
+    "Yanıtın özetini",
+    "Hiçbir şey, yalnızca görevi",
+];
 
-const NO_MATCHING_STAGE: &str =
-    "Önceki aşamanın sonucuna uygun adım yok. Devam etmek için koşulları gözden geçir.";
+pub(in crate::suite) const NO_MATCHING_STAGE: &str =
+    "Önceki adımın sonucuna uyan bir adım yok. Adımların koşullarına bak.";
 
 pub(super) enum Start {
     Fresh,
@@ -44,8 +50,6 @@ pub(super) enum Start {
 #[derive(Clone, Debug)]
 pub enum Flow {
     Edit(usize),
-    Drag(usize),
-    Drop(usize),
     Shift(usize, usize),
     Remove(usize),
     Add,
@@ -59,14 +63,14 @@ pub enum Flow {
     Prepared(usize, Arc<AtomicBool>, Result<Box<Worktree>, String>),
     Inspect(usize),
     Inspected(Arc<Worktree>, Result<Arc<Review>, String>),
-    Page(Option<usize>),
+    /// Away from the changes of a step.
+    Shut,
     Strict(usize),
     Scan,
     Limit(usize),
     Pause,
     Resume,
     Load,
-    Save,
     Checked(u64, Check),
     Refresh,
     Refreshed(u64, Option<u64>),
@@ -79,29 +83,29 @@ impl From<Flow> for Msg {
 }
 
 #[derive(Default, Clone)]
-struct Config {
-    parallel: bool,
+pub(in crate::suite) struct Config {
+    pub(in crate::suite) parallel: bool,
     /// The first row pins its stage's checkout commit, even if that row
     /// itself uses the shared folder. Rewinding restores the original pin.
-    stage_base: Option<String>,
-    isolated: bool,
-    setup: String,
-    approval: Option<Project>,
+    pub(in crate::suite) stage_base: Option<String>,
+    pub(in crate::suite) isolated: bool,
+    pub(in crate::suite) setup: String,
+    pub(in crate::suite) approval: Option<Project>,
     // Only a human-readable receipt is persisted. Loaded paths are never used
     // as launch targets. Every retried writer gets a fresh checkout.
-    receipt: String,
-    checkout: Option<(Project, Arc<Worktree>)>,
-    gate: u8,
-    share: u8,
-    model: String,
-    effort: String,
-    minutes: String,
-    dollars: String,
-    tokens: String,
-    strict: bool,
+    pub(in crate::suite) receipt: String,
+    pub(in crate::suite) checkout: Option<(Project, Arc<Worktree>)>,
+    pub(in crate::suite) gate: u8,
+    pub(in crate::suite) share: u8,
+    pub(in crate::suite) model: String,
+    pub(in crate::suite) effort: String,
+    pub(in crate::suite) minutes: String,
+    pub(in crate::suite) dollars: String,
+    pub(in crate::suite) tokens: String,
+    pub(in crate::suite) strict: bool,
 }
 impl Config {
-    fn bounds(&self) -> Result<(u64, f64, u64), String> {
+    pub(in crate::suite) fn bounds(&self) -> Result<(u64, f64, u64), String> {
         let tokens = if self.tokens.is_empty() {
             0
         } else {
@@ -137,24 +141,23 @@ impl Config {
     }
 }
 
-struct Active {
-    run: Run,
-    start: Instant,
-    minutes: u64,
-    dollars: f64,
-    tokens: u64,
+pub(in crate::suite) struct Active {
+    pub(in crate::suite) run: Run,
+    pub(in crate::suite) start: Instant,
+    pub(in crate::suite) minutes: u64,
+    pub(in crate::suite) dollars: f64,
+    pub(in crate::suite) tokens: u64,
 }
-struct Preparing {
-    step: usize,
-    start: Instant,
-    cancel: Arc<AtomicBool>,
-    stop: std::sync::mpsc::Sender<()>,
+pub(in crate::suite) struct Preparing {
+    pub(in crate::suite) step: usize,
+    pub(in crate::suite) start: Instant,
+    pub(in crate::suite) cancel: Arc<AtomicBool>,
+    pub(in crate::suite) stop: std::sync::mpsc::Sender<()>,
 }
 
-struct Inspection {
-    tree: Arc<Worktree>,
-    result: Option<Result<Arc<Review>, String>>,
-    page: usize,
+pub(in crate::suite) struct Inspection {
+    pub(in crate::suite) tree: Arc<Worktree>,
+    pub(in crate::suite) result: Option<Result<Arc<Review>, String>>,
 }
 
 fn prepare_writer(
@@ -199,27 +202,26 @@ fn prepare_writer(
     Ok(tree)
 }
 
-pub(super) struct Graph {
-    settings: Vec<Config>,
-    limit: usize,
-    project: Option<Project>,
-    edit: Option<usize>,
-    drag: Option<usize>,
-    active: BTreeMap<usize, Active>,
-    preparing: Option<Preparing>,
-    ready: Option<usize>,
-    inspection: Option<Inspection>,
-    pause: bool,
-    stop: bool,
-    first: usize,
-    next: usize,
-    end: usize,
-    input: String,
-    answers: BTreeMap<usize, String>,
-    failed: bool,
-    warning: bool,
-    unpriced: bool,
-    blockers: Vec<String>,
+pub(in crate::suite) struct Graph {
+    pub(in crate::suite) settings: Vec<Config>,
+    pub(in crate::suite) limit: usize,
+    pub(in crate::suite) project: Option<Project>,
+    pub(in crate::suite) edit: Option<usize>,
+    pub(in crate::suite) active: BTreeMap<usize, Active>,
+    pub(in crate::suite) preparing: Option<Preparing>,
+    pub(in crate::suite) ready: Option<usize>,
+    pub(in crate::suite) inspection: Option<Inspection>,
+    pub(in crate::suite) pause: bool,
+    pub(in crate::suite) stop: bool,
+    pub(in crate::suite) first: usize,
+    pub(in crate::suite) next: usize,
+    pub(in crate::suite) end: usize,
+    pub(in crate::suite) input: String,
+    pub(in crate::suite) answers: BTreeMap<usize, String>,
+    pub(in crate::suite) failed: bool,
+    pub(in crate::suite) warning: bool,
+    pub(in crate::suite) unpriced: bool,
+    pub(in crate::suite) blockers: Vec<String>,
 }
 impl Default for Graph {
     fn default() -> Self {
@@ -228,7 +230,6 @@ impl Default for Graph {
             limit: 2,
             project: None,
             edit: None,
-            drag: None,
             active: BTreeMap::new(),
             preparing: None,
             ready: None,
@@ -282,7 +283,7 @@ impl Graph {
             .find(|&i| !self.settings[i].parallel)
             .unwrap_or(self.settings.len())
     }
-    fn stage_complete(&self, steps: &[PipeStep]) -> bool {
+    pub(in crate::suite) fn stage_complete(&self, steps: &[PipeStep]) -> bool {
         (self.first..self.stage_end(self.first))
             .all(|i| steps[i].done && self.answers.contains_key(&i))
     }
@@ -362,7 +363,7 @@ impl Graph {
             !rule.parallel && (rule.gate == 2 || (rule.gate == 1) == failed)
         })
     }
-    fn resume_stage(&self, steps: &[PipeStep]) -> Option<usize> {
+    pub(in crate::suite) fn resume_stage(&self, steps: &[PipeStep]) -> Option<usize> {
         if self.first == 0 {
             return Some(0);
         }
@@ -436,9 +437,9 @@ impl Graph {
 }
 
 #[derive(Default)]
-pub(super) struct Evidence {
-    pub(super) before: Option<u64>,
-    pub(super) current: Option<u64>,
+pub(in crate::suite) struct Evidence {
+    pub(in crate::suite) before: Option<u64>,
+    pub(in crate::suite) current: Option<u64>,
 }
 
 pub(super) fn stamp(dir: &Path) -> Option<u64> {
@@ -656,19 +657,8 @@ impl App {
                 .collect::<Vec<_>>(),
         )
     }
-    pub(in crate::suite) fn launch_pipeline_step(
-        &mut self,
-        idx: usize,
-        _input: String,
-        project: Project,
-    ) -> Task<Msg> {
-        let p = &mut self.extra.suite.pipeline;
-        // Custom templates carry no execution settings. Never inherit another chain's permissions.
-        p.flow = Graph::default();
-        self.start_graph(idx, project, Start::Fresh)
-    }
 
-    fn provider_ready(&self, project: &Project, agent: Connection) -> bool {
+    pub(in crate::suite) fn provider_ready(&self, project: &Project, agent: Connection) -> bool {
         if project.space.is_some() {
             return project == &self.automation_project(self.current())
                 && self.ssh_installed(agent);
@@ -689,7 +679,7 @@ impl App {
                     .ok()
                     .is_none_or(|m| !m.is_dir() || m.permissions().readonly()))
         {
-            failures.push("Hedef proje veya yazma izni kullanılamıyor.".into());
+            failures.push("Projeye ulaşılamıyor veya yazma izni kapalı.".into());
         }
         // A completed last stage can finish without launching another job.
         let launches = !keep_stage
@@ -712,8 +702,8 @@ impl App {
             if project.space.is_some() && p.flow.settings.get(i).is_some_and(|r| r.isolated) {
                 failures.push(
                     pick(
-                        "Ayrı çalışma ağacı için yerel Git projesi aç.",
-                        "Open a local Git project to use separate worktrees.",
+                        "Ayrı kopya için bu bilgisayardaki bir Git projesini aç.",
+                        "Open a Git project on this computer to use a separate copy.",
                     )
                     .into(),
                 );
@@ -805,7 +795,6 @@ impl App {
         p.flow.unpriced = false;
         p.flow.pause = false;
         p.flow.edit = None;
-        p.flow.drag = None;
         if idx == 0 {
             p.flow.input.clear()
         }
@@ -1093,9 +1082,7 @@ impl App {
                             current,
                         };
                         if ok && current != Some(before) {
-                            return Err(
-                                "Doğrulama sırasında dosyalar değişti. Yeniden dene.".into()
-                            );
+                            return Err("Test sürerken dosyalar değişti. Yeniden dene.".into());
                         }
                     }
                     Ok((ok, code, out))
@@ -1145,7 +1132,6 @@ impl App {
                 p.flow.inspection = Some(Inspection {
                     tree: tree.clone(),
                     result: None,
-                    page: 0,
                 });
                 return crate::app::blocking(
                     move || Review::load(&inspect).map(Arc::new),
@@ -1159,15 +1145,7 @@ impl App {
                     job.result = Some(result);
                 }
             }
-            Flow::Page(None) => p.flow.inspection = None,
-            Flow::Page(Some(n)) => {
-                if let Some(job) = &mut p.flow.inspection
-                    && let Some(Ok(review)) = &job.result
-                    && n < review.pages.len()
-                {
-                    job.page = n;
-                }
-            }
+            Flow::Shut => p.flow.inspection = None,
             Flow::Load => {
                 let load = || {
                     let path = file(&project)?;
@@ -1203,12 +1181,6 @@ impl App {
                 g.settings.resize(count, Config::default());
                 match act {
                     Flow::Edit(i) if i < count => g.edit = (g.edit != Some(i)).then_some(i),
-                    Flow::Drag(i) if i < count => g.drag = Some(i),
-                    Flow::Drop(i) if i < count => {
-                        if let Some(j) = g.drag.take().filter(|&j| j != i && j < count) {
-                            return self.flow_act(Flow::Shift(j, i));
-                        }
-                    }
                     Flow::Shift(i, j) if i < count && j < count => {
                         let row = p.steps.remove(i);
                         p.steps.insert(j, row);
@@ -1220,7 +1192,7 @@ impl App {
                     }
                     Flow::Add if count < MAX_ROWS => {
                         p.steps.push(PipeStep {
-                            role: format!("Step {}", count + 1),
+                            role: format!("{} {}", crate::lang::say("Adım"), count + 1),
                             conn: Connection::Codex,
                             instruction: String::new(),
                             tab: None,
@@ -1293,397 +1265,11 @@ impl App {
                             _ => {}
                         }
                     }
-                    Flow::Save => {
-                        if g.project
-                            .as_ref()
-                            .is_none_or(|old| old.storage_key() != project.storage_key())
-                        {
-                            g.reset_recovery();
-                        }
-                        g.project = Some(project);
-                        p.save();
-                        if !p.flow.warning {
-                            return self.toast(Toast::new("Zincir kaydedildi."));
-                        }
-                    }
                     _ => {}
                 }
             }
         }
         Task::none()
-    }
-
-    pub(super) fn evidence_view(&self, c: Ink) -> El<'_> {
-        let v = &self.extra.suite.verify;
-        let e = &v.evidence;
-        let (title, color) = match (e.before, e.current) {
-            (Some(a), Some(b)) if a == b => ("Son kontrolde dosyalar aynıydı.", c.muted),
-            (Some(_), Some(_)) => ("Dosyalar değişti. Son sonuç güncel değil.", c.gold),
-            _ => ("Dosya durumu doğrulanamadı.", c.muted),
-        };
-        row![
-            small(title, color),
-            space().width(Fill),
-            e.before.map(|_| press_small(
-                "Güncelliği kontrol et",
-                Look::Outline,
-                Some(Flow::Refresh.into())
-            ))
-        ]
-        .align_y(Center)
-        .into()
-    }
-
-    pub(super) fn graph_editor(&self, c: Ink) -> El<'_> {
-        let p = &self.extra.suite.pipeline;
-        let g = &p.flow;
-        let target = self.automation_project(self.current());
-        let resume = g
-            .project
-            .as_ref()
-            .is_some_and(|old| old.storage_key() == target.storage_key());
-        let parallel = g.settings.iter().any(|r| r.parallel);
-        let mut body = Column::new().spacing(6);
-        if !p.running {
-            body = body.push(
-                row![
-                    small("Eşzamanlı adım", c.muted),
-                    segmented(
-                        ["1", "2", "3", "4"].into_iter().enumerate().map(|(i, t)| (
-                            t,
-                            i + 1 == g.limit,
-                            Flow::Limit(i + 1).into()
-                        )),
-                        c
-                    ),
-                    space().width(Fill),
-                    press_small("Yükle", Look::Outline, Some(Flow::Load.into())),
-                    press_small("Kaydet", Look::Outline, Some(Flow::Save.into())),
-                    press_small(
-                        "+",
-                        Look::Outline,
-                        (p.steps.len() < MAX_ROWS).then_some(Flow::Add.into())
-                    )
-                ]
-                .align_y(Center)
-                .spacing(5),
-            );
-        }
-        if g.unpriced {
-            body = body.push(small(MISSING_COST, c.gold));
-        }
-        if !p.running {
-            for note in &g.blockers {
-                body = body.push(small(note.clone(), c.red));
-            }
-            body = body.push(
-                row![
-                    small("Başlangıç denetimi", c.fg),
-                    space().width(Fill),
-                    target.space.is_none().then(|| press_small(
-                        "Yenile",
-                        Look::Outline,
-                        Some(Flow::Scan.into())
-                    )),
-                    press_small(
-                        "Dosya çakışmaları",
-                        Look::Outline,
-                        Some(Act::Open(DialogKind::Conflicts).into())
-                    ),
-                    press_small(
-                        "Doğrulama",
-                        Look::Outline,
-                        Some(Act::Open(DialogKind::Verify).into())
-                    )
-                ]
-                .spacing(5)
-                .align_y(Center),
-            );
-        }
-        if parallel {
-            body = body.push(small(
-                pick("Dosya yazan paralel adımlara ayrı çalışma ağacı seçebilirsin. Diğer adımlar proje klasörünü paylaşır.", "Give parallel writers separate worktrees. All other steps share the project folder."),
-                c.gold,
-            ));
-        }
-        if g.settings.iter().any(|r| r.isolated) {
-            body=body.push(small(pick("Her ayrı ağaç yerel HEAD’den başlar. Kaydedilmemiş düzenlemeler taşınmaz. Git filtreleri ve etkin doğrulama komutu çalışabilir. Dallar ve klasörler diskte kalır, otomatik birleşmez.", "Separate trees start at local HEAD. Uncommitted changes stay behind. Git filters and enabled verification may run. Branches and folders remain on disk. Merge manually."),c.gold));
-        }
-        if g.stop && p.running {
-            body = body.push(small(crate::app::STOPPING, c.gold))
-        }
-        if g.pause && p.running {
-            body = body.push(small("Çalışan adımlar bitince duracak.", c.gold))
-        }
-        let mut stage = 0;
-        for (i, s) in p.steps.iter().enumerate() {
-            let rule = g.settings.get(i).cloned().unwrap_or_default();
-            if !rule.parallel {
-                stage += 1
-            }
-            let tone = if s.failed {
-                c.red
-            } else if s.done {
-                c.success
-            } else if g.active.contains_key(&i) {
-                c.copper
-            } else {
-                c.muted
-            };
-            let symbol = if rule.parallel { "⤷" } else { "↓" };
-            let mut line = row![
-                lamp(tone),
-                small(
-                    format!(
-                        "{symbol} {stage} · {} · {}",
-                        cut(&s.role, 28),
-                        short_name(s.conn)
-                    ),
-                    c.fg
-                )
-            ]
-            .align_y(Center)
-            .spacing(5);
-            if !rule.parallel && i > 0 {
-                line = line.push(small(GATES[rule.gate as usize], c.muted))
-            }
-            line = line.push(space().width(Fill));
-            if let Some(id) = s.tab {
-                line = line.push(press_small(
-                    "Sohbete git",
-                    Look::Outline,
-                    Some(Msg::Focus(id)),
-                ))
-            }
-            if !p.running {
-                line = line
-                    .push(press_small(
-                        "↑",
-                        Look::Plain,
-                        i.checked_sub(1).map(|j| Flow::Shift(i, j).into()),
-                    ))
-                    .push(press_small(
-                        "↓",
-                        Look::Plain,
-                        (i + 1 < p.steps.len()).then(|| Flow::Shift(i, i + 1).into()),
-                    ))
-                    .push(press_small(
-                        "Düzenle",
-                        Look::Outline,
-                        Some(Flow::Edit(i).into()),
-                    ));
-            }
-            let node = container(line)
-                .padding([7, 9])
-                .width(Fill)
-                .style(move |_| surface(c.sunken, c.line(), 8.));
-            let item: El<'_> = if p.running {
-                node.into()
-            } else {
-                mouse_area(node)
-                    .on_press(Flow::Drag(i).into())
-                    .on_release(Flow::Drop(i).into())
-                    .into()
-            };
-            body = body.push(item);
-            if g.preparing.as_ref().is_some_and(|prep| prep.step == i) {
-                body = body.push(small(
-                    pick("Çalışma ağacı hazırlanıyor…", "Preparing worktree…"),
-                    c.copper,
-                ));
-            } else if rule.isolated {
-                body = body.push(small(
-                    pick("Ayrı Git çalışma ağacı", "Separate Git worktree"),
-                    c.muted,
-                ));
-            }
-            if !rule.receipt.is_empty() {
-                body = body.push(small(
-                    format!("{} · {}", pick("Son kopya", "Last checkout"), rule.receipt),
-                    c.muted,
-                ));
-            }
-            if !p.running
-                && let Some((owner, tree)) = &rule.checkout
-                && owner == &target
-            {
-                let busy = g
-                    .inspection
-                    .as_ref()
-                    .is_some_and(|job| job.result.is_none());
-                body = body.push(press_small(
-                    pick("Fark ve birleştirme etkisi", "Diff and merge impact"),
-                    Look::Outline,
-                    (!busy).then(|| Flow::Inspect(i).into()),
-                ));
-                if let Some(job) = &g.inspection
-                    && Arc::ptr_eq(&job.tree, tree)
-                {
-                    body = body.push(match &job.result {
-                        None => small(pick("Denetleniyor…", "Checking…"), c.muted),
-                        Some(Err(why)) => small(why, c.red),
-                        Some(Ok(r)) => r.show(job.page, c, |n| Flow::Page(n).into()),
-                    });
-                }
-            }
-            if !p.running {
-                if !self.provider_ready(&target, s.conn) {
-                    body = body.push(small(NEED_AGENT, c.red));
-                }
-                if huddlemux_core::hud::estimate(rule.model.trim(), Default::default()).is_none() {
-                    body = body.push(small(MISSING_COST, c.gold));
-                }
-            }
-            if !p.running && g.edit == Some(i) {
-                let edit = |label: &str, v: &str, k| {
-                    field(label, v).on_input(move |s| Flow::Text(i, k, s).into())
-                };
-                body = body.push(
-                    row![
-                        edit("Adım rolü", &s.role, 0),
-                        segmented(
-                            ["Claude", "Codex", "AGY"]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(n, t)| (t, s.conn == ENGINES[n], Flow::Agent(i, n).into())),
-                            c
-                        ),
-                        press_small(
-                            "Sil",
-                            Look::Danger,
-                            (p.steps.len() > 1).then(|| Flow::Remove(i).into())
-                        )
-                    ]
-                    .spacing(6)
-                    .align_y(Center),
-                );
-                body = body.push(edit("Adım talimatı…", &s.instruction, 1));
-                if target.space.is_none() || rule.isolated {
-                    body = body.push(
-                        row![
-                            small(
-                                pick("Ayrı Git çalışma ağacı", "Separate Git worktree"),
-                                c.fg
-                            ),
-                            switch(rule.isolated, Flow::Isolate(i).into(), c)
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    );
-                    if rule.isolated {
-                        body = body.push(edit(
-                            pick("İsteğe bağlı hazırlık komutu", "Optional setup command"),
-                            &rule.setup,
-                            7,
-                        ));
-                        if !rule.setup.trim().is_empty() {
-                            body=body.push(row![switch(rule.approval.as_ref()==Some(&target),Flow::ApproveSetup(i).into(),c),
-                                small(pick("Bu komutu yeni kopyada kabukla çalıştır. Sistem erişimi sınırlanmaz. Süre sınırı 5 dk.", "Run this shell command in the new checkout with system access. Timeout 5 min."),c.gold)].spacing(6).align_y(Center));
-                        }
-                    }
-                }
-                body = body.push(
-                    row![
-                        edit("Model", &rule.model, 2),
-                        edit("Çaba", &rule.effort, 3),
-                        edit("Dakika", &rule.minutes, 4),
-                        edit("USD", &rule.dollars, 5),
-                        edit("Token", &rule.tokens, 6)
-                    ]
-                    .spacing(6),
-                );
-                body = body.push(small(
-                    "Sınırlar bildirilen maliyete ve geçen süreye göre uygulanır.",
-                    c.muted,
-                ));
-                body = body.push(
-                    row![
-                        small("Fiyat eksikse duraklat", c.fg),
-                        switch(rule.strict, Flow::Strict(i).into(), c)
-                    ]
-                    .spacing(6)
-                    .align_y(Center),
-                );
-                if let Err(why) = rule.bounds() {
-                    body = body.push(small(why, c.red));
-                }
-                if i > 0 {
-                    body = body.push(
-                        row![
-                            small("Öncekiyle paralel", c.fg),
-                            switch(rule.parallel, Flow::Parallel(i).into(), c)
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    );
-                    if !rule.parallel {
-                        body = body.push(segmented(
-                            GATES.into_iter().enumerate().map(|(n, label)| {
-                                (label, rule.gate == n as u8, Flow::Gate(i, n as u8).into())
-                            }),
-                            c,
-                        ));
-                        body = body.push(
-                            row![
-                                small("Aktarım", c.muted),
-                                segmented(
-                                    SHARES.into_iter().enumerate().map(|(n, label)| (
-                                        label,
-                                        rule.share == n as u8,
-                                        Flow::Share(i, n as u8).into()
-                                    )),
-                                    c
-                                )
-                            ]
-                            .spacing(6)
-                            .align_y(Center),
-                        );
-                        body = body.push(small(
-                            pick("Özet 2.000 karakteri tüm ajanlara paylaştırır. Kısaltılan raporlarda … görünür.", "The summary shares 2,000 characters across agents. A … marks a shortened report."),
-                            c.muted,
-                        ));
-                    }
-                }
-            }
-        }
-        if g.warning {
-            body = body.push(small("Zincir kaydedilemedi.", c.red))
-        }
-        if !p.running && resume {
-            let Some(first) = g.resume_stage(&p.steps) else {
-                return body.push(small(NO_MATCHING_STAGE, c.gold)).into();
-            };
-            let completed = first == g.first && g.stage_complete(&p.steps);
-            let payload = (!completed).then(|| g.payload(first, &p.prompt, &p.steps));
-            let label = match &payload {
-                Some(text) => format!(
-                    "{} · {} · ~{} token",
-                    crate::lang::say("Adım"),
-                    first + 1,
-                    text.chars().count().div_ceil(4)
-                ),
-                None => "Aşama tamamlandı. Devam edersen uygun bir sonraki aşama varsa başlar."
-                    .to_owned(),
-            };
-            body = body.push(
-                row![
-                    small(label, c.muted),
-                    space().width(Fill),
-                    press_small(
-                        "Aşamadan devam et",
-                        Look::Outline,
-                        (!p.prompt.trim().is_empty()).then(|| Flow::Resume.into())
-                    )
-                ]
-                .align_y(Center),
-            );
-            if !g.input.is_empty()
-                && let Some(text) = payload
-            {
-                body = body.push(small(cut(&text, 280), c.muted))
-            }
-        }
-        body.into()
     }
 }
 
@@ -1779,13 +1365,10 @@ mod tests {
         assert_eq!(v.tested.as_ref().unwrap().dir, first.to_str().unwrap());
         assert_eq!(v.project.as_ref().unwrap().dir, origin.to_str().unwrap());
         let text = crate::testing::Window::new()
-            .read(a.verify_card(a.ink()))
+            .read(a.suite_card(crate::suite::DialogKind::Verify, a.ink()))
             .join("\n");
         assert!(text.contains(first.to_str().unwrap()), "{text}");
-        assert!(
-            !text.contains(crate::lang::say("Son doğrulama geçti.").as_ref()),
-            "{text}"
-        );
+        assert!(!text.contains("Test geçti."), "{text}");
         std::fs::write(first.join("change"), "new").unwrap();
         let task = a.flow_act(Flow::Refresh);
         crate::testing::run(&mut a, task, |msg| {

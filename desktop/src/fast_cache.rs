@@ -6,7 +6,11 @@
 //! Files live under `~/.huddlemux/cache/` with private permissions, may include chat text,
 //! and can be cleared in one click from Settings → About.
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
-use huddlemux_core::{cache::hash, system};
+use huddlemux_core::{
+    cache::hash,
+    files::{Files, pack},
+    system,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -160,6 +164,42 @@ impl ChatWriter {
         self.saved = stamp();
         Ok(true)
     }
+}
+
+/// Lists of files of projects on other computers.
+const MAX_LISTS: usize = 30;
+
+fn files_path(base: &Path, space: &str) -> PathBuf {
+    base.join("files")
+        .join(format!("{:016x}.z", hash(("files", space))))
+}
+/// Keeps the names of the files of a project on another computer, with the stamp that it
+/// knows them by.
+pub(crate) fn save_files(space: String, (stamp, files): (String, Arc<Files>)) {
+    let Some(base) = root() else { return };
+    background_save(move || {
+        let _ = save_files_at(&base, &space, &stamp, &files);
+    });
+}
+fn save_files_at(base: &Path, space: &str, stamp: &str, files: &Files) -> Result<(), String> {
+    let all = pack::pack(files.paths.iter().map(String::as_str));
+    let list = json!({"space":space, "stamp":stamp, "some":files.truncated, "all":all});
+    if deflate_write(&files_path(base, space), &list)? {
+        prune_stories(&base.join("files"), MAX_LISTS, MAX_STORY_BYTES);
+    }
+    Ok(())
+}
+pub(crate) fn load_files(space: &str) -> Option<(String, Arc<Files>)> {
+    load_files_at(&root()?, space)
+}
+fn load_files_at(base: &Path, space: &str) -> Option<(String, Arc<Files>)> {
+    let raw = inflate_read(&files_path(base, space))?;
+    let list: Value = serde_json::from_slice(&raw).ok()?;
+    let word = |key: &str| list[key].as_str();
+    let paths = pack::unpack(word("all").filter(|_| word("space") == Some(space))?)?;
+    let truncated = list["some"] == true;
+    let files = Arc::new(Files { paths, truncated });
+    Some((word("stamp")?.to_owned(), files))
 }
 
 /// Loads the last cached SSH chat-list payload for `host_id`, if present.
@@ -387,6 +427,23 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_files_of_a_project_over_there_are_known_the_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files {
+            paths: vec!["src/".into(), "src/ödeme.rs".into()],
+            truncated: true,
+        };
+        save_files_at(dir.path(), "ofis#a", "1-2", &files).unwrap();
+        let (stamp, found) = load_files_at(dir.path(), "ofis#a").unwrap();
+        assert_eq!((&*stamp, &*found), ("1-2", &files));
+        assert!(load_files_at(dir.path(), "ofis#b").is_none());
+        // Somebody wrote something else there.
+        let path = files_path(dir.path(), "ofis#a");
+        deflate_write(&path, &json!({"space":"ofis#a","stamp":"1","all":"0 ../a"})).unwrap();
+        assert!(load_files_at(dir.path(), "ofis#a").is_none());
+    }
 
     #[test]
     fn the_cache_keeps_only_the_stop_marker_and_its_time() {

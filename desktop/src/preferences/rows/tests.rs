@@ -129,9 +129,16 @@ fn nothing_but_headings_stands_outside_the_rows() {
     a.system_dark = true;
     assert_eq!(rest(&mut a, SettingsTab::Look), looks);
     let chat = [
+        "Yeni sohbetler",
+        "Bu bilgisayarda ve SSH ile açtığın yeni sohbetlerde geçerlidir. Açık sohbetler değişmez.",
         "Mesaj yazma",
         "Yanıtın arkasındaki iş",
         "Bu seçenekler yalnızca görünümü değiştirir, modelin çabası aynı kalır.",
+        "Tarayıcı",
+        "Claude, Chrome’da oturum açtığın sitelere senin hesabınla girer. Tam yetkide çoğu işlemi sormadan yapar. Sonraki mesajda geçerli olur, sohbette /chrome ile de açıp kapatırsın.",
+        "Yeni sohbetlerde bağlam boyutu",
+        "Bir sohbetin boyutunu /context ile değiştirirsin, orada başka bir sayı da yazabilirsin. Büyük boyutta her mesaj daha çok kota harcar.",
+        "Antigravity bağlam boyutunu kendisi belirler. Huddlemux bunu değiştiremez.",
         "Eş zamanlı alt ajan sınırı",
         "1–255 arası bir sayı gir. Sağlayıcının varsayılanı için alanı boşalt. Sohbette ayrı bir sınır seçersen o değer geçerli olur.",
         "İzin politikası",

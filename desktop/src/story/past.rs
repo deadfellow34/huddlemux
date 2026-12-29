@@ -103,6 +103,18 @@ fn restored(docs: &mut Vec<Doc>, mut row: Message) -> Doc {
     }
     Doc::from_message(row)
 }
+/// A message of a log that is followed while it grows, below these docs. What it carries over
+/// from another assistant comes before it, unless that stands there already.
+pub(crate) fn asked(docs: &[Doc], entry: Entry) -> Option<(Vec<Doc>, Doc)> {
+    let mut quotes = Vec::new();
+    let mut doc = recorded(entry, |m| restored(&mut quotes, m))?;
+    let told: Vec<_> = quotes.iter().map(|d| (d.user, d.raw.clone())).collect();
+    if doc.continued && same_context(docs, &told) {
+        quotes.clear();
+        doc.continued = false
+    }
+    Some((quotes, doc))
+}
 /// The last message that carried something had the same quotes.
 fn same_context(docs: &[Doc], quotes: &[(bool, String)]) -> bool {
     let quotes = quotes.iter().map(|(user, text)| (*user, text.as_str()));

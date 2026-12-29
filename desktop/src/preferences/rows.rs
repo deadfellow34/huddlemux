@@ -4,6 +4,7 @@
 use super::{Leaf, PAGES, PREFERENCES};
 use crate::{
     app::{App, Msg, SettingsTab},
+    seek::plain,
     theme::{RADIUS, colors, surface},
     view::El,
 };
@@ -43,6 +44,33 @@ pub(crate) struct Row {
     pub title: String,
     /// What it says besides its name.
     pub words: String,
+}
+
+impl Row {
+    /// What it is found by, here and in the palette, each with its weight: its name, what
+    /// it does and its page, in both languages, and what else people call it.
+    pub(crate) fn names(&self) -> Vec<(String, f32)> {
+        let english = |words: &str| crate::lang::table_of(words).unwrap_or_default();
+        let names = [
+            (&*self.title, 0.8),
+            (english(&self.title), 0.7),
+            (&self.words, 0.4),
+            (english(&self.words), 0.35),
+            (self.page.title, 0.3),
+        ];
+        let names = names.map(|(name, weight)| (plain(name), weight));
+        let other = (super::search::other_words(&self.title), 0.5);
+        let all = names.into_iter().chain([other]);
+        all.filter(|(name, _)| !name.is_empty()).collect()
+    }
+}
+impl Leaf {
+    /// The same for the page itself.
+    pub(super) fn names(&self) -> Vec<(String, f32)> {
+        let english = crate::lang::table_of(self.title).unwrap_or_default();
+        let names = [(self.title, 0.85), (english, 0.75), (self.words, 0.45)];
+        names.map(|(name, weight)| (plain(name), weight)).into()
+    }
 }
 
 /// What a row says, and how strongly it stands out.

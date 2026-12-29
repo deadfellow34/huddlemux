@@ -99,9 +99,9 @@ pub(super) fn sort(name: &str, before: &str) -> Option<Sort> {
         _ if ends(last, &PASSWORDS) => Sort::Word,
         _ if key && KEYED.contains(&prev) => Sort::Token,
         "id" if prev == "session" => Sort::Token,
-        "credential" | "credentials" | "jwt" | "sessionid" | "sid" | "pass" => Sort::Token,
+        "credential" | "credentials" | "jwt" | "sessionid" | "sid" | "pass" | "pw" => Sort::Token,
         _ if ends(last, &["token", "apikey"]) => Sort::Token,
-        _ if loud && any(&["secret", "password", "passwd", "pass", "pwd"]) => Sort::Word,
+        _ if loud && any(&["secret", "password", "passwd", "pass", "pwd", "pw"]) => Sort::Word,
         _ if loud && any(&["token", "credential", "credentials"]) => Sort::Token,
         "auth" | "sig" | "signature" => Sort::Maybe,
         _ if key => Sort::Maybe,
@@ -154,6 +154,13 @@ fn sign(text: &str, at: usize) -> Result<usize, usize> {
         Err(at + rest.chars().next().map_or(1, char::len_utf8))
     }
 }
+/// `PWD=/Users/ada` is the folder of a shell.
+fn folder(name: &str, value: &str) -> bool {
+    matches!(name, "PWD" | "OLDPWD")
+        && value
+            .trim_start_matches(['"', '\''])
+            .starts_with(['/', '~'])
+}
 /// Every value behind a sign: `password=…`, "Şifre: …", `:token => "…"`, a row of a table.
 pub(super) fn values(spots: &mut Spots, line: Range<usize>) {
     let text = spots.text;
@@ -165,6 +172,7 @@ pub(super) fn values(spots: &mut Spots, line: Range<usize>) {
             Err(next) => next,
             Ok(after) => {
                 if let Some((name, before)) = name(&head[line.start..start])
+                    && !folder(name, &head[after..])
                     && let Some(sort) = sort(name, &before)
                     && let Some(spot) = Value::new(text, name, sort, start).after(after..line.end)
                 {

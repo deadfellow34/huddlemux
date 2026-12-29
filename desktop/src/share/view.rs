@@ -104,7 +104,8 @@ pub(super) fn says(rights: Rights) -> String {
     let more = [
         (rights.write, "mesaj gönderir"),
         (rights.cancel, "yanıtı durdurur"),
-        (rights.decide, "belge izni verir"),
+        (rights.decide && !rights.approve, "belge izni verir"),
+        (rights.approve, "izinleri onaylar"),
     ];
     let more: Vec<_> = more.iter().filter(|(on, _)| *on).map(|v| v.1).collect();
     match more.as_slice() {
@@ -130,6 +131,11 @@ fn choices<'a>(rights: Rights, to: impl Fn(Right) -> Control, c: Ink) -> El<'a> 
             "Belge okumaya izin versin",
             "Yalnızca README.md gibi belgeleri okuma izni. Diğer izinler bu bilgisayarda kalır.",
             Right::Decide,
+        ),
+        (
+            "İzinleri onaylasın",
+            "İstek telefonda tam görünür: komutlar, dosya değişiklikleri, yollar. Bir kez izin verir ya da reddeder, soruları yanıtlar. Paylaşım bitene kadar bağlı kalır.",
+            Right::Approve,
         ),
     ];
     let rows = all.map(|(name, hint, right)| {
@@ -309,6 +315,7 @@ impl App {
             self.share_asks(&s, c),
             card,
             self.share_devices(&s, c),
+            told(&s, c),
             self.share_shown(&s, c)
         ]
         .spacing(22)
@@ -483,6 +490,18 @@ impl App {
         let head = row![container(heading("Bağlı cihazlar", c)).width(Fill), all];
         column![head.align_y(Center), list].spacing(8).into()
     }
+}
+/// What was answered from other devices, the newest first.
+fn told<'a>(s: &State, c: Ink) -> Option<El<'a>> {
+    let rows = s.told.iter().rev().take(5).map(|told| {
+        let words = fit::own(told.words.clone()).size(13.).color(c.fg);
+        let at = small(time::clock(told.at), c.muted);
+        row![at, words.width(Fill)].spacing(12).into()
+    });
+    let list = (!s.told.is_empty()).then(|| sheet(rows, Padding::from([8, 14]), c))?;
+    let words = "Hepsi bu bilgisayarda, Huddlemux klasöründeki share-log.txt dosyasında durur.";
+    let head = heading("Telefondan verilen yanıtlar", c);
+    Some(column![head, list, small(words, c.muted)].spacing(8).into())
 }
 fn device_label(d: &super::Device) -> String {
     let came = time::now() - d.at.elapsed().as_secs() as i64;

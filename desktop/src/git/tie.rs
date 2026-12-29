@@ -2,6 +2,7 @@
 use super::{
     Call, Repo,
     run::{Errand, What},
+    there::is_far,
 };
 use crate::lang::text;
 use crate::{
@@ -19,6 +20,7 @@ use iced::{
     Task,
     widget::{column, row},
 };
+use serde_json::json;
 use std::path::PathBuf;
 
 const ADDRESS: &str = "git-address";
@@ -75,19 +77,26 @@ impl App {
     }
     /// Opens the question. What was typed before is still there.
     pub(super) fn ask_address(&mut self, dir: PathBuf) -> Task<Msg> {
-        let repo = self.repos.entry(dir).or_default();
-        if repo.run.is_some() || repo.tied() {
-            return Task::none();
+        let locked = is_far(&dir).then(|| self.wire(&dir, true).err()).flatten();
+        if let Some(why) = locked {
+            return self.refuse(&dir, What::Tie, why);
         }
+        let free = |r: &&mut Repo| r.run.is_none() && !r.tied();
+        let Some(repo) = self.at_hand(&dir).filter(free) else {
+            return Task::none();
+        };
         repo.tie.open = true;
         layer::take(ADDRESS)
     }
     pub(super) fn address_typed(&mut self, dir: PathBuf, typed: String) {
-        let tie = &mut self.repos.entry(dir).or_default().tie;
-        (tie.typed, tie.wrong) = (typed, String::new())
+        if let Some(repo) = self.at_hand(&dir) {
+            (repo.tie.typed, repo.tie.wrong) = (typed, String::new())
+        }
     }
     pub(super) fn tie_to(&mut self, dir: PathBuf, yes: bool) -> Task<Msg> {
-        let tie = &mut self.repos.entry(dir.clone()).or_default().tie;
+        let Some(tie) = self.at_hand(&dir).map(|repo| &mut repo.tie) else {
+            return Task::none();
+        };
         if !std::mem::take(&mut tie.open) {
             return Task::none();
         }
@@ -98,7 +107,13 @@ impl App {
         match address(&tie.typed) {
             Ok(address) => {
                 tie.wrong.clear();
-                let errand = self.set_off(dir, Errand::Tie(address), false);
+                let errand = match is_far(&dir) {
+                    true => {
+                        let ask = json!({"what":"tie","address":address});
+                        self.sets_off_there(dir, What::Tie, ask, false)
+                    }
+                    false => self.set_off(dir, Errand::Tie(address), false),
+                };
                 Task::batch([errand, focus()])
             }
             Err(why) => {

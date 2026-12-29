@@ -146,10 +146,8 @@ impl App {
 }
 /// The command that signs in, with a button that runs it where that is possible.
 fn signing<'a>(conn: Connection, line: &'static str, c: Ink) -> El<'a> {
-    let run = terminal::offered().then(|| {
-        let act = terminal::Act::Login(conn, line).into();
-        press("Terminalde çalıştır", Look::Outline, Some(act))
-    });
+    let act = terminal::Act::Login(conn, line).into();
+    let run = press("Terminalde çalıştır", Look::Outline, Some(act));
     row![command(line, false, c), run]
         .spacing(8)
         .align_y(Center)

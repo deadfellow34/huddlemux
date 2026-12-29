@@ -5,6 +5,7 @@ use super::{
     look::keep_past,
     repo::Seen,
     sheet::{self, Sheet, hollow},
+    split,
     state::{Mood, Way, plea, state},
     view::stripe,
     whole::Brings,
@@ -18,8 +19,8 @@ use crate::{
     navigation::tool,
     palette::{Level, Move},
     ssh::Target,
-    theme::{Ink, weight},
-    view::{El, glyph, line},
+    theme::Ink,
+    view::{El, glyph, small},
     work::Git,
 };
 use huddlemux_core::git::{
@@ -32,18 +33,17 @@ use iced::{
     Alignment::Center,
     Length::Fill,
     Task,
-    font::Weight,
-    widget::{column, row, tooltip},
+    widget::{container, row, tooltip},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
-const THERE: &str = "Dosyalar ve commit’ler bu bilgisayarda.";
+pub(super) const THERE: &str = "Dosyalar ve commit’ler bu bilgisayarda.";
 const LOOK: &str = "/git --all";
 /// The same without the lines, for an Ortak there that gives up when there are too many.
 const NAMES: &str = "/git status";
 const APART: &str = "Farkların hepsi birden gelmedi. Dosyaları soldan tek tek aç.";
-const LOG: &str = "/git log";
+pub(super) const LOG: &str = "/git log";
 const UNKNOWN: &str = "Bu sohbetin kaydı uzak bilgisayarda okunamadı.";
 
 fn typed(line: String) -> Value {
@@ -155,6 +155,10 @@ impl App {
             self.repo()
         }
     }
+    /// The part of the Git page that is open.
+    pub(crate) fn shown_pane(&self) -> Option<Pane> {
+        self.shown_repo().map(|repo| repo.pane)
+    }
     pub(super) fn shown_mut(&mut self) -> Option<&mut Repo> {
         if self.current().ssh.is_some() {
             return Some(&mut self.tab().far);
@@ -184,10 +188,6 @@ impl App {
             }
             Call::Open(path) => return self.far_show(Side::File(path)),
             Call::All => return self.far_show(Side::All),
-            Call::Fold(folder) => {
-                repo.fold(&folder);
-                return Task::none();
-            }
             Call::Commit(id) => return self.far_show(Side::Commit(id)),
             Call::Part(path) => return self.far_show(Side::Part(path)),
             Call::Next(down) => {
@@ -218,9 +218,6 @@ impl App {
             Call::Merge => return self.palette_event(Move::Open(Level::Merge, String::new())),
             Call::Switch(name, new) => return self.road_to(&name, new),
             Call::Take(from) => return self.road_in(from),
-            Call::Older => {
-                json!({"action":"command","line":LOG,"skip":repo.past.len(),"filters":repo.applied_filters})
-            }
             Call::CheckWhole => return repo.checks_whole(),
             Call::Check => {
                 repo.leaves_whole();
@@ -233,6 +230,10 @@ impl App {
                 let word = if on { "on" } else { "off" };
                 typed(format!("/review auto {word}"))
             }
+            // A failure has more to tell than how the branch stands.
+            Call::Hand if repo.last.as_ref().is_some_and(|last| last.failed) => {
+                return self.hand_over();
+            }
             Call::Hand => {
                 let words = repo.status.as_deref().and_then(wish);
                 let words = words.map(|words| self.placed(&words));
@@ -242,27 +243,19 @@ impl App {
                 repo.turn(Side::Report(id));
                 return Task::none();
             }
-            Call::More => {
-                repo.shown = repo.shown.saturating_add(sheet::LINES * 3);
-                return Task::none();
-            }
-            Call::Narrow => {
-                repo.narrowed = !repo.narrowed;
-                return Task::none();
-            }
-            Call::Focus(focus) => {
-                repo.focus = focus;
-                return Task::none();
-            }
-            Call::Scrolled(y, height) => {
-                (repo.offset, repo.view) = (y, height);
-                return Task::none();
-            }
             Call::Dismiss => {
                 let t = self.tab();
                 t.git_error.clear();
                 t.notice.clear();
-                return Task::none();
+                t.far.last = None;
+                return match t.far.side == Side::Output {
+                    true => self.far_click(Call::Close),
+                    false => Task::none(),
+                };
+            }
+            Call::Solve(act) => {
+                let dir = self.git_place();
+                return dir.map_or_else(Task::none, |dir| self.solve(dir, act));
             }
             _ => return Task::none(),
         };
@@ -292,18 +285,28 @@ impl App {
         if let Some(why) = shut.as_ref().filter(|_| repo.pane == Pane::Whole) {
             repo.takes_whole(Err(why.clone()))
         }
-        let command = match (repo.pane, repo.whole()) {
-            (Pane::Whole, Some(whole)) if shut.is_none() => {
-                json!({"action":"since","commit":whole.base})
-            }
-            (Pane::Past, _) => {
-                json!({"action":"command","line":LOG,"filters":repo.applied_filters})
+        let pane = repo.pane;
+        let since = repo.whole().map(|whole| whole.base.clone());
+        // A host from before tells how the branch stands along with the commits.
+        let able = self.far_able();
+        let past = match pane == Pane::Past {
+            true if !able => return self.far_past(0),
+            true => self.far_past(0),
+            false => Task::none(),
+        };
+        let lies = match able && self.git_there() {
+            true => self.far_lies(),
+            false => Task::none(),
+        };
+        let command = match since {
+            Some(base) if pane == Pane::Whole && shut.is_none() => {
+                json!({"action":"since","commit":base})
             }
             // What the chat did itself comes with the list.
             _ if tells => json!({"action":"command","line":LOOK,"mine":true}),
             _ => typed(LOOK.into()),
         };
-        self.ssh_work(command, true)
+        Task::batch([self.ssh_work(command, true), past, lies])
     }
     /// Looks by itself after a turn there. Nobody has pressed anything, so it comes after all
     /// that was asked for, and nothing is said when it cannot be done now.
@@ -348,11 +351,22 @@ impl App {
         if other {
             tasks.push(sheet::to(0.))
         }
-        match held {
-            Some(file) => self.tab().far.sheet = Some(Ok(Arc::new(Sheet::of(file)))),
-            None => tasks.push(self.far_read()),
+        let asks = held.as_ref().is_none_or(|file| self.far_parts(file));
+        let repo = &mut self.tab().far;
+        // The boxes of what is open already stay until its lines are here again.
+        if let Some(file) = held.filter(|_| !asks || repo.sheet.is_none()) {
+            repo.sheet = Some(Ok(Arc::new(Sheet::of(file))))
+        }
+        if asks {
+            tasks.push(self.far_read())
         }
         Task::batch(tasks)
+    }
+    /// Some blocks of this file can go into a commit, so it has to be read alone: only that
+    /// tells which lines are meant.
+    fn far_parts(&self, file: &File) -> bool {
+        let open = matches!(self.current().far.side, Side::File(_));
+        open && file.hunks.len() > 1 && self.far_locked().is_none()
     }
     fn far_read(&mut self) -> Task<Msg> {
         if matches!(self.current().far.side, Side::Commit(_))
@@ -375,6 +389,7 @@ impl App {
     pub(crate) fn far_answer(&mut self, id: u64, mut git: Git) -> Task<Msg> {
         let (wide, there, open) = (self.git_wide(), self.git_seen(), self.current().id == id);
         let page = self.git_there();
+        let parts = open && self.far_locked().is_none();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return Task::none();
         };
@@ -421,18 +436,15 @@ impl App {
             if look || log || since {
                 repo.brought.whole = view.whole
             }
-            if log
-                && !view.bare
-                && (sent["filters"] == json!(repo.applied_filters)
-                    || (sent["filters"].is_null()
-                        && repo.applied_filters.iter().all(String::is_empty)))
-            {
+            // Something may be looked for by now.
+            if log && !view.bare && repo.hunt.asked.empty() {
                 let skip = sent["skip"].as_u64().unwrap_or_default();
+                repo.hunt.ends(false);
                 keep_past(repo, skip as usize, view.past, !view.more)
             }
             repo.see(Ok(Seen::new(view.status, view.below)));
             if sent["mine"] == true {
-                repo.tell(id, view.mine.ok_or_else(|| UNKNOWN.into()))
+                repo.tell(id, view.mine.unwrap_or_else(|| Err(UNKNOWN.into())))
             }
             if !since {
                 repo.ends_whole();
@@ -464,11 +476,17 @@ impl App {
             {
                 sheet.files.iter_mut().for_each(|file| file.tear(None))
             }
+            if let Side::File(path) = &repo.side
+                && let Some(change) = repo.change(path).filter(|_| parts && !sheet.cut)
+            {
+                sheet.mark = split::mark(change, &sheet.files, &git.patch)
+            }
             repo.sheet = Some(Ok(Arc::new(sheet)));
-            return if front {
-                self.reveal_line()
-            } else {
-                Task::none()
+            let over = repo.split_check();
+            let over = over.map_or_else(Task::none, |toast| self.toast(toast));
+            return match front {
+                true => Task::batch([over, self.reveal_line()]),
+                false => over,
             };
         }
         // The same page as for a folder of this computer.
@@ -524,6 +542,15 @@ impl App {
     }
     /// What the page or the panel shows after a look there.
     fn far_rest(&mut self, wide: bool, page: bool) -> Task<Msg> {
+        let wish = match self.git_place() {
+            Some(dir) => self.fulfil(dir),
+            None => Task::none(),
+        };
+        let due = page && self.far_able() && self.tab().far.past_due();
+        let past = if due { self.far_past(0) } else { Task::none() };
+        Task::batch([wish, past, self.far_lines(wide, page)])
+    }
+    fn far_lines(&mut self, wide: bool, page: bool) -> Task<Msg> {
         let t = self.tab();
         let repo = &t.far;
         if let Some(side) = repo
@@ -542,9 +569,10 @@ impl App {
             Side::Commit(_) if repo.sheet.is_none() => return self.far_read(),
             _ => return Task::none(),
         };
-        match t.held(&path) {
+        let held = t.held(&path).filter(|file| !self.far_parts(file));
+        match held {
             Some(file) => {
-                t.far.sheet = Some(Ok(Arc::new(Sheet::of(file))));
+                self.tab().far.sheet = Some(Ok(Arc::new(Sheet::of(file))));
                 Task::none()
             }
             None => self.far_read(),
@@ -561,6 +589,9 @@ impl App {
         if link.sent["line"] == LOOK {
             return reached && link.next.is_none();
         }
+        if link.sent["line"] == LOG {
+            return t.far.pane == Pane::Past && t.far.past.is_empty() && !t.far.bare;
+        }
         t.far.sheet.is_none() && about(&link.sent, &t.far).as_ref() == Some(&t.far.side)
     }
     /// Asks for the names alone when the lines were too much, and says at its place why a
@@ -571,6 +602,10 @@ impl App {
         let t = self.tab();
         let left = t.ssh.as_ref().is_some_and(|s| s.asked_on_git()) && !there;
         let sent = t.ssh.as_mut().map(|link| std::mem::take(&mut link.sent));
+        if sent.as_ref().is_some_and(|sent| sent["line"] == LOG) {
+            t.far.hunt.fails(why);
+            return Task::none();
+        }
         if sent.is_some_and(|sent| sent["line"] == LOOK) {
             return if left {
                 Task::none()
@@ -622,23 +657,18 @@ impl App {
             let more = self.far_blind().unwrap_or_default();
             return empty("warn", &t.git_error, more, Some(again), c);
         };
-        column![
-            self.far_strip(&t.far, status, c),
-            line(c),
-            self.columns(&t.far, c)
-        ]
-        .into()
+        self.standing_page(&t.far, status, self.far_strip(&t.far, status, c), c)
     }
-    /// Which computer it is and how the branch stands there, or how the last
-    /// request ended.
+    /// How the branch stands there, what runs, or how the last request ended.
     fn far_strip<'a>(&'a self, repo: &'a Repo, status: &'a Status, c: Ink) -> El<'a> {
         let t = self.current();
         let told = match (&*t.git_error, &*t.notice) {
+            _ if repo.run.is_some() => None,
             ("", "") => None,
             ("", words) => Some(("info", c.muted, words)),
             (words, _) => Some(("warn", c.red, words)),
         };
-        let bar = if let Some((sign, tone, words)) = told {
+        if let Some((sign, tone, words)) = told {
             let words = text(words)
                 .size(13)
                 .line_height(iced::Pixels(18.))
@@ -646,38 +676,43 @@ impl App {
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph);
             let close = tool("close", "Kapat", Call::Dismiss.into(), c);
-            row![glyph(sign, tone, 16.), words, close].spacing(9)
-        } else {
-            let device = self.ssh_link().map_or("", |l| l.profile.name.as_str());
-            let name = text(device)
-                .size(13)
-                .font(weight(Weight::Medium))
-                .color(c.fg)
-                .wrapping(text::Wrapping::None);
-            let name = row![glyph("server", c.muted, 16.), name].spacing(9);
-            let name = tip(name.align_y(Center), THERE, tooltip::Position::Bottom);
-            let (mood, words) = standing(repo, status);
-            let tone = match mood {
-                Mood::Calm | Mood::Note => c.muted,
-                Mood::Care => c.gold,
-                Mood::Up | Mood::Down => c.fg,
-            };
-            let words = fit(words).size(13.).color(tone).width(Fill);
-            // Only an assistant with tools can do it, and only one that may
-            // work there.
-            let able = !t.chat.connection.api() && self.ssh_writable();
-            let hand = wish(status).filter(|_| able).map(|_| {
-                let button = press(self.hand_title(), Look::Outline, Some(Call::Hand.into()));
-                tip(button, Way::Hand.hint(), tooltip::Position::Bottom)
-            });
-            let commit =
-                (!status.changes.is_empty() && self.no_far_commit().is_none()).then(|| {
-                    let open = super::before::Act::There.into();
-                    press("Commit et…", Look::Outline, Some(open))
-                });
-            row![name, words, hand, commit].spacing(12)
+            let bar = row![glyph(sign, tone, 16.), words, close].spacing(9);
+            return stripe(bar, 6.);
+        }
+        // A computer that does the same as this one has the same line.
+        if repo.run.is_some() || repo.last.is_some() || self.far_able() {
+            return self.strip(repo, status, c);
+        }
+        let (mood, words) = standing(repo, status);
+        let (sign, tone) = match mood {
+            Mood::Calm | Mood::Note => ("info", c.muted),
+            Mood::Care => ("warn", c.gold),
+            Mood::Up | Mood::Down => ("info", c.fg),
         };
-        stripe(bar, if told.is_some() { 6. } else { 14. })
+        let words = fit(words).size(13.).color(tone).width(Fill);
+        // Only an assistant with tools can do it, and only one that may work there.
+        let able = !t.chat.connection.api() && self.ssh_writable();
+        let hand = wish(status).filter(|_| able).map(|_| {
+            let button = press(self.hand_title(), Look::Outline, Some(Call::Hand.into()));
+            tip(button, Way::Hand.hint(), tooltip::Position::Bottom)
+        });
+        stripe(row![glyph(sign, tone, 16.), words, hand].spacing(9), 14.)
+    }
+    /// Why nothing can be committed there from here, and what helps.
+    pub(super) fn far_foot<'a>(&self, c: Ink) -> Option<El<'a>> {
+        let why = self.old_wire(self.current().id).err()?;
+        let shut = self.reached() && self.ssh_link().is_some_and(|l| !l.write);
+        let open = shut.then(|| {
+            let open = crate::ssh::message(crate::ssh::Ui::Grant(true));
+            press("Yazmayı aç", Look::Outline, Some(open))
+        });
+        let words = match shut {
+            true => "Buradan commit etmek için o bilgisayarda yazmayı aç.".to_owned(),
+            false => why,
+        };
+        let words = container(small(words, c.muted)).width(Fill);
+        let bar = row![words, open].spacing(10).align_y(Center);
+        Some(container(bar).padding([10, 14]).into())
     }
 }
 /// The lines of an answer of another computer, for the right side.

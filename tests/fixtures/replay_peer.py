@@ -25,12 +25,23 @@ def read():
         f.write(line)
     return json.loads(line)
 
+# What the client asks by itself beside a turn. It is no answer to a request of a scene.
+ASIDE = {"get_settings", "mcp_status", "mcpServerStatus/list"}
+
+def heard():
+    while True:
+        row = read()
+        asks = row.get("request")
+        kind = asks.get("subtype") if isinstance(asks, dict) else row.get("method")
+        if kind not in ASIDE:
+            return
+
 def replay(answer=lambda: None):
     # A line with only "?" waits for what the client answers, "!" ends the process,
     # and what follows "=" comes after the answer to the prompt.
     for line in lines:
         if line.strip() == "?":
-            read()
+            heard()
         elif line.strip() == "!":
             sys.exit()
         elif line.strip() == "=":

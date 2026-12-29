@@ -19,7 +19,6 @@ use crate::{
     panel,
     prose::{Page, Place},
     shortcuts::Do,
-    sidebar::order::folder_name,
     theme::{Ink, control, surface, weight},
     view::{El, glyph, line, small},
 };
@@ -58,26 +57,9 @@ impl App {
     }
     /// `room` is the width of the panel.
     pub(crate) fn files_tab(&self, room: f32, c: Ink) -> El<'_> {
-        if self.folder().is_none() {
-            let ssh_btn = self.current().ssh.is_some().then(|| {
-                press(
-                    "SSH dosya gezginini aç",
-                    Look::Outline,
-                    Some(crate::suite::Act::Open(crate::suite::DialogKind::Files).into()),
-                )
-            });
-            return column![
-                hollow(
-                    "folder",
-                    "Dosyalar sekmesi bu bilgisayardaki projeler içindir.",
-                    "",
-                    c,
-                ),
-                ssh_btn.map(|b| container(b)
-                    .center_x(Fill)
-                    .padding(Padding::ZERO.bottom(20)))
-            ]
-            .into();
+        // What was read before a connection was lost stays in view.
+        if let Some(why) = self.no_reader().filter(|_| self.project_files().is_none()) {
+            return self.no_files_tab(why, c);
         }
         let open = self.reads();
         if room < WIDE {
@@ -100,11 +82,19 @@ impl App {
         row![left, edge(c), ground(side, c)].into()
     }
 
+    /// An older Huddlemux over there cannot give the files of its project.
+    fn no_files_tab(&self, why: &str, c: Ink) -> El<'_> {
+        let link = self.ssh_link().filter(|link| !link.pipe.closed());
+        let Some(link) = link else {
+            return hollow("folder", format!("{why}."), "", c);
+        };
+        let more = link.behind("dosyaları burada gösteremiyor");
+        empty("folder", "Dosyalar burada açılamıyor", more, None, c)
+    }
     fn files_tree(&self, c: Ink) -> El<'_> {
-        let dir = self.folder().unwrap_or_default();
         let find = Do::OpenFile.hint("Dosya aç");
         let bar = row![
-            title(folder_name(&dir), c),
+            title(self.ground_name(), c),
             tool("search", find, Msg::Do(Do::OpenFile), c),
             tool("refresh", "Yeniden oku", Act::Look.into(), c)
         ]
@@ -154,7 +144,7 @@ impl App {
     fn file_side<'a>(&'a self, open: &'a Open, room: f32, wide: bool, c: Ink) -> El<'a> {
         let body = match &open.page {
             None => hollow("clock", "Okunuyor…", "", c),
-            Some(Err(why)) => hollow("info", *why, "", c),
+            Some(Err(why)) => hollow("info", &**why, "", c),
             Some(Ok(page)) => match &page.body {
                 Body::Not(why, more) => hollow("info", *why, more, c),
                 Body::Picture(handle, size) => picture(handle, *size, c),
@@ -220,7 +210,7 @@ impl App {
             .into()
     }
     fn quote_hint(&self) -> &'static str {
-        match self.reads_files() {
+        match self.names_files() {
             true => "Seçili satırları mesaja ekle; seçim yoksa dosyanın adını",
             false => "Seçili satırları mesaja ekle",
         }

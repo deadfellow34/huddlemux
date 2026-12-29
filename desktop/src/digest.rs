@@ -76,19 +76,21 @@ impl App {
             return self.toast(Toast::error("Özetlenen sohbet kapatılmış."));
         };
         let title = old.title.trim().to_owned();
-        let conn = old.chat.connection;
+        let (conn, account) = (old.chat.connection, old.chat.account);
         let new = match old.ssh.as_ref().map(|s| s.space.clone()) {
             Some(space) => self.far_chat(&space, conn),
             None => {
                 let mut chat = self.fresh_chat(conn, old.chat.cwd.clone());
                 (chat.model, chat.effort) = (old.chat.model.clone(), old.chat.effort.clone());
                 self.serial += 1;
-                self.tabs
-                    .push(Tab::new(self.serial, chat, "Yeni sohbet".into()));
+                let mut tab = Tab::new(self.serial, chat, "Yeni sohbet".into());
+                self.begin_mode(&mut tab);
+                self.tabs.push(tab);
                 self.serial
             }
         };
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == new) {
+            t.chat.account = account;
             let head = format!("Önceki sohbetin (“{title}”) özeti:");
             let words = format!("{}\n\n{summary}\n\n---\n\n", crate::lang::say(&head));
             t.draft = Content::with_text(&words);

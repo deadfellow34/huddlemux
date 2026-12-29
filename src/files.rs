@@ -6,11 +6,12 @@
 //! what tells the two apart, nothing has to be looked up on disk.
 use std::path::Path;
 
+pub mod pack;
 mod scan;
 mod search;
 pub use search::{Match, search};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Files {
     /// Relative to the listed folder, with forward slashes, in byte order.
     /// Folders end with a slash and come before what they hold.
@@ -51,12 +52,16 @@ fn tidy(mut names: Vec<String>, truncated: bool, limit: usize) -> Files {
         paths.push(name);
     }
     let truncated = truncated || paths.len() > limit;
+    shorten(&mut paths, limit);
+    Files { paths, truncated }
+}
+/// Leaves out the deepest names when there are more than `limit`.
+fn shorten(paths: &mut Vec<String>, limit: usize) {
     if paths.len() > limit {
         paths.sort_by_cached_key(|p| p.trim_end_matches('/').matches('/').count());
         paths.truncate(limit);
         paths.sort_unstable();
     }
-    Files { paths, truncated }
 }
 
 /// What stands for `path` in a message: `@src/git.rs`, or in quotes

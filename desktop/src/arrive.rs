@@ -290,16 +290,21 @@ impl App {
         Task::batch([self.run_errand(errand), self.come_forward()])
     }
     fn run_errand(&mut self, errand: Errand) -> Task<Msg> {
-        match errand {
+        let greet = match errand {
+            Errand::New | Errand::Folder(_) => self.welcome_yields(),
+            _ => Task::none(),
+        };
+        let task = match errand {
             Errand::Show => Task::none(),
             Errand::New => self.begin_anew(),
             Errand::Folder(dir) => self.begin_at(dir),
             Errand::Odd(why) => self.toast(Toast::error(why)),
-        }
+        };
+        Task::batch([greet, task])
     }
     pub(crate) fn begin_anew(&mut self) -> Task<Msg> {
         let here = self.back_here();
-        let connection = self.current().chat.connection;
+        let connection = self.new_partner();
         Task::batch([here, self.update(Msg::New(connection))])
     }
     /// From a chat of another computer to this one.

@@ -1,3 +1,4 @@
+use crate::accounts::Account;
 use crate::connection::{Connection, Profile, Source};
 use crate::{json::Value, quota::Quota};
 use std::{fmt, ops::AddAssign, path::PathBuf};
@@ -136,9 +137,14 @@ pub struct Call {
 pub struct Log {
     pub source: Source,
     pub connection: Connection,
+    pub account: Account,
+    /// The same chat went on in another account since.
+    pub older: bool,
     pub id: String,
     pub parent: Option<String>,
     pub title: String,
+    /// The first words of the user, where the title is only a short form of them.
+    pub first: String,
     pub cwd: PathBuf,
     pub model: String,
     pub last: i64,
@@ -159,10 +165,13 @@ impl Log {
                 Provider::Claude => Connection::Claude,
                 Provider::Acp(p) => Connection::LocalAcp(p),
             },
+            account: Account::default(),
+            older: false,
             source: Source::File(PathBuf::new()),
             id: String::new(),
             parent: None,
             title: String::new(),
+            first: String::new(),
             cwd: PathBuf::new(),
             model: String::new(),
             last: 0,

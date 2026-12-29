@@ -1,5 +1,5 @@
 //! How a message is sent, and what a chat shows of the work behind an answer.
-use super::{DEPTH, Depth, Set, named};
+use super::{DEPTH, Depth, Reading, Set, named};
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
@@ -25,7 +25,7 @@ impl App {
         let full = depth == Depth::Full;
         let shapes = |title: &'static str, hint: &'static str, on: bool, msg: Set| {
             // In full, the steps stay open whatever these two say.
-            let rests = full && !matches!(msg, Set::Steps(_));
+            let rests = full && !matches!(msg, Set::Steps(_) | Set::Reading(_));
             Some(if shown && !rests {
                 setting(title, hint, switch(on, msg.into(), c), c)
             } else {
@@ -39,6 +39,15 @@ impl App {
                 "Okunan dosyalar, çalışan komutlar ve değişiklikler.",
                 p.steps,
                 Set::Steps(!p.steps),
+            ),
+            shapes(
+                "Düşünceleri göster",
+                "Asistan düşünürken düşüncesi açık durur, bitenler tek satıra iner.",
+                p.reading.thoughts,
+                Set::Reading(Reading {
+                    thoughts: !p.reading.thoughts,
+                    ..p.reading
+                }),
             ),
             shapes(
                 "Yanıt sürerken açık tut",
@@ -71,22 +80,33 @@ impl App {
                 c,
             )),
         ];
-        let policy = [(0, "Sıfırla"), (1, "Oturum"), (2, "Proje")]
-            .map(|(n, label)| (label, p.bypass_policy == n, Set::BypassPolicy(n).into()));
-        let bypass = setting(
-            "Tam yetki hatırlama",
-            "Onaylanan tam yetki (bypass) yeni sohbetlerde sıfırlansın mı, oturum veya proje boyunca hatırlansın mı.",
-            segmented(policy, c),
-            c,
-        );
+        let policy = [
+            (0, "Her sohbette sor"),
+            (1, "Program kapanana kadar"),
+            (2, "Bu projede hep"),
+        ]
+        .map(|(n, label)| (label, p.bypass_policy == n, Set::BypassPolicy(n).into()));
+        let hint = match p.bypass_policy {
+            1 => {
+                "Bir sohbette tam yetki verdiğin bilgisayarda yeni sohbetler de onunla başlar. Program kapanınca unutulur."
+            }
+            2 => {
+                "Bir sohbette tam yetki verdiğin projede yeni sohbetler de onunla başlar, program kapansa da. Sohbette başka bir izin seçince geri alınır."
+            }
+            _ => "Tam yetki yalnızca verdiğin sohbette geçerlidir, yeni sohbette yeniden sorulur.",
+        };
+        let bypass = setting("Tam yetkiyi hatırla", hint, segmented(policy, c), c);
         let note = "Bu seçenekler yalnızca görünümü değiştirir, modelin çabası aynı kalır.";
         let work = column![
             group("Yanıtın arkasındaki iş", work, c),
             small(note, c.muted)
         ];
         column![
+            self.begin_settings(c),
             self.typing_settings(c),
             work.spacing(12),
+            self.browser_settings(c),
+            self.size_settings(c),
             self.agent_limits(c),
             group("İzin politikası", [Some(bypass)], c)
         ]
@@ -132,7 +152,7 @@ impl App {
             ))
         });
         column![
-            group("Eş zamanlı alt ajan sınırı", rows, c),
+            group("Eş zamanlı alt ajan sınırı", std::iter::once(Some(self.agents_switch(c))).chain(rows), c),
             small("1–255 arası bir sayı gir. Sağlayıcının varsayılanı için alanı boşalt. Sohbette ayrı bir sınır seçersen o değer geçerli olur.", c.muted)
         ].spacing(10).into()
     }

@@ -434,7 +434,7 @@ impl App {
             glyph("refresh", c.muted, 14.),
             fit::own(r.name()).size(13.).color(c.fg).width(Fill),
             small(state, c.muted),
-            small_press("Durdur", Act::Stop(t.id).into(), c)
+            small_press("Durdur", Act::Stop(t.id).into())
         ];
         let line = line.spacing(8).align_y(Center).padding([3, 6]);
         Some(drawer(line, c))

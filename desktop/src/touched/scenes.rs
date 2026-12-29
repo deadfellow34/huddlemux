@@ -96,7 +96,7 @@ fn last(app: &App) -> At {
 fn act(app: &mut App, act: Act) -> Task<Msg> {
     app.update(act.into())
 }
-fn read(app: &App) -> bool {
+pub(crate) fn read(app: &App) -> bool {
     let lines = app.current().lines.as_ref();
     lines.is_some_and(|l| l.file.is_some())
 }
@@ -169,7 +169,7 @@ pub(crate) const SCENES: &[Scene] = &[
             app,
             "Teslim edilen kargolar listede görünmesin.",
             answer,
-            watch.compare(),
+            watch.compare(&chat),
         );
         app.update(Msg::Latest)
     }),

@@ -3,13 +3,29 @@
 //! prints how long each line took to be seen. Never compiled into the shipped
 //! app.
 use super::shot;
-use crate::app::{App, Msg};
+use crate::{
+    app::{App, Msg, Tab},
+    turn::Phase,
+    worker::{Command, Handle, Input, Output, Wire},
+};
 use huddlemux_core::{json::quote, model, time};
-use iced::{Task, widget::text_editor};
-use std::{fs, io::Write, path::PathBuf, time::Instant};
+use iced::{Task, widget::text_editor::Content};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Mutex, mpsc::Receiver},
+    time::Instant,
+};
 
 pub(super) const CLAUDE: &str = ".claude/projects/-proje/terminal.jsonl";
 const CODEX: &str = ".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-kod.jsonl";
+/// Sent while the terminal answers, and what is typed after that.
+const HELD: &str = "Sonucu tabloya da yaz.";
+const NEXT: &str = "Grafiği sonra konuşuruz.";
+/// The end of the terminal's answer, and the answer to the message that waited for it.
+const PASSED: &str = "Bütün testler geçti.";
+const ADDED: &str = "Sonucu `olcumler.md` içindeki tabloya da yazdım.";
 
 pub(super) fn home() -> PathBuf {
     PathBuf::from(model::home().unwrap())
@@ -112,6 +128,98 @@ fn open(app: &mut App, id: &str) -> Task<Msg> {
     app.update(Msg::Open(i))
 }
 
+/// Stands in for the assistant that this window has for the chat of the terminal: what it
+/// is asked, and all that it was asked before. It starts nothing.
+static ASSISTANT: Mutex<Option<(Receiver<Input>, Vec<String>)>> = Mutex::new(None);
+fn asked() -> Vec<String> {
+    let mut assistant = ASSISTANT.lock().unwrap();
+    let Some((inbox, all)) = assistant.as_mut() else {
+        return Vec::new();
+    };
+    all.extend(inbox.try_iter().map(|input| match input.cmd {
+        Command::Send(message) => message.text,
+        other => format!("{other:?}"),
+    }));
+    all.clone()
+}
+/// The message went out once, and what was typed after it is still in the box.
+fn sent_once(t: &Tab) -> bool {
+    asked() == [HELD] && t.held.is_none() && t.draft.text().trim_end() == NEXT
+}
+/// The chat of the terminal on this computer, also while another one is open.
+fn terminal(app: &App) -> Option<&Tab> {
+    let own = |t: &&Tab| t.ssh.is_none() && t.chat.id.as_deref() == Some("terminal");
+    app.tabs.iter().find(own)
+}
+/// A message that is sent into the running answer of the terminal. It waits for the end.
+fn held(app: &mut App, stage: usize) -> Task<Msg> {
+    let t = app.current();
+    let runs = t.runs_there() && !t.busy;
+    let message = t.held.as_ref().map(|held| held.message.text.as_str());
+    let waits = runs && message == Some(HELD) && app.any_held() && asked().is_empty();
+    match stage {
+        10 if runs => {
+            let (assistant, inbox) = Handle::idle();
+            *ASSISTANT.lock().unwrap() = Some((inbox, Vec::new()));
+            app.tab().worker = Some(assistant);
+            app.tab().draft = Content::with_text(HELD);
+            app.visual.stage += 1;
+            app.update(Msg::Send)
+        }
+        11 => {
+            let empty = t.draft.text().trim().is_empty();
+            seen(app, "live-held", waits && empty)
+        }
+        12 if waits => {
+            app.tab().draft = Content::with_text(NEXT);
+            let text = format!(
+                "Liste artık tek sorguyla geliyor.\n\n| Ölçüm | Önce | Şimdi |\n|---|---|---|\n| Açılış | 1,8 sn | 90 ms |\n| Sorgu | 214 | 1 |\n\n{PASSED}"
+            );
+            let lines = [
+                result("t2", "38 passed in 2.10s"),
+                says(0, "end_turn", &text),
+            ];
+            write(app, CLAUDE, &lines)
+        }
+        13 => {
+            // Two old messages, the turn of the terminal, and the one that has just begun.
+            let [_, _, _, answer, message, _] = t.docs.as_slice() else {
+                return Task::none();
+            };
+            let complete = |a: &crate::turn::Attempt| a.observed && a.status == Phase::Complete;
+            let over = answer.raw.contains(PASSED)
+                && answer.attempt.as_deref().is_some_and(complete)
+                && !t.runs_there()
+                && !t.fresh;
+            let goes = message.user && message.raw == HELD && t.busy;
+            let there = over && goes && sent_once(t);
+            seen(app, "live-after", there)
+        }
+        _ => Task::none(),
+    }
+}
+/// The assistant of this window answers that message. Its log says so too.
+fn answers(app: &mut App) -> Task<Msg> {
+    let lines = [
+        claude(0, true, "", &quote(HELD)),
+        says(0, "end_turn", ADDED),
+    ];
+    add(CLAUDE, &lines);
+    let t = app.current();
+    let (id, turn, chat) = (t.id, t.turn, Box::new(t.chat.clone()));
+    let tell = |value| {
+        Msg::Wire(Wire {
+            arrived: Instant::now(),
+            id,
+            turn,
+            value,
+        })
+    };
+    let told = app.update(tell(Output::Delta(ADDED.into())));
+    let done = app.update(tell(Output::Done(chat, Ok(()))));
+    Task::batch([told, done])
+}
+
 /// A sub-agent of that chat, with what it is for and what it has done until now.
 pub(super) fn agent(id: &str, title: &str, lines: &[String]) {
     let folder = CLAUDE.replace(".jsonl", "/subagents");
@@ -185,6 +293,8 @@ fn crew(app: &mut App, stage: usize) -> Task<Msg> {
         }
         27 => seen(app, "live-crew-on", !runs && app.current().crew_works()),
         28 => {
+            // The window lets an assistant go that has had nothing to do for a while.
+            app.tab().worker = None;
             app.visual.stage += 1;
             app.load(true)
         }
@@ -231,7 +341,13 @@ fn far(app: &mut App, stage: usize) -> Task<Msg> {
                 &[says(0, "end_turn", "Test yazıldı ve geçti.")],
             )
         }
-        34 => seen(app, "live-far-after", !runs && !app.current().crew_works()),
+        34 => {
+            // Nothing more went out in the chat here, and no assistant was started for it.
+            let still = |t: &Tab| sent_once(t) && t.worker.is_none();
+            let still = terminal(app).is_some_and(still);
+            let over = !runs && !app.current().crew_works();
+            seen(app, "live-far-after", over && still)
+        }
         _ => Task::none(),
     }
 }
@@ -294,33 +410,9 @@ pub(super) fn run(app: &mut App) -> Task<Msg> {
             write(app, CLAUDE, &lines)
         }
         9 => seen(app, "live-more", steps == (2, 1)),
-        10 => {
-            app.tab().draft = text_editor::Content::with_text("Sonucu tabloya da yaz.");
-            app.visual.stage += 1;
-            app.update(Msg::Send)
-        }
-        11 => {
-            assert!(!app.current().busy);
-            seen(app, "live-held", app.toast.is_some())
-        }
-        12 => {
-            app.toast = None;
-            let text = "Liste artık tek sorguyla geliyor.\n\n| Ölçüm | Önce | Şimdi |\n|---|---|---|\n| Açılış | 1,8 sn | 90 ms |\n| Sorgu | 214 | 1 |\n\nBütün testler geçti.";
-            let lines = [
-                result("t2", "38 passed in 2.10s"),
-                says(0, "end_turn", text),
-            ];
-            write(app, CLAUDE, &lines)
-        }
-        13 => {
-            let over = !runs_there && last.contains("Bütün testler geçti.");
-            if over {
-                assert!(!app.current().fresh && app.current().docs.len() == 4);
-                assert!(app.current().draft.text().contains("tabloya"));
-            }
-            seen(app, "live-after", over)
-        }
+        stage @ 10..=13 => held(app, stage),
         14 => {
+            let answered = answers(app);
             let project = quote(&home().join("proje").display().to_string());
             let lines = [
                 codex(
@@ -332,7 +424,7 @@ pub(super) fn run(app: &mut App) -> Task<Msg> {
                     r#"{"type":"UserMessage","id":"1","content":[{"type":"text","text":"README’deki kurulum adımlarını denetle."}]}"#,
                 ),
             ];
-            write(app, CODEX, &lines)
+            Task::batch([answered, write(app, CODEX, &lines)])
         }
         15 => {
             let there = listed(app, "kod").is_some();
@@ -369,7 +461,14 @@ pub(super) fn run(app: &mut App) -> Task<Msg> {
             let over = !runs_there && last.contains("Kurulum adımları doğru.");
             seen(app, "live-codex-after", over)
         }
-        22 => open(app, "terminal"),
+        // Its own answer is over, and it looks again at what the terminal writes.
+        22 => {
+            let rests = |t: &Tab| !t.busy && t.log.is_some() && sent_once(t);
+            if !terminal(app).is_some_and(rests) {
+                return Task::none();
+            }
+            open(app, "terminal")
+        }
         stage @ 23..=29 => crew(app, stage),
         stage @ 30..=34 => far(app, stage),
         _ => app.update(Msg::Quit),

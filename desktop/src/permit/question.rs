@@ -1,6 +1,6 @@
-//! The questions of an assistant: one at a time, with its choices below it. An
-//! answer in own words is written in the message box under the card.
-use super::{Act, Card, Key, reply::Reply, stacked};
+//! The questions of an assistant: one at a time, with its choices below it and a field for an
+//! answer in own words as the last of them.
+use super::{Act, Card, Key, own, reply::Reply, stacked, standing::OPEN};
 use crate::lang::text;
 use crate::{
     app::{App, Msg, Tab},
@@ -25,16 +25,30 @@ use iced::{
 /// Room for the sign of a choice.
 const SIGN: f32 = 16.;
 /// The tint of a row reaches this far over the text around it.
-const OVER: f32 = 10.;
+pub(super) const OVER: f32 = 10.;
 /// Below this height of the window a choice is a single line.
 const LOW: f32 = 625.;
 /// The field for an answer that must not be readable on the screen.
 pub(super) const SECRET: &str = "secret-answer";
 
-/// A choice, or the answer in own words.
+/// The sign before a choice, beside the first line of its words.
+pub(super) fn sign<'a>(many: bool, on: bool, c: Ink) -> El<'a> {
+    let sign = if many {
+        tick(on.then_some("check"), false, c)
+    } else {
+        radio(on, c)
+    };
+    container(sign)
+        .width(SIGN)
+        .padding(Padding::ZERO.top(1))
+        .into()
+}
+/// A choice.
 pub(super) struct Line<'a> {
     pub many: bool,
     pub on: bool,
+    /// The arrows stand here.
+    pub marked: bool,
     /// What is under the title stands beside it.
     pub flat: bool,
     pub title: El<'a>,
@@ -43,12 +57,21 @@ pub(super) struct Line<'a> {
     pub digit: Option<usize>,
 }
 impl<'a> Line<'a> {
+    /// The ground of a row that is chosen or stands under the arrows.
+    pub fn look(on: bool, marked: bool, c: Ink) -> container::Style {
+        let edge = if marked { c.muted } else { c.edge };
+        let border = Border::default().rounded(8).width(1).color(edge);
+        match on || marked {
+            true => container::Style {
+                background: on.then(|| c.active.into()),
+                border,
+                ..Default::default()
+            },
+            false => container::Style::default(),
+        }
+    }
     fn face(self, c: Ink) -> El<'a> {
-        let sign = if self.many {
-            tick(self.on.then_some("check"), false, c)
-        } else {
-            radio(self.on, c)
-        };
+        let sign = sign(self.many, self.on, c);
         let words: El = if self.flat {
             let words = row![self.title, self.under].spacing(10);
             words.align_y(Center).width(Fill).into()
@@ -56,26 +79,22 @@ impl<'a> Line<'a> {
             let words = column![self.title, self.under].spacing(2);
             words.width(Fill).into()
         };
-        row![
-            // Beside the first line of the words.
-            container(sign).width(SIGN).padding(Padding::ZERO.top(1)),
-            words,
-            self.digit.map(|n| keys(&n.to_string(), c))
-        ]
-        .spacing(10)
-        .into()
+        row![sign, words, self.digit.map(|n| keys(&n.to_string(), c))]
+            .spacing(10)
+            .into()
     }
     pub fn view(self, msg: Msg, c: Ink) -> El<'a> {
-        let on = self.on;
+        let (on, marked) = (self.on, self.marked);
         let air = if self.flat { 5. } else { 7. };
         let face = button(self.face(c))
             .width(Fill)
             .padding([air, OVER])
             .style(move |theme, status| {
                 let mut style = control(theme, status, false);
-                if on {
-                    style.background = Some(c.active.into());
-                    style.border = Border::default().rounded(8).width(1).color(c.edge)
+                if on || marked {
+                    let look = Self::look(on, marked, c);
+                    style.background = look.background.or(style.background);
+                    style.border = look.border
                 }
                 style
             })
@@ -146,7 +165,8 @@ impl App {
             .spacing(10)
             .width(Fill)
             .push(asked(q, self.height < LOW, c))
-            .push(choices(t, key, q, self.height < LOW, c));
+            .push(choices(t, key, q, self.height < LOW, c))
+            .push(own::has(q).then(|| own::view(t, key, q, self.prefs.enter, c)));
         let count = r.ask.questions.len();
         let answered = reply.answered(&r.ask);
         let last = reply.last(&r.ask);
@@ -170,14 +190,20 @@ impl App {
         } else {
             press("Sonraki soru", Look::Primary, Some(act(Act::Go)))
         };
+        // Codex says such a question in its answer and works on.
+        let goes_on = (r.key == OPEN && t.busy)
+            .then(|| small("Yanıtını beklemeden çalışmayı sürdürüyor.", c.muted));
+        let steps = (!alone).then(|| steps(&r.ask, reply, key, c));
+        let under = goes_on.is_some() || steps.is_some();
         Card {
             head: head.into(),
-            under: (!alone).then(|| steps(&r.ask, reply, key, c)),
+            under: under.then(|| column![goes_on, steps].spacing(4).into()),
             body: body.into(),
             lines: stacked(short.into_iter().collect()),
             left: left.align_y(Center).into(),
             right: row![open, back, go].spacing(10).align_y(Center).into(),
-            height: self.room(0.42),
+            // The conversation above it is there to be read meanwhile.
+            height: self.room(0.36),
         }
         .view(c)
     }
@@ -200,11 +226,6 @@ fn asked<'a>(q: &'a Question, flat: bool, c: Ink) -> El<'a> {
     let more = (many && !flat).then(|| small(MANY, c.muted));
     column![words, more].spacing(4).into()
 }
-/// The first line of the answer in own words. The box below shows it in full.
-fn own<'a>(words: &str, c: Ink) -> El<'a> {
-    let line = words.lines().next().unwrap_or_default().to_owned();
-    fit(line).size(13.).color(c.fg).width(Fill).into()
-}
 fn choices<'a>(t: &'a Tab, key: Key, q: &'a Question, flat: bool, c: Ink) -> El<'a> {
     let (reply, who) = (&t.reply, t.chat.connection);
     let row = &reply.rows[reply.at];
@@ -222,6 +243,7 @@ fn choices<'a>(t: &'a Tab, key: Key, q: &'a Question, flat: bool, c: Ink) -> El<
         let line = Line {
             many: q.many,
             on: row.picked.contains(&i),
+            marked: q.many && row.mark == Some(i),
             flat,
             title: title(&o.label, c),
             under,
@@ -233,7 +255,6 @@ fn choices<'a>(t: &'a Tab, key: Key, q: &'a Question, flat: bool, c: Ink) -> El<
             false => line,
         })
     }
-    let words = row.own.trim();
     if q.secret && q.free {
         let input = field("Yanıtın", &row.own)
             .id(SECRET)
@@ -245,31 +266,6 @@ fn choices<'a>(t: &'a Tab, key: Key, q: &'a Question, flat: bool, c: Ink) -> El<
             container(column![input, small(hint, c.muted)].spacing(6))
                 .padding(Padding::ZERO.top(if q.options.is_empty() { 0 } else { 6 })),
         )
-    } else if q.free && !q.options.is_empty() {
-        let on = row.owns(q);
-        let under: El<'_> = if words.is_empty() || !on && reply.typed {
-            small("Aşağıdaki kutuya yaz.", c.muted)
-        } else {
-            own(words, c)
-        };
-        let line = Line {
-            many: q.many,
-            on,
-            flat,
-            title: title("Kendi yanıtın", c),
-            under: Some(under),
-            digit: None,
-        };
-        list = list.push(line.view(Msg::Permit(key, Act::Own), c))
-    } else if q.free && !reply.typed && !keyed {
-        // It was begun before the question came.
-        let msg = Msg::Permit(key, Act::Own);
-        let take = press("Kutudaki metni yanıt say", Look::Outline, Some(msg));
-        list = list.push(row![take])
-    } else if q.free && words.is_empty() {
-        list = list.push(small("Yanıtını aşağıdaki kutuya yaz.", c.muted))
-    } else if q.free {
-        list = list.push(own(words, c))
     }
     list.into()
 }

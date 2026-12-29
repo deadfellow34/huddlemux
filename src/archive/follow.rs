@@ -246,12 +246,30 @@ impl End {
     /// Looks back from the end of the log to the first row that tells. `before`
     /// is what it said when it was so long.
     pub fn of(path: &Path, provider: Provider, before: Option<(u64, Self)>) -> io::Result<Self> {
+        Self::by(path, provider, before, |row| sign(row, provider))
+    }
+    /// The same for the log of a sub-agent of Claude Code. Its rows are no messages of a chat.
+    pub(super) fn of_aide(path: &Path, before: Option<(u64, Self)>) -> io::Result<Self> {
+        let sign = |row: &Value<'_>| match row["type"].text() {
+            _ if row["isMeta"].yes() => None,
+            "user" => said(row, true),
+            "assistant" => said(row, false),
+            _ => None,
+        };
+        Self::by(path, Provider::Claude, before, sign)
+    }
+    fn by(
+        path: &Path,
+        provider: Provider,
+        before: Option<(u64, Self)>,
+        sign: impl Fn(&Value<'_>) -> Option<Sign>,
+    ) -> io::Result<Self> {
         let mut log = Archive::of(path, provider, false)?;
         let mut end = log.ends[0];
         for _ in 0..SCANNED {
             let (start, bytes) = log.chunk(end)?;
             for row in bytes.rsplit(|&b| b == b'\n').filter_map(json::parse) {
-                match sign(&row, provider) {
+                match sign(&row) {
                     Some(Sign::Ends(state)) => {
                         let done = state == State::Done;
                         return Ok(Self {

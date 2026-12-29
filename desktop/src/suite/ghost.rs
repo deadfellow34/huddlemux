@@ -1,22 +1,15 @@
 //! Each comparison starts at one checked commit. Creating the worktrees,
 //! submitting paid turns and executing the user's test are three separate actions.
-use super::{
-    Act, App, Dialog, El, Ink, Look, Msg, Task, blocking, extra, field, glyph, press, press_small,
-    small,
-};
-use crate::{kit::segmented, lang::pick, view::cut};
+use super::{Act, App, Msg, Task, blocking};
+use crate::{diff, view::cut};
 use huddlemux_core::{
     connection::{Connection, Profile},
     git::{
         self,
-        worktree::{Impact, MergeCheck, Worktree},
+        worktree::{Impact, Worktree},
     },
     jobs::{Jobs, Plan},
     model::clean,
-};
-use iced::{
-    Length::Fill,
-    widget::{Column, column, row, space, text},
 };
 use std::{
     collections::HashMap,
@@ -25,27 +18,35 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+const GONE: &str = "Kopya bulunamadı veya dalı değişti. Klasörünü elle incele.";
 const AGENTS: [Connection; 3] = [
     Connection::Claude,
     Connection::Codex,
     Connection::LocalAcp(Profile::Antigravity),
 ];
-const NAMES: [&str; 3] = ["Claude", "Codex", "AGY"];
+pub(super) const NAMES: [&str; 3] = ["Claude", "Codex", "Antigravity"];
 
 #[derive(Default)]
-pub struct State(HashMap<PathBuf, Trial>);
+pub struct State(pub(super) HashMap<PathBuf, Trial>);
 
-struct Trial {
-    prompt: String,
-    test: String,
-    agents: [usize; 2],
-    copies: Option<[Worktree; 2]>,
-    tabs: [Option<u64>; 2],
-    report: [String; 2],
-    review: Option<Arc<Review>>,
-    page: usize,
-    pending: bool,
-    error: String,
+pub(super) struct Trial {
+    pub(super) prompt: String,
+    pub(super) test: String,
+    pub(super) agents: [usize; 2],
+    pub(super) copies: Option<[Worktree; 2]>,
+    pub(super) tabs: [Option<u64>; 2],
+    /// How the test ended in each copy.
+    pub(super) tried: [Option<Tried>; 2],
+    /// The changes of the copy in view.
+    pub(super) review: Option<(usize, Arc<Review>)>,
+    pub(super) pending: bool,
+    pub(super) error: String,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Tried {
+    pub(super) passed: bool,
+    pub(super) told: String,
+    pub(super) output: String,
 }
 
 impl Default for Trial {
@@ -56,9 +57,8 @@ impl Default for Trial {
             agents: [0, 1],
             copies: None,
             tabs: [None; 2],
-            report: Default::default(),
+            tried: Default::default(),
             review: None,
-            page: 0,
             pending: false,
             error: String::new(),
         }
@@ -74,14 +74,16 @@ pub enum Action {
     Prepare,
     Ready(PathBuf, Result<Box<[Worktree; 2]>, String>),
     Launch,
-    Compare(bool),
-    Report(PathBuf, [String; 2]),
+    /// Runs the test in both copies.
+    Try,
+    Tried(PathBuf, [Tried; 2]),
     Inspect(usize),
-    Inspected(PathBuf, Result<Arc<Review>, String>),
-    Page(Option<usize>),
+    Inspected(PathBuf, usize, Result<Arc<Review>, String>),
+    /// Away from the changes, back to both.
+    Shut,
     Reset,
 }
-fn msg(a: Action) -> Msg {
+pub(super) fn msg(a: Action) -> Msg {
     Act::Ghost(a).into()
 }
 
@@ -104,81 +106,47 @@ fn intact(tree: &Worktree) -> bool {
     !p.is_symlink() && p.join(".git").symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-fn run_test(dir: &Path, cmd: &str) -> Result<String, String> {
+fn run_test(dir: &Path, cmd: &str) -> Result<Tried, String> {
     let plan = Plan::new(dir, &format!("!{cmd}"))?;
     // Dropping a timed-out Jobs instance terminates its entire process group.
     let mut jobs = Jobs::default();
     jobs.run(plan)?;
     let start = Instant::now();
-    while jobs.poll().is_none() {
+    let job = &mut jobs.jobs[0];
+    let status = loop {
+        if let Some(status) = job.poll_status()? {
+            break status;
+        }
         if start.elapsed() >= Duration::from_secs(300) {
-            return Err("Test zaman aşımı (5 dk)".into());
+            return Err("Test 5 dakikada bitmedi ve durduruldu.".into());
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-    let job = &jobs.jobs[0];
+    };
     let output = job.text();
-    let tail = output
-        .lines()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|s| clean(&cut(s, 130)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(format!(
-        "{} · {:.1}s\n{}",
-        crate::lang::say(&job.state),
-        start.elapsed().as_secs_f64(),
-        tail
-    ))
+    let lines: Vec<_> = output.lines().collect();
+    let last = lines[lines.len().saturating_sub(12)..].iter();
+    let last: Vec<_> = last.map(|line| clean(&cut(line, 200))).collect();
+    let seconds = format!("{:.1}", start.elapsed().as_secs_f64());
+    let seconds = super::blocks::point(seconds);
+    Ok(Tried {
+        passed: status.success(),
+        told: match status.success() {
+            true => format!("Test geçti · {seconds} sn"),
+            false => format!("Test başarısız · {seconds} sn"),
+        },
+        output: last.join("\n"),
+    })
 }
-
-fn excerpt(patch: &str, truncated: bool) -> String {
-    let mut lines = patch.lines();
-    let mut result = lines
-        .by_ref()
-        .take(48)
-        .map(|s| clean(&cut(s, 130)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if truncated || lines.next().is_some() {
-        result.push_str("\n…")
-    }
-    result
-}
-
-fn report(tree: &Worktree, command: Option<&str>) -> Result<String, String> {
+/// The test in one copy. Another branch in it would be another work.
+fn attempt(tree: &Worktree, command: &str) -> Result<Tried, String> {
     if !intact(tree) || !tree.attached()? {
-        return Err("Çalışma ağacı bulunamadı.".into());
+        return Err(GONE.into());
     }
-    let dir = tree.path();
-    let status = git::status::status(dir)?;
-    if status.branch() != Some(tree.branch()) {
-        return Err("Dal değişti. Kopyayı elle incele.".into());
+    let tried = run_test(tree.path(), command)?;
+    match tree.attached()? {
+        true => Ok(tried),
+        false => Err(GONE.into()),
     }
-    let test = command
-        .map(|cmd| run_test(dir, cmd).unwrap_or_else(|e| format!("✕ {e}")))
-        .unwrap_or_default();
-    let mut result = test;
-    if !tree.attached()? {
-        return Err("Dal değişti. Kopyayı elle incele.".into());
-    }
-    let status = git::status::status(dir)?;
-    if status.oid != tree.head() {
-        let shown = git::log::show_since(dir, tree.head())?;
-        result.push_str(&format!("\nHEAD\n{}\n", excerpt(&shown.patch, shown.cut)));
-    }
-    let (patch, truncated) = git::status::uncommitted(&status)?;
-    let stats = git::info(dir, "status")?;
-    result.push_str(&format!(
-        "\n{}\n{}",
-        excerpt(&stats, status.truncated),
-        excerpt(&patch, truncated)
-    ));
-    Ok(result)
 }
 
 impl App {
@@ -195,19 +163,18 @@ impl App {
                 }
                 return Task::none();
             }
-            Action::Report(origin, r) => {
+            Action::Tried(origin, r) => {
                 if let Some(t) = self.extra.suite.ghost.0.get_mut(&origin) {
                     t.pending = false;
-                    t.report = r;
+                    t.tried = r.map(Some);
                 }
                 return Task::none();
             }
-            Action::Inspected(origin, result) => {
+            Action::Inspected(origin, lane, result) => {
                 if let Some(t) = self.extra.suite.ghost.0.get_mut(&origin) {
                     t.pending = false;
-                    t.page = 0;
                     match result {
-                        Ok(review) => t.review = Some(review),
+                        Ok(review) => t.review = Some((lane, review)),
                         Err(e) => t.error = e,
                     }
                 }
@@ -235,7 +202,7 @@ impl App {
             Action::Prompt(s) if fresh => t.prompt = s,
             Action::Test(s) => {
                 t.test = s;
-                t.report = Default::default();
+                t.tried = Default::default();
             }
             Action::Prepare if t.copies.is_none() => {
                 t.pending = true;
@@ -261,11 +228,11 @@ impl App {
                     return Task::none();
                 }
                 if !pair.iter().all(intact) {
-                    t.error = "Çalışma ağacı bulunamadı.".into();
+                    t.error = GONE.into();
                     return Task::none();
                 }
                 t.error.clear();
-                t.report = Default::default();
+                t.tried = Default::default();
                 t.review = None;
                 let mut tasks = Vec::new();
                 for (i, tree) in pair.iter().enumerate() {
@@ -296,21 +263,23 @@ impl App {
                 }
                 return Task::batch(tasks);
             }
-            Action::Compare(test) if !running && (!test || !t.test.trim().is_empty()) => {
+            Action::Try if !running && !t.test.trim().is_empty() => {
                 let Some(pair) = t.copies.clone() else {
                     return Task::none();
                 };
                 t.pending = true;
                 t.review = None;
-                t.report = Default::default();
-                let command = test.then(|| t.test.clone());
+                t.tried = Default::default();
+                let command = t.test.clone();
+                let one = move |tree: &Worktree| {
+                    attempt(tree, &command).unwrap_or_else(|why| Tried {
+                        told: why,
+                        ..Tried::default()
+                    })
+                };
                 return blocking(
-                    move || {
-                        pair.map(|tree| {
-                            report(&tree, command.as_deref()).unwrap_or_else(|e| format!("✕ {e}"))
-                        })
-                    },
-                    move |r| msg(Action::Report(dir.clone(), r)),
+                    move || [one(&pair[0]), one(&pair[1])],
+                    move |r| msg(Action::Tried(dir.clone(), r)),
                 );
             }
             Action::Inspect(i) if !running && i < 2 => {
@@ -323,179 +292,24 @@ impl App {
                 t.review = None;
                 return blocking(
                     move || Review::load(&tree).map(Arc::new),
-                    move |r| msg(Action::Inspected(dir.clone(), r)),
+                    move |r| msg(Action::Inspected(dir.clone(), i, r)),
                 );
             }
-            Action::Page(Some(n)) if t.review.as_ref().is_some_and(|r| n < r.pages.len()) => {
-                t.page = n
-            }
-            Action::Page(None) => t.review = None,
+            Action::Shut => t.review = None,
             Action::Reset if !running => *t = Trial::default(),
             _ => {}
         }
         Task::none()
     }
-    pub(super) fn ghost_card(&self, c: Ink) -> El<'_> {
-        let mut body=column![small("Aynı Git commit’inden iki dal oluşturur. Yerel düzenlemeler taşınmaz. Git filtreleri çalışabilir. Kopyalar ve dallar diskte kalır.",c.muted)].spacing(9);
-        if let Some(t) = self
-            .extra
-            .suite
-            .ghost
-            .0
-            .get(&self.current().chat.cwd)
-            .filter(|_| self.current().ssh.is_none() && self.may_work())
-        {
-            let fresh = t.tabs == [None; 2];
-            let running = t.tabs.iter().flatten().any(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == *id && (tab.busy || tab.waiting()))
-            });
-            let ready = !t.pending && !running;
-            if fresh {
-                let pick = |lane: usize| {
-                    segmented(
-                        NAMES.iter().enumerate().map(|(i, &name)| {
-                            (name, t.agents[lane] == i, msg(Action::Choose(lane, i)))
-                        }),
-                        c,
-                    )
-                };
-                body = body
-                    .push(
-                        row![small("A", c.fg), pick(0), small("B", c.fg), pick(1)]
-                            .spacing(8)
-                            .align_y(iced::Alignment::Center),
-                    )
-                    .push(
-                        field("İki ajana da gönderilecek görev", &t.prompt)
-                            .on_input(|s| msg(Action::Prompt(s))),
-                    );
-            } else {
-                body = body.push(small(cut(&t.prompt, 200), c.fg));
-            }
-            if let Some(pair) = &t.copies {
-                body = body.push(small(format!("HEAD · {}", &pair[0].head()[..10]), c.muted));
-                if fresh {
-                    body=body.push(small("İki ajan da token kullanır. Ayrı klasörler sistem erişimini sınırlamaz.",c.gold))
-                     .push(press("İki ajanı başlat",Look::Primary,(ready&&t.agents[0]!=t.agents[1]&&!t.prompt.trim().is_empty()).then(||msg(Action::Launch))));
-                }
-                let side = |i: usize| {
-                    let tab =
-                        t.tabs[i].and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-                    column![
-                        small(
-                            format!(
-                                "{} · {}",
-                                if i == 0 { "A" } else { "B" },
-                                NAMES[t.agents[i]]
-                            ),
-                            c.fg
-                        ),
-                        small(pair[i].path().display().to_string(), c.muted),
-                        tab.map(|n| press_small("Sohbeti aç", Look::Outline, Some(Msg::Select(n)))),
-                        press_small(
-                            pick("Fark ve birleştirme etkisi", "Diff and merge impact"),
-                            Look::Outline,
-                            ready.then(|| msg(Action::Inspect(i)))
-                        ),
-                        small(&t.report[i], c.fg)
-                    ]
-                    .width(Fill)
-                    .spacing(6)
-                };
-                body = body
-                    .push(row![side(0), side(1)].spacing(16))
-                    .push(
-                        t.review
-                            .as_ref()
-                            .map(|review| review.show(t.page, c, |n| msg(Action::Page(n)))),
-                    )
-                    .push(
-                        field("İsteğe bağlı yerel test komutu", &t.test)
-                            .on_input(|s| msg(Action::Test(s))),
-                    )
-                    .push(
-                        row![
-                            press_small(
-                                "Farkları karşılaştır",
-                                Look::Outline,
-                                ready.then(|| msg(Action::Compare(false)))
-                            ),
-                            press_small(
-                                "İkisinde de test et",
-                                Look::Outline,
-                                (ready && !t.test.trim().is_empty())
-                                    .then(|| msg(Action::Compare(true)))
-                            ),
-                            press_small(
-                                "Yeni karşılaştırma",
-                                Look::Plain,
-                                ready.then(|| msg(Action::Reset))
-                            )
-                        ]
-                        .spacing(6),
-                    );
-            } else {
-                body = body.push(press(
-                    "İki çalışma ağacı oluştur",
-                    Look::Primary,
-                    ready.then(|| msg(Action::Prepare)),
-                ));
-            }
-            if !t.error.is_empty() {
-                body = body.push(small(&t.error, c.red))
-            }
-            if t.pending || running {
-                body = body.push(small("Çalışıyor…", c.muted))
-            }
-        } else {
-            body = body.push(small("Yazılabilir yerel bir Git projesi aç.", c.gold))
-        }
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Ghost.title().into(),
-                sign: glyph("branch", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 760.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
 }
 
-/// A read-only snapshot. Paginate by byte range so one oversized line cannot
-/// dominate layout. No information from this view authorizes an actual merge.
+/// What a copy changed, as it was at one moment. Nothing here permits an actual merge.
 #[derive(Debug)]
 pub struct Review {
-    branch: String,
-    commit: String,
-    impact: Result<Vec<Impact>, String>,
-    patch: String,
-    pub(super) pages: Vec<std::ops::Range<usize>>,
-    truncated: bool,
-}
-
-fn paginate(patch: &str) -> Vec<std::ops::Range<usize>> {
-    let mut pages = vec![];
-    let mut start = 0;
-    while start < patch.len() {
-        let rest = &patch[start..];
-        let limit = rest.floor_char_boundary(rest.len().min(8192));
-        let bytes = rest[..limit]
-            .split_inclusive('\n')
-            .take(70)
-            .map(str::len)
-            .sum::<usize>();
-        pages.push(start..start + bytes);
-        start += bytes;
-    }
-    pages
+    pub(super) impact: Result<Vec<Impact>, String>,
+    pub(super) committed: Vec<diff::File>,
+    pub(super) local: Vec<diff::File>,
+    pub(super) truncated: bool,
 }
 
 impl Review {
@@ -506,132 +320,24 @@ impl Review {
         let dir = tree.path();
         let status = git::status::status(dir)?;
         let mut truncated = status.truncated;
-        let mut patch = String::new();
+        let mut committed = Vec::new();
         if status.oid != tree.head() {
-            let committed = git::log::show_since(dir, tree.head())?;
-            truncated |= committed.cut;
-            patch.push_str(&format!(
-                "{} → HEAD\n{}\n",
-                &tree.head()[..10],
-                committed.patch
-            ));
+            let shown = git::log::show_since(dir, tree.head())?;
+            truncated |= shown.cut;
+            committed = diff::read(&shown.patch).0;
         }
         let (local, cut) = git::status::uncommitted(&status)?;
         truncated |= cut || local.contains(git::status::LONG);
-        if !local.is_empty() {
-            patch.push_str(pick("Yerel düzenlemeler\n", "Uncommitted changes\n"));
-            patch.push_str(&local);
-        }
         let impact = tree.impact();
         if !tree.attached()? || git::status::status(dir)?.oid != status.oid {
             return Err("Dal veya hedef değişti. Yeniden dene.".into());
         }
-        let pages = paginate(&patch);
         Ok(Self {
-            branch: tree.branch().into(),
-            commit: status.oid,
-            patch,
-            pages,
-            truncated,
             impact,
+            committed,
+            local: diff::read(&local).0,
+            truncated,
         })
-    }
-    pub(super) fn show(&self, page: usize, c: Ink, nav: impl Fn(Option<usize>) -> Msg) -> El<'_> {
-        let mut body = Column::new().spacing(5).push(
-            row![
-                small(format!("{} · {}", self.branch, cut(&self.commit, 12)), c.fg),
-                space().width(Fill),
-                press_small(pick("Kapat", "Close"), Look::Plain, Some(nav(None)))
-            ]
-            .align_y(iced::Alignment::Center),
-        );
-        body=body.push(small(pick(
-            "Son kontrol · Aynı depodaki işlerin kayıtlı sürümleri karşılaştırıldı. Değişikliklerden sonra tekrar kontrol et. Git sürücüleri çalışabilir. Birleştirme yapılmaz.",
-            "Last check · Compares committed tips in the same repository. Check again after changes. Git drivers may run. No branches are merged."), c.muted));
-        let unknown = pick("Denetlenemedi", "Not checked");
-        match &self.impact {
-            Err(why) => body = body.push(small(format!("{unknown} · {}", clean(why)), c.gold)),
-            Ok(items) => {
-                for item in items {
-                    let (message, tone) = match &item.check {
-                        MergeCheck::Clean => (
-                            pick("Metin çakışması yok", "No textual conflicts").to_owned(),
-                            c.success,
-                        ),
-                        MergeCheck::Dirty => (
-                            pick(
-                                "Yerel düzenlemeler var · Denetlenemedi",
-                                "Uncommitted changes · Not checked",
-                            )
-                            .to_owned(),
-                            c.gold,
-                        ),
-                        MergeCheck::Conflict(files) => (
-                            format!(
-                                "{} ({}) · {}",
-                                pick("Çakışma", "Conflict"),
-                                files.len(),
-                                cut(&clean(&files.join(", ")), 380)
-                            ),
-                            c.red,
-                        ),
-                        MergeCheck::Unknown(why) => {
-                            (format!("{unknown} · {}", cut(&clean(why), 180)), c.gold)
-                        }
-                    };
-                    body = body.push(small(
-                        format!(
-                            "{} · {} · {message}",
-                            clean(&item.target),
-                            cut(&item.target_head, 12)
-                        ),
-                        tone,
-                    ));
-                }
-            }
-        }
-        if self.truncated {
-            body = body.push(small(
-                pick(
-                    "Büyük farkın bir bölümü sığmadı. Dosyaları çalışma ağacında incele.",
-                    "Part of the diff exceeded the limit. Review the files in the worktree.",
-                ),
-                c.gold,
-            ));
-        }
-        if let Some(range) = self.pages.get(page) {
-            let controls = row![
-                press_small(
-                    "‹",
-                    Look::Outline,
-                    page.checked_sub(1).map(|n| nav(Some(n)))
-                ),
-                small(format!("{} / {}", page + 1, self.pages.len()), c.muted),
-                press_small(
-                    "›",
-                    Look::Outline,
-                    (page + 1 < self.pages.len()).then(|| nav(Some(page + 1)))
-                )
-            ]
-            .align_y(iced::Alignment::Center)
-            .spacing(5);
-            body = body.push(controls);
-            for line in self.patch[range.clone()].lines() {
-                let tone = match line.as_bytes().first() {
-                    Some(b'+') => c.success,
-                    Some(b'-') => c.red,
-                    Some(b'@') => c.copper,
-                    _ => c.fg,
-                };
-                body = body.push(text(line).font(crate::fonts::mono()).size(12).color(tone));
-            }
-        } else {
-            body = body.push(small(
-                pick("Gösterilecek yama yok.", "No patch to display."),
-                c.muted,
-            ));
-        }
-        body.into()
     }
 }
 
@@ -685,16 +391,16 @@ mod tests {
         }
         fs::write(pair[0].path().join("base"), "lane-a\n").unwrap();
         let review = Review::load(&pair[0]).unwrap();
-        assert!(review.patch.contains("+lane-a"));
+        assert_eq!(review.local[0].path, "base");
+        assert!(review.committed.is_empty());
         assert!(
             review
                 .impact
                 .unwrap()
                 .iter()
-                .all(|i| i.check == MergeCheck::Dirty)
+                .all(|i| i.check == git::worktree::MergeCheck::Dirty)
         );
-        assert!(report(&pair[0], None).unwrap().contains("+lane-a"));
-        assert!(!report(&pair[1], None).unwrap().contains("lane-a"));
+        assert!(Review::load(&pair[1]).unwrap().local.is_empty());
         assert_eq!(
             fs::read_to_string(source.join("base")).unwrap(),
             "private\n"
@@ -706,26 +412,7 @@ mod tests {
     #[test]
     fn test_command_reports_failure_and_recent_output() {
         let result = run_test(&std::env::temp_dir(), "echo ghost-test-output; exit 7").unwrap();
-        assert!(result.contains("ghost-test-output"), "{result}");
-        assert!(result.contains('7'), "{result}");
-    }
-
-    #[test]
-    fn output_limit_is_visible() {
-        let output = excerpt(&"a\n".repeat(100), false);
-        assert_eq!(output.lines().count(), 49);
-        assert!(output.ends_with('…'));
-    }
-
-    #[test]
-    fn full_review_paginates_mixed_unicode_without_dropping_content() {
-        let patch = format!("{}{}", "ç漢字".repeat(10000), "hello\n".repeat(800));
-        let pages = paginate(&patch);
-        assert!(pages.len() > 10);
-        assert!(pages.iter().all(|p| p.len() <= 8192));
-        assert_eq!(
-            pages.into_iter().map(|r| &patch[r]).collect::<String>(),
-            patch
-        );
+        assert!(result.output.contains("ghost-test-output"), "{result:?}");
+        assert!(!result.passed, "{result:?}");
     }
 }

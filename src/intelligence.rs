@@ -398,20 +398,23 @@ pub fn scan_dependency_diff(dir: &Path) -> Result<Vec<DepWarning>, String> {
 fn doubt(package: &packages::Package, known: bool) -> Option<(&'static str, String)> {
     let low = package.says.to_lowercase();
     if low.contains("git =") || low.contains("git+http") || low.contains("http://") {
-        let why = "Harici git/HTTP kaynağı — sürüm sabitliğini kontrol et";
+        let why = "Doğrudan bir adresten kuruluyor, içeriği sonradan değişebilir";
         return Some(("high", why.into()));
     }
     if low.contains("\"*\"") || low.contains("\"latest\"") {
-        return Some(("med", "Sabitlenmemiş (*) veya latest sürüm".into()));
+        return Some((
+            "med",
+            "Sürümü sabit değil, her kurulumda değişebilir".into(),
+        ));
     }
     let like = POPULAR_PKGS
         .iter()
         .find(|p| edit_distance_1(&package.name, p));
     if let Some(like) = like {
-        let why = format!("Yazım hatası / typosquatting şüphesi (benzer: {like})");
+        let why = format!("Adı {like} paketine çok benziyor, yanlış veya sahte olabilir");
         return Some(("high", why));
     }
-    (!known).then(|| ("info", "Yeni bağımlılık eklendi".into()))
+    (!known).then(|| ("info", "Yeni eklendi".into()))
 }
 
 pub fn encode_dep_warnings(items: &[DepWarning]) -> String {
@@ -462,7 +465,7 @@ pub fn scan_orphans(dir: &Path) -> Vec<OrphanFile> {
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let reason = if meta.len() == 0 {
-            Some("Boş (0 bayt) takip edilmeyen dosya")
+            Some("Boş dosya")
         } else if file_name.starts_with("tmp_")
             || file_name.starts_with("temp_")
             || low.ends_with(".tmp")
@@ -472,7 +475,7 @@ pub fn scan_orphans(dir: &Path) -> Vec<OrphanFile> {
             || file_name == "debug.log"
             || file_name == "test.log"
         {
-            Some("Geçici / artık dosya")
+            Some("Geçici dosya")
         } else {
             None
         };
@@ -671,7 +674,7 @@ pub fn build_regression_note(samples: &[BuildSample]) -> Option<String> {
     if latest > median * 14 / 10 && latest.saturating_sub(median) >= 500 {
         let pct = ((latest - median) * 100) / median;
         return Some(format!(
-            "Yavaşlama uyarısı: +%{pct} ({:.1}sn → {:.1}sn)",
+            "Son test öncekilerden %{pct} daha yavaştı ({:.1} sn → {:.1} sn).",
             median as f64 / 1000.0,
             latest as f64 / 1000.0
         ));
@@ -754,6 +757,27 @@ pub fn graft_reference(target_path: &str, max_lines: usize) -> Result<String, St
 // #15 Zero-Token Standup & Visual Changelog Generator
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `2 files changed, 3 insertions(+), 1 deletion(-)` in our words.
+fn stat_words(stat: &str) -> String {
+    let count = |word: &str| {
+        let part = stat.split(',').find(|part| part.contains(word))?;
+        part.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let files = count("file").unwrap_or(0);
+    let (more, less) = (count("insertion"), count("deletion"));
+    let lines = format!("+{} −{}", more.unwrap_or(0), less.unwrap_or(0));
+    format!("{files} dosyada değişiklik var ({lines})")
+}
+#[test]
+fn the_figures_of_git_are_told_in_our_words() {
+    let told = stat_words(" 2 files changed, 3 insertions(+), 1 deletion(-)");
+    assert_eq!(told, "2 dosyada değişiklik var (+3 −1)");
+    assert_eq!(
+        stat_words(" 1 file changed"),
+        "1 dosyada değişiklik var (+0 −0)"
+    );
+}
+
 pub fn generate_standup(dir: &Path, hours: u32) -> Result<String, String> {
     let hours = hours.clamp(1, 24 * 30);
     let since = format!("{hours} hours ago");
@@ -765,7 +789,8 @@ pub fn generate_standup(dir: &Path, hours: u32) -> Result<String, String> {
         &[
             "log",
             &format!("--since={since}"),
-            "--pretty=format:- `%h` %s (%an, %ar)",
+            "--pretty=format:- %s (%an, %ad)",
+            "--date=format:%d.%m.%Y %H:%M",
             "-n",
             "30",
         ],
@@ -780,15 +805,12 @@ pub fn generate_standup(dir: &Path, hours: u32) -> Result<String, String> {
     if log.trim().is_empty() {
         md.push_str("- Bu aralıkta commit yok.\n");
     } else {
-        md.push_str("### Tamamlanan Commit’ler\n");
+        md.push_str("### Commit’ler\n");
         md.push_str(log.trim());
         md.push('\n');
     }
     if !stat.trim().is_empty() {
-        md.push_str(&format!(
-            "\n### Devam Eden Değişiklikler\n- {}\n",
-            stat.trim()
-        ));
+        md.push_str(&format!("\n### Commit’lenmemiş\n- {}\n", stat_words(&stat)));
     }
     Ok(md)
 }

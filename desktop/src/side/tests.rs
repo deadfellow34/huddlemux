@@ -19,7 +19,7 @@ fn app(conn: Connection) -> App {
 }
 fn write(a: &mut App, words: &str) {
     let text = std::sync::Arc::new(words.to_owned());
-    let _ = a.update(Act::Text(Action::Edit(Edit::Paste(text))).into());
+    let _ = a.update(Act::Text(Typed::Edit(Edit::Paste(text))).into());
 }
 fn line(a: &App) -> String {
     a.current().side.as_ref().unwrap().line()
@@ -275,4 +275,47 @@ fn marked_words_are_translated_at_once() {
         assert!(line(&a).starts_with(&format!("/agent claude Soru: {starts}")));
         assert!(line(&a).ends_with("\"The pool is not closed.\""));
     }
+}
+
+/// What the core asks before it starts a task of an assistant.
+fn card(detail: &str) -> Approval {
+    let prompt = detail.split_once('\n').map_or("", |(_, words)| words);
+    Approval {
+        title: "Bağımsız ajan".into(),
+        detail: detail.into(),
+        action: Action::Agent(Provider::Claude, false, prompt.into()),
+    }
+}
+#[test]
+fn the_form_is_the_only_question_when_the_subscription_pays() {
+    let asks = |api: bool, detail: &str| {
+        let mut a = app(Connection::Claude);
+        let _ = a.update(Act::Open(None).into());
+        write(&mut a, "Neden?");
+        let _ = a.update(Act::Api(api).into());
+        let _ = a.update(Act::Ask.into());
+        let id = a.current().id;
+        // The second time the same card has to ask.
+        (
+            a.side_sure(id, &card(detail)),
+            a.side_sure(id, &card(detail)),
+        )
+    };
+    let own = "Claude · Abonelik · Sınırlı araçlar\nSoru: Neden?";
+    assert_eq!(asks(false, own), (true, false));
+    assert_eq!(asks(true, own), (false, false));
+    for other in [
+        "Claude · Abonelik · Sınırlı araçlar\nSoru: Başka",
+        "Claude · API · Ücretlenebilir\nSoru: Neden?",
+        "Codex · Abonelik · Sınırlı araçlar\nSoru: Neden?",
+        "Soru: Neden?",
+    ] {
+        assert_eq!(asks(false, other), (false, false), "{other}")
+    }
+}
+#[test]
+fn a_translation_that_shows_no_form_still_asks() {
+    let mut a = app(Connection::Claude);
+    let _ = a.reword("Bağlantı kapanmıyor.".into(), Reword::Simplify);
+    assert!(a.sure.is_none());
 }

@@ -166,6 +166,8 @@ pub(crate) struct Keep {
     /// Where it stood while it filled the screen.
     corner: Option<Point>,
     wish: Option<ask::Wish>,
+    /// It is a setup that wants the end, and not the user of this window.
+    leaves: bool,
     /// When the question came, and when the cross was used last.
     asked: Option<Instant>,
     crossed: Option<Instant>,
@@ -275,10 +277,12 @@ fn quiet(msg: &Msg) -> bool {
         },
         Msg::Elsewhere(event) => event.quiet(),
         Msg::Keep(event) => !matches!(event, Event::Back | Event::Homeless(_)),
+        Msg::Extra(crate::extra::Act::Console(act)) => act.quiet(),
         Msg::Tick
         | Msg::Minute
         | Msg::Ledger(_)
         | Msg::Above(_)
+        | Msg::Placed(..)
         | Msg::Measure(..)
         | Msg::Scrolled(..)
         | Msg::ArchiveScroll(_)
@@ -444,6 +448,8 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         || chat.model.is_some()
         || chat.effort.is_some()
         || t.agent_limit.is_some()
+        || t.size.picked().is_some()
+        || !chat.account.usual()
         || t.place.is_some()
         || t.named
         || active && chat.connection != Connection::Codex;
@@ -454,11 +460,13 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
     };
     kept.then(|| Entry {
         connection: chat.connection,
+        account: chat.account,
         id: chat.id.clone(),
         dir: chat.cwd.clone(),
         model: chat.model.clone(),
         effort: chat.effort.clone(),
         agent_limit: t.agent_limit,
+        context_size: t.size.picked(),
         // The title came with what was taken from another chat, which stays behind.
         title: if carried { TITLE } else { &t.title }.to_owned(),
         named: t.named && !carried,
@@ -476,12 +484,14 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
 fn unchanged(t: &Tab, chat: &Chat, words: Words, at: i64, active: bool) -> Entry {
     Entry {
         connection: chat.connection,
+        account: chat.account,
         id: chat.id.clone(),
         dir: chat.cwd.clone(),
         space: None,
         model: chat.model.clone(),
         effort: chat.effort.clone(),
         agent_limit: t.agent_limit,
+        context_size: t.size.picked(),
         title: t.title.clone(),
         named: false,
         words: Words {

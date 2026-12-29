@@ -1,18 +1,18 @@
-//! Passwords and keys in a command or a sentence, without a sign between them and the name.
+//! Passwords and keys in a sentence, without a sign between them and the name.
 use super::{
     MARK, Spots,
-    look::{count, expression, fold, hidden, identifier, made, path, stand_in, strong},
+    look::{count, expression, fold, identifier, made, path, stand_in, strong},
     named::{Sort, is_secret, sort},
 };
 use std::ops::Range;
 
 /// A word of a line, without the quotes and the signs of a sentence around it.
 #[derive(Clone, Copy)]
-struct Word<'a> {
-    at: usize,
-    text: &'a str,
+pub(super) struct Word<'a> {
+    pub(super) at: usize,
+    pub(super) text: &'a str,
     /// With the signs around it.
-    whole: &'a str,
+    pub(super) whole: &'a str,
     quote: Option<char>,
 }
 impl Word<'_> {
@@ -37,7 +37,7 @@ impl Word<'_> {
             quote,
         }
     }
-    fn spot(&self) -> Range<usize> {
+    pub(super) fn spot(&self) -> Range<usize> {
         self.at..self.at + self.text.len()
     }
     /// Whether a sentence or a part of it ends here.
@@ -45,7 +45,7 @@ impl Word<'_> {
         self.whole.ends_with([',', '.', ';', '!'])
     }
 }
-fn words(text: &str, line: Range<usize>) -> Vec<Word<'_>> {
+pub(super) fn words(text: &str, line: Range<usize>) -> Vec<Word<'_>> {
     let mut at = line.start;
     let mut all = Vec::new();
     for whole in text[line].split_inclusive(char::is_whitespace) {
@@ -56,41 +56,6 @@ fn words(text: &str, line: Range<usize>) -> Vec<Word<'_>> {
         at += whole.len()
     }
     all
-}
-
-/// `--password …`, `curl -u name:…`, `sshpass -p …` and `mysql -p…`.
-pub(super) fn options(spots: &mut Spots, line: Range<usize>) {
-    if !spots.text[line.clone()].contains(" -") {
-        return;
-    }
-    let words = words(spots.text, line);
-    let runs = |names: &[&str]| {
-        let mut words = words.iter();
-        words.any(|word| names.iter().any(|name| word.text.ends_with(name)))
-    };
-    let curl = runs(&["curl"]);
-    let sql = runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"]);
-    for (i, word) in words.iter().enumerate() {
-        let before = |n: usize| i.checked_sub(n).map_or("", |i| words[i].text);
-        let option = before(1);
-        let name = option.trim_start_matches('-');
-        let sort = sort(name, "").filter(|_| option.starts_with('-') && !name.contains('='));
-        let whole = match sort {
-            Some(Sort::Word) => true,
-            Some(Sort::Token) => made(word.text, 4) && !count(word.text),
-            _ => option == "-p" && before(2).ends_with("sshpass"),
-        };
-        let skip = match word.text.find(':') {
-            _ if whole => 0,
-            _ if sql && word.text.starts_with("-p") => 2,
-            Some(at) if curl && matches!(option, "-u" | "--user") => at + 1,
-            _ => continue,
-        };
-        let value = &word.text[skip..];
-        if !value.starts_with('-') && !stand_in(value) && !hidden(value) {
-            spots.hide(word.at + skip..word.spot().end)
-        }
-    }
 }
 
 /// "The password is …", "şifreyi … yaptım", "API key …" and "Bearer …".

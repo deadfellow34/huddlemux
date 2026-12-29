@@ -1,6 +1,6 @@
 //! How much of the work behind an answer shows: one choice, in the settings and at
 //! the message box. An older Ortak had two for it, a switch and a level "low".
-use super::Set;
+use super::{Reading, Set};
 use crate::platform::Prefs;
 use huddlemux_core::progress::Detail;
 
@@ -47,9 +47,7 @@ impl Depth {
             Self::Off => "Yalnızca durum, süre ve izin istekleri görünür.",
             Self::Medium => "Düşünme özeti, plan ve adımlar da görünür.",
             Self::High => "Modelin tam adı, adımların saati ve değişen satırlar da görünür.",
-            Self::Full => {
-                "Düşünceler, komutların tamamı ve çıktıları açık durur. İçlerinde gizli bilgi varsa o da görünür."
-            }
+            Self::Full => "Komutlar ve çıktıları da açık durur. Gizli bilgiler görünebilir.",
         }
     }
     /// What makes it so. Off remembers the level for the next time, but never "low":
@@ -62,8 +60,15 @@ impl Depth {
             _ => Detail::Medium,
         };
         let mut all = vec![Set::Summary(self != Self::Off), Set::Detail(level)];
-        // Without the steps there would be nothing to show in full.
-        all.extend((self == Self::Full).then_some(Set::Steps(true)));
+        // Without the steps and the thoughts there would be nothing to show in full.
+        if self == Self::Full {
+            let thoughts = true;
+            all.push(Set::Steps(true));
+            all.push(Set::Reading(Reading {
+                thoughts,
+                ..p.reading
+            }))
+        }
         Set::Several(all)
     }
 }

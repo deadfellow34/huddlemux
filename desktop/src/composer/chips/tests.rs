@@ -123,7 +123,7 @@ fn a_small_window_still_names_the_mode_and_the_effort() {
     assert!(a.worded().full);
 }
 #[test]
-fn the_ring_says_that_it_counts_what_is_used() {
+fn the_ring_counts_what_is_left_like_the_quota() {
     let mut a = app(Connection::Claude);
     a.width = 1100.;
     a.tab().add_doc(Doc::new(true, "Soru".into()));
@@ -132,7 +132,7 @@ fn the_ring_says_that_it_counts_what_is_used() {
     a.tab().state.capacity = Some(200_000);
     let mut w = crate::testing::Window::new();
     let texts = w.texts(&a);
-    assert!(texts.iter().any(|t| t == "%41 dolu"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "%59 kaldı"), "{texts:?}");
 }
 #[test]
 fn the_start_page_does_not_name_the_assistant_twice() {

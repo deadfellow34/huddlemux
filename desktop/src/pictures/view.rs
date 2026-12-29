@@ -115,6 +115,21 @@ fn chip<'a>(shot: &Shot, room: f32, c: Ink) -> El<'a> {
     .style(move |_| surface(c.sunken, c.edge, 10.))
     .into()
 }
+/// A small round button in a corner of a picture.
+fn corner<'a>(sign: &str, msg: Msg, c: Ink) -> El<'a> {
+    button(container(glyph(sign, c.fg, 11.)).center(18))
+        .padding(0)
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(if hot { c.active } else { c.layer }.into()),
+                border: Border::default().rounded(9).width(1).color(c.strong),
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+}
 fn tile<'a>(shot: &Shot, at: usize, c: Ink) -> El<'a> {
     let (face, width, away) = match shot.plain() {
         true => (chip(shot, 14., c), CHIP, "Dosyayı çıkar"),
@@ -126,19 +141,24 @@ fn tile<'a>(shot: &Shot, at: usize, c: Ink) -> El<'a> {
     };
     let face = tip(face, about(shot), tooltip::Position::Top);
     let msg = Msg::from(Act::Remove(shot.key));
-    let off = button(container(glyph("close", c.fg, 11.)).center(18))
-        .padding(0)
-        .style(move |_, status| {
-            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(if hot { c.active } else { c.layer }.into()),
-                border: Border::default().rounded(9).width(1).color(c.strong),
-                ..Default::default()
-            }
-        })
-        .on_press(msg.clone());
-    let off = tip(focusable(off.into(), msg), away, tooltip::Position::Top);
-    stack![face, container(off).align_right(width).padding(3)].into()
+    let off = corner("close", msg.clone(), c);
+    let off = tip(focusable(off, msg), away, tooltip::Position::Top);
+    let draw = (!shot.plain()).then(|| {
+        let msg = Msg::from(crate::sketch::Act::Open(shot.key));
+        let face = corner("draw-pen", msg.clone(), c);
+        let face = tip(
+            focusable(face, msg),
+            "Üzerine çiz",
+            tooltip::Position::Bottom,
+        );
+        container(face)
+            .align_right(width)
+            .align_bottom(TILE)
+            .padding(3)
+    });
+    stack![face, container(off).align_right(width).padding(3)]
+        .push(draw)
+        .into()
 }
 /// The pictures of a waiting message, very small.
 pub(crate) fn line<'a>(shots: &[Shot], c: Ink) -> Option<El<'a>> {
@@ -279,11 +299,22 @@ impl App {
             .size(13.5)
             .font(weight(Weight::Medium))
             .color(c.fg);
+        // Only what was not sent yet can still be changed.
+        let mine = self
+            .current()
+            .pictures
+            .iter()
+            .any(|own| own.key == shot.key);
+        let draw = mine.then(|| {
+            let msg = crate::sketch::Act::Open(shot.key).into();
+            tool("draw-pen", "Üzerine çiz", msg, c)
+        });
         let head = row![
             steps,
             container(name).max_width(self.width * 0.5),
             points,
             space().width(Fill),
+            draw,
             tool("external", "Varsayılan programda aç", Act::Open.into(), c),
             tool("close", "Kapat (Esc)", Act::Close.into(), c)
         ]

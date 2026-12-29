@@ -120,12 +120,14 @@ impl Entry {
         let chat = &row.chat;
         Self {
             connection: chat.connection,
+            account: chat.account,
             id: chat.id.clone(),
             dir: chat.cwd.clone(),
             space: None,
             model: chat.model.clone(),
             effort: chat.effort.clone(),
             agent_limit: None,
+            context_size: None,
             title: row.title.clone(),
             named: false,
             words: Words::default(),

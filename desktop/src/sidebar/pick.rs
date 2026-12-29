@@ -146,7 +146,7 @@ impl App {
         let works = |key: &String| {
             let tab = self.tab_of(key);
             let tab = tab.is_some_and(|t| t.needs_a_yes() || t.waiting() || t.makes());
-            tab || self.live.runs(key)
+            tab || self.live.works(key)
         };
         let (busy, keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(works);
         let _ = self.picked.clear();
@@ -230,7 +230,7 @@ impl App {
                 && self.in_scope(&r.chat.cwd, false)
                 && !self.prefs.pinned.contains(&r.key)
                 && !self.notes.away(&r.key, r.last)
-                && !self.live.runs(&r.key)
+                && !self.live.works(&r.key)
         });
         old.map(|r| r.key.clone()).collect()
     }

@@ -2,17 +2,17 @@
 //! it, and with which assistant, model and effort it goes on. The page comes from this very
 //! program, so its questions, marked with "page", need not fit another version.
 //!
-//! Of a step goes its name, never the command, the output or the change. How freely an
-//! assistant works is not picked here.
+//! Of a step goes what it was about, never the change (`steps`). How freely an assistant works
+//! is not picked here.
 use super::*;
 use crate::{
+    agents::public,
     allowance::{self, Dashboard, kept},
     archive::story::Part,
     connection::Connection,
     indicators::{Context, rights_for},
     json::{self, Value, quote},
     marks::{self, Change},
-    model::Provider,
     remote::{
         bridge::{
             available, chosen,
@@ -22,6 +22,12 @@ use crate::{
     },
     stream::OptionList,
 };
+use std::path::Path;
+
+mod files;
+mod steps;
+pub(in crate::remote) use files::Shot;
+pub(super) use steps::shown;
 
 /// An assistant is not asked again so soon what is left of its quota.
 const AGAIN: Duration = Duration::from_secs(60);
@@ -30,24 +36,31 @@ const CHATS: usize = 4096;
 
 /// A thought without what the numbers of a running answer leave out of it as well.
 fn thought(text: &str) -> String {
-    let lines = text.lines().map(crate::agents::public);
+    let lines = text.lines().map(public);
     let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
     lines.join("\n")
 }
-fn told(entry: &Entry) -> Option<String> {
-    let names = Some(Steps::Names);
-    let Part::Thought(text) = &entry.part else {
-        return Some(encode(entry, names));
+/// The rows of a plan without what may hold a secret.
+pub(super) fn plan(rows: &[String]) -> Vec<String> {
+    rows.iter().map(|row| public(row)).collect()
+}
+/// An entry of the log of a chat in `dir`, which stands at `place`. None when nothing is left
+/// of it.
+fn told(entry: &Entry, dir: &Path, place: &str) -> Option<String> {
+    let part = match &entry.part {
+        Part::Text(text) if entry.user => return Some(files::along(entry, text, place)),
+        Part::Thought(text) => Part::Thought(Some(thought(text)).filter(|t| !t.is_empty())?),
+        Part::Plan(rows) => Part::Plan(plan(rows)),
+        Part::Step(tool) => Part::Step(Box::new(shown(tool))),
+        _ => return Some(encode(entry, Some(Steps::Short))),
     };
-    let text = thought(text);
-    (!text.is_empty()).then(|| {
-        let part = Part::Thought(text);
-        let entry = Entry {
-            part,
-            ..entry.clone()
-        };
-        encode(&entry, names)
-    })
+    let entry = Entry {
+        part,
+        ..entry.clone()
+    };
+    let row = encode(&entry, Some(Steps::Short));
+    let row = json::parse(row.as_bytes())?;
+    Some(steps::named(row, dir).encode())
 }
 fn options(list: &OptionList) -> String {
     let row = |(id, name): &(String, String)| format!("[{},{}]", quote(id), quote(name));
@@ -84,10 +97,16 @@ impl Turn {
     }
     /// The answer from `offset` on and the steps after `seen`. More of the answer than the
     /// steps that were told is not told either.
-    fn now(&self, offset: usize, seen: u64, reply: &mut Reply) -> Result<String, String> {
+    fn now(
+        &self,
+        (offset, seen): (usize, u64),
+        dir: &Path,
+        reply: &mut Reply,
+    ) -> Result<String, String> {
         self.read(offset, reply)?;
         let p = self.output.lock().map_err(|_| STALE)?;
-        let (steps, (until, _)) = p.steps.since(seen, Steps::Names);
+        let (steps, (until, _)) = p.steps.since(seen, Steps::Short);
+        let steps = steps::news(&steps, dir).ok_or(STALE)?;
         if reply.active {
             let end = until.max(offset).min(reply.offset);
             reply.delta.truncate(end - offset);
@@ -128,7 +147,9 @@ impl Board {
                     return Err(STALE.into());
                 }
                 let offset = v["offset"].number().ok_or(BAD)?;
-                let more = turn.now(offset, v["seen"].number().unwrap_or(0), &mut reply)?;
+                let seen = v["seen"].number().unwrap_or(0);
+                let more =
+                    turn.now((offset, seen), &slot.chat.cwd, &mut reply)? + &turn.permit(&v)?;
                 if !reply.active {
                     state.settle()
                 }
@@ -137,7 +158,14 @@ impl Board {
             "send" => {
                 let picked = picks(&v).map(|(model, effort)| self.picked(key()?, model, effort));
                 let task = Task::Send(v["text"].text().to_owned());
-                self.launch(key()?, revision()?, task, picked.transpose()?, &mut reply)?;
+                self.launch(
+                    key()?,
+                    revision()?,
+                    task,
+                    picked.transpose()?,
+                    true,
+                    &mut reply,
+                )?;
                 String::new()
             }
             "configure" => {
@@ -146,9 +174,15 @@ impl Board {
                     return Err(BAD.into());
                 }
                 let task = Task::Configure(kind.into(), v["value"].text().into());
-                self.launch(key()?, revision()?, task, None, &mut reply)?;
+                self.launch(key()?, revision()?, task, None, true, &mut reply)?;
                 String::new()
             }
+            "decide" => {
+                self.decide(key()?, revision()?, &v, data)?;
+                String::new()
+            }
+            // How it stands everywhere, for the notes of a page that is not in view.
+            "stands" => self.stands()?,
             "mark" => {
                 self.mark(key()?, v["what"].text(), v["on"].yes())?;
                 String::new()
@@ -167,9 +201,20 @@ impl Board {
         Ok(encoded + &more + "}")
     }
     fn pages(&self, key: u64, before: &str, reply: &mut Reply) -> Result<String, String> {
-        let (mut rows, mut room) = (Vec::new(), Room::of(Some(Steps::Names)));
-        *reply = self.story(key, before, &mut |entry| {
-            let Some(row) = told(entry) else { return true };
+        let (mut rows, mut room) = (Vec::new(), Room::of(Some(Steps::Short)));
+        let dir = self.chat(key)?.cwd;
+        // Each entry has a name that stays the same while the log grows.
+        let here = self.page(key, before, &mut Reply::default())?;
+        let here = here.map(|page| (page.end, page.skip));
+        let place = |n: usize| here.map(|(end, skip)| format!("{end}.{}", skip.saturating_add(n)));
+        let mut count = 0;
+        let from = place(0).unwrap_or_default();
+        *reply = self.story(key, &from, &mut |entry| {
+            let place = place(count).unwrap_or_default();
+            count += 1;
+            let Some(row) = told(entry, &dir, &place) else {
+                return true;
+            };
             let fits = room.takes(row.len());
             if fits {
                 rows.push(row)
@@ -181,7 +226,11 @@ impl Board {
         let turn = state.slots.get(&key).and_then(|slot| slot.turn.as_ref());
         let turn = turn.filter(|_| reply.active && before.is_empty());
         let turn = turn.map_or(String::new(), |turn| turn.told());
-        Ok(format!(r#","entries":[{}]{turn}"#, rows.join(",")))
+        let rows = rows.join(",");
+        let approves = self.approve;
+        Ok(format!(
+            r#","approves":{approves},"entries":[{rows}]{turn}"#
+        ))
     }
     /// The models and what they can do, read again when a program has written another list.
     pub(super) fn catalog(&self) -> Result<Arc<Catalog>, String> {
@@ -290,30 +339,30 @@ impl Board {
         Ok(all.cards)
     }
     /// Asks the program of the assistant itself, which sends no message.
-    fn asks(&self, p: Provider, dir: &std::path::Path) {
-        if !self.write || !allowance::ASKED.contains(&p) {
+    fn asks(&self, owner: allowance::Owner, dir: &std::path::Path) {
+        if !self.write || !allowance::ASKED.contains(&owner.0) {
             return;
         }
         let Ok(mut asked) = self.asked.lock() else {
             return;
         };
-        if asked.get(&p).is_some_and(|at| at.elapsed() < AGAIN) {
+        if asked.get(&owner).is_some_and(|at| at.elapsed() < AGAIN) {
             return;
         }
-        asked.insert(p, Instant::now());
+        asked.insert(owner, Instant::now());
         drop(asked);
-        let answer = allowance::ask(p, dir);
+        let answer = allowance::ask_of(owner, dir);
         if answer.is_ok() {
-            let mut cards = kept::read(p);
-            allowance::take(&mut cards, p, answer);
-            kept::keep(p, &cards)
+            let mut cards = kept::read_of(owner);
+            allowance::take_of(&mut cards, owner, answer);
+            kept::keep(owner, &cards)
         }
     }
     fn facts(&self, key: u64, fresh: bool) -> Result<String, String> {
         let chat = self.chat(key)?;
         let provider = chat.connection.provider();
         if fresh && !chat.connection.api() {
-            self.asks(provider, &chat.cwd)
+            self.asks((provider, chat.account), &chat.cwd)
         }
         let catalog = self.catalog()?;
         // The log knows the effort of Codex and how full the chat is.
@@ -328,9 +377,13 @@ impl Board {
             (context, works, slot.settings.clone())
         };
         let context = filled(context, works, hud.snapshot());
-        let cards = self.cards()?;
-        let own = cards.iter().filter(|c| c.provider == provider);
-        let told = own.filter(|c| !c.windows.is_empty()).map(|c| c.at).max();
+        let mut cards = self.cards()?;
+        cards.retain(|c| c.owner() == (provider, chat.account));
+        let told = cards
+            .iter()
+            .filter(|c| !c.windows.is_empty())
+            .map(|c| c.at)
+            .max();
         let now = time::now();
         let quota = rights_for(chat.connection, &cards, &hud.model, now);
         let quota = quota.iter().filter_map(|q| {

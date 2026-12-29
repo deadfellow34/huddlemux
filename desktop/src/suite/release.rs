@@ -1,9 +1,6 @@
 //! Release preparation is local. Only the explicit check and publish actions contact GitHub.
-use super::{
-    Act, App, Dialog, El, Ink, Look, Msg, Task, blocking, extra, field, glyph, press, small,
-};
+use super::{Act, App, Msg, Task, blocking};
 use huddlemux_core::{discovery, git, model::clean, secrets, system};
-use iced::widget::{column, row};
 use serde_json::Value;
 use std::{
     io::Read,
@@ -12,45 +9,43 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MOVED: &str = "Hedef veya değişiklikler farklı. Yenile ve tekrar denetle.";
-const FAILED: &str = "GitHub hedefi veya denetimleri doğrulanamadı. gh oturumunu kontrol et.";
-const LOCAL: &str = "Yerel bir Git projesi aç.";
-const BLOCKED: &str = "Yayın için temiz çalışma alanı, yeni commit ve GitHub origin gerekir.";
+pub(super) const MOVED: &str = "Proje bu arada değişti. Yenile ve yeniden denetle.";
+const FAILED: &str = "GitHub’daki denetimler okunamadı. GitHub oturumunu ve bağlantını denetle.";
+pub(super) const LOCAL: &str = "Bu araç yalnızca bu bilgisayardaki bir Git projesinde çalışır.";
 
 #[derive(Default)]
 pub struct State {
-    path: PathBuf,
-    data: Option<Box<Plan>>,
-    busy: bool,
-    epoch: u64,
-    tag: String,
-    confirm: String,
-    passed: usize,
-    resume: bool,
-    result: String,
-    error: String,
+    pub(super) path: PathBuf,
+    pub(super) data: Option<Box<Plan>>,
+    pub(super) busy: bool,
+    pub(super) epoch: u64,
+    pub(super) tag: String,
+    pub(super) confirm: String,
+    pub(super) passed: usize,
+    pub(super) resume: bool,
+    pub(super) result: String,
+    pub(super) error: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    repo: String,
-    head: String,
-    last: String,
-    notes: String,
-    changes: u64,
-    ready: bool,
+    pub(super) repo: String,
+    pub(super) head: String,
+    pub(super) last: String,
+    pub(super) notes: String,
+    pub(super) changes: u64,
+    pub(super) ready: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
     Open,
     Tag(String),
     Confirm(String),
-    Copy(String),
     Check,
     Publish(String),
     Loaded(u64, Result<Box<Plan>, String>),
     Checked(u64, Result<(usize, String, bool), String>),
 }
-fn msg(a: Action) -> Msg {
+pub(super) fn msg(a: Action) -> Msg {
     Act::Release(a).into()
 }
 
@@ -259,7 +254,7 @@ fn checks(v: &Value, head: &str) -> Result<usize, String> {
         let lacks = if quick || full {
             ""
         } else {
-            " quick / cli + desktop"
+            " Bu commit için “quick” veya tam denetim çalışmamış."
         };
         return Err(refused(lacks, runs.iter().filter(|r| !valid(r))));
     }
@@ -434,10 +429,11 @@ fn reserve(
 }
 
 impl Plan {
-    fn phrase(&self, tag: &str) -> String {
+    /// What exactly is published, so that a late press cannot mean something else.
+    pub(super) fn phrase(&self, tag: &str) -> String {
         format!("{} {} {}", self.repo, tag, self.head)
     }
-    fn valid(&self, tag: &str) -> bool {
+    pub(super) fn valid(&self, tag: &str) -> bool {
         self.ready
             && tag.starts_with('v')
             && version(tag).is_some_and(|n| n > version(&self.last).unwrap_or_default())
@@ -553,13 +549,15 @@ impl App {
                 s.error.clear();
             }
             Action::Confirm(text) => s.confirm = text,
-            Action::Copy(text) => return iced::clipboard::write(text),
             Action::Check | Action::Publish(_) => {
                 let Some(p) = s.data.clone().filter(|p| p.valid(&s.tag)) else {
                     return Task::none();
                 };
                 let publish = if let Action::Publish(token) = a {
-                    if !writable || s.passed == 0 || token != p.phrase(&s.tag) || token != s.confirm
+                    if !writable
+                        || s.passed == 0
+                        || token != p.phrase(&s.tag)
+                        || s.confirm.trim() != s.tag
                     {
                         return Task::none();
                     }
@@ -582,95 +580,6 @@ impl App {
             _ => {}
         }
         Task::none()
-    }
-    pub(super) fn release_card(&self, c: Ink) -> El<'_> {
-        let s = &self.extra.suite.release;
-        let mut body = column![].spacing(9);
-        if self.current().ssh.is_some() {
-            body = body.push(small(LOCAL, c.gold))
-        } else if self.current().chat.cwd != s.path {
-            body = body.push(small(MOVED, c.gold))
-        } else if let Some(p) = &s.data {
-            body = body
-                .push(small(format!("{} · {}", p.repo, p.head), c.fg))
-                .push(small(
-                    format!(
-                        "{} → HEAD · {} commit",
-                        if p.last.is_empty() { "—" } else { &p.last },
-                        p.changes
-                    ),
-                    c.muted,
-                ))
-                .push(field("v1.2.3", &s.tag).on_input(|s| msg(Action::Tag(s))))
-                .push(small("Yayın notları · En son 64 commit başlığı", c.muted))
-                .push(iced::widget::text(p.notes.as_str()).size(13).color(c.fg));
-            if !s.result.is_empty() {
-                body = body.push(press(
-                    &s.result,
-                    Look::Plain,
-                    Some(Msg::OpenLink(s.result.clone())),
-                ))
-            } else if !p.ready {
-                body = body.push(small(BLOCKED, c.gold))
-            } else if !p.valid(&s.tag) {
-                body = body.push(small("Daha yüksek bir vX.Y.Z sürümü gir.", c.gold))
-            } else if s.passed == 0 {
-                body = body.push(press(
-                    "GitHub denetimlerini sorgula",
-                    Look::Outline,
-                    (!s.busy).then(|| msg(Action::Check)),
-                ));
-            } else {
-                let token = p.phrase(&s.tag);
-                body=body.push(small(format!("GitHub · {} ✓",s.passed),c.success))
-                    .push(small(if s.resume {
-                        "Etiket aynı commit üzerinde. Etiketi değiştirmeden eksik yayını sürdürmek için onay metnini gir."
-                    } else {
-                        "Onay, GitHub’da etiket oluşturur ve ardından sürümü yayımlar. Yayın başarısız olursa etiket korunur. Onay için aşağıdaki metni gir."
-                    },c.gold))
-                    .push(iced::widget::text(token.clone()).size(13))
-                    .push(press("Onay metnini kopyala",Look::Plain,Some(msg(Action::Copy(token.clone())))))
-                    .push(field("owner/repo vX.Y.Z SHA",&s.confirm).on_input(|s|msg(Action::Confirm(s))))
-                    .push(press(if s.resume {"Yayını sürdür"} else {"GitHub’da yayımla"},Look::Danger,(self.may_work()&&!s.busy&&s.confirm==token).then(||msg(Action::Publish(token)))));
-            }
-        }
-        if s.busy {
-            body = body.push(small("Bekleniyor…", c.muted))
-        }
-        if !s.error.is_empty() {
-            for line in s.error.lines() {
-                if let Some((name, url)) = line.rsplit_once(" · ")
-                    && url.starts_with("https://github.com/")
-                {
-                    body = body.push(press(
-                        name,
-                        Look::Plain,
-                        Some(Msg::OpenLink(url.to_owned())),
-                    ));
-                } else {
-                    body = body.push(small(line, c.red));
-                }
-            }
-        }
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Release.title().into(),
-                sign: glyph("branch", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press(
-                        "Yenile",
-                        Look::Outline,
-                        (!s.busy).then(|| msg(Action::Open))
-                    ),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 700.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 }
 

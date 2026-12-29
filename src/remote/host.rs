@@ -3,6 +3,7 @@ use super::{
     code::{self, Brake, Verdict},
     proxy,
     sessions::Board,
+    shots,
 };
 use crate::json::quote;
 use std::{
@@ -59,7 +60,11 @@ pub trait Web: Send + Sync {
 }
 /// Default share lifetime (8 hours); can be overridden with `--hours`.
 const LIFE: Duration = Duration::from_secs(8 * 3600);
-const MANIFEST: &str = r##"{"name":"Huddlemux","short_name":"Huddlemux","start_url":"/","display":"standalone","background_color":"#1c1e20","theme_color":"#1c1e20"}"##;
+/// So many connections at once: two streams for each device that may be in, and what they ask.
+const OPEN: usize = 24;
+/// Shows a note of the page when the browser wants that done beside the page.
+pub const WORKER: &str = include_str!("worker.js");
+pub const MANIFEST: &str = r##"{"name":"Huddlemux","short_name":"Huddlemux","start_url":"/","display":"standalone","background_color":"#1c1e20","theme_color":"#1c1e20"}"##;
 pub struct Host {
     cleaned: Arc<AtomicBool>,
     end: Instant,
@@ -67,6 +72,7 @@ pub struct Host {
     code: String,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+    told: Arc<Mutex<Vec<String>>>,
 }
 impl Host {
     pub fn start(
@@ -75,16 +81,18 @@ impl Host {
         write: bool,
         transport: Transport,
     ) -> Result<Self, String> {
-        Self::start_for(dir, all, write, transport, LIFE)
+        Self::start_for(dir, all, write, false, transport, LIFE)
     }
     pub fn start_for(
         dir: PathBuf,
         all: bool,
         write: bool,
+        approve: bool,
         transport: Transport,
         life: Duration,
     ) -> Result<Self, String> {
-        let board = Board::new(dir.clone(), all, write, transport)?;
+        let board = Board::new(dir.clone(), all, write, transport)?.approving(approve);
+        let told = board.told.clone();
         let stop = board.stop.clone();
         let code = code::short()?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
@@ -93,7 +101,7 @@ impl Host {
             &dir,
             listener.local_addr().map_err(|e| e.to_string())?.port(),
         )?;
-        Self::run(
+        let mut host = Self::run(
             listener,
             proxy,
             Service {
@@ -111,7 +119,15 @@ impl Host {
             },
             None,
             life,
-        )
+        )?;
+        host.told = told;
+        Ok(host)
+    }
+    /// What pages have answered since the last look, for the terminal.
+    pub fn told(&self) -> Vec<String> {
+        self.told
+            .lock()
+            .map_or(Vec::new(), |mut told| std::mem::take(&mut *told))
     }
     pub fn shared(plan: proxy::Plan, web: Arc<dyn Web>) -> Result<Self, String> {
         let listener = plan.listener.try_clone().map_err(|e| e.to_string())?;
@@ -240,6 +256,7 @@ impl Host {
             code,
             stop,
             thread: Some(thread),
+            told: Arc::default(),
         })
     }
     pub fn code(&self) -> String {
@@ -314,7 +331,7 @@ fn send_with_cookie(
         });
     write!(
         s,
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {kind}; charset=utf-8\r\nConnection: close\r\n{cookie}Cache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {kind}; charset=utf-8\r\nConnection: close\r\n{cookie}Cache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n{body}",
         body.len()
     )
 }
@@ -335,6 +352,8 @@ const STYLE: &str = concat!(
     "\n",
     include_str!("facts.css"),
     "\n",
+    include_str!("permit.css"),
+    "\n",
     include_str!("mobile.css")
 );
 const SCRIPT: &str = concat!(
@@ -348,9 +367,15 @@ const SCRIPT: &str = concat!(
     "\n",
     include_str!("feed.js"),
     "\n",
+    include_str!("permit.js"),
+    "\n",
+    include_str!("herald.js"),
+    "\n",
     include_str!("choose.js"),
     "\n",
     include_str!("marks.js"),
+    "\n",
+    include_str!("shots.js"),
     "\n",
     include_str!("mobile.js")
 );
@@ -382,7 +407,7 @@ impl Service {
         };
         // macOS and Windows hand on that the listener does not wait. A request in
         // pieces and a long answer would be dropped then.
-        if stream.set_nonblocking(false).is_err() || self.open.load(Ordering::Relaxed) >= 12 {
+        if stream.set_nonblocking(false).is_err() || self.open.load(Ordering::Relaxed) >= OPEN {
             return Some(true);
         }
         let server = self.clone();
@@ -547,10 +572,15 @@ impl Service {
                 "GET /app.js HTTP/1.1" => {
                     return send(&mut s, "200 OK", "text/javascript", SCRIPT);
                 }
+                "GET /worker.js HTTP/1.1" => {
+                    return send(&mut s, "200 OK", "text/javascript", WORKER);
+                }
                 "GET /manifest.json HTTP/1.1" => {
                     return send(&mut s, "200 OK", "application/manifest+json", MANIFEST);
                 }
-                "POST /rpc HTTP/1.1" if header("content-type") == "application/json" => {
+                "POST /rpc HTTP/1.1" | shots::ASKED
+                    if header("content-type") == "application/json" =>
+                {
                     match self.brake.check(&headers, &self.code) {
                         Verdict::Right => {}
                         Verdict::Wrong => return deny(&mut s),
@@ -591,9 +621,22 @@ impl Service {
         let Some(board) = &self.board else {
             return deny(&mut s);
         };
-        let reply = board
-            .answer(&body)
-            .unwrap_or_else(|e| format!(r#"{{"error":{}}}"#, quote(&e)));
+        let reply = match path == shots::ASKED {
+            true => {
+                // Held until the picture is sent.
+                let Some(_turn) = board.turns.take() else {
+                    return send(&mut s, code::WAIT, "text/plain", code::SLOW);
+                };
+                match board.picture(&body) {
+                    Ok(shot) if !self.stop.load(Ordering::Acquire) => {
+                        return shots::send(&mut s, shot);
+                    }
+                    other => other.map(|_| String::new()),
+                }
+            }
+            false => board.answer(&body),
+        };
+        let reply = reply.unwrap_or_else(|e| format!(r#"{{"error":{}}}"#, quote(&e)));
         if self.stop.load(Ordering::Acquire) {
             return deny(&mut s);
         }
@@ -613,6 +656,7 @@ fn over(end: Instant, wall: Option<SystemTime>, now: Instant, there: SystemTime)
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+    mod picture;
 
     #[test]
     fn a_share_ends_on_time_although_the_computer_slept() {
@@ -838,18 +882,34 @@ mod tests {
         share.thread.join().unwrap();
         assert!(start.elapsed() < FAREWELL / 3)
     }
+    /// A share of the terminal without Tailscale in front of it.
+    fn terminal(code: &str, board: Board) -> Service {
+        Service {
+            url: "https://pc.lab.ts.net:8743".into(),
+            login: "ben@ornek.test".into(),
+            code: code.into(),
+            brake: Brake::default(),
+            stop: Arc::default(),
+            web: None,
+            board: Some(board),
+            open: AtomicUsize::new(0),
+            following: AtomicUsize::new(0),
+            seen: Mutex::default(),
+            patience: PATIENCE,
+        }
+    }
     /// What a share of the terminal says to a page with a code, by its status.
     fn status(service: &Arc<Service>, code: &str) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut page = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (host, login) = (&service.url[8..], &service.login);
         let body = r#"{"page":true,"op":"list"}"#;
-        write!(
-            page,
+        // In one piece: a refusal that leaves some of it unread breaks the connection.
+        let request = format!(
             "POST /rpc HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: {login}\r\nContent-Type: application/json\r\nX-Huddlemux-Code: {code}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        page.write_all(request.as_bytes()).unwrap();
         service.handle(listener.accept().unwrap().0).unwrap();
         let mut said = String::new();
         page.read_to_string(&mut said).unwrap();
@@ -859,19 +919,8 @@ mod tests {
     fn whoever_guesses_the_code_has_to_wait() {
         let dir = std::env::temp_dir().join(random_code().unwrap());
         std::fs::create_dir(&dir).unwrap();
-        let service = Arc::new(Service {
-            url: "https://pc.lab.ts.net:8743".into(),
-            login: "ben@ornek.test".into(),
-            code: "048213".into(),
-            brake: Brake::default(),
-            stop: Arc::default(),
-            web: None,
-            board: Some(Board::new(dir.clone(), false, false, None).unwrap()),
-            open: AtomicUsize::new(0),
-            following: AtomicUsize::new(0),
-            seen: Mutex::default(),
-            patience: PATIENCE,
-        });
+        let board = Board::new(dir.clone(), false, false, None).unwrap();
+        let service = Arc::new(terminal("048213", board));
         assert_eq!(status(&service, "048213"), "200");
         for _ in 0..6 {
             assert_eq!(status(&service, "111111"), "403")

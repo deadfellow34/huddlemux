@@ -12,6 +12,10 @@ pub struct Choice {
     pub id: String,
     pub levels: Vec<String>,
     pub window: Option<u64>,
+    /// The largest window that Codex gives a chat with this model when it is asked for one.
+    pub most: Option<u64>,
+    /// So many parts of a hundred of a window are left for the conversation. 0: not told.
+    pub share: u64,
     pub default: String,
 }
 #[derive(Debug, Default, Clone)]
@@ -20,6 +24,7 @@ pub struct Catalog {
     codex: Vec<Choice>,
     cx: (String, String),
     cl: (String, String),
+    pub(crate) compact: crate::context_size::Settings,
     /// Codex and Claude settings folders the catalog was read from.
     homes: (PathBuf, PathBuf),
     /// Files read from them, with their modification times then.
@@ -207,9 +212,14 @@ fn fixed(id: &str, levels: &str, window: Option<u64>) -> Choice {
 }
 impl Catalog {
     pub fn load(data: &Index) -> Self {
-        Self::from_homes(data.home(Provider::Codex), data.home(Provider::Claude))
+        let own = Self::from_homes(data.home(Provider::Codex), data.home(Provider::Claude));
+        own.with_env()
     }
-    fn from_homes(root: &Path, claude: &Path) -> Self {
+    fn with_env(mut self) -> Self {
+        self.compact = self.compact.with_env(|key| std::env::var(key).ok());
+        self
+    }
+    pub fn from_homes(root: &Path, claude: &Path) -> Self {
         let sources = [
             root.join("config.toml"),
             claude.join("settings.json"),
@@ -234,6 +244,7 @@ impl Catalog {
             && let Some(v) = json::parse(text.as_bytes())
         {
             c.cl = (setting(v["model"].text()), setting(v["effortLevel"].text()));
+            c.compact = crate::context_size::Settings::read(&v);
         }
         if let Some(text) = read(&root.join("models_cache.json"), 8 * 1024 * 1024)
             && let Some(v) = json::parse(text.as_bytes())
@@ -247,10 +258,12 @@ impl Catalog {
                     .number::<u64>()
                     .unwrap_or(100)
                     .min(100);
-                let window = m["context_window"]
-                    .number::<u64>()
-                    .map(|n| n.saturating_mul(pct) / 100)
-                    .filter(|n| *n > 0);
+                let usable = |key: &str| {
+                    let n = m[key].number::<u64>()?.saturating_mul(pct) / 100;
+                    (n > 0).then_some(n)
+                };
+                let most = usable("max_context_window");
+                let window = usable("context_window").or(most);
                 let levels = m["supported_reasoning_levels"]
                     .items()
                     .iter()
@@ -262,6 +275,8 @@ impl Catalog {
                     id: id.into(),
                     levels,
                     window,
+                    most: most.or(window),
+                    share: pct,
                     default: setting(m["default_reasoning_level"].text()),
                 });
             }
@@ -282,7 +297,7 @@ impl Catalog {
         let (codex, claude) = &self.homes;
         *self = Self {
             acp: std::mem::take(&mut self.acp),
-            ..Self::from_homes(codex, claude)
+            ..Self::from_homes(codex, claude).with_env()
         };
         true
     }
@@ -334,7 +349,22 @@ impl Catalog {
             &model.default
         }
     }
+    /// The model of a chat, and what the chat was given of it.
     pub fn current(&self, chat: &Chat) -> Choice {
+        let mut model = self.taken(chat);
+        // Until Codex reports its window, the one that it was asked for counts.
+        if chat.connection.subscription()
+            && let (Provider::Codex, Some(asked)) =
+                (chat.connection.provider(), chat.requested_window)
+            && model.share > 0
+        {
+            let usable = asked.saturating_mul(model.share) / 100;
+            model.window = Some(model.most.map_or(usable, |most| usable.min(most)))
+        }
+        model
+    }
+    /// The model of a chat as it is by itself.
+    pub(crate) fn taken(&self, chat: &Chat) -> Choice {
         if chat.connection.profile().is_some() {
             return Choice {
                 id: chat

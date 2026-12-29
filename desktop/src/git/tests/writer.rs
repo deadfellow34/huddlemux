@@ -79,7 +79,8 @@ fn a_press_fills_an_empty_field_from_the_ticked_files() {
     send(&mut a, Call::Tick("alt/b.txt".into()));
     say(&mut a, " \n");
     assert!(asked.lock().unwrap().is_empty(), "nothing goes out unasked");
-    click(&mut a, "Mesaj yaz");
+    // The button has the name of the one who writes.
+    click(&mut a, "Codex yazsın");
     assert_eq!(field(&a), WORDS);
     // A field without words has nothing to come back.
     assert!(!sees(&a, "Önceki metne dön") && !sees(&a, "Öneri") && !sees(&a, OLD));
@@ -88,6 +89,7 @@ fn a_press_fills_an_empty_field_from_the_ticked_files() {
         paths: vec!["a.txt".into()],
         parts: vec![],
         provider: Provider::Codex,
+        account: Default::default(),
         model: None,
     };
     assert_eq!(*asked.lock().unwrap(), [request]);
@@ -104,7 +106,7 @@ fn what_was_typed_stays_until_the_new_words_are_taken() {
     let p = Project::new();
     let mut a = page(&p, good);
     say(&mut a, MINE);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert_eq!(field(&a), MINE);
     assert!(sees(&a, "Öneri") && sees(&a, "Neden burada."));
     click(&mut a, "Kullan");
@@ -121,7 +123,7 @@ fn what_was_typed_stays_until_the_new_words_are_taken() {
     type_in(&mut a, '!');
     assert_eq!(field(&a), "Kargo takibini ekle!\n\nNeden burada.");
     assert!(!sees(&a, "Önceki metne dön"));
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert!(sees(&a, "Öneri"));
     click(&mut a, "Kapat");
     assert!(!sees(&a, "Öneri"));
@@ -138,9 +140,9 @@ fn newer(request: &Request, cancel: &Arc<AtomicBool>) -> Result<Suggestion, Fail
 fn a_suggestion_nobody_touched_gives_way_to_a_newer_one() {
     let p = Project::new();
     let mut a = page(&p, good);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     a.scribe.write = Arc::new(newer);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert!(field(&a).starts_with("Kargoyu izle\n"));
     click(&mut a, "Önceki metne dön");
     assert_eq!(field(&a), WORDS);
@@ -151,15 +153,15 @@ fn no_number_of_suggestions_costs_the_typed_text() {
     let p = Project::new();
     let mut a = page(&p, good);
     say(&mut a, MINE);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     a.scribe.write = Arc::new(newer);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     // The second one only takes the place of the first.
     assert_eq!(field(&a), MINE);
     assert!(sees(&a, "Kargoyu izle") && !sees(&a, "Kargo takibini ekle"));
     click(&mut a, "Kullan");
     a.scribe.write = Arc::new(good);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert_eq!(field(&a), WORDS);
     click(&mut a, "Önceki metne dön");
     assert_eq!(field(&a), MINE);
@@ -170,7 +172,7 @@ fn the_form_stays_usable_while_somebody_writes() {
     let p = Project::new();
     let mut a = page(&p, good);
     let task = pen(&mut a, Pen::Write);
-    assert!(sees(&a, "Codex yazıyor…") && sees(&a, "Durdur") && !sees(&a, "Mesaj yaz"));
+    assert!(sees(&a, "Codex yazıyor…") && sees(&a, "Durdur") && !sees(&a, "yazsın"));
     assert!(a.git_ticks(), "the time goes on");
     // A second press asks nobody else, and what belongs to another try ends nothing.
     let again = pen(&mut a, Pen::Write);
@@ -181,7 +183,7 @@ fn the_form_stays_usable_while_somebody_writes() {
     type_in(&mut a, 'x');
     finish(&mut a, task);
     assert_eq!(field(&a), "x");
-    assert!(sees(&a, "Öneri") && sees(&a, "Mesaj yaz") && !a.git_ticks());
+    assert!(sees(&a, "Öneri") && sees(&a, "yazsın") && !a.git_ticks());
 }
 
 #[test]
@@ -189,7 +191,7 @@ fn a_change_after_the_message_is_told() {
     let p = Project::new();
     p.write("alt/b.txt", "bu da\n");
     let mut a = page(&p, good);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert!(!sees(&a, OLD));
     send(&mut a, Call::Tick("alt/b.txt".into()));
     assert!(sees(&a, OLD), "it is about two files");
@@ -208,7 +210,7 @@ fn a_change_after_the_message_is_told() {
         fs::write(&file, "bir kez daha değişti\n").unwrap();
         new
     });
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert!(sees(&a, "Öneri") && sees(&a, OLD));
 }
 fn repo_mut(a: &mut App) -> &mut Repo {
@@ -227,7 +229,7 @@ fn a_stopped_writer_leaves_nothing_behind() {
     assert!(Window::new().clicked(&a, "Durdur").is_empty());
     finish(&mut a, task);
     assert!(field(&a).is_empty() && repo(&a).desk.draft.is_none());
-    assert!(repo(&a).desk.failure.is_none() && sees(&a, "Mesaj yaz"));
+    assert!(repo(&a).desk.failure.is_none() && sees(&a, "yazsın"));
 
     // A commit needs no other message.
     let task = pen(&mut a, Pen::Write);
@@ -254,17 +256,17 @@ fn a_failure_is_told_in_the_form_and_changes_nothing() {
     let p = Project::new();
     let mut a = page(&p, good);
     say(&mut a, MINE);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     click(&mut a, "Kullan");
     a.scribe.write = Arc::new(bad);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     let words = "Codex kotan doldu.";
     assert!(sees(&a, words) && field(&a) == WORDS);
     click(&mut a, "Uyarıyı kapat");
     // The way back to the typed text is still there.
     assert!(!sees(&a, words) && sees(&a, "Önceki metne dön"));
     // The next try begins without the old reason.
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     a.scribe.write = Arc::new(good);
     let task = pen(&mut a, Pen::Write);
     assert!(!sees(&a, words));
@@ -272,7 +274,7 @@ fn a_failure_is_told_in_the_form_and_changes_nothing() {
 
     // A thread that dies is no silence.
     a.scribe.write = Arc::new(|_, _| panic!("a planned end"));
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert!(sees(&a, "beklenmedik şekilde kesildi"));
     // Somebody who went back to the chat hears of it there.
     a.scribe.write = Arc::new(good);
@@ -287,9 +289,9 @@ fn a_failure_and_an_older_offer_close_one_by_one() {
     let p = Project::new();
     let mut a = page(&p, good);
     say(&mut a, MINE);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     a.scribe.write = Arc::new(bad);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     let words = "Codex kotan doldu.";
     assert!(sees(&a, words) && sees(&a, "Öneri"));
     // Nobody has to guess which of the two a button means.
@@ -303,14 +305,14 @@ fn a_failure_and_an_older_offer_close_one_by_one() {
 
 /// What is known about a program.
 #[derive(Clone, Copy, PartialEq)]
-enum Known {
+pub(super) enum Known {
     Gone,
     Here,
     Works,
     Refused,
 }
 /// The answers of a search for programs. Nothing is searched and nothing is started.
-fn search(a: &mut App, codex: Known, claude: Known) {
+pub(super) fn search(a: &mut App, codex: Known, claude: Known) {
     a.diagnostics = Probes::default();
     let dir = a.current().chat.cwd.clone();
     let both = [(Connection::Codex, codex), (Connection::Claude, claude)];
@@ -361,7 +363,7 @@ fn the_assistant_of_the_chat_writes_or_else_one_that_is_here() {
     // An API is no subscription, and what is not known is not offered.
     for own in [OpenAI, Anthropic, LocalAcp(Profile::Copilot)] {
         assert_eq!(with(&mut a, own), None);
-        assert!(!sees(&a, "Mesaj yaz"));
+        assert!(!sees(&a, "yazsın"));
         drop(pen(&mut a, Pen::Write));
         assert!(!repo(&a).desk.busy());
     }
@@ -376,7 +378,7 @@ fn the_assistant_of_the_chat_writes_or_else_one_that_is_here() {
     ] {
         search(&mut a, codex, claude);
         assert_eq!(with(&mut a, OpenAI), writes);
-        assert_eq!(sees(&a, "Mesaj yaz"), writes.is_some());
+        assert_eq!(sees(&a, "yazsın"), writes.is_some());
     }
     // The assistant of the chat is gone from this computer.
     search(&mut a, Gone, Here);
@@ -385,11 +387,11 @@ fn the_assistant_of_the_chat_writes_or_else_one_that_is_here() {
     // Nobody knew that it would not work. The other one comes next, but not in a chat of its own.
     search(&mut a, Here, Here);
     let _ = with(&mut a, OpenAI);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert_eq!(with(&mut a, OpenAI), Some(Claude));
     assert_eq!(with(&mut a, Codex), Some(Codex));
     a.scribe.write = Arc::new(good);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     assert_eq!(with(&mut a, OpenAI), Some(Codex), "it works again");
 }
 
@@ -420,14 +422,14 @@ fn the_button_waits_for_something_to_write_about() {
     let mut a = page(&p, good);
     send(&mut a, Call::TickAll);
     assert_eq!(repo(&a).blocked(), Some("En az bir dosya seç"));
-    assert!(Window::new().clicked(&a, "Mesaj yaz").is_empty());
+    assert!(Window::new().clicked(&a, "yazsın").is_empty());
     drop(pen(&mut a, Pen::Write));
     assert!(!repo(&a).desk.busy());
     send(&mut a, Call::TickAll);
-    assert!(!Window::new().clicked(&a, "Mesaj yaz").is_empty());
+    assert!(!Window::new().clicked(&a, "yazsın").is_empty());
     // While a commit runs, its message stays what it is.
     say(&mut a, MINE);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     let task = a.update(Call::Save.into());
     for each in [Pen::Write, Pen::Take] {
         drop(pen(&mut a, each));
@@ -435,7 +437,7 @@ fn the_button_waits_for_something_to_write_about() {
     assert!(!repo(&a).desk.busy() && field(&a) == MINE);
     assert!(Window::new().clicked(&a, "Kullan").is_empty());
     finish(&mut a, task);
-    assert!(paths(&a).is_empty() && !sees(&a, "Mesaj yaz"));
+    assert!(paths(&a).is_empty() && !sees(&a, "yazsın"));
 }
 
 #[test]
@@ -461,19 +463,20 @@ fn the_button_for_the_commit_keeps_its_place_in_a_low_window() {
     assert_eq!(place(&a, "main dalına commit et"), alone);
     // A second try that fails, and everything else the form can show.
     a.scribe.write = Arc::new(bad);
-    click(&mut a, "Mesaj yaz");
+    click(&mut a, "yazsın");
     let repo = repo_mut(&mut a);
     repo.branch = Some(String::new());
     assert_eq!(place(&a, "Yeni dalın adını yaz"), alone);
 }
 
 #[test]
-fn a_project_on_another_computer_gets_no_message() {
+fn an_older_host_writes_no_message() {
     let p = Project::new();
     p.write("a.txt", "değişti\n");
     let mut a = far::far(&p);
+    super::there::knows_less(&mut a);
     a.scribe.write = Arc::new(|_, _| panic!("nothing may be sent"));
-    assert!(sees(&a, "a.txt") && !sees(&a, "Mesaj yaz"));
+    assert!(sees(&a, "a.txt") && !sees(&a, "yazsın"));
     let task = pen(&mut a, Pen::Write);
     finish(&mut a, task);
     assert!(a.repos.is_empty());

@@ -5,8 +5,9 @@ use crate::{
     platform::{self, QuotaMode},
 };
 use huddlemux_core::{
-    allowance::{self, ASKED, Card, kept},
-    model::{Provider, home},
+    accounts::Account,
+    allowance::{self, ASKED, Card, Owner, kept},
+    model::home,
 };
 use iced::{Task, futures::channel::oneshot};
 use std::{
@@ -23,47 +24,50 @@ pub(crate) type Answer = Result<Vec<Card>, String>;
 
 #[derive(Default)]
 pub(crate) struct Asked {
-    going: Vec<Provider>,
+    going: Vec<Owner>,
     manual: bool,
     last: Option<Instant>,
     /// What was told since the start, and why the last question had no answer.
     pub cards: Vec<Card>,
-    notes: Vec<(Provider, String)>,
+    notes: Vec<(Owner, String)>,
 }
 impl Asked {
-    pub fn asks(&self, provider: Provider) -> bool {
-        self.going.contains(&provider)
+    pub fn asks(&self, owner: Owner) -> bool {
+        self.going.contains(&owner)
     }
     pub fn busy(&self) -> bool {
         !self.going.is_empty()
     }
     /// Brings a report up to date that was read from the disk.
     pub fn fill(&self, cards: &mut Vec<Card>) {
-        for provider in ASKED {
-            let own = self.cards.iter().filter(|c| c.provider == provider);
-            let own: Vec<_> = own.cloned().collect();
-            if !own.is_empty() {
-                allowance::update(cards, own, true)
-            }
+        let owners: std::collections::BTreeSet<_> = self.cards.iter().map(Card::owner).collect();
+        for owner in owners {
+            let own = self.cards.iter().filter(|c| c.owner() == owner);
+            allowance::update(cards, own.cloned().collect(), true)
         }
-        for (provider, note) in &self.notes {
-            allowance::take(cards, *provider, Err(note.clone()))
+        for (owner, note) in &self.notes {
+            allowance::take_of(cards, *owner, Err(note.clone()))
         }
     }
-    fn hear(&mut self, provider: Provider, answer: Answer) {
-        self.going.retain(|p| *p != provider);
-        self.notes.retain(|(p, _)| *p != provider);
+    /// Forgets what was told of the others.
+    pub fn keep_only(&mut self, here: impl Fn(Owner) -> bool) {
+        self.cards.retain(|card| here(card.owner()));
+        self.notes.retain(|(owner, _)| here(*owner))
+    }
+    fn hear(&mut self, owner: Owner, answer: Answer) {
+        self.going.retain(|p| *p != owner);
+        self.notes.retain(|(p, _)| *p != owner);
         match answer {
-            Ok(cards) => allowance::take(&mut self.cards, provider, Ok(cards)),
-            Err(note) => self.notes.push((provider, note)),
+            Ok(cards) => allowance::take_of(&mut self.cards, owner, Ok(cards)),
+            Err(note) => self.notes.push((owner, note)),
         }
     }
 }
 /// Remembers for the next start what an assistant told. This waits for the disk.
-pub(crate) fn keep(provider: Provider, cards: &[Card]) {
+pub(crate) fn keep(owner: Owner, cards: &[Card]) {
     if platform::keeps() {
         let cards = cards.to_vec();
-        std::thread::spawn(move || kept::keep(provider, &cards));
+        std::thread::spawn(move || kept::keep(owner, &cards));
     }
 }
 impl App {
@@ -129,19 +133,23 @@ impl App {
         if !crate::visual::has_peers() {
             return Task::none();
         }
+        let further = self.extra.accounts.known().open();
+        let further = further.filter(|e| e.trouble.is_none());
+        let further: Vec<_> = further.map(|e| (e.provider, e.id)).collect();
         let asked = &mut self.asked;
         if asked.busy() || asked.last.is_some_and(|at| at.elapsed() < age) {
             return Task::none();
         }
         asked.last = Some(Instant::now());
-        asked.going = ASKED.to_vec();
+        asked.going = ASKED.map(|p| (p, Account::USUAL)).into();
+        asked.going.extend(further);
         asked.manual = manual;
         self.next_check()
     }
     /// Dispatch only one program at a time. Recheck the active page, host and
     /// conversations on each reply before starting another provider.
     fn next_check(&mut self) -> Task<Msg> {
-        let Some(&provider) = self.asked.going.first() else {
+        let Some(&owner) = self.asked.going.first() else {
             return Task::none();
         };
         if self.current().ssh.is_some()
@@ -165,31 +173,29 @@ impl App {
         let dir = self.quota_dir();
         let (tell, told) = oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tell.send(allowance::ask(provider, &dir));
+            let _ = tell.send(allowance::ask_of(owner, &dir));
         });
         Task::perform(told, move |answer| {
-            Msg::Quota(
-                provider,
-                answer.unwrap_or_else(|_| Err("Soru yarıda kaldı.".into())),
-            )
+            let answer = answer.unwrap_or_else(|_| Err("Soru yarıda kaldı.".into()));
+            crate::accounts::Act::Quota(owner, answer).into()
         })
     }
     /// The project on this computer, or the home folder.
-    fn quota_dir(&self) -> PathBuf {
+    pub(crate) fn quota_dir(&self) -> PathBuf {
         let t = self.current();
         let project = Some(&t.chat.cwd).filter(|dir| t.ssh.is_none() && dir.is_dir());
         let home = || home().map_or_else(std::env::temp_dir, PathBuf::from);
         project.cloned().unwrap_or_else(home)
     }
-    pub(crate) fn quota_told(&mut self, provider: Provider, answer: Answer) -> Task<Msg> {
+    pub(crate) fn quota_told(&mut self, owner: Owner, answer: Answer) -> Task<Msg> {
         let told = answer.is_ok();
         if self.usage.owner == "local" && self.usage.report.at > 0 {
-            allowance::take(&mut self.usage.report.cards, provider, answer.clone())
+            allowance::take_of(&mut self.usage.report.cards, owner, answer.clone())
         }
-        let expected = self.asked.going.first() == Some(&provider);
-        self.asked.hear(provider, answer);
+        let expected = self.asked.going.first() == Some(&owner);
+        self.asked.hear(owner, answer);
         if told {
-            keep(provider, &self.asked.cards)
+            keep(owner, &self.asked.cards)
         }
         if expected {
             self.next_check()
@@ -202,7 +208,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::{data::Library, testing::Window, usage::sample_cards};
-    use huddlemux_core::time;
+    use huddlemux_core::{model::Provider, time};
     use std::sync::Arc;
 
     fn told(provider: Provider) -> Answer {
@@ -235,7 +241,7 @@ mod tests {
         assert!(!asks(&mut a, Msg::Window(true)));
         a.prefs.quota_mode = QuotaMode::Background;
         assert!(asks(&mut a, start()));
-        assert_eq!(a.asked.going, ASKED);
+        assert_eq!(a.asked.going, ASKED.map(|p| (p, Account::USUAL)));
         // Not again with every look at the archive or at the window.
         long_ago(&mut a, 20);
         assert!(!asks(&mut a, start()));

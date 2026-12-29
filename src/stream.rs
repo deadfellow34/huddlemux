@@ -8,6 +8,7 @@ pub(crate) mod detail;
 pub(crate) mod diff;
 pub(crate) mod pieces;
 mod proposal;
+pub(crate) use ask::CARD;
 pub use ask::{Answer, Ask, Choice, Question, ROOM};
 pub use commands::CommandInfo;
 pub(crate) use proposal::proposal;
@@ -34,9 +35,10 @@ pub struct Tool {
     pub kind: String,
     pub detail: String,
     // The next three are untrusted text for the window, and for the terminal at
-    // `Detail::Full`. Below that it shows only the command that runs. They never go to web sharing, the disk or an activity line: `label`
-    // and `detail` do. Over SSH they go only to a window that asks for them
-    // (remote::bridge::story).
+    // `Detail::Full`. Below that it shows only the command that runs. They never go to the
+    // disk or an activity line: `label` and `detail` do. Over SSH they go only to a window
+    // that asks for them (remote::bridge::story), and to the page of a share the first two,
+    // without what signs somebody in (remote::sessions::phone::steps).
     /// What was asked: the command, path, pattern, address or MCP call.
     pub input: String,
     /// The end of what came back.
@@ -80,6 +82,8 @@ pub enum Event {
     Agents(Vec<crate::agents::Agent>),
     /// All commands that run on without the assistant waiting for them.
     Chores(Vec<crate::chores::Chore>),
+    /// All MCP servers of the assistant, as they are now.
+    Servers(Vec<crate::servers::Server>),
     Limits(Vec<crate::allowance::Card>),
     History(bool, String),
     Notice(String),
@@ -96,6 +100,8 @@ pub enum Event {
     /// the user answers with a message. They stand in its answer as text too. Each list takes the
     /// place of the one before.
     Standing(Vec<Question>),
+    /// What the assistant thinks that the user could write next. It comes after the answer.
+    Next(String),
     /// The mode in force. Told when it is not the one the user picked, and from then
     /// on whenever it changes. None: one that only the provider has a name for.
     Mode(Option<Mode>),
@@ -186,6 +192,10 @@ pub trait Sink {
     fn take_end(&mut self) -> Option<String> {
         None
     }
+    /// What the user wants of an MCP server.
+    fn take_server(&mut self) -> Option<crate::servers::Order> {
+        None
+    }
     fn session(&mut self, _chat: &crate::chat::Chat) {}
     fn state(&mut self) -> &mut Hud;
     fn push(&mut self, text: &str);
@@ -194,15 +204,15 @@ pub trait Sink {
         if cards.is_empty() && !full {
             return;
         }
+        let owner = self.state().owner();
         if full {
             self.state().quota = None;
             if cards.is_empty() {
-                cards.push(crate::allowance::Card::cleared(
-                    self.state().connection.provider(),
-                    crate::time::now(),
-                ));
+                let now = crate::time::now();
+                cards.push(crate::allowance::Card::cleared(owner, now));
             }
         }
+        cards.iter_mut().for_each(|card| card.whose = owner.1);
         crate::allowance::update(&mut self.state().limits, cards, full);
         let event = Event::Limits(self.state().limits.clone());
         self.event(event);

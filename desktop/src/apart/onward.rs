@@ -1,7 +1,7 @@
 //! A chat that has begun goes on in a new copy of its project. Git is asked first, a card says
 //! what the copy is called and what comes along, and it is made when the user says so. The old
 //! chat and the project stay as they are.
-use super::{Act, SIGN, along::names};
+use super::{Act, New, SIGN, along::names};
 use crate::lang::text;
 use crate::{
     app::{App, Msg, blocking, focus},
@@ -9,7 +9,6 @@ use crate::{
     fit::fit,
     git::view::switch,
     kit::{Look, notice, press},
-    platform::tilde,
     sidebar::act::Which,
     theme::{Ink, surface},
     toast::Toast,
@@ -17,7 +16,7 @@ use crate::{
 };
 use huddlemux_core::{
     fork::{self, Fork},
-    git::copy::{self, Copy, Loose},
+    git::copy::{self, Loose},
 };
 use iced::{
     Alignment::Center,
@@ -47,9 +46,9 @@ impl From<Do> for Msg {
 /// What Git and the assistant say about it.
 #[derive(Clone, Debug)]
 pub struct Seen {
-    look: Result<copy::Look, String>,
+    pub(super) look: Result<copy::Look, String>,
     /// The assistant can go on with all of its session there. Otherwise quotes go.
-    whole: Option<Fork>,
+    pub(super) whole: Option<Fork>,
 }
 pub(crate) struct Card {
     tab: u64,
@@ -109,7 +108,7 @@ impl App {
     /// Why the chat in view cannot go on in a copy now.
     pub(crate) fn no_onward(&self) -> Option<&'static str> {
         let t = self.current();
-        let dir = &t.chat.cwd;
+        let dir = &self.chat_ground(t);
         self.no_copy().or_else(|| {
             Some(if t.welcome() {
                 "Sohbet henüz boş"
@@ -138,9 +137,10 @@ impl App {
             return false;
         };
         let begun = tab.map_or(row.is_some_and(|r| r.chat.remote.is_none()), |t| {
-            t.ssh.is_none() && !t.welcome() && !t.runs_there() && !t.makes() && !t.homeless()
+            let able = self.no_far_copy(t).is_none();
+            able && !t.welcome() && !t.runs_there() && !t.makes() && !t.homeless()
         });
-        let dir = &chat.cwd;
+        let dir = &tab.map_or_else(|| chat.cwd.clone(), |t| self.chat_ground(t));
         let works = self.apart.under.get(dir) != Some(&false) && !self.copy_gone(dir);
         let works = works && !self.is_copy(dir);
         begun && works && !crate::free::is(dir) && !chat.connection.api()
@@ -186,12 +186,16 @@ impl App {
             return Task::batch([there, toast]);
         }
         let (id, chat, words) = (t.id, t.chat.clone(), t.title.clone());
+        let chat_is_far = t.ssh.is_some();
         self.apart.onward = Some(Card {
             tab: id,
             seen: None,
             bring: true,
             quotes: None,
         });
+        if chat_is_far {
+            return Task::batch([there, self.look_there(self.current())]);
+        }
         let look = move || Seen {
             look: copy::look(&chat.cwd, &words),
             whole: fork::elsewhere(&chat),
@@ -256,7 +260,7 @@ impl App {
         Task::batch([make, focus()])
     }
     /// The copy is there, and the chat goes on in it, also behind another one.
-    pub(super) fn onward_in(&mut self, i: usize, copy: Copy, on: Onward) -> Task<Msg> {
+    pub(super) fn onward_in(&mut self, i: usize, copy: New, on: Onward) -> Task<Msg> {
         let open = std::mem::replace(&mut self.active, i);
         // A terminal can have gone on with it meanwhile. Half a turn does not go along.
         if let Some(why) = self.no_onward() {
@@ -265,13 +269,18 @@ impl App {
             let undone = blocking(move || copy.undo(), |_| Act::Done.into());
             return Task::batch([undone, self.toast(Toast::error(words))]);
         }
-        let home = self.home_of(&self.current().chat.cwd).to_owned();
-        self.learn(vec![(copy.dir.clone(), home)]);
-        let lost = [copy.along.trouble, copy.trouble].into_iter();
-        let lost: Vec<_> = lost.filter(|why| !why.is_empty()).collect();
+        let lost = copy.lost();
+        let (dir, joined) = match copy {
+            New::Here(copy) => {
+                let home = self.home_of(&self.current().chat.cwd).to_owned();
+                self.learn(vec![(copy.dir.clone(), home)]);
+                (copy.dir, Task::none())
+            }
+            New::There(new) => self.far_joins(i, new),
+        };
         let front = open == i;
         self.behind = !front;
-        let went = self.branch_into(copy.dir, on.whole);
+        let went = self.branch_into(dir, on.whole);
         let (new, title) = (self.current().id, self.current().title.clone());
         let ready = self.set_up();
         self.behind = false;
@@ -288,7 +297,7 @@ impl App {
             None
         };
         let toast = toast.map_or_else(Task::none, |toast| self.toast(toast));
-        Task::batch([went, ready, toast])
+        Task::batch([joined, went, ready, toast])
     }
     pub(crate) fn onward_form(&self, c: Ink) -> Option<El<'_>> {
         let card = self.apart.onward.as_ref().filter(|_| self.onward_open())?;
@@ -318,6 +327,13 @@ impl App {
         };
         Some(self.dialog(dialog, c))
     }
+    /// A folder on the computer of the chat in view.
+    fn dir_there(&self, dir: &std::path::Path) -> String {
+        match self.current().ssh {
+            Some(_) => dir.to_string_lossy().into_owned(),
+            None => self.told_dir(dir),
+        }
+    }
     fn onward_facts<'a>(
         &self,
         body: Column<'a, Msg>,
@@ -334,7 +350,7 @@ impl App {
         let branch = format!("{} ({})", look.branch, super::from(look.here.as_deref()));
         let facts = column![
             fact(SIGN, "Dal", branch),
-            fact("folder", "Klasör", tilde(&look.dir))
+            fact("folder", "Klasör", self.dir_there(&look.dir))
         ];
         let facts = container(facts.spacing(8))
             .padding([10, 12])

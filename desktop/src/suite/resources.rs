@@ -1,11 +1,10 @@
 //! On-demand host snapshots. PID samples never control the lifetime of a worker.
-use super::{Act, App, Dialog, El, Ink, Look, Msg, Task, blocking, extra, glyph, press, small};
-use crate::{app::Tab, kit, preferences::Set, view::cut};
+use super::{Act, App, El, Ink, Msg, Task, blocking, small};
+use crate::{kit, preferences::Set, view::cut};
 use huddlemux_core::{sysinfo, time};
 use iced::{
     Alignment::Center,
-    Length::Fill,
-    widget::{column, container, row, space},
+    widget::{column, row},
 };
 use serde_json::{Value, json};
 use std::{
@@ -13,21 +12,22 @@ use std::{
     time::Duration,
 };
 
-const PREVIEW: usize = 6;
+pub(super) const PREVIEW: usize = 6;
 
 /// Keep a small presentation model instead of the entire SSH JSON response.
 /// A snapshot is ranked only once, even when chat tokens keep arriving.
-struct Process {
-    name: String,
-    kib: u64,
-    cpu: String,
+pub(super) struct Process {
+    pub(super) name: String,
+    pub(super) pid: u64,
+    pub(super) kib: u64,
+    pub(super) cpu: String,
 }
-struct Report {
-    load: String,
-    ram: Option<u64>,
-    disk: Option<u64>,
-    total: u64,
-    rows: Vec<Process>,
+pub(super) struct Report {
+    pub(super) load: String,
+    pub(super) ram: Option<u64>,
+    pub(super) disk: Option<u64>,
+    pub(super) total: u64,
+    pub(super) rows: Vec<Process>,
 }
 impl Report {
     fn read(value: Value) -> Self {
@@ -44,7 +44,8 @@ impl Report {
                     .filter(|s| !s.is_empty() && s.len() <= 12)
                     .map_or_else(|| "—".into(), |s| format!("{s}%"));
                 Process {
-                    name: format!("{label} · {pid}"),
+                    name: label,
+                    pid,
                     kib: p["rss"].as_u64().unwrap_or_default().min(1 << 44),
                     cpu,
                 }
@@ -64,28 +65,7 @@ impl Report {
     }
 }
 
-fn memory(kib: u64) -> String {
-    if kib > 0 && kib < 1024 {
-        format!("{kib} KiB")
-    } else {
-        format!("{} MiB", kib / 1024)
-    }
-}
-
-fn metric<'a>(label: &'static str, value: String, ink: iced::Color, c: Ink) -> El<'a> {
-    container(
-        column![
-            small(label, c.muted),
-            crate::lang::text(value).size(15).color(ink)
-        ]
-        .spacing(3),
-    )
-    .padding([7, 10])
-    .width(Fill)
-    .style(move |_| crate::theme::surface(c.sunken, c.edge.scale_alpha(0.48), 8.))
-    .into()
-}
-fn percent(value: &str) -> String {
+pub(super) fn percent(value: &str) -> String {
     if crate::lang::english() {
         value.to_owned()
     } else if let Some(n) = value.strip_suffix('%') {
@@ -94,23 +74,10 @@ fn percent(value: &str) -> String {
         value.to_owned()
     }
 }
-fn process_row<'a>(p: &Process, total: u64, wide: bool, c: Ink) -> El<'a> {
-    let share = 100. * p.kib as f64 / total.max(1) as f64;
-    let bar = wide.then(|| container(crate::details::gauge(share, c.mint, c.edge)).width(100));
-    row![
-        crate::fit::own(&p.name).size(13.).color(c.fg).width(Fill),
-        bar,
-        container(small(memory(p.kib), c.fg)).align_right(94),
-        container(small(percent(&p.cpu), c.muted)).align_right(62)
-    ]
-    .spacing(9)
-    .align_y(Center)
-    .into()
-}
 
 // Reserved preference values beyond the set of supported fixed intervals.
 const ECONOMY: u8 = 251;
-const BALANCED: u8 = 252;
+pub(super) const BALANCED: u8 = 252;
 const PERFORMANCE: u8 = 253;
 const AUTO: u8 = 254;
 
@@ -198,9 +165,9 @@ pub(crate) fn rest(mode: u8) -> u64 {
 
 #[derive(Default)]
 pub struct State {
-    revision: u64,
-    hosts: BTreeMap<String, Option<Result<Report, String>>>,
-    expanded: BTreeSet<String>,
+    pub(super) revision: u64,
+    pub(super) hosts: BTreeMap<String, Option<Result<Report, String>>>,
+    pub(super) expanded: BTreeSet<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -211,39 +178,8 @@ pub enum Action {
     Pressure(Option<u8>),
     Toggle(String),
 }
-fn msg(action: Action) -> Msg {
+pub(super) fn msg(action: Action) -> Msg {
     Act::Resources(action).into()
-}
-
-fn session(t: &Tab, c: Ink) -> El<'_> {
-    let status = if t.waiting() {
-        "Onay bekliyor".to_owned()
-    } else if t.busy {
-        "Çalışıyor".to_owned()
-    } else if let Some(at) = t.worker_idle_since {
-        let n = at.elapsed().as_secs() / 60;
-        format!("Boşta · {n} dk")
-    } else {
-        "Bekliyor".to_owned()
-    };
-    row![
-        crate::fit::own(format!("{} · {}", t.chat.connection.label(), t.label()))
-            .size(13.)
-            .width(Fill)
-            .color(c.fg),
-        small(
-            status,
-            if t.waiting() {
-                c.gold
-            } else if t.busy {
-                c.success
-            } else {
-                c.muted
-            }
-        )
-    ]
-    .align_y(Center)
-    .into()
 }
 
 impl App {
@@ -317,7 +253,7 @@ impl App {
             }
             Action::Released(res) => {
                 let note = match res {
-                    Ok(n) => crate::toast::Toast::new(format!("Kapatılan uzak oturum sayısı: {n}")),
+                    Ok(n) => crate::toast::Toast::new(format!("{n} boştaki asistan kapatıldı.")),
                     Err(e) => crate::toast::Toast::error(e),
                 };
                 return Task::batch([self.toast(note), self.resources_act(Action::Open)]);
@@ -372,179 +308,6 @@ impl App {
         }
         Task::none()
     }
-    pub(super) fn resources_card(&self, c: Ink) -> El<'_> {
-        let state = &self.extra.suite.resources;
-        let mut body = iced::widget::Column::new();
-        let wide = self.width >= 620.;
-        for (key, response) in &state.hosts {
-            let local = key.is_empty();
-            let name = if local {
-                "Yerel bilgisayar".to_owned()
-            } else if let Some(link) = self.ssh.links.get(key) {
-                format!("SSH · {}", link.profile.name)
-            } else {
-                continue;
-            };
-            let report = response.as_ref().and_then(|r| r.as_ref().ok());
-            let total = report
-                .filter(|r| !r.rows.is_empty())
-                .map(|r| kit::badge(format!("RSS · {}", memory(r.total)), c.mint));
-            let title = row![
-                glyph(if local { "computer" } else { "server" }, c.muted, 16.),
-                crate::fit::fit(name)
-                    .size(14.)
-                    .font(crate::theme::weight(iced::font::Weight::Semibold))
-                    .color(c.fg)
-                    .width(Fill),
-                total
-            ]
-            .spacing(8)
-            .align_y(Center);
-            let mut host = column![title].spacing(10);
-            match response {
-                None => host = host.push(small("Bekleniyor…", c.muted)),
-                Some(Err(e)) => host = host.push(small(e, c.red)),
-                Some(Ok(report)) => {
-                    let load = &report.load;
-                    let ram = report.ram;
-                    let disk = report.disk;
-                    let metrics = row![
-                        (!load.is_empty()).then(|| metric(
-                            if load.ends_with('%') { "CPU" } else { "Yük" },
-                            percent(load),
-                            c.fg,
-                            c
-                        )),
-                        ram.map(|n| metric(
-                            "RAM",
-                            if crate::lang::english() {
-                                format!("{n}%")
-                            } else {
-                                format!("%{n}")
-                            },
-                            if n >= 85 { c.gold } else { c.fg },
-                            c
-                        )),
-                        disk.map(|n| metric(
-                            "Boş disk",
-                            format!("{n} GiB"),
-                            if n < 10 { c.red } else { c.fg },
-                            c
-                        )),
-                    ]
-                    .spacing(6);
-                    if !load.is_empty() || ram.is_some() || disk.is_some() {
-                        host = host.push(metrics);
-                    }
-                    let n = report.rows.len();
-                    if n == 0 {
-                        host = host.push(small("Süreç ölçümü alınamadı.", c.muted));
-                    } else {
-                        let expanded = state.expanded.contains(key);
-                        let limit = if expanded { n } else { PREVIEW };
-                        let heading = row![
-                            small("Süreç · PID", c.muted),
-                            space().width(Fill),
-                            container(small("Bellek", c.muted)).align_right(94),
-                            container(small("CPU", c.muted)).align_right(62)
-                        ]
-                        .spacing(9)
-                        .align_y(Center);
-                        host = host.push(heading).push(crate::view::line(c)).extend(
-                            report
-                                .rows
-                                .iter()
-                                .take(limit)
-                                .map(|p| process_row(p, report.total, wide, c)),
-                        );
-                        if n > PREVIEW {
-                            host = host.push(kit::press_small(
-                                if expanded {
-                                    "Daha az göster"
-                                } else {
-                                    "Tüm süreçler"
-                                },
-                                Look::Outline,
-                                Some(msg(Action::Toggle(key.clone()))),
-                            ));
-                        }
-                    }
-                }
-            }
-            let mut sessions = self
-                .tabs
-                .iter()
-                .filter(|t| {
-                    t.ssh
-                        .as_ref()
-                        .map_or(local && t.worker.is_some(), |s| s.space == *key)
-                })
-                .peekable();
-            if sessions.peek().is_some() {
-                host = host
-                    .push(crate::view::line(c))
-                    .push(kit::heading("Sohbetler", c))
-                    .extend(sessions.map(|t| session(t, c)));
-            }
-            if local {
-                let can_release = self.tabs.iter().any(|t| t.releasable(Duration::ZERO));
-                host = host.push(press(
-                    "Boştaki asistanları kapat",
-                    Look::Outline,
-                    can_release.then_some(Msg::ReleaseIdle),
-                ));
-            } else if self
-                .ssh
-                .links
-                .get(key)
-                .is_some_and(|l| l.write && l.knows("release-idle-v1") && !l.pipe.closed())
-            {
-                host = host.push(press(
-                    "Bu bağlantıdaki boşta kalanları kapat",
-                    Look::Outline,
-                    Some(msg(Action::Release(key.clone()))),
-                ));
-            }
-            body = body.push(
-                container(host)
-                    .padding(14)
-                    .width(Fill)
-                    .style(move |_| crate::theme::surface(c.panel, c.edge, 12.)),
-            );
-        }
-        body = body.push(small(
-            "Yalnızca Huddlemux ve alt süreçleri. CPU tek çekirdeğe göre ölçülür.",
-            c.muted,
-        ));
-        let settings = column![
-            kit::heading("Yerel kaynak profili", c),
-            profiles(self.prefs.idle_minutes, c),
-            small(profile_hint(self.prefs.idle_minutes), c.muted)
-        ]
-        .spacing(8);
-        body = body.push(
-            container(settings)
-                .padding(14)
-                .width(Fill)
-                .style(move |_| crate::theme::surface(c.panel, c.edge, 12.)),
-        );
-        let ready = state.hosts.values().all(Option::is_some);
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Resources.title().into(),
-                sign: glyph("server", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, ready.then_some(msg(Action::Open))),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 720.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -574,9 +337,9 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(report.total, 12800);
-        assert_eq!(report.rows[0].name, "AGY · 45");
+        assert_eq!(report.rows[0].name, "AGY");
         assert_eq!(report.rows[0].cpu, "—");
-        assert_eq!(memory(report.rows[2].kib), "512 KiB");
+        assert_eq!(report.rows[2].kib, 512);
     }
     #[test]
     fn host_expansion_is_independent_and_process_rows_fit_small_windows() {
@@ -586,7 +349,7 @@ mod tests {
         let _ = app.slash("/resources");
         let rev = app.extra.suite.resources.revision;
         let rows = (1..=9)
-            .map(|id| json!({"pid":id,"label":"Codex","rss":id*1024,"cpu":"0.1"}))
+            .map(|id| json!({"pid":id,"label":format!("Program {id}"),"rss":id*1024,"cpu":"0.1"}))
             .collect::<Vec<_>>();
         let _ = app.resources_act(Action::Loaded(
             rev,
@@ -594,14 +357,14 @@ mod tests {
             Ok(json!({"processes":rows})),
         ));
         let mut w = crate::testing::Window::of(size);
-        let name = w.spot(&app, "Codex · 9").unwrap();
-        let ram = w.spot(&app, "9 MiB").unwrap();
+        let name = w.spot(&app, "Program 9").unwrap();
+        let ram = w.spot(&app, "9,0 MB").unwrap();
         assert!(name.x + name.width <= ram.x && ram.x + ram.width < size.width);
-        assert!(w.spot(&app, "Codex · 1").is_none());
+        assert!(w.spot(&app, "Program 1").is_none());
         let _ = app.resources_act(Action::Toggle("other".into()));
-        assert!(w.spot(&app, "Codex · 1").is_none());
-        w.settle_on(&mut app, "Tüm süreçler");
-        assert!(w.spot(&app, "Codex · 1").is_some());
+        assert!(w.spot(&app, "Program 1").is_none());
+        w.settle_on(&mut app, "Tüm programlar (9)");
+        assert!(w.spot(&app, "Program 1").is_some());
     }
     #[test]
     fn another_computer_hears_how_long_an_idle_assistant_stays() {
@@ -647,7 +410,7 @@ fn rebuild_panels() {
         }
         let draw = || {
             if case == "resources" {
-                app.resources_card(app.ink())
+                app.suite_card(super::DialogKind::Resources, app.ink())
             } else {
                 app.details_panel(app.ink())
             }

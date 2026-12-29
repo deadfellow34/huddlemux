@@ -27,96 +27,119 @@ fn visible(w: &mut Window, app: &App, size: Size, label: &str) -> Rectangle {
     rect
 }
 
+/// The title, the search, the way out and the column stay where they are.
 #[test]
-fn small_and_regular_windows_keep_the_tool_actions_separate_in_both_languages() {
-    for size in [Size::new(560., 460.), Size::new(1280., 800.)] {
-        for (language, history, resources, inbox, open, close) in [
-            (
-                Language::Turkish,
-                "Geri dönüş noktaları",
-                "Kaynaklar ve süreçler",
-                "Gelen kutusu",
-                "Aç",
-                "Kapat",
-            ),
-            (
-                Language::English,
-                "Restore points",
-                "Resources and processes",
-                "Inbox",
-                "Open",
-                "Close",
-            ),
+fn another_tool_changes_nothing_but_the_page() {
+    for size in [
+        Size::new(608., 416.),
+        Size::new(760., 520.),
+        Size::new(1366., 728.),
+        Size::new(2560., 1240.),
+    ] {
+        for (language, home, edit, close) in [
+            (Language::Turkish, "Tüm araçlar", "Düzenle", "Kapat"),
+            (Language::English, "All tools", "Edit", "Close"),
         ] {
             let (mut app, mut w) = screen(size, language);
-            let _ = app.slash("/tools /historypoints");
-            let labels = w.texts(&app);
-            assert_eq!(
-                labels.iter().filter(|s| s.as_str() == history).count(),
-                1,
-                "{labels:?}"
-            );
-            assert!(!labels.iter().any(|s| s.contains("/inbox")));
-            let title = visible(&mut w, &app, size, history);
-            let star = visible(&mut w, &app, size, "☆");
-            let launch = visible(&mut w, &app, size, open);
-            assert!(
-                title.x + title.width <= star.x && star.x + star.width <= launch.x,
-                "{title:?}, {star:?}, {launch:?}"
-            );
-            for (cmd, label) in [
-                ("/historypoints", history),
-                ("/inbox", inbox),
-                ("/resources", resources),
-                (
-                    "/xray",
-                    if language == Language::Turkish {
-                        "Bağlamda ne var"
-                    } else {
-                        "What the context holds"
-                    },
-                ),
-            ] {
-                let _ = app.slash(cmd);
-                let heading = visible(&mut w, &app, size, label);
-                let dismiss = visible(&mut w, &app, size, close);
-                assert!(
-                    heading.y + heading.height < dismiss.y,
-                    "{cmd}: {heading:?} / {dismiss:?}"
-                );
+            let _ = app.suite_act(Act::Open(DialogKind::Hub));
+            let head = crate::lang::say(super::HUB_TITLE).into_owned();
+            let mut frame = |app: &App| {
+                [head.as_str(), home, edit, close].map(|label| {
+                    let at = visible(&mut w, app, size, label);
+                    [at.x, at.y, at.width].map(|side| (side * 10.).round() as i32)
+                })
+            };
+            let before = frame(&app);
+            for &kind in DialogKind::ALL {
+                let _ = app.suite_act(Act::Open(kind));
+                if size.width < 700. && kind != DialogKind::Hub {
+                    // Without room for the column a button leads back.
+                    let _ = app.suite_act(Act::Open(DialogKind::Hub));
+                }
+                assert_eq!(frame(&app), before, "{kind:?} at {size:?}");
             }
+        }
+    }
+    crate::lang::choose(Language::Turkish);
+}
+#[test]
+fn every_tool_names_itself_over_its_page() {
+    for width in [608., 1366.] {
+        let size = Size::new(width, 700.);
+        let (mut app, mut w) = screen(size, Language::Turkish);
+        for tool in super::hub::tools() {
+            let _ = app.suite_act(Act::Open(tool.kind));
+            let texts = w.texts(&app);
+            let titles = texts.iter().filter(|t| *t == tool.kind.title()).count();
+            // In the column and over the page, or over the page alone.
+            let wanted = if width > 700. { 2 } else { 1 };
+            assert!(titles >= wanted, "{:?}: {titles}", tool.kind);
+            assert!(texts.iter().any(|t| t == tool.note), "{:?}", tool.kind);
         }
     }
 }
-
 #[test]
-fn tool_commands_use_a_separate_column_only_when_there_is_room() {
-    for (language, note) in [
-        (
-            Language::Turkish,
-            "İzinler, hatalar ve çalışan görevler (/inbox)",
-        ),
-        (
-            Language::English,
-            "Requests, errors and running tasks (/inbox)",
-        ),
-    ] {
-        for width in [560., 1080.] {
-            let size = Size::new(width, 600.);
-            let (mut app, mut w) = screen(size, language);
-            let _ = app.slash("/tools /inbox");
-            if width < 600. {
-                visible(&mut w, &app, size, note);
-            } else {
-                let label = note.strip_suffix(" (/inbox)").unwrap();
-                assert!(w.texts(&app).iter().any(|s| s == label));
-                let summary = visible(&mut w, &app, size, label);
-                let cmd = visible(&mut w, &app, size, "/inbox");
-                let star = visible(&mut w, &app, size, "☆");
-                assert!(summary.x + summary.width <= cmd.x && cmd.x + cmd.width <= star.x);
-            }
+fn a_family_of_the_column_opens_and_closes() {
+    let size = Size::new(1366., 728.);
+    let (mut app, mut w) = screen(size, Language::Turkish);
+    let _ = app.suite_act(Act::Open(DialogKind::Xray));
+    let family = super::hub::FAMILIES
+        .iter()
+        .find(|family| {
+            family
+                .tools
+                .iter()
+                .any(|tool| tool.kind == DialogKind::Xray)
+        })
+        .unwrap();
+    let title = DialogKind::Xray.title();
+    let count = |w: &mut Window, app: &App| w.texts(app).iter().filter(|t| *t == title).count();
+    assert_eq!(count(&mut w, &app), 2);
+    w.settle_on(&mut app, family.title);
+    assert_eq!(count(&mut w, &app), 1);
+    w.settle_on(&mut app, family.title);
+    assert_eq!(count(&mut w, &app), 2);
+}
+#[test]
+fn a_window_that_opens_anew_opens_the_family_of_its_tool_alone() {
+    let size = Size::new(1366., 728.);
+    let (mut app, _) = screen(size, Language::Turkish);
+    for kind in [DialogKind::Xray, DialogKind::Resources] {
+        let _ = app.suite_act(Act::Open(kind));
+    }
+    app.extra.card = None;
+    let _ = app.suite_act(Act::Open(DialogKind::Xray));
+    let titles = [DialogKind::Xray, DialogKind::Resources].map(DialogKind::title);
+    let texts = Window::of(size).texts(&app);
+    assert_eq!(texts.iter().filter(|t| *t == titles[0]).count(), 2);
+    assert!(!texts.iter().any(|t| t == titles[1]), "{texts:?}");
+}
+/// Five tabs with long names take a second line in a small window.
+#[test]
+fn the_pages_of_the_guide_stay_inside_a_small_window() {
+    for size in [Size::new(608., 416.), Size::new(760., 520.)] {
+        let (mut app, mut w) = screen(size, Language::English);
+        let _ = app.guide_page(super::guide::Page::Learn);
+        // The air around the window and the edge of the page.
+        let right = size.width - 24. - 20.;
+        for label in ["First steps", "Version and connection", "What's new"] {
+            let at = visible(&mut w, &app, size, label);
+            assert!(at.x + at.width <= right, "{label}: {at:?}");
         }
     }
+    crate::lang::choose(Language::Turkish);
+}
+#[test]
+fn a_held_back_message_is_a_question_and_not_a_tool() {
+    let size = Size::new(1366., 728.);
+    let (mut app, mut w) = screen(size, Language::Turkish);
+    let _ = app.slash("/secrets");
+    assert!(w.spot(&app, super::HUB_TITLE).is_some());
+    app.tab().draft =
+        iced::widget::text_editor::Content::with_text("host: my-box.tail99999.ts.net");
+    assert!(app.suite_check_secrets(super::SendRoute::Send));
+    assert!(w.spot(&app, super::HUB_TITLE).is_none());
+    visible(&mut w, &app, size, "Vazgeç");
 }
 
 #[test]
@@ -128,9 +151,9 @@ fn a_tool_is_pinned_from_the_search_and_shortcuts_stay_project_local() {
     assert_eq!(app.launch_choices().nth(1), Some(DialogKind::Inbox));
     let _ = app.slash("/tools");
     let labels = w.texts(&app);
-    assert!(labels.iter().any(|s| s.contains("Favorites")));
-    // On top, and in its family.
-    assert_eq!(labels.iter().filter(|s| s.as_str() == "Inbox").count(), 2);
+    assert!(labels.iter().any(|s| s == "Favorites"));
+    // On top of the column, in its family and on the first page.
+    assert_eq!(labels.iter().filter(|s| s.as_str() == "Inbox").count(), 3);
     let _ = app.slash("/tools 1");
     assert!(matches!(
         app.extra.card,
@@ -151,63 +174,28 @@ fn a_tool_is_pinned_from_the_search_and_shortcuts_stay_project_local() {
 }
 
 #[test]
-fn a_pinned_tool_stands_on_top_and_its_family_stays_whole() {
-    let size = Size::new(560., 530.);
-    let (mut app, mut w) = screen(size, Language::English);
-    let _ = app.slash("/tools");
-    let xray = DialogKind::Xray.title();
-    let xray = crate::lang::say(xray).into_owned();
-    let count = |labels: &[String]| labels.iter().filter(|s| **s == xray).count();
-    assert_eq!(count(&w.texts(&app)), 1);
-    let _ = app.suite_act(Act::Launcher(Change::Favorite(DialogKind::Xray)));
-    assert_eq!(count(&w.texts(&app)), 2);
-    let _ = app.suite_act(Act::FilterTools("/inbox".into()));
-    visible(&mut w, &app, size, "Inbox");
-    assert_eq!(count(&w.texts(&app)), 0);
-}
-
-#[test]
-fn enter_only_launches_an_unambiguous_search_result() {
+fn enter_opens_the_first_of_the_found_tools() {
     use iced::keyboard::{Modifiers, key::Named};
-    let (mut app, mut w) = screen(Size::new(900., 680.), Language::Turkish);
-    let _ = app.slash("/tools");
-    w.texts(&app);
-    w.next(&app);
-    for filter in ["ssh", "/inbox"] {
+    for (filter, kind) in [
+        ("/inbox", Some(DialogKind::Inbox)),
+        (
+            "ssh",
+            super::hub::found("ssh").first().map(|tool| tool.kind),
+        ),
+        ("xyz-no-such-tool", None),
+    ] {
+        let (mut app, mut w) = screen(Size::new(900., 680.), Language::Turkish);
+        let _ = app.slash("/tools");
+        w.texts(&app);
+        w.next(&app);
         let _ = app.suite_act(Act::FilterTools(filter.into()));
-        assert_eq!(
-            w.texts(&app).iter().any(|s| s == "Enter"),
-            filter == "/inbox"
-        );
+        assert_eq!(w.texts(&app).iter().any(|s| s == "Enter"), kind.is_some());
         for msg in w.key(&app, Named::Enter, Modifiers::empty()) {
             let _ = app.update(msg);
         }
-        let kind = if filter == "ssh" {
-            DialogKind::Hub
-        } else {
-            DialogKind::Inbox
-        };
+        let kind = kind.unwrap_or(DialogKind::Hub);
         assert!(matches!(app.extra.card, Some(Card::Suite(current)) if current == kind));
     }
-}
-
-#[test]
-fn on_small_screens_edit_actions_sit_below_the_clickable_description() {
-    let size = Size::new(560., 520.);
-    let (mut app, mut w) = screen(size, Language::English);
-    let _ = app.slash("/tools /inbox");
-    let _ = app.suite_act(Act::Launcher(Change::Manage));
-    let title = visible(&mut w, &app, size, "Inbox");
-    let hide = visible(&mut w, &app, size, "Hide");
-    let star = visible(&mut w, &app, size, "☆");
-    let open = visible(&mut w, &app, size, "Open");
-    assert!(title.y + title.height < hide.y);
-    assert!(hide.x + hide.width <= star.x && star.x + star.width <= open.x);
-    w.settle_on(&mut app, "Inbox");
-    assert!(matches!(
-        app.extra.card,
-        Some(Card::Suite(DialogKind::Inbox))
-    ));
 }
 
 #[test]
@@ -247,42 +235,13 @@ fn the_search_stays_visible_while_the_families_scroll() {
 }
 
 #[test]
-fn terminal_controls_and_last_tab_fit_above_the_command_row() {
-    for size in [
-        Size::new(608., 416.),
-        Size::new(760., 520.),
-        Size::new(900., 640.),
-    ] {
-        for (language, run, clear, tmux) in [
-            (Language::Turkish, "Çalıştır", "Temizle", "Kalıcı tmux"),
-            (Language::English, "Run", "Clean", "Persistent tmux"),
-        ] {
-            let (mut a, mut w) = screen(size, language);
-            let _ = a.suite_act(Act::Open(DialogKind::Terminal));
-            for _ in 0..5 {
-                let _ = a.suite_act(Act::TermNew);
-            }
-            for on in [false, true] {
-                let _ = a.suite_act(Act::TermTmux(on));
-                let last = visible(&mut w, &a, size, "6");
-                let toggle = visible(&mut w, &a, size, tmux);
-                let clear = visible(&mut w, &a, size, clear);
-                let run = visible(&mut w, &a, size, run);
-                assert!(last.x + last.width <= toggle.x && toggle.x + toggle.width <= clear.x);
-                assert!(clear.y + clear.height < run.y);
-            }
-        }
-    }
-}
-
-#[test]
 fn symbols_only_report_no_matches_after_the_current_search_finishes() {
     let (mut a, mut w) = screen(Size::new(608., 416.), Language::Turkish);
     let _ = a.suite_act(Act::Open(DialogKind::Context));
     let _ = a.pro_act(Act::CtxTab(0));
     let first = a.extra.suite.sym_request.as_ref().unwrap().key;
-    let empty = "Eşleşen sembol bulunamadı.";
-    assert!(w.spot(&a, "Semboller aranıyor…").is_some());
+    let empty = "Bu adla bir işlev veya sınıf bulunamadı.";
+    assert!(w.spot(&a, "Kodda aranıyor…").is_some());
     assert!(w.spot(&a, empty).is_none());
     let _ = a.pro_act(Act::SymQuery("abc".into()));
     let _ = a.pro_act(Act::SymLoaded(first, Ok(Default::default())));

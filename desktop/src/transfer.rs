@@ -2,7 +2,9 @@
 //! another one, only what the user picked from the messages.
 mod files;
 mod form;
+mod former;
 mod queue;
+pub(crate) use former::Former;
 pub(crate) use queue::FEATURE as QUEUE_HANDOFF;
 
 use crate::{
@@ -10,6 +12,7 @@ use crate::{
     branch::Start,
 };
 use huddlemux_core::{
+    accounts::Account,
     chat::Chat,
     connection::Connection,
     handoff::{Topic, Transfer},
@@ -17,9 +20,30 @@ use huddlemux_core::{
 use iced::Task;
 use std::{borrow::Cow, path::PathBuf};
 
+/// Who goes on with a chat. Without an account it is the one that this assistant had in the
+/// chat last, or that a new chat with it gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Aim {
+    pub to: Connection,
+    pub account: Option<Account>,
+}
+impl From<Connection> for Aim {
+    fn from(to: Connection) -> Self {
+        Self { to, account: None }
+    }
+}
+impl Aim {
+    /// Whether this chat is one of theirs.
+    pub(crate) fn has(&self, chat: &Chat) -> bool {
+        chat.connection == self.to && self.account.is_none_or(|account| account == chat.account)
+    }
+}
+
 /// The source is a local notes key, never part of the text sent to the model.
 pub(crate) struct Continuation {
     pub(crate) from: Connection,
+    /// The account of the assistant that was left.
+    pub(crate) account: Account,
     pub(crate) source: Option<String>,
     pub(crate) through: usize,
     /// Only previously shared quotes may travel again. The full prior transcript
@@ -36,6 +60,23 @@ pub(crate) struct Continuation {
 type Keys = std::collections::HashSet<u64>;
 
 impl Continuation {
+    #[cfg(test)]
+    pub(crate) fn blank(from: Connection, source: &str, through: usize) -> Self {
+        Self {
+            from,
+            account: Account::USUAL,
+            source: Some(source.into()),
+            through,
+            shared: Vec::new(),
+            sessions: Vec::new(),
+            delta: None,
+            offered: Keys::new(),
+            files: Vec::new(),
+        }
+    }
+    fn is_from(&self, aim: Aim) -> bool {
+        self.from == aim.to && aim.account.is_none_or(|account| account == self.account)
+    }
     pub(crate) fn moves(&mut self, to: impl Fn(usize) -> usize) {
         self.through = to(self.through);
         for r in &mut self.sessions {
@@ -56,6 +97,38 @@ impl Continuation {
             }
             None => crate::notes::key(&r.chat),
         })
+    }
+    /// The number by which this connection to `space` knows the chat under `key`.
+    pub(crate) fn number(&self, key: &str, space: &str, generation: u64) -> Option<u64> {
+        let live = |r: &&Resume| r.generation == Some(generation);
+        self.sessions.iter().filter(live).find_map(|r| {
+            let s = r
+                .remote
+                .as_ref()
+                .filter(|s| s.space == space && s.key != 0)?;
+            let own = crate::ssh::list::note_key(space, r.chat.connection, r.chat.id.as_deref()?);
+            (own.as_deref() == Some(key)).then_some(s.key)
+        })
+    }
+    /// The other computer has another address now, so its chats have other names.
+    pub(crate) fn relocate(&mut self, old: &str, new: &str) {
+        if let Some(source) = &mut self.source
+            && let Some(chat) = source
+                .strip_prefix(old)
+                .filter(|rest| rest.starts_with('/'))
+        {
+            *source = format!("{new}{chat}")
+        }
+        for s in self.sessions.iter_mut().filter_map(|r| r.remote.as_mut()) {
+            if let Some(space) = crate::ssh::moved::moved(&s.space, old, new) {
+                s.space = space
+            }
+        }
+    }
+    /// The sessions of this computer among them.
+    pub(crate) fn chats(&self) -> impl Iterator<Item = &Chat> {
+        let here = self.sessions.iter().filter(|r| r.remote.is_none());
+        here.map(|r| &r.chat)
     }
 }
 
@@ -115,10 +188,10 @@ impl Resume {
         }
     }
 
-    fn available(&mut self, app: &App, to: Connection) -> bool {
-        let here = app.current();
+    fn available(&mut self, app: &App, aim: Aim) -> bool {
+        let (here, to) = (app.current(), aim.to);
         let space = self.remote.as_ref().map(|s| &s.space);
-        if self.chat.connection != to
+        if !aim.has(&self.chat)
             || self.chat.cwd != here.chat.cwd
             || space != here.ssh.as_ref().map(|s| &s.space)
             || app.tabs.iter().any(|t| {
@@ -155,6 +228,8 @@ impl Resume {
 /// What the form shows before a chat goes on with another assistant.
 pub struct Change {
     pub plan: Transfer,
+    /// See `Aim`.
+    pub(crate) account: Option<Account>,
     /// See `Continuation`.
     offered: Keys,
     delta: Option<Delta>,
@@ -256,7 +331,7 @@ impl Tab {
         {
             let words = self.docs[i].raw.clone();
             self.take_back(&words);
-            self.pictures = self.docs[i].pictures.clone();
+            self.pictures = crate::pictures::again(&self.docs[i].pictures);
             self.docs.truncate(i);
         }
         let mut rows = Vec::with_capacity(self.docs.len());
@@ -286,7 +361,7 @@ impl Tab {
         self.ahead && self.carry.is_some()
     }
 
-    fn live_helpers(&self) -> bool {
+    pub(crate) fn live_helpers(&self) -> bool {
         !self.chores().is_empty()
             || self.docs.iter().any(|d| {
                 d.attempt
@@ -373,10 +448,11 @@ impl App {
 
     /// Switching assistants is a local preparation. The first explicit send is still
     /// the only place where selected text can cross the provider boundary.
-    pub(crate) fn continue_with(&mut self, to: Connection) -> Task<Msg> {
+    pub(crate) fn continue_with(&mut self, aim: impl Into<Aim>) -> Task<Msg> {
         self.menu = None;
-        let t = self.current();
-        if t.chat.connection == to {
+        let aim = aim.into();
+        let (t, to) = (self.current(), aim.to);
+        if aim.has(&t.chat) {
             return focus();
         }
         if t.ssh.is_some() && !self.ssh_installed(to) {
@@ -389,13 +465,13 @@ impl App {
         }
         if !t.followups.saved_rows().is_empty() {
             let waiting = queue::Waiting::snapshot(self);
-            let task = self.hand_on(to, None);
+            let task = self.offer(aim, None, None, None, None);
             if let Some(change) = &mut self.tab().transfer {
                 change.waiting = Some(waiting);
             }
             return task;
         }
-        self.continue_now(to)
+        self.continue_now(aim)
     }
 
     pub(crate) fn switch_blocker(&self) -> Option<&'static str> {
@@ -421,7 +497,7 @@ impl App {
             _ if f.pending.is_some() || f.saved_rows().len() != f.queue.rows().len() => {
                 "Uzak sıra kaydediliyor…"
             }
-            _ if f.direction.is_some() => "Canlı talimat için kabul bekleniyor.",
+            _ if f.direction.is_some() => "Asistan son mesajını henüz okumadı.",
             _ if f.interrupt.is_some() || f.later.is_some() || t.held.is_some() => {
                 "Bekleyen bir gönderim var."
             }
@@ -442,10 +518,12 @@ impl App {
         })
     }
 
-    fn continue_now(&mut self, to: Connection) -> Task<Msg> {
+    fn continue_now(&mut self, aim: Aim) -> Task<Msg> {
+        let dir = self.chat_dir();
+        self.tab().remembers(&dir);
         let (recorded, files) = self.tab().prepare_transcript();
-        let known = self.known_there(to);
-        let task = self.offer(to, None, None, None, known);
+        let known = self.known_there(aim);
+        let task = self.offer(aim, None, None, None, known);
         let Some(change) = self.tab().transfer.as_mut() else {
             return task;
         };
@@ -459,10 +537,10 @@ impl App {
     }
 
     /// How many messages an assistant knows that can go on with its own session.
-    fn known_there(&mut self, to: Connection) -> Option<usize> {
+    fn known_there(&mut self, aim: Aim) -> Option<usize> {
         let mut previous = self.tab().continuation.take()?;
         let mut sessions = previous.sessions.iter_mut();
-        let known = sessions.find_map(|r| r.available(self, to).then_some(r.through));
+        let known = sessions.find_map(|r| r.available(self, aim).then_some(r.through));
         self.tab().continuation = Some(previous);
         known
     }
@@ -493,7 +571,7 @@ impl App {
         if let Some(i) = left {
             let raw = t.docs[i].raw.clone();
             t.take_back(&raw);
-            t.pictures = t.docs[i].pictures.clone()
+            t.pictures = crate::pictures::again(&t.docs[i].pictures)
         }
         self.menu = None;
         self.offer(to, dir, left, None, None)
@@ -521,17 +599,26 @@ impl App {
             None,
         )
     }
+    /// Says yes to that offer, with as many quotes as there are.
+    pub(crate) fn takes_quotes(&mut self) -> Task<Msg> {
+        let offer = self.current().transfer.as_ref();
+        match offer.filter(|change| change.start.is_some()) {
+            Some(change) => self.apply_transfer(change.plan.count > 0),
+            None => Task::none(),
+        }
+    }
     /// `left` is a message that does not go along. An assistant that comes back knows the
     /// first `known` messages itself: they must not take the room of the others.
     fn offer(
         &mut self,
-        to: Connection,
+        aim: impl Into<Aim>,
         dir: Option<PathBuf>,
         left: Option<usize>,
         start: Option<Start>,
         known: Option<usize>,
     ) -> Task<Msg> {
-        let t = self.current();
+        let aim = aim.into();
+        let (t, to) = (self.current(), aim.to);
         if t.busy || t.loading || t.waiting() {
             self.tab().error =
                 "Asistanı değiştirmek için önce yanıtın bitmesini bekle veya durdur.".into();
@@ -564,7 +651,7 @@ impl App {
         let previous = t
             .continuation
             .as_ref()
-            .filter(|_| start.is_none() && to != t.chat.connection);
+            .filter(|_| start.is_none() && !aim.has(&t.chat));
         // The second one was never asked, so a third one takes its place: it gets what has room
         // with it, and not just what had room with the other. What the user left out stays out.
         let unasked = previous
@@ -672,6 +759,7 @@ impl App {
         plan.rebuild();
         t.transfer = Some(Change {
             plan,
+            account: aim.account,
             offered,
             delta,
             review: false,
@@ -738,6 +826,7 @@ impl App {
                 {
                     t.transfer = Some(Change {
                         plan,
+                        account: None,
                         offered: Keys::new(),
                         delta: t.continuation.as_ref().and_then(|prev| prev.delta.clone()),
                         review: true,
@@ -807,8 +896,13 @@ impl App {
         }
         // The other assistant takes over what waited for the quota.
         old.due = None;
+        let unbegun = old.welcome().then(|| old.picked_mode());
         let dir = change.dir.unwrap_or_else(|| old.chat.cwd.clone());
         let (delta, offered) = (change.delta, change.offered);
+        let aim = Aim {
+            to: change.plan.to,
+            account: change.account,
+        };
         let mut change = change.plan;
         let (far, thinking) = (old.ssh.is_some(), old.chat.thinking);
         let release = if automatic && old.ssh.as_ref().is_some_and(|s| s.key != 0) {
@@ -826,6 +920,10 @@ impl App {
         } else {
             Default::default()
         };
+        // What was used so far still counts, in the panel and for the limits.
+        let used = source.as_deref().filter(|_| automatic);
+        let used = used.map(|key| self.past_begins(key));
+        let left = self.current().id;
         let mut prior = if automatic {
             self.tab().continuation.take()
         } else {
@@ -837,11 +935,10 @@ impl App {
             .unwrap_or_default();
         let returning = sessions
             .iter_mut()
-            .position(|r| r.available(self, change.to))
+            .position(|r| r.available(self, aim))
             .map(|i| sessions.swap_remove(i));
         let resumed = returning.is_some();
-        let back =
-            resumed && source.is_none() && prior.as_ref().is_some_and(|p| p.from == change.to);
+        let back = resumed && source.is_none() && prior.as_ref().is_some_and(|p| p.is_from(aim));
         // A message that the other one never answered has reached nobody.
         let since = returning.as_ref().map_or(0, |r| r.through);
         let undo = back && said(self.current().docs.iter().skip(since)) == 0;
@@ -874,6 +971,14 @@ impl App {
             None if far => (Chat::at(change.to, dir, None).expect("new chat"), None),
             None => (self.fresh_chat(change.to, dir), None),
         };
+        if let Some(account) = aim.account {
+            chat.account = account;
+            // Only the account is another one now.
+            let now = &self.current().chat;
+            if now.connection == change.to && chat.id.is_none() {
+                (chat.model, chat.effort) = (now.model.clone(), now.effort.clone())
+            }
+        }
         chat.thinking = thinking;
         self.serial += 1;
         let mut next = Tab::new(self.serial, chat, "Yeni sohbet".into());
@@ -904,13 +1009,19 @@ impl App {
             next.title = old.title.clone();
             next.named = true;
             if source.is_some() {
-                sessions.retain(|r| r.chat.connection != old.chat.connection);
+                let same = |r: &Resume| {
+                    (r.chat.connection, r.chat.account) == (old.chat.connection, old.chat.account)
+                };
+                sessions.retain(|r| !same(r));
                 sessions.push(Resume::remember(old, generation));
                 prior = None;
             }
-            let from = prior.as_ref().filter(|_| undo || !back).map(|p| p.from);
+            let from = prior.as_ref().filter(|_| undo || !back);
+            let from = from.map(|p| (p.from, p.account));
+            let (from, account) = from.unwrap_or((old.chat.connection, old.chat.account));
             next.continuation = Some(Continuation {
-                from: from.unwrap_or(old.chat.connection),
+                from,
+                account,
                 source: source
                     .or_else(|| prior.and_then(|p| p.source))
                     .filter(|_| !back),
@@ -922,6 +1033,7 @@ impl App {
                 files: change.files.clone(),
             });
             next.earlier = earlier;
+            next.former = std::mem::take(&mut old.former);
             next.turn = old.turn;
             next.follow = old.follow;
             next.scroll = old.scroll;
@@ -942,6 +1054,10 @@ impl App {
             }
             next.carry = Some(change);
         }
+        if automatic {
+            self.capped.goes_on(left, next.id)
+        }
+        let old = self.tab();
         // What still runs for the old chat would end with it.
         if old.followups.saved_rows().is_empty() && !old.live_helpers() {
             *old = next;
@@ -950,7 +1066,12 @@ impl App {
             self.active = self.tabs.len();
             self.tabs.push(next)
         }
-        Task::batch([release, self.activate()])
+        if let Some(picked) = unbegun {
+            self.begin_far();
+            self.begin_over(picked)
+        }
+        let used = used.unwrap_or_else(Task::none);
+        Task::batch([release, used, self.activate()])
     }
 }
 

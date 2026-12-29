@@ -226,8 +226,9 @@ fn a_chat_on_another_computer_shows_the_programs_there() {
     at(&texts, "Ofis üzerindeki programlar");
     at(&texts, "Claude Code");
     at(&texts, "Kurulu, girişi ilk mesajda anlaşılır");
-    // Nothing about this computer: no other program, no key, no search.
-    assert!(!texts.iter().any(|t| t == "Codex" || t == "API anahtarları"));
+    // Nothing about this computer: no version, no key, no search.
+    let ours = ["Bu bilgisayardaki asistanların sürümü", "API anahtarları"];
+    assert!(!texts.iter().any(|t| ours.contains(&t.as_str())));
 }
 #[test]
 fn the_command_that_signs_in_runs_in_a_terminal_with_one_press() {

@@ -8,7 +8,7 @@ use super::{
 use huddlemux_core::{model::clean, system};
 use serde_json::Value;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread,
@@ -32,6 +32,9 @@ pub(super) enum Order {
     Folders,
     /// The ids of the folders to open.
     Allow(Vec<String>),
+    /// The folder with this path. It goes over the input of the command: nothing that was
+    /// typed stands in a line that a shell reads.
+    Path(String),
 }
 /// An id of a folder. It is the only thing from the other side that goes into a command.
 pub(super) fn sound(id: &str) -> bool {
@@ -40,8 +43,11 @@ pub(super) fn sound(id: &str) -> bool {
 impl Order {
     /// What stands behind the name of the program.
     fn words(&self) -> Result<String, String> {
-        let Self::Allow(ids) = self else {
-            return Ok("remote folders".into());
+        let ids = match self {
+            Self::Folders => return Ok("remote folders".into()),
+            Self::Path(path) if !path_like(path) => return Err(ODD.into()),
+            Self::Path(_) => return Ok("remote allow --path".into()),
+            Self::Allow(ids) => ids,
         };
         if ids.is_empty() || ids.len() > MOST || !ids.iter().all(|id| sound(id)) {
             return Err(ODD.into());
@@ -49,12 +55,25 @@ impl Order {
         Ok(format!("remote allow --id {}", ids.join(" ")))
     }
 }
+/// The whole path of a folder on some computer, as far as this one can tell.
+pub(super) fn path_like(text: &str) -> bool {
+    let drive = |text: &str| {
+        let b = text.as_bytes();
+        b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+    };
+    let whole = text.starts_with(['/', '~']) || drive(text);
+    whole && text.len() <= 4096 && !text.chars().any(char::is_control)
+}
 /// The line of JSON that the other side answers with.
 pub(super) fn run(p: &Profile, order: &Order, stop: &Cancel) -> Result<Value, String> {
     let words = order.words()?;
+    let input = match order {
+        Order::Path(path) => format!("{path}\n"),
+        _ => String::new(),
+    };
     find(stop, |program| {
         let line = format!("{program} {words}");
-        wait(transport::command(p, &line)?, stop)
+        wait_with(transport::command(p, &line)?, &input, stop)
     })
 }
 /// The answer of the program, wherever it lies. `call` runs the line with it.
@@ -73,11 +92,23 @@ pub(super) struct End {
     pub out: Vec<u8>,
     pub err: Vec<u8>,
 }
-pub(super) fn wait(mut cmd: Command, stop: &Cancel) -> Result<End, String> {
-    let cmd = system::background(cmd.stdin(Stdio::null()));
+pub(super) fn wait(cmd: Command, stop: &Cancel) -> Result<End, String> {
+    wait_with(cmd, "", stop)
+}
+fn wait_with(mut cmd: Command, input: &str, stop: &Cancel) -> Result<End, String> {
+    let given = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let cmd = system::background(cmd.stdin(given));
     let mut child = cmd
         .spawn()
         .map_err(|_| "Sistem OpenSSH istemcisi başlatılamadı.")?;
+    // One line fits into the pipe, so nothing waits here. Who does not read it has ended.
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(input.as_bytes());
+    }
     let out = child.stdout.take().map(|pipe| read(pipe, OUTPUT));
     let err = child.stderr.take().map(|pipe| read(pipe, 8192));
     let since = Instant::now();
@@ -169,6 +200,29 @@ mod tests {
         // The longest line still fits into the command line of Windows.
         let longest = words(&vec!["0123456789abcdef01234567"; MOST]).unwrap();
         assert!(longest.len() < 8000);
+    }
+    #[test]
+    fn a_typed_path_never_stands_in_the_command() {
+        for path in ["/srv/site", "~/bir site; rm -rf ~", "C:\\Projeler\\x", "~"] {
+            let order = Order::Path(path.into());
+            assert_eq!(order.words().unwrap(), "remote allow --path", "{path}");
+        }
+        for wrong in ["", "site", "a/b", "-x", "/a\nb", "C:x"] {
+            assert!(Order::Path(wrong.into()).words().is_err(), "{wrong:?}");
+        }
+        assert!(
+            Order::Path(format!("/{}", "a".repeat(5000)))
+                .words()
+                .is_err()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_command_reads_the_path_from_its_input() {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let end = wait_with(cmd, "~/bir site\n", &Cancel::default()).unwrap();
+        assert_eq!(end.out, b"~/bir site\n");
     }
     #[test]
     fn what_stood_in_the_way_is_told_apart() {

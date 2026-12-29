@@ -95,6 +95,8 @@ fn tabs() -> Vec<(String, Setup)> {
         SettingsTab::Chat,
         SettingsTab::Keys,
         SettingsTab::Copies,
+        SettingsTab::Storage,
+        SettingsTab::Sync,
         SettingsTab::Tools,
         SettingsTab::About,
     ];
@@ -623,10 +625,14 @@ fn subagent_limits_are_independent_and_reset_with_chat_preferences() {
 #[test]
 fn what_has_no_effect_rests_and_keeps_its_place() {
     let mut a = app();
-    let mut w = Window::new();
+    // All the rows are in view.
+    let size = Size::new(1280., 1100.);
+    let _ = a.update(Msg::Size(size));
+    let mut w = Window::of(size);
     let _ = a.update(Msg::Preferences(SettingsTab::Chat));
     let rows = [
         "Araç adımlarını göster",
+        "Düşünceleri göster",
         "Yanıt bitince daralt",
         "Copilot",
         "Alt ajanları göster",

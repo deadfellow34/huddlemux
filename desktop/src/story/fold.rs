@@ -80,10 +80,6 @@ impl Tab {
         let whole = |&i: &usize| i == run.start || !self.docs[i - 1].raw.ends_with('\n');
         run.clone().rev().find(whole).unwrap_or(run.start)
     }
-    /// docs[i] was said along the way in an old turn, before what it ended with.
-    pub fn aside(&self, i: usize) -> bool {
-        !self.docs[i].user && i < self.tail(&self.run(i))
-    }
     /// docs[i] begins what an old turn ended with, and more of the turn is in view
     /// above it.
     pub fn concludes(&self, i: usize) -> bool {

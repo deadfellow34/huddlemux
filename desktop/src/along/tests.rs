@@ -290,7 +290,8 @@ fn a_message_with_too_much_does_not_go() {
     assert!(!p.a.writes());
     p.act(Act::Go);
     let _ = p.a.update(Msg::Send);
-    assert!(p.a.current().error.contains("96 KiB"));
+    assert!(p.a.current().docs.is_empty() && p.a.current().error.is_empty());
+    assert!(p.sees("Mesaj çok uzun: 97 KB, en fazla 96 KB olabilir. Bir kısmını çıkar."));
     assert!(p.a.current().laden() && !p.a.current().draft.is_empty());
 }
 

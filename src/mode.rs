@@ -31,7 +31,9 @@ impl Mode {
         }
     }
     /// The mode behind a key from a file. Any program can write that file, so this
-    /// never gives `Auto` or `Full`. Only the user picks those, in the window.
+    /// never gives `Auto` or `Full`. Only the user picks those, in the window. What new chats
+    /// begin with is the one exception, see `composer/usual/begin.rs` there: full access from
+    /// the file waits for a yes in every run.
     pub fn parse(name: &str) -> Option<Self> {
         [Self::Provider, Self::Ask, Self::Edits]
             .into_iter()

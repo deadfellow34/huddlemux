@@ -7,11 +7,21 @@ use crate::{
     model::Provider,
     system,
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// What a host says about itself that knows this, the name of the request, and the field
 /// of a message that brings the choices of the window along.
 pub const FEATURE: &str = "persona";
+/// In the hello of a host whose Claude Code gets the browser when the window says so.
+pub const CHROME: &str = "persona-chrome";
+/// After `/chrome`, in the window and in the terminal.
+pub const CHROME_ON: &str = "Claude in Chrome açık. Sonraki mesajda bağlanır.";
+pub const CHROME_OFF: &str =
+    "Claude in Chrome kapalı. Süren yanıt ve alt ajanları bitene kadar kullanabilir.";
+pub const CHROME_WHERE: &str = "Claude in Chrome yalnızca Claude Code sohbetlerinde çalışır.";
 const FILE: &str = "persona.json";
 /// Longer than this is an essay and no instruction.
 pub const RULES: usize = 4000;
@@ -165,6 +175,20 @@ pub struct Persona {
     /// its own settings.
     pub claude: Option<bool>,
     pub codex: Option<bool>,
+    /// Whether Claude Code may use the browser of the user (Claude in Chrome). None leaves
+    /// it to its own setting.
+    pub chrome: Option<bool>,
+}
+/// "on" and "off" in the file. Anything else says nothing.
+fn switch(v: &Value<'_>) -> Option<bool> {
+    match v.text() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+fn word(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 /// Text of a person, in one piece and not longer than it may be.
 fn tidy(text: &str, most: usize, lines: bool) -> String {
@@ -211,6 +235,18 @@ impl Persona {
         self.notes.push(note);
         Ok(())
     }
+    /// Gives Claude Code the browser, or takes it away again.
+    pub fn turn_chrome(&mut self) -> Result<(), String> {
+        self.chrome = Some(self.chrome != Some(true));
+        Ok(())
+    }
+    /// What two computers can have in common. The browser of one is no matter of the other.
+    pub fn shared(&self) -> Self {
+        Self {
+            chrome: None,
+            ..self.clone()
+        }
+    }
     /// The same, with everything as it is kept.
     fn tidied(mut self) -> Self {
         self.name = tidy(&self.name, LINE, false);
@@ -229,11 +265,7 @@ impl Persona {
     }
     pub fn parse(v: &Value<'_>) -> Self {
         let text = |key: &str| v[key].text().to_owned();
-        let own = |key: &str| match v["memory"][key].text() {
-            "on" => Some(true),
-            "off" => Some(false),
-            _ => None,
-        };
+        let own = |key: &str| switch(&v["memory"][key]);
         let notes = v["notes"].items().iter();
         let mut persona = Self {
             name: text("name"),
@@ -243,6 +275,7 @@ impl Persona {
             notes: notes.map(|note| note.text().to_owned()).collect(),
             claude: own("claude"),
             codex: own("codex"),
+            chrome: switch(&v["chrome"]),
             ..Self::default()
         };
         for (at, choice) in CHOICES.iter().enumerate() {
@@ -273,13 +306,15 @@ impl Persona {
             ))
         }
         let own = [("claude", self.claude), ("codex", self.codex)];
-        let own = own.iter().filter_map(|(key, on)| {
-            let word = if (*on)? { "on" } else { "off" };
-            Some(format!(r#""{key}":"{word}""#))
-        });
+        let own = own
+            .iter()
+            .filter_map(|(key, on)| Some(format!(r#""{key}":"{}""#, word((*on)?))));
         let own = own.collect::<Vec<_>>().join(",");
         if !own.is_empty() {
             all.push(format!(r#""memory":{{{own}}}"#))
+        }
+        if let Some(on) = self.chrome {
+            all.push(format!(r#""chrome":"{}""#, word(on)))
         }
         format!("{{{}}}", all.join(","))
     }
@@ -355,16 +390,26 @@ fn own() -> Result<PathBuf, String> {
 }
 /// What the user of this computer has chosen.
 pub fn load() -> Persona {
-    let text = own()
-        .ok()
-        .and_then(|dir| fs::read_to_string(dir.join(FILE)).ok());
+    own().map_or_else(|_| Persona::default(), |dir| load_in(&dir))
+}
+/// The same out of this folder.
+pub fn load_in(dir: &Path) -> Persona {
+    let text = fs::read_to_string(dir.join(FILE)).ok();
     text.map_or_else(Persona::default, |text| Persona::read(&text))
 }
 /// Changes what is in the file and returns all of it. Another window can have changed
 /// something else meanwhile, so nobody writes only what they know.
 pub fn change(does: impl FnOnce(&mut Persona) -> Result<(), String>) -> Result<Persona, String> {
-    let dir = own()?;
+    change_in(&own()?, does)
+}
+pub fn change_in(
+    dir: &Path,
+    does: impl FnOnce(&mut Persona) -> Result<(), String>,
+) -> Result<Persona, String> {
     let file = dir.join(FILE);
+    // Another window, the terminal and the other computer (alike.rs) write it as well.
+    let _lock = crate::alike::hold(dir, "persona.lock")
+        .ok_or("Kişiselleştirme şu an başka bir yerde kaydediliyor, yeniden dene.")?;
     let mut persona = match fs::read_to_string(&file) {
         Ok(text) => {
             system::keep_damaged(&file, text.as_bytes())?;
@@ -375,8 +420,7 @@ pub fn change(does: impl FnOnce(&mut Persona) -> Result<(), String>) -> Result<P
     };
     does(&mut persona)?;
     let persona = persona.tidied();
-    system::private(&dir)
-        .and_then(|()| system::atomic(&file, persona.encode().as_bytes()))
+    system::atomic(&file, persona.encode().as_bytes())
         .map_err(|e| format!("Kişiselleştirme kaydedilemedi. {e}"))?;
     Ok(persona)
 }
@@ -396,7 +440,9 @@ pub(crate) fn answer(v: &Value<'_>) -> Result<String, String> {
         set @ Value::Object(_) => {
             let sent = Persona::parse(set);
             change(|own| {
+                let chrome = own.chrome;
                 *own = sent;
+                own.chrome = chrome;
                 Ok(())
             })?
         }
@@ -410,6 +456,21 @@ pub(crate) fn memory(persona: &Persona, provider: Provider) -> Option<bool> {
         Provider::Claude => persona.claude,
         Provider::Codex => persona.codex,
         Provider::Acp(_) => None,
+    }
+}
+
+/// The choices of this computer for what nobody at it has asked for: a timed message, the
+/// phone, a window that brings none. They count, but the browser of the user is not lent.
+pub(crate) fn unwatched() -> Persona {
+    let mut persona = load();
+    persona.chrome = persona.chrome.filter(|on| !on);
+    persona
+}
+/// Whether Claude Code is told to use the browser of the user or not to.
+pub(crate) fn chrome(chat: &Chat) -> Option<bool> {
+    match chat.connection.provider() {
+        Provider::Claude => of(chat).chrome,
+        _ => None,
     }
 }
 

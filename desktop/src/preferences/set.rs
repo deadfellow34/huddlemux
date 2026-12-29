@@ -35,6 +35,8 @@ pub enum Set {
     Compact(bool),
     ChatWidth(u8),
     BypassPolicy(u8),
+    /// What a new chat begins with.
+    Begin(Box<crate::composer::begin::Begin>),
     QuotaWarnAt(u8),
     AutoUpdate(bool),
     QuotaMode(crate::platform::QuotaMode),
@@ -56,9 +58,13 @@ pub enum Set {
     Expand(bool),
     Collapse(bool),
     Steps(bool),
+    Reading(super::Reading),
     WaitingWords(crate::lang::waiting::Style),
     Agents(bool),
     AgentLimit(Connection, bool, Option<std::num::NonZeroU8>),
+    ContextSize(Connection, huddlemux_core::context_size::Size),
+    /// No sub-agents at all: whether that is over SSH, and whether it is so.
+    AgentsOff(bool, bool),
     /// Whether the summaries of this provider show.
     Thoughts(Provider, bool),
     LowQuota(bool),
@@ -67,6 +73,8 @@ pub enum Set {
     Motion(bool),
     /// The computer does not go to sleep while something runs.
     Awake(bool),
+    /// What goes on on other computers without this one.
+    Far(crate::ssh::lasting::Far),
     /// Light work is offered a cheaper model.
     Cheaper(bool),
     /// The language of the window.
@@ -113,6 +121,7 @@ const GENERAL: &[Read] = &[
     |p| Set::IdleMinutes(p.idle_minutes),
     |p| Set::Cap(p.cap),
     |p| Set::Awake(p.awake),
+    |p| Set::Far(p.far),
     |p| Set::Cheaper(p.cheaper),
     |p| Set::Editor(p.editor.clone()),
     |p| Set::Apart(p.apart),
@@ -143,6 +152,7 @@ const LOOK: &[Read] = &[
     |p| Set::Gauges(p.gauges),
 ];
 const CHAT: &[Read] = &[
+    |p| Set::Begin(Box::new(p.begin.clone())),
     |p| Set::Enter(p.enter),
     |p| Set::Direct(p.direct),
     |p| Set::BypassPolicy(p.bypass_policy),
@@ -151,6 +161,7 @@ const CHAT: &[Read] = &[
     |p| Set::Expand(p.expand),
     |p| Set::Collapse(p.collapse),
     |p| Set::Steps(p.steps),
+    |p| Set::Reading(p.reading),
     |p| Set::WaitingWords(p.waiting_words),
     |p| Set::Agents(p.subagents),
 ];
@@ -162,16 +173,25 @@ fn values(tab: SettingsTab, p: &Prefs) -> Vec<Set> {
         SettingsTab::Look => LOOK,
         SettingsTab::Chat => CHAT,
         SettingsTab::Keys => KEYS,
-        SettingsTab::Persona | SettingsTab::Copies | SettingsTab::Tools | SettingsTab::About => &[],
+        SettingsTab::Persona
+        | SettingsTab::Copies
+        | SettingsTab::Storage
+        | SettingsTab::Sync
+        | SettingsTab::Tools
+        | SettingsTab::About => &[],
     }
     .iter()
     .map(|read| read(p))
     .collect();
     if tab == SettingsTab::Chat {
+        all.extend([false, true].map(|ssh| Set::AgentsOff(ssh, p.agent_limits.off(ssh))));
         for conn in crate::platform::limits::SUPPORTED {
             for ssh in [false, true] {
                 all.push(Set::AgentLimit(conn, ssh, p.agent_limits.get(conn, ssh)));
             }
+        }
+        for conn in crate::platform::sizes::SUPPORTED {
+            all.push(Set::ContextSize(conn, p.context_sizes.get(conn)))
         }
         all.extend(Connection::providers().map(|one| Set::Thoughts(one, p.provider_enabled(one))))
     }
@@ -240,6 +260,7 @@ impl Prefs {
             Set::Compact(on) => self.compact = on,
             Set::ChatWidth(n) => self.chat_width = n.min(3),
             Set::BypassPolicy(n) => self.bypass_policy = n.min(2),
+            Set::Begin(begin) => self.begin = *begin,
             Set::QuotaWarnAt(n) => {
                 self.quota_warn_at = if matches!(n, 0 | 75 | 85 | 90) { n } else { 85 };
                 self.warn_low = self.quota_warn_at > 0;
@@ -254,9 +275,12 @@ impl Prefs {
             Set::Expand(on) => self.expand = on,
             Set::Collapse(on) => self.collapse = on,
             Set::Steps(on) => self.steps = on,
+            Set::Reading(reading) => self.reading = reading,
             Set::WaitingWords(style) => self.waiting_words = style,
             Set::Agents(on) => self.subagents = on,
             Set::AgentLimit(conn, ssh, limit) => self.agent_limits.set(conn, ssh, limit),
+            Set::ContextSize(conn, size) => self.context_sizes.set(conn, size),
+            Set::AgentsOff(ssh, off) => self.agent_limits.set_off(ssh, off),
             Set::Thoughts(provider, on) => self.set_provider(provider, on),
             Set::LowQuota(on) => {
                 self.warn_low = on;
@@ -269,6 +293,7 @@ impl Prefs {
             Set::Cap(cap) => self.cap = cap,
             Set::Motion(on) => self.motion = on,
             Set::Awake(on) => self.awake = on,
+            Set::Far(far) => self.far = far,
             Set::Cheaper(on) => self.cheaper = on,
             Set::Language(language) => self.language = language,
             Set::Enter(on) => self.enter = on,
@@ -304,10 +329,15 @@ impl App {
         }
         let before = self.prefs.clone();
         self.prefs.put(what);
-        Task::batch([self.adapt(&before), self.save()])
+        let kept = match before.bypass_policy == 2 && self.prefs.bypass_policy != 2 {
+            true => self.forget_full(),
+            false => Task::none(),
+        };
+        Task::batch([self.adapt(&before), self.save(), kept])
     }
     /// The settings are others now: what goes on follows them.
     pub(crate) fn adapt(&mut self, before: &Prefs) -> Task<Msg> {
+        self.begin_changed(before);
         let now = &self.prefs;
         let mut tasks = vec![];
         if now.detail != before.detail {

@@ -32,6 +32,8 @@ enum Kind {
     Waiting,
     /// Something runs out.
     Low,
+    /// Nothing has happened, but the user may want to know it.
+    Note,
     /// Goes on, and stays until it is over.
     Working,
 }
@@ -73,6 +75,12 @@ impl Toast {
             ..Self::new(text)
         }
     }
+    pub fn note(text: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Note,
+            ..Self::new(text)
+        }
+    }
     pub fn working(text: impl Into<String>) -> Self {
         Self {
             kind: Kind::Working,
@@ -100,7 +108,7 @@ impl Toast {
     fn rest(&mut self, held: bool) {
         let shown = match self.kind {
             Kind::Done => SHOWN,
-            Kind::Error | Kind::Waiting | Kind::Low | Kind::Working => SHOWN_LONG,
+            Kind::Error | Kind::Waiting | Kind::Low | Kind::Note | Kind::Working => SHOWN_LONG,
         };
         self.until = (!held && self.kind != Kind::Working).then(|| Instant::now() + shown)
     }
@@ -132,6 +140,11 @@ impl App {
         self.copied.is_some_and(|(copied, _)| copied == what)
     }
     pub(crate) fn toast(&mut self, mut toast: Toast) -> Task<Msg> {
+        if toast.action.is_none()
+            && let Some((name, renew)) = self.renews_for(&toast.text)
+        {
+            toast = toast.action(name, renew)
+        }
         if self.toast.as_ref().is_some_and(|t| t.focused || t.hovered)
             && toast.kind != Kind::Working
         {
@@ -196,6 +209,7 @@ impl App {
             Kind::Error => glyph("warn", c.red, 16.),
             Kind::Waiting => glyph("shield", c.gold, 16.),
             Kind::Low => glyph("bars", c.gold, 16.),
+            Kind::Note => glyph("clock", c.muted, 16.),
             Kind::Working => glyph("pull", c.muted, 16.),
         };
         // Words for more than one line leave room for the buttons.
@@ -259,7 +273,11 @@ impl App {
             .on_enter(Msg::HoldToast(true))
             .on_exit(Msg::HoldToast(false));
         let place = self.toast_place();
-        let card = self.arrives(crate::layer::watch_toast(card.into(), t.focused), -8.);
+        let card = self.arrives(
+            crate::layer::watch_toast(card.into(), t.focused),
+            -14.,
+            crate::motion::Veil(c.layer, 10.),
+        );
         Some(container(card).center_x(Fill).padding(place).into())
     }
     /// Below the header, in the middle of what the list leaves free. A panel that has

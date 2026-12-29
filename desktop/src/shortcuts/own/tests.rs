@@ -92,7 +92,7 @@ fn keys_that_something_needs_are_refused_with_the_reason() {
         assert_eq!(no(plain), want)
     }
     use Named::*;
-    let sends = "Çalışan yanıta ilet";
+    let sends = "Yanıta ilet";
     used(named_press(Enter, CTRL), "Mod Enter", sends);
     // Next chat always uses Control, including on macOS where COMMAND is Cmd.
     used(
@@ -214,8 +214,8 @@ fn of_two_commands_with_the_same_keys_one_has_its_usual_ones() {
 #[test]
 fn the_names_in_the_settings_stay_the_same() {
     let names: Vec<_> = all().filter_map(|one| one.what).map(name).collect();
-    let want = "Stop Allow Model Effort CopyAnswer Aside NewChat CloseChat NextChat PreviousChat \
-        Waiting Rename Find Search Palette Sidebar Details Changes OpenFile Tasks Git Open Agents \
+    let want = "Stop Allow Model Effort CopyAnswer Aside Snip NewChat CloseChat NextChat PreviousChat \
+        Waiting Rename Find Search Palette Sidebar Details Changes OpenFile Tasks Terminal Git Open Agents \
         Usage Settings Keys Mini Larger Smaller Regular";
     assert_eq!(names, want.split_whitespace().collect::<Vec<_>>());
     // What Ortak comes with could be chosen as well.

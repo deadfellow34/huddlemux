@@ -4,29 +4,38 @@
 mod access;
 mod aide;
 mod ask;
+mod asleep;
 mod chats;
 mod computers;
 mod delivery;
 pub(crate) mod devices;
 mod earlier;
 pub(crate) mod entered;
+pub(crate) mod errands;
 mod events;
 pub(crate) mod fetch;
 pub(crate) mod files;
 pub(crate) mod folders;
 mod follow;
+mod found;
 pub(crate) mod install;
+pub(crate) mod joined;
+pub(crate) mod kept;
+pub(crate) mod lasting;
 mod ledger;
 pub(crate) mod list;
-mod moved;
+pub(crate) mod moved;
 mod once;
 pub(crate) mod own;
 mod place;
+pub(crate) mod places;
 mod returns;
 mod rounds;
+mod shelves;
+pub(crate) use shelves::folds;
 mod steps;
 #[cfg(any(test, feature = "visual-test"))]
-mod stub;
+pub(crate) mod stub;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -46,6 +55,7 @@ use crate::{
 pub use access::{Access, page};
 pub(crate) use aide::Asked;
 use devices::Edit;
+pub(crate) use found::Found;
 use huddlemux_core::{
     chat::Chat,
     connection::Connection,
@@ -245,11 +255,17 @@ pub enum Ui {
     Anew,
     /// Shows what else can be done with a computer, or puts it away.
     Unfold(String),
+    /// Permissions that outlive this window.
+    Kept(kept::Act),
+    /// The menu with the projects of the computer in view.
+    Places(places::Act),
     /// Asks before a computer is forgotten; `None` leaves it.
     Doubt(Option<String>),
     Forget(Profile),
     Disconnect(String),
     Reconnect,
+    /// The computer that did not answer is tried once more.
+    Again,
     ReviewQueue(u64),
     CachedStory(u64, u64, u64, String, Option<(String, Value)>),
     Projects(Profile),
@@ -290,6 +306,8 @@ impl std::fmt::Debug for Ui {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Op {
     Reattach,
+    /// Which answers run over there without a connection.
+    Runs,
     Receipt,
     PriorReceipt,
     RefreshJobs,
@@ -313,8 +331,14 @@ pub enum Op {
     Follow,
     /// What a sub-agent did, for the sheet with this number.
     Aide(u64),
+    /// What a command in the background has printed, for the window with this number.
+    ChoreLog(u64),
+    /// The MCP servers of the chat. True: the user wants something of one.
+    Servers(bool),
     /// What the chat has used.
     Ledger,
+    /// The chat goes on with this account there, and its last message goes out again.
+    Account(huddlemux_core::accounts::Account, bool),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Step {
@@ -360,6 +384,12 @@ pub struct State {
     /// The projects in which the user has allowed writing. A new connection to one of them
     /// begins with that again, as long as this window is open.
     granted: HashSet<String>,
+    /// The permissions that are kept over a restart, as the file had them last.
+    pub(crate) kept: Vec<kept::Yes>,
+    /// Projects in which the user has closed writing, whatever is still kept for them.
+    shut: HashSet<String>,
+    /// The saved computer that did not answer.
+    asleep: Option<asleep::Asleep>,
     /// Automatic reconnect attempts and last try timestamp per SSH space.
     automatic: bool,
     retry_errors: HashMap<String, String>,
@@ -376,6 +406,11 @@ pub struct State {
     save: u64,
     /// Cached sorted SSH sidebar shelves to avoid rebuilding 500+ rows at 60fps.
     shelf_cache: std::cell::RefCell<Option<(u64, list::Shelves)>>,
+    /// The places of the chats of "Etkin".
+    ranks: std::cell::RefCell<crate::sidebar::live::Ranks>,
+    /// Those of "Etkin" at the last look, with how they stood.
+    stood: std::cell::RefCell<Vec<(crate::sidebar::live::Who, crate::stand::Stand)>>,
+    places: places::Places,
 }
 pub struct Link {
     /// The host sends whole requests and takes more than a yes or no.
@@ -401,6 +436,7 @@ pub struct Link {
     pub root: String,
     pub dir: String,
     pub providers: Value,
+    pub(crate) accounts: crate::accounts::Known,
     pub rows: Vec<Value>,
     pub pipe: Arc<Pipe>,
     pub generation: u64,
@@ -420,6 +456,8 @@ pub struct Target {
     pub(crate) sync: sync::SyncStatus,
     // Wait for the previous write grant before resuming a persistent worker.
     pub(crate) reattach: bool,
+    /// The turn whose run was looked for, once.
+    pub(crate) sought: u64,
     pub(crate) replay_pending: bool,
     pub(crate) replay_pages: Vec<Value>,
     /// Display-only fallback. Agent numbers are connection-local, so never
@@ -435,6 +473,8 @@ pub struct Target {
     /// The files that are there for the message that goes now.
     pub files: Vec<String>,
     pub changed: usize,
+    /// The turn that has just ended, and the name of what it changed over there.
+    pub(crate) touched: Option<(u64, String)>,
     pub space: String,
     pub key: u64,
     pub revision: u64,
@@ -645,6 +685,7 @@ impl App {
         }
         self.page = Page::Remote;
         self.settings_index = false;
+        self.ssh.asleep = None;
         self.ssh_dial(known, direct)
     }
     /// A lost connection comes back by itself. The user goes on with what is in view,
@@ -705,6 +746,8 @@ impl App {
         match event {
             Ui::Delivery(a) => return self.delivery_event(a),
             Ui::SyncNow(id, history) => return self.sync_now(id, history),
+            Ui::Places(act) => return self.places_act(act),
+            Ui::Kept(act) => return self.kept_act(act),
             Ui::Step(step) if state.guide && !state.busy() => {
                 state.abort();
                 state.settle();
@@ -769,10 +812,12 @@ impl App {
                 return self.ssh_listed(list);
             }
             Ui::Saved(_, Err(e)) => state.error = e,
+            Ui::Again => return self.wake_now(),
             Ui::Page(p) => {
                 self.projects = false;
                 self.popup = None;
                 state.abort();
+                state.asleep = None;
                 // Nobody has to know the steps before the first computer.
                 state.guide = p == Access::Ssh;
                 state.step = Step::Device;
@@ -816,6 +861,7 @@ impl App {
             }
             Ui::Edit(p) => {
                 state.abort();
+                state.asleep = None;
                 state.access = Access::Ssh;
                 state.guide = false;
                 state.step = Step::Device;
@@ -836,7 +882,11 @@ impl App {
                 };
                 return Task::batch(self.ssh_put(edit));
             }
-            Ui::Unfold(id) => state.unfolded = (state.unfolded.as_ref() != Some(&id)).then_some(id),
+            Ui::Unfold(id) => {
+                state.unfolded = (state.unfolded.as_ref() != Some(&id)).then_some(id);
+                // The window of that computer may have kept something since.
+                return self.kept_begin();
+            }
             Ui::Doubt(id) => state.doubt = id,
             Ui::Forget(p) => {
                 state.doubt = None;
@@ -847,7 +897,11 @@ impl App {
                 state.revoke(&p.id());
                 state.form = Profile::default();
                 state.edit = None;
-                return Task::batch(self.ssh_put(Edit::Forget(p.id())));
+                // Also under the addresses that it had before.
+                let ids = p.before.iter().cloned().chain([p.id()]);
+                let mut tasks: Vec<_> = ids.map(|id| self.kept_forget(&id)).collect();
+                tasks.extend(self.ssh_put(Edit::Forget(p.id())));
+                return Task::batch(tasks);
             }
             Ui::Disconnect(id) => {
                 state.stop_reconnecting(&id);
@@ -908,9 +962,17 @@ impl App {
                 let Some(profile) = self.ssh_link().map(|l| l.profile.clone()) else {
                     return Task::none();
                 };
-                self.ssh.retry_errors.remove(&profile.id());
-                self.ssh.auto_retries.remove(&profile.id());
-                return self.ssh_test(Some(profile), true);
+                let id = profile.id();
+                let why = self.ssh.retry_errors.remove(&id);
+                self.ssh.auto_retries.remove(&id);
+                // Only for what the user has to mend is there a page. Otherwise the chat stays
+                // in view.
+                if why.is_some_and(|why| !transport::passes(&why)) {
+                    return self.ssh_test(Some(profile), true);
+                }
+                self.ssh.disconnected.remove(&id);
+                self.ssh.auto_retries.insert(id, (1, Instant::now()));
+                return self.ssh_reconnect(profile);
             }
             Ui::Tested(g, result) if g == state.generation => {
                 state.testing = false;
@@ -919,6 +981,9 @@ impl App {
                         if state.automatic {
                             let permanent = transport::help_step(&e) != Step::Device;
                             state.failed_reconnect(e, permanent);
+                            return Task::none();
+                        }
+                        if state.sleeps(&e) {
                             return Task::none();
                         }
                         state.moved = false;
@@ -934,6 +999,7 @@ impl App {
                         }
                     }
                     Ok((pipe, hello)) => {
+                        state.asleep = None;
                         state.candidate = Some(pipe);
                         state.hello = hello;
                         if state.direct
@@ -1068,6 +1134,7 @@ impl App {
                         line,
                         write_asked: granted,
                         providers: data["providers"].clone(),
+                        accounts: crate::accounts::Known::told(&data),
                         rows: rows.clone(),
                         write: false,
                         grant_seq: 0,
@@ -1077,12 +1144,12 @@ impl App {
                     },
                 );
                 self.tasks &= quiet;
-                let look = self.ssh_meet(&space);
+                let look = Task::batch([self.ssh_meet(&space), self.kept_prove(&space)]);
                 let active = self.tabs[self.active].id;
                 let mut focus_id = None;
                 let mut reload = Vec::new();
                 let can_resume = self.ssh.granted.contains(&space)
-                    && self.ssh.links[&space].knows("persistent-v1");
+                    && self.ssh.links[&space].knows(lasting::RUNS);
                 for tab in &mut self.tabs {
                     if tab.ssh.as_ref().is_none_or(|s| s.space != space) {
                         continue;
@@ -1125,10 +1192,14 @@ impl App {
                     };
                     return Task::batch([listen, again, quota, Task::batch(tasks).chain(look)]);
                 }
-                let conn = items(&data["providers"])
-                    .iter()
-                    .find(|p| p["installed"] == true)
-                    .and_then(|p| provider(&get(p, "bin")))
+                let there = items(&data["providers"]).iter();
+                let there = there.filter(|p| p["installed"] == true);
+                let mut there = there.filter_map(|p| provider(&get(p, "bin")));
+                let conn = self
+                    .prefs
+                    .fixed_partner()
+                    .filter(|c| there.clone().any(|there| there == *c))
+                    .or_else(|| there.next())
                     .unwrap_or(Connection::Codex);
                 let id = self.ssh_tab(&space, conn, None);
                 let shown = Task::batch([save, self.update(Msg::Focus(id))]);
@@ -1151,10 +1222,11 @@ impl App {
                     return self.update(Msg::Focus(tab.id));
                 }
                 self.serial += 1;
-                let partner = self.prefs.usual.partner.unwrap_or(Connection::Codex);
+                let partner = self.prefs.first_partner().unwrap_or(Connection::Codex);
                 let chat = self.fresh_chat(partner, self.prefs.dir.clone());
-                self.tabs
-                    .push(Tab::new(self.serial, chat, "Yeni sohbet".into()));
+                let mut tab = Tab::new(self.serial, chat, "Yeni sohbet".into());
+                self.begin_mode(&mut tab);
+                self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
                 return self.activate();
             }
@@ -1172,9 +1244,16 @@ impl App {
             Ui::Grant(write) => {
                 // What the user has said counts, also when the connection breaks now.
                 let space = self.current().ssh.as_ref().map(|s| s.space.clone());
+                let mut kept = Task::none();
                 if let Some(space) = space {
+                    if !write {
+                        kept = self.kept_close(&space)
+                    }
                     match write {
-                        true => self.ssh.granted.insert(space),
+                        true => {
+                            self.ssh.shut.remove(&space);
+                            self.ssh.granted.insert(space)
+                        }
                         false => {
                             for s in self
                                 .tabs
@@ -1188,11 +1267,9 @@ impl App {
                         }
                     };
                 }
-                return self.ssh_request(
-                    self.current().id,
-                    Op::Grant,
-                    json!({"op":"grant","write":write}),
-                );
+                let id = self.current().id;
+                let told = json!({"op":"grant","write":write});
+                return Task::batch([self.ssh_request(id, Op::Grant, told), kept]);
             }
             Ui::Handoff => {
                 let takes = self.takes_over();
@@ -1219,9 +1296,19 @@ impl App {
             Ui::Brought(id, n, done) => self.files_brought(id, n, done),
             Ui::Fetched(n, done) => return self.fetched(n, done),
             Ui::FetchStop => return self.fetch_stops(),
+            Ui::Result(g, space, id, _, Op::Account(to, sends), result) => {
+                let space = self.ssh.heard(g, space);
+                return self.far_changed(&space, id, (to, sends), result.map(|(_, v)| v));
+            }
             Ui::Result(g, space, id, turn, op, result) => {
                 let space = self.ssh.heard(g, space);
-                return self.ssh_reply(g, &space, id, turn, op, result);
+                let (ended, read) = (op == Op::Poll, matches!(op, Op::Read(_)));
+                let told = self.ssh_reply(g, &space, id, turn, op, result);
+                return match (ended, read) {
+                    (true, _) => Task::batch([told, self.asks_touched(id)]),
+                    (_, true) => Task::batch([told, self.finds_turns(id)]),
+                    _ => told,
+                };
             }
             _ => (),
         }
@@ -1240,6 +1327,7 @@ impl App {
             if !model.is_empty() {
                 chat.model = Some(model)
             }
+            chat.account = crate::accounts::named(row);
         }
         let mut tab = Tab::new(
             self.serial,
@@ -1254,6 +1342,9 @@ impl App {
             rules: knows(huddlemux_core::remote::bridge::RULES),
             ..Target::listed(space, row)
         });
+        if row.is_none() {
+            self.begin_there(&mut tab)
+        }
         self.apply_bypass_policy(&mut tab);
         if let Some(opts) = self.cached_acp_options(conn, Some(space), tab.chat.model.as_deref()) {
             tab.options = opts;

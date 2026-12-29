@@ -74,6 +74,8 @@ pub struct Hud {
     pub limits: Vec<crate::allowance::Card>,
     pub visible: bool,
     pub connection: crate::connection::Connection,
+    /// The account of the assistant that the chat uses.
+    pub account: crate::accounts::Account,
     pub project: String,
     pub notice: String,
     pub progress: crate::progress::Progress,
@@ -96,6 +98,7 @@ impl Hud {
             limits: vec![],
             visible: true,
             connection: chat.connection,
+            account: chat.account,
             project: clean(&chat.cwd.file_name().unwrap_or_default().to_string_lossy()),
             notice: String::new(),
             progress: crate::progress::Progress::new(chat.thinking),
@@ -122,15 +125,21 @@ impl Hud {
         }
         self.model = model;
     }
+    /// Whose quota the chat uses.
+    pub fn owner(&self) -> crate::allowance::Owner {
+        (self.connection.provider(), self.account)
+    }
+    /// The chat goes on in another account. The numbers of the one before are not its own.
+    pub fn moved(&mut self, account: crate::accounts::Account) {
+        if std::mem::replace(&mut self.account, account) != account {
+            self.quota = None
+        }
+    }
     pub fn cards(&self) -> Vec<crate::allowance::Card> {
         if self.connection.api() {
             return vec![];
         }
-        crate::allowance::combined(
-            self.connection.provider(),
-            self.quota.as_ref(),
-            &[&self.limits],
-        )
+        crate::allowance::combined_of(self.owner(), self.quota.as_ref(), &[&self.limits])
     }
     pub fn record(&mut self, t: Tokens) {
         self.measured = Some(crate::time::now());

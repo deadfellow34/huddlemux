@@ -51,6 +51,10 @@ fn hear(event: Event, status: Status, _: iced::window::Id) -> Option<Heard> {
     else {
         return None;
     };
+    // The terminal has it, and a program in it means something else by it.
+    if status == Status::Captured && crate::console::took() {
+        return None;
+    }
     // Escape may already have cancelled a keyboard preview in a picker. A field takes it as
     // well, but only to lose its caret: what it stands in still has to close.
     let taken = status == Status::Captured && key == Key::Named(Named::Escape);

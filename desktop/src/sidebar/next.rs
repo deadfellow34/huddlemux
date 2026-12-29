@@ -88,7 +88,7 @@ impl App {
             .chain(closed)
     }
     pub(crate) fn no_call(&self) -> bool {
-        self.next_call().is_none()
+        self.next_far().is_none() && self.next_call().is_none() && self.call_elsewhere().is_none()
     }
     /// Only a chat of this computer opens others of it. That it does so for a moment
     /// marks nothing in it as read.
@@ -105,13 +105,23 @@ impl App {
         }
     }
     pub(crate) fn go_to_call(&mut self) -> Task<Msg> {
+        // The list of the computer in view, in the order that is seen.
+        if let Some(open) = self.next_far() {
+            return self.update(open);
+        }
         let open = match self.next_call() {
             Some(ArchiveRow::Open(id, _)) => self.update(Msg::Focus(id)),
             Some(ArchiveRow::Session(row)) => {
                 let home = self.come_home();
                 Task::batch([home, self.update(Msg::Open(row))])
             }
-            _ => return self.toast(Toast::new("Bekleyen veya okunmamış başka sohbet yok.")),
+            _ => match self.call_elsewhere() {
+                Some(open) => return self.update(open),
+                None => {
+                    let words = "Bekleyen veya okunmamış başka sohbet yok.";
+                    return self.toast(Toast::new(words));
+                }
+            },
         };
         let key = self.key_of(self.this_chat());
         let folder = key.as_deref().and_then(|key| self.notes.folder(key));

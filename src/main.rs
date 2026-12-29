@@ -1,3 +1,4 @@
+mod account_cli;
 mod cli;
 mod hud_view;
 mod progress_view;
@@ -6,6 +7,7 @@ pub(crate) use huddlemux_core::{
     subscription, time,
 };
 mod approval;
+mod context_view;
 mod editor;
 mod inspect;
 #[path = "job_ui.rs"]
@@ -13,10 +15,12 @@ mod jobs;
 mod menu;
 mod paint;
 mod portable;
+mod question;
 mod reader;
 mod remote_cli;
 mod shells_view;
 mod ssh_setup;
+mod storage_cli;
 mod terminal;
 mod transcript;
 mod ui;
@@ -65,7 +69,7 @@ const HELP: &str = r#"HUDDLEMUX   ·   Rust sohbet istemcisi
   huddlemux remote folders           Sohbeti olan klasörler, açık olan ve olmayan
   huddlemux remote allow --id KİMLİK…  O listeden klasör aç
   huddlemux remote stdio             SSH köprüsü (-T)
-  huddlemux remote serve [--write]    Tailscale üzerinden bu projeyi paylaş
+  huddlemux remote serve [--write]    Sohbetleri Tailscale üzerinden paylaş, --here ile yalnızca bu klasörü
   huddlemux remote connect ADRES       Uzak konuşmaya bağlan
   huddlemux git [status|log|stat]      Git durumu ve geçmişi
   huddlemux diff [--staged|--all|--branch] [dosya]    Değişiklikleri incele
@@ -74,6 +78,10 @@ const HELP: &str = r#"HUDDLEMUX   ·   Rust sohbet istemcisi
   huddlemux sync ASİSTAN [--all]       ACP oturumlarını yenile
   huddlemux check [asistan]            Mesaj göndermeden bağlantıyı sına
   huddlemux doctor [kimlik] [--json]            Bağlantı ve hook kaynakları
+  huddlemux storage                    Eski sohbetler: silme süresi, boyut sınırı, arşiv
+  huddlemux storage --days <N>|never|claude  --limit <GB>|off  --archive on|off  [--now] [--yes]  [--account AD]
+  huddlemux account                    Claude ve Codex hesapların
+  huddlemux account add|login|logout|remove claude|codex AD    Hesap ekle, giriş yap, çık, kaldır
   huddlemux claude-status [--pass]     Claude statusLine kota kaydı
   (Kısa komut: hmux)
 
@@ -82,6 +90,7 @@ const HELP: &str = r#"HUDDLEMUX   ·   Rust sohbet istemcisi
   --model <ad>                     Model seç
   --effort <seviye>               Akıl yürütme seviyesini seç
   --thinking off|on|low|medium|high|full  İşlem ayrıntılarını seç
+  --account AD                     Sohbeti bu hesapla başlat ya da sürdür
   --api                            API sohbeti veya yalnızca API kayıtları
   --subscription                   Abonelikle sohbet (varsayılan) veya asistan kayıtları
   --search <metin> --limit <N>     Listeyi filtrele
@@ -140,6 +149,12 @@ fn run() -> Result<u8, String> {
     }
     if cmd == "remote" {
         return remote_cli::run(args.collect());
+    }
+    if cmd == "storage" {
+        return storage_cli::run(args.collect());
+    }
+    if cmd == "account" {
+        return account_cli::run(args.collect());
     }
     if cmd == "__worker" {
         if io::stdin().is_terminal() {
@@ -251,6 +266,7 @@ fn run() -> Result<u8, String> {
     let mut dry = false;
     let mut report_json = false;
     let mut native = Vec::new();
+    let mut account = None;
     let mut mode = None;
     while let Some(flag) = args.next() {
         let mut next = || {
@@ -299,6 +315,9 @@ fn run() -> Result<u8, String> {
             "--dry-run" => dry = true,
             "--model" | "-m" if matches!(cmd.as_str(), "new" | "chat") || cmd == "resume" => {
                 model = Some(next()?)
+            }
+            "--account" if matches!(cmd.as_str(), "new" | "chat" | "resume") => {
+                account = Some(next()?)
             }
             "--effort" if matches!(cmd.as_str(), "new" | "chat" | "resume") => {
                 effort = Some(next()?)
@@ -361,6 +380,10 @@ fn run() -> Result<u8, String> {
             });
         let mut session = Chat::new(provider, None)?;
         session.connection = huddlemux_core::connection::Connection::resolve(provider, mode)?;
+        if let Some(name) = account {
+            let shelf = huddlemux_core::accounts::Shelf::here()?;
+            session.account = shelf.find(provider, &name)?
+        }
         session.thinking = detail;
         session.select(model, effort)?;
         session.options(&native)?;
@@ -385,6 +408,7 @@ fn run() -> Result<u8, String> {
             Some(mut session) => {
                 session.thinking = detail;
                 session.select(model, effort)?;
+                account_cli::go_on(&mut session, account.as_deref())?;
                 cli::run(session, &mut data, false)
             }
             None => Ok(0),
@@ -431,6 +455,9 @@ fn run() -> Result<u8, String> {
                 session.thinking = detail;
                 session.select(model, effort)?;
                 session.options(&native)?;
+                if !dry {
+                    account_cli::go_on(&mut session, account.as_deref())?
+                }
                 return cli::run(session, &mut data, dry);
             }
             if cmd == "doctor" {

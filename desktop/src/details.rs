@@ -31,6 +31,9 @@ use iced::{
         Column, Row, button, column, container, progress_bar, row, space, text_editor, tooltip,
     },
 };
+mod assistants;
+mod heavy;
+mod reveal;
 mod spent;
 #[cfg(test)]
 mod tests;
@@ -41,6 +44,10 @@ const FILES: usize = 40;
 const NAME: f32 = 78.;
 /// The context is so full that making room is worth an offer.
 const FULL: f64 = 60.;
+/// Parts that nobody needs every day. They stay folded until somebody opens them, which is
+/// noted with this word before their name.
+const QUIET: [&str; 2] = ["hotspots", "tools"];
+const OPENED: &str = "open:";
 /// The command with which an assistant makes a summary of the older messages.
 const COMPACT: &str = "compact";
 
@@ -59,8 +66,8 @@ impl From<Act> for Msg {
 }
 
 /// A file the chat has touched, with the lines of all its steps.
-#[derive(Debug, PartialEq)]
-struct Touched {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Touched {
     path: String,
     change: Change,
     added: u32,
@@ -76,32 +83,39 @@ pub(crate) fn below(path: &str, dir: &str) -> String {
         _ => path,
     }
 }
-/// What the steps of the chat changed, the latest first.
+/// What the steps of the chat changed, the latest first, with those of the assistants before.
 fn touched(t: &Tab, dir: &str) -> Vec<Touched> {
-    let mut all: Vec<Touched> = Vec::new();
-    let attempts = t.docs.iter().rev().filter_map(|d| d.attempt.as_ref());
+    let former = t.former.iter().rev().flat_map(|f| f.files.iter().cloned());
+    merged_files(touched_in(&t.docs, dir), former.collect())
+}
+/// The same for the steps in these messages.
+pub(crate) fn touched_in(docs: &[crate::app::Doc], dir: &str) -> Vec<Touched> {
+    let attempts = docs.iter().rev().filter_map(|d| d.attempt.as_ref());
     // Going back, the first change that is met of a file is its last one.
-    for step in attempts.flat_map(|a| a.steps.iter().rev()) {
-        for file in step.files.iter().rev() {
-            let path = below(&file.path, dir);
-            let Some(known) = all.iter_mut().find(|f| f.path == path) else {
-                all.push(Touched {
-                    path,
-                    change: file.change,
-                    added: file.added,
-                    removed: file.removed,
-                });
-                continue;
-            };
-            known.added = known.added.saturating_add(file.added);
-            known.removed = known.removed.saturating_add(file.removed);
-            // Written first and edited later: still a new file.
-            if file.change == Change::Created && known.change == Change::Edited {
-                known.change = Change::Created
-            }
+    let files = attempts.flat_map(|a| a.steps.iter().rev().flat_map(|s| s.files.iter().rev()));
+    let files = files.map(|file| Touched {
+        path: below(&file.path, dir),
+        change: file.change,
+        added: file.added,
+        removed: file.removed,
+    });
+    merged_files(Vec::new(), files.collect())
+}
+/// Puts older changes behind newer ones. Each file stands there once.
+pub(crate) fn merged_files(mut newer: Vec<Touched>, older: Vec<Touched>) -> Vec<Touched> {
+    for file in older {
+        let Some(known) = newer.iter_mut().find(|f| f.path == file.path) else {
+            newer.push(file);
+            continue;
+        };
+        known.added = known.added.saturating_add(file.added);
+        known.removed = known.removed.saturating_add(file.removed);
+        // Written first and edited later: still a new file.
+        if file.change == Change::Created && known.change == Change::Edited {
+            known.change = Change::Created
         }
     }
-    all
+    newer
 }
 /// "82 bin", also for a number that is not exact.
 fn many(n: u64) -> String {
@@ -133,6 +147,10 @@ fn told(used: f64, c: Ink) -> Color {
     let tone = tone(used, c);
     if tone == c.muted { c.fg } else { tone }
 }
+/// The context is told as the quota is: both say how much is left, and both bars grow shorter.
+pub(crate) fn left(used: f64) -> String {
+    format!("%{:.0} kaldı", (100. - used).clamp(0., 100.))
+}
 fn fact<'a>(name: &'a str, value: impl Into<El<'a>>, c: Ink) -> El<'a> {
     row![
         container(small(name, c.muted)).width(NAME),
@@ -144,6 +162,25 @@ fn fact<'a>(name: &'a str, value: impl Into<El<'a>>, c: Ink) -> El<'a> {
 }
 fn words<'a>(value: impl Into<String>, c: Ink) -> El<'a> {
     fit(value).size(13.).color(c.fg).width(Fill).into()
+}
+/// The sub-agents of a connection that was lost, until the new one tells of them.
+fn last_seen(agents: &[huddlemux_core::agents::Agent], c: Ink) -> El<'_> {
+    let words = crate::lang::pick(
+        "Son görülen durum · canlı veri bekleniyor",
+        "Last seen · awaiting live data",
+    );
+    let rows = agents.iter().map(|agent| {
+        let title = crate::fit::own(agent.name()).size(13.).color(c.fg);
+        let used = agent
+            .tokens
+            .map(|n| small(format!("{} token", many(n)), c.muted));
+        let title = crate::story::crew::titled(agent, title);
+        let settings = crate::story::crew::settings_line(agent, c);
+        column![title, settings, used].spacing(2).into()
+    });
+    column![small(words, c.gold), Column::with_children(rows).spacing(9)]
+        .spacing(9)
+        .into()
 }
 /// The computer is about to run out of something. The limits are those of `health_view`.
 fn scarce(h: &HostHealth) -> bool {
@@ -231,7 +268,11 @@ fn health_view<'a>(h: &HostHealth, c: Ink) -> El<'a> {
 
 impl App {
     pub(crate) fn detail_folded(&self, id: &str) -> bool {
-        self.prefs.details_folded.iter().any(|s| s == id)
+        let noted = |name: &str| self.prefs.details_folded.iter().any(|s| s == name);
+        match QUIET.contains(&id) {
+            true => !noted(&format!("{OPENED}{id}")),
+            false => noted(id),
+        }
     }
 
     pub(crate) fn details_section<'a>(
@@ -244,14 +285,15 @@ impl App {
     ) -> Option<El<'a>> {
         let folded = self.detail_folded(id);
         let icon = match id {
-            "context" => "columns",
+            "context" => "circle",
             "quota" => "clock",
             "spent" => "bars",
-            "hotspots" => "pulse",
+            "hotspots" => "bolt",
             "tools" => "tools",
             "agents" => "agent",
             "plan" => "list",
-            "chores" => "tasks",
+            "chores" => "pulse",
+            "mcp" => "link",
             _ => "chat",
         };
         let arrow = glyph(if folded { "next" } else { "down" }, c.muted, 13.);
@@ -279,41 +321,64 @@ impl App {
         }
         Some(
             container(card)
+                .id(reveal::name(id))
                 .width(Fill)
                 .padding(Padding::from([4., 6.]).right(12))
-                .style(move |_| surface(c.layer.scale_alpha(0.62), c.edge.scale_alpha(0.85), 10.))
+                .style(move |_| {
+                    surface(
+                        c.layer.scale_alpha(crate::theme::DETAILS),
+                        c.edge.scale_alpha(0.85),
+                        10.,
+                    )
+                })
                 .into(),
         )
     }
     pub(crate) fn details_panel(&self, c: Ink) -> El<'_> {
         let parts = [
+            // What runs now.
+            self.agents_part(c),
+            self.chores_part(c),
+            self.plan_part(c),
+            // What is left, and what is gone.
             self.context_part(c),
             self.quota_part(c),
             self.spent_part(c),
+            self.servers_part(c),
+            self.chat_part(c),
+            // Nobody needs these every day.
             self.hotspots_part(c),
             self.tools_part(c),
-            self.agents_part(c),
-            self.plan_part(c),
-            self.chores_part(c),
-            self.chat_part(c),
         ];
         let parts_col = Column::with_children(parts.into_iter().flatten()).spacing(10);
         let pad = Padding::new(12.)
             .top(12)
             .bottom(24)
             .right(12. + SCROLL_LANE);
-        let body = scroll(container(parts_col).padding(pad).width(Fill)).height(Fill);
+        let body = scroll(container(parts_col).padding(pad).width(Fill));
+        let body = body.id(reveal::PANEL).height(Fill);
         // Another chat is read from its top.
         crate::anew::anew(self.current().id, body.into())
+    }
+    /// Unfolds this part and scrolls to it. The panel is open.
+    pub(crate) fn reveal_part(&mut self, part: &'static str) -> Task<Msg> {
+        let unfold = self.detail_folded(part);
+        let unfold = unfold.then(|| self.detail_act(Act::Toggle(part)));
+        let unfold = unfold.unwrap_or_else(Task::none);
+        Task::batch([unfold, reveal::reveal(part)])
     }
     pub(crate) fn detail_act(&mut self, act: Act) -> Task<Msg> {
         match act {
             Act::Open => self.update(panel::Act::Show(panel::Tab::Details).into()),
             Act::Toggle(section) => {
-                if let Some(pos) = self.prefs.details_folded.iter().position(|s| s == section) {
-                    self.prefs.details_folded.remove(pos);
-                } else {
-                    self.prefs.details_folded.push(section.to_owned());
+                let name = match QUIET.contains(&section) {
+                    true => format!("{OPENED}{section}"),
+                    false => section.to_owned(),
+                };
+                let noted = &mut self.prefs.details_folded;
+                match noted.iter().position(|s| *s == name) {
+                    Some(at) => _ = noted.remove(at),
+                    None => noted.push(name),
                 }
                 self.save()
             }
@@ -371,10 +436,7 @@ impl App {
     }
     fn draft_impact(&self) -> Option<(String, String)> {
         let t = self.current();
-        if t.slash()
-            || t.along.reads()
-            || self.prefs.details_folded.iter().any(|id| id == "context")
-        {
+        if t.slash() || t.along.reads() || self.detail_folded("context") {
             return None;
         }
         let bytes = t.draft.lines().map(|l| l.text.len()).sum::<usize>()
@@ -399,7 +461,7 @@ impl App {
         let context = t.state.context_snapshot();
         if let (Some(before), Some(cap)) = (context.percent(), context.capacity) {
             let after = before + 100.0 * total as f64 / 3.0 / cap as f64;
-            title.push_str(&format!(" · → %{after:.0}"));
+            title.push_str(&format!(" · → %{:.0}", (100. - after).max(0.)));
         }
         parts.sort_by_key(|p| std::cmp::Reverse(p.1));
         let mut rows: Vec<_> = parts
@@ -426,7 +488,7 @@ impl App {
         if self.detail_folded("context") {
             let hint = context
                 .percent()
-                .map(|used| small(format!("%{used:.0} dolu"), told(used, c)));
+                .map(|used| small(left(used), told(used, c)));
             return self.details_section("context", "Bağlam", hint, space(), c);
         }
         let impact = self
@@ -454,7 +516,7 @@ impl App {
             )
         });
         let head = row![
-            text(format!("%{used:.0} dolu"))
+            text(left(used))
                 .size(13.5)
                 .font(weight(Weight::Medium))
                 .color(ink),
@@ -468,7 +530,13 @@ impl App {
             container(tip(press, hint, tooltip::Position::Bottom)).padding(Padding::ZERO.top(4))
         });
         let bar = if ink == c.fg { c.link() } else { ink };
-        let body = column![head.align_y(Center), gauge(used, bar, c.edge), impact, room].spacing(8);
+        let body = column![
+            head.align_y(Center),
+            gauge(100. - used, bar, c.edge),
+            impact,
+            room
+        ]
+        .spacing(8);
         self.details_section("context", "Bağlam", None, body, c)
     }
     /// The last turn that has something of a kind.
@@ -533,56 +601,22 @@ impl App {
         crate::bleed::bleed(row, 8.)
     }
     fn agents_part(&self, c: Ink) -> Option<El<'_>> {
-        let Some(a) = self.last_with(|a| !a.agents.is_empty()) else {
-            let agents = &self.current().ssh.as_ref()?.previous_agents;
-            if agents.is_empty() {
-                return None;
-            }
-            let body: Option<El<'_>> = (!self.detail_folded("agents")).then(|| {
-                let mut rows = column![small(
-                    crate::lang::pick(
-                        "Son görülen durum · canlı veri bekleniyor",
-                        "Last seen · awaiting live data"
-                    ),
-                    c.gold
-                )]
-                .spacing(9);
-                for agent in agents {
-                    let mut info = vec![agent.model.clone(), agent.effort.clone()];
-                    if let Some(n) = agent.tokens {
-                        info.push(format!("{} token", many(n)));
-                    }
-                    let info = info
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    rows = rows.push(
-                        column![
-                            crate::lang::own(agent.title.clone()).size(13.).color(c.fg),
-                            small(info, c.muted)
-                        ]
-                        .spacing(2),
-                    );
-                }
-                rows.into()
-            });
-            return self.details_section(
-                "agents",
-                "Alt ajanlar",
-                Some(small(agents.len().to_string(), c.muted)),
-                body,
-                c,
-            );
-        };
-        let count = small(a.agents.len().to_string(), c.muted);
-        self.details_section(
-            "agents",
-            "Alt ajanlar",
-            Some(count),
-            (!self.detail_folded("agents")).then(|| self.agent_rows(a, c, true)),
-            c,
-        )
+        let now = self.last_with(|a| !a.agents.is_empty());
+        let seen = self.current().ssh.as_ref().map(|s| &*s.previous_agents);
+        let seen = seen.filter(|_| now.is_none()).unwrap_or_default();
+        let before = self.former_agents(c);
+        let own = now.map_or(seen.len(), |a| a.agents.len()) as u64;
+        let count = own + before.as_ref().map_or(0, |(n, _)| *n);
+        if count == 0 {
+            return None;
+        }
+        let body = (!self.detail_folded("agents")).then(|| {
+            let rows = now.map(|a| self.agent_rows(a, c.on_details(), true));
+            let last = (!seen.is_empty()).then(|| last_seen(seen, c));
+            column![rows, last, before.map(|(_, lines)| lines)].spacing(4)
+        });
+        let count = small(count.to_string(), c.muted);
+        self.details_section("agents", "Alt ajanlar", Some(count), body, c)
     }
     fn quota_part(&self, c: Ink) -> Option<El<'_>> {
         let conn = self.current().chat.connection;
@@ -652,15 +686,7 @@ impl App {
                 } else {
                     s.follow.status()
                 };
-                let status = crate::lang::say(status);
-                let status = match link
-                    .pipe
-                    .latency_ms()
-                    .filter(|_| !s.lost && !link.pipe.closed())
-                {
-                    Some(ms) => format!("{status} · {ms} ms"),
-                    None => status.into_owned(),
-                };
+                let status = crate::lang::say(status).into_owned();
                 facts = facts.push(fact("SSH", words(status, c), c));
             }
         }
@@ -694,10 +720,9 @@ impl App {
     fn folder_fact(&self, c: Ink) -> El<'_> {
         let t = self.current();
         let dir = self.chat_dir();
-        let terminal = crate::terminal::offered().then(|| {
-            let act = crate::terminal::Act::Here.into();
-            small_tool("external", crate::terminal::HERE, act, false, c)
-        });
+        let act = crate::panel::Act::Show(crate::panel::Tab::Console);
+        let hint = crate::shortcuts::Do::Terminal.hint(crate::console::ORDER);
+        let terminal = small_tool("shell", hint, act.into(), false, c);
         if t.ssh.is_some() {
             let name = container(words(dir.clone(), c)).width(Fill);
             let name = tip(name, dir, tooltip::Position::Left);
@@ -717,6 +742,27 @@ impl App {
     pub(crate) fn resume(&self) -> Option<String> {
         let t = self.current();
         let id = t.chat.id.as_deref().filter(|id| !id.is_empty())?;
+        if !t.chat.account.usual() {
+            let (p, account) = crate::accounts::owner(&t.chat);
+            if self.accounts_of(t).refuses((p, account)).is_some() {
+                return None;
+            }
+            if t.ssh.is_some() {
+                // Where the folder of the account is, only the program over there knows.
+                return Some(format!("huddlemux resume {id}"));
+            }
+            let words: &[&str] = match p {
+                huddlemux_core::model::Provider::Claude => &["--resume", id],
+                _ => &["resume", id],
+            };
+            return self
+                .extra
+                .accounts
+                .known()
+                .shelf
+                .as_ref()?
+                .line(p, account, words);
+        }
         match t.chat.connection {
             Connection::Codex => Some(format!("codex resume {id}")),
             Connection::Claude => Some(format!("claude --resume {id}")),

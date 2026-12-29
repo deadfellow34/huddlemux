@@ -4,6 +4,7 @@ use crate::{
     connection::Connection,
     hud::Hud,
     mode::Mode,
+    servers::{Order, Server},
     stream::{Answer, Ask, Event, Sink, Steering},
 };
 
@@ -20,6 +21,9 @@ pub(crate) struct Window {
     /// The cards, and whether the user says yes to them.
     pub asked: Vec<String>,
     pub allows: bool,
+    /// The servers as they were told last, and what the user wants of one.
+    pub servers: Vec<Server>,
+    pub order: Option<Order>,
 }
 impl Window {
     pub fn new() -> Self {
@@ -33,6 +37,8 @@ impl Window {
             steers: vec![],
             asked: vec![],
             allows: false,
+            servers: vec![],
+            order: None,
         }
     }
     pub fn take(&mut self) -> Vec<String> {
@@ -45,6 +51,9 @@ impl Sink for Window {
     }
     fn take_direction(&mut self) -> Option<String> {
         self.direction.take()
+    }
+    fn take_server(&mut self) -> Option<Order> {
+        self.order.take()
     }
     fn state(&mut self) -> &mut Hud {
         &mut self.hud
@@ -66,6 +75,7 @@ impl Sink for Window {
         match e {
             Event::Mode(mode) => self.told.push(mode.map_or("?", Mode::name).into()),
             Event::Notice(text) => self.told.push(text),
+            Event::Servers(rows) => self.servers = rows,
             Event::Remark(text) if !text.is_empty() => self.said.push_str(&format!("[{text}]")),
             _ => (),
         }

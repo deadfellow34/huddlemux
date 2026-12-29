@@ -10,15 +10,17 @@ use huddlemux_core::{
 };
 use std::{
     io::{self, IsTerminal, Read, Write},
+    path::Path,
     thread,
     time::Duration,
 };
 
 const HELP: &str =
-    "huddlemux remote allow [KLASÖR]      Bu hesabın SSH proje listesine ekle\nhuddlemux remote remove [KLASÖR]     Proje erişimini kaldır\nhuddlemux remote folders              Sohbeti olan klasörler, açık olan ve olmayan\nhuddlemux remote allow --id KİMLİK…   O listeden klasör aç\nhuddlemux remote timed [--clear]      SSH penceresinin buraya bıraktığı zamanlanmış işler\nhuddlemux remote stdio                SSH makine protokolü (-T)\nhuddlemux remote serve [--write] [--all] [--hours SAAT]   Bu projeyi paylaş (varsayılan salt okunur, 8 saat, en çok 168, 0 süresiz)
+    "huddlemux remote allow [KLASÖR]      Bu hesabın SSH proje listesine ekle\nhuddlemux remote remove [KLASÖR]     Proje erişimini kaldır\nhuddlemux remote folders              Sohbeti olan klasörler, açık olan ve olmayan\nhuddlemux remote allow --id KİMLİK…   O listeden klasör aç\nhuddlemux remote timed [--clear]      SSH penceresinin buraya bıraktığı zamanlanmış işler\nhuddlemux remote stdio                SSH makine protokolü (-T)\nhuddlemux remote serve [--write [--approve]] [--here] [--hours SAAT]   Bütün projelerin sohbetlerini paylaş, --here ile yalnızca bu klasörünkileri (varsayılan salt okunur, 8 saat, en çok 168, 0 süresiz)
 huddlemux remote connect https://cihaz.ornek.ts.net:8743   Kodu terminalde gir
 Telefon için aynı adresi Tailscale açıkken tarayıcıda aç.
 SSH ile bağlıysan ana bilgisayarda doğrudan huddlemux --all kullan.";
+const APPROVES: &str = "Mesaj ana bilgisayardaki asistana gider. Ücret doğabilir. Asistanların izin isteklerini ve sorularını kodu bilen her cihaz telefondan yanıtlayabilir, her izin bir kez geçerlidir.";
 fn flush() -> Result<(), String> {
     io::stdout().flush().map_err(|e| e.to_string())
 }
@@ -237,6 +239,115 @@ fn show(all: Result<Vec<Folder>, String>) -> Result<u8, String> {
     );
     Ok(0)
 }
+/// What `remote serve` was asked for.
+#[derive(Debug, PartialEq)]
+struct Serve {
+    /// The chats of all projects, or only those of this folder.
+    all: bool,
+    write: bool,
+    /// The page may answer what an assistant asks.
+    approve: bool,
+    /// Zero has no end.
+    hours: u64,
+}
+impl Serve {
+    /// All projects to read for eight hours, unless something else is said.
+    fn asked(args: &[String]) -> Result<Self, String> {
+        const HOURS: &str = "Geçerli bir saat değeri ver (--hours 0..168).";
+        let (mut all, mut here, mut write, mut hours) = (false, false, false, 8);
+        let mut approve = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--all" => all = true,
+                "--here" => here = true,
+                "--write" => write = true,
+                "--approve" => approve = true,
+                "--hours" => {
+                    let given = args.next().and_then(|raw| raw.parse().ok());
+                    hours = given.filter(|&n| n <= 168).ok_or(HOURS)?
+                }
+                _ => return Err(HELP.into()),
+            }
+        }
+        if all && here {
+            return Err("--all ile --here birlikte kullanılamaz. Bütün projeler için ikisini de yazma, yalnızca bu klasör için --here yaz.".into());
+        }
+        if approve && !write {
+            return Err("--approve yalnızca --write ile birlikte kullanılır.".into());
+        }
+        Ok(Self {
+            all: !here,
+            write,
+            approve,
+            hours,
+        })
+    }
+    /// Which chats the devices get to see.
+    fn scope(&self, dir: &Path) -> String {
+        if self.all {
+            return "Bütün projelerin sohbetleri  ·  Yalnızca bu klasör için --here".into();
+        }
+        format!("Yalnızca bu klasör: {}", clean(&dir.to_string_lossy()))
+    }
+    fn life(&self) -> Duration {
+        let hours = if self.hours == 0 {
+            365 * 24
+        } else {
+            self.hours
+        };
+        Duration::from_secs(hours * 3600)
+    }
+}
+/// Shares the chats until somebody ends it here or the time is up.
+fn serve(asked: &Serve) -> Result<(), String> {
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    println!("Paylaşım  ·  {}", asked.scope(&dir));
+    if asked.write {
+        println!(
+            "Yazma açık. {}",
+            if asked.approve { APPROVES } else { WARNING }
+        )
+    } else {
+        println!("Salt okunur · Mesaj göndermek için --write kullan.")
+    }
+    let mode = Guard::streaming().map_err(|e| e.to_string())?;
+    let life = asked.life();
+    let host = Host::start_for(
+        dir,
+        asked.all,
+        asked.write,
+        asked.approve,
+        crate::transport(),
+        life,
+    )?;
+    let limit = match asked.hours {
+        0 => "Süre sınırı kapalı.".to_owned(),
+        hours => format!("En fazla {hours} saat."),
+    };
+    println!(
+        "{}\nPaylaşım kodu  {}\nEnter veya Ctrl+C ile kapat. {limit}",
+        host.url,
+        host.code()
+    );
+    flush()?;
+    let mut input = input(true);
+    let mut buf = [0; 64];
+    while host.active() {
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if closes(&buf[..n]) {
+            break;
+        }
+        for line in host.told() {
+            println!("{}  {}", time::clock(time::now()), clean(&line))
+        }
+        thread::sleep(Duration::from_millis(100))
+    }
+    host.shutdown();
+    drop(mode);
+    println!("Paylaşım kapandı.");
+    Ok(())
+}
 pub fn run(args: Vec<String>) -> Result<u8, String> {
     let Some(command) = args.first() else {
         println!("{HELP}");
@@ -283,11 +394,15 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
     if command == "folders" && args.len() == 1 {
         return show(folders::list());
     }
+    // The folder stands in the input: a window sends it, and no shell gets to see it.
+    if command == "allow" && args.len() == 2 && args[1] == "--path" {
+        return show(folders::open_path(io::stdin()));
+    }
     if command == "allow" && args.get(1).is_some_and(|a| a == "--id") {
         return show(folders::open(&args[2..]));
     }
     if matches!(command.as_str(), "allow" | "remove") && args.len() <= 2 {
-        let path = std::path::Path::new(args.get(1).map_or(".", String::as_str));
+        let path = Path::new(args.get(1).map_or(".", String::as_str));
         let root = huddlemux_core::remote::bridge::register(path, command == "allow")?;
         println!(
             "SSH · {} · {}",
@@ -296,7 +411,7 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
             } else {
                 "Erişim kaldırıldı"
             },
-            huddlemux_core::model::clean(&root.display().to_string())
+            clean(&root.display().to_string())
         );
         return Ok(0);
     }
@@ -304,75 +419,7 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
         return Err("Paylaşım için etkileşimli terminal gerekli.".into());
     }
     match command.as_str() {
-        "serve" => {
-            let mut all = false;
-            let mut write = false;
-            let mut hours: u64 = 8;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--all" => all = true,
-                    "--write" => write = true,
-                    "--hours" => {
-                        i += 1;
-                        let raw = args
-                            .get(i)
-                            .ok_or("Geçerli bir saat değeri ver (--hours 0..168).")?;
-                        hours = raw
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|&n| n <= 168)
-                            .ok_or("Geçerli bir saat değeri ver (--hours 0..168).")?;
-                    }
-                    _ => return Err(HELP.into()),
-                }
-                i += 1;
-            }
-            let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-            println!(
-                "Paylaşım  ·  {}",
-                if all {
-                    "Tüm projeler".into()
-                } else {
-                    huddlemux_core::model::clean(&dir.to_string_lossy())
-                }
-            );
-            if write {
-                println!("Yazma açık. {WARNING}")
-            } else {
-                println!("Salt okunur · Mesaj göndermek için --write kullan.")
-            }
-            let mode = Guard::streaming().map_err(|e| e.to_string())?;
-            let life = if hours == 0 {
-                Duration::from_secs(365 * 24 * 3600)
-            } else {
-                Duration::from_secs(hours * 3600)
-            };
-            let host = Host::start_for(dir, all, write, crate::transport(), life)?;
-            let limit = if hours == 0 {
-                "Süre sınırı kapalı.".to_owned()
-            } else {
-                format!("En fazla {hours} saat.")
-            };
-            println!(
-                "{}\nPaylaşım kodu  {}\nEnter veya Ctrl+C ile kapat. {limit}",
-                host.url,
-                host.code()
-            );
-            flush()?;
-            let mut input = input(true);
-            let mut buf = [0; 64];
-            while host.active() {
-                let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-                if closes(&buf[..n]) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100))
-            }
-            host.shutdown();
-            drop(mode);
-            println!("Paylaşım kapandı.")
-        }
+        "serve" => serve(&Serve::asked(&args[1..])?)?,
         "connect" if args.len() == 2 => {
             huddlemux_core::remote::endpoint(args[1].trim_end_matches('/'))?;
             connect(Client::new(&args[1], &secret()?, crate::transport())?)?
@@ -384,7 +431,52 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::closes;
+    use super::*;
+
+    fn asked(line: &str) -> Result<Serve, String> {
+        let args: Vec<_> = line.split_whitespace().map(String::from).collect();
+        Serve::asked(&args)
+    }
+    #[test]
+    fn a_share_shows_all_projects_unless_only_this_folder_is_asked_for() {
+        let all = Serve {
+            all: true,
+            write: false,
+            approve: false,
+            hours: 8,
+        };
+        for line in ["", "--all", "--all --all"] {
+            assert_eq!(asked(line).as_ref(), Ok(&all), "{line}")
+        }
+        let here = asked("--here --write --hours 0").unwrap();
+        assert!(!here.all && here.write && here.hours == 0);
+        assert!(here.life() > Duration::from_secs(300 * 24 * 3600));
+        let dir = Path::new("/iş/kargo");
+        assert!(
+            all.scope(dir).starts_with("Bütün projelerin") && !all.scope(dir).contains("kargo")
+        );
+        assert_eq!(here.scope(dir), "Yalnızca bu klasör: /iş/kargo");
+    }
+    #[test]
+    fn a_share_cannot_have_two_scopes() {
+        for line in ["--all --here", "--here --write --all"] {
+            let error = asked(line).unwrap_err();
+            assert!(error.contains("birlikte kullanılamaz"), "{line}: {error}")
+        }
+        for line in ["--hours", "--hours 169", "--hours -1", "--hours x"] {
+            assert!(
+                asked(line).unwrap_err().contains("--hours 0..168"),
+                "{line}"
+            )
+        }
+        // Whoever may only read cannot allow anything either.
+        let error = asked("--approve").unwrap_err();
+        assert!(error.contains("--write ile birlikte"), "{error}");
+        assert!(asked("--write --approve").unwrap().approve);
+        assert!(!asked("--write").unwrap().approve);
+        assert_eq!(asked("--herşey").unwrap_err(), HELP);
+        assert!(HELP.contains("[--here]"));
+    }
 
     #[test]
     fn an_arrow_key_does_not_end_a_share() {

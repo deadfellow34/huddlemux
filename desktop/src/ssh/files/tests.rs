@@ -37,6 +37,9 @@ fn app(room: u64) -> (App, Asked) {
     let asked = Asked::default();
     let (keep, mut count) = (asked.clone(), 0);
     let pipe = Pipe::to(move |v| {
+        if crate::ssh::stub::asks_place(&v) {
+            return Ok(json!({}));
+        }
         keep.lock().unwrap().push(v.clone());
         match v["op"].as_str().unwrap_or_default() {
             "new" => Ok(json!({"key":7})),
@@ -140,7 +143,7 @@ fn interrupt_two_ssh_photos_uploads_only_the_head_after_the_stop() {
         t.followups.show = true;
     }
     let mut w = Window::new();
-    assert!(!w.texts(&a).iter().any(|s| s == "Bu tura ilet"));
+    assert!(!w.texts(&a).iter().any(|s| s == "Yanıta ilet"));
     let click = w
         .clicked(&a, "Durdur ve gönder")
         .into_iter()
@@ -196,7 +199,7 @@ fn live_picture_ssh_row_is_preserved_if_the_upload_becomes_stale() {
         t.followups.admit(msg, 1).unwrap();
         t.followups.show = true;
         let mut w = Window::new();
-        assert!(w.texts(&a).iter().any(|s| s == "Bu tura ilet"));
+        assert!(w.texts(&a).iter().any(|s| s == "Yanıta ilet"));
         if scenario == "changed" {
             std::fs::write(&photo, b"not a picture").unwrap();
         }

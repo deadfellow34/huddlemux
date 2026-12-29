@@ -116,12 +116,21 @@ pub(crate) fn run_probe(
     only_stdout: bool,
 ) -> Result<String> {
     let mut cmd = path.command(cwd)?;
+    cmd.args(args);
+    answer_of(cmd, only_stdout, Duration::from_secs(6))
+}
+/// What a program says that ends by itself in this time.
+pub(crate) fn answer_of(
+    mut cmd: std::process::Command,
+    only_stdout: bool,
+    limit: Duration,
+) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = quiet::spawn(cmd.args(args), false, true).map_err(|e| e.to_string())?;
+    let mut child = quiet::spawn(&mut cmd, false, true).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     let _tree = crate::process_tree::Tree::attach(&child);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -148,7 +157,7 @@ pub(crate) fn run_probe(
             }
             break;
         }
-        if start.elapsed() > Duration::from_secs(6) {
+        if start.elapsed() > limit {
             #[cfg(unix)]
             {
                 unsafe extern "C" {
@@ -741,7 +750,7 @@ impl Client {
         &mut self,
         text: &str,
         pictures: &[Picture],
-        limit: Option<std::num::NonZeroU8>,
+        limit: Option<String>,
         out: &mut dyn Sink,
     ) -> Result<()> {
         if self.closed {
@@ -749,23 +758,20 @@ impl Client {
         }
         // A command of the agent stands alone. The first real message brings the words.
         let words = self.words.take_if(|_| !text.trim_start().starts_with('/'));
-        // agy ACP has no concurrency switch. Keep the preference separate from user text.
+        // agy ACP has no switch for sub-agents. Keep the preference separate from user text.
         let profile = self.profile;
         let request = |text: &str, pictures: &[Picture], words: Option<String>| {
             let mut words = words;
             if profile == Profile::Antigravity
                 && !text.trim_start().starts_with('/')
-                && let Some(n) = limit
+                && let Some(note) = &limit
             {
-                let note = format!(
-                    "For this request, if you delegate, keep at most {n} subagents running at once across this conversation. Wait for a slot before starting another."
-                );
                 match &mut words {
                     Some(s) => {
                         s.push('\n');
-                        s.push_str(&note);
+                        s.push_str(note);
                     }
-                    None => words = Some(note),
+                    None => words = Some(note.clone()),
                 }
             }
             picture::acp(text, pictures, words.as_deref())

@@ -76,7 +76,7 @@ pub(crate) fn whole(text: &str) -> Cow<'_, str> {
 }
 /// The same for a part of an answer. Also gives what it says, but for its links.
 fn written<'a>(text: &'a str, before: &Told) -> (Cow<'a, str>, Told) {
-    let (mut text, mut own) = (Cow::Borrowed(text), Told::default());
+    let (mut text, mut own) = (crate::drawing::marks::written(text), Told::default());
     if text.contains("-->") {
         own.ends.closed |= COMMENT
     }
@@ -100,7 +100,9 @@ pub(crate) fn near(before: &str, more: &str) -> bool {
     let begun = Some(&before[line..]).filter(|line| line.len() < 1024);
     let line = [begun.unwrap_or_default(), more].concat();
     let pictured = fed::pictured(before) || line.contains("![");
-    may(&before[part..]) || may(&line) || pictured
+    let formula = |text: &str| crate::drawing::marks::may(text);
+    let other = pictured || formula(&before[part..]) || formula(&line);
+    may(&before[part..]) || may(&line) || other
 }
 /// A quick look before the text is read.
 fn may(text: &str) -> bool {
@@ -489,7 +491,7 @@ impl Short {
 }
 /// What has to stand at the beginning of a line below this place, so that it belongs to the
 /// same list or quotation.
-fn under(text: &str, at: usize) -> String {
+pub(crate) fn under(text: &str, at: usize) -> String {
     let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
     let sign = |c: char| if c == '>' || c == '\t' { c } else { ' ' };
     text[line..at].chars().map(sign).collect()
@@ -518,7 +520,7 @@ pub(crate) fn surplus(row: &str, columns: usize) -> Vec<usize> {
     coded.take(over).map(|(at, _)| *at).collect()
 }
 /// What stands in a line behind the signs of the list or the quotation that it is in.
-fn inside(line: &str) -> &str {
+pub(crate) fn inside(line: &str) -> &str {
     let mut rest = line;
     loop {
         rest = rest.trim_start_matches([' ', '\t', '>']);

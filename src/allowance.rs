@@ -1,5 +1,6 @@
 //! Subscription allowances. Historical tokens never contribute to remaining entitlement.
 use crate::{
+    accounts::{Account, Shelf},
     agents::public,
     connection::{Connection, Profile},
     index::Index,
@@ -124,6 +125,9 @@ pub fn date(at: i64) -> String {
 #[derive(Debug, Clone)]
 pub struct Card {
     pub(crate) account: Option<u64>,
+    /// The account of this computer that it is of, and its name where there are several.
+    pub whose: Account,
+    pub who: String,
     pub(crate) complete: bool,
     pub models: Vec<String>,
     pub provider: Provider,
@@ -134,7 +138,12 @@ pub struct Card {
     pub windows: Vec<Window>,
     pub note: String,
 }
+/// Whose quota it is: an assistant, and one of its accounts.
+pub type Owner = (Provider, Account);
 impl Card {
+    pub fn owner(&self) -> Owner {
+        (self.provider, self.whose)
+    }
     /// Whether this is the quota that a model uses up. agy names its groups after the makers
     /// of their models and lists no models: `claude-opus-5-5` is one of "Claude and GPT
     /// models".
@@ -152,6 +161,8 @@ impl Card {
     pub(crate) fn new(provider: Provider, source: &str, at: i64) -> Self {
         Self {
             account: None,
+            whose: Account::USUAL,
+            who: String::new(),
             complete: false,
             models: vec![],
             provider,
@@ -163,8 +174,9 @@ impl Card {
             windows: vec![],
         }
     }
-    pub(crate) fn cleared(provider: Provider, at: i64) -> Self {
+    pub(crate) fn cleared((provider, whose): Owner, at: i64) -> Self {
         let mut c = Self::new(provider, "Tam rapor", at);
+        c.whose = whose;
         c.complete = true;
         c
     }
@@ -178,7 +190,7 @@ impl Card {
             Provider::Codex => "Codex",
             Provider::Acp(p) => p.label(),
         };
-        [name, &self.group, &self.plan]
+        [name, &self.who, &self.group, &self.plan]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
@@ -200,8 +212,13 @@ impl Card {
             })
             .collect::<Vec<_>>()
             .join(",");
+        // Whoever has only one account hears nothing of it, and neither does an older window.
+        let whose = match self.whose.usual() && self.who.is_empty() {
+            true => String::new(),
+            false => format!(r#""whose":"{}","who":{},"#, self.whose, quote(&self.who)),
+        };
         format!(
-            r#"{{"complete":{},"models":[{}],"provider":{},"group":{},"source":{},"at":{},"plan":{},"note":{},"windows":[{rows}]}}"#,
+            r#"{{{whose}"complete":{},"models":[{}],"provider":{},"group":{},"source":{},"at":{},"plan":{},"note":{},"windows":[{rows}]}}"#,
             self.complete,
             self.models
                 .iter()
@@ -222,6 +239,9 @@ impl Card {
             &public(v["source"].text()),
             v["at"].number()?,
         );
+        // One of an account that cannot be told apart would stand for another one.
+        c.whose = Account::parse(v["whose"].text())?;
+        c.who = public(v["who"].text());
         c.complete = v["complete"].yes();
         c.models = v["models"]
             .items()
@@ -507,17 +527,24 @@ pub fn snapshot(p: Provider, q: Option<&Quota>) -> Card {
 }
 /// Merge eligible snapshots oldest first. The provider process is never started here.
 pub fn combined(p: Provider, q: Option<&Quota>, sources: &[&[Card]]) -> Vec<Card> {
+    combined_of((p, Account::USUAL), q, sources)
+}
+pub fn combined_of(owner: Owner, q: Option<&Quota>, sources: &[&[Card]]) -> Vec<Card> {
     let mut result = Vec::new();
-    let cache = q.map(|q| snapshot(p, Some(q)));
+    let cache = q.map(|q| {
+        let mut card = snapshot(owner.0, Some(q));
+        card.whose = owner.1;
+        card
+    });
     let mut sources = std::iter::once(cache.as_slice())
         .chain(sources.iter().copied())
         .collect::<Vec<_>>();
     let rank = |c: &Card| (!c.ahead(), c.at);
-    sources.sort_by_key(|s| s.iter().filter(|c| c.provider == p).map(rank).max());
+    sources.sort_by_key(|s| s.iter().filter(|c| c.owner() == owner).map(rank).max());
     for cards in sources {
         let incoming = cards
             .iter()
-            .filter(|c| c.provider == p && (c.complete || !c.windows.is_empty()))
+            .filter(|c| c.owner() == owner && (c.complete || !c.windows.is_empty()))
             .cloned()
             .collect();
         merge_group(&mut result, incoming);
@@ -526,20 +553,52 @@ pub fn combined(p: Provider, q: Option<&Quota>, sources: &[&[Card]]) -> Vec<Card
 }
 /// What is known without asking anybody: the logs and the last answers.
 pub fn cached(index: &Index) -> Vec<Card> {
-    let known = |p| {
-        let mut cards = combined(p, index.latest_quota(p), &[&kept::read(p)]);
+    let all = owners();
+    let known = |(owner, who): &(Owner, String)| {
+        let (p, account) = *owner;
+        let kept = kept::read_of(*owner);
+        let mut cards = combined_of(*owner, index.quota_of(p, account), &[&kept]);
         if cards.is_empty() {
             cards.push(snapshot(p, None))
         }
+        for card in &mut cards {
+            card.whose = account;
+            card.who.clone_from(who)
+        }
         cards
     };
-    ASKED.into_iter().flat_map(known).collect()
+    all.iter().flat_map(known).collect()
+}
+/// Everybody who can be asked. A name stands there only where an assistant has several
+/// accounts.
+pub fn owners() -> Vec<(Owner, String)> {
+    let shelf = Shelf::here().ok();
+    let further = shelf
+        .and_then(|shelf| shelf.list().ok())
+        .unwrap_or_default();
+    let of = |p: Provider| {
+        let own: Vec<_> = further.iter().filter(|e| e.provider == p).collect();
+        let usual = match own.is_empty() {
+            true => String::new(),
+            false => crate::accounts::USUAL.into(),
+        };
+        let further = own
+            .into_iter()
+            .map(|e| ((e.provider, e.id), e.name.clone()));
+        std::iter::once(((p, Account::USUAL), usual))
+            .chain(further)
+            .collect::<Vec<_>>()
+    };
+    ASKED.into_iter().flat_map(of).collect()
 }
 /// The assistants that tell their quota without a message.
 pub const ASKED: [Provider; 3] = [Provider::Codex, Provider::Claude, AGY];
 /// Asks the program of one assistant what is left, or says in a sentence why it does
 /// not tell. No message is sent and no session is kept.
 pub fn ask(p: Provider, cwd: &Path) -> Result<Vec<Card>, String> {
+    ask_of((p, Account::USUAL), cwd)
+}
+pub fn ask_of((p, account): Owner, cwd: &Path) -> Result<Vec<Card>, String> {
     if p == AGY {
         let note =
             "Bildirilmedi. CLI sürümünü ve hesap girişini kontrol et. API anahtarı desteklenmez.";
@@ -556,39 +615,53 @@ pub fn ask(p: Provider, cwd: &Path) -> Result<Vec<Card>, String> {
     let mut chat = crate::chat::Chat::at(connection, cwd.to_owned(), None)?;
     // Without the hooks, the plug-ins and the servers of the user.
     chat.background = claude;
-    crate::subscription::limits(&chat).map_err(|why| if claude { why } else { lost.into() })
+    chat.account = account;
+    let mut cards =
+        crate::subscription::limits(&chat).map_err(|why| if claude { why } else { lost.into() })?;
+    cards.iter_mut().for_each(|card| card.whose = account);
+    Ok(cards)
 }
 /// Puts an answer in the place of what was known. Without one the old numbers stay.
 pub fn take(cards: &mut Vec<Card>, p: Provider, answer: Result<Vec<Card>, String>) {
+    take_of(cards, (p, Account::USUAL), answer)
+}
+pub fn take_of(cards: &mut Vec<Card>, owner: Owner, answer: Result<Vec<Card>, String>) {
     match answer {
         Ok(mut data) => {
             if data.is_empty() {
-                data.push(Card::cleared(p, time::now()))
+                data.push(Card::cleared(owner, time::now()))
             }
             update(cards, data, true)
         }
         Err(note) => {
-            for card in cards.iter_mut().filter(|c| c.provider == p) {
+            for card in cards.iter_mut().filter(|c| c.owner() == owner) {
                 card.note.clone_from(&note)
             }
         }
     }
-    cards.sort_by_key(|c| c.provider);
+    cards.sort_by_key(Card::owner);
 }
 /// Asks all of them at the same time.
 pub fn refresh(cards: &mut Vec<Card>, cwd: &Path) {
-    let answers = std::thread::scope(|scope| {
-        let asked = ASKED.map(|p| (p, scope.spawn(move || ask(p, cwd))));
-        asked.map(|(p, answer)| {
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let all = owners().into_iter();
+        let asked: Vec<_> = all
+            .map(|(owner, _)| (owner, scope.spawn(move || ask_of(owner, cwd))))
+            .collect();
+        let told = asked.into_iter().map(|(owner, answer)| {
             let answer = answer.join();
-            (p, answer.unwrap_or_else(|_| Err("Kota okunamadı.".into())))
-        })
+            (
+                owner,
+                answer.unwrap_or_else(|_| Err("Kota okunamadı.".into())),
+            )
+        });
+        told.collect()
     });
-    for (p, answer) in answers {
+    for (owner, answer) in answers {
         let told = answer.is_ok();
-        take(cards, p, answer);
+        take_of(cards, owner, answer);
         if told {
-            kept::keep(p, cards)
+            kept::keep(owner, cards)
         }
     }
 }
@@ -796,21 +869,21 @@ impl Dashboard {
         }
     }
     pub fn merge(&mut self, cards: &[Card]) {
-        for provider in cards
+        for owner in cards
             .iter()
-            .map(|c| c.provider)
+            .map(Card::owner)
             .collect::<std::collections::BTreeSet<_>>()
         {
             let incoming = cards
                 .iter()
-                .filter(|c| c.provider == provider && (c.complete || !c.windows.is_empty()))
+                .filter(|c| c.owner() == owner && (c.complete || !c.windows.is_empty()))
                 .cloned()
                 .collect::<Vec<_>>();
             if !incoming.is_empty() {
                 merge_group(&mut self.cards, incoming);
             }
         }
-        self.cards.sort_by_key(|c| c.provider)
+        self.cards.sort_by_key(Card::owner)
     }
     pub fn encode(&self) -> String {
         let cards = self
@@ -935,9 +1008,9 @@ fn merge_group(cards: &mut Vec<Card>, incoming: Vec<Card>) {
     let Some(new) = incoming.iter().max_by_key(|c| c.at) else {
         return;
     };
-    let (at, p, owner) = (new.at, new.provider, new.account);
+    let (at, p, owner) = (new.at, new.owner(), new.account);
     // An answer from a time when the clock was wrong is not newer.
-    let newer = |c: &Card| c.provider == p && c.at > at && !c.ahead();
+    let newer = |c: &Card| c.owner() == p && c.at > at && !c.ahead();
     if cards.iter().any(newer) {
         return;
     }
@@ -945,21 +1018,24 @@ fn merge_group(cards: &mut Vec<Card>, incoming: Vec<Card>) {
     let plan_changed = !new.plan.is_empty()
         && cards
             .iter()
-            .any(|c| c.provider == p && !c.plan.is_empty() && new.plan != c.plan);
+            .any(|c| c.owner() == p && !c.plan.is_empty() && new.plan != c.plan);
     // A live snapshot with no verified identity must not inherit another profile.
     cards.retain(|c| {
-        c.provider != p || (!full && !plan_changed && owner.is_some() && c.account == owner)
+        c.owner() != p || (!full && !plan_changed && owner.is_some() && c.account == owner)
     });
     for mut c in incoming
         .into_iter()
-        .filter(|c| c.provider == p && c.account == owner)
+        .filter(|c| c.owner() == p && c.account == owner)
         .take(32)
     {
         if let Some(i) = cards
             .iter()
-            .position(|old| old.provider == p && old.group == c.group)
+            .position(|old| old.owner() == p && old.group == c.group)
         {
             let old = cards.remove(i);
+            if c.who.is_empty() {
+                c.who = old.who.clone()
+            }
             if c.plan.is_empty() {
                 c.plan = old.plan.clone()
             }
@@ -994,7 +1070,7 @@ fn merge_group(cards: &mut Vec<Card>, incoming: Vec<Card>) {
                 }
             }
         }
-        if cards.iter().filter(|card| card.provider == p).count() < 32 {
+        if cards.iter().filter(|card| card.owner() == p).count() < 32 {
             cards.push(c)
         }
     }
@@ -1174,7 +1250,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         update(&mut rows, vec![], true);
         assert!(rows.is_empty());
-        let empty = Card::cleared(Provider::Claude, 31);
+        let empty = Card::cleared((Provider::Claude, Account::USUAL), 31);
         assert!(
             combined(Provider::Claude, None, &[&base, &[empty]])[0]
                 .windows
@@ -1189,7 +1265,7 @@ mod tests {
             now + 9 * 86_400
         );
         let wrong = Quota::codex(&json::parse(line.as_bytes()).unwrap(), now + 86_400);
-        let mut fresh = Card::cleared(Provider::Codex, now);
+        let mut fresh = Card::cleared((Provider::Codex, Account::USUAL), now);
         let week = Window::used(10080, 20., Some(now + 99)).unwrap();
         fresh.windows.push(week.clone());
         let known = |cards: &[Card]| combined(Provider::Codex, wrong.as_ref(), &[cards]);
@@ -1220,6 +1296,42 @@ mod tests {
         update(&mut fresh, vec![weekly], false);
         assert_eq!(fresh[0].windows.len(), 1);
         assert_eq!(fresh[0].plan, "previous");
+    }
+    #[test]
+    fn two_accounts_of_an_assistant_keep_their_quotas_apart() {
+        let work = Account::parse("00000000000000aa").unwrap();
+        let card = |whose, used, at| {
+            let mut c = Card::cleared((Provider::Claude, whose), at);
+            c.windows.push(Window::used(300, used, None).unwrap());
+            c.who = if whose == work { "İş" } else { "Varsayılan" }.into();
+            c
+        };
+        let mut cards = vec![card(Account::USUAL, 100., 10), card(work, 5., 10)];
+        take_of(
+            &mut cards,
+            (Provider::Claude, work),
+            Ok(vec![card(work, 7., 20)]),
+        );
+        let left = |cards: &[Card], whose| {
+            let mut all = cards.iter().filter(|c| c.whose == whose);
+            all.next().and_then(|c| c.windows[0].remaining)
+        };
+        let both = |cards: &[Card]| (left(cards, Account::USUAL), left(cards, work));
+        assert_eq!((cards.len(), both(&cards)), (2, (Some(0.), Some(93.))));
+        take_of(&mut cards, (Provider::Claude, work), Err("Kapalı".into()));
+        assert_eq!(cards.iter().filter(|c| c.note.is_empty()).count(), 1);
+        let mut all = Dashboard {
+            cards,
+            ..Default::default()
+        };
+        all.merge(&[card(Account::USUAL, 50., 30)]);
+        let sent = Dashboard::decode(all.encode().as_bytes()).unwrap().cards;
+        assert_eq!((sent.len(), both(&sent)), (2, (Some(50.), Some(93.))));
+        assert_eq!(sent[1].title(), "Claude Code · İş");
+        // Whoever has one account sees no name, and nothing new goes over the wire.
+        let alone = Card::cleared((Provider::Claude, Account::USUAL), 1);
+        assert_eq!(alone.title(), "Claude Code");
+        assert!(!alone.encode().contains("whose"));
     }
     #[test]
     fn durations_are_not_inferred_from_order_or_session() {

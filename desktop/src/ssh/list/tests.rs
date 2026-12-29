@@ -169,7 +169,7 @@ fn an_answer_from_before_the_first_look_is_no_news() {
     let mut rows = told(&[("not", "n1", 1)]);
     rows["rows"][0]["answered"] = (time::now() - 1).into();
     a.far_tells(host(), Some(rows));
-    assert!(a.ssh_others().iter().all(|(_, far)| !far.news));
+    assert!(a.ssh_others().iter().all(|(_, far)| !far.there.news));
 }
 #[test]
 fn an_older_host_keeps_its_own_order() {
@@ -219,9 +219,9 @@ fn matching_session_ids_on_different_providers_keep_separate_rows_and_tabs() {
         let chats = a.ssh_chats();
         assert_eq!(chats.len(), 2);
         assert_eq!(chats[0].conn, Connection::Claude);
-        assert!(chats[0].current && chats[0].runs);
+        assert!(chats[0].current && chats[0].there.runs);
         assert_eq!(chats[1].conn, Connection::Codex);
-        assert!(!chats[1].runs && chats[1].tab.is_none());
+        assert!(!chats[1].there.runs && chats[1].tab.is_none());
     };
     check(&a);
     // Codex is still in the host's history when only Claude is listed locally.
@@ -332,7 +332,8 @@ fn a_chat_there_gets_a_folder_and_a_label_and_stands_beside_another() {
     assert_eq!(a.notes.tint(&key.unwrap()), 1);
     let seen = Window::new().texts(&a);
     let at = |words: &str| seen.iter().position(|t| t == words).expect(words);
-    assert_eq!(at("Sohbet p2"), at("Acil") + 1);
+    // Between them stands how many chats the folder has.
+    assert_eq!(at("Sohbet p2"), at("Acil") + 2);
 
     a.tab().add_doc(Doc::new(true, "İlk sohbet".into()));
     let first = a.current().id;
@@ -530,7 +531,7 @@ fn cached_order_follows_changed_pins_notes_and_folded_archive() {
     assert!(a.notes.follow(file, turn));
     let seen = lines(&a);
     let at = seen.iter().position(|s| s == "İncele").unwrap();
-    assert_eq!(seen[at + 1], "Bugünkü görev");
+    assert_eq!(seen[at + 2], "Bugünkü görev");
     a.notes.put_away(&key("k1"), Some(time::now()));
     assert!(!lines(&a).iter().any(|s| s == "Bugünkü görev"));
     a.shelf = true;
@@ -841,12 +842,14 @@ fn a_first_answer_after_a_handoff_is_one_row() {
 #[test]
 fn a_pin_follows_the_chat_to_the_next_assistant() {
     let (mut a, source) = handed_off_and_running();
-    let below_pins = |a: &App| {
+    let below = |a: &App, name: &str| {
         let seen = lines(a);
-        let at = seen.iter().position(|s| s == "Sabitlenenler")?;
+        let at = seen.iter().position(|s| s == name)?;
         Some(seen[at + 1].clone())
     };
-    assert_eq!(below_pins(&a).as_deref(), Some("Continued"));
+    // While it runs it stands above the pins, like in the list of this computer.
+    assert_eq!(below(&a, "Etkin").as_deref(), Some("Continued"));
+    assert_eq!(below(&a, "Sabitlenenler"), None);
     // The same once the new session has its name and the link is in the notes.
     let t = a.tab();
     t.busy = false;
@@ -854,10 +857,16 @@ fn a_pin_follows_the_chat_to_the_next_assistant() {
     let _ = a.settle_names();
     let key = a.chat_key(a.current()).unwrap();
     a.tab().continuation = None;
-    assert_eq!(below_pins(&a).as_deref(), Some("Continued"));
+    let mut rows = told(&[("proje", "fresh", NOW), ("proje", "source", 2 * NOW)]);
+    rows["rows"][0]["provider"] = json!("codex");
+    a.far_tells(host(), Some(rows));
+    // The open chat keeps its place. It goes back to the pins once another one is opened.
+    assert_eq!(below(&a, "Etkin").as_deref(), Some("Continued"));
+    let _ = a.ssh_new(Connection::Claude);
+    assert_eq!(below(&a, "Sabitlenenler").as_deref(), Some("Continued"));
     assert_eq!(a.pinned_as(None, Some(&key)), Some(source.clone()));
     let _ = a.update(crate::sidebar::act::Act::Pin(source).into());
-    assert_eq!(below_pins(&a), None);
+    assert_eq!(below(&a, "Sabitlenenler"), None);
 }
 
 /// A chat with Claude goes on with Codex, whose command goes out first. The request of that.

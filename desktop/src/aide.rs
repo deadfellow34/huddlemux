@@ -14,10 +14,11 @@ use huddlemux_core::{
     agents::{Agent, Status},
     archive::{
         aide::{self, Look},
-        story::Entry,
+        story::{Entry, Part},
     },
     chat::Chat,
     model::Provider,
+    subscription::codex_crew,
 };
 use iced::{
     Subscription, Task,
@@ -25,14 +26,15 @@ use iced::{
     widget::{operation, scrollable::AbsoluteOffset},
 };
 use std::{
+    borrow::Cow,
     hash::{Hash, Hasher},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 mod roster;
-pub use roster::Filter;
 use roster::RosterView;
+pub(crate) use roster::chips;
 
 /// How often the length of the log is asked for, and how often one that is not there yet.
 const PULSE: Duration = Duration::from_millis(500);
@@ -68,7 +70,12 @@ pub enum Act {
     Roster,
     Pin,
     Search(String),
-    Filter(Filter),
+    /// Only those whose row says this word, or all of them again.
+    Filter(&'static str),
+    /// Shows the ones of a turn that are done, or puts them into one line again.
+    Done(u64),
+    /// Shows those of an assistant that the chat has left, or puts them away.
+    Former(huddlemux_core::connection::Connection),
     Branch(u64),
     Compare(u64),
     /// The row is already visible. Keep the list still under the pointer.
@@ -93,6 +100,13 @@ pub enum Act {
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
         Self::Aide(act)
+    }
+}
+/// Takes it out, or puts it in.
+fn flip<T: PartialEq>(all: &mut Vec<T>, one: T) {
+    match all.iter().position(|known| *known == one) {
+        Some(at) => drop(all.remove(at)),
+        None => all.push(one),
     }
 }
 /// What a look at the log has found.
@@ -133,6 +147,10 @@ pub(crate) struct Sheet {
     /// The child transcript did not include a readable assignment.
     pub sealed: bool,
     pub remote_task: Option<String>,
+    /// The task as the sub-agent told it itself with its first words.
+    pub own_task: Option<String>,
+    /// It has said something already.
+    spoke: bool,
     pub task_open: bool,
     /// The end is in view and stays there.
     pub follow: bool,
@@ -155,6 +173,10 @@ pub(crate) struct Aides {
     pub open: Option<Box<Sheet>>,
     pub pinned: bool,
     pub roster: RosterView,
+    /// The turns whose sub-agents that are done stand in the list.
+    pub done: Vec<u64>,
+    /// The assistants before this one whose sub-agents are in view.
+    pub former: Vec<huddlemux_core::connection::Connection>,
     pub compare: Option<u64>,
     endings: Vec<Ending>,
     /// The name that a new chat got in this turn. The chat itself has it at the end.
@@ -182,6 +204,8 @@ impl Sheet {
             cut: false,
             sealed: false,
             remote_task: None,
+            own_task: None,
+            spoke: false,
             task_open: false,
             follow: true,
             offset: 0.,
@@ -230,19 +254,40 @@ impl Sheet {
             return;
         };
         if *anew {
-            self.docs.clear()
+            self.anew()
         }
         (self.source, self.cut, self.sealed) = (Source::Log, *cut, *sealed);
         for entry in entries {
             if entry.user {
                 self.over();
                 self.docs.extend(past::message(entry.clone()))
-            } else {
-                self.answer(chat, entry.at)
-                    .told(&entry.part, moment(entry.at))
+            } else if let Some(part) = self.without_task(&entry.part) {
+                self.answer(chat, entry.at).told(&part, moment(entry.at))
             }
         }
         self.settle()
+    }
+    /// Forgets the story, before it is told once more.
+    pub(crate) fn anew(&mut self) {
+        self.docs.clear();
+        (self.own_task, self.spoke) = (None, false)
+    }
+    /// Takes the task out of the first words of one whose task nobody can read. What is left
+    /// belongs to the story.
+    fn without_task<'a>(&mut self, part: &'a Part) -> Option<Cow<'a, Part>> {
+        let (Part::Text(words) | Part::Remark(words)) = part else {
+            return Some(Cow::Borrowed(part));
+        };
+        let first = !std::mem::replace(&mut self.spoke, true);
+        let Some((task, rest)) = codex_crew::task(words).filter(|_| first && self.sealed) else {
+            return Some(Cow::Borrowed(part));
+        };
+        self.own_task = Some(task.to_owned());
+        let rest = (!rest.is_empty()).then(|| rest.to_owned())?;
+        Some(Cow::Owned(match part {
+            Part::Text(_) => Part::Text(rest),
+            _ => Part::Remark(rest),
+        }))
     }
     /// The answer that is being written.
     fn answer(&mut self, chat: &Chat, at: Option<i64>) -> &mut Doc {
@@ -401,7 +446,9 @@ impl Tab {
             None => self.worker.is_some() && !row.id().is_empty(),
         };
         let ours = ours && !self.shows_crew(turn);
-        ours && self.chat.connection.subscription() && row.status.live()
+        // One of a workflow ends with the whole of it.
+        let alone = row.flow().is_empty();
+        ours && alone && self.chat.connection.subscription() && row.status.live()
     }
     /// The other computer does not say what it calls its sub-agents.
     fn name_of(&self, row: &Agent) -> String {
@@ -525,6 +572,8 @@ impl App {
                 self.tab().aides.roster = roster;
                 return operation::snap_to(ROSTER, operation::RelativeOffset { x: 0., y: 0. });
             }
+            Act::Done(turn) => flip(&mut self.tab().aides.done, turn),
+            Act::Former(conn) => flip(&mut self.tab().aides.former, conn),
             Act::Roster => {
                 self.on_sheet(|sheet| sheet.choosing = !sheet.choosing);
                 if self
@@ -613,7 +662,9 @@ impl App {
         else {
             return Task::none();
         };
-        let rows = self.current().aides.roster.tree(&turn.agents);
+        let aides = &self.current().aides;
+        let open = aides.done.contains(&turn.id);
+        let (rows, _) = aides.roster.list(&turn.agents, i, open);
         let index = rows.iter().position(|&(index, _)| index == i).unwrap_or(0);
         let at = operation::RelativeOffset {
             x: 0.,
@@ -665,7 +716,7 @@ impl App {
             return Task::none();
         }
         let (tab, id, number) = (t.id, t.name_of(&sheet.row), sheet.row.number);
-        let title = sheet.row.title.clone();
+        let title = sheet.row.name().into_owned();
         if let Some(worker) = &t.worker {
             worker.end(id.clone())
         }

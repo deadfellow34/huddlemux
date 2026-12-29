@@ -114,6 +114,22 @@ fn the_program_that_ortak_uses_is_run_when_its_place_needs_no_quotes() {
     assert_eq!(at(r"C:\Users\Ali Can\claude.exe"), LINE);
 }
 #[test]
+fn a_line_is_written_for_the_shell_that_reads_it() {
+    let line = || r"C:\bin\claude.exe auth login".to_owned();
+    assert_eq!(readable(line(), None), line());
+    assert_eq!(readable(line(), Some("pwsh")), line());
+    assert_eq!(
+        readable(line(), Some("bash")),
+        "C:/bin/claude.exe auth login"
+    );
+    // The folder of the project is the last place where cmd may look.
+    let safe = readable("claude auth login".into(), Some("cmd"));
+    assert_eq!(
+        safe,
+        "set NoDefaultCurrentDirectoryInExePath=1&claude auth login"
+    );
+}
+#[test]
 fn a_folder_is_named_the_way_a_shell_takes_it() {
     for (dir, shown) in [
         (r"\\?\C:\iş\ortak", r"C:\iş\ortak"),
@@ -164,11 +180,7 @@ fn a_terminal_of_another_computer_goes_there_with_openssh() {
     let place = a.ssh_link().unwrap().place();
     for (run, line) in [
         (None, None),
-        (Some(Run::Typed("btop; ls".into())), Some("btop; ls")),
-        (
-            Some(Run::Ours(resume.clone(), Provider::Claude)),
-            Some(&*resume),
-        ),
+        (Some(Run(resume.clone(), Provider::Claude)), Some(&*resume)),
     ] {
         let Seat::There(bin, args) = a.terminal_seat(run).unwrap() else {
             panic!("it opens here")
@@ -185,34 +197,6 @@ fn a_terminal_of_another_computer_goes_there_with_openssh() {
         assert_eq!(tab[4..], args.iter().map(OsStr::new).collect::<Vec<_>>());
         assert!(all[1].console && all[1].bin == bin);
     }
-}
-#[test]
-fn a_typed_line_is_read_by_the_shell_of_the_console() {
-    let system = Path::new("/sistem");
-    let dir = Path::new("/iş");
-    let line = r#"echo "a b"; btop"#;
-    let alias = || Some(PathBuf::from("/takma/wt.exe"));
-    let of = |id| typed_ways(alias(), system, dir, line, (id, Path::new("/k")));
-    for id in ["pwsh", "powershell", "bash", "wsl"] {
-        let all = of(id);
-        assert_eq!(all.len(), 2, "no other shell reads it");
-        let whole = |way: &Way| {
-            words(way)
-                .iter()
-                .any(|w| w.to_string_lossy().contains(['"', ';']))
-        };
-        assert!(!whole(&all[0]) && !whole(&all[1]), "{id}: {all:?}");
-    }
-    let cmd = of("cmd");
-    let run = r#"set NoDefaultCurrentDirectoryInExePath=1&echo "a b""#;
-    assert_eq!(
-        *words(&cmd[0]).last().unwrap(),
-        format!(r"{run}\; btop").as_str()
-    );
-    assert_eq!(
-        *words(&cmd[1]).last().unwrap(),
-        format!("{run}; btop").as_str()
-    );
 }
 #[test]
 fn a_chat_goes_on_in_a_terminal_when_nothing_answers_it_here() {

@@ -21,7 +21,7 @@ use crate::{
     indicators::Context,
     marks::Marks,
     model::{clean, safe},
-    stream::{Event, Settings, Sink},
+    stream::{Answer, Ask, Event, Settings, Sink},
     system, time,
 };
 use std::{
@@ -35,7 +35,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod permits;
 mod phone;
+pub(super) use phone::Shot;
 
 const STALE: &str = "Sohbet bu sırada değişti. Son mesajlara bakıp yeniden dene.";
 const GONE: &str = "Sohbet bulunamadı. Listeyi yenile.";
@@ -48,14 +50,20 @@ pub(super) struct Board {
     /// Chats over an API key are neither shown nor counted.
     keyless: bool,
     write: bool,
+    /// The pages may answer what an assistant asks.
+    approve: bool,
+    /// What they answered, for the terminal of the share.
+    pub told: Arc<Mutex<Vec<String>>>,
     index: Mutex<Index>,
     /// The models, read when a page asks for them first.
     catalog: Mutex<Option<Arc<Catalog>>>,
     books: Books,
     /// When the assistants were asked last what is left of their quotas.
-    asked: Mutex<HashMap<crate::model::Provider, Instant>>,
+    asked: Mutex<HashMap<crate::allowance::Owner, Instant>>,
     transport: Transport,
     state: Mutex<State>,
+    /// Whose picture is read and sent now.
+    pub turns: super::shots::Turns,
     pub stop: Arc<AtomicBool>,
 }
 #[derive(Default)]
@@ -68,6 +76,8 @@ struct State {
 }
 struct Slot {
     chat: Chat,
+    /// Its name in the list. Empty for one that began here.
+    title: String,
     revision: u64,
     worker: Option<(mpsc::SyncSender<Job>, thread::JoinHandle<()>)>,
     turn: Option<Arc<Turn>>,
@@ -78,6 +88,7 @@ impl Slot {
     fn new(chat: Chat) -> Self {
         Self {
             chat,
+            title: String::new(),
             revision: 0,
             worker: None,
             turn: None,
@@ -119,6 +130,7 @@ struct Job {
     /// The model and the effort, if others were picked.
     picked: Option<(Option<String>, Option<String>)>,
     capacity: Option<u64>,
+    window: Option<u64>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -137,6 +149,10 @@ struct Turn {
     at: i64,
     since: Instant,
     question: Option<String>,
+    /// The name of the chat, for whoever is asked.
+    title: String,
+    /// A page has begun it and may answer what its assistant asks.
+    asks: bool,
 }
 #[derive(Default)]
 struct Progress {
@@ -156,6 +172,9 @@ struct Progress {
     /// The answer is there, and something that it left running still works.
     beside: bool,
     denied: bool,
+    failed: bool,
+    /// What waits for an answer from a page, the oldest first.
+    permits: Vec<permits::Waiting>,
 }
 impl Turn {
     fn running(&self) -> bool {
@@ -243,12 +262,15 @@ impl Board {
             },
             keyless: false,
             write,
+            approve: false,
+            told: Arc::default(),
             index: Mutex::new(Index::new()?),
             catalog: Mutex::default(),
             books: Books::default(),
             asked: Mutex::default(),
             transport,
             state: Mutex::default(),
+            turns: Default::default(),
             stop: Arc::default(),
         })
     }
@@ -262,6 +284,12 @@ impl Board {
     pub fn with_silent(mut self) -> Self {
         self.scope.silent = true;
         self
+    }
+    /// A chat that a test has made.
+    #[cfg(test)]
+    pub fn holds(&self, key: u64, chat: Chat) {
+        let mut state = self.state.lock().unwrap();
+        state.slots.insert(key, Slot::new(chat));
     }
     pub fn close(&self) {
         self.stop.store(true, Ordering::Release);
@@ -291,6 +319,8 @@ impl Board {
     }
     pub(super) fn fill(&self, index: &Index, q: &str, reply: &mut Reply) -> Result<(), String> {
         let report = index.snapshot(&self.scope, 0, time::now());
+        // A search in the messages finds chats that are older than all in the list.
+        let same = |s: &Listed<'_>| !q.is_empty() && s.log.id == q;
         let q = fold(q);
         let marks = Marks::read();
         self.state.lock().map_err(|_| GONE)?.settle();
@@ -305,7 +335,8 @@ impl Board {
             let project = clean(&chat.cwd.to_string_lossy());
             let connection = chat.connection.label().to_owned();
             let title = label(&report, s, &chat);
-            if !q.is_empty() && !fold(&format!("{title} {project} {connection}")).contains(&q) {
+            let fits = || fold(&format!("{title} {project} {connection}")).contains(&q);
+            if !q.is_empty() && !same(s) && !fits() {
                 continue;
             }
             let mark = marks.at(chat.connection, chat.id.as_deref(), s.last);
@@ -323,7 +354,7 @@ impl Board {
             let key = state.key(id);
             reply.sessions.push(Session {
                 key,
-                title,
+                title: title.clone(),
                 connection,
                 project,
                 model: chat.model.clone().unwrap_or_default(),
@@ -334,9 +365,8 @@ impl Board {
                 away: mark.away > 0,
                 silent,
             });
-            state
-                .slots
-                .entry(key)
+            let slot = state.slots.entry(key);
+            let slot = slot
                 .and_modify(|slot| {
                     // The list does not know the effort that was picked.
                     let effort = slot.chat.effort.take();
@@ -344,6 +374,7 @@ impl Board {
                     slot.chat.effort = effort
                 })
                 .or_insert_with(|| Slot::new(chat));
+            slot.title = title
         }
         Ok(())
     }
@@ -364,6 +395,7 @@ impl Board {
             log_of(&chat).filter(|_| chat.remote.is_none())
         };
         let file = chat.source.clone().or_else(begun)?;
+        let file = crate::storage::ready(&file).ok()?;
         let meta = std::fs::metadata(&file).ok()?;
         let mtime = meta
             .modified()
@@ -385,7 +417,7 @@ impl Board {
             && chat
                 .source
                 .as_ref()
-                .is_none_or(|path| path.is_file() && !path.is_symlink())
+                .is_none_or(|path| crate::storage::there(path) && !path.is_symlink())
     }
     fn read(&self, key: u64, before: &str, reply: &mut Reply) -> Result<(), String> {
         let Some(page) = self.page(key, before, reply)? else {
@@ -410,8 +442,7 @@ impl Board {
         Ok(())
     }
     /// The same with what was done between the messages. `take` gets the entries from the
-    /// last one back until it has enough. What is in the steps goes only over the SSH bridge:
-    /// a device with a code gets their names.
+    /// last one back until it has enough.
     pub(super) fn story(
         &self,
         key: u64,
@@ -466,6 +497,8 @@ impl Board {
             .into();
             return Ok(None);
         };
+        // From the archive of old chats, if it is there.
+        let file = crate::storage::ready(&file).map_err(|_| GONE)?;
         let (end, skip) = if before.is_empty() {
             (file.metadata().map_err(|_| GONE)?.len(), 0usize)
         } else {
@@ -488,6 +521,8 @@ impl Board {
         rev: u64,
         task: Task,
         picked: Option<(Option<String>, Option<String>)>,
+        // Another client than the page of this program cannot show a request.
+        page: bool,
         reply: &mut Reply,
     ) -> Result<(), String> {
         if !self.write {
@@ -505,13 +540,6 @@ impl Board {
         }
         let catalog = self.catalog()?;
         let mut state = self.state.lock().map_err(|_| GONE)?;
-        let turn = Arc::new(Turn {
-            cancel: AtomicBool::new(false),
-            output: Mutex::default(),
-            at: time::now(),
-            since: Instant::now(),
-            question,
-        });
         if state.slots.values().filter(|s| s.works()).count() >= 6 {
             return Err("Aynı anda altı sohbet çalışabilir. Biri bitince yeniden dene.".into());
         }
@@ -529,12 +557,32 @@ impl Board {
         if let Some((model, effort)) = picked.clone() {
             slot.chat.select(model, effort)?
         }
+        let first = || question.as_deref().and_then(|text| text.lines().next());
+        let title = match slot.title.as_str() {
+            "" => clean(first().unwrap_or_default())
+                .chars()
+                .take(80)
+                .collect(),
+            title => title.to_owned(),
+        };
+        let turn = Arc::new(Turn {
+            cancel: AtomicBool::new(false),
+            output: Mutex::default(),
+            at: time::now(),
+            since: Instant::now(),
+            question,
+            title,
+            asks: self.approve && page,
+        });
+        let window = crate::context_size::kept_for(&catalog, &slot.chat);
+        slot.chat.requested_window = window;
         let capacity = catalog.current(&slot.chat).window;
         let job = Job {
             turn: turn.clone(),
             task,
             picked,
             capacity,
+            window,
         };
         // Reopen for explicit replay on the same worker, after releasing the previous guard.
         let spawn = if let Some((sender, _)) = &slot.worker {
@@ -589,8 +637,8 @@ impl Board {
         match request {
             Request::List(q) => self.list(&q, &mut reply)?,
             Request::Read(k, b) => self.read(k, &b, &mut reply)?,
-            Request::Send(k, r, s) => self.launch(k, r, Task::Send(s), None, &mut reply)?,
-            Request::Load(k, r) => self.launch(k, r, Task::Load, None, &mut reply)?,
+            Request::Send(k, r, s) => self.launch(k, r, Task::Send(s), None, false, &mut reply)?,
+            Request::Load(k, r) => self.launch(k, r, Task::Load, None, false, &mut reply)?,
             Request::Cancel(k, r) | Request::Poll(k, r, _) => {
                 let state = self.state.lock().map_err(|_| GONE)?;
                 let slot = state
@@ -613,6 +661,8 @@ impl Board {
 }
 struct RemoteSink<'a> {
     turn: &'a Turn,
+    /// The folder of the chat.
+    dir: PathBuf,
     stop: &'a AtomicBool,
     hud: Hud,
 }
@@ -676,15 +726,33 @@ impl Sink for RemoteSink<'_> {
             Event::Limits(cards) => p.metrics.limits = Some(cards),
             Event::Options(settings, _) => p.settings = Some(*settings),
             Event::Session(id) => p.session = Some(id),
-            Event::Plan(rows) => p.steps.plan(&rows),
+            Event::Plan(rows) => p.steps.plan(&phone::plan(&rows)),
             Event::Remark(text) => p.steps.remark(&text),
-            Event::Tool(tool) => p.steps.step(&tool),
+            Event::Tool(tool) => p.steps.step(&phone::shown(&tool)),
             _ => {}
         }
     }
-    fn approve(&mut self, _: &str, _: &str) -> bool {
-        self.turn.output.lock().expect("output").denied = true;
-        false
+    fn questions(&self) -> bool {
+        self.turn.asks
+    }
+    fn room(&self) -> usize {
+        self.space()
+    }
+    /// Its end is told by `decision`.
+    fn patience(&self) -> Option<Duration> {
+        None
+    }
+    fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
+        self.asks(key, ask)
+    }
+    fn decision(&mut self) -> Option<(u64, Answer)> {
+        self.answered()
+    }
+    fn withdraw(&mut self, key: u64) {
+        self.taken_back(key)
+    }
+    fn ask(&mut self, ask: &Ask, alive: &mut dyn FnMut() -> bool) -> Answer {
+        self.asks_and_waits(ask, alive)
     }
 }
 /// What the assistant of a chat keeps from one message to the next.
@@ -782,12 +850,15 @@ fn worker(
         hud.capacity = hud.capacity.or(job.capacity);
         let mut sink = RemoteSink {
             turn: &job.turn,
+            dir: chat.cwd.clone(),
             stop: &stop,
             hud,
         };
         sink.agents();
         let res = restored.and_then(|restored| {
             chat = restored;
+            chat.requested_window = job.window;
+            chat.persona = Some(crate::persona::unwatched().into());
             if sink.cancelled() {
                 return Err(EXPIRED.into());
             }
@@ -808,7 +879,7 @@ fn worker(
         sink.refresh();
         let hud = &sink.hud;
         if !hud.limits.is_empty() {
-            crate::allowance::kept::keep(hud.connection.provider(), &hud.limits)
+            crate::allowance::kept::keep(hud.owner(), &hud.limits)
         }
         let mut p = job.turn.output.lock().expect("output");
         if let Some(acp) = &engine.local {
@@ -817,7 +888,9 @@ fn worker(
         let mut now = chat.clone();
         now.restrain();
         p.chat = Some(now);
+        p.permits.clear();
         if let Err(e) = res {
+            p.failed = true;
             p.notice = clean(&e).chars().take(480).collect()
         }
         if sink.cancelled() && !p.notice.contains("MiB") {

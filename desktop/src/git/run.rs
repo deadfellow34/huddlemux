@@ -1,8 +1,14 @@
 //! What takes a while: Git works on a thread of its own and tells how far it
 //! has come. Hooks of the project can keep it busy for minutes.
-use super::{Call, Pane, Side, card::Plan, solve::Solve, throw::Bin};
+use super::{
+    Call, Pane, Side,
+    card::Plan,
+    solve::Solve,
+    there::{There, is_far},
+    throw::Bin,
+};
 use crate::{
-    app::{App, Msg, Page, blocking},
+    app::{App, Msg, Page},
     toast::Toast,
     touched::Records,
 };
@@ -12,7 +18,6 @@ use huddlemux_core::{
         branch::Switch,
         write::{
             Aside, Commit, Connect, Done, Failure, Fetch, Finish, GiveUp, Part, Phase, Pull, Step,
-            pull_request_page,
         },
     },
     time,
@@ -136,9 +141,11 @@ pub enum Errand {
     Restore(Bin, Records),
     /// So does what lies aside.
     Return(Box<Aside>),
+    /// Whatever it is, another computer does it.
+    There(There),
 }
 impl Errand {
-    fn what(&self) -> What {
+    pub(super) fn what(&self) -> What {
         match self {
             Self::Commit { .. } => What::Commit,
             Self::Plan(plan) => plan.what(),
@@ -151,6 +158,7 @@ impl Errand {
             Self::Quit(_) => What::Quit,
             Self::Restore(..) => What::Restore,
             Self::Return(_) => What::Return,
+            Self::There(there) => there.what,
         }
     }
     fn run(
@@ -193,6 +201,7 @@ impl Errand {
             Self::Quit(quit) => quit.run(report, cancel),
             Self::Restore(bin, records) => bin.bring_back(&records),
             Self::Return(aside) => aside.run(report, cancel),
+            Self::There(there) => there.run(report, cancel),
         }
     }
 }
@@ -370,30 +379,31 @@ impl App {
         let moves = |r: &super::Repo| {
             r.run.is_some() || r.desk.busy() || r.last.as_ref().is_some_and(Last::fades)
         };
-        self.git_shown() && self.repo().is_some_and(moves)
+        self.page == Page::Git && self.shown_repo().is_some_and(moves)
     }
     /// What Git would leave half done if Ortak ended now.
     pub(crate) fn git_work(&self) -> impl Iterator<Item = &'static str> {
-        let runs = self.repos.values().filter_map(|r| r.run.as_ref());
+        let far = self.tabs.iter().map(|t| &t.far);
+        let runs = self.repos.values().chain(far);
+        let runs = runs.filter_map(|r| r.run.as_ref());
         let work = runs.map(|run| run.what).filter(|w| *w != What::Fetch);
         work.map(What::begins)
     }
     pub(super) fn running(&mut self, dir: &Path, n: u64) -> Option<&mut Run> {
-        let repo = self.repos.get_mut(dir).filter(|r| r.runs == n)?;
+        let repo = self.at(dir).filter(|r| r.runs == n)?;
         repo.run.as_mut()
     }
     pub(super) fn set_off(&mut self, dir: PathBuf, errand: Errand, send: bool) -> Task<Msg> {
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if repo.run.is_some() {
+        let Some(repo) = self.at_hand(&dir).filter(|r| r.run.is_none()) else {
             return Task::none();
-        }
+        };
         repo.runs += 1;
         repo.last = None;
         if repo.side == Side::Output {
             repo.turn(Side::Nothing);
         }
         let lands = match &errand {
-            Errand::Plan(Plan::Land(land)) => Some((land.main.clone(), land.home.clone())),
+            Errand::Plan(plan) => plan.lands(),
             _ => None,
         };
         let to = match &errand {
@@ -416,9 +426,9 @@ impl App {
         }
     }
     pub(super) fn ended(&mut self, dir: &Path, n: u64, result: Result<Done, Failure>) -> Task<Msg> {
-        let seen = self.git_shown() && self.git_folder().as_deref() == Some(dir);
+        let seen = self.repo_in_view(dir);
         let wide = self.git_wide();
-        let Some(repo) = self.repos.get_mut(dir).filter(|r| r.runs == n) else {
+        let Some(repo) = self.at(dir).filter(|r| r.runs == n) else {
             return Task::none();
         };
         let Some(run) = repo.run.take() else {
@@ -482,22 +492,20 @@ impl App {
         // A commit says whether it was sent.
         let past = repo.pane == Pane::Past || matches!(repo.side, Side::Commit(_));
         // Also after a failure: a hook may have changed files.
-        let mut tasks = vec![self.look_at(dir.to_owned(), true)];
-        if fine && past {
+        let mut tasks = vec![self.look_anew(dir)];
+        if fine && past && !is_far(dir) {
             tasks.push(self.read_past(dir.to_owned(), 0))
         }
         if fine && run.send {
-            tasks.push(Plan::push(dir.to_owned()))
+            tasks.push(self.plan_push(dir.to_owned()))
         }
         if let Some(branch) = run.to.filter(|_| !fine) {
             tasks.push(Self::why_not(dir.to_owned(), branch))
         }
         if fine && run.what == What::Push {
-            let (at, dir) = (dir.to_owned(), dir.to_owned());
-            tasks.push(blocking(
-                move || pull_request_page(&dir),
-                move |page| Call::Page(at.clone(), page).into(),
-            ))
+            let at = dir.to_owned();
+            let told = move |page| Call::Page(at.clone(), page);
+            tasks.push(self.find_page(dir.to_owned(), told))
         }
         if let Some((main, home)) = run.lands.filter(|_| fine) {
             tasks.push(self.landed(dir, main, home))
@@ -509,6 +517,7 @@ impl App {
     }
     /// Asks everything that runs to end and gives what tells when it has.
     pub(crate) fn stop_git(&mut self) -> Vec<mpsc::Receiver<()>> {
+        self.forge.stop_eyes();
         let stop = |mut run: Run| {
             run.stop();
             run.over
@@ -517,13 +526,14 @@ impl App {
             r.hub.stop();
             [r.run.take().map(stop), r.desk.end()]
         };
-        let all = self.repos.values_mut().flat_map(both);
+        let far = self.tabs.iter_mut().map(|t| &mut t.far);
+        let all = self.repos.values_mut().chain(far).flat_map(both);
         all.flatten().collect()
     }
     /// What went wrong as a message for the assistant, which the user can
     /// still change.
     pub(super) fn hand_over(&mut self) -> Task<Msg> {
-        let words = self.repo().and_then(|repo| {
+        let words = self.shown_repo().and_then(|repo| {
             let last = repo.last.as_ref();
             let last = last.filter(|l| l.failed && l.what != What::Other);
             let state = || super::state::plea(repo.status.as_ref()?);

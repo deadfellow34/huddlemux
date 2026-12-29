@@ -52,7 +52,8 @@ impl App {
         .spacing(24)
         .align_y(Center);
         let rows = s.profiles.iter().map(|p| self.computer(p, c));
-        let list = column![head, error, sheet(rows, Padding::from(ROW), c)].spacing(16);
+        let list = sheet(rows, Padding::from(ROW), c);
+        let list = column![head, error, list, self.lasting_setting(c)].spacing(16);
         pane(list.padding(Padding::ZERO.bottom(24))).into()
     }
     fn computer<'a>(&'a self, p: &'a Profile, c: Ink) -> El<'a> {
@@ -115,7 +116,9 @@ impl App {
             last
         ];
         // Under the name, not under the sign.
-        let acts = container(acts.spacing(8)).padding(Padding::ZERO.left(30).bottom(4));
+        let kept = self.kept_rows(&p.id(), c);
+        let acts = column![acts.spacing(8), kept].spacing(12);
+        let acts = container(acts).padding(Padding::ZERO.left(30).bottom(4));
         column![line, acts].spacing(10).into()
     }
 }

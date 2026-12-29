@@ -36,12 +36,14 @@ fn dir(name: &str) -> PathBuf {
 fn entry(connection: Connection, id: &str, title: &str, project: &str, words: Words) -> Entry {
     Entry {
         connection,
+        account: Default::default(),
         id: Some(id.to_owned()).filter(|s| !s.is_empty()),
         dir: dir(project),
         space: None,
         model: None,
         effort: None,
         agent_limit: None,
+        context_size: None,
         title: title.into(),
         named: false,
         place: None,

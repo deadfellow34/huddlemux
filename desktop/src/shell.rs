@@ -18,7 +18,10 @@ mod tray;
 mod windows;
 mod wishes;
 
-use crate::app::{App, Msg};
+use crate::{
+    app::{App, Msg},
+    stand::Stand,
+};
 use iced::Task;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 pub use wishes::Outside;
@@ -73,6 +76,8 @@ pub enum Event {
     Open,
     New,
     Quit,
+    /// The setup of another version wants the window to end.
+    Leave,
     /// The user puts the window beside the clock.
     Away,
     /// Whether Windows gave this key.
@@ -168,20 +173,16 @@ impl App {
         }
     }
     fn bar(&self) -> Bar {
-        let of = |t: &crate::app::Tab| match () {
-            _ if t.wants().is_some() => Bar::Waits,
-            _ if t.unread => Bar::Failed,
-            // Not a task in the background: a server that is started for a test runs
-            // for the whole day.
-            _ if t.works() => Bar::Runs,
-            _ => Bar::Rests,
+        // A server that is started for a test runs for the whole day and does not count.
+        let of = |said: crate::waiting::Said| match said.row.stand {
+            Stand::Waits => Bar::Waits,
+            Stand::Failed => Bar::Failed,
+            Stand::Runs => Bar::Runs,
+            Stand::Ready => Bar::Rests,
         };
         let rank = |bar: &Bar| *bar as u8;
-        self.tabs
-            .iter()
-            .map(of)
-            .max_by_key(rank)
-            .unwrap_or_default()
+        let all = self.in_window().into_iter().map(of);
+        all.max_by_key(rank).unwrap_or_default()
     }
 }
 

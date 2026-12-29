@@ -17,7 +17,7 @@ use iced::{
 };
 
 pub(crate) use file::text;
-mod file;
+pub(crate) mod file;
 #[cfg(feature = "visual-test")]
 pub(crate) mod scenes;
 #[cfg(test)]
@@ -60,6 +60,19 @@ pub struct Left {
     text: String,
     listed: bool,
     first: (String, String),
+}
+impl Shelf {
+    /// The name of the prompt that is being changed.
+    pub(crate) fn written(&self) -> Option<&str> {
+        match &self.open {
+            Some(Window::Form(form)) => form.old.as_deref(),
+            _ => None,
+        }
+    }
+    /// How far this window has come (`Act::Read`).
+    pub(crate) fn turn(&self) -> u64 {
+        self.changes
+    }
 }
 impl Form {
     /// The words that nobody has seen but this form.
@@ -114,6 +127,7 @@ impl App {
     }
     fn change(&mut self, edit: Edit) -> Result<(), String> {
         self.saved.changes += 1;
+        self.extra.alike.note();
         match file::store(&edit)? {
             Some(kept) => self.saved.kept = kept,
             None => self.saved.kept.apply(&edit),
@@ -322,6 +336,11 @@ impl App {
             return Task::none();
         }
         let t = self.current();
+        // What is still read or drawn would be missing in it.
+        if t.opening.pending() {
+            let words = "Eklediğin dosya hazırlanıyor. Birazdan yeniden dene.";
+            return self.toast(Toast::new(words));
+        }
         let draft = Draft {
             text: t.draft.text(),
             pictures: pictures::paths(&t.pictures),

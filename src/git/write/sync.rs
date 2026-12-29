@@ -612,5 +612,28 @@ pub(super) fn cause(output: &str, push: bool) -> Option<&'static str> {
     found.map(|(_, text)| *text)
 }
 
+/// The same reasons for somebody who sits at another computer and not at this one.
+const AWAY: [(&str, &str); 4] = [
+    (SIGN_IN, SIGN_IN_THERE),
+    (super::connect::ASKS, SIGN_IN_THERE),
+    (
+        "Sunucunun SSH kimliği bu bilgisayarda onaylı değil. Terminalde sunucuya bir kez ssh ile bağlan, kimliğini kontrol edip onayla.",
+        "Uzak bilgisayar, depo sunucusunun SSH kimliğini tanımıyor. O bilgisayarın terminalinde sunucuya bir kez ssh ile bağlan, kimliğini kontrol edip onayla.",
+    ),
+    (
+        "Sunucu SSH anahtarını kabul etmedi. Terminalde ssh-add -l ile anahtarına bak, yoksa ssh-add ile ekle.",
+        "Depo sunucusu, uzak bilgisayarın SSH anahtarını kabul etmedi. O bilgisayarın terminalinde ssh-add -l ile anahtarına bak, yoksa ssh-add ile ekle.",
+    ),
+];
+const SIGN_IN_THERE: &str = "Uzak bilgisayar bu depoya giriş yapamadı. O bilgisayarın terminalinde bir kez git fetch çalıştırıp giriş yap, sonra tekrar dene.";
+/// A failure of this computer in words for somebody at another one.
+pub fn told_away(message: &str) -> String {
+    let named = AWAY.iter().find(|(here, _)| message.contains(here));
+    named.map_or_else(
+        || message.into(),
+        |(here, there)| message.replace(here, there),
+    )
+}
+
 #[cfg(test)]
 mod tests;

@@ -111,8 +111,8 @@ impl App {
             return format!("{send} sıraya ekler, yanıt bitince gider");
         }
         match self.prefs.direct {
-            true => format!("{send} çalışan yanıta iletir, {other} sıraya ekler"),
-            false => format!("{send} sıraya ekler, {other} çalışan yanıta iletir"),
+            true => format!("{send} yanıta iletir, {other} sıraya ekler"),
+            false => format!("{send} sıraya ekler, {other} yanıta iletir"),
         }
     }
     /// The sign and the words of the round button for a message.
@@ -141,7 +141,7 @@ impl App {
                 "{other} sıraya ekler. Asistanın çalışan turda alamadığı mesajlar da sıraya girer."
             )
         } else {
-            format!("Yanıt bitince gider. {other} onu çalışan yanıta iletir.")
+            format!("Yanıt bitince gider. {other} onu yanıta iletir.")
         };
         let rows = [
             Some(setting("Enter", keys, segmented(enter, c), c)),
@@ -151,6 +151,8 @@ impl App {
                 segmented(direct, c),
                 c,
             )),
+            Some(self.tidy_setting(c)),
+            Some(self.next_setting(c)),
         ];
         group("Mesaj yazma", rows, c)
     }

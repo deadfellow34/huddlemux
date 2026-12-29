@@ -18,7 +18,7 @@ use iced::Task;
 
 /// The last message of the first chat failed, two hours before the quota is there
 /// again.
-fn full(app: &mut App) -> Task<Msg> {
+pub(crate) fn full(app: &mut App) -> Task<Msg> {
     let _ = app.update(Msg::Escape);
     app.toast = None;
     desk::home(app);

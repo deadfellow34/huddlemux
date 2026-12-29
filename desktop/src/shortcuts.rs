@@ -43,12 +43,15 @@ pub enum Do {
     Allow,
     CopyAnswer,
     Aside,
+    /// A picture of the screen into the message.
+    Snip,
     Palette,
     Sidebar,
     Details,
     Changes,
     OpenFile,
     Tasks,
+    Terminal,
     Git,
     Open,
     Agents,
@@ -89,7 +92,7 @@ pub const GROUPS: [(&str, &[Shortcut]); 3] = [
         "Mesaj",
         &[
             listed("Gönder, yanıt sürerken sıraya ekle", "Enter"),
-            listed("Çalışan yanıta ilet", "Mod Enter"),
+            listed("Yanıta ilet", "Mod Enter"),
             listed("Yeni satır", "Shift Enter"),
             listed("Projeden dosya veya eski sohbet ekle", "@"),
             listed("Komut seç", "/"),
@@ -103,6 +106,7 @@ pub const GROUPS: [(&str, &[Shortcut]); 3] = [
             listed("Mesaj kutusunda plan modu", PLAN_KEYS),
             does(Do::CopyAnswer, "Son yanıtı kopyala", "Mod Shift C"),
             does(Do::Aside, "Taslağı kenara koy veya geri getir", "Mod S"),
+            does(Do::Snip, "Mesaja ekran görüntüsü ekle", "Mod Shift S"),
             listed("Seçili yazıyı mesaja alıntıla", "Mod Shift E"),
             listed("Metni olduğu gibi kutuya yapıştır", "Mod Shift V"),
             listed("Farkta seçili satırlara not yaz", "N"),
@@ -138,6 +142,7 @@ pub const GROUPS: [(&str, &[Shortcut]); 3] = [
             ),
             does(Do::OpenFile, "Projeden dosya aç", "Mod E"),
             does(Do::Tasks, "Görevleri aç veya kapat", "Mod J"),
+            does(Do::Terminal, crate::console::ORDER, "Mod Shift T"),
             does(Do::Git, "Git değişiklikleri", "Mod Shift G"),
             does(Do::Open, "Projeyi düzenleyicide aç", "Mod O"),
             does(Do::Agents, "Alt ajanlar", "Mod Shift A"),
@@ -302,12 +307,16 @@ impl App {
             };
         }
         match msg {
+            // The page in the preview walks through its own fields.
+            Msg::NextFocus(_) if self.extra.preview.typing() => false,
             Msg::Escape | Msg::NextFocus(_) => true,
             Msg::Do(Do::Stop) => !dialog && !list || self.page == Page::Remote,
             Msg::Do(Do::Settings | Do::Usage | Do::Keys) => !sheet,
             Msg::Do(Do::Larger | Do::Smaller | Do::Regular | Do::Mini) => true,
             // The same keys close the palette, or change what it lists.
             Msg::Do(Do::Palette | Do::Search) => !dialog && (!list || self.palette_open()),
+            // The settings have a search of their own.
+            Msg::Do(Do::Find) if self.settings_open() => !sheet,
             Msg::Do(Do::Model | Do::Effort | Do::Find) => !dialog && !list,
             _ => !dialog && !list && self.menu.is_none(),
         }
@@ -323,6 +332,7 @@ impl App {
             Do::Waiting => return self.go_to_call(),
             Do::Rename => Act::NameThis.into(),
             Do::Search => Move::Open(Level::Chats, String::new()).into(),
+            Do::Find if self.settings_open() => crate::preferences::SoughtAct::Open.into(),
             Do::Find => Ask::Open.into(),
             Do::Model => Msg::Menu(Menu::Model),
             Do::Effort => Msg::Menu(Menu::Effort),
@@ -343,6 +353,7 @@ impl App {
                 }
             }
             // Only where the message box is in view.
+            Do::Snip => return self.snip(),
             Do::Aside if self.page != Page::Chat || self.tasks_whole() || self.panel_whole() => {
                 return Task::none();
             }
@@ -355,6 +366,7 @@ impl App {
                 None => Move::Open(Level::Files, String::new()).into(),
             },
             Do::Tasks => Msg::Tasks,
+            Do::Terminal => crate::panel::Act::Show(Tab::Console).into(),
             Do::Git if self.page == Page::Git => Msg::Page(Page::Chat),
             Do::Git if t.free() => Msg::Say(Toast::error(format!("{}.", crate::free::NO_GIT))),
             Do::Git => Msg::Page(Page::Git),

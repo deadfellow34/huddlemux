@@ -48,7 +48,7 @@ impl Repo {
             return None;
         };
         let sheet = self.sheet.as_ref()?.as_ref().ok()?;
-        let mark = sheet.mark.filter(|_| !self.far && !self.halted())?;
+        let mark = sheet.mark.filter(|_| !self.halted())?;
         self.change(path)?;
         Some((path, sheet.files.first()?.hunks.len(), mark))
     }

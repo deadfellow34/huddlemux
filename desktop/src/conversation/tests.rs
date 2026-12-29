@@ -461,7 +461,6 @@ fn notes_along_the_way_are_told_from_the_end_of_a_turn() {
     let which =
         |is: &dyn Fn(usize) -> bool| -> Vec<usize> { (0..rows.len()).filter(|&i| is(i)).collect() };
     let t = a.current();
-    assert_eq!(which(&|i| t.aside(i)), [1, 2]);
     assert_eq!(which(&|i| t.concludes(i)), [3]);
     // Folded away, nothing stands above the end of the turn.
     fold(&mut a, true);

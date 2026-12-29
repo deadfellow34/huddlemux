@@ -18,14 +18,17 @@ pub(super) struct Message {
     pub body: String,
 }
 
+/// Takes what is wanted out of an object that has the right shape.
+pub(super) type Take<'a, T> = &'a dyn Fn(&Value<'_>) -> Option<T>;
+
 /// The last object with the right shape. What comes before it can be a draft, and an assistant
 /// may put words or a frame around it.
-pub(super) fn find(text: &str) -> Option<Message> {
+pub(super) fn find<T>(text: &str, read: Take<'_, T>) -> Option<T> {
     let mut found = None;
-    objects(text, &mut |v| found = message(v).or(found.take()));
+    objects(text, &mut |v| found = read(v).or(found.take()));
     found
 }
-fn message(v: &Value<'_>) -> Option<Message> {
+pub(super) fn message(v: &Value<'_>) -> Option<Message> {
     match (&v["subject"], &v["body"]) {
         (Value::String(subject), Value::String(body)) => tidy(subject, body),
         _ => None,
@@ -34,8 +37,8 @@ fn message(v: &Value<'_>) -> Option<Message> {
 
 /// How a run of Claude Code ended.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Report {
-    Written(Message),
+pub(super) enum Report<T> {
+    Written(T),
     /// It came to an end, but not with a message.
     Unclear,
     /// Holds what it said about the reason. That is only for finding out the kind of trouble.
@@ -43,7 +46,7 @@ pub(super) enum Report {
 }
 /// Claude Code prints one object about the whole run. With some settings it prints everything
 /// that happened as a list, and the last result counts.
-pub(super) fn report(text: &str) -> Option<Report> {
+pub(super) fn report<T>(text: &str, read: Take<'_, T>) -> Option<Report<T>> {
     let mut last = None;
     objects(text, &mut |v| {
         if v["type"].text() != "result" {
@@ -56,9 +59,9 @@ pub(super) fn report(text: &str) -> Option<Report> {
                 let words = [v["result"].text()].into_iter().chain(errors);
                 Report::Failed(Failure::provider(v), words.collect::<Vec<_>>().join("\n"))
             } else {
-                let message = message(&v["structured_output"]);
-                let message = message.or_else(|| find(v["result"].text()));
-                message.map_or(Report::Unclear, Report::Written)
+                let told = read(&v["structured_output"]);
+                let told = told.or_else(|| find(v["result"].text(), read));
+                told.map_or(Report::Unclear, Report::Written)
             },
         );
     });
@@ -123,7 +126,7 @@ fn tidy(subject: &str, body: &str) -> Option<Message> {
 }
 /// Without what nobody would see in the field for the message, because a patch could ask for it.
 /// Control characters are left to those who know what stands in their place.
-fn seen(text: &str) -> String {
+pub(super) fn seen(text: &str) -> String {
     // One of these gives a sign another look. More of them in a row only hide something.
     let shapes = |c| matches!(c, '\u{fe00}'..='\u{fe0f}');
     let (mut out, mut last) = (text.to_owned(), ' ');
@@ -179,6 +182,13 @@ fn paragraphs(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find(text: &str) -> Option<Message> {
+        super::find(text, &message)
+    }
+    fn report(text: &str) -> Option<Report<Message>> {
+        super::report(text, &message)
+    }
     use crate::{failure::Kind, json::quote};
 
     fn object(subject: &str, body: &str) -> String {

@@ -77,6 +77,11 @@ function expiry() {
   const line = none ? words : words + " Taslaklarını şimdi al."
   if ($("expiryWords").textContent !== line) $("expiryWords").textContent = line
 }
+/** Requests that this device may answer itself. */
+const card = new PermitCard($("ask"), (id, answer) => {
+  const done = () => tell("Yanıtın iletildi")
+  if (room?.permit?.id === id) act(`sessions/${room.id}/approvals/${id}`, { turn: room.turn, ...answer }, done)
+})
 /** The chats this device may see, as they were listed last. */
 let chats = []
 /** The open chat, as the computer described it last. */
@@ -131,6 +136,7 @@ function gate(name) {
   $("expiry").hidden = $("sure").hidden = true
   $("disconnect").hidden = false
   drafts.clear()
+  hush()
   offer([])
   owed.clear()
   draft.value = ""
@@ -204,8 +210,9 @@ async function claim(own, end) {
       if (csrf) {
         proof = csrf
         lease(data, since)
-        if (proof) return list()
-        return
+        if (!proof) return
+        listenNews()
+        return list()
       }
     } catch (e) {
       const entered = e.status && (await inside())
@@ -228,9 +235,11 @@ async function start() {
   } catch (e) {
     return gate(e.status === 403 ? "first" : "far")
   }
+  listenNews()
   await list()
   // A phone drops pages it does not show. The way back leads to the same chat.
-  const last = chats.find(({ id }) => id === history.state?.chat)
+  const wanted = linkedChat() || history.state?.chat
+  const last = chats.find(({ id }) => id === wanted)
   if (last) enter(last)
 }
 
@@ -336,6 +345,7 @@ function strip(why) {
   unknown()
   talk.open(room.provider)
   for (const id of ["older", "limit", "stage", "permit", "compose", "create", "cancel"]) $(id).hidden = true
+  card.hide()
   $("note").replaceChildren()
   $("nothing").replaceChildren(why)
 }
@@ -520,6 +530,7 @@ function offline(yes) {
 }
 /** A line that was open while the page slept may be dead and not know it. */
 function wake() {
+  if (news?.readyState === EventSource.CLOSED) listenNews()
   if (room) {
     drop()
     refresh()
@@ -533,8 +544,11 @@ const known = () => room?.rev !== undefined
 
 function permit() {
   const { mark, name } = assistant(room.provider)
-  const { read } = room.permit ?? {}
-  $("permit").hidden = !room.permit
+  const { read, body } = room.permit ?? {}
+  const wait = away ? "Bağlantı yok" : owing() ? "İşlem sürüyor" : ""
+  if (body) card.show(room.permit, name, mark, wait)
+  else card.hide()
+  $("permit").hidden = !room.permit || !!body
   $("wish").replaceChildren(sign(mark, "who"), read ? `${name} bir dosya okumak istiyor` : `${name} izin istiyor`)
   $("file").textContent = read ?? ""
   $("file").hidden = $("allow").hidden = !read
@@ -784,6 +798,33 @@ async function older() {
     allow($("older"), name)
   }
 }
+/** The news of all shared chats, while the user wants them. */
+let news = null
+function hush() {
+  news?.close()
+  news = null
+}
+function listenNews() {
+  hush()
+  if (!proof || !herald.on) return
+  const source = new EventSource("/api/v1/news/now")
+  news = source
+  source.onmessage = (e) => herald.tell(JSON.parse(e.data))
+}
+/** Shows what the switch for the notes can do on this device. */
+function notes(words = herald.lacks()) {
+  $("notes").checked = herald.on
+  if (words) $("noteswords").textContent = words
+}
+async function toggleNotes() {
+  const yes = $("notes").checked
+  if (yes) await herald.start()
+  else herald.stop()
+  memory.set(herald.on ? "on" : "off", "notes")
+  notes(yes && !herald.on ? herald.lacks() || "Bildirimlere izin verilmedi." : "")
+  listenNews()
+  if (!herald.on && proof) api("news/off", {}).catch(() => {})
+}
 async function disconnect() {
   try {
     await api("disconnect", {})
@@ -794,20 +835,20 @@ async function disconnect() {
   gate("left")
 }
 
-/** The one thing this device remembers. A browser may forbid even that. */
+/** The two switches are all that this device remembers. A browser may forbid even that. */
 const memory = {
-  get() {
+  get(name = "summary") {
     try {
-      return localStorage.getItem("summary")
+      return localStorage.getItem(name)
     } catch {
       return null
     }
   },
-  set(value) {
+  set(value, name = "summary") {
     try {
-      localStorage.setItem("summary", value)
+      localStorage.setItem(name, value)
     } catch {
-      problem("Tarayıcın bu seçimi saklamıyor. Sayfa yenilenince özetler yeniden görünür.", "calm")
+      problem("Tarayıcın bu seçimi saklamıyor. Sayfa yenilenince eski haline döner.", "calm")
     }
   },
 }
@@ -869,6 +910,13 @@ $("summaries").onchange = () => {
   memory.set($("summaries").checked ? "on" : "off")
 }
 summaries()
+$("notes").onchange = toggleNotes
+onNote((id) => {
+  const chat = proof && chats.find((chat) => chat.id === id)
+  if (chat) enter(chat)
+})
+if (memory.get("notes") === "on") herald.wake().then(() => (notes(), listenNews()))
+else notes()
 for (const kind of ["pointerdown", "keydown", "wheel"]) document.addEventListener(kind, here, { passive: true })
 addEventListener("online", wake)
 $("copyDrafts").onclick = async () => {

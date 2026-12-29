@@ -130,6 +130,70 @@ impl Meter {
     }
 }
 
+/// The last minute in twelve parts, and nothing in those of which nothing is known.
+fn drawn(
+    bins: [Option<Delta>; 12],
+    now: Instant,
+    c: crate::theme::Ink,
+) -> crate::view::El<'static> {
+    use crate::{lang::text, theme::surface};
+    use iced::{
+        Alignment::{Center, End},
+        Color,
+        Length::Fill,
+        widget::{Row, column, container, row, space, tooltip},
+    };
+    let stamp = |d: &Delta| {
+        let at = huddlemux_core::time::now() - now.saturating_duration_since(d.at).as_secs() as i64;
+        format!(
+            "{}:{:02}",
+            huddlemux_core::time::clock(at),
+            at.rem_euclid(60)
+        )
+    };
+    let latest = bins.iter().flatten().next_back();
+    let head = row![
+        text("Son 60 sn").size(11).color(c.muted),
+        space().width(Fill),
+        text(latest.map(stamp).unwrap_or_default())
+            .size(11)
+            .color(c.muted)
+    ];
+    let mut chart = column![head].spacing(1);
+    for (i, (name, color)) in [("Girdi", c.fg), ("Önbellek", c.gold), ("Çıktı", c.success)]
+        .into_iter()
+        .enumerate()
+    {
+        let values = bins.iter().flatten().map(|d| d.parts[i]);
+        let peak = values.clone().max().unwrap_or(0).max(1);
+        let sum = crate::busy_line::tokens(values.sum());
+        let mut bars = Row::new().spacing(2).width(Fill).height(12).align_y(End);
+        for bin in bins {
+            let Some(d) = bin else {
+                bars = bars.push(space().width(Fill));
+                continue;
+            };
+            let height = 1. + 11. * (d.parts[i] as f32 / peak as f32);
+            let bar = container(space())
+                .height(height)
+                .width(Fill)
+                .style(move |_| surface(color, Color::TRANSPARENT, 1.));
+            let hint = format!("{} · {}", stamp(&d), d.parts[i]);
+            bars = bars.push(crate::kit::tip(bar, hint, tooltip::Position::Top));
+        }
+        chart = chart.push(
+            row![
+                text(name).size(11).width(60).color(color),
+                bars,
+                text(sum).size(11).width(53).color(color)
+            ]
+            .align_y(Center)
+            .spacing(5),
+        );
+    }
+    chart.into()
+}
+
 /// None is the main agent. A child number is meaningful only within its turn.
 #[derive(Default)]
 pub(crate) struct Rates(HashMap<Option<u64>, Meter>);
@@ -160,70 +224,22 @@ impl Rates {
         }
     }
 
+    /// That of the main agent. Its room is there also while there is nothing to draw.
+    pub(crate) fn standing_chart(&self, c: crate::theme::Ink) -> crate::view::El<'static> {
+        let now = Instant::now();
+        let bins = self.0.get(&None).map(|meter| meter.buckets(now));
+        drawn(bins.unwrap_or_default(), now, c)
+    }
     pub(crate) fn chart(
         &self,
         number: Option<u64>,
         c: crate::theme::Ink,
     ) -> Option<crate::view::El<'static>> {
-        use crate::{lang::text, theme::surface};
-        use iced::{
-            Alignment::{Center, End},
-            Color,
-            Length::Fill,
-            widget::{Row, column, container, row, space, tooltip},
-        };
         let now = Instant::now();
         let bins = self.0.get(&number)?.buckets(now);
-        let stamp = |d: &Delta| {
-            let at =
-                huddlemux_core::time::now() - now.saturating_duration_since(d.at).as_secs() as i64;
-            format!(
-                "{}:{:02}",
-                huddlemux_core::time::clock(at),
-                at.rem_euclid(60)
-            )
-        };
-        let latest = bins.iter().flatten().next_back()?;
-        let head = row![
-            text("Son 60 sn").size(11).color(c.muted),
-            space().width(Fill),
-            text(stamp(latest)).size(11).color(c.muted)
-        ];
-        let mut chart = column![head].spacing(1);
-        for (i, (name, color)) in [("Girdi", c.fg), ("Önbellek", c.gold), ("Çıktı", c.success)]
-            .into_iter()
-            .enumerate()
-        {
-            let values = bins.iter().flatten().map(|d| d.parts[i]);
-            let peak = values.clone().max().unwrap_or(0).max(1);
-            let sum = crate::busy_line::tokens(values.sum());
-            let mut bars = Row::new().spacing(2).width(Fill).height(12).align_y(End);
-            for bin in bins {
-                let Some(d) = bin else {
-                    bars = bars.push(space().width(Fill));
-                    continue;
-                };
-                let height = 1. + 11. * (d.parts[i] as f32 / peak as f32);
-                let bar = container(space())
-                    .height(height)
-                    .width(Fill)
-                    .style(move |_| surface(color, Color::TRANSPARENT, 1.));
-                let hint = format!("{} · {}", stamp(&d), d.parts[i]);
-                bars = bars.push(crate::kit::tip(bar, hint, tooltip::Position::Top));
-            }
-            chart = chart.push(
-                row![
-                    text(name).size(11).width(60).color(color),
-                    bars,
-                    text(sum).size(11).width(53).color(color)
-                ]
-                .align_y(Center)
-                .spacing(5),
-            );
-        }
-        Some(chart.into())
+        bins.iter().flatten().next()?;
+        Some(drawn(bins, now, c))
     }
-
     pub(crate) fn warning(&self, number: Option<u64>) -> Option<String> {
         let rate = self.0.get(&number)?.warning(Instant::now())?;
         Some(format!(

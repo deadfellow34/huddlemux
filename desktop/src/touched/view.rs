@@ -11,7 +11,8 @@ use crate::{
         BUSY,
         list::{self, ROW, rows},
         sheet::{self, HEAD, hollow, pages, quotes, quoting},
-        view::{WIDE, edge, list_width},
+        view::{WIDE, edge},
+        width::list_width,
     },
     header::{HEADER_H, flag},
     kit::{Look, fold, press, tip},
@@ -21,7 +22,6 @@ use crate::{
     view::{El, glyph, line, small},
 };
 use huddlemux_core::{
-    connection::Connection,
     git::{
         snapshot::{FileChange, Kind},
         status,
@@ -45,6 +45,7 @@ const ROOMY: f32 = 560.;
 /// The most that the state of a file takes beside its place.
 const STATE: f32 = 200.;
 const LIST: &str = "turn-files";
+const BEHIND: &str = "Tek tek görmek ve geri almak için uzak bilgisayarda Huddlemux’u güncelle";
 
 /// The Git page has the words and signs for a kind of change.
 fn like(kind: Kind) -> status::Kind {
@@ -176,39 +177,45 @@ impl App {
         }
         let beside = crate::panel::Act::Show(crate::panel::Tab::Changes).into();
         let show = press("Farkı aç", Look::Outline, Some(beside));
-        let head = head(format!("{count} dosya değişti"), c.fg, (0, 0), None, c);
-        let head = head.push(self.second(self.chat_width(), c)).push(show);
+        let behind = proof.is_none() && self.no_far_turns();
+        let note = behind.then(|| BEHIND.to_owned());
+        let head = head(format!("{count} dosya değişti"), c.fg, (0, 0), note, c);
+        let head = head
+            .push(self.second(None, self.chat_width(), c))
+            .push(show);
         Some(frame(column![bar(head)], c))
     }
     /// Another assistant looks at what this one did. `room`: the width of the card.
-    fn second(&self, room: f32, c: Ink) -> Option<El<'_>> {
+    fn second(&self, files: Option<&Touched>, room: f32, c: Ink) -> Option<El<'_>> {
         let t = self.current();
         let proven = t.chat.last_diff.is_some() || t.ssh.is_some() && self.asks_aside();
         if !proven || t.busy {
             return None;
         }
-        let (key, whom) = match t.chat.connection {
-            Connection::Codex => ("claude", "Claude’dan"),
-            _ => ("codex", "Codex’ten"),
-        };
-        let msg = Msg::Work(format!("/review {key} --turn"));
-        let hint = format!("{whom} ikinci görüş al");
+        let second = self.second_opinion(files);
+        let msg = Msg::Work(second.line);
         if room < ROOMY {
+            let hint = format!(
+                "{}. {}",
+                crate::lang::say(second.title),
+                crate::lang::say(&second.hint)
+            );
             return Some(tool("eye", hint, msg, c));
         }
-        let face = press("İkinci görüş al", Look::Outline, Some(msg));
-        let hint = format!("{whom}, seçtiğin satırlarla");
-        Some(tip(face, hint, tooltip::Position::Bottom))
+        let face = press(second.title, Look::Outline, Some(msg));
+        Some(tip(face, second.hint, tooltip::Position::Bottom))
     }
     /// The button that takes a turn back, or makes its change again.
     fn way_back(&self, at: At, t: &Touched, all: &'static str) -> Option<El<'_>> {
-        t.kept.as_ref()?;
+        t.kept
+            .as_ref()
+            .filter(|_| self.may_take_back(self.current()))?;
         let (name, act) = if t.all_back() {
             ("Yeniden uygula", Act::Redo(at, None))
         } else {
             (all, Act::Undo(at, None))
         };
-        let writes = self.at_work(&t.dir);
+        let writes = self.works_at(&t.dir);
         let msg = (!writes && !t.busy).then(|| act.into());
         let face = press(name, Look::Outline, msg);
         Some(if writes {
@@ -221,7 +228,7 @@ impl App {
         let count = t.files.len();
         let (title, tone, numbers, gone) = summary(t, c);
         let mut head = head(title, tone, numbers, gone, c);
-        let second = self.second(self.chat_width(), c);
+        let second = self.second(Some(t), self.chat_width(), c);
         head = head.push(second.filter(|_| last && !t.all_back()));
         head = head.push(self.way_back(at, t, "Geri al"));
         if let Some(first) = t.files.first().filter(|_| t.kept.is_some()) {
@@ -301,7 +308,7 @@ impl App {
         let bar = bar.push(self.way_back(at, touched, "Hepsini geri al"));
         let bar = bar.spacing(10).align_y(Center).height(HEADER_H);
         let bar = container(bar).padding([0, 12]);
-        let list = list_width(self.width);
+        let list = list_width(self.width, self.prefs.git_list);
         let room = if wide {
             self.width - list - 1.
         } else {
@@ -381,7 +388,8 @@ impl App {
             bar = bar.push(self.wraps(file, (room, false), c)).push(quote)
         }
         bar = bar.push(self.notes_way(c));
-        if t.kept.is_some() && !t.busy && !self.at_work(&t.dir) {
+        let able = t.kept.is_some() && self.may_take_back(self.current());
+        if able && !t.busy && !self.works_at(&t.dir) {
             let path = Some(f.path.clone());
             let way = if t.back.contains(&f.path) {
                 tool(
@@ -397,7 +405,10 @@ impl App {
         }
         if f.kind != Kind::Deleted {
             let first = lines.file.as_ref().and_then(|f| f.as_ref().ok()?.first());
-            let file = t.dir.join(&f.path).display().to_string();
+            let file = match crate::reader::space_of(&t.dir) {
+                Some(_) => self.whole_path(&f.path),
+                None => t.dir.join(&f.path).display().to_string(),
+            };
             bar = bar.push(crate::open::file_button(&file, first, c))
         }
         let start = if !wide && t.files.len() > 1 { 6. } else { 14. };

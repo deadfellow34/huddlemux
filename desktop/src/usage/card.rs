@@ -106,7 +106,7 @@ pub(crate) fn renewal(at: i64, now: i64) -> String {
     format!("{}, {}", again(at, now), moment(at, now))
 }
 /// The same without the hour and the day.
-pub(super) fn again(at: i64, now: i64) -> String {
+pub(crate) fn again(at: i64, now: i64) -> String {
     // Whole minutes, and at least one of them.
     let when = time::elapsed((at - now).max(60).unsigned_abs() / 60 * 60);
     format!("{when} sonra yenilenir")
@@ -275,6 +275,14 @@ fn quota(w: &Window, data: &Card, now: i64, c: Ink) -> El<'static> {
     .into()
 }
 impl App {
+    /// Whose quota it is, where an assistant has several accounts.
+    fn card_account(&self, card: &Card) -> Option<String> {
+        if !card.who.is_empty() {
+            return Some(card.who.clone());
+        }
+        let known = self.accounts_of(self.current());
+        known.name(card.owner()).map(str::to_owned)
+    }
     /// Cards worth showing. A program that is not here has no quota to tell.
     pub(super) fn quota_cards(&self) -> Vec<&Card> {
         let t = self.current();
@@ -302,7 +310,8 @@ impl App {
         let first = cards[0];
         let plan = (!first.plan.is_empty()).then(|| badge(first.plan.clone(), c.muted));
         let title = row![name(first.provider), plan].spacing(8).align_y(Center);
-        let words = column![title.wrap(), small(header(first, now), c.muted)].spacing(3);
+        let whose = self.card_account(first).map(|who| small(who, c.fg));
+        let words = column![title.wrap(), whose, small(header(first, now), c.muted)].spacing(3);
         let who = row![mark(first.provider, 18., c), words].spacing(10);
         let groups = cards.iter().map(|card| group(card, shape.across, now, c));
         let told = Column::with_children(groups).spacing(18).width(Fill);
@@ -317,7 +326,7 @@ impl App {
             Provider::Acp(Profile::Antigravity) => Some(Connection::LocalAcp(Profile::Antigravity)),
             Provider::Acp(_) => None,
         };
-        let asks = here && self.asked.asks(data.provider);
+        let asks = here && self.asked.asks(data.owner());
         let words = if asks {
             "Soruluyor…".to_owned()
         } else {
@@ -325,7 +334,9 @@ impl App {
         };
         let open = conn.filter(|_| here && !asks);
         let open = open.map(|conn| press("Bağlantıyı aç", Face::Outline, Some(Msg::Program(conn))));
-        let who = row![mark(data.provider, 18., c), name(data.provider)].spacing(10);
+        let whose = self.card_account(data).map(|who| small(who, c.fg));
+        let who = column![name(data.provider), whose].spacing(3);
+        let who = row![mark(data.provider, 18., c), who].spacing(10);
         let told = row![container(small(words, c.muted)).width(Fill), open].spacing(12);
         lanes(
             who.align_y(Center).into(),

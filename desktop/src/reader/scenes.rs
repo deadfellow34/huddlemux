@@ -105,9 +105,16 @@ pub(crate) const SCENES: &[Scene] = &[
         assert_eq!(app.popup, Some(Popup::Palette));
         app.update(Move::Typed("tak".into()).into())
     }),
-    scene("show-files-far", |app| {
+    file("show-files-far", |app| {
         let _ = app.update(Msg::Popup(None));
-        app.far("Ofis", "/home/deniz/magaza".into());
+        app.far("Ofis", dir("kargo-yan"));
+        let shown = app.update(panel::Act::Show(Tab::Files).into());
+        let file = open(app, "src/takip.py");
+        Task::batch([shown, file, app.update(panel::Act::Whole.into())])
+    }),
+    scene("show-files-far-old", |app| {
+        app.panel.whole = false;
+        app.far_from("Ofis", "/home/deniz/magaza".into(), true);
         app.update(panel::Act::Show(Tab::Files).into())
     }),
 ];

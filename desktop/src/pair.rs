@@ -303,8 +303,8 @@ impl App {
         let draft = t.draft.text().trim().to_owned();
         let last = t.docs.iter().rev().find(|d| d.user);
         match last.filter(|_| draft.is_empty()) {
-            Some(d) => (d.raw.clone(), d.pictures.clone(), false),
-            None => (draft, t.pictures.clone(), true),
+            Some(d) => (d.raw.clone(), crate::pictures::again(&d.pictures), false),
+            None => (draft, crate::pictures::again(&t.pictures), true),
         }
     }
     fn rival_chat(&self, to: Connection) -> Chat {
@@ -326,6 +326,9 @@ impl App {
         let to = self.rival();
         let (words, pictures, new) = self.for_both();
         let mut tasks = Vec::new();
+        if new && self.asks_before() {
+            return Task::none();
+        }
         if new {
             tasks.push(self.update(Msg::Send));
             if !self.current().draft.text().trim().is_empty() {
@@ -448,7 +451,7 @@ impl App {
                 .spacing(10)
                 .align_y(Center)
         };
-        let foot: El = if t.waiting() {
+        let foot: El = if t.awaits_user() {
             there("Senden yanıt bekliyor".into(), c.gold).into()
         } else {
             let wrong = (!t.error.is_empty()).then(|| there(t.error.clone(), c.red));

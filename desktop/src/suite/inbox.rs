@@ -1,13 +1,13 @@
 //! A live, read-only index of open chats. Actions always return to the original
 //! tab, whose own permission card checks request identity and expiration.
-use super::{
-    Act, App, Dialog, El, Ink, Look, Msg, Tab, Task, extra, glyph, press, press_small, small,
-};
+use super::{Act, App, Ink, Look, Msg, Tab, Task, extra, press_small, small};
 use crate::{
     kit,
+    sidebar::{LAMP, Standing},
+    stand::Stand,
     view::{cut, line},
+    waiting::TAB,
 };
-use huddlemux_core::time;
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -24,6 +24,8 @@ pub enum Action {
     Open,
     Attention(bool),
     Visit(u64),
+    /// One of another window, or one that is not open here.
+    Go(String, String),
 }
 
 fn msg(a: Action) -> Msg {
@@ -43,11 +45,11 @@ enum Kind {
 fn kind(t: &Tab) -> Option<Kind> {
     if t.ssh.as_ref().is_some_and(|s| s.lost || s.uncertain) {
         Some(Kind::Offline)
-    } else if t.waiting() {
+    } else if t.awaits_user() {
         Some(Kind::Request)
     } else if t.unread || !t.error.is_empty() || !t.git_error.is_empty() {
         Some(Kind::Failure)
-    } else if t.busy || t.works() {
+    } else if t.busy || t.works() || t.how() == Some(Stand::Runs) {
         Some(Kind::Running)
     } else if !t.followups.queue.rows().is_empty() || t.sends_later() || t.held.is_some() {
         Some(Kind::Queued)
@@ -58,11 +60,35 @@ fn kind(t: &Tab) -> Option<Kind> {
     }
 }
 
+/// A chat as the card shows it.
+struct Entry {
+    kind: Kind,
+    title: String,
+    home: String,
+    state: Standing,
+    visit: Msg,
+}
+/// The project and the computer.
+fn home(project: String, place: &str) -> String {
+    let here = crate::lang::say("Bu bilgisayar");
+    let place = if place.is_empty() { &here } else { place };
+    match project.is_empty() {
+        true => place.to_owned(),
+        false => format!("{project} · {place}"),
+    }
+}
+
 impl App {
     pub(super) fn inbox_act(&mut self, a: Action) -> Task<Msg> {
         match a {
             Action::Open => self.extra.suite.inbox.attention = false,
             Action::Attention(on) => self.extra.suite.inbox.attention = on,
+            Action::Go(window, key) => {
+                return Task::batch([
+                    self.update(extra::Act::Leave.into()),
+                    self.update(crate::waiting::Act::Go(window, key).into()),
+                ]);
+            }
             Action::Visit(id) => {
                 if self.tabs.iter().any(|tab| tab.id == id) {
                     return Task::batch([
@@ -75,15 +101,75 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn inbox_card(&self, c: Ink) -> El<'_> {
+    /// One of this window. It also says what only the window itself knows: a connection that
+    /// is gone, a message in the queue.
+    fn own_entry(&self, k: Kind, t: &Tab, c: Ink) -> Entry {
+        let (label, tone) = match k {
+            Kind::Offline => (
+                if t.ssh.as_ref().is_some_and(|s| s.lost) {
+                    "SSH bağlantısı kesildi"
+                } else {
+                    "Teslim doğrulanamadı"
+                },
+                c.gold,
+            ),
+            Kind::Failure if !t.git_error.is_empty() && t.error.is_empty() => ("Git hatası", c.red),
+            Kind::Failure => ("Hata", c.red),
+            Kind::Queued => ("Sırada", c.muted),
+            Kind::Request => ("Seni bekliyor", c.gold),
+            Kind::Running => ("Çalışıyor", c.provider(t.chat.connection.provider())),
+            Kind::Finished => ("Yanıt hazır", c.success),
+        };
+        let link = t.ssh.as_ref().and_then(|s| self.ssh.links.get(&s.space));
+        let title = match t.title.is_empty() {
+            true => t.label(),
+            false => t.title.clone(),
+        };
+        // Where the list says how the chat stands, these are the same words.
+        let state = t
+            .standing(c)
+            .filter(|_| !matches!(k, Kind::Offline | Kind::Queued));
+        Entry {
+            kind: k,
+            title,
+            home: home(
+                self.project_name(t),
+                link.map(|l| l.profile.name.as_str()).unwrap_or_default(),
+            ),
+            state: state.unwrap_or_else(|| Standing::new(LAMP, label, tone)),
+            visit: msg(Action::Visit(t.id)),
+        }
+    }
+    /// Those of this window and those of the others, as the bell shows them.
+    fn inbox_entries(&self, c: Ink) -> Vec<Entry> {
+        let own = self.tabs.iter();
+        let own = own.filter_map(|t| Some(self.own_entry(kind(t)?, t, c)));
+        let mut all: Vec<_> = own.collect();
+        for (window, row) in self.all_waiting() {
+            if window.is_empty() && row.key.starts_with(TAB) {
+                continue;
+            }
+            all.push(Entry {
+                kind: match row.stand {
+                    Stand::Waits => Kind::Request,
+                    Stand::Failed => Kind::Failure,
+                    Stand::Ready => Kind::Finished,
+                    Stand::Runs => Kind::Running,
+                },
+                title: row.title.clone(),
+                home: home(row.project.clone(), &row.place),
+                state: row.standing(window.is_empty(), c),
+                visit: msg(Action::Go(window, row.key)),
+            })
+        }
+        all.sort_by_key(|entry| entry.kind);
+        all
+    }
+
+    pub(super) fn inbox_card(&self, c: Ink) -> super::frame::Page<'_> {
         let attention = self.extra.suite.inbox.attention;
-        let mut entries: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|t| kind(t).map(|k| (k, t)))
-            .collect();
-        entries.sort_by_key(|(k, t)| (*k, t.pending.first().map(|p| p.at)));
-        let urgent = entries.iter().filter(|(k, _)| *k <= Kind::Failure).count();
+        let entries = self.inbox_entries(c);
+        let urgent = entries.iter().filter(|e| e.kind <= Kind::Failure).count();
         let mut body = column![
             kit::segmented(
                 [
@@ -93,7 +179,7 @@ impl App {
                 c
             ),
             small(
-                "Açık sohbetler · İzinler yalnızca ilgili sohbette yanıtlanır.",
+                "Açık pencerelerdeki sohbetler. İzinleri sohbetin kendisinde yanıtlarsın.",
                 c.muted
             ),
         ]
@@ -108,82 +194,24 @@ impl App {
                 c.fg,
             ));
         }
-        for (k, t) in entries
-            .into_iter()
-            .take(if attention { urgent } else { usize::MAX })
-        {
-            let (label, tone) = match k {
-                Kind::Request => (t.wants().map_or("Onay bekliyor", |w| w.state()), c.gold),
-                Kind::Offline => (
-                    if t.ssh.as_ref().is_some_and(|s| s.lost) {
-                        "SSH bağlantısı kesildi"
-                    } else {
-                        "Teslim doğrulanamadı"
-                    },
-                    c.gold,
-                ),
-                Kind::Failure => (
-                    if !t.git_error.is_empty() && t.error.is_empty() {
-                        "Git hatası"
-                    } else {
-                        "Hata"
-                    },
-                    c.red,
-                ),
-                Kind::Running => ("Çalışıyor", c.provider(t.chat.connection.provider())),
-                Kind::Queued => ("Sırada", c.muted),
-                Kind::Finished => ("Yeni yanıt", c.success),
-            };
-            let machine = match &t.ssh {
-                Some(s) => self.ssh.links.get(&s.space).map_or_else(
-                    || "SSH".to_owned(),
-                    |link| format!("SSH · {}", cut(&link.profile.name, 24)),
-                ),
-                None => crate::lang::say("Yerel bilgisayar").to_string(),
-            };
-            let at = match k {
-                Kind::Request => t.pending.first().map(|p| p.at),
-                Kind::Running => t.start,
-                _ => None,
-            };
-            let mut context = format!("{machine} · {}", t.chat.connection.label());
-            if let Some(s) = at {
-                context.push_str(&format!(" · {}", time::elapsed(s.elapsed().as_secs())))
-            }
-            let title = if t.title.is_empty() {
-                t.label()
-            } else {
-                t.title.clone()
-            };
+        let most = if attention { urgent } else { usize::MAX };
+        for entry in entries.into_iter().take(most) {
             body = body.push(line(c)).push(
                 row![
                     column![
-                        small(cut(&title, 58), c.fg),
-                        small(context, c.muted),
-                        small(label, tone)
+                        small(cut(&entry.title, 58), c.fg),
+                        small(entry.home, c.muted),
+                        entry.state.view()
                     ]
                     .spacing(2)
                     .width(Fill),
-                    press_small("Sohbete git", Look::Outline, Some(msg(Action::Visit(t.id))))
+                    press_small("Sohbete git", Look::Outline, Some(entry.visit))
                 ]
                 .align_y(Center)
                 .spacing(8),
             );
         }
-        self.dialog(
-            Dialog {
-                sign: glyph("bell", c.fg, 18.),
-                title: super::DialogKind::Inbox.title().into(),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 610.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
+        super::frame::Page::new(body)
     }
 }
 

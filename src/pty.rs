@@ -2,6 +2,11 @@
 //! with safe fallback on non-Unix targets.
 
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
+pub use session::Session;
+
+#[cfg(unix)]
 mod unix {
     use std::{
         ffi::{CStr, c_char},
@@ -9,6 +14,7 @@ mod unix {
         io::Read,
         os::fd::{FromRawFd, OwnedFd, RawFd},
         process::{Command, Stdio},
+        sync::Mutex,
         time::{Duration, Instant},
     };
 
@@ -25,11 +31,20 @@ mod unix {
     const O_NOCTTY: i32 = 0x20000;
     #[cfg(not(target_os = "macos"))]
     const O_NOCTTY: i32 = 0x100;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: i32 = 0x100_0000;
+    #[cfg(not(target_os = "macos"))]
+    const O_CLOEXEC: i32 = 0x8_0000;
+    /// `ptsname` answers every caller in the same place.
+    static ONE: Mutex<()> = Mutex::new(());
 
     /// Opens and unlocks a POSIX pseudo-terminal master fd and returns `(master, slave_path)`.
     pub fn open_pair() -> Result<(RawFd, String), String> {
+        let _one = ONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        // A program that is started elsewhere meanwhile must not hold this end: nobody would
+        // ever hear that it was closed.
         // SAFETY: POSIX standard PTY allocation calls; invalid fd and null pointer checked.
-        let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+        let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC) };
         if fd < 0 {
             return Err("PTY açılamadı.".into());
         }
@@ -155,6 +170,20 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
+    #[test]
+    fn no_other_program_gets_the_end_of_the_terminal() {
+        unsafe extern "C" {
+            fn fcntl(fd: i32, what: i32, ...) -> i32;
+        }
+        const F_GETFD: i32 = 1;
+        const FD_CLOEXEC: i32 = 1;
+        let (fd, _) = super::unix::open_pair().unwrap();
+        // SAFETY: the descriptor is open and only its flags are read.
+        let flags = unsafe { fcntl(fd, F_GETFD) };
+        super::unix::close_fd(fd);
+        assert_eq!(flags & FD_CLOEXEC, FD_CLOEXEC);
+    }
     #[test]
     fn pty_probe_and_real_tty_execution() {
         let ok = super::available();

@@ -6,7 +6,7 @@ use std::{path::Path, time::SystemTime};
 /// A moment in the life of a file system.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Moment {
-    time: SystemTime,
+    pub(super) time: SystemTime,
     /// macOS numbers its files in the order in which they were created. Times are no help there,
     /// because a copy can have those of its original.
     #[cfg(target_os = "macos")]
@@ -41,6 +41,25 @@ impl Moment {
     #[cfg(not(target_os = "macos"))]
     pub fn now(_: &Path) -> Self {
         let time = SystemTime::now();
+        Self { time }
+    }
+
+    /// The last file that macOS knew, for whoever writes the moment down. Zeros: none.
+    #[cfg(target_os = "macos")]
+    pub fn numbers(&self) -> (u64, u64) {
+        self.last.unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn numbers(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn with(time: SystemTime, numbers: (u64, u64)) -> Self {
+        let last = Some(numbers).filter(|n| *n != (0, 0));
+        Self { time, last }
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn with(time: SystemTime, _: (u64, u64)) -> Self {
         Self { time }
     }
 

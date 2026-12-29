@@ -33,6 +33,8 @@ const LOCK: &str = "remote-keeper.lock";
 const KEEPER: &str = "remote-keeper.version";
 /// The word in the answer to hello, and that of the request.
 pub const FEATURE: &str = "timed";
+/// In the hello of a host that can send one only once.
+pub const ONCE: &str = "timed-once-v1";
 const FILE: &str = "remote-timed.json";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// So many are kept, of all projects.
@@ -57,6 +59,9 @@ pub struct Order {
     pub edits: bool,
     pub at: u32,
     pub days: u8,
+    /// It goes out on one day only, the one after `last`, and has no days of the week. So a
+    /// program that does not know of this never sends it.
+    pub once: bool,
     pub on: bool,
     pub last: i64,
 }
@@ -91,7 +96,7 @@ struct End {
 impl Order {
     fn write(&self) -> String {
         format!(
-            r#"{{"id":{},"project":{},"provider":{},"text":{},"edits":{},"at":{},"days":{},"on":{},"last":{}}}"#,
+            r#"{{"id":{},"project":{},"provider":{},"text":{},"edits":{},"at":{},"days":{},"once":{},"on":{},"last":{}}}"#,
             self.id,
             quote(&self.project),
             quote(&self.provider),
@@ -99,6 +104,7 @@ impl Order {
             self.edits,
             self.at,
             self.days,
+            self.once,
             self.on,
             self.last
         )
@@ -108,6 +114,8 @@ impl Order {
         let text = v["text"].text();
         let fits = !text.trim().is_empty() && text.len() <= TEXT && !text.contains('\0');
         connection(v["provider"].text()).ok().filter(|_| fits)?;
+        let once = v["once"].yes();
+        let days = v["days"].number::<u8>()? & timetable::ALL_DAYS;
         Some(Self {
             id: v["id"].number()?,
             project: v["project"].text().into(),
@@ -115,10 +123,27 @@ impl Order {
             text: text.into(),
             edits: v["edits"].yes(),
             at: v["at"].number().filter(|n| *n < 24 * 60)?,
-            days: v["days"].number::<u8>()? & timetable::ALL_DAYS,
+            days: if once { 0 } else { days },
+            once,
             on: v["on"].yes(),
             last: v["last"].number().unwrap_or(0),
         })
+    }
+    /// The day whose message has to go out now.
+    fn slot(&self, now: i64) -> Option<i64> {
+        match self.once {
+            _ if !self.on => None,
+            true => timetable::due_once(now, self.at, self.last),
+            false => timetable::due(now, self.at, self.days, self.last),
+        }
+    }
+    /// It went out, or its hour has gone by. One that goes out once is over then.
+    fn goes(&mut self, now: i64) -> Option<i64> {
+        let day = self.slot(now);
+        if self.once && (day.is_some() || timetable::missed(now, self.at, self.last)) {
+            self.on = false
+        }
+        day
     }
 }
 impl Run {
@@ -378,6 +403,7 @@ fn send(home: &Path, order: &Order, stop: Arc<AtomicBool>) -> End {
     let Some(mut chat) = chat else {
         return failed("Asistan bu bilgisayarda bulunamadı.");
     };
+    chat.persona = Some(crate::persona::unwatched().into());
     if !offered(chat.connection).is_empty() {
         chat.mode = if order.edits { Mode::Edits } else { Mode::Ask }
     }
@@ -488,8 +514,8 @@ fn keep_in(
             }
             let own = book.keeper.is_empty() || book.keeper == VERSION;
             let mut begun = Vec::new();
-            let day = |o: &Order| timetable::due(now, o.at, o.days, o.last).filter(|_| o.on);
-            let due = book.orders.iter_mut().filter_map(|o| Some((day(o)?, o)));
+            let due = book.orders.iter_mut();
+            let due = due.filter_map(|o| Some((o.goes(now)?, o)));
             for (day, order) in due.take(if own { free } else { 0 }) {
                 order.last = day;
                 let last = book.runs.last().map_or(0, |r| r.id);
@@ -647,6 +673,37 @@ mod tests {
         );
         let left = ask(&home, "a", r#"{"action":"clear"}"#).unwrap().runs;
         assert!(left.is_empty())
+    }
+    #[test]
+    fn one_that_goes_out_once_is_over_after_that() {
+        let home = Home::new("once");
+        let put = PUT.replace(r#""days":127"#, r#""days":127,"once":true"#);
+        let kept = ask(&home, "a", &put).unwrap().orders;
+        assert!(kept[0].once && kept[0].on && kept[0].days == 0);
+        let (day, _, now) = timetable::moment(time::now());
+        let times = |last: i64| {
+            edit(&home.0, |book| {
+                let one = &mut book.orders[0];
+                (one.last, one.at, one.on) = (last, now, true)
+            })
+            .unwrap()
+        };
+        fn send(_: &Path, _: &Order, _: Arc<AtomicBool>) -> End {
+            End {
+                state: "done",
+                ..End::default()
+            }
+        }
+        // It ends by itself: nothing is left to wait for.
+        times(day - 1);
+        keep_in(&home.0, Duration::from_millis(40), send).unwrap();
+        let book = ask(&home, "a", r#"{"action":"list"}"#).unwrap();
+        assert_eq!((book.orders[0].on, book.runs.len()), (false, 1));
+        // The computer was off on its day.
+        times(day - 3);
+        keep_in(&home.0, Duration::from_millis(40), send).unwrap();
+        let book = ask(&home, "a", r#"{"action":"list"}"#).unwrap();
+        assert_eq!((book.orders[0].on, book.runs.len()), (false, 1));
     }
     #[test]
     fn a_running_one_ends_with_the_list_or_with_its_project() {

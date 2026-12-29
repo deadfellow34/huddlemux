@@ -7,12 +7,16 @@ use std::{
     sync::mpsc,
 };
 
+mod accounts;
 mod beside;
+mod copies;
 mod follow;
 mod left;
 mod silent;
+mod size;
 mod snapshot;
 mod takeover;
+mod touched;
 
 struct Client {
     child: Child,
@@ -194,7 +198,7 @@ fn a_client_that_can_show_everything_answers_everything() {
 
     let (second, permit) = c.permit();
     assert_ne!(first, second);
-    assert!(permit.contains(r#""questions":[{"id":"a","title":"Kapsam","text":"Hangisi?","many":false,"free":false,"secret":false,"options":[{"label":"Dar","detail":"Yalnız bu"},"#), "{permit}");
+    assert!(permit.contains(r#""questions":[{"id":"a","title":"Kapsam","text":"Hangisi?","many":false,"free":true,"secret":false,"options":[{"label":"Dar","detail":"Yalnız bu"},"#), "{permit}");
     assert!(!c.answer(
         &first,
         r#""allow":false,"decision":"choices","answers":[["Dar"]]"#
@@ -651,6 +655,19 @@ fn persistent_run_survives_a_disconnected_ssh_client_and_retains_pending_approva
         v["data"]["key"].number().unwrap()
     });
     assert_eq!(token, second.permit().0);
+    // One that only found the answer does not stop it by closing writing for itself.
+    let mut third = Client::open(&f, r#","features":["asks"]"#);
+    third.key = third.call("attach", &format!(r#"{id},"found":true"#), |v| {
+        ok(v);
+        v["data"]["key"].number().unwrap()
+    });
+    third.call("grant", r#","write":false"#, ok);
+    third.poll(|v| assert!(v["reply"]["active"].yes()));
+    third.call("cancel", r#","revision":1"#, |v| {
+        assert!(v["error"].exists())
+    });
+    drop(third);
+    assert_eq!(token, second.permit().0);
     second.call("cancel", r#","revision":1"#, ok);
     second.end();
     second.call("receipt", id, |v| {
@@ -733,6 +750,23 @@ fn a_persistent_agents_log_is_read_independently_by_two_ssh_clients() {
     second.end();
 }
 
+#[test]
+fn the_time_of_old_chats_is_only_changed_with_write_access() {
+    let f = Fixture::new("");
+    let mut c = Client::open(&f, "");
+    let set = r#","action":"set","change":{"archive":true},"sure":true,"keep":[]"#;
+    c.call("grant", r#","write":false"#, ok);
+    c.call("storage-v1", r#","action":"state","keep":[]"#, ok);
+    c.call("storage-v1", set, |v| {
+        assert!(
+            v["error"].text().starts_with("Salt okunur"),
+            "{}",
+            v["error"].text()
+        )
+    });
+    c.call("grant", r#","write":true"#, ok);
+    c.call("storage-v1", set, ok);
+}
 #[test]
 fn a_request_number_is_never_used_as_a_decision_id() {
     let f = Fixture::new("");

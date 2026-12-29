@@ -119,11 +119,38 @@ fn a_chat_of_claude_is_added_up_with_its_sub_agents() {
         .collect();
     // What the sub-agent did belongs to the turn that it ran in.
     assert_eq!(turns, [(0, 87, 3), (1000, 30, 2)]);
+    // The heaviest one stands first, with what was asked in it.
+    let words = [(AT, "İlk soru".into()), (AT + 1000, "İkinci soru".into())];
+    assert_eq!(told.words, words);
     // The next look reads only what is new.
     logs.add(&log, &[asks(2000, "Üç"), says(2003, "m6", 9, "")]);
     let told = ledgers.read(&log, &chat(Provider::Claude), LONG).unwrap();
     assert_eq!(told.stats.tokens.output, 126);
     assert_eq!((told.turns.len(), told.seconds), (3, 31));
+}
+
+#[test]
+fn the_heaviest_turns_leave_out_empty_ones_and_keep_the_order_of_equals() {
+    let turns = [0, 3, 3, 1, 9, 5, 0, 5, 3, 8].map(|n| {
+        let mut turn = Turn::default();
+        turn.stats.tokens.total = n;
+        turn
+    });
+    assert_eq!(heaviest(&turns, 5), [4, 9, 5, 7, 1]);
+    assert_eq!(heaviest(&turns[..3], 5), [1, 2]);
+    assert!(heaviest(&turns[..1], 5).is_empty() && heaviest(&turns, 0).is_empty());
+}
+
+#[test]
+fn a_turn_is_named_by_what_the_user_wrote_and_not_by_what_was_handed_over() {
+    use crate::{connection::Connection, handoff::Transfer};
+    let rows = [(true, "Eski soru"), (false, "Eski yanıt")];
+    let sent = Transfer::preview(Connection::Codex, String::new(), None, 0, 2, |i| rows[i]);
+    let text = format!("{}\n  Şimdi sen sürdür\nve bitir", sent.prefix);
+    assert_eq!(opening(&text), "Şimdi sen sürdür");
+    let talk = crate::handoff::headed("Eski", "Codex");
+    assert_eq!(opening(&format!("Buna bak\n{talk}\nalıntı")), "Buna bak");
+    assert_eq!(opening(&"ş".repeat(400)).chars().count(), WORDS);
 }
 
 #[test]

@@ -33,6 +33,8 @@ struct App {
     folders: bool,
     /// Automatically launch Huddlemux Desktop after a successful install/update/repair.
     auto_launch: bool,
+    /// Huddlemux has started this for an update: it begins by itself and leaves by itself.
+    renews: bool,
     env: EnvInfo,
     probed: bool,
     running: bool,
@@ -55,6 +57,7 @@ impl Default for App {
             selected: Mode::Both,
             folders: true,
             auto_launch: true,
+            renews: false,
             env: EnvInfo::default(),
             probed: false,
             running: false,
@@ -90,7 +93,10 @@ enum Action {
 
 fn spawn_gui() -> Result<(), String> {
     let root = install::root().map_err(|_| "Kurulum klasörü bulunamadı.".to_owned())?;
-    Command::new(install::gui(&root))
+    // Not in the folder of the setup: that one could not be removed as long as Huddlemux runs.
+    let gui = install::gui(&root);
+    Command::new(&gui)
+        .current_dir(gui.parent().unwrap_or(&root))
         .spawn()
         .map(|_| ())
         .map_err(|_| "Huddlemux açılamadı. Kurulum dizinini kontrol et.".to_owned())
@@ -101,6 +107,15 @@ fn update(app: &mut App, action: Action) -> Task<Action> {
         Action::EnvReady(env) => {
             app.env = env;
             app.probed = true;
+            if app.renews && app.result.is_none() {
+                match app.env.renewal() {
+                    Some(mode) => {
+                        (app.selected, app.folders) = (mode, install::in_menu());
+                        return update(app, Action::Install);
+                    }
+                    None => app.renews = false,
+                }
+            }
         }
         Action::Choose(m) if !app.running => {
             app.selected = m;
@@ -164,8 +179,13 @@ fn update(app: &mut App, action: Action) -> Task<Action> {
                     let should_launch =
                         app.auto_launch && outcome.as_ref().is_ok_and(|summary| summary.can_launch);
                     app.result = Some(outcome);
-                    if should_launch && spawn_gui().is_ok() {
+                    // After a failed update the old version is still there and goes on.
+                    let renews = std::mem::take(&mut app.renews);
+                    if (should_launch || renews) && spawn_gui().is_ok() {
                         app.launched_auto = true;
+                        if renews && matches!(app.result, Some(Ok(_))) {
+                            return iced::exit();
+                        }
                     }
                     return Task::perform(async { install::probe_env() }, Action::EnvReady);
                 }
@@ -850,7 +870,9 @@ fn view(app: &App) -> Element<'_, Action> {
 }
 
 fn main() -> ExitCode {
-    if let Some(arg) = std::env::args().nth(1) {
+    // The window of a running Huddlemux says this word: `desktop/src/preferences/about/setup.rs`.
+    let renews = std::env::args().skip(1).eq(["--update"]);
+    if !renews && let Some(arg) = std::env::args().nth(1) {
         let m = match arg.as_str() {
             "--both" => Mode::Both,
             "--cli" => Mode::Cli,
@@ -873,9 +895,12 @@ fn main() -> ExitCode {
     }
 
     let result = iced::application(
-        || {
+        move || {
             (
-                App::default(),
+                App {
+                    renews,
+                    ..App::default()
+                },
                 Task::batch([
                     app_icon::show(),
                     Task::perform(async { install::probe_env() }, Action::EnvReady),

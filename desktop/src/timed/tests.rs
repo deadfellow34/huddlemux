@@ -20,7 +20,23 @@ fn an_order_is_written_down_and_goes_out_in_a_chat_of_its_own() {
     let _ = a.update(Act::Keep.into());
     assert!(a.timed.all.is_empty());
     let _ = a.update(Act::At("8:30".into()).into());
-    let _ = a.update(Act::Day(1 << 6).into());
+    let says = |a: &App, words: &str| Screen::new().texts(a).iter().any(|t| t == words);
+    assert!(says(&a, "Her gün 08:30’da çalışır"));
+    let _ = a.update(Act::How(How::Picked).into());
+    for bit in 0..7 {
+        // Only the day of today is marked at first.
+        let on = |a: &App| match &a.timed.open {
+            Some(Window::Form(f)) => f.days & (1 << bit) != 0,
+            _ => false,
+        };
+        if on(&a) != (bit < 6) {
+            let _ = a.update(Act::Day(1 << bit).into());
+        }
+    }
+    assert!(says(
+        &a,
+        "Pzt, Sal, Çar, Per, Cum, Cmt günleri 08:30’da çalışır"
+    ));
     let _ = a.update(Act::Keep.into());
     let order = a.timed.all[0].clone();
     assert_eq!((order.at, order.days, order.on), (510, 0b011_1111, true));
@@ -47,9 +63,41 @@ fn an_order_is_written_down_and_goes_out_in_a_chat_of_its_own() {
 }
 #[test]
 fn days_are_named_shortly() {
-    assert_eq!(days(ALL_DAYS), "Her gün");
-    assert_eq!(days(0b11111), "Hafta içi");
-    assert_eq!(days(0b101), "Pzt, Çar");
+    assert_eq!(when::days(ALL_DAYS), "Her gün");
+    assert_eq!(when::days(0b11111), "Hafta içi");
+    assert_eq!(when::days(0b101), "Pzt, Çar");
+}
+#[test]
+fn a_job_can_go_out_only_once() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    let _ = a.update(Act::New.into());
+    let paste = std::sync::Arc::new("Rapor yaz".to_owned());
+    let paste = Action::Edit(iced::widget::text_editor::Edit::Paste(paste));
+    let _ = a.update(Act::Text(paste).into());
+    let _ = a.update(Act::How(How::Once).into());
+    let seen = Screen::new().texts(&a);
+    assert!(seen.iter().any(|t| t.starts_with("Bir kez, ")), "{seen:?}");
+    assert!(!seen.iter().any(|t| t == "Pzt"), "no day is asked for");
+    let _ = a.update(Act::Keep.into());
+    let order = &a.timed.all[0];
+    assert_eq!((order.once, order.days, order.on), (true, 0, true));
+}
+#[test]
+fn an_older_program_over_there_is_not_asked_to_send_once() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let _ = a.update(Act::New.into());
+    let paste = std::sync::Arc::new("Rapor yaz".to_owned());
+    let paste = Action::Edit(iced::widget::text_editor::Edit::Paste(paste));
+    let _ = a.update(Act::Text(paste).into());
+    let _ = a.update(Act::How(How::Once).into());
+    let _ = a.update(Act::Keep.into());
+    let why = "“Bir kez” için önce uzak bilgisayardaki Huddlemux’u güncelle.";
+    let seen = Screen::new().texts(&a);
+    assert!(seen.iter().any(|t| t == why), "{seen:?}");
 }
 #[test]
 fn an_order_for_another_computer_begins_a_chat_there() {

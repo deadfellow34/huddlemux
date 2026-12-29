@@ -715,3 +715,55 @@ textarea {
     border: 1px solid;
   }
 }
+
+/* What belongs to this device, below the chats of the computer. */
+.own {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 16px 12px;
+  border-top: 1px solid var(--edge);
+}
+.setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.setting small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.switch {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 26px;
+  border: 1px solid var(--strong);
+  border-radius: 13px;
+  background: var(--sunken);
+  appearance: none;
+  cursor: pointer;
+}
+.switch::before {
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: 18px;
+  border-radius: 50%;
+  background: var(--muted);
+  content: "";
+}
+.switch:checked {
+  border-color: var(--fg);
+  background: var(--fg);
+}
+.switch:checked::before {
+  inset: 3px 3px 3px auto;
+  background: var(--bg);
+}

@@ -4,12 +4,9 @@
 use super::Act;
 use crate::{
     app::{App, Msg, blocking},
-    dialog::Dialog,
     extra,
-    kit::{Look, field, press, press_small, segmented, switch},
-    theme::{Ink, surface, weight},
     toast::Toast,
-    view::{El, cut, glyph, small},
+    view::cut,
 };
 use huddlemux_core::{
     checkpoint::Checkpoint,
@@ -18,15 +15,8 @@ use huddlemux_core::{
     model::Provider,
     profile::{DecisionLog, ProjectProfile},
     sysinfo::HostHealth,
-    time,
 };
-use iced::{
-    Alignment::Center,
-    Length::Fill,
-    Task,
-    font::Weight,
-    widget::{Column, column, container, row, space},
-};
+use iced::Task;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -246,100 +236,6 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn checkpoint_card(&self, c: Ink) -> El<'_> {
-        let now = time::now();
-        let rows = self.extra.suite.checkpoints.iter().map(|cp| {
-            let when = time::ago(now.saturating_sub(cp.at));
-            let sure = self.extra.suite.checkpoint_sure.as_ref() == Some(&cp.id);
-            let press = Some(Act::CpRestore(cp.id.clone()).into());
-            container(
-                row![
-                    column![
-                        crate::lang::own(cut(&cp.label, 52))
-                            .size(12.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium)),
-                        small(
-                            format!("{when} · {}", &cp.tree[..cp.tree.len().min(8)]),
-                            c.muted
-                        )
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    press_small(
-                        if sure { "Eminim, geri al" } else { "Geri al" },
-                        if sure { Look::Danger } else { Look::Outline },
-                        press.filter(|_| !self.extra.suite.checkpoint_busy)
-                    )
-                ]
-                .spacing(8)
-                .align_y(Center),
-            )
-            .padding([8, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let add_bar = row![
-            field(
-                "Anlık görüntü etiketi (isteğe bağlı)…",
-                &self.extra.suite.checkpoint_label
-            )
-            .on_input(|s| Act::CpLabel(s).into())
-            .on_submit(Act::CpCapture.into()),
-            press(
-                "Anlık görüntü al",
-                Look::Primary,
-                Some(Act::CpCapture.into())
-            )
-        ]
-        .spacing(8)
-        .align_y(Center);
-        let empty = self
-            .extra
-            .suite
-            .checkpoints
-            .is_empty()
-            .then(|| small("Henüz anlık görüntü yok.", c.muted));
-        self.dialog(
-            Dialog {
-                sign: glyph("undo", c.fg, 18.),
-                title: super::DialogKind::Checkpoints.title().into(),
-                body: column![
-                    small(
-                        "Git geçmişini kirletmeden çalışma dosyalarının anlık görüntüsünü alır ve tek tıkla geri sarar (yerel ve SSH).",
-                        c.muted
-                    ),
-                    small(
-                        "Geri almadan önce şimdiki hal de kaydedilir. Sonradan eklenen dosyalar yerinde kalır.",
-                        c.muted
-                    ),
-                    row![
-                        small("Her mesajdan önce otomatik anlık görüntü al", c.fg),
-                        space().width(Fill),
-                        switch(
-                            self.prefs.auto_checkpoint,
-                            Act::CpAuto(!self.prefs.auto_checkpoint).into(),
-                            c
-                        )
-                    ]
-                    .align_y(Center),
-                    add_bar,
-                    empty,
-                    Column::with_children(rows).spacing(6)
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, Some(Act::CpRefresh.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 640.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
     // --- #10 Project Profile (`huddlemux.toml`) ---
     pub(super) fn profile_key(&self) -> String {
         Self::profile_key_of(self.current())
@@ -531,89 +427,6 @@ impl App {
         })
     }
 
-    pub(super) fn profile_card(&self, c: Ink) -> El<'_> {
-        let trusted = self.trusts_profile(&self.profile_key());
-        let prof = self.extra.suite.profiles.get(&self.profile_key());
-        let body: El<'_> = match prof.filter(|p| p.present) {
-            Some(p) => column![
-                small("Bu projede `huddlemux.toml` etkin:", c.success),
-                small(format!("Asistan: {}", if p.assistant.is_empty() { "—" } else { &p.assistant }), c.fg),
-                small(format!("Model: {}", if p.model.is_empty() { "—" } else { &p.model }), c.fg),
-                small(format!("Çaba: {}", if p.effort.is_empty() { "—" } else { &p.effort }), c.fg),
-                if p.held_mode.is_empty() {
-                    small(format!("İzin modu: {}", if p.mode.is_empty() { "—" } else { &p.mode }), c.fg)
-                } else {
-                    small(format!("İzin modu: {} · Dosyadan alınmaz", p.held_mode), c.gold)
-                },
-                small(format!("Doğrulama komutu: {}", if p.verify.is_empty() { "—" } else { &p.verify }), c.fg),
-                small(
-                    format!(
-                        "Olay kancaları: done={} · hata={}",
-                        if p.on_turn_done.is_empty() {
-                            "—"
-                        } else {
-                            &p.on_turn_done
-                        },
-                        if p.on_error.is_empty() {
-                            "—"
-                        } else {
-                            &p.on_error
-                        }
-                    ),
-                    c.muted,
-                ),
-                small(format!("on_checkpoint: {}",p.on_checkpoint),c.muted),
-                small(format!("allow: {} · deny: {}",p.allow.join(", "),p.deny.join(", ")),c.fg),
-                row![
-                    press_small("Komut kurallarını onayla", Look::Outline,Some(Act::ProfileRules(true).into())),
-                    press_small("Onayı kaldır", Look::Outline,Some(Act::ProfileRules(false).into()))
-                ].spacing(8),
-                row![
-                    small("Bu projenin [hooks] komutlarına güven", c.fg),
-                    space().width(Fill),
-                    switch(
-                        trusted,
-                        Act::ProfileTrustHooks(!trusted)
-                        .into(),
-                        c
-                    )
-                ]
-                .align_y(Center),
-                press(
-                    "Ayarları bu sohbete uygula",
-                    Look::Primary,
-                    Some(Act::ProfileApply.into()),
-                ),
-            ]
-            .spacing(8)
-            .into(),
-            None => column![
-                small(
-                    "Bu projede henüz `huddlemux.toml` yok. Oluşturarak varsayılan asistan, çaba ve doğrulama komutunu sabitleyebilirsin.",
-                    c.muted
-                ),
-                press("huddlemux.toml oluştur", Look::Primary, Some(Act::ProfileInit.into()))
-            ]
-            .spacing(10)
-            .into(),
-        };
-        self.dialog(
-            Dialog {
-                sign: glyph("settings", c.fg, 18.),
-                title: super::DialogKind::Profile.title().into(),
-                body: column![body],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, Some(Act::ProfileLoad.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 560.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
     // --- #11 Interactive MCP & Skills Manager ---
     pub(super) fn mcp_act(&mut self, act: Act) -> Task<Msg> {
         let active = self.panel_key(&self.extra.suite.mcp_request);
@@ -717,118 +530,6 @@ impl App {
             _ => {}
         }
         Task::none()
-    }
-
-    pub(super) fn mcp_card(&self, c: Ink) -> El<'_> {
-        let key = self
-            .panel_key(&self.extra.suite.mcp_request)
-            .unwrap_or_default();
-        let empty = Default::default();
-        let inv = if key == 0 {
-            &empty
-        } else {
-            &self.extra.suite.mcp
-        };
-        let srv_rows = inv.servers.iter().map(|s| {
-            container(
-                row![
-                    column![
-                        crate::lang::own(s.name.clone())
-                            .size(12.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium)),
-                        small(cut(&s.target, 56), c.muted)
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    switch(
-                        s.enabled,
-                        Act::McpToggleServer(key, s.name.clone(), !s.enabled).into(),
-                        c
-                    )
-                ]
-                .spacing(8)
-                .align_y(Center),
-            )
-            .padding([7, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let skill_rows = inv.skills.iter().take(40).map(|s| {
-            // Keep the protocol key for toggles, including on older SSH hosts.
-            let owner = match s.owner.as_str() {
-                "Ortak" => crate::lang::say("Paylaşılan"),
-                other => other.into(),
-            };
-            container(
-                row![
-                    container(small(format!("{} · {}", s.name, owner), c.fg)).width(Fill),
-                    switch(
-                        s.enabled,
-                        Act::McpToggleSkill(key, s.owner.clone(), s.name.clone(), !s.enabled)
-                            .into(),
-                        c
-                    )
-                ]
-                .spacing(8)
-                .align_y(Center),
-            )
-            .padding([6, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let add = row![
-            field("Sunucu adı", &self.extra.suite.mcp_name)
-                .width(150)
-                .on_input(|s| Act::McpName(s).into()),
-            field("Komut veya https:// URL", &self.extra.suite.mcp_target)
-                .on_input(|s| Act::McpTarget(s).into())
-                .on_submit(Act::McpAdd(key).into()),
-            press("Ekle", Look::Primary, Some(Act::McpAdd(key).into()))
-        ]
-        .spacing(8)
-        .align_y(Center);
-        let no_srvs = inv
-            .servers
-            .is_empty()
-            .then(|| small("Bu projede .mcp.json sunucusu yok.", c.muted));
-        let no_skills = inv
-            .skills
-            .is_empty()
-            .then(|| small("Kurulu beceri bulunamadı.", c.muted));
-        self.dialog(
-            Dialog {
-                sign: glyph("tools", c.fg, 18.),
-                title: super::DialogKind::Mcp.title().into(),
-                body: column![
-                    small(
-                        "Proje `.mcp.json` sunucularını ve kurulu becerileri aç/kapat (yerel ve SSH).",
-                        c.muted
-                    ),
-                    small(
-                        "Sunucular yalnızca sende ve Claude Code için kapanır. Açık sohbetlerde asistan yeniden başlayınca geçerli olur.",
-                        c.muted
-                    ),
-                    add,
-                    small(format!("MCP Sunucuları ({})", inv.servers.len()), c.muted),
-                    no_srvs,
-                    Column::with_children(srv_rows).spacing(5),
-                    small(format!("Beceriler ({})", inv.skills.len()), c.muted),
-                    no_skills,
-                    Column::with_children(skill_rows).spacing(5),
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, Some(Act::McpRefresh.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 680.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 
     // --- #13 Push-to-Talk Voice Dictation ---
@@ -952,92 +653,6 @@ impl App {
         }
     }
 
-    pub(super) fn webhook_card(&self, c: Ink) -> El<'_> {
-        let h = &self.extra.suite.hook;
-        let kinds = [
-            (
-                "Telegram",
-                h.kind == "telegram",
-                Act::HookKind("telegram".into()).into(),
-            ),
-            (
-                "Discord",
-                h.kind == "discord",
-                Act::HookKind("discord".into()).into(),
-            ),
-            (
-                "Webhook",
-                h.kind == "webhook",
-                Act::HookKind("webhook".into()).into(),
-            ),
-        ];
-        let fields: El<'_> = if h.kind == "telegram" {
-            column![
-                field("Telegram Bot Token (123456:ABC…)", &h.bot_token)
-                    .on_input(|s| Act::HookToken(s).into()),
-                field("Telegram Chat ID", &h.chat_id).on_input(|s| Act::HookChatId(s).into()),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            field("https:// webhook adresi", &h.url)
-                .on_input(|s| Act::HookUrl(s).into())
-                .into()
-        };
-        let toggle_row = |label: &'static str, on: bool, idx: u8| {
-            El::from(
-                row![
-                    small(label, c.fg),
-                    space().width(Fill),
-                    switch(on, Act::HookTrigger(idx, !on).into(), c)
-                ]
-                .align_y(Center),
-            )
-        };
-        let triggers = container(
-            column![
-                toggle_row("Yanıt bitince", h.on_done, 0),
-                toggle_row("Hata olunca", h.on_error, 1),
-                toggle_row("İzin beklerken", h.on_approval, 2),
-            ]
-            .spacing(10),
-        )
-        .padding([10, 12])
-        .width(Fill)
-        .style(move |_| surface(c.sunken, c.line(), 10.));
-        self.dialog(
-            Dialog {
-                sign: glyph("bell", c.fg, 18.),
-                title: super::DialogKind::Webhook.title().into(),
-                body: column![
-                    row![
-                        small("Dış bildirimleri aç", c.fg),
-                        space().width(Fill),
-                        switch(h.enabled, Act::HookEnabled(!h.enabled).into(), c)
-                    ]
-                    .align_y(Center),
-                    segmented(kinds, c),
-                    fields,
-                    triggers,
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press(
-                        "Test gönder",
-                        Look::Outline,
-                        (h.configured() && !self.extra.suite.hook_testing)
-                            .then(|| Act::HookTest.into())
-                    ),
-                    press("Kaydet", Look::Primary, Some(Act::HookSave.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 600.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
     // --- #15 Project Decision Log ---
     pub(super) fn decisions_act(&mut self, act: Act) -> Task<Msg> {
         let project = self.automation_project(self.current());
@@ -1127,76 +742,6 @@ impl App {
             _ => {}
         }
         Task::none()
-    }
-
-    pub(super) fn decisions_card(&self, c: Ink) -> El<'_> {
-        let rows = self.extra.suite.decisions.items.iter().rev().map(|d| {
-            container(
-                row![
-                    container(small(d.text.clone(), c.fg)).width(Fill),
-                    press_small(
-                        "Mesaja ekle",
-                        Look::Outline,
-                        Some(Act::DecInject(d.id).into())
-                    ),
-                    press_small("Sil", Look::Danger, Some(Act::DecRemove(d.id).into()))
-                ]
-                .spacing(6)
-                .align_y(Center),
-            )
-            .padding([8, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let add_bar = row![
-            field("Yeni proje kararı ekle…", &self.extra.suite.decision_input)
-                .on_input(|s| Act::DecInput(s).into())
-                .on_submit(Act::DecAdd.into()),
-            press("Ekle", Look::Primary, Some(Act::DecAdd.into()))
-        ]
-        .spacing(8)
-        .align_y(Center);
-        let empty = self
-            .extra
-            .suite
-            .decisions
-            .items
-            .is_empty()
-            .then(|| small("Henüz proje kararı yok.", c.muted));
-        self.dialog(
-            Dialog {
-                sign: glyph("list", c.fg, 18.),
-                title: super::DialogKind::Decisions.title().into(),
-                body: column![
-                    small(
-                        "Projedeki mimari kararları saklar; yanıtlardaki “Karar:” satırlarını otomatik çıkarabilir (yerel ve SSH).",
-                        c.muted
-                    ),
-                    row![
-                        small("Yanıtlardan “Karar:” satırlarını otomatik topla", c.fg),
-                        space().width(Fill),
-                        switch(
-                            self.extra.suite.auto_decisions,
-                            Act::DecAuto(!self.extra.suite.auto_decisions).into(),
-                            c
-                        )
-                    ]
-                    .align_y(Center),
-                    add_bar,
-                    empty,
-                    Column::with_children(rows).spacing(6)
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, Some(Act::DecRefresh.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 660.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 }
 

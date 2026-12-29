@@ -112,7 +112,7 @@ pub fn index(path: &Path) -> io::Result<Log> {
             l.source = crate::connection::Source::File(path.into());
             l.id = id.into();
             l.cwd = row["cwd"].text().into();
-            l.title = title(row["user"].text());
+            (l.title, l.first) = crate::naming::both(row["user"].text());
             l
         });
         log.model = title(row["model"].text());

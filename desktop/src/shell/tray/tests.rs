@@ -38,7 +38,7 @@ fn tell(a: &mut App, event: Event) {
 /// A chat behind the open one, at work.
 fn work(a: &mut App) {
     let chat = Chat::new(Provider::Claude, None).unwrap();
-    let mut t = Tab::new(9, chat, "Kargo takibi".into());
+    let mut t = crate::app::Tab::new(9, chat, "Kargo takibi".into());
     t.turn = 4;
     t.busy = true;
     t.begin_attempt("Başla".into(), None);
@@ -123,6 +123,16 @@ fn the_question_offers_it_for_once() {
     work(&mut a);
     cross(&mut a);
     assert!(a.asks_stop() && sees(&a, "Tepside sürdür"));
+    let mut w = crate::testing::Window::new();
+    let words = w.texts(&a);
+    assert!(
+        words
+            .iter()
+            .any(|t| t.starts_with("Tepside sürdürürsen yanıtlar sürer."))
+    );
+    // It stands at the end, where the main button of a question is.
+    let place = |name: &str| words.iter().rposition(|t| t == name).unwrap();
+    assert!(place("Tepside sürdür") > place("Vazgeç"));
     // Nobody has read the question yet.
     a.stay_immediately();
     assert!(a.asks_stop());

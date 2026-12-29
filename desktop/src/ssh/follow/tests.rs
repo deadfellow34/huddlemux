@@ -51,6 +51,11 @@ pub(in crate::ssh) fn app(follows: bool) -> (App, Host) {
         if v["op"] == "read" && v["before"].as_str().is_some_and(near_the_start) {
             return Ok(page(&[], 0));
         }
+        // Neither is what the answers of such a chat have changed, nor where it stands.
+        let turns = v["op"] == huddlemux_core::remote::bridge::turns::FEATURE;
+        if turns || crate::ssh::stub::asks_place(&v) {
+            return Ok(json!({}));
+        }
         let mut both = peer.0.lock().unwrap();
         both.0.push(v.clone());
         match both.1.is_empty() {
@@ -655,11 +660,12 @@ fn sync_details_show_only_acknowledged_sources() {
     let mut w = testing::Window::of(iced::Size::new(1200., 900.));
     w.texts(&a);
     w.settle(&mut a);
-    for msg in w.clicked(&a, "✓ Güncel") {
-        let task = a.update(msg);
-        for reply in w.carry(&a, task) {
-            let _ = a.update(reply);
-        }
+    // Nothing is said about it while the connection lives, the dots have the details.
+    assert!(!sees(&a, "Güncel değil"));
+    let id = a.current().id;
+    let task = a.update(Msg::Popup(Some(crate::app::Popup::SshAccess(id))));
+    for reply in w.carry(&a, task) {
+        let _ = a.update(reply);
     }
     assert!(sees(&a, "Sohbet · şimdi"));
     assert!(!sees(&a, "Alt ajanlar ·"));

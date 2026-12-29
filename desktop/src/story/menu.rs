@@ -98,6 +98,8 @@ impl App {
                 let msg = branch::Act::From(i, anew).into();
                 rows = rows.push(entry(sign, words, msg, false, c))
             }
+            let msg = crate::returned::Act::Ask(i).into();
+            rows = rows.push(entry("undo", crate::returned::HERE, msg, false, c));
             let msg = crate::shelf::Act::New(Some(i)).into();
             rows = rows.push(entry("quote", "İstem olarak kaydet…", msg, false, c))
         }

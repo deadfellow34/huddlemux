@@ -28,6 +28,7 @@ use crate::{
         ask::CARD,
     },
     subscription::{beside_told, clear_told, summary_told},
+    turns::Watch,
 };
 use std::{
     collections::VecDeque,
@@ -53,8 +54,12 @@ pub(super) struct Able {
     pub long: bool,
     /// It listens to what an assistant says by itself.
     pub hears: bool,
+    /// It knows that there can be more than one account.
+    pub accounts: bool,
     /// So many seconds a chat of it keeps an assistant that has nothing to do.
     pub rest: Option<u32>,
+    /// This computer does not go to sleep while the chat works.
+    pub awake: bool,
 }
 /// The longest rest that a window can ask for, half a day.
 const LONGEST: u32 = 12 * 60 * 60;
@@ -64,7 +69,12 @@ impl Able {
     /// The same window with what its message says of the rest. An older one says nothing.
     pub fn resting(self, v: &Value<'_>) -> Self {
         let rest = v[RESTS].number::<u32>().map(|n| n.clamp(1, LONGEST));
-        Self { rest, ..self }
+        let awake = v[crate::awake::WISH].yes();
+        Self {
+            rest,
+            awake,
+            ..self
+        }
     }
     fn room(self) -> usize {
         if self.long { ROOM } else { CARD }
@@ -91,9 +101,14 @@ pub(super) struct Slot {
     pub aide: Option<super::aide::Opened>,
     pub progress: Shared,
     pub detached: Option<Ticket>,
+    /// How much it should keep in mind, until that is kept under the name of the chat.
+    pub size: Option<crate::context_size::Size>,
     /// The window has the whole answer of the process that it was detached to.
     #[cfg(unix)]
     pub over: bool,
+    /// It was begun by another window, or by this one before it was closed. It goes on when
+    /// this one is not to write any more.
+    pub found: bool,
     way: Way,
     worker: Option<(line::Sender<Job>, thread::JoinHandle<()>)>,
 }
@@ -110,8 +125,9 @@ struct Job {
 pub(super) type Rights = (Mode, bool);
 /// The word in the answer to hello, and that of a mode for the running answer.
 pub const MODES: &str = "modes";
-/// How long a request waits while no window looks at the chat, so that whoever comes back
-/// after a night still finds it. With a window it waits as long as one of this computer.
+/// How long a permission waits while no window looks at the chat, so that whoever comes back
+/// after a night still finds it. With a window it waits as long as one of this computer. A
+/// question has no end: only the user can answer it.
 const PATIENCE: Duration = Duration::from_secs(12 * 60 * 60);
 struct Permit {
     key: u64,
@@ -125,7 +141,7 @@ impl Permit {
         self.answer.is_none() && !self.late()
     }
     fn late(&self) -> bool {
-        Instant::now() >= self.until
+        self.ask.permission() && Instant::now() >= self.until
     }
 }
 #[derive(Default)]
@@ -149,11 +165,18 @@ pub(super) struct State {
     /// Sub-agents and commands that the user ends, by the names that only this computer
     /// knows.
     ends: VecDeque<String>,
+    /// The MCP servers of the assistant, and what the user wants of them.
+    servers: Vec<crate::servers::Server>,
+    server_orders: VecDeque<crate::servers::Order>,
     /// The mode in force, as the assistant has told it. None inside: one without a name here.
     in_force: Option<Option<Mode>>,
     pub agents: Vec<crate::agents::Agent>,
     /// Commands that the assistant goes on running without waiting for them.
     left: Vec<crate::chores::Chore>,
+    /// The pages that these show.
+    pages: crate::chores::pages::Pages,
+    /// The last ones that have ended, for a window that still looks at one.
+    ended: VecDeque<crate::chores::Chore>,
     metrics: crate::remote::metrics::Metrics,
     /// For a window that wants to see what is in a step.
     steps: Kept,
@@ -162,6 +185,8 @@ pub(super) struct State {
     beside: Beside,
     /// Some of that comes to an end by itself.
     unfinished: bool,
+    /// Another program goes on with the chat.
+    gone: bool,
     active: bool,
     cancelled: bool,
     pub chat: Option<Chat>,
@@ -175,6 +200,8 @@ pub(super) struct State {
     permits: Vec<Permit>,
     /// Questions that nobody waits for. The next message of the user answers them.
     standing: Vec<Question>,
+    /// What the user could write next, as the assistant has said after its answer.
+    next: String,
     /// What the user has to know about an answer that did not arrive whole, or about a message
     /// that did not go out.
     notice: String,
@@ -187,6 +214,8 @@ pub(super) struct State {
     proposal: String,
     /// Where the turn ends in the session.
     mark: branch::Told,
+    /// The name of what it changed, see `crate::turns`. That is there a little later.
+    turn: String,
 }
 fn options(o: &OptionList) -> String {
     let items = o
@@ -209,8 +238,10 @@ impl Slot {
             progress: Default::default(),
             worker: None,
             detached: None,
+            size: None,
             #[cfg(unix)]
             over: false,
+            found: false,
             way: Way::default(),
         }
     }
@@ -239,6 +270,17 @@ impl Slot {
         let state = self.progress.lock();
         self.detached.is_none() && state.is_ok_and(|s| !s.cancelled && goes_on(&s))
     }
+    /// Another process can go on with the chat. An agent that only opens new ones would lose
+    /// it, and so would one that has not had its first message.
+    #[cfg(unix)]
+    pub(super) fn comes_back(&self) -> bool {
+        let rests = || self.progress.lock().is_ok_and(|s| s.idle_recoverable);
+        self.chat.connection.profile().is_none() || self.has_assistant() && rests()
+    }
+    #[cfg(not(unix))]
+    pub(super) fn comes_back(&self) -> bool {
+        false
+    }
     /// The window that sent the last message listens to what an assistant says by itself.
     pub(super) fn hears(&self) -> bool {
         self.way.able.hears
@@ -251,6 +293,10 @@ impl Slot {
         }
     }
     pub(super) fn release_idle(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Some(owner) = &self.detached {
+            return super::persistent::let_go(owner);
+        }
         if self.detached.is_some() || self.worker.as_ref().is_none_or(|(_, t)| t.is_finished()) {
             return false;
         }
@@ -269,6 +315,15 @@ impl Slot {
     }
     pub fn release(&mut self) {
         self.worker = None;
+        #[cfg(unix)]
+        if let Some(owner) = &self.detached {
+            super::persistent::let_go(owner);
+        }
+    }
+    /// An assistant works or rests in this process.
+    #[cfg(unix)]
+    pub fn has_assistant(&self) -> bool {
+        self.worker.as_ref().is_some_and(|(_, t)| !t.is_finished())
     }
     pub fn stop(&mut self) {
         if let Ok(mut s) = self.progress.lock() {
@@ -343,7 +398,7 @@ impl Slot {
         root: &Root,
         ticket: Option<Ticket>,
     ) -> Result<String, String> {
-        self.detached = None;
+        (self.detached, self.found) = (None, false);
         let state = Arc::new(Mutex::new(State {
             active: true,
             delivery: ticket.map(Tracker::begin).transpose()?,
@@ -471,7 +526,8 @@ impl Slot {
         let mut s = self.progress.lock().map_err(|_| STALE)?;
         if !s.active
             || s.cancelled
-            || !s.permits.is_empty()
+            // One that has its answer is only not taken away yet.
+            || s.permits.iter().any(Permit::open)
             || s.direction.is_some()
             || s.serial != serial
             || s.report_unknown
@@ -525,6 +581,7 @@ impl Slot {
     }
     /// With `seen` also the steps that have changed since then, with all they hold.
     pub fn poll(&mut self, offset: usize, seen: Option<(u64, Steps)>) -> Result<String, String> {
+        self.look_for_pages();
         let mut s = self.progress.lock().map_err(|_| STALE)?;
         if let Some(chat) = &s.chat {
             self.chat = chat.clone()
@@ -606,7 +663,8 @@ impl Slot {
         };
         let agents = crate::agents::encode(&s.agents);
         let standing = ask::standing(&s.standing);
-        let left = left::field(&s.left, seen.map(|(_, steps)| steps));
+        let left = left::field(&s.left, &s.pages, seen.map(|(_, steps)| steps))
+            + &servers::field(&s.servers, seen.is_some());
         let mode = s.in_force.map_or(String::new(), |real| {
             format!(r#""mode":"{}","#, real.map_or("?", Mode::name))
         });
@@ -623,7 +681,16 @@ impl Slot {
                 "" => String::new(),
                 plan => format!(r#""proposal":{},"#, quote(plan)),
             };
-            let told = s.mark.fields() + refused + &beside.unwrap_or_default() + &plan;
+            let next = match s.next.as_str() {
+                "" => String::new(),
+                next => format!(r#""next":{},"#, quote(next)),
+            };
+            let turn = match s.turn.as_str() {
+                "" => String::new(),
+                turn => format!(r#""turn":{},"#, quote(turn)),
+            };
+            let told =
+                s.mark.fields() + refused + &beside.unwrap_or_default() + &plan + &next + &turn;
             told + &commands::field(&s.commands)
         };
         Ok(format!(
@@ -647,6 +714,10 @@ const STOPS: Duration = Duration::from_secs(5);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.stop();
+        #[cfg(unix)]
+        if let Some(owner) = &self.detached {
+            super::persistent::let_go(owner);
+        }
         if let Some((tx, h)) = self.worker.take() {
             drop(tx);
             let start = Instant::now();
@@ -666,6 +737,12 @@ struct Output {
     room: usize,
 }
 impl Output {
+    /// How the assistant names the chat, once the answer is there.
+    fn session(&self) -> String {
+        let s = self.progress.lock().expect("SSH result");
+        let own = s.chat.as_ref().and_then(|chat| chat.id.clone());
+        own.or_else(|| s.session.clone()).unwrap_or_default()
+    }
     fn direction(&self, with_pictures: bool) -> Option<(String, Vec<Picture>)> {
         let mut s = self.progress.lock().ok()?;
         if s.cancelled || !s.permits.is_empty() {
@@ -708,6 +785,9 @@ impl Sink for Output {
     }
     fn take_end(&mut self) -> Option<String> {
         self.progress.lock().ok()?.ends.pop_front()
+    }
+    fn take_server(&mut self) -> Option<crate::servers::Order> {
+        self.progress.lock().ok()?.server_orders.pop_front()
     }
     fn take_direction(&mut self) -> Option<String> {
         self.direction(false).map(|(text, _)| text)
@@ -761,7 +841,8 @@ impl Sink for Output {
         let mut p = self.progress.lock().expect("SSH turn");
         match e {
             Event::Agents(rows) => p.agents = rows,
-            Event::Chores(rows) => p.left = rows,
+            Event::Chores(rows) => p.leaves(rows),
+            Event::Servers(rows) => p.servers = rows,
             Event::Limits(cards) => p.metrics.limits = Some(cards),
             Event::Failure(f) => p.failure = Some(f),
             Event::Options(opts, _) => p.settings = *opts,
@@ -784,6 +865,7 @@ impl Sink for Output {
             // Other windows are told the latest one in the numbers.
             Event::Remark(text) => p.steps.remark(&text),
             Event::Standing(list) => p.standing = list,
+            Event::Next(text) => p.next = text,
             // Only such a client gives answers that can fail to arrive.
             Event::Notice(text) if self.asks && known(&text) => p.notice = text,
             // The diffs of Claude Code go only to a window that asks for them.
@@ -942,19 +1024,22 @@ fn assistant() -> Engine {
 fn run(rx: Receiver<Job>) {
     let mut next = rx.next();
     while let Some(job) = next {
-        serve(job, &rx);
+        let watch = watch::Watch::start(&job);
+        serve(job, &rx, &watch);
         // Its assistant has ended by now, which takes a while.
         next = rx.last()
     }
 }
 /// The messages for one assistant, from the first one until it has rested for a while.
-fn serve(job: Job, rx: &Receiver<Job>) {
+fn serve(job: Job, rx: &Receiver<Job>, watch: &watch::Watch) {
     let mut engine = assistant();
     let mut last: Option<Last> = None;
     // Whoever holds the receipt of the last message says that something still works for it.
     let mut receipt: Option<Tracker> = None;
+    let mut records = None;
     let mut next = Some(job);
     while let Some(job) = next.take() {
+        watch.turn(&job);
         let mut chat = job.chat;
         (chat.mode, chat.plan) = job.way.rights;
         if last.is_none() {
@@ -977,17 +1062,46 @@ fn serve(job: Job, rx: &Receiver<Job>) {
         }
         sink.hud.capacity = sink.hud.capacity.or(job.way.capacity);
         sink.event(Event::Chores(engine.chores().to_vec()));
+        sink.event(Event::Servers(engine.servers().to_vec()));
         // The user can stop it meanwhile, and nobody else has to wait.
         if matches!(job.action, Action::Send(..)) {
             crate::checkpoint::Checkpoint::wait(&job.dir, || !sink.cancelled())
         }
+        let mut watch = None;
         let result = if sink.cancelled() || !allowed(&job.project, &job.dir, &chat) {
             Err(STALE.to_owned())
         } else {
+            // Its records stay for the next turn, which has only what is new to look at then.
+            records = records.or_else(|| crate::turns::store().ok());
+            watch = turn(&job.action).then(|| Watch::begin(&job.dir)).flatten();
             perform(&mut engine, &mut chat, job.action, &mut sink)
         };
+        if let Some(watch) = &mut watch {
+            watch.stop();
+            // A window looks at the history of the project as soon as the answer is there.
+            let archived = watch.archive();
+            let mut s = sink.progress.lock().expect("SSH result");
+            watch.id().clone_into(&mut s.turn);
+            if let Err(why) = archived {
+                s.notice = why
+            }
+        }
         sink.refresh();
+        let provider = chat.connection.provider();
         let recoverable = settle(chat, result, &engine, &mut sink, &mut receipt);
+        // The answer is there already. The files that it changed follow.
+        if let Some(watch) = watch {
+            watch.end(provider.bin(), &sink.session());
+        }
+        // Who wants to take the files back does not wait for the first look.
+        if !engine.speaks()
+            && sink
+                .progress
+                .lock()
+                .is_ok_and(|s| s.beside == Beside::Nothing)
+        {
+            receipt = None
+        }
         let rest = Between::new(job.way.able.limits());
         next = between(rx, &mut engine, rest, &mut sink, &mut receipt, recoverable);
         last = Some(Last::of(&sink.hud));
@@ -1005,11 +1119,7 @@ fn perform(
     action: Action,
     sink: &mut Output,
 ) -> Result<(), String> {
-    // The files as they were, to go back to.
-    let point = matches!(action, Action::Send(..) | Action::Listen)
-        .then(|| super::history::before(&chat.cwd))
-        .flatten();
-    let result = match action {
+    match action {
         Action::Send(text, paths) => files::send(engine, chat, (&text, &paths), sink),
         Action::Listen => engine.listen(chat, sink),
         Action::Load => {
@@ -1017,13 +1127,11 @@ fn perform(
             engine.open(chat, true, sink)
         }
         Action::Configure(k, v) => engine.configure(chat, &k, &v, sink),
-    };
-    if let Some(point) = point
-        && let Err(why) = super::history::finish(&chat.cwd, point)
-    {
-        sink.progress.lock().expect("SSH result").notice = why
     }
-    result
+}
+/// The assistant works on the files then.
+fn turn(action: &Action) -> bool {
+    matches!(action, Action::Send(..) | Action::Listen)
 }
 /// Publishes the answer at once, whatever still works for the chat. Gives whether another
 /// process could go on with the chat.
@@ -1092,7 +1200,7 @@ fn settle(
         Beside::Nothing
     };
     s.unfinished = engine.unfinished(&sink.hud.progress.agents);
-    s.left = engine.chores().to_vec();
+    s.leaves(engine.chores().to_vec());
     s.chat = Some(chat);
     s.active = false;
     s.permits.clear();
@@ -1123,10 +1231,17 @@ fn between(
             // An assistant that is gone is noticed by the look.
             let _ = engine.end(&id, &sink.hud.progress.agents);
         }
+        while let Some(order) = sink.take_server() {
+            engine.order_server(order)
+        }
         if let Some(mode) = sink.take_mode() {
             engine.rule(mode)
         }
-        engine.hand_over(sink.hud.progress.agents.running());
+        if engine.hand_over(sink.hud.progress.agents.running())
+            && let Ok(mut s) = sink.progress.lock()
+        {
+            s.gone = true
+        }
         if rest.look(engine, &mut sink.hud) {
             sink.agents()
         }
@@ -1137,7 +1252,10 @@ fn between(
             s.beside = rest.beside;
             s.unfinished = rest.unfinished();
             if s.left != engine.chores() {
-                s.left = engine.chores().to_vec()
+                s.leaves(engine.chores().to_vec())
+            }
+            if s.servers != engine.servers() {
+                s.servers = engine.servers().to_vec()
             }
             s.idle_recoverable =
                 recoverable && rest.beside == Beside::Nothing && engine.can_release();
@@ -1147,6 +1265,7 @@ fn between(
         }
         // An agent that cannot open the chat again holds all there is of it.
         if rest.over() && (recoverable || engine.local.is_none()) {
+            servers::asleep(sink);
             // One that came in this moment was taken for good by whoever sent it.
             return rx.within(Duration::ZERO).flatten();
         }
@@ -1161,6 +1280,8 @@ pub(super) mod left;
 mod numbers;
 #[cfg(test)]
 mod permits;
+pub(super) mod servers;
+mod watch;
 #[cfg(test)]
 pub(super) fn ready(provider: Provider) -> (Slot, impl Sink) {
     let (slot, mut out) = permits::turn(provider, true);
@@ -1201,6 +1322,19 @@ mod tests {
         out.progress.lock().unwrap().metrics.fields()
     }
 
+    #[test]
+    fn what_could_come_next_is_told_only_after_the_answer() {
+        let (mut slot, mut out) = ready(Provider::Claude);
+        out.event(Event::Next("Testleri \"de\" çalıştır".into()));
+        let told = |slot: &mut Slot| {
+            let text = slot.poll(0, None).unwrap();
+            let v = crate::json::parse(text.as_bytes()).unwrap();
+            v["next"].text().to_owned()
+        };
+        assert_eq!(told(&mut slot), "");
+        slot.progress.lock().unwrap().active = false;
+        assert_eq!(told(&mut slot), "Testleri \"de\" çalıştır");
+    }
     #[test]
     fn a_new_chat_has_its_session_as_soon_as_claude_names_it() {
         let (mut slot, mut out) = ready(Provider::Claude);
@@ -1323,6 +1457,7 @@ mod tests {
             provider: "codex".into(),
             revision: 1,
             session: "s1".into(),
+            account: Default::default(),
             own: false,
         };
         let shot = path.join("shot");

@@ -97,7 +97,13 @@ fn wrap(fields: &[(String, &'static str)], w: usize) -> Vec<String> {
     rows
 }
 
-struct PasteMode;
+pub(crate) struct PasteMode;
+impl PasteMode {
+    pub(crate) fn begin() -> io::Result<Self> {
+        io::stdout().write_all(b"\x1b[?2004h")?;
+        Ok(Self)
+    }
+}
 impl Drop for PasteMode {
     fn drop(&mut self) {
         let _ = io::stdout()
@@ -114,7 +120,8 @@ pub fn ask(action: &str, detail: &str) -> bool {
     let Some(items) = rows(detail) else {
         return false;
     };
-    let result = prompt(&literal(action), &items).unwrap_or(false);
+    let title = (style(GOLD, "İzin isteği"), literal(action));
+    let result = prompt(title, &items, "Bir kez izin ver").unwrap_or(false);
     print(&[if result {
         style(MINT, "  ✓  Bu işleme izin verildi")
     } else {
@@ -123,12 +130,31 @@ pub fn ask(action: &str, detail: &str) -> bool {
     result
 }
 
-fn prompt(action: &str, items: &[(String, &'static str)]) -> io::Result<bool> {
+/// A plan that waits for a go-ahead, all of it.
+pub fn plan(text: &str) -> bool {
+    if !enabled() || !io::stderr().is_terminal() || text.trim().is_empty() {
+        return false;
+    }
+    let mut items = Vec::new();
+    lines(text.trim_end(), &mut items);
+    let title = (style(GOLD, "Plan hazır"), String::new());
+    let result = prompt(title, &items, "Planı uygula").unwrap_or(false);
+    print(&[match result {
+        true => style(MINT, "  ✓  Plan onaylandı"),
+        false => style(GOLD, "  ×  Plan onaylanmadı"),
+    }]);
+    result
+}
+
+fn prompt(
+    (kind, action): (String, String),
+    items: &[(String, &'static str)],
+    yes: &str,
+) -> io::Result<bool> {
     let _raw = terminal::Guard::open()?;
     #[cfg(windows)]
     terminal::discard_pending()?;
-    let _paste_mode = PasteMode;
-    io::stdout().write_all(b"\x1b[?2004h")?;
+    let _paste_mode = PasteMode::begin()?;
     let mut block = Block::default();
     let mut input = terminal::input(false);
     let (mut size, mut rows) = ((0, 0), Vec::new());
@@ -158,12 +184,7 @@ fn prompt(action: &str, items: &[(String, &'static str)]) -> io::Result<bool> {
                 String::new()
             };
             let mut view = vec![
-                format!(
-                    " {}  {}{}",
-                    style(GOLD, "İzin isteği"),
-                    style(BOLD, action),
-                    style(DIM, count)
-                ),
+                format!(" {kind}  {}{}", style(BOLD, &action), style(DIM, count)),
                 rule(size.0 - 1),
             ];
             view.extend(rows.iter().skip(offset).take(page).cloned());
@@ -178,7 +199,7 @@ fn prompt(action: &str, items: &[(String, &'static str)]) -> io::Result<bool> {
             view.push(format!(
                 " {} {}",
                 option(false, "Reddet"),
-                option(true, "Bir kez izin ver")
+                option(true, yes)
             ));
             let help = if last > 0 {
                 " ↑↓ kaydır  ←→ seç  Enter onayla  Esc reddet"

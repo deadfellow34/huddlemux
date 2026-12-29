@@ -1,31 +1,25 @@
-//! #1 Multi-Agent Orchestrator Pipeline, #2 Auto-Verify Loop, and #3 Autonomous Sprint Mode.
+//! What runs by itself: a chain of assistants, the test after every answer, and the work of the
+//! board one after the other.
 mod flow;
 use super::{Act, DialogKind};
 use crate::{
     app::{App, Msg, Tab},
-    dialog::Dialog,
     extra,
-    kit::{Look, field, lamp, notice, press, press_small, segmented, switch},
-    theme::{Ink, surface, weight},
     toast::Toast,
     turn::Phase,
-    view::{El, cut, glyph, short_name, small},
+    view::{cut, short_name},
     worker::{Command, Message},
 };
 pub use flow::Flow;
-pub(super) use flow::MAX_ROWS;
+pub(super) use flow::{
+    Config as Rule, ENGINES, GATES, MAX_ROWS, MISSING_COST, NO_MATCHING_STAGE, SHARES,
+};
 use huddlemux_core::{
     connection::{Connection, Profile},
     jobs::wait::LONGEST,
     remote::bridge::CHECKS,
 };
-use iced::{
-    Alignment::Center,
-    Length::Fill,
-    Task,
-    font::Weight,
-    widget::{Column, column, container, row, space},
-};
+use iced::Task;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 
@@ -40,13 +34,6 @@ pub struct Project {
 impl Project {
     pub(super) fn storage_key(&self) -> (Option<String>, String) {
         (self.space.clone(), self.dir.clone())
-    }
-    #[cfg(test)]
-    pub(super) fn on_line(&self, line: Option<u64>) -> Self {
-        Self {
-            line,
-            ..self.clone()
-        }
     }
 }
 
@@ -100,7 +87,7 @@ pub struct PipelineState {
     pub preset: Option<u8>,
     pub steps: Vec<PipeStep>,
     pub active_step: Option<usize>,
-    flow: flow::Graph,
+    pub(super) flow: flow::Graph,
     pub running: bool,
 }
 
@@ -114,6 +101,15 @@ impl Default for PipelineState {
             flow: flow::Graph::default(),
             running: false,
         }
+    }
+}
+
+impl PipelineState {
+    /// Another chain comes into view. What the one before it left belongs to that one.
+    pub(super) fn takes(&mut self, steps: Vec<PipeStep>) {
+        self.steps = steps;
+        self.preset = None;
+        self.flow = flow::Graph::default();
     }
 }
 
@@ -193,17 +189,17 @@ pub struct VerifyState {
     pub(super) project: Option<Project>,
     /// The project above authorizes the command. Its last run may have
     /// verified a different working directory belonging to an isolated step.
-    tested: Option<Project>,
+    pub(super) tested: Option<Project>,
     /// A retry consumes only the budget of its own tab and next turn.
     attempts: HashMap<u64, (u64, u8)>,
     queue: VecDeque<Run>,
-    active: Option<Run>,
+    pub(super) active: Option<Run>,
     sequence: u64,
     failed: HashMap<u64, u64>,
     pub last_ok: Option<bool>,
-    evidence: flow::Evidence,
+    pub(super) evidence: flow::Evidence,
     ignore: Option<Run>,
-    cancel: Option<std::sync::mpsc::Sender<()>>,
+    pub(super) cancel: Option<std::sync::mpsc::Sender<()>>,
     pub last_output: String,
 }
 
@@ -215,7 +211,7 @@ impl VerifyState {
         self.evidence = flow::Evidence::default();
     }
 
-    fn result_for(&self, project: &Project) -> Option<&Project> {
+    pub(super) fn result_for(&self, project: &Project) -> Option<&Project> {
         self.tested.as_ref().filter(|tested| {
             self.active.is_none()
                 && self.last_ok.is_some()
@@ -264,12 +260,12 @@ fn hook_told(ok: bool, code: i32, said: &str) -> Result<(), String> {
 #[derive(Default)]
 pub struct SprintState {
     read_id: u64,
-    loading: bool,
-    preview: Option<(Project, Vec<(u64, String)>)>,
+    pub(super) loading: bool,
+    pub(super) preview: Option<(Project, Vec<(u64, String)>)>,
     pub running: bool,
-    stopping: bool,
+    pub(super) stopping: bool,
     pub queue: Vec<(u64, String)>,
-    current: Option<(u64, String, Run)>,
+    pub(super) current: Option<(u64, String, Run)>,
     pub report: Vec<(String, bool, String)>,
 }
 
@@ -341,10 +337,10 @@ impl App {
         effort: Option<String>,
     ) -> Result<(Run, Task<Msg>), String> {
         if !self.project_writable(&target) {
-            return Err("Hedef proje veya yazma izni kullanılamıyor.".into());
+            return Err("Projeye ulaşılamıyor veya yazma izni kapalı.".into());
         }
         if prompt.len() > crate::composer::MOST {
-            return Err("Mesaj sınırı 96 KiB.".into());
+            return Err("Mesaj çok uzun.".into());
         }
         if !huddlemux_core::secrets::scan(&prompt).is_empty() {
             return Err("Olası gizli bilgi bulundu. Mesajı gözden geçir.".into());
@@ -377,7 +373,7 @@ impl App {
             return None;
         }
         if !self.project_writable(&run.project) {
-            return Some(Err("Hedef proje veya yazma izni kullanılamıyor.".into()));
+            return Some(Err("Projeye ulaşılamıyor veya yazma izni kapalı.".into()));
         }
         if t.busy || t.waiting() {
             return None;
@@ -400,7 +396,7 @@ impl App {
     }
 
     /// Send a standalone message without taking attachments or text from the main composer.
-    pub(super) fn suite_send(&mut self, id: u64, text: String) -> Result<Task<Msg>, String> {
+    pub(crate) fn suite_send(&mut self, id: u64, text: String) -> Result<Task<Msg>, String> {
         let pos = self
             .tabs
             .iter()
@@ -434,7 +430,7 @@ impl App {
             return Err("Sohbet gönderime hazır değil. Ana sohbeti kontrol et.".into());
         }
         if text.len() > crate::composer::MOST {
-            return Err("Mesaj sınırı 96 KiB.".into());
+            return Err("Mesaj çok uzun.".into());
         }
         if self.judge(text.trim()) != crate::composer::Line::Message {
             return Err("Komutları ana sohbette çalıştır.".into());
@@ -490,298 +486,7 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn pipeline_card(&self, c: Ink) -> El<'_> {
-        let p = &self.extra.suite.pipeline;
-        let pro = &self.extra.suite.pro;
-        let target = p
-            .flow
-            .target()
-            .filter(|_| p.running)
-            .cloned()
-            .unwrap_or_else(|| self.automation_project(self.current()));
-        let place = match &target.space {
-            Some(space) => self
-                .ssh
-                .links
-                .get(space)
-                .map(|l| l.profile.place())
-                .unwrap_or_else(|| "SSH".into()),
-            None => crate::lang::say("Yerel").into_owned(),
-        };
-        let check = &self.extra.suite.verify;
-        let retries = if check.enabled
-            && check.project.as_ref() == Some(&target)
-            && !check.command.trim().is_empty()
-        {
-            check.max_retries.unwrap_or(1).min(5)
-        } else {
-            0
-        };
-        let available = self.project_writable(&target);
-        let access = crate::lang::say(if available {
-            "Proje erişimi hazır"
-        } else {
-            "Hedef proje veya yazma izni kullanılamıyor."
-        });
-        let preview = column![
-            small(format!("{place} · {}", target.dir), c.fg),
-            small(
-                format!(
-                    "{access} · {}",
-                    crate::lang::say(&format!(
-                        "Adım başına en fazla {retries} ek deneme. Ajan çağrıları token kullanır."
-                    ))
-                ),
-                if available { c.muted } else { c.red }
-            ),
-        ]
-        .spacing(4);
-        let nav = [
-            ("Şablonlar", pro.pipe_tab == 0, Act::PipeTab(0).into()),
-            ("Özel zincir", pro.pipe_tab == 1, Act::PipeTab(1).into()),
-            ("Ajan Konseyi", pro.pipe_tab == 2, Act::PipeTab(2).into()),
-        ];
-        if pro.pipe_tab == 1 {
-            let conns = [
-                ("Claude", pro.new_step_conn == 0, Act::CustomConn(0).into()),
-                ("Codex", pro.new_step_conn == 1, Act::CustomConn(1).into()),
-                (
-                    "Antigravity",
-                    pro.new_step_conn == 2,
-                    Act::CustomConn(2).into(),
-                ),
-            ];
-            let draft_rows = pro.draft_steps.iter().enumerate().map(|(i, s)| {
-                small(
-                    format!(
-                        "{}. {} ({}) — {}",
-                        i + 1,
-                        s.role,
-                        s.assistant,
-                        cut(&s.instruction, 55)
-                    ),
-                    c.fg,
-                )
-            });
-            let saved_rows = pro.custom_pipes.iter().enumerate().map(|(i, cp)| {
-                container(
-                    row![
-                        container(small(
-                            format!(
-                                "{} · {}",
-                                cp.name,
-                                cp.steps
-                                    .iter()
-                                    .map(|s| s.assistant.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" → ")
-                            ),
-                            c.fg
-                        ))
-                        .width(Fill),
-                        press_small(
-                            "Çalıştır",
-                            Look::Primary,
-                            (!p.running && available).then(|| Act::CustomRun(i).into())
-                        ),
-                        press_small("Sil", Look::Danger, Some(Act::CustomDelete(i).into()))
-                    ]
-                    .spacing(6)
-                    .align_y(Center),
-                )
-                .padding([7, 10])
-                .width(Fill)
-                .style(move |_| surface(c.sunken, c.line(), 8.))
-                .into()
-            });
-            return self.dialog(
-                Dialog {
-                    sign: glyph("swap", c.fg, 18.),
-                    title: super::DialogKind::Pipeline.title().into(),
-                    body: column![
-                        segmented(nav, c),
-                        preview,
-                        field("Çalıştırma hedefi…", &p.prompt)
-                            .on_input(|s| Act::PipePrompt(s).into()),
-                        small("Kayıtlı özel zincirler", c.muted),
-                        pro.custom_pipes
-                            .is_empty()
-                            .then(|| small("Henüz özel zincir kaydedilmedi.", c.muted)),
-                        Column::with_children(saved_rows).spacing(5),
-                        small("Yeni zincir oluştur", c.muted),
-                        field("Zincir adı (ör. Güvenlik denetimi)", &pro.new_pipe_name)
-                            .on_input(|s| Act::CustomName(s).into()),
-                        row![
-                            field("Adım rolü", &pro.new_step_role)
-                                .width(150)
-                                .on_input(|s| Act::CustomRole(s).into()),
-                            segmented(conns, c)
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                        row![
-                            field("Adım talimatı…", &pro.new_step_instr)
-                                .on_input(|s| Act::CustomInstr(s).into())
-                                .on_submit(Act::CustomAddStep.into()),
-                            press("Adım ekle", Look::Outline, Some(Act::CustomAddStep.into()))
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                        Column::with_children(draft_rows).spacing(4),
-                    ],
-                    bar: row![
-                        super::back_to_hub(),
-                        press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                        press(
-                            "Zinciri kaydet",
-                            Look::Primary,
-                            (!pro.new_pipe_name.trim().is_empty() && !pro.draft_steps.is_empty())
-                                .then(|| Act::CustomSave.into())
-                        )
-                    ],
-                    width: 680.,
-                    leave: extra::Act::Leave.into(),
-                },
-                c,
-            );
-        }
-        if pro.pipe_tab == 2 {
-            let busy = self.council_busy();
-            let id = pro.council_id;
-            let ready = pro
-                .council_tabs
-                .iter()
-                .filter(|m| matches!(self.council_result(m), Some(Ok(_))))
-                .count();
-            let partial = ready < pro.council_tabs.len();
-            let member_rows = pro.council_tabs.iter().enumerate().map(|(i, m)| {
-                let (st, tone, retry) = match self.council_result(m) {
-                    None => (crate::lang::say("Çalışıyor…").into_owned(), c.copper, false),
-                    Some(Err(why)) => (cut(&why, 55), c.red, true),
-                    Some(Ok(_)) => (crate::lang::say("Hazır").into_owned(), c.success, false),
-                };
-                container(
-                    row![
-                        lamp(tone),
-                        small(format!("{} · {st}", short_name(m.agent)), c.fg),
-                        space().width(Fill),
-                        retry.then(|| press_small(
-                            "Yeniden dene",
-                            Look::Outline,
-                            (!busy).then(|| Act::CouncilRetry(id, i).into())
-                        )),
-                        m.run.as_ref().ok().map(|run| press_small(
-                            "Sohbete git",
-                            Look::Outline,
-                            Some(Msg::Focus(run.tab))
-                        ))
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .padding([7, 10])
-                .width(Fill)
-                .style(move |_| surface(c.sunken, c.line(), 8.))
-                .into()
-            });
-            return self.dialog(
-                Dialog {
-                    sign: glyph("swap", c.fg, 18.),
-                    title: "Ajan Konseyi (3’lü hakem)".into(),
-                    body: column![
-                        segmented(nav, c),
-                        small(
-                            "Zor bir soruyu aynı anda Claude, Codex ve Antigravity’ye sorar; yanıtlar gelince tek hakem raporuyla birleştirir.",
-                            c.muted
-                        ),
-                        field("Konseye sorulacak soru veya karar…", &pro.council_prompt)
-                            .on_input(|s| Act::CouncilPrompt(s).into())
-                            .on_submit(Act::CouncilStart.into()),
-                        (id > 0).then(|| small(format!("#{id} · {}", cut(&pro.council_goal, 80)), c.fg)),
-                        Column::with_children(member_rows).spacing(6),
-                    ],
-                    bar: row![
-                        super::back_to_hub(),
-                        press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                        (ready > 0 && !busy).then(|| press(
-                            if partial { "Eksik görüşlerle özetle" } else { "Hakem sentezi oluştur" },
-                            Look::Outline,
-                            Some(Act::CouncilSynthesize(id, partial).into())
-                        )),
-                        if busy {
-                            press("Tümünü durdur", Look::Danger, Some(Act::CouncilStop(id).into()))
-                        } else {
-                            press(
-                                "Konseyi başlat",
-                                Look::Primary,
-                                (!pro.council_prompt.trim().is_empty()).then(|| Act::CouncilStart.into())
-                            )
-                        }
-                    ],
-                    width: 680.,
-                    leave: extra::Act::Leave.into(),
-                },
-                c,
-            );
-        }
-        let presets = [
-            (
-                "Plan → Kod → İncele",
-                p.preset == Some(0),
-                Act::PipePreset(0).into(),
-            ),
-            (
-                "Kodla → İncele",
-                p.preset == Some(1),
-                Act::PipePreset(1).into(),
-            ),
-            (
-                "Analiz → Uygula",
-                p.preset == Some(2),
-                Act::PipePreset(2).into(),
-            ),
-        ];
-        let input = field("Zincire verilecek hedef görev…", &p.prompt)
-            .on_input(|s| Act::PipePrompt(s).into())
-            .on_submit(Act::PipeStart.into());
-        let action = if p.running {
-            press("Durdur", Look::Danger, Some(Act::PipeStop.into()))
-        } else {
-            press(
-                "Zinciri başlat",
-                Look::Primary,
-                (available && !p.prompt.trim().is_empty()).then(|| Act::PipeStart.into()),
-            )
-        };
-        self.dialog(
-            Dialog {
-                sign: glyph("swap", c.fg, 18.),
-                title: super::DialogKind::Pipeline.title().into(),
-                body: column![
-                    segmented(nav, c),
-                    small(
-                        "Her adımın çıktısı bir sonraki asistana otomatik aktarılır (yerel ve SSH).",
-                        c.muted
-                    ),
-                    segmented(presets, c),
-                    preview,
-                    input,
-                    self.graph_editor(c)
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                    p.running.then(||press("Adım sonunda dur",Look::Outline,Some(Act::Flow(Flow::Pause).into()))),
-                    action
-                ],
-                width: 680.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
-    // --- #2 Auto-Verify Loop ---
+    // --- Auto-Verify Loop ---
     pub(crate) fn enable_verify(&mut self, command: &str) {
         let project = self.automation_project(self.current());
         let v = &mut self.extra.suite.verify;
@@ -896,7 +601,7 @@ impl App {
         if ok {
             v.last_ok = Some(true);
             v.failed.remove(&run.tab);
-            let message = crate::lang::say("Otomatik doğrulama geçti.");
+            let message = crate::lang::say("Test geçti.");
             let success = if v.project.as_ref() != Some(&run.project) {
                 format!("{message} · {}", cut(&run.project.dir, 90))
             } else {
@@ -914,12 +619,12 @@ impl App {
                 .verifies(&run, v.project.as_ref())
             || attempts >= max
         {
-            return self.toast(Toast::error(format!("Doğrulama başarısız (çıkış {code}).")));
+            return self.toast(Toast::error(format!("Test başarısız (çıkış kodu {code}).")));
         }
         let attempt = attempts + 1;
         let cmd = &v.command;
         let msg = format!(
-            "Otomatik doğrulama (`{cmd}`) çıkış kodu {code} ile başarısız oldu (deneme {attempt}/{max}). Lütfen hataları düzelt:\n```\n{out}\n```"
+            "`{cmd}` testi başarısız oldu (çıkış kodu {code}, deneme {attempt}/{max}). Hataları düzelt:\n```\n{out}\n```"
         );
         let sent = match self.suite_send(run.tab, msg) {
             Ok(task) => task,
@@ -950,7 +655,7 @@ impl App {
         Task::batch([
             sent,
             self.toast(Toast::new(format!(
-                "Doğrulama başarısız ({attempt}/{max}), asistana geri gönderildi."
+                "Test başarısız, hata asistana gönderildi ({attempt}/{max})."
             ))),
         ])
     }
@@ -978,7 +683,7 @@ impl App {
             return Task::done(
                 Act::VerifyDone(
                     sequence,
-                    Err("Hedef proje veya yazma izni kullanılamıyor.".into()),
+                    Err("Projeye ulaşılamıyor veya yazma izni kapalı.".into()),
                 )
                 .into(),
             );
@@ -1017,95 +722,7 @@ impl App {
         )
     }
 
-    pub(super) fn verify_card(&self, c: Ink) -> El<'_> {
-        let v = &self.extra.suite.verify;
-        let retries = [0u8, 1, 2, 3, 4, 5].map(|n| {
-            (
-                match n {
-                    0 => "0",
-                    4 => "4",
-                    1 => "1",
-                    2 => "2",
-                    3 => "3",
-                    _ => "5",
-                },
-                v.max_retries.unwrap_or(1) == n,
-                Act::VerifyRetries(n).into(),
-            )
-        });
-        let running = v.active.is_some();
-        let project = self.automation_project(self.current());
-        let here = v.project.as_ref() == Some(&project);
-        let tested = v.result_for(&project);
-        let target = v
-            .active
-            .as_ref()
-            .map(|run| &run.project)
-            .filter(|target| here || *target == &project)
-            .or(tested);
-        let enabled = v.enabled && here;
-        let command = if here { v.command.as_str() } else { "" };
-        let status = match (
-            running && target.is_some(),
-            v.last_ok.filter(|_| tested == Some(&project)),
-        ) {
-            (true, _) => Some(notice("info", c.copper, "Doğrulama çalışıyor…", c)),
-            (false, Some(true)) if v.evidence.before != v.evidence.current => None,
-            (false, Some(true)) => Some(notice("check", c.success, "Son doğrulama geçti.", c)),
-            (false, Some(false)) => Some(notice(
-                "warn",
-                c.red,
-                cut(v.last_output.lines().last().unwrap_or("Hata"), 120),
-                c,
-            )),
-            _ => None,
-        };
-        self.dialog(
-            Dialog {
-                sign: glyph("check", c.fg, 18.),
-                title: super::DialogKind::Verify.title().into(),
-                body: column![
-                    small(
-                        "Bu projenin her yanıtından sonra doğrula. Otomatik tekrarlar token kullanır.",
-                        c.muted
-                    ),
-                    row![
-                        small("Otomatik çalıştır", c.fg),
-                        space().width(Fill),
-                        switch(enabled, Act::VerifyToggle(!enabled).into(), c)
-                    ]
-                    .align_y(Center),
-                    field("Doğrulama komutu (ör. cargo check veya npm test)", command)
-                        .on_input_maybe((!running).then_some(|s| Act::VerifyCmd(s).into())),
-                    row![
-                        small("En fazla tekrar", c.fg),
-                        space().width(Fill),
-                        segmented(retries, c)
-                    ]
-                    .align_y(Center),
-                    target.map(|target|small(format!("{} · {}",crate::lang::pick("Doğrulama klasörü","Verification folder"),target.dir),c.fg)),
-                    status,
-                    tested.is_some().then(|| self.evidence_view(c))
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                    (here && v.cancel.is_some()).then(|| press("Durdur", Look::Danger, Some(Act::VerifyStop.into()))),
-                    press(
-                        "Şimdi dene",
-                        Look::Primary,
-                        (!command.trim().is_empty() && !running)
-                            .then(|| Act::VerifyRunNow.into())
-                    )
-                ],
-                width: 560.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
-    // --- #3 Autonomous Sprint / Night Runner ---
+    // --- Autonomous Sprint / Night Runner ---
     pub(super) fn refresh_sprint(&mut self, start: bool) -> Task<Msg> {
         let project = self.automation_project(self.current());
         let sp = &mut self.extra.suite.sprint;
@@ -1256,89 +873,10 @@ impl App {
         }
     }
 
-    pub(super) fn sprint_card(&self, c: Ink) -> El<'_> {
-        let sp = &self.extra.suite.sprint;
-        let preview = sp
-            .preview
-            .as_ref()
-            .filter(|(p, _)| *p == self.automation_project(self.current()));
-        let todos = preview
-            .map(|(_, items)| items.as_slice())
-            .unwrap_or_default();
-        let todo_count = todos.len();
-        let status = if sp.loading {
-            crate::lang::say("Yükleniyor…").into_owned()
-        } else if sp.stopping {
-            crate::app::STOPPING.to_owned()
-        } else if let Some((_, title, _)) = &sp.current {
-            format!("Şu an çalışıyor: {}", cut(title, 60))
-        } else if sp.running {
-            "Sıradaki görev hazırlanıyor…".into()
-        } else {
-            format!("İş panosunda bekleyen görev: {todo_count}")
-        };
-        let report_rows = sp.report.iter().map(|(title, ok, note)| {
-            let tone = if *ok { c.success } else { c.red };
-            container(
-                column![
-                    row![
-                        lamp(tone),
-                        crate::lang::own(cut(title, 70))
-                            .size(12.5)
-                            .color(c.fg)
-                            .font(weight(Weight::Medium))
-                    ]
-                    .spacing(6)
-                    .align_y(Center),
-                    small(note.clone(), c.muted)
-                ]
-                .spacing(4),
-            )
-            .padding([8, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, c.line(), 8.))
-            .into()
-        });
-        let btn = if sp.running {
-            press("Durdur", Look::Danger, Some(Act::SprintStop.into()))
-        } else {
-            press(
-                "İşleri başlat",
-                Look::Primary,
-                (todo_count > 0 && !sp.loading).then(|| Act::SprintStart.into()),
-            )
-        };
-        self.dialog(
-            Dialog {
-                sign: glyph("clock", c.fg, 18.),
-                title: super::DialogKind::Sprint.title().into(),
-                body: column![
-                    small(
-                        "İş panosundaki “Yapılacak” görevleri sırayla yeni sohbetlerde çalıştırıp sabah özet raporu çıkarır (yerel ve SSH).",
-                        c.muted
-                    ),
-                    small(status, c.fg),
-                    (!sp.running && !sp.loading).then(|| press_small("Yenile", Look::Outline, Some(Act::Open(DialogKind::Sprint).into()))),
-                    (!sp.running).then(|| Column::with_children(todos.iter().map(|(_, title)| small(cut(title, 90), c.muted))).spacing(4)),
-                    Column::with_children(report_rows).spacing(6)
-                ],
-                bar: row![
-                    super::back_to_hub(),
-                    press("İş panosu", Look::Outline, Some(crate::board::Act::Open.into())),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into())),
-                    btn
-                ],
-                width: 640.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
-
-    /// Watches completed turns to trigger #2 Auto-Verify, #14 Outbound Webhooks, and #15 Decision extraction.
+    /// Watches completed turns to trigger Auto-Verify, Outbound Webhooks, and Decision extraction.
     pub(super) fn turn_hooks_follow(&mut self) -> Task<Msg> {
         let mut tasks = Vec::new();
-        // Approval waiting webhook (#14)
+        // Approval waiting webhook
         let hook_on = self.extra.suite.hook.enabled && self.extra.suite.hook.configured();
         if hook_on && self.extra.suite.hook.on_approval {
             for (title, tool) in self.new_approvals() {
@@ -1368,7 +906,7 @@ impl App {
             } else {
                 String::new()
             };
-            // #14 Outbound Webhook on done/error
+            // Outbound Webhook on done/error
             if hook_on
                 && ((ok && self.extra.suite.hook.on_done)
                     || (!ok && self.extra.suite.hook.on_error))
@@ -1385,11 +923,12 @@ impl App {
                 } else {
                     t.error.clone()
                 };
+                let body = body + &self.remote.link_of(t.id);
                 std::thread::spawn(move || {
                     let _ = hook.send(&head, &body);
                 });
             }
-            // #15 Auto-extract decisions from finished replies
+            // Auto-extract decisions from finished replies
             if ok
                 && self.extra.suite.auto_decisions
                 && !answer.is_empty()
@@ -1450,7 +989,8 @@ impl App {
             {
                 let tab_title = &t.title;
                 let title = format!("İzin bekliyor · {tab_title}");
-                news.push((title, req.ask.action.clone()))
+                let link = self.remote.link_of(t.id);
+                news.push((title, req.ask.action.clone() + &link))
             }
         }
         news
@@ -2038,28 +1578,6 @@ mod tests {
         let _ = a.suite_follows();
         let begun: Vec<_> = a.tabs[1..].iter().map(|t| t.docs[0].raw.clone()).collect();
         assert_eq!(begun, ["Bir", "Son"]);
-    }
-
-    #[test]
-    fn split_send_targets_one_tab_and_preserves_both_drafts_on_rejection() {
-        let mut a = app();
-        let (worker, inbox) = Handle::idle();
-        a.tab().worker = Some(worker);
-        a.tab().draft = Content::with_text("Ana taslak");
-        let _ = a.suite_act(Act::Open(DialogKind::Split));
-        let _ = a.suite_act(Act::SplitDraft(0, "Bölme mesajı".into()));
-        let _ = a.suite_act(Act::SplitSend(0));
-        let sent = inbox.try_recv().unwrap();
-        assert!(
-            matches!(sent.cmd, Command::Send(m) if m.text == "Bölme mesajı" && m.pictures.is_empty())
-        );
-        assert_eq!(a.current().draft.text(), "Ana taslak");
-        assert_eq!(a.extra.suite.split.drafts[0], "");
-        let _ = a.suite_act(Act::SplitDraft(0, "Sıradaki".into()));
-        let _ = a.suite_act(Act::SplitSend(0));
-        assert!(inbox.try_recv().is_err());
-        assert_eq!(a.current().draft.text(), "Ana taslak");
-        assert_eq!(a.extra.suite.split.drafts[0], "Sıradaki");
     }
 
     #[test]

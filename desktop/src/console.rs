@@ -1,408 +1,429 @@
-//! Commands in the folder of the project, typed and read beside the chat. They run on the
-//! computer of the chat. It is no terminal: every line is a command of its own, and one that
-//! waits for keys gets none.
-use crate::lang::text;
+//! Terminals beside the chat: a shell in the folder of the project, here or over SSH, with
+//! keys, colours and programs that fill the screen. They belong to the folder and not to a
+//! chat, live on while nobody looks, and end with the window.
 use crate::{
-    app::{App, Msg, blocking},
+    app::{App, Msg, blocking, focus},
     extra,
-    kit::{Look, field, press, scroll},
-    navigation::{small_copying, small_tool, tool},
-    theme::{Ink, mono, surface},
+    panel::{self, Tab},
     toast::Toast,
-    view::{El, glyph, small},
 };
-use huddlemux_core::{actions::Round, jobs::State};
-use iced::{
-    Alignment::Center,
-    Color,
-    Length::Fill,
-    Task,
-    widget::{Column, column, container, operation, row},
+use iced::{Subscription, Task, futures::stream, widget::operation};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex, PoisonError, mpsc::Receiver},
+    time::Duration,
 };
-use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+mod boxes;
+mod colors;
+mod flow;
+mod glyphs;
+mod hands;
 mod keys;
+mod live;
+mod mouse;
+mod paint;
+mod pty;
+#[cfg(feature = "visual-test")]
+mod scenes;
+mod screen;
+mod seat;
+mod view;
 
-pub(crate) const TITLE: &str = "Komut satırı";
-pub(crate) const ORDER: &str = "Komut satırını aç";
-/// Runs a line where it has keys and a screen.
-const THERE: &str = "Terminalde çalıştır";
-const FIELD: &str = "console-line";
-const LIST: &str = "console-list";
-/// So many commands of a chat are kept, and so much of what each has printed.
-const KEPT: usize = 40;
-const TOLD: usize = 64 * 1024;
+pub(crate) use hands::took;
+use live::{Live, Typed};
+use seat::Seat;
 
+pub(crate) const TITLE: &str = "Terminal";
+pub(crate) const ORDER: &str = "Terminali aç";
+/// Terminals of one folder.
+const MOST: usize = 6;
+/// The app looks at a terminal that is not in view only so often.
+const REST: Duration = Duration::from_secs(1);
+
+/// Something that waits for an answer below the screen.
+#[derive(Clone, Debug, PartialEq)]
+enum Ask {
+    /// These lines would all run at once.
+    Paste(String),
+    /// A program runs in it.
+    Close,
+}
+struct One {
+    live: Arc<Live>,
+    seat: Seat,
+    /// The folder or the computer, until the program says something better.
+    name: String,
+    ask: Option<Ask>,
+}
 #[derive(Default)]
-pub struct Console {
-    line: String,
-    ran: Vec<Ran>,
-    /// Which of the earlier lines stands in the field, from the newest on.
-    back: Option<usize>,
+struct Group {
+    all: Vec<One>,
+    shown: usize,
 }
-/// By the chat.
-pub type Consoles = HashMap<u64, Console>;
-struct Ran {
-    n: u64,
-    line: String,
-    output: String,
-    job: Option<usize>,
-    /// None while it runs.
-    end: Option<Result<State, String>>,
-    /// It runs in a terminal, and nothing more is heard of it.
-    away: bool,
+impl Group {
+    fn now(&self) -> Option<&One> {
+        self.all.get(self.shown)
+    }
+    fn at(&self, id: u64) -> Option<usize> {
+        self.all.iter().position(|one| one.live.id == id)
+    }
 }
-/// What is known of a job: what it has printed, and its end.
-pub type News = (String, Option<State>);
+/// Where every terminal says that it has something new.
+#[derive(Clone)]
+struct Bell {
+    to: UnboundedSender<u64>,
+    from: Arc<Mutex<Option<UnboundedReceiver<u64>>>>,
+}
+impl Default for Bell {
+    fn default() -> Self {
+        let (to, from) = unbounded_channel();
+        let from = Arc::new(Mutex::new(Some(from)));
+        Self { to, from }
+    }
+}
+impl Hash for Bell {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.from).hash(state)
+    }
+}
+#[derive(Default)]
+pub struct Consoles {
+    /// By the computer and the folder.
+    groups: HashMap<String, Group>,
+    count: u64,
+    bell: Bell,
+}
+impl Consoles {
+    pub(crate) fn events(&self) -> Subscription<Msg> {
+        let rings = Subscription::run_with(self.bell.clone(), |bell| {
+            let mut from = bell.from.lock().unwrap_or_else(PoisonError::into_inner);
+            // There is one window that listens, as long as it lives.
+            let from = from.take();
+            stream::unfold(from, |from| async {
+                let mut from = from?;
+                from.recv().await.map(|id| (id, Some(from)))
+            })
+        });
+        rings.map(|id| Act::Woke(id).into())
+    }
+    fn one(&mut self, id: u64) -> Option<&mut One> {
+        let mut all = self.groups.values_mut().flat_map(|group| &mut group.all);
+        all.find(|one| one.live.id == id)
+    }
+    fn busy(&self) -> impl Iterator<Item = &One> {
+        let all = self.groups.values().flat_map(|group| &group.all);
+        all.filter(|one| one.live.busy())
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Act {
-    Line(String),
-    /// An earlier line, or a later one.
-    Back(bool),
-    Go,
-    Begun(u64, u64, Result<usize, String>),
-    Told(u64, u64, Result<News, String>),
-    Stop(u64),
-    /// A line once more, in a terminal.
+    /// There is something new in it.
+    Woke(u64),
+    /// Nobody looks at it, and it may ring again.
+    Rested(u64),
+    New,
+    Pick(u64),
+    Step(bool),
+    /// Closes it, or asks first when a program runs in it.
+    Close(u64),
+    /// Its program once more, after the end.
     Again(u64),
-    /// Whether the terminal has opened.
-    Away(u64, u64, Result<(), String>),
-    Clear,
+    /// Several lines are to be pasted.
+    Pasted(u64, String),
+    /// The answer to what stands below the screen.
+    Answer(u64, bool),
+    /// The same for a text that the program wants in the clipboard: the one that was shown, or
+    /// none.
+    Offer(u64, Option<Arc<str>>),
+    /// The marked text goes into the message.
+    Quote(u64),
+    /// Back to the message box.
+    Leave,
+    /// Writes this line into a terminal, and runs it if a button has said so.
+    Type(Result<String, String>, bool),
+    /// The line of a button that says run, with the place that it was meant for.
+    Runs(Option<String>, Result<String, String>),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
         extra::Act::Console(act).into()
     }
 }
-/// The end of a long text, from a whole line on.
-fn tail(text: &str) -> &str {
-    let Some(mut from) = text.len().checked_sub(TOLD) else {
-        return text;
-    };
-    while !text.is_char_boundary(from) {
-        from += 1
+impl Act {
+    /// Changes nothing that is kept.
+    pub fn quiet(&self) -> bool {
+        !matches!(self, Self::Quote(_))
     }
-    let text = &text[from..];
-    text.split_once('\n').map_or(text, |(_, rest)| rest)
+}
+fn into_screen() -> Task<Msg> {
+    operation::focus(screen::SCREEN)
 }
 
 impl App {
-    fn console(&self) -> Option<&Console> {
-        self.extra.consoles.get(&self.current().id)
+    /// The computer and the folder that the terminals of the open chat belong to.
+    fn console_key(&self) -> Option<String> {
+        let t = self.current();
+        match &t.ssh {
+            Some(target) => Some(format!("ssh\n{}", target.space)),
+            None if t.chat.cwd.as_os_str().is_empty() => None,
+            None => Some(format!("\n{}", t.chat.cwd.display())),
+        }
     }
-    /// Two lines for the pictures: one that is in a terminal, and one that needs it.
-    #[cfg(feature = "visual-test")]
-    pub(crate) fn console_shown(&mut self) {
-        let id = self.current().id;
-        let ran = |n, line: &str, output: &str, end, away| Ran {
-            n,
-            line: line.into(),
-            output: output.into(),
-            job: None,
-            end: Some(Ok(end)),
-            away,
-        };
-        let asks = "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper";
-        let own = self.extra.consoles.entry(id).or_default();
-        own.ran = vec![
-            ran(1, "ls", "README.md\nsrc\ntests\n", State::Done, false),
-            ran(2, "btop", "", State::Done, true),
-            ran(3, "sudo ls /var/root", asks, State::Failed, false),
-        ]
+    fn console_group(&self) -> Option<&Group> {
+        self.extra.consoles.groups.get(&self.console_key()?)
     }
-    /// Why no command can be run in this chat.
+    /// Why none can be opened for this chat.
     fn no_console(&self) -> Option<&'static str> {
-        self.current().ssh.as_ref()?;
-        self.no_far_run()
+        let t = self.current();
+        match t.ssh.is_some() {
+            true => self.ssh_link().is_none().then_some("Önce bağlan"),
+            false => t
+                .chat
+                .cwd
+                .as_os_str()
+                .is_empty()
+                .then_some("Önce klasör aç"),
+        }
+    }
+    fn console_seat(&self) -> Result<Seat, String> {
+        if self.current().ssh.is_none() {
+            return Ok(Seat::Here(self.current().chat.cwd.clone()));
+        }
+        let (bin, mut args) = self.far_seat(None)?;
+        // A pasted line that begins with "~." would end the connection. This terminal has a
+        // button for that.
+        args.splice(0..0, ["-e".into(), "none".into()]);
+        Ok(Seat::There(bin, args))
+    }
+    fn console_start(&mut self, seat: Seat, typed: Option<Typed>) -> Arc<Live> {
+        let own = &mut self.extra.consoles;
+        own.count += 1;
+        let (id, wake) = (own.count, own.bell.to.clone());
+        Live::start(id, wake, move || Ok((seat.program()?, typed)))
+    }
+    /// Opens another one in the folder of the chat.
+    fn console_new(&mut self, typed: Option<Typed>) -> Task<Msg> {
+        if let Some(why) = self.no_console() {
+            return self.toast(Toast::error(format!("{why}.")));
+        }
+        if self.console_group().is_some_and(|g| g.all.len() >= MOST) {
+            let words = format!("Bir projede en fazla {MOST} terminal açabilirsin.");
+            return self.toast(Toast::error(words));
+        }
+        let (key, seat) = match (self.console_key(), self.console_seat()) {
+            (Some(key), Ok(seat)) => (key, seat),
+            (None, _) => return Task::none(),
+            (_, Err(why)) => return self.toast(Toast::error(why)),
+        };
+        let name = match self.far_place() {
+            Some((_, _, name)) => name,
+            None => crate::sidebar::order::folder_name(&self.current().chat.cwd),
+        };
+        let live = self.console_start(seat.clone(), typed);
+        let group = self.extra.consoles.groups.entry(key).or_default();
+        group.all.push(One {
+            live,
+            seat,
+            name,
+            ask: None,
+        });
+        group.shown = group.all.len() - 1;
+        into_screen()
+    }
+    /// The user has gone to the tab. The first terminal opens by itself then, but not when the
+    /// panel only follows to another chat.
+    pub(crate) fn console_shows(&mut self) -> Task<Msg> {
+        let none = self.console_group().is_none_or(|g| g.all.is_empty());
+        let opens = match none && self.no_console().is_none() {
+            true => self.console_new(None),
+            false => into_screen(),
+        };
+        Task::batch([self.shells_look(), opens])
+    }
+    /// Whether terminals of this window have a program that would stop with it.
+    pub(crate) fn consoles_busy(&self) -> usize {
+        self.extra.consoles.busy().count()
+    }
+    /// Ends all of them. The receivers hear when they are gone.
+    pub(crate) fn consoles_close(&mut self) -> Vec<Receiver<()>> {
+        let groups = std::mem::take(&mut self.extra.consoles.groups);
+        let all = groups.into_values().flat_map(|group| group.all);
+        all.map(|one| one.live.close()).collect()
+    }
+    /// This one is in view.
+    fn console_seen(&self, id: u64) -> bool {
+        let now = self.console_group().and_then(Group::now);
+        self.panel_shows(Tab::Console) && now.is_some_and(|one| one.live.id == id)
     }
     pub(crate) fn console_act(&mut self, act: Act) -> Task<Msg> {
-        let id = self.current().id;
         match act {
-            Act::Line(line) => {
-                let own = self.extra.consoles.entry(id).or_default();
-                (own.line, own.back) = (line, None)
+            Act::Woke(id) if !self.console_seen(id) => {
+                let rest = async { tokio::time::sleep(REST).await };
+                return Task::perform(rest, move |()| Act::Rested(id).into());
             }
-            Act::Back(earlier) => {
-                let own = self.extra.consoles.entry(id).or_default();
-                let at = match (own.back, earlier) {
-                    (None, true) => Some(0),
-                    (None, false) => None,
-                    (Some(n), true) => Some(n + 1),
-                    (Some(n), false) => n.checked_sub(1),
-                };
-                let line = at.map(|n| own.ran.iter().rev().nth(n).map(|r| r.line.clone()));
-                match line {
-                    Some(Some(line)) => (own.line, own.back) = (line, at),
-                    None => (own.line, own.back) = Default::default(),
-                    Some(None) => {}
+            Act::Woke(id) | Act::Rested(id) => {
+                if let Some(one) = self.extra.consoles.one(id) {
+                    one.live.heard()
                 }
             }
-            Act::Go => {
-                let Some(own) = self.extra.consoles.get(&id) else {
-                    return Task::none();
-                };
-                let line = own.line.trim().to_owned();
-                if line.is_empty() {
-                    return Task::none();
-                }
-                if let Some(why) = self.no_console() {
-                    return self.toast(Toast::error(format!("{why}.")));
-                }
-                self.serial += 1;
-                let n = self.serial;
-                let away = keys::wanted(&line) && self.no_terminal().is_none();
-                let own = self.extra.consoles.entry(id).or_default();
-                (own.line, own.back) = Default::default();
-                own.ran.push(Ran {
-                    n,
-                    line: line.clone(),
-                    output: String::new(),
-                    job: None,
-                    end: None,
-                    away,
+            Act::New => return self.console_new(None),
+            Act::Pick(id) => {
+                self.console_group_do(|group| {
+                    if let Some(at) = group.at(id) {
+                        group.shown = at
+                    }
                 });
-                let old = own.ran.len().saturating_sub(KEPT);
-                own.ran.drain(..old);
-                let runs = match away {
-                    true => self.console_leaves(id, n, line),
-                    false => self.console_runs(id, n, line),
-                };
-                return Task::batch([runs, operation::snap_to_end(LIST)]);
+                return into_screen();
             }
-            Act::Again(n) => {
-                if let Some(why) = self.no_console().or(self.no_terminal()) {
-                    return self.toast(Toast::error(format!("{why}.")));
-                }
-                let Some(ran) = self.ran(id, n).filter(|ran| ran.end.is_some()) else {
-                    return Task::none();
-                };
-                // What it has printed without a terminal is of no use any more.
-                let line = ran.line.clone();
-                (ran.output, ran.job, ran.end, ran.away) = (String::new(), None, None, true);
-                return self.console_leaves(id, n, line);
+            Act::Step(back) => {
+                self.console_group_do(|group| {
+                    let count = group.all.len().max(1);
+                    let step = if back { count - 1 } else { 1 };
+                    group.shown = (group.shown + step) % count
+                });
+                return into_screen();
             }
-            Act::Away(id, n, opened) => {
-                if let Some(ran) = self.ran(id, n) {
-                    ran.end = Some(opened.map(|()| State::Done))
+            Act::Close(id) => return self.console_closes(id, false),
+            Act::Again(id) => return self.console_again(id),
+            Act::Pasted(id, text) => {
+                if let Some(one) = self.extra.consoles.one(id) {
+                    one.ask = Some(Ask::Paste(text))
                 }
             }
-            Act::Begun(id, n, begun) => {
-                let Some(ran) = self.ran(id, n) else {
-                    return begun.map_or_else(|_| Task::none(), |job| self.stop_job(id, job));
-                };
-                match begun {
-                    Ok(job) => ran.job = Some(job),
-                    Err(why) => ran.end = Some(Err(why)),
-                }
-                return self.console_looks(id, n);
+            Act::Answer(id, yes) => return self.console_answer(id, yes),
+            Act::Offer(id, yes) => return self.console_offered(id, yes),
+            Act::Quote(id) => return self.console_quotes(id),
+            Act::Leave => return focus(),
+            Act::Type(line, runs) => return self.console_types(line, runs),
+            Act::Runs(key, _) if key != self.console_key() => {
+                return self.toast(Toast::error("Sohbet değişti, komut çalıştırılmadı."));
             }
-            Act::Told(id, n, told) => {
-                let Some(ran) = self.ran(id, n) else {
-                    return Task::none();
-                };
-                let grew = match told {
-                    Ok((output, end)) => {
-                        let grew = output != ran.output;
-                        ran.output = output;
-                        ran.end = end.map(Ok);
-                        grew || ran.end.is_some()
-                    }
-                    Err(why) => {
-                        ran.end = Some(Err(why));
-                        true
-                    }
-                };
-                let down = match grew && self.current().id == id {
-                    true => operation::snap_to_end(LIST),
-                    false => Task::none(),
-                };
-                return Task::batch([down, self.console_looks(id, n)]);
-            }
-            Act::Stop(n) => {
-                let job = self.ran(id, n).and_then(|ran| ran.job);
-                return job.map_or_else(Task::none, |job| self.stop_job(id, job));
-            }
-            Act::Clear => {
-                if let Some(own) = self.extra.consoles.get_mut(&id) {
-                    own.ran.retain(|ran| ran.end.is_none())
-                }
-                return operation::focus(FIELD);
-            }
+            Act::Runs(_, line) => return self.console_types(line, true),
         }
         Task::none()
     }
-    fn ran(&mut self, id: u64, n: u64) -> Option<&mut Ran> {
-        let own = self.extra.consoles.get_mut(&id)?;
-        own.ran.iter_mut().find(|ran| ran.n == n)
+    fn console_group_do(&mut self, what: impl FnOnce(&mut Group)) {
+        let key = self.console_key();
+        let group = key.and_then(|key| self.extra.consoles.groups.get_mut(&key));
+        group.map(what).unwrap_or_default()
     }
-    /// The line goes to a terminal on the computer of the chat.
-    fn console_leaves(&self, id: u64, n: u64, line: String) -> Task<Msg> {
-        self.terminal_runs(line, move |opened| Act::Away(id, n, opened).into())
-    }
-    /// The user has typed the line, so the shell reads it.
-    fn console_runs(&mut self, id: u64, n: u64, line: String) -> Task<Msg> {
-        let line = format!("!{line}");
-        if self.current().ssh.is_some() {
-            let ask = json!({"action":"run","line":line});
-            return self.round_look(id, ask, move |begun| {
-                Act::Begun(id, n, begun.and_then(job_of)).into()
-            });
-        }
-        let (work, chat) = (self.work.clone(), self.current().chat.clone());
-        blocking(
-            move || {
-                let mut work = work.lock().map_err(|_| "Görevler kilitli.")?;
-                work.round_run(&chat, &line).and_then(job_of)
-            },
-            move |begun| Act::Begun(id, n, begun).into(),
-        )
-    }
-    /// Asks after a while what it has printed, as long as it runs.
-    fn console_looks(&mut self, id: u64, n: u64) -> Task<Msg> {
-        let there = self.tabs.iter().any(|t| t.id == id && t.ssh.is_some());
-        let job = self.ran(id, n).filter(|ran| ran.end.is_none());
-        let Some(job) = job.and_then(|ran| ran.job) else {
+    fn console_answer(&mut self, id: u64, yes: bool) -> Task<Msg> {
+        let Some(one) = self.extra.consoles.one(id) else {
             return Task::none();
         };
-        let done = move |told| Act::Told(id, n, told).into();
-        if there {
-            return self.far_printed(id, job, done);
+        match one.ask.take().filter(|_| yes) {
+            Some(Ask::Close) => return self.console_closes(id, true),
+            Some(Ask::Paste(text)) => {
+                let bytes = keys::pasted(&text, one.live.mode()).bytes;
+                one.live.keys(bytes)
+            }
+            None => {}
         }
-        let work = self.work.clone();
-        blocking(
-            move || {
-                std::thread::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 400 }));
-                let mut work = work.lock().map_err(|_| "Görevler kilitli.")?;
-                Ok(match work.outcome(job)? {
-                    Some(end) => (tail(&end.output).to_owned(), Some(end.brief.state)),
-                    None => (tail(&work.printed(job)?).to_owned(), None),
-                })
-            },
-            done,
-        )
+        into_screen()
     }
-    pub(crate) fn console_tab(&self, c: Ink) -> El<'_> {
-        let own = self.console();
-        let far = self.far_place();
-        let place = match &far {
-            Some((_, dir, name)) => format!("{name} · {dir}"),
-            None => self.current().chat.cwd.display().to_string(),
+    fn console_offered(&mut self, id: u64, yes: Option<Arc<str>>) -> Task<Msg> {
+        if let Some(one) = self.extra.consoles.one(id) {
+            let mut said = one.live.said();
+            // Another one that came meanwhile is asked about as well.
+            if yes.is_none() || said.offer == yes {
+                said.offer = None
+            }
+        }
+        match yes {
+            Some(text) => {
+                let copied = self.update(Msg::CopyText(text.to_string()));
+                Task::batch([copied, into_screen()])
+            }
+            None => into_screen(),
+        }
+    }
+    /// `sure`: the user knows that a program ends with it.
+    fn console_closes(&mut self, id: u64, sure: bool) -> Task<Msg> {
+        let Some(one) = self.extra.consoles.one(id) else {
+            return Task::none();
         };
-        let clear = own.is_some_and(|own| own.ran.iter().any(|ran| ran.end.is_some()));
-        let clear = clear.then(|| tool("trash", "Biten komutları temizle", Act::Clear.into(), c));
-        let head = row![
-            glyph(if far.is_some() { "globe" } else { "folder" }, c.muted, 14.),
-            container(small(place, c.muted)).width(Fill),
-            self.shell_here(c),
-            clear
-        ];
-        let there = self.no_terminal().is_none();
-        let rows = own.into_iter().flat_map(|own| &own.ran);
-        let rows = Column::with_children(rows.map(|ran| ran_view(ran, there, c))).spacing(14);
-        let none = own.is_none_or(|own| own.ran.is_empty()).then(|| {
-            let keys = match there {
-                true => "btop ve vim gibi tuş bekleyen programlar ayrı bir terminal penceresinde açılır.",
-                false => "Tuş bekleyen programlar (vim, parola sorusu) burada çalışmaz.",
-            };
-            let words = "Komutlar projenin klasöründe çalışır, her satır ayrı bir komuttur. Başka klasör için “cd alt && ls” gibi yaz.";
-            column![small(words, c.muted), small(keys, c.muted)].spacing(6)
-        });
-        let line = field(
-            "Komut yaz, Enter ile çalıştır",
-            own.map_or("", |own| &own.line),
-        )
-        .id(FIELD)
-        .font(mono())
-        .on_input(|s| Act::Line(s).into())
-        .on_submit(Act::Go.into());
-        let foot = row![
-            line,
-            tool("up", "Önceki komut", Act::Back(true).into(), c),
-            tool("down", "Sonraki komut", Act::Back(false).into(), c)
-        ];
-        let why = self
-            .no_console()
-            .map(|why| small(format!("{why}."), c.gold));
-        column![
-            container(head.spacing(8).align_y(Center)).padding([8, 14]),
-            scroll(container(column![none, rows]).padding([4, 14]))
-                .id(LIST)
-                .height(Fill),
-            container(column![why, foot.spacing(4).align_y(Center)].spacing(6)).padding(12)
-        ]
-        .into()
+        if !sure && one.live.busy() {
+            one.ask = Some(Ask::Close);
+            return self.console_act(Act::Pick(id));
+        }
+        // Nobody waits for the end here; the window does when it closes.
+        drop(one.live.close());
+        for group in self.extra.consoles.groups.values_mut() {
+            let Some(at) = group.at(id) else { continue };
+            group.all.remove(at);
+            if group.shown > at || group.shown >= group.all.len() {
+                group.shown = group.shown.saturating_sub(1)
+            }
+        }
+        self.extra.consoles.groups.retain(|_, g| !g.all.is_empty());
+        match self.console_group().is_some() {
+            true => into_screen(),
+            false => focus(),
+        }
     }
-}
-fn job_of(round: Round) -> Result<usize, String> {
-    match round {
-        Round::Begun(job, _) => Ok(job),
-        Round::Same => Err("Komut başlatılamadı.".into()),
+    fn console_again(&mut self, id: u64) -> Task<Msg> {
+        let fresh = self.console_group().and_then(|group| group.at(id));
+        // The way to the other computer may have changed since.
+        let fresh = fresh.and_then(|_| self.console_seat().ok());
+        let Some(one) = self.extra.consoles.one(id).filter(|one| one.live.over()) else {
+            return Task::none();
+        };
+        let seat = fresh.unwrap_or_else(|| one.seat.clone());
+        let live = self.console_start(seat.clone(), None);
+        if let Some(one) = self.extra.consoles.one(id) {
+            (one.live, one.seat, one.ask) = (live, seat, None)
+        }
+        into_screen()
     }
-}
-/// `there`: whether this computer can open a terminal for the chat.
-fn ran_view(ran: &Ran, there: bool, c: Ink) -> El<'_> {
-    let (words, tone) = match &ran.end {
-        None if ran.away => ("Terminal açılıyor", c.muted),
-        Some(Ok(_)) if ran.away => ("Terminalde açıldı", c.muted),
-        None => ("Çalışıyor", c.muted),
-        Some(Ok(State::Done)) => ("Bitti", c.success),
-        Some(Ok(State::Stopped)) => ("Durduruldu", c.muted),
-        Some(Ok(_)) => ("Hata", c.red),
-        Some(Err(why)) => (why.as_str(), c.red),
-    };
-    let stop = (ran.end.is_none() && ran.job.is_some())
-        .then(|| tool("stop", "Durdur", Act::Stop(ran.n).into(), c));
-    let copy = (!ran.output.is_empty()).then(|| {
-        small_copying(
-            "Çıktıyı kopyala",
-            Msg::CopyText(ran.output.clone()),
-            false,
-            c,
-        )
-    });
-    let again = Msg::from(Act::Again(ran.n));
-    let done = there && ran.end.is_some();
-    let missed = done && !ran.away && keys::missed(&ran.output);
-    let there = (done && !missed).then(|| small_tool("external", THERE, again.clone(), false, c));
-    let missed = missed.then(|| {
-        let words = small("Bu program gerçek bir terminal istiyor.", c.gold);
-        let words = container(words).width(Fill);
-        row![words, press(THERE, Look::Outline, Some(again))]
-            .spacing(8)
-            .align_y(Center)
-    });
-    let line = crate::lang::own(&ran.line)
-        .size(13)
-        .font(mono())
-        .color(c.fg)
-        .width(Fill)
-        .wrapping(text::Wrapping::WordOrGlyph);
-    let head = row![
-        glyph("shell", c.muted, 14.),
-        line,
-        small(words, tone),
-        there,
-        copy,
-        stop
-    ];
-    let output = ran.output.trim_end();
-    let output = (!output.is_empty()).then(|| {
-        let output = crate::lang::own(output)
-            .size(12.5)
-            .line_height(1.45)
-            .font(mono())
-            .color(c.fg)
-            .width(Fill)
-            .wrapping(text::Wrapping::WordOrGlyph);
-        container(output)
-            .padding([8, 10])
-            .width(Fill)
-            .style(move |_| surface(c.sunken, Color::TRANSPARENT, 8.))
-    });
-    column![head.spacing(8).align_y(Center), output, missed]
-        .spacing(6)
-        .into()
+    fn console_quotes(&mut self, id: u64) -> Task<Msg> {
+        let one = self.extra.consoles.one(id);
+        match one.and_then(|one| hands::marked(&one.live)) {
+            Some(text) => self.add_to_message(&crate::quote::quoted(&text)),
+            None => self.toast(Toast::new("Önce terminalde yazı seç.")),
+        }
+    }
+    /// Opens the tab and writes the line where nobody has typed yet.
+    fn console_types(&mut self, line: Result<String, String>, runs: bool) -> Task<Msg> {
+        let line = match line {
+            Ok(line) if line.chars().any(char::is_control) => Err("Komut tek satır olmalı.".into()),
+            line => line,
+        };
+        let line = match line {
+            Ok(line) => line,
+            Err(why) => return self.toast(Toast::error(why)),
+        };
+        if let Some(why) = self.no_console() {
+            return self.toast(Toast::error(format!("{why}.")));
+        }
+        let typed = Typed { line, runs };
+        let free = |one: &&One| !one.live.used() && !one.live.over();
+        let free = self.console_group().and_then(Group::now).filter(free);
+        let task = match free {
+            Some(one) => {
+                one.live.line(typed);
+                Task::none()
+            }
+            None => self.console_new(Some(typed)),
+        };
+        // There is one now, so the tab opens none.
+        let shows = self.update(panel::Act::Show(Tab::Console).into());
+        Task::batch([task, shows])
+    }
+    /// Whether a line of ours can run beside the chat, on this computer.
+    pub(crate) fn console_here(&self) -> bool {
+        self.current().ssh.is_none() && self.no_console().is_none()
+    }
+    /// Finds the line beside the window and runs it in a terminal beside the chat.
+    pub(crate) fn console_runs(
+        &self,
+        line: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) -> Task<Msg> {
+        let key = self.console_key();
+        blocking(line, move |line| Act::Runs(key.clone(), line).into())
+    }
 }
 
 #[cfg(all(test, unix))]

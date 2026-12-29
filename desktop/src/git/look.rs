@@ -8,13 +8,14 @@ use crate::{
 use huddlemux_core::git::{self, log::Entry};
 use iced::Task;
 use std::{
+    ops::ControlFlow::{Break, Continue},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 /// Commits that are read at once.
-const PAST: u32 = 60;
+pub(super) const PAST: u32 = 60;
 /// Files change all the time while an assistant works.
 const LIVE: Duration = Duration::from_secs(3);
 /// A repository that takes long to look at is asked less often: it rests this
@@ -72,8 +73,22 @@ impl App {
     }
     /// Does this once it is known what changed. When Git cannot tell, the page says why.
     pub(super) fn wish(&mut self, dir: PathBuf, call: Call) -> Task<Msg> {
-        self.repos.entry(dir.clone()).or_default().wish = Some(call);
-        self.look_at(dir, true)
+        if let Some(repo) = self.at_hand(&dir) {
+            repo.wish = Some(call)
+        }
+        self.look_anew(&dir)
+    }
+    /// Now it is known.
+    pub(super) fn fulfil(&mut self, dir: PathBuf) -> Task<Msg> {
+        let repo = self.at(&dir).filter(|repo| repo.status.is_some());
+        let Some(call) = repo.and_then(|repo| repo.wish.take()) else {
+            return Task::none();
+        };
+        match self.deed(dir.clone(), call) {
+            Break(task) => task,
+            Continue(call) if super::there::is_far(&dir) => self.far_click(call),
+            Continue(call) => self.git_click(dir, call),
+        }
     }
     pub(super) fn looked(
         &mut self,
@@ -99,8 +114,10 @@ impl App {
         }
         let none = repo.trouble == git::status::NONE;
         let failed = !repo.trouble.is_empty();
-        let wish = repo.wish.take().filter(|_| repo.status.is_some());
-        let wish = wish.map_or_else(Task::none, |call| self.git_click(dir.to_owned(), call));
+        if repo.status.is_none() {
+            repo.wish = None
+        }
+        let wish = self.fulfil(dir.to_owned());
         if !open {
             return wish;
         }
@@ -120,9 +137,17 @@ impl App {
     /// What the page shows after a look.
     pub(super) fn open_first(&mut self, dir: &Path, wide: bool) -> Task<Msg> {
         let page = self.git_there();
+        let due = page && self.at(dir).is_some_and(Repo::past_due);
+        let past = match due {
+            true => self.read_past(dir.to_owned(), 0),
+            false => Task::none(),
+        };
+        Task::batch([past, self.open_next(dir, wide, page)])
+    }
+    fn open_next(&mut self, dir: &Path, wide: bool, page: bool) -> Task<Msg> {
         match self.wanted() {
             Some(Ok(side)) => return self.show(side),
-            Some(Err(told)) => return Task::batch([told, self.open_first(dir, wide)]),
+            Some(Err(told)) => return Task::batch([told, self.open_next(dir, wide, page)]),
             None => {}
         }
         let Some(repo) = self.repos.get_mut(dir) else {
@@ -138,12 +163,7 @@ impl App {
             .first()
             .filter(|side| wide && (page || !side.committed()))
         {
-            // The words of a commit come with the list of them.
-            let past = match (&side, repo.pane) {
-                (Side::Commit(_), Pane::Changes) => self.read_past(dir.to_owned(), 0),
-                _ => Task::none(),
-            };
-            return Task::batch([past, self.show(side)]);
+            return self.show(side);
         }
         match repo.side {
             Side::All | Side::File(_) => self.read_sheet(dir.to_owned()),
@@ -170,6 +190,13 @@ impl App {
     pub(super) fn git_wide(&self) -> bool {
         // Beside the chat the list stands over the file.
         self.beside() || self.width - self.left_width() >= super::view::WIDE
+    }
+    /// Turns to it, wherever the repository is.
+    pub(super) fn shows(&mut self, side: Side) -> Task<Msg> {
+        match self.current().ssh {
+            Some(_) => self.far_show(side),
+            None => self.show(side),
+        }
     }
     pub(super) fn show(&mut self, side: Side) -> Task<Msg> {
         let Some(dir) = self.git_folder() else {
@@ -279,38 +306,6 @@ impl App {
             Pane::Whole => self.read_since(dir),
         };
         Task::batch([top, read])
-    }
-    pub(super) fn read_past(&self, dir: PathBuf, skip: u32) -> Task<Msg> {
-        let at = dir.clone();
-        let filters = self
-            .repos
-            .get(&dir)
-            .map(|r| r.applied_filters.clone())
-            .unwrap_or_default();
-        let sent = filters.clone();
-        blocking(
-            move || git::log::filtered(&dir, skip, PAST, &filters),
-            move |r| Call::Past(at.clone(), skip, sent.clone(), r).into(),
-        )
-    }
-    pub(super) fn past_came(
-        &mut self,
-        dir: &Path,
-        skip: u32,
-        result: Result<Vec<Entry>, String>,
-    ) -> Task<Msg> {
-        let wide = self.git_wide() && self.git_folder().as_deref() == Some(dir);
-        let Some(repo) = self.repos.get_mut(dir) else {
-            return Task::none();
-        };
-        let list = match result {
-            Ok(list) => list,
-            Err(e) => return self.toast(Toast::error(e)),
-        };
-        let ends = list.len() < PAST as usize;
-        keep_past(repo, skip as usize, list, ends);
-        let first = repo.first().filter(|_| wide && repo.pane == Pane::Past);
-        first.map_or_else(Task::none, |side| self.show(side))
     }
     /// The turn of a chat has ended: its folder looks different now.
     pub(crate) fn git_after(&mut self, id: u64) -> Task<Msg> {

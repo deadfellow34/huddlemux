@@ -52,7 +52,7 @@ impl From<Act> for Msg {
     }
 }
 /// The words as a quote in Markdown, with room below for what is said about them.
-fn quoted(words: &str) -> String {
+pub(crate) fn quoted(words: &str) -> String {
     let line = |line: &str| match line.trim_end() {
         "" => ">\n".to_owned(),
         line => format!("> {line}\n"),

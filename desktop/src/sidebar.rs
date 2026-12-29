@@ -12,6 +12,7 @@ use crate::{
     notes,
     permit::Want,
     shortcuts::Do,
+    ssh::places::{self, Anchor},
     theme::{Ink, RADIUS, colors, control, surface, weight},
     view::{El, glyph, icon, line, short_name, small},
 };
@@ -272,7 +273,7 @@ impl Tab {
         if words.trim().is_empty() {
             self.title.clone()
         } else {
-            huddlemux_core::model::title(&words)
+            huddlemux_core::naming::of(&words)
         }
     }
     /// What the list says about an open chat, None when its age is enough.
@@ -310,6 +311,9 @@ impl Tab {
             Some(Standing::new("warn", reason, c.red))
         } else if self.proposed().is_some() {
             Some(Standing::new(Want::Plan.sign(), "Plan hazır", c.gold))
+        } else if let Some(words) = self.after_words() {
+            let tone = c.provider(self.chat.connection.provider());
+            Some(Standing::new(LAMP, words, tone))
         } else if self.fresh {
             Some(Standing::new("check", "Yanıt hazır", c.success))
         } else if self.docs.is_empty() && self.chat.id.is_none() {
@@ -357,6 +361,7 @@ impl App {
     /// Rebuilds the list after a scan, a change of state or a new filter.
     pub(crate) fn arrange(&mut self) {
         let now = time::now();
+        self.settle_logs(now);
         let current = self.current().id;
         let mut taken = vec![false; self.library.rows.len()];
         let (mut chats, mut who) = (Vec::new(), Vec::new());
@@ -364,7 +369,7 @@ impl App {
             if let Some(i) = record {
                 taken[i] = true;
             }
-            let active = t.busy || self.works_there(t) || t.makes() || t.waiting();
+            let active = t.at_work() || self.works_there(t) || t.awaits_user();
             // The list of one project shows these of other projects too.
             let shown = active || t.stands_still() || t.id == current;
             let started = t.chat.id.is_some() || !t.docs.is_empty() || active;
@@ -392,7 +397,7 @@ impl App {
                 ArchiveRow::Open(t.id, record.map(|(i, _)| i)),
                 Spot {
                     active,
-                    waiting: t.waiting(),
+                    waiting: t.awaits_user(),
                     pinned: self
                         .pinned_as(
                             Some(t),
@@ -409,13 +414,13 @@ impl App {
             }
         }
         let sources = self.handoff_sources(self.library.rows.iter().enumerate().map(|(i, r)| {
-            let now = taken[i] || self.live.runs(&r.key);
+            let now = taken[i] || self.live.works(&r.key);
             let last = r.last.max(self.live.last(&r.key).unwrap_or(0));
             (r.key.as_str(), if now { i64::MAX } else { last })
         }));
         for (i, r) in self.library.rows.iter().enumerate() {
             if !taken[i] && self.in_scope(&r.chat.cwd, false) {
-                let active = self.live.runs(&r.key);
+                let active = self.live.works(&r.key);
                 if !active && sources.contains(r.key.as_str()) {
                     continue;
                 }
@@ -440,6 +445,14 @@ impl App {
         for ((_, spot), rank) in chats.iter_mut().filter(works).zip(ranks) {
             spot.rank = rank
         }
+        // Whatever the list is narrowed to, these say something.
+        let closed = self.library.rows.iter().enumerate();
+        let closed = closed.filter(|(i, r)| {
+            let later = || self.notes.later(&r.key) && !self.notes.away(&r.key, r.last);
+            !taken[*i] && (self.live.works(&r.key) || later())
+        });
+        let closed = closed.map(|(i, _)| i).collect();
+        self.waiting_kept(closed);
         self.groups.clear();
         let folder = |row: &ArchiveRow| self.notes.folder(&self.row_key(*row)?).map(str::to_owned);
         let (chats, folders) = filed(chats, folder);
@@ -488,16 +501,17 @@ impl App {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         for t in &self.tabs {
-            (t.id, t.busy, t.waiting(), t.unread, t.fresh).hash(&mut h);
+            (t.id, t.busy, t.awaits_user(), t.unread, t.fresh).hash(&mut h);
             (t.runs_there(), t.proposed(), t.overdue()).hash(&mut h);
             (t.docs.is_empty(), t.makes(), &t.title, &t.chat.id).hash(&mut h);
+            t.how().hash(&mut h);
         }
         h.finish()
     }
 
     pub fn sidebar(&self, c: Ink) -> El<'_> {
         // Reserve space for both controls when the native title bar is absent.
-        let name: El = if self.prefs.left < if self.extra.bar.on { 236. } else { 276. } {
+        let name: El = if self.list_width() < if self.extra.bar.on { 236. } else { 276. } {
             space().width(Fill).into()
         } else {
             fit::own("Huddlemux")
@@ -520,12 +534,12 @@ impl App {
             ))
         ]
         .height(BRAND_H)
-        .spacing(if self.prefs.left < 248. { 4 } else { 8 })
+        .spacing(if self.list_width() < 248. { 4 } else { 8 })
         .align_y(Center)
         .padding(Padding::ZERO.left(9));
         let destination = |sign, label: &'static str, page| {
             let msg = Msg::Page(page);
-            if self.prefs.left >= 266. {
+            if self.list_width() >= 266. {
                 return entry(sign, label, msg, false, c);
             }
             let face = row![icon(sign, c.muted), small(label, c.fg)]
@@ -570,7 +584,7 @@ impl App {
         container(column![above.padding(clear), list, below.padding(clear)])
             .padding(Padding::ZERO.left(INSET))
             .width(
-                self.prefs.left
+                self.list_width()
                     - if self.width >= 990. {
                         crate::panel::HANDLE
                     } else {
@@ -582,7 +596,7 @@ impl App {
             .into()
     }
     fn new_chat(&self, c: Ink) -> El<'_> {
-        let msg = Msg::New(self.current().chat.connection);
+        let msg = Msg::New(self.new_partner());
         let face = button(
             row![
                 icon("plus", c.mint),
@@ -626,6 +640,10 @@ impl App {
             (fit::fit("Tüm projeler"), "Listelenen projeyi seç".into())
         };
         let open = self.projects;
+        let msg = match self.current().ssh.is_some() {
+            true => places::Act::Open(Anchor::List).into(),
+            false => Msg::Projects,
+        };
         let face = button(
             row![
                 name.width(Fill)
@@ -639,13 +657,10 @@ impl App {
         )
         .padding([6, 9])
         .style(move |t, s| control(t, s, open))
-        .on_press(Msg::Projects);
+        .on_press(msg.clone());
+        let face = container(focusable(face.into(), msg)).id(Anchor::List.name());
         row![
-            tip(
-                focusable(face.into(), Msg::Projects),
-                hint,
-                tooltip::Position::Right
-            ),
+            tip(face, hint, tooltip::Position::Right),
             // A folder is chosen on this computer.
             self.current()
                 .ssh
@@ -750,36 +765,14 @@ impl App {
             c,
         );
         let hint = g.dir.display().to_string();
-        let face = tip(face, hint, tooltip::Position::Right);
-        let new = Msg::Project(Some(g.dir.clone()));
-        let plus = button(container(icon("plus", c.fg)).center(24))
-            .padding(0)
-            .on_press(new)
-            .style(|theme, status| button::Style {
-                background: Some(colors(theme).layer.into()),
-                ..control(theme, status, false)
-            });
-        let plus = tip(plus, "Bu projede yeni sohbet", tooltip::Position::Right);
-        let plus = container(plus)
-            .align_right(Fill)
-            .align_bottom(HEADER)
-            .padding(Padding::ZERO.right(5).bottom(2));
-        hover(face, plus)
+        with_plus(face, hint, Msg::Project(Some(g.dir.clone())), c)
     }
     /// The rest of a long project.
     fn more_row(&self, i: usize, chats: usize, c: Ink) -> El<'_> {
         let Some(g) = self.groups.get(i) else {
             return space().height(HEADER).into();
         };
-        let msg = Msg::from(Act::Whole(g.dir.clone()));
-        let words = small(format!("{chats} sohbet daha"), c.muted);
-        let face = button(container(words).center_y(Fill))
-            .width(Fill)
-            .height(HEADER - 4.)
-            .padding(Padding::ZERO.left(MARK + 18.))
-            .style(|theme, status| control(theme, status, false))
-            .on_press(msg.clone());
-        container(focusable(face.into(), msg)).height(HEADER).into()
+        more_line(chats, Act::Whole(g.dir.clone()).into(), c)
     }
     /// The row of the chat that is getting a name.
     fn name_row(&self, item: ArchiveRow, c: Ink) -> Option<El<'_>> {
@@ -856,10 +849,12 @@ impl App {
             (Some(t), _) => self.works_there(t),
             (None, key) => key.as_ref().is_some_and(|key| self.live.runs(key)),
         };
-        let runs = runs.then(|| {
-            let tone = c.provider(chat.connection.provider());
-            Standing::new(LAMP, "Çalışıyor", tone)
-        });
+        let provider = chat.connection.provider();
+        let runs = runs.then(|| Standing::new(LAMP, "Çalışıyor", c.provider(provider)));
+        // Its sub-agents go on after the answer, in a chat that is not open here.
+        let crew = key.as_ref().filter(|_| tab.is_none());
+        let crew = crew.and_then(|key| self.live.crew(key));
+        let runs = runs.or_else(|| crew.map(|crew| crew.standing(provider, c)));
         let tint = key.as_ref().map_or(0, |key| self.notes.tint(key));
         let tint = crate::labels::tone(tint);
         let later = key.as_ref().is_some_and(|key| self.notes.later(key));
@@ -886,7 +881,7 @@ impl App {
             tab: open,
             row: index,
         };
-        let at_work = tab.is_some_and(|t| t.busy || t.waiting());
+        let at_work = tab.is_some_and(|t| t.at_work() || t.waiting());
         let mark = key.or_else(|| self.far_key(tab?));
         let route = self.handoff_label(tab, mark.as_deref(), chat.connection);
         Some(Line {
@@ -930,11 +925,9 @@ impl App {
     pub(crate) fn elsewhere(&self, c: Ink) -> Vec<Line> {
         let space = |t: &Tab| t.ssh.as_ref().map(|s| s.space.clone());
         let here = space(self.current());
-        let other = |t: &&Tab| {
-            space(t) != here && !self.on_shelf(t) && (t.busy || t.waiting() || t.calls())
-        };
+        let other = |t: &&Tab| space(t) != here && !self.on_shelf(t) && t.how().is_some();
         let mut tabs: Vec<_> = self.tabs.iter().filter(other).collect();
-        tabs.sort_by_key(|t| (!t.waiting(), !t.busy));
+        tabs.sort_by_key(|t| t.how());
         let now = time::now();
         let line = |t: &Tab| {
             let line = self.recent_line(ArchiveRow::Open(t.id, None), 0., now, c)?;
@@ -963,7 +956,7 @@ impl App {
         let Some(chat) = tab.map(|t| &t.chat).or(record.map(|r| &r.chat)) else {
             return items;
         };
-        let at_work = tab.is_some_and(|t| t.busy || t.waiting());
+        let at_work = tab.is_some_and(|t| t.at_work() || t.waiting());
         let key = self.key_of(which);
         items = items.push(if here {
             let msg = Act::NameThis.into();
@@ -1053,6 +1046,9 @@ impl App {
         let copy = home != chat.cwd && tab.is_none_or(|t| t.ssh.is_none());
         if copy && !at_work && !self.copy_gone(&chat.cwd) {
             let msg = crate::apart::Act::Clear(chat.cwd.clone()).into();
+            items = items.push(entry("trash", "Kopyayı kaldır…", msg, false, c))
+        }
+        if let Some(msg) = self.far_leaves(tab).filter(|_| !at_work) {
             items = items.push(entry("trash", "Kopyayı kaldır…", msg, false, c))
         }
         if let Some(id) = which.tab {
@@ -1262,7 +1258,7 @@ pub(crate) fn fold<'a>(
         row![
             glyph(if open { "down" } else { "next" }, c.muted, 14.),
             name.color(if open { c.fg } else { c.muted }),
-            small(chats.to_string(), c.muted)
+            (chats > 0).then(|| small(chats.to_string(), c.muted))
         ]
         .spacing(6)
         .align_y(Center)
@@ -1280,6 +1276,34 @@ pub(crate) fn fold<'a>(
         .height(HEADER)
         .align_bottom(HEADER)
         .into()
+}
+/// The name of a project with a button under the pointer that begins a chat there.
+pub(crate) fn with_plus<'a>(face: El<'a>, hint: String, new: Msg, c: Ink) -> El<'a> {
+    let face = tip(face, hint, tooltip::Position::Right);
+    let plus = button(container(icon("plus", c.fg)).center(24))
+        .padding(0)
+        .on_press(new)
+        .style(|theme, status| button::Style {
+            background: Some(colors(theme).layer.into()),
+            ..control(theme, status, false)
+        });
+    let plus = tip(plus, "Bu projede yeni sohbet", tooltip::Position::Right);
+    let plus = container(plus)
+        .align_right(Fill)
+        .align_bottom(HEADER)
+        .padding(Padding::ZERO.right(5).bottom(2));
+    hover(face, plus)
+}
+/// The rest of a long project.
+pub(crate) fn more_line<'a>(chats: usize, msg: Msg, c: Ink) -> El<'a> {
+    let words = small(format!("{chats} sohbet daha"), c.muted);
+    let face = button(container(words).center_y(Fill))
+        .width(Fill)
+        .height(HEADER - 4.)
+        .padding(Padding::ZERO.left(MARK + 18.))
+        .style(|theme, status| control(theme, status, false))
+        .on_press(msg.clone());
+    container(focusable(face.into(), msg)).height(HEADER).into()
 }
 /// A menu row with a short value at its end.
 fn choice<'a>(

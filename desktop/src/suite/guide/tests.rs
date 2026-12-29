@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     app::Doc,
+    extra::Card,
     platform::Prefs,
     testing::{WINDOW, Window},
     turn::{Attempt, Phase},
@@ -90,6 +91,7 @@ fn click_through_a_lesson_from_settings_without_sending() {
     a.page = crate::app::Page::Settings;
     let mut w = Window::new();
     let _ = a.slash("/guide");
+    w.settle_on(&mut a, "İlk sohbet");
     w.settle_on(&mut a, "Model menüsü");
     assert_eq!(a.extra.suite.guide.choice, Some(0));
     w.settle_on(&mut a, "Bana göster");
@@ -130,7 +132,7 @@ fn delivery_practice_keeps_selection_and_search_resumes_from_disk() {
     let id = a.extra.suite.guide.lesson;
     assert_eq!(LESSONS[id].command, "/recovery");
     let _ = a.guide_act(Action::Choose(0));
-    let _ = a.extra_act(extra::Act::Leave);
+    let _ = a.extra_act(crate::extra::Act::Leave);
     assert_eq!(a.current().draft.selection(), Some(selection));
     assert_eq!(a.current().draft.text().trim(), "private");
     assert!(!a.current().busy);
@@ -147,7 +149,7 @@ fn delivery_practice_keeps_selection_and_search_resumes_from_disk() {
     let _ = b.guide_act(Action::Lesson(0));
     assert_eq!(b.extra.suite.guide.lesson, id);
     let _ = b.guide_act(Action::Search("mesaj".into()));
-    let matches = lessons::results("mesaj");
+    let matches = results("mesaj");
     assert!(matches.len() > 1);
     let _ = b.guide_act(Action::Lesson(matches[1]));
     assert_eq!(b.extra.suite.guide.filter, "mesaj");

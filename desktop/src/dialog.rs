@@ -37,16 +37,6 @@ pub(crate) struct Dialog<'a> {
 
 impl App {
     pub(crate) fn dialog<'a>(&'a self, dialog: Dialog<'a>, c: Ink) -> El<'a> {
-        self.dialog_with_toolbar(dialog, None, c)
-    }
-    /// Keep optional controls within the same height budget as the scrolling list.
-    pub(crate) fn dialog_with_toolbar<'a>(
-        &'a self,
-        dialog: Dialog<'a>,
-        toolbar: Option<El<'a>>,
-        c: Ink,
-    ) -> El<'a> {
-        let others = self.tool_family(&dialog.title, c);
         let title = text(dialog.title)
             .size(16)
             .font(weight(Weight::Semibold))
@@ -54,24 +44,16 @@ impl App {
             .width(Fill);
         let head = row![dialog.sign, title].spacing(10).align_y(Center);
         let bar = container(dialog.bar.spacing(8).align_y(Center)).align_right(Fill);
-        let body = match others {
-            Some(others) => column![others, dialog.body.spacing(14)].spacing(14),
-            None => dialog.body.spacing(14),
-        };
-        let body = scroll_beside(body, 6.).width(Fill);
+        let body = scroll_beside(dialog.body.spacing(14), 6.).width(Fill);
         let body = more_below(body, BODY, 0., c.layer, c);
         let room = (self.height - AROUND).max(LOWEST);
-        // Keep search and dismissal in place while a query narrows the results.
-        let body = match toolbar {
-            Some(tools) => container(column![tools, body].spacing(14)).height(room),
-            None => container(body).max_height(room),
-        };
+        let body = container(body).max_height(room);
         let card = column![head, body, bar].spacing(14);
         let card = container(card)
             .padding(INSIDE)
             .width(Fill)
             .style(move |_| raised(c.layer, c.rim(), 16., true));
-        let card = self.arrives(opaque(card), 10.);
+        let card = self.arrives(opaque(card), 16., crate::motion::Veil::card(c));
         let place = container(container(card).max_width(dialog.width))
             .padding(OUTSIDE)
             .center(Fill);
@@ -83,8 +65,8 @@ impl App {
 fn sensitive_actions_fit_the_zoomed_minimum_in_both_languages() {
     use crate::{lang::Language, suite::SendRoute, testing::Window};
     for (language, redact, close) in [
-        (Language::Turkish, "Maskele ve gönder", "Kapat"),
-        (Language::English, "Redact and send", "Close"),
+        (Language::Turkish, "Yine de gönder", "Maskele ve gönder"),
+        (Language::English, "Send anyway", "Redact and send"),
     ] {
         let mut app = App::new().0;
         app.prefs.language = language;

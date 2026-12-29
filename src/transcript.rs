@@ -336,6 +336,8 @@ pub struct Reply<'a> {
     refused: HashSet<String>,
     /// The command that the user ends, until the assistant is asked to.
     end: Option<String>,
+    /// Questions that the assistant has asked without waiting.
+    open: Vec<huddlemux_core::stream::Question>,
 }
 /// More commands do not run at once.
 const ASKED: usize = 64;
@@ -368,9 +370,39 @@ impl<'a> Reply<'a> {
             asked: Vec::new(),
             refused: HashSet::new(),
             end: None,
+            open: Vec::new(),
         };
         reply.refresh();
         reply
+    }
+    /// Words of the user that go to the assistant at once, or as the next message.
+    fn say(&mut self, words: String) {
+        if !self.draft.direct(&words) {
+            let before = self.draft.answer.take();
+            let all = before.into_iter().chain([words]).collect::<Vec<_>>();
+            self.draft.answer = Some(all.join("\n\n"))
+        }
+    }
+    /// Codex has asked something and works on, so the answer goes into the running one. Other
+    /// assistants end their answer with such questions, and hear of it with the next message.
+    fn open_question(&mut self, list: Vec<huddlemux_core::stream::Question>) {
+        self.open = list;
+        if self.draft.codex {
+            self.answer_open(true)
+        }
+    }
+    /// Asks what the assistant has asked without waiting.
+    pub fn answer_open(&mut self, busy: bool) {
+        use huddlemux_core::stream::{Answer, Ask};
+        let list = std::mem::take(&mut self.open);
+        if list.is_empty() || !self.pause_for_approval() {
+            return;
+        }
+        let ask = Ask::with_questions("Soru", list);
+        let said = crate::question::ask(&ask, &mut || true);
+        if let Answer::Choices(rows) = &said.answer {
+            self.say(ask.told(rows, busy))
+        }
     }
     pub fn pause_for_approval(&mut self) -> bool {
         self.pause();
@@ -625,6 +657,12 @@ impl<'a> Reply<'a> {
         }
         self.refresh();
     }
+    /// Its last line has no end yet, and would be gone for as long as a question stands there.
+    fn said(&mut self) {
+        if self.rich && !self.partial.is_empty() {
+            self.commit()
+        }
+    }
     fn commit(&mut self) {
         if self.partial.is_empty() && self.blank && !self.md.in_code() {
             return;
@@ -665,9 +703,7 @@ impl<'a> Reply<'a> {
             self.depth.finish();
             self.tell()
         }
-        if self.rich && !self.partial.is_empty() {
-            self.commit()
-        }
+        self.said();
         let tail = self.md.end(self.w);
         self.enqueue(tail);
         page::complete();
@@ -759,6 +795,36 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
     fn approve(&mut self, action: &str, detail: &str) -> bool {
         self.pause_for_approval() && crate::approval::ask(action, detail)
     }
+    fn questions(&self) -> bool {
+        self.rich && crate::question::possible()
+    }
+    /// A question has no end but the answer of the user, or that of the turn.
+    fn ask(
+        &mut self,
+        ask: &huddlemux_core::stream::Ask,
+        alive: &mut dyn FnMut() -> bool,
+    ) -> huddlemux_core::stream::Answer {
+        use huddlemux_core::stream::Answer;
+        // The assistant waits for this itself, so what it said before is complete.
+        if !ask.permission() {
+            self.said()
+        }
+        if ask.permission() || ask.plan {
+            let yes = match ask.plan {
+                true => self.pause_for_approval() && crate::approval::plan(&ask.detail),
+                false => self.approve_while(&ask.action, &ask.detail, alive),
+            };
+            return if yes { Answer::Allow } else { Answer::Deny };
+        }
+        if !self.pause_for_approval() {
+            return Answer::Deny;
+        }
+        let said = crate::question::ask(ask, alive);
+        if let Some(words) = said.beside {
+            self.say(words)
+        }
+        said.answer
+    }
     fn event(&mut self, e: huddlemux_core::stream::Event) {
         use huddlemux_core::stream::{Event, needed};
         if let Some(m) = self.monitor {
@@ -799,6 +865,7 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
                     eprintln!("{}", crate::model::clean(&step.reason))
                 }
             }
+            Event::Standing(list) if self.questions() => self.open_question(list),
             Event::Chores(rows) => {
                 self.hud.left.tell(&rows);
                 self.refresh()
@@ -848,10 +915,8 @@ mod tests {
         reply.event(step("b", "Read", "/yol/gizli.txt"));
         assert_eq!(reply.asked, [("a".to_owned(), "npm run dev".to_owned())]);
         let chore = |id: &str, ends| huddlemux_core::chores::Chore {
-            id: id.into(),
-            title: id.into(),
-            since: Instant::now(),
             ends,
+            ..huddlemux_core::chores::Chore::new(id, id)
         };
         reply.event(Event::Chores(vec![chore("a", true), chore("c", false)]));
         assert_eq!(reply.hud.left.rows().len(), 2);

@@ -138,8 +138,9 @@ impl App {
                 self.toast(Toast::error("Bu sırada sabitlenmiş araç yok."))
             };
         }
+        let open = self.suite_act(Act::Open(DialogKind::Hub));
         self.extra.suite.hub_filter = filter.to_owned();
-        self.suite_act(Act::Open(DialogKind::Hub))
+        open
     }
 }
 

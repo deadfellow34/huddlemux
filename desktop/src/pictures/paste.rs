@@ -44,8 +44,11 @@ pub(crate) fn find() -> Result<Found, String> {
     if !address(&text) {
         return Ok(Found::Text);
     }
-    let Ok(picture) = board.get_image() else {
-        return Ok(Found::Text);
+    let picture = match board.get_image() {
+        Ok(picture) => picture,
+        // Another program reads it just now, as one that keeps what was copied.
+        Err(arboard::Error::ClipboardOccupied) => return Err("Panodaki görsel okunamadı.".into()),
+        Err(_) => return Ok(Found::Text),
     };
     let (width, height) = (picture.width as u32, picture.height as u32);
     let pixels = RgbaImage::from_raw(width, height, picture.bytes.into_owned());
@@ -58,6 +61,15 @@ pub(crate) fn find() -> Result<Found, String> {
         Some(Err(e)) => Err(format!("Panodaki görsel kaydedilemedi. {e}")),
         None => Err("Panodaki görsel okunamadı.".into()),
     }
+}
+/// Writes a picture that was made in this window to where pasted ones lie.
+pub(crate) fn store(pixels: RgbaImage) -> Result<PathBuf, String> {
+    // A test leaves the folder of this user alone.
+    let own = match cfg!(test) {
+        true => std::env::temp_dir().join(format!("ortak-store-{}", std::process::id())),
+        false => system::own()?,
+    };
+    keep(&own.join(FOLDER), pixels).map_err(|e| e.to_string())
 }
 /// Nothing, or only the address a browser adds to a picture.
 fn address(text: &str) -> bool {

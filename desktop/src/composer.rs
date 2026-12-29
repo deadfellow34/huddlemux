@@ -27,24 +27,29 @@ mod chips;
 pub(crate) mod commands;
 mod foot;
 pub(crate) mod habit;
-mod later;
+pub(crate) mod later;
 mod limits;
 mod mention;
 pub(crate) mod menu;
 pub(crate) mod modes;
+pub(crate) mod next;
 mod picks;
 pub(crate) mod queue;
 mod recall;
+pub(crate) mod tidy;
 pub(crate) mod tint;
 pub(crate) mod usual;
+pub(crate) mod waiting;
 pub(crate) use commands::{Line, spoken, taken};
 pub(crate) use foot::{FOOT_H, TRACK, lasting, tone};
 use habit::Stroke;
 pub(crate) use later::Later;
 pub use mention::{Listing, Mention};
 pub use menu::{Choice, effort_name};
+pub(crate) use menu::{Sign, under};
 pub use modes::Rights;
 pub use recall::Recall;
+pub(crate) use usual::begin;
 
 /// Corner of the box, room at its sides, width of a round button.
 pub(crate) const CORNER: f32 = 18.;
@@ -91,6 +96,19 @@ pub(crate) fn round<'a>(name: &str, solid: bool, msg: Option<Msg>, c: Ink) -> El
     }
 }
 
+/// How close a message comes to the most that one can hold, or how far it goes over that.
+/// Whatever is part of it: this is the only place that says so.
+fn limit_words(size: usize) -> Option<String> {
+    let (size, most) = (size.div_ceil(1024), MOST / 1024);
+    match size {
+        n if n > most => Some(format!(
+            "Mesaj çok uzun: {n} KB, en fazla {most} KB olabilir. Bir kısmını çıkar."
+        )),
+        n if n >= most * 9 / 10 => Some(format!("Mesaj sınırına yaklaştın: {n} / {most} KB")),
+        _ => None,
+    }
+}
+
 impl Tab {
     /// The text begins a command.
     pub(crate) fn slash(&self) -> bool {
@@ -119,21 +137,14 @@ impl App {
         let t = self.current();
         let compact = self.height < 625.;
         let size = self.draft_size().0;
-        let budget = (size >= MOST * 9 / 10).then(|| {
-            let label = if size > MOST {
-                crate::lang::pick("bayt fazla", "bytes over")
-            } else {
-                crate::lang::pick("bayt kaldı", "bytes left")
-            };
-            crate::view::small(format!("96 KiB · {} {label}", size.abs_diff(MOST)), c.gold)
-        });
+        let budget = limit_words(size).map(|words| crate::view::small(words, c.gold));
         let delayed = t.opening.delayed().then(|| {
             row![
                 fit("Okuma bitince gönderilecek")
                     .size(13.)
                     .width(Fill)
                     .color(c.fg),
-                queue::small_press("Vazgeç", pictures::Act::CancelSend(t.id).into(), c),
+                queue::small_press("Vazgeç", pictures::Act::CancelSend(t.id).into()),
             ]
             .align_y(Center)
             .into()
@@ -156,9 +167,14 @@ impl App {
         // idle slot is a Shrink space, laid out 0 px high: a Column drops a
         // child with a fixed 0 size, which would shift the box again.
         let line = self.busy_line().map(|line| {
-            container(busy_line::view(line, t.chat.connection.provider(), c))
-                .padding(Padding::ZERO.bottom(BLOCK_SPACING))
-                .into()
+            container(busy_line::view(
+                line,
+                t.chat.connection.provider(),
+                self.lit(),
+                c,
+            ))
+            .padding(Padding::ZERO.bottom(BLOCK_SPACING))
+            .into()
         });
         let stacked = column![
             placed(self.branched(c)),
@@ -168,6 +184,7 @@ impl App {
             placed(self.cheaper_line(c)),
             placed(self.rounds_line(c)),
             placed(self.queue_drawer(c)),
+            placed(self.tidy_card(c)),
             box_
         ];
         let above = if t.ssh.is_some() {
@@ -197,8 +214,7 @@ impl App {
         let carry = t.carry.as_ref()?;
         let words = match &t.continuation {
             Some(previous) => {
-                let from = crate::view::short_name(previous.from);
-                let to = crate::view::short_name(carry.to);
+                let (from, to) = self.both_ends(previous, carry.to);
                 format!(
                     "{} → {} · İlk mesaja {} alıntı eklenecek",
                     from, to, carry.count
@@ -251,7 +267,9 @@ impl App {
         // A list takes Enter for what is chosen in it, and an empty box has no lines.
         let enter = self.prefs.enter;
         let picks = go.is_some() || self.chosen().is_some() || listed && t.slash();
-        let digits = asked.map_or(0, |(_, q)| q.options.len().min(9));
+        let steps = asked.filter(|(_, q)| !q.options.is_empty());
+        let steps = steps.map(|(key, q)| (key, q.many));
+        let digits = asked.map_or(0, |(_, q)| (q.options.len() + 1).min(9));
         let digits: Vec<_> = (1..=digits)
             .filter_map(|n| Some((n.to_string(), self.digit(&n.to_string())?)))
             .collect();
@@ -260,12 +278,11 @@ impl App {
         let plans = t.plans();
         let hint = match asked {
             Some((_, q)) if q.secret => "Yanıtını yukarıdaki alana yaz…",
-            Some((_, q)) if q.free && q.options.is_empty() => "Yanıtını yaz…",
-            Some((_, q)) if q.free => "Yukarıdan seç veya kendi yanıtını yaz…",
-            Some(_) => "Yukarıdan bir seçenek seç…",
+            Some((_, q)) if q.options.is_empty() => "Yanıtını yaz…",
+            Some(_) => "Yukarıdan seç veya kendi yanıtını yaz…",
             None if self.only_read() => crate::ssh::READS,
             None if t.busy && self.prefs.direct && t.accepts_directions() => {
-                "Çalışan yanıta iletmek için yaz…"
+                "Yanıta iletmek için yaz…"
             }
             None if t.busy => "Sıraya eklemek için yaz…",
             None if t.proposed().is_some() => "Planda ne değişsin? Buraya yaz…",
@@ -275,9 +292,10 @@ impl App {
             None => "Mesaj yaz, @ ile dosya veya sohbet, / ile komut ekle…",
         };
         let tone = c.provider(t.chat.connection.provider());
-        let editor = text_editor(&t.draft)
-            .id("composer")
-            .placeholder(crate::lang::say(hint));
+        let next = self.next_hint().filter(|_| asked.is_none());
+        let offered = next.is_some();
+        let hint = next.unwrap_or_else(|| crate::lang::say(hint).into());
+        let editor = text_editor(&t.draft).id("composer").placeholder(hint);
         // Without an action it takes no text and shows no caret.
         let editor = match self.hidden_answer() {
             Some(_) => editor,
@@ -298,11 +316,26 @@ impl App {
                 if focused && plans && shift && event.key == Key::Named(Named::Tab) {
                     return Some(Custom(modes::Act::Plan.into()));
                 }
+                let bare = event.modifiers.is_empty();
+                if focused && offered && bare && event.key == Key::Named(Named::Tab) {
+                    return Some(Custom(next::take()));
+                }
                 let walk = crate::walk::pressed(&event.key, event.modifiers, !written);
                 if let Some(act) = walk.filter(|_| focused && walks && !listed) {
                     return Some(Custom(act.into()));
                 }
                 if focused && !shift {
+                    if let Some((key, many)) = steps {
+                        let act = match event.key {
+                            Key::Named(Named::ArrowUp) => Some(Act::Step(false)),
+                            Key::Named(Named::ArrowDown) => Some(Act::Step(true)),
+                            Key::Named(Named::Space) if many => Some(Act::Mark),
+                            _ => None,
+                        };
+                        if let Some(act) = act {
+                            return Some(Custom(Msg::Permit(key, act)));
+                        }
+                    }
                     match event.key {
                         Key::Named(Named::ArrowUp) if listed => {
                             return Some(Custom(Msg::Navigate(false)));

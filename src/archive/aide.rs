@@ -23,6 +23,8 @@ use std::{
 /// Of a longer log only the task and the end are read.
 const WHOLE: u64 = 24 * WINDOW;
 const END: u64 = 8 * WINDOW;
+const FRAME: &str = "[Workflow harness";
+const FRAMED: &str = "The computed task text follows:\n";
 /// Folders with the logs of workflows that are looked into.
 const RUNS: usize = 4096;
 
@@ -67,7 +69,9 @@ pub fn find(index: &Index, chat: &Chat, id: &str) -> Option<PathBuf> {
             beside(&log, id)
         }
         Provider::Codex if chat.connection.subscription() => {
-            thread(&index.home(Provider::Codex).join("sessions"), id, 0)
+            let homes = index.homes(Provider::Codex).into_iter();
+            let mut logs = homes.filter(|(account, _)| *account == chat.account);
+            logs.find_map(|(_, home)| thread(&home.join("sessions"), id, 0))
         }
         Provider::Acp(crate::connection::Profile::Antigravity) => {
             crate::chat::antigravity_transcript(id)
@@ -315,7 +319,26 @@ impl Aide {
         if let Value::Object(fields) = &mut row {
             fields.retain(|(name, _)| name != "isSidechain")
         }
+        if self.provider == Provider::Claude {
+            unframe(&mut row)
+        }
         self.reader.row(row)
+    }
+}
+/// A workflow of Claude Code tells its agents who has written their task, and moves each line
+/// of it to the right. Whoever reads the log wants the task.
+fn unframe(row: &mut Value<'_>) {
+    let task = row["message"]["content"].text();
+    let framed = row["type"].text() == "user" && task.starts_with(FRAME);
+    let Some((_, task)) = task.split_once(FRAMED).filter(|_| framed) else {
+        return;
+    };
+    let lines = task
+        .lines()
+        .map(|line| line.strip_prefix("  ").unwrap_or(line));
+    let task = lines.collect::<Vec<_>>().join("\n");
+    if let Some(content) = row.entry("message").and_then(|m| m.entry("content")) {
+        *content = Value::String(task.into())
     }
 }
 

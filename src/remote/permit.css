@@ -1,0 +1,168 @@
+/* The card on which an assistant asks, in both pages. The colours come from look.css. */
+.permit {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--gold);
+  border-color: color-mix(in srgb, var(--gold) 60%, transparent);
+  border-radius: 16px;
+  background: var(--layer);
+}
+.permit > h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.acts > .first {
+  margin-left: auto;
+}
+.where {
+  display: grid;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+.where > span {
+  font-family: var(--mono);
+}
+.where > b {
+  color: var(--gold);
+  font-weight: 500;
+}
+/* All of a request can be read, however long it is. The answer stays below it. */
+.wish {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  max-height: calc(var(--view, var(--tall)) * 0.42);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.exact,
+.change {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--sunken);
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.exact:is(.path, .value) {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.change {
+  padding-inline: 0;
+}
+.change > span {
+  display: block;
+  padding-inline: 12px;
+}
+.change > .plus {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+.change > .minus {
+  background: color-mix(in srgb, var(--red) 13%, transparent);
+}
+.field-row {
+  display: grid;
+  gap: 2px;
+}
+.field-row > span {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.care {
+  display: flex;
+  gap: 8px;
+  color: var(--gold);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+.care > .sign {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+}
+.asked {
+  display: grid;
+  gap: 8px;
+}
+.asked + .asked {
+  padding-top: 12px;
+  border-top: 1px solid var(--edge);
+}
+.asked > h3 {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.asked > p {
+  line-height: 1.5;
+  white-space: pre-line;
+}
+.picks {
+  display: grid;
+  gap: 6px;
+}
+.pick {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  text-align: left;
+}
+.pick small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.pick > span {
+  font-size: 0.9375rem;
+  line-height: 1.45;
+}
+.pick > i {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  border: 1.5px solid var(--strong);
+  border-radius: 50%;
+}
+.pick[role="checkbox"] > i {
+  border-radius: 4px;
+}
+.pick[aria-checked="true"] {
+  border-color: var(--fg);
+  background: var(--active);
+}
+.pick[aria-checked="true"] > i {
+  border: 5px solid var(--fg);
+}
+.permit .field {
+  max-height: 30vh;
+  resize: none;
+  field-sizing: content;
+}
+@media (max-height: 30rem) {
+  .permit {
+    gap: 6px;
+    padding: 8px 12px;
+  }
+}

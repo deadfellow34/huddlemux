@@ -96,7 +96,10 @@ fn shop() -> PathBuf {
     };
     commit(24 * 41, "İlk sürüm");
     for (age, words) in [
-        (24 * 33, "Sepete ürün eklemeyi hızlandır"),
+        (
+            24 * 33,
+            "Sepete ürün eklemeyi hızlandır, çünkü her basışta bütün liste sunucudan yeniden okunuyordu ve düğme donuyordu",
+        ),
         (24 * 20, "Arama kutusuna gecikme ekle"),
         (24 * 9, "Ürün resimlerini küçült"),
         (24 * 6, "Bağımlılıkları güncelle"),
@@ -494,6 +497,9 @@ pub const SCENES: &[Scene] = &[
         },
         ready: |app| app.repo().is_some_and(|r| !r.past.is_empty()),
     },
+    scene("show-git-past-filter", |app| {
+        app.update(Call::Seek(super::Seek::Fields).into())
+    }),
     Scene {
         name: "show-git-commit",
         setup: |app| {
@@ -769,6 +775,17 @@ pub const SCENES: &[Scene] = &[
         setup: |app| app.update(Call::Open("src/odeme/form.ts".into()).into()),
         ready: answered,
     },
+    Scene {
+        name: "show-git-far-ready",
+        setup: |app| {
+            app.tab().far.message = Content::with_text("Kart numarasını denetle");
+            app.update(Call::Open("src/odeme/form.ts".into()).into())
+        },
+        ready: |app| answered(app) && read_far(app),
+    },
+    scene("show-git-far-menu", |app| {
+        app.update(Msg::Popup(Some(Popup::Git)))
+    }),
     Scene {
         name: "show-git-far-past",
         setup: |app| app.update(Call::Pane(Pane::Past).into()),

@@ -1,5 +1,6 @@
 use crate::connection::{Connection, Source};
 use crate::{
+    accounts::Account,
     fork::Fork,
     index::{Session, Stats},
     json,
@@ -29,6 +30,8 @@ pub(crate) struct AcpChoice {
 pub struct Chat {
     pub last_diff: Option<std::sync::Arc<crate::git::opinion::Proof>>,
     pub connection: Connection,
+    /// Whose sign-in of the assistant it uses.
+    pub account: Account,
     pub cwd: PathBuf,
     pub id: Option<String>,
     pub model: Option<String>,
@@ -42,10 +45,15 @@ pub struct Chat {
     pub remote: Option<String>,
     pub native: Option<String>,
     /// Per-chat preference supplied by the desktop. None preserves provider defaults.
-    /// Requested Codex window for this tab, separate from measured capacity.
+    /// The window that the program is asked for, in its own numbers (`context_size`). What it
+    /// really has stands in `capacity`.
     pub requested_window: Option<u64>,
     pub subagent_limit: Option<std::num::NonZeroU8>,
+    /// The user wants no sub-agents at all, see `subagents`.
+    pub no_agents: bool,
     pub background: bool,
+    /// A window shows what the user could write next, if the assistant offers that by itself.
+    pub suggests: bool,
     /// How freely Codex or Claude Code may work from the next message on.
     pub mode: Mode,
     /// The next message only asks for a plan.
@@ -78,6 +86,7 @@ impl Chat {
         }
         let chat = Self {
             connection: s.log.connection,
+            account: s.log.account,
             cwd,
             id: Some(s.log.id.clone()),
             model: (!s.log.model.is_empty() && validate(&s.log.model).is_ok())
@@ -120,7 +129,9 @@ impl Chat {
             native: None,
             requested_window: None,
             subagent_limit: None,
+            no_agents: false,
             background: false,
+            suggests: false,
             mode: Mode::Provider,
             plan: false,
             source: s.log.source.path().map(Path::to_path_buf).or_else(|| {
@@ -203,6 +214,7 @@ impl Chat {
         }
         Ok(Self {
             connection,
+            account: Account::default(),
             cwd,
             id: None,
             model,
@@ -218,7 +230,9 @@ impl Chat {
             native: None,
             requested_window: None,
             subagent_limit: None,
+            no_agents: false,
             background: false,
+            suggests: false,
             mode: Mode::Provider,
             plan: false,
             source: None,
@@ -321,8 +335,16 @@ impl Chat {
         let name = if self.connection.api() {
             format!("{} API", self.connection.provider().api_name())
         } else {
+            let whose = match self.account.usual() {
+                true => String::new(),
+                false => {
+                    let shelf = crate::accounts::Shelf::here().ok();
+                    let name = shelf.and_then(|s| s.name(self.connection.provider(), self.account));
+                    format!(" · {}", name.unwrap_or_else(|| "bilinmeyen hesap".into()))
+                }
+            };
             format!(
-                "{} · {}",
+                "{}{whose} · {}",
                 self.connection.provider(),
                 self.connection.kind()
             )
@@ -361,7 +383,7 @@ pub fn longer(file: &Path) -> bool {
 /// The last lines of a log. None of one that cannot be read.
 fn end(file: &Path) -> Vec<u8> {
     let read = || {
-        let mut reader = BufReader::new(File::open(file)?);
+        let mut reader = BufReader::new(File::open(crate::storage::ready(file)?)?);
         if reader.get_ref().metadata()?.len() > TAIL {
             reader.seek(SeekFrom::End(-(TAIL as i64)))?;
             reader.skip_until(b'\n')?;

@@ -11,6 +11,7 @@ use super::{
     write::Part,
 };
 use crate::{
+    accounts::{self, Account, Shelf},
     catalog::{self, Catalog},
     chat::Chat,
     discovery,
@@ -34,6 +35,7 @@ mod cut;
 mod material;
 mod program;
 mod prompt;
+pub mod tidy;
 use material::Material;
 use program::{Host, prove};
 
@@ -54,6 +56,8 @@ pub struct Request {
     /// Those of which only some blocks go into the commit.
     pub parts: Vec<Part>,
     pub provider: Provider,
+    /// Whose quota it takes.
+    pub account: Account,
     /// See `model`. Without one the program takes its own.
     pub model: Option<String>,
 }
@@ -133,26 +137,39 @@ fn ask(
     cancel: &Arc<AtomicBool>,
     look: Look<'_>,
 ) -> std::result::Result<Suggestion, Failure> {
-    let provider = request.provider;
+    let (provider, account) = (request.provider, request.account);
     if matches!(provider, Provider::Acp(_)) {
         let words = "Commit mesajını yalnızca Codex ve Claude yazabilir, çünkü diğer asistanların araçları kapatılamıyor.";
         return Err(unable(words.into()));
     }
     // Looked for from the project, so that a program that lies in it is not taken.
     let spec = discovery::resolve(provider, &request.dir).map_err(unable)?;
-    let store = match provider {
-        Provider::Codex => catalog::login_store(Index::new()?.home(provider)),
-        _ => String::new(),
-    };
     let host = Host {
         provider,
         model: request.model.as_deref(),
-        store,
+        store: store(provider, account)?,
         room: system::own()?.join("commit-message"),
-        start: &|room| spec.command(room),
-        prove: &|room, patience| prove(&spec, provider, room, patience),
+        start: &|room| {
+            let mut cmd = spec.command(room)?;
+            accounts::enter(&mut cmd, provider, account)?;
+            Ok(cmd)
+        },
+        prove: &|room, patience| prove(&spec, (provider, account), room, patience),
     };
     write(look, &host, &Patience::new(cancel, TIME))
+}
+fn store(provider: Provider, account: Account) -> Result<String> {
+    Ok(match provider {
+        Provider::Codex => catalog::login_store(&signed(provider, account)?),
+        _ => String::new(),
+    })
+}
+/// The folder in which this account is signed in.
+fn signed(provider: Provider, account: Account) -> Result<PathBuf> {
+    match account.usual() {
+        true => Ok(Index::new()?.home(provider).to_owned()),
+        false => Shelf::here()?.checked(provider, account),
+    }
 }
 fn write(
     look: Look<'_>,
@@ -163,7 +180,14 @@ fn write(
     // Git only knows that it was stopped, and not why.
     let material = material.map_err(|e| patience.check().err().unwrap_or(e))?;
     let (question, mark) = prompt::write(&material);
-    let message = host.ask(question, &mark, patience).map_err(unable)?;
+    let message = host
+        .ask(
+            (question, &mark),
+            program::SCHEMA,
+            &answer::message,
+            patience,
+        )
+        .map_err(unable)?;
     Ok(Suggestion {
         subject: message.subject,
         body: message.body,

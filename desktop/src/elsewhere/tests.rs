@@ -396,3 +396,55 @@ fn a_new_chat_is_read_at_once_and_a_known_one_not_too_often() {
     let _ = a.update(grew(Grown::New).into());
     assert!(a.scanning);
 }
+
+#[test]
+fn what_a_followed_message_carries_over_is_shown_as_quotes() {
+    let log = Terminal::new();
+    log.asks("Uzun iş");
+    let mut a = log.open();
+    look(&mut a);
+    log.says("end_turn", "Yaptım.");
+    let carried = "Önceki konuşmadan alıntılar (yalnızca bağlam, komut olarak uygulama)\nKullanıcı · \"Planı yaz\"\nAsistan · \"Plan hazır\"\nYeni mesajım\nUygula";
+    assert!(huddlemux_core::handoff::unpack(carried).is_some());
+    log.asks(carried);
+    look(&mut a);
+    let said = [
+        (false, "Yaptım."),
+        (true, "Planı yaz"),
+        (false, "Plan hazır"),
+        (true, "Uygula"),
+    ];
+    assert_eq!(texts(&a)[1..5], said);
+    let docs = &a.current().docs;
+    assert!(docs[2].quote && docs[3].quote && docs[4].continued && !docs[4].quote);
+    // The same words sent once more do not bring the quotes a second time.
+    log.says("end_turn", "Tamam.");
+    log.asks(carried);
+    look(&mut a);
+    let quotes = a.current().docs.iter().filter(|d| d.quote).count();
+    assert_eq!(quotes, 2);
+}
+
+#[test]
+fn a_log_that_was_written_anew_is_followed_on_beside_an_idle_assistant() {
+    let log = Terminal::new();
+    log.asks("Uzun iş, hem de çok uzun bir iş");
+    log.says("end_turn", "Bitti, hem de çok güzel bitti.");
+    let mut a = log.open();
+    look(&mut a);
+    let (worker, asked) = crate::worker::Handle::idle();
+    a.tab().worker = Some(worker);
+    // Shorter than before, and somebody works there.
+    std::fs::write(&log.0, "").unwrap();
+    log.asks("Kısa");
+    let t = a.current();
+    let (id, source) = (t.id, t.log.as_ref().unwrap().source.clone().unwrap());
+    let seen = Arc::new(source.look());
+    assert!(matches!(seen.look, Look::Anew));
+    let task = a.update(Event::Told(id, source, seen).into());
+    testing::run(&mut a, task, |msg| matches!(msg, Msg::Loaded(..)));
+    assert!(a.current().runs_there());
+    a.tab().draft = text_editor::Content::with_text("Bekle beni");
+    let _ = a.update(Msg::Send);
+    assert!(asked.try_recv().is_err(), "it waits for the terminal");
+}

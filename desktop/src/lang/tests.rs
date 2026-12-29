@@ -201,7 +201,7 @@ fn an_unknown_language_is_turkish() {
 }
 
 /// Files whose words go into the log or are examples, and nobody translates them.
-const QUIET: [&str; 12] = [
+const QUIET: [&str; 13] = [
     "graphics.rs",
     "fonts.rs",
     "typecase.rs",
@@ -214,6 +214,8 @@ const QUIET: [&str; 12] = [
     "chats.rs",
     "own.rs",
     "acts.rs",
+    // What an assistant reads about an element of a page.
+    "element.rs",
 ];
 /// Not for the eyes of anybody either: examples, and signs that something is looked for by.
 const SIGNS: [&str; 8] = [

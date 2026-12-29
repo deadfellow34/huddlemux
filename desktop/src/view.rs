@@ -10,8 +10,8 @@ use iced::{
     Alignment::Center,
     Color, Element,
     Length::Fill,
-    Padding, mouse,
-    widget::{Column, Row, column, container, mouse_area, opaque, row, space, stack},
+    Padding,
+    widget::{Column, Row, column, container, opaque, row, space, stack},
 };
 pub(crate) type El<'a> = Element<'a, Msg>;
 /// 12 px text, or the HUDDLEMUX_SMALL candidate (13 px or medium weight).
@@ -46,25 +46,6 @@ pub(crate) fn line<'a>(c: Ink) -> El<'a> {
         .style(move |_| surface(c.edge, Color::TRANSPARENT, 0.))
         .into()
 }
-fn handle<'a>(side: Drag, c: Ink) -> El<'a> {
-    let h = side == Drag::Bottom;
-    // It belongs to the panel beside it, so the page ends in one line.
-    let grab = container(if h {
-        space().width(Fill).height(crate::panel::HANDLE)
-    } else {
-        space().width(crate::panel::HANDLE).height(Fill)
-    });
-    let grab = grab.style(move |_| surface(c.panel, Color::TRANSPARENT, 0.));
-    let grab = column![h.then(|| line(c)), grab];
-    mouse_area(grab)
-        .on_press(Msg::Drag(side))
-        .interaction(if h {
-            mouse::Interaction::ResizingVertically
-        } else {
-            mouse::Interaction::ResizingHorizontally
-        })
-        .into()
-}
 /// Who pays for the work of an assistant.
 pub(crate) fn pays(conn: Connection) -> &'static str {
     match conn {
@@ -96,6 +77,17 @@ pub(crate) fn of_name(conn: Connection) -> String {
         Connection::Codex => "in",
         Connection::Claude | Connection::LocalAcp(Copilot | OpenCode) => "un",
         _ => "nin",
+    };
+    format!("{}’{end}", short_name(conn))
+}
+/// Where something is: "Codex’te", "Claude’da".
+pub(crate) fn in_name(conn: Connection) -> String {
+    use huddlemux_core::connection::Profile::*;
+    let end = match conn {
+        Connection::Codex => "te",
+        Connection::Claude | Connection::LocalAcp(OpenCode) => "da",
+        Connection::LocalAcp(Copilot) => "ta",
+        _ => "de",
     };
     format!("{}’{end}", short_name(conn))
 }
@@ -140,9 +132,10 @@ impl App {
             return self.arrival(c);
         }
         let wide = self.docked();
+        let edge = |side| crate::grip::grip(side, self.drag == Some(side), c);
         let mut layout = Row::new().height(Fill);
         if self.left_width() > 0. {
-            layout = layout.push(self.sidebar(c)).push(handle(Drag::Left, c))
+            layout = layout.push(self.sidebar(c)).push(edge(Drag::Left))
         }
         let tab = self.current();
         let git = self.git_there();
@@ -154,14 +147,14 @@ impl App {
         // but nothing reaches it.
         let whole = self.tasks_whole();
         main = main.push(if git {
-            self.git_page(c)
+            self.turns(self.git_page(c), c)
         } else {
-            crate::layer::background(self.chat(c), whole, false)
+            self.turns(crate::layer::background(self.chat(c), whole, false), c)
         });
         if self.tasks_shown() {
             let edge = match whole {
                 true => space().height(1).into(),
-                false => handle(Drag::Bottom, c),
+                false => edge(Drag::Bottom),
             };
             main = main.push(edge).push(self.tasks_panel(c))
         }
@@ -175,7 +168,7 @@ impl App {
         }
         let panel = self.panel_open() && !git && !covered;
         if panel && wide {
-            layout = layout.push(handle(Drag::Right, c)).push(self.panel_view(c))
+            layout = layout.push(edge(Drag::Right)).push(self.panel_view(c))
         }
         let base = container(layout)
             .width(Fill)
@@ -192,6 +185,14 @@ impl App {
             || panel && !wide;
         let probe = self.graphics.backend.is_none();
         let mut layers = stack![crate::layer::background(base.into(), modal, probe)];
+        let greets = self.welcome_page(c).map(|page| {
+            let covered = self.settings_open() || self.extra.card.is_some();
+            crate::layer::background(page, covered, false)
+        });
+        if greets.is_some() && !self.settings_open() {
+            return layers.push(greets).push(self.extra_window(c)).into();
+        }
+        layers = layers.push(greets);
         if self.settings_open() {
             // Keep the launcher in place, but route keys and focus traversal
             // only to the tool dialog while it covers the settings.
@@ -211,9 +212,12 @@ impl App {
             .or_else(|| self.extra_window(c));
         let form = form.or_else(|| self.setup_form(c));
         let form = form.or_else(|| self.onward_form(c));
+        let form = form.or_else(|| self.leaving_form(c));
+        let form = form.or_else(|| self.return_form(c));
         let form = form.or_else(|| self.notes_window(c));
         let form = form.or_else(|| self.paste_window(c));
         let form = form.or_else(|| self.talk_window(c));
+        let form = form.or_else(|| self.chore_window(c));
         let form = form.or_else(|| self.aide_sheet(c, false));
         if let Some(form) = form.or_else(|| self.shelf_form(c)) {
             return layers.push(form).into();

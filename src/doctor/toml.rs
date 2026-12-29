@@ -2,7 +2,7 @@
 //! passed over, and a file that is not TOML gives nothing at all.
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Plain {
+pub(crate) enum Plain {
     Text(String),
     Flag(bool),
     /// A number, a date or an array.
@@ -15,18 +15,31 @@ struct Reader<'a> {
     rest: &'a str,
     found: Vec<(Vec<String>, Plain)>,
 }
+/// The beginning of a table or one of its lines, which can have several values.
+pub(crate) struct Part {
+    pub at: std::ops::Range<usize>,
+    pub path: Vec<String>,
+    pub found: Vec<(Vec<String>, Plain)>,
+}
 /// Every value with the names that lead to it. None when the file is not TOML.
 pub(super) fn read(text: &str) -> Option<Vec<(Vec<String>, Plain)>> {
+    let parts = parts(text)?.into_iter();
+    Some(parts.flat_map(|part| part.found).collect())
+}
+/// The same with the place of each in the text. Comments are of none.
+pub(crate) fn parts(text: &str) -> Option<Vec<Part>> {
     let mut r = Reader {
         rest: text.strip_prefix('\u{feff}').unwrap_or(text),
         found: Vec::new(),
     };
     let mut table = Vec::new();
+    let mut parts = Vec::new();
     loop {
         r.skip(true);
         if r.rest.is_empty() {
-            return Some(r.found);
+            return Some(parts);
         }
+        let from = text.len() - r.rest.len();
         if r.takes('[') {
             let many = r.takes('[');
             table = r.path()?;
@@ -36,6 +49,10 @@ pub(super) fn read(text: &str) -> Option<Vec<(Vec<String>, Plain)>> {
         } else {
             r.pair(&table, 0)?
         }
+        let found = std::mem::take(&mut r.found);
+        let path = found.first().map_or(&table, |(path, _)| path).clone();
+        let at = from..text.len() - r.rest.len();
+        parts.push(Part { at, path, found });
         r.skip(false);
         if !r.rest.is_empty() && !r.rest.starts_with('\n') {
             return None;

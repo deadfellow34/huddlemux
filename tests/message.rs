@@ -103,6 +103,7 @@ fn project(home: &Path) {
 /// Without a message the assistant is the reason here, unless somebody stopped it.
 fn ask(home: &Path, provider: Provider, cancel: &Arc<AtomicBool>) -> Result<Suggestion, String> {
     let request = Request {
+        account: Default::default(),
         dir: home.join("proje"),
         paths: vec!["a.txt".into()],
         parts: vec![],

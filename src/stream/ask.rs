@@ -237,6 +237,22 @@ impl Ask {
             _ => Answer::Deny,
         }
     }
+    /// The answers in the words of a message, for questions that nobody waits for. With more
+    /// than one question each goes along with its own, and so does a single one while the
+    /// assistant is at something else.
+    pub fn told(&self, rows: &[Vec<String>], busy: bool) -> String {
+        let alone = self.questions.len() == 1 && !busy;
+        let all = self.questions.iter().zip(rows);
+        let words = all.filter(|(_, row)| !row.is_empty()).map(|(q, row)| {
+            let said = row.join(", ");
+            let asked = if q.text.is_empty() { &q.title } else { &q.text };
+            match alone {
+                true => said,
+                false => format!("{asked}\n{said}"),
+            }
+        });
+        words.collect::<Vec<_>>().join("\n\n")
+    }
     fn answered(&self, rows: &[Vec<String>]) -> bool {
         !self.plan
             && rows.len() == self.questions.len()

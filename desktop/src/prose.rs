@@ -3,6 +3,7 @@
 use crate::lang::text;
 use crate::{
     app::{CODE_LINES, Doc, Msg, code_window},
+    drawing::{self, card},
     find::words::{Mark, Sought, cut, within},
     navigation::{SMALL, small_copying, small_tool, tool},
     open::{Open, names_file},
@@ -15,7 +16,7 @@ use crate::{
 };
 use iced::{
     Alignment::{Center, End},
-    Border, Color,
+    Border, Color, Font,
     Length::{Fill, Shrink},
     Padding, Renderer, Theme,
     advanced::text::{Highlight, LineHeight, Span},
@@ -46,7 +47,7 @@ const LONG: usize = 84;
 /// Code with more lines than this can be opened in the whole window.
 const TALL: usize = 24;
 /// Room around the rows above and under the code.
-const CARD: Padding = Padding {
+pub(crate) const CARD: Padding = Padding {
     top: 4.,
     right: 5.,
     bottom: 4.,
@@ -76,6 +77,8 @@ pub struct Page<'a> {
     size: f32,
     leading: f32,
     width: f32,
+    /// So much of it the lists and quotations around a block take.
+    inset: f32,
     place: Place,
     doc: &'a Doc,
     pub wrap: bool,
@@ -100,6 +103,7 @@ impl<'a> Page<'a> {
             size,
             leading: LEADING,
             width,
+            inset: 0.,
             place,
             doc,
             wrap: true,
@@ -175,7 +179,7 @@ impl<'a> Page<'a> {
         let line = if bare {
             iced_selection::rich_text(spans)
         } else {
-            iced_selection::rich_text(finished(&spans, size, leading, &marks, self.c))
+            iced_selection::rich_text(finished(&spans, style.font, size, leading, &marks, self.c))
         };
         let line = line
             .size(size)
@@ -199,6 +203,10 @@ impl<'a> Page<'a> {
             Some(_) => self.size * (0.62 * last.to_string().len() as f32 + 0.75),
             None => self.size,
         };
+        let inner = Self {
+            inset: self.inset + lane + 9.,
+            ..self.clone()
+        };
         let mut list = iced::widget::Column::new().width(Fill).spacing(5);
         for (i, bullet) in bullets.iter().enumerate() {
             let sign: El = match (bullet, start) {
@@ -212,8 +220,8 @@ impl<'a> Page<'a> {
                 _ => glyph("dot", c.muted, self.size - 2.),
             };
             let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
-            list =
-                list.push(row![self.marker(lane, sign), self.flow(settings, items, 0.5)].spacing(9))
+            list = list
+                .push(row![self.marker(lane, sign), inner.flow(settings, items, 0.5)].spacing(9))
         }
         list.into()
     }
@@ -243,9 +251,25 @@ impl<'a> Page<'a> {
             Place::Pair(i) => crate::pair::Act::Code(i, j).into(),
             Place::File => crate::reader::Act::Code(j).into(),
         };
+        let place = card::Place {
+            c,
+            size: self.size,
+            width: self.width - self.inset,
+            title: paint::title(language),
+            copy: copy.clone(),
+            copied: self.copied == Some(j),
+        };
+        let drawing = card::Block::new(language, code, self.doc, j);
+        let found = self.marks(code);
+        // What the reader looks for in it can only be marked in the code.
+        let plain = drawing.as_ref().filter(|_| found.is_empty());
+        if let Some(drawn) = plain.and_then(|d| d.drawn(&place)) {
+            return drawn;
+        }
         let head = row![
             small(paint::title(language), c.muted),
             space().width(Fill),
+            drawing.as_ref().and_then(|d| d.choice(c)),
             chat.filter(|_| wide).map(|_| small_tool(
                 "wrap",
                 "Uzun satırları böl",
@@ -266,7 +290,7 @@ impl<'a> Page<'a> {
         .align_y(Center);
         // The whole block is counted, also what its page does not show.
         let from = shown.as_ptr() as usize - code.as_ptr() as usize;
-        let marks = within(&self.marks(code), from..from + shown.len());
+        let marks = within(&found, from..from + shown.len());
         let body = painted(shown, language, &marks, c, self.doc.syntax(j))
             .size((self.size * 0.84).round())
             .line_height(1.5);
@@ -283,7 +307,8 @@ impl<'a> Page<'a> {
         container(column![
             container(head).padding(CARD),
             container(body).padding(Padding::from([0, 16]).bottom(under)),
-            foot
+            foot,
+            drawing.and_then(|d| d.why(&place))
         ])
         .width(Fill)
         .style(move |_| surface(c.sunken, Color::TRANSPARENT, 10.))
@@ -587,11 +612,47 @@ fn follow(url: Uri) -> Msg {
     Open::Link(url).into()
 }
 
+/// A formula in a sentence, in the letters that there are for it. Where the reader looks for
+/// a part of it, and where letters are not enough, it stays as it was written.
+fn formula(span: &Words, font: Font, at: usize, marks: &[Mark]) -> Option<Vec<Words>> {
+    let tex = drawing::marks::bare(&span.text).filter(|_| coded(span))?;
+    let own = at..at + span.text.len();
+    let sought = |m: &Mark| m.at.start < own.end && own.start < m.at.end;
+    if marks.iter().any(sought) {
+        return None;
+    }
+    let bits = drawing::inline::set(tex)?.into_iter().map(|bit| {
+        let mut own = if bit.bold {
+            weight(Weight::Semibold)
+        } else {
+            font
+        };
+        if bit.slanted {
+            own.style = iced::font::Style::Italic
+        }
+        Span {
+            text: bit.text.into(),
+            font: Some(own),
+            link: span.link.clone(),
+            underline: span.link.is_some(),
+            color: span.color.filter(|_| span.link.is_some()),
+            ..Span::default()
+        }
+    });
+    Some(bits.collect())
+}
 /// Code letters look larger than the text around them, so they get their own
 /// size. Links are underlined, so that not only a colour tells them. The
 /// name of a file opens too, and has the colour of a link on a ground of that
 /// colour: a line under it would swallow every "_".
-fn finished(spans: &[Words], size: f32, leading: f32, marks: &[Mark], c: Ink) -> Vec<Words> {
+fn finished(
+    spans: &[Words],
+    font: Font,
+    size: f32,
+    leading: f32,
+    marks: &[Mark],
+    c: Ink,
+) -> Vec<Words> {
     // Smaller letters would make their line lower than the others. The number of a list item
     // and the boxes of a selection count on lines of one height.
     let height = LineHeight::Absolute((size * leading).into());
@@ -599,6 +660,11 @@ fn finished(spans: &[Words], size: f32, leading: f32, marks: &[Mark], c: Ink) ->
     let mut done: Vec<Words> = Vec::with_capacity(spans.len());
     let mut at = 0;
     for span in spans {
+        if let Some(bits) = formula(span, font, at, marks) {
+            at += span.text.len();
+            done.extend(bits);
+            continue;
+        }
         let mut span = span.clone();
         span.underline |= span.link.is_some();
         if coded(&span) {
@@ -762,7 +828,11 @@ impl<'a> Viewer<'a, Msg, Theme, Renderer> for Page<'a> {
             .width(2)
             .height(Fill)
             .style(move |_| surface(c.strong, Color::TRANSPARENT, 1.));
-        row![bar, self.flow(settings, contents, 0.7)]
+        let inner = Self {
+            inset: self.inset + 16.,
+            ..self.clone()
+        };
+        row![bar, inner.flow(settings, contents, 0.7)]
             .spacing(14)
             .height(Shrink)
             .into()
@@ -915,6 +985,7 @@ mod tests {
         let page = Page::new(Ink::new(true), 16., 736., Place::Chat(0), &doc);
         let spans = finished(
             &words.spans(page.settings().style),
+            face(),
             16.,
             LEADING,
             &[],
@@ -941,6 +1012,42 @@ mod tests {
         let told: Vec<_> = spans.iter().map(|s| (s.underline, ground(s))).collect();
         let (no, line, ground) = ((false, false), (true, false), (false, true));
         assert_eq!(told, [no, no, no, ground, no, line, no]);
+    }
+
+    #[test]
+    fn formulas_in_a_sentence_are_set_and_what_is_none_stays() {
+        let doc = Doc::new(false, String::new());
+        let drawn = |source: &str, sought: Option<&str>| {
+            let content = markdown::Content::parse(&crate::markup::whole(source));
+            let Some(Item::Paragraph(words)) = content.items().first() else {
+                panic!("{:?}", content.items())
+            };
+            let page = Page::new(Ink::new(true), 16., 736., Place::Chat(0), &doc);
+            let spans = words.spans(page.settings().style);
+            let all = written(&spans);
+            let mark = sought.and_then(|words| Some((all.find(words)?, words.len())));
+            let mark = mark.map(|(at, len)| Mark {
+                at: at..at + len,
+                here: true,
+            });
+            let marks: Vec<Mark> = mark.into_iter().collect();
+            let spans = finished(&spans, face(), 16., LEADING, &marks, page.c);
+            written(&spans).replace(JOINER, "")
+        };
+        for (source, seen) in [
+            ("Alan $\\pi r^2$ olur.", "Alan πr² olur."),
+            ("\\(x_1 \\le 3\\) ise", "x₁ ≤ 3 ise"),
+            ("$5 ve $10, `$HOME`", "$5 ve $10, $HOME"),
+            // What the letters are not enough for is shown as it was written.
+            ("Bak $\\overbrace{x}$ ve", "Bak $\\overbrace{x}$ ve"),
+        ] {
+            assert_eq!(drawn(source, None), seen);
+        }
+        assert_eq!(
+            drawn("Alan $\\pi r^2$ olur", Some("pi")),
+            "Alan $\\pi r^2$ olur"
+        );
+        assert_eq!(drawn("Alan $\\pi r^2$ olur", Some("olur")), "Alan πr² olur");
     }
 
     #[test]
@@ -987,7 +1094,7 @@ mod tests {
             Mark { at, here }
         };
         let marks = [mark("ya a.p", false), mark("lın söz", true)];
-        let spans = finished(&whole, 16., LEADING, &marks, c);
+        let spans = finished(&whole, face(), 16., LEADING, &marks, c);
         let texts: Vec<_> = spans
             .iter()
             .map(|s| {

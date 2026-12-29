@@ -3,7 +3,7 @@
 //! while Ortak runs: a time that passed while the computer slept leads to a question.
 use crate::{
     app::{App, Doc, Msg, Tab},
-    composer::queue::{drawer, small_press},
+    composer::queue::{drawer, small_main, small_press},
     fit::fit,
     follow::before,
     ssh::Target,
@@ -293,13 +293,13 @@ impl App {
         };
         let send = due
             .missed
-            .then(|| small_press("Gönder", Act::Send(t.id).into(), c));
+            .then(|| small_main("Gönder", Act::Send(t.id).into()));
         let line = row![
             glyph("clock", if due.missed { c.gold } else { c.muted }, 14.),
             fit(words).size(13.).color(c.fg).width(Fill),
             small(note, if full { c.gold } else { c.muted }),
             send,
-            small_press("Vazgeç", Act::Drop(t.id).into(), c)
+            small_press("Vazgeç", Act::Drop(t.id).into())
         ];
         let line = line.spacing(8).align_y(Center).padding([3, 6]);
         Some(drawer(line, c))

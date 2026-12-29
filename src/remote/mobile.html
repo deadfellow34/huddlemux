@@ -84,6 +84,15 @@
         <h1 id="shared" tabindex="-1">Sohbetler</h1>
         <ul id="rows" class="rows"></ul>
         <p id="more" class="quiet"></p>
+        <div class="own">
+          <label class="setting">
+            <span>
+              Bildirimler
+              <small id="noteswords">Sayfa arka planda açıkken bir asistan seni beklerse ya da bitirirse haber verir. Kilit ekranında yalnızca sohbetin adı ve türü görünür.</small>
+            </span>
+            <input id="notes" class="switch" type="checkbox" role="switch" />
+          </label>
+        </div>
       </div>
     </nav>
 
@@ -125,6 +134,7 @@
           <p id="lostwords"></p>
           <button id="now" class="press" type="button">Şimdi dene</button>
         </div>
+        <section id="ask" class="permit" hidden></section>
         <div id="stage" class="stage" hidden>
           <i></i>
           <p id="activity"></p>

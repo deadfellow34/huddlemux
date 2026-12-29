@@ -152,7 +152,8 @@ fn asked(params: &Value<'_>) -> Result<Ask, Why> {
         // The answer goes back under this name.
         (!question.id.is_empty()).then_some(())?;
         Some(Question {
-            free: q["isOther"].yes() || question.options.is_empty(),
+            // Codex reads any words as an answer, also where it does not offer that itself.
+            free: true,
             secret: q["isSecret"].yes(),
             ..question
         })

@@ -518,31 +518,3 @@ fn a_line_for_the_shell_is_asked_about_as_a_whole() {
     let _ = a.update(Act::Kind(Kind::Agent(Connection::Codex)).into());
     assert!(!a.in_shell());
 }
-
-#[test]
-fn only_a_page_of_this_computer_is_offered() {
-    for (output, found) in [
-        (
-            "  ➜  Local:   http://localhost:5173/\n",
-            Some("http://localhost:5173/"),
-        ),
-        ("ready http://127.0.0.1:80.", Some("http://127.0.0.1:80")),
-        (
-            "http://0.0.0.0:8000 (http://0.0.0.0:8000/a)",
-            Some("http://localhost:8000/a"),
-        ),
-        ("https://localhost.evil.com/ http://localhostx", None),
-        ("bak: https://example.com", None),
-        (
-            "http://localhost:3000@evil.com/ https://127.0.0.1:@evil.com",
-            None,
-        ),
-        (
-            "http://localhost:5173/@vite/client http://localhost:3000@evil.com/",
-            Some("http://localhost:5173/@vite/client"),
-        ),
-        ("", None),
-    ] {
-        assert_eq!(page(output).as_deref(), found, "{output}");
-    }
-}

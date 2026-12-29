@@ -7,6 +7,7 @@ use crate::{
     testing::Window,
     worker::Handle,
 };
+use huddlemux_core::mode::Mode;
 use iced::widget::text_editor::Content;
 use std::path::Path;
 
@@ -179,10 +180,8 @@ fn a_chat_that_was_left_unsent_is_listed_by_its_words() {
         let line = a.recent_line(open.next()?, 0., 0, a.ink())?;
         Some(line.title)
     };
-    assert_eq!(
-        name(&a).as_deref(),
-        Some("Fatura şablonunu düzelt ve bana gönder")
-    );
+    // By the short name that it gets when it is sent.
+    assert_eq!(name(&a).as_deref(), Some("Fatura şablonunu düzelt"));
     // A name that the user gave stays.
     let t = a.tabs.iter_mut().find(|t| t.id == left).unwrap();
     (t.title, t.named) = ("Faturalar".into(), true);

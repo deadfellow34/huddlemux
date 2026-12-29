@@ -127,8 +127,10 @@ fn portable(name: &str, bytes: &[u8], current: Option<&[u8]>) -> Result<String, 
             return Err(format!("{name} okunamadı."));
         };
         for (key, value) in existing {
+            // Whether Claude Code gets the browser is for this computer alone to say.
             if !seen.contains(key.as_ref())
                 && (matches!(name, "desktop.json" | "desktop-shelf.json")
+                    || (name, key.as_ref()) == ("persona.json", "chrome")
                     || !fields(name).contains(&key.as_ref()) && name != "persona.json")
             {
                 merged.push(format!("{}:{}", quote(&key), value.encode()))
@@ -322,6 +324,14 @@ mod tests {
         ] {
             assert!(portable(name, data.as_bytes(), None).is_err())
         }
+    }
+    #[test]
+    fn the_choice_about_the_browser_neither_comes_nor_goes_with_a_file() {
+        let come = br#"{"tone":"plain","chrome":"on"}"#;
+        let kept = |old: Option<&[u8]>| portable("persona.json", come, old).unwrap();
+        assert_eq!(kept(None), r#"{"tone":"plain"}"#);
+        let own = br#"{"tone":"candid","chrome":"off"}"#;
+        assert_eq!(kept(Some(own)), r#"{"tone":"plain","chrome":"off"}"#);
     }
     #[test]
     fn second_write_failure_rolls_back_first_and_rejects_stale_plan() {

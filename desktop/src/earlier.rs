@@ -136,6 +136,11 @@ impl Tab {
         let reads = |next: &Next| next.reading.is_some();
         self.loading || matches!(&self.earlier, Earlier::Next(next) if reads(next))
     }
+    /// Older messages were read, and stand in the list after the next look at it.
+    pub(crate) fn settles_older(&self) -> bool {
+        let held = matches!(&self.earlier, Earlier::Next(next) if !next.held.is_empty());
+        held && self.end.is_none()
+    }
     /// The list does not have everything that was said before this assistant.
     pub(crate) fn lacks_earlier(&self) -> bool {
         matches!(self.earlier, Earlier::Next(_) | Earlier::Lost(_))

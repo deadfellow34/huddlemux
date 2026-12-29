@@ -4,7 +4,7 @@ use crate::lang::text;
 use crate::{
     app::{App, Msg, blocking, focus},
     dialog::Dialog,
-    kit::{self, Look, field, notice, press, segmented, switch},
+    kit::{self, Look, notice, press, segmented, switch},
     navigation::tool,
     platform::keeps,
     theme::Ink,
@@ -13,26 +13,31 @@ use crate::{
 };
 pub(crate) use file::minutes;
 use file::{ALL_DAYS, Edit, KEPT, Reach, Timed};
-use huddlemux_core::{connection::Connection, remote::bridge::keeper::Order, time};
+use huddlemux_core::{
+    connection::Connection,
+    remote::bridge::keeper::{ONCE, Order},
+    time,
+};
 use iced::{
     Alignment::Center,
     Length::Fill,
     Task,
     widget::{
-        Column, Row, button, column, container, operation, row,
+        Column, button, column, container, operation, row,
         text_editor::{Action, Content},
     },
 };
+use when::How;
 
 mod file;
 pub(crate) mod past;
 #[cfg(test)]
 mod tests;
 mod there;
+mod when;
 
 pub(crate) const TITLE: &str = "Zamanlanmış işler…";
 const FIELD: &str = "timed-text";
-const DAYS: [&str; 7] = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
 
 #[derive(Default)]
 pub struct Timetable {
@@ -54,6 +59,7 @@ pub struct Form {
     connection: Connection,
     text: Content,
     at: String,
+    how: How,
     days: u8,
     /// The other computer sends it by itself, and then it may change files.
     there: bool,
@@ -67,6 +73,7 @@ pub enum Act {
     Change(u64),
     Text(Action),
     At(String),
+    How(How),
     Day(u8),
     To(Connection),
     Keep,
@@ -91,20 +98,6 @@ impl From<Act> for Msg {
         Self::Timed(act)
     }
 }
-/// "Her gün", "Hafta içi", "Pzt, Çar"
-fn days(days: u8) -> String {
-    match days {
-        ALL_DAYS => "Her gün".into(),
-        0b001_1111 => "Hafta içi".into(),
-        0b110_0000 => "Hafta sonu".into(),
-        some => {
-            let names = DAYS.iter().enumerate();
-            let names = names.filter(|(i, _)| some & (1 << i) != 0).map(|(_, n)| *n);
-            names.collect::<Vec<_>>().join(", ")
-        }
-    }
-}
-
 impl App {
     /// Changes the file, or only the list of a run that must not write.
     fn timed_edit(&mut self, edit: Edit) -> Task<Msg> {
@@ -153,6 +146,7 @@ impl App {
                         .unwrap_or(file::WHOM[0]),
                     text: Content::with_text(t.draft.text().trim_end()),
                     at: "09:00".into(),
+                    how: How::Daily,
                     days: ALL_DAYS,
                     there: self.sends_there(),
                     edits: false,
@@ -169,6 +163,7 @@ impl App {
                         connection: old.connection,
                         text: Content::with_text(&old.text),
                         at: old.clock(),
+                        how: How::of(old.days, old.once),
                         days: old.days,
                         there: false,
                         edits: false,
@@ -179,6 +174,7 @@ impl App {
             }
             Act::Text(action) => self.timed_form(|f| f.text.perform(action)),
             Act::At(at) => self.timed_form(|f| f.at = at),
+            Act::How(how) => self.timed_form(|f| f.repeats(how)),
             Act::Day(bit) => self.timed_form(|f| f.days ^= bit),
             Act::To(conn) => self.timed_form(|f| f.connection = conn),
             Act::Keep => return self.timed_keep(),
@@ -238,6 +234,7 @@ impl App {
     fn timed_keep(&mut self) -> Task<Msg> {
         let full = self.timed.all.len() >= KEPT;
         let shut = !self.ssh_link().is_some_and(|l| l.write);
+        let older = !self.ssh_link().is_some_and(|l| l.knows(ONCE));
         let Some(Window::Form(f)) = &mut self.timed.open else {
             return Task::none();
         };
@@ -249,12 +246,14 @@ impl App {
             Some("Mesaj sınırı 96 KiB.".into())
         } else if at.is_none() {
             Some("Saati 09:30 gibi yaz.".into())
-        } else if f.days == 0 {
+        } else if f.days == 0 && f.how != How::Once {
             Some("En az bir gün seç.".into())
         } else if f.far.is_none() && !std::path::Path::new(&f.dir).is_dir() {
             Some("Önce bir projede sohbet aç, iş o klasörde çalışır.".into())
         } else if f.there && shut {
             Some("Önce mesaj kutusunun üstünden yazmayı aç.".into())
+        } else if f.there && older && f.how == How::Once {
+            Some("“Bir kez” için önce uzak bilgisayardaki Huddlemux’u güncelle.".into())
         } else if full && f.old.is_none() && !f.there {
             Some(format!("En çok {KEPT} iş tutulur."))
         } else {
@@ -272,6 +271,7 @@ impl App {
                 edits: f.edits,
                 at: at.unwrap_or(0),
                 days: f.days,
+                once: f.how == How::Once,
                 on: true,
                 ..Order::default()
             };
@@ -289,6 +289,7 @@ impl App {
             text: words,
             at: at.unwrap_or(0),
             days: f.days,
+            once: f.how == How::Once,
             on: true,
             last: 0,
         };
@@ -333,9 +334,8 @@ impl App {
             let there = t.far.as_ref().map(|(_, name)| format!(" · {name}"));
             let there = there.unwrap_or_default();
             let about = format!(
-                "{} {} · {} · {place}{there}",
-                days(t.days),
-                t.clock(),
+                "{} · {} · {place}{there}",
+                when::here(t),
                 short_name(t.connection)
             );
             let words = column![
@@ -397,20 +397,6 @@ impl App {
             let msg = Act::To(conn).into();
             (short_name(conn), conn == f.connection, msg)
         });
-        let days = DAYS.iter().enumerate().map(|(i, name)| {
-            let on = f.days & (1 << i) != 0;
-            let msg = Msg::from(Act::Day(1 << i));
-            let face = button(small(*name, c.fg))
-                .padding([5, 9])
-                .style(move |t, s| crate::theme::control(t, s, on))
-                .on_press(msg.clone());
-            crate::layer::focusable(face.into(), msg)
-        });
-        let clock = field("09:00", &f.at)
-            .width(84)
-            .on_input(|s| Act::At(s).into())
-            .on_submit(Act::Keep.into());
-        let when = row![clock, Row::with_children(days).spacing(4).wrap()];
         let place = match &f.far {
             Some((_, name)) => format!("Klasör: {} · {name}", f.dir),
             None => format!("Klasör: {}", f.dir),
@@ -425,7 +411,7 @@ impl App {
                 },
                 body: column![
                     words,
-                    when.spacing(12).align_y(Center),
+                    f.when(c),
                     row![
                         container(text("Asistan").size(13.5).color(c.fg)).width(Fill),
                         segmented(whom, c)

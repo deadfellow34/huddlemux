@@ -1,6 +1,7 @@
 use crate::{
     json::{self, Value},
     model::{Call, Log, Provider, Tokens, safe_id, title},
+    naming,
     quota::Quota,
     time,
 };
@@ -11,6 +12,8 @@ use std::{
 };
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
+/// Letters of a first message that are kept until it is clear that the chat has no name.
+const FIRST: usize = 8000;
 
 /// Skip oversized records without ever collecting their entire contents.
 pub fn lines(path: &Path, visit: impl FnMut(u64, &[u8])) -> io::Result<usize> {
@@ -273,17 +276,17 @@ impl Codex {
                 });
             }
             "event_msg" if log.title.is_empty() && kind == "user_message" => {
-                log.title = title(p["message"].text())
+                (log.title, log.first) = naming::both(p["message"].text())
             }
             "event_msg"
                 if log.title.is_empty()
                     && kind == "item_completed"
                     && p["item"]["type"].text() == "UserMessage" =>
             {
-                log.title = title(content(&p["item"]["content"]));
+                (log.title, log.first) = naming::both(content(&p["item"]["content"]));
             }
             "response_item" if self.fallback_title.is_empty() && p["role"].text() == "user" => {
-                self.fallback_title = title(content(&p["content"]));
+                self.fallback_title = content(&p["content"]).chars().take(FIRST).collect();
             }
             _ => {}
         }
@@ -338,7 +341,11 @@ impl Claude {
             _ => return,
         };
         if rank >= self.rank && !label.is_empty() {
-            log.title = title(&label);
+            match rank {
+                // Only the words of the user are too long for a name.
+                1 => (log.title, log.first) = naming::both(&label),
+                _ => log.title = title(&label),
+            }
             self.rank = rank;
         }
     }
@@ -620,7 +627,7 @@ pub fn read(
             log.calls = cx.legacy
         }
         if log.title.is_empty() {
-            log.title = cx.fallback_title
+            (log.title, log.first) = naming::both(&cx.fallback_title)
         }
     }
     if !safe_id(&log.id) {

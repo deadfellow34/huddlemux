@@ -1,12 +1,6 @@
 //! Report concurrent ownership evidence, never infer authorship from a directory snapshot.
-use super::{
-    Act, App, Dialog, DialogKind, El, Ink, Look, Msg, Task, extra, glyph, press, press_small, small,
-};
+use super::{Act, App, DialogKind, Msg, Task, extra};
 use crate::{diff, toast::Toast, view::cut};
-use iced::{
-    Alignment::Center,
-    widget::{column, row},
-};
 use std::{
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
@@ -17,10 +11,10 @@ use std::{path::PathBuf, sync::Arc};
 type Lease = Arc<Vec<system::Lock>>;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Target {
-    tab: u64,
-    turn: u64,
-    dir: PathBuf,
-    path: String,
+    pub(super) tab: u64,
+    pub(super) turn: u64,
+    pub(super) dir: PathBuf,
+    pub(super) path: String,
 }
 impl Target {
     fn active(&self, t: &super::Tab) -> bool {
@@ -33,11 +27,11 @@ impl Target {
 }
 #[derive(Default)]
 pub struct State {
-    held: BTreeMap<Target, Lease>,
-    checked: Option<Instant>,
-    warned: HashSet<(u64, u64, u64, u64)>,
-    live_only: bool,
-    focus_path: Option<String>,
+    pub(super) held: BTreeMap<Target, Lease>,
+    pub(super) checked: Option<Instant>,
+    pub(super) warned: HashSet<(u64, u64, u64, u64)>,
+    pub(super) live_only: bool,
+    pub(super) focus_path: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -45,21 +39,22 @@ pub enum Action {
     Visit(u64, u64),
     Review(super::automation::Project, u64, u64, String),
     Sandbox,
-    Toggle,
+    /// Only what runs now.
+    Live(bool),
     Lock(Target),
     Locked(Target, Result<Lease, String>),
     Unlock(Target),
 }
-fn msg(a: Action) -> Msg {
+pub(super) fn msg(a: Action) -> Msg {
     Act::Conflicts(a).into()
 }
 
-type Span = (u32, u32);
+pub(super) type Span = (u32, u32);
 #[derive(Default)]
-struct Evidence {
-    spans: Vec<Span>,
-    pending: bool,
-    tool: bool,
+pub(super) struct Evidence {
+    pub(super) spans: Vec<Span>,
+    pub(super) pending: bool,
+    pub(super) tool: bool,
 }
 impl Evidence {
     fn record(&mut self, file: &diff::File, pending: bool) {
@@ -84,7 +79,7 @@ impl Evidence {
             }
         }
     }
-    fn intersects(&self, other: &Self) -> Option<Span> {
+    pub(super) fn intersects(&self, other: &Self) -> Option<Span> {
         self.spans.iter().find_map(|&(a, b)| {
             other.spans.iter().find_map(|&(c, d)| {
                 let (lo, hi) = (a.max(c), b.min(d));
@@ -111,15 +106,15 @@ fn relative(dir: &str, path: &str) -> Option<String> {
     }
     Some(s.to_owned())
 }
-struct Owner {
-    tab: u64,
-    doc: u64,
-    turn: u64,
-    label: String,
-    start: Option<i64>,
-    end: Option<i64>,
-    active: bool,
-    evidence: Evidence,
+pub(super) struct Owner {
+    pub(super) tab: u64,
+    pub(super) doc: u64,
+    pub(super) turn: u64,
+    pub(super) label: String,
+    pub(super) start: Option<i64>,
+    pub(super) end: Option<i64>,
+    pub(super) active: bool,
+    pub(super) evidence: Evidence,
 }
 impl Owner {
     fn concurrent(&self, other: &Self) -> bool {
@@ -142,9 +137,13 @@ impl Owner {
         a < end(other) && b < end(self)
     }
 }
-type Groups = BTreeMap<String, Vec<Owner>>;
+pub(super) type Groups = BTreeMap<String, Vec<Owner>>;
 impl App {
-    fn competing(&self, project: &super::automation::Project, live_only: bool) -> Groups {
+    pub(super) fn competing(
+        &self,
+        project: &super::automation::Project,
+        live_only: bool,
+    ) -> Groups {
         let mut groups = Groups::new();
         if project.dir.is_empty() {
             return groups;
@@ -266,7 +265,7 @@ impl App {
                         return self.toast(
                             Toast::new(format!(
                                 "{} · {label}",
-                                crate::lang::say("İki eşzamanlı tur aynı dosyayı bildiriyor.")
+                                crate::lang::say("İki sohbet aynı anda aynı dosyayı değiştiriyor.")
                             ))
                             .action("İncele", msg(review)),
                         );
@@ -326,7 +325,7 @@ impl App {
                 self.extra.suite.conflicts.focus_path = Some(path);
                 return Task::batch([focus, open]);
             }
-            Action::Toggle => self.extra.suite.conflicts.live_only ^= true,
+            Action::Live(only) => self.extra.suite.conflicts.live_only = only,
             Action::Sandbox => return self.slash("/sandbox"),
             Action::Visit(tab, doc) => {
                 let project = self.automation_project(self.current());
@@ -345,133 +344,8 @@ impl App {
         }
         Task::none()
     }
-    pub(super) fn conflicts_card(&self, c: Ink) -> El<'_> {
-        let live = self.extra.suite.conflicts.live_only;
-        let groups = self.competing(&self.automation_project(self.current()), live);
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        groups
-            .sort_by_key(|(path, _)| Some(path) != self.extra.suite.conflicts.focus_path.as_ref());
-        let mut body=column![
-            small("Açık sohbet başına son 12 tur. Yama satırları farklı dosya sürümlerine ait olabilir.",c.muted),
-            small("Çakışma varsa ikinci izni beklet. Yeni işleri ayrı çalışma alanında başlat.",c.muted),
-            press_small(if live{"Geçmişi de göster"}else{"Yalnızca çalışanlar"},Look::Outline,Some(msg(Action::Toggle)))
-        ].spacing(8);
-        if self.current().ssh.is_none() {
-            body=body.push(small("Kilit yalnızca hedefini bildiren yerel işleri engeller. Ajanı durdurmaz ve tur bitince kalkar.",c.muted));
-            for target in self
-                .extra
-                .suite
-                .conflicts
-                .held
-                .keys()
-                .filter(|k| k.dir == self.current().chat.cwd)
-            {
-                body = body.push(
-                    row![
-                        small(cut(&target.path, 42), c.fg),
-                        press_small(
-                            "Kilidi bırak",
-                            Look::Outline,
-                            Some(msg(Action::Unlock(target.clone())))
-                        )
-                    ]
-                    .spacing(8),
-                );
-            }
-        }
-        let mut total = 0;
-        for (path, owners) in &groups {
-            for (a, b) in pairs(owners) {
-                total += 1;
-                if total > 40 {
-                    break;
-                }
-                body = body.push(small(path.clone(), c.fg));
-                if let Some((lo, hi)) = a.evidence.intersects(&b.evidence) {
-                    body = body.push(small(format!("Olası satır çakışması · {lo}–{hi}"), c.red))
-                } else if !a.evidence.tool && !a.evidence.pending
-                    || !b.evidence.tool && !b.evidence.pending
-                {
-                    body = body.push(small(
-                        "Klasör değişikliği gözlendi. Yazarı kesin değil.",
-                        c.muted,
-                    ))
-                } else {
-                    body = body.push(small("Ortak dosya · Satır çakışması doğrulanmadı.", c.gold))
-                }
-                for owner in [a, b] {
-                    let state = if owner.evidence.pending {
-                        "İzin bekliyor"
-                    } else if owner.active {
-                        "Çalışıyor"
-                    } else {
-                        "Tamamlandı"
-                    };
-                    let target = Target {
-                        tab: owner.tab,
-                        turn: owner.turn,
-                        dir: self.current().chat.cwd.clone(),
-                        path: path.clone(),
-                    };
-                    let available = owner.active
-                        && self.current().ssh.is_none()
-                        && !self
-                            .extra
-                            .suite
-                            .conflicts
-                            .held
-                            .keys()
-                            .any(|k| k.dir == target.dir && k.path == target.path);
-                    body = body.push(
-                        row![
-                            press_small(
-                                owner.label.clone(),
-                                Look::Outline,
-                                Some(msg(Action::Visit(owner.tab, owner.doc)))
-                            ),
-                            small(state, c.muted),
-                            available.then(|| press_small(
-                                "Tur için kilitle",
-                                Look::Outline,
-                                Some(msg(Action::Lock(target)))
-                            ))
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                    );
-                }
-            }
-            if total > 40 {
-                break;
-            }
-        }
-        if total == 0 {
-            body = body.push(small(
-                "Bildirilen eşzamanlı dosya değişikliği yok.",
-                c.muted,
-            ))
-        }
-        if total > 40 {
-            body = body.push(small("İlk 40 eşleşme gösteriliyor.", c.muted))
-        }
-        self.dialog(
-            Dialog {
-                sign: glyph("branch", c.fg, 18.),
-                title: super::DialogKind::Conflicts.title().into(),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press("Deneme kopyası", Look::Outline, Some(msg(Action::Sandbox))),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 640.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
-    }
 }
-fn pairs(owners: &[Owner]) -> impl Iterator<Item = (&Owner, &Owner)> {
+pub(super) fn pairs(owners: &[Owner]) -> impl Iterator<Item = (&Owner, &Owner)> {
     owners.iter().enumerate().flat_map(|(i, a)| {
         owners[i + 1..]
             .iter()

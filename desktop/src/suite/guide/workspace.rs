@@ -9,9 +9,9 @@ type Order = [Panel; Panel::ALL.len()];
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Preferences {
-    pub(super) lesson: usize,
-    pub(super) done: [bool; LESSONS.len()],
-    pub(super) since: String,
+    pub(in crate::suite) lesson: usize,
+    pub(in crate::suite) done: [bool; LESSONS.len()],
+    pub(in crate::suite) since: String,
     layouts: Vec<Snapshot>,
 }
 
@@ -71,7 +71,7 @@ impl Preferences {
                 left: item["left"]
                     .number::<f32>()
                     .unwrap_or(256.)
-                    .clamp(216., 380.),
+                    .clamp(216., 480.),
                 right: item["right"]
                     .number::<f32>()
                     .unwrap_or(340.)
@@ -122,6 +122,12 @@ impl Preferences {
 }
 
 impl App {
+    /// Whether this project has a layout of its own in a window of this size.
+    pub(in crate::suite) fn workspace_saved(&self) -> bool {
+        let (project, screen) = self.workspace_key();
+        let mut all = self.prefs.guide.layouts.iter();
+        all.any(|one| one.project == project && one.screen == screen)
+    }
     fn workspace_key(&self) -> (String, u8) {
         let width = [990., 1180., 1500.].partition_point(|&w| self.width >= w);
         (
@@ -241,44 +247,5 @@ impl App {
         self.right = s.aside && self.docked();
         self.tasks = s.tasks;
         self.extra.suite.active_layout.tools = Some(s.tools);
-    }
-
-    pub(super) fn custom_layout<'a>(&self, mut body: Column<'a, Msg>, c: Ink) -> Column<'a, Msg> {
-        let mut tools = row![].spacing(5);
-        for tab in self
-            .extra
-            .suite
-            .guide
-            .order
-            .unwrap_or_else(|| self.panel_tools())
-        {
-            tools = tools.push(button(tab.title(), false, event(Action::First(tab))));
-        }
-        let (project, screen) = self.workspace_key();
-        let saved = self
-            .prefs
-            .guide
-            .layouts
-            .iter()
-            .any(|s| s.project == project && s.screen == screen);
-        body = body.push(small("Sağ panelde ilk sıraya taşımak istediğin aracı seç.", c.muted))
-            .push(tools.wrap())
-            .push(small("Panel ölçüleri, açık bölümler ve araç sırası bu proje ve pencere boyutu için saklanır.", c.muted));
-        body.push(
-            row![
-                button(
-                    if saved {
-                        "Düzeni güncelle"
-                    } else {
-                        "Düzeni kaydet"
-                    },
-                    true,
-                    event(Action::SaveLayout)
-                ),
-                button("Düzeni sıfırla", false, event(Action::ResetLayout))
-            ]
-            .spacing(6)
-            .wrap(),
-        )
     }
 }

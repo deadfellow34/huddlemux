@@ -2,7 +2,7 @@
 //! two, and how much is shown of what a patch leaves out.
 use super::{Repo, Side, sheet::Sheet};
 use crate::{
-    app::{App, Msg},
+    app::{App, Msg, Page},
     diff::{self, File},
     kit::segmented,
     panel, reader,
@@ -16,14 +16,25 @@ use std::path::Path;
 /// The file was written to since Git compared it.
 const OLD: &str = "Satırlar açılamadı: dosya bu sırada değişmiş olabilir.";
 
+/// From this width on two columns are the better view, as long as nobody has chosen.
+const BROAD: f32 = 1300.;
+
 impl App {
     /// Old and new lines stand beside each other.
     pub(crate) fn splits(&self, files: &[File], room: f32) -> bool {
-        self.prefs.split && offers(files, room)
+        self.prefs.split.unwrap_or(room >= BROAD) && offers(files, room)
+    }
+    /// The same for the shortcut, which does not know the file.
+    pub(crate) fn splits_now(&self) -> bool {
+        let page = match self.page {
+            Page::Git if self.git_wide() => self.width - self.left_width() - self.git_list_width(),
+            _ => self.width - self.left_width(),
+        };
+        self.prefs.split.unwrap_or(page >= BROAD)
     }
     /// The choice between the two, where there is room for both.
     pub(super) fn split_choice(&self, files: &[File], room: f32, c: Ink) -> Option<El<'_>> {
-        let on = self.prefs.split;
+        let on = self.prefs.split.unwrap_or(room >= BROAD);
         let say = |on| Msg::from(panel::Act::Split(on));
         let all = [("Alt alta", !on, say(false)), ("Yan yana", on, say(true))];
         offers(files, room).then(|| segmented(all, c))

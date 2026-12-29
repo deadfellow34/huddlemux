@@ -122,6 +122,17 @@ impl Tab {
     }
 }
 
+/// The words for an assistant, with the repository below its folder that they are about.
+pub(super) fn placed_in(nested: Option<&str>, words: &str) -> String {
+    match nested.filter(|name| !name.is_empty()) {
+        Some(name) => format!(
+            "`{}` klasöründeki Git deposunda çalış.\n\n{words}",
+            clean(name)
+        ),
+        None => words.into(),
+    }
+}
+
 impl App {
     /// It was looked for repositories below the project of the open chat.
     pub(super) fn knows_below(&self) -> bool {
@@ -323,13 +334,7 @@ impl App {
     }
     /// A message about the repository on the page, for an assistant that works in the project.
     pub(super) fn placed(&self, words: &str) -> String {
-        match self.current().nested() {
-            Some(name) => format!(
-                "`{}` klasöründeki Git deposunda çalış.\n\n{words}",
-                clean(name)
-            ),
-            None => words.into(),
-        }
+        placed_in(self.current().nested(), words)
     }
     /// Somebody has chosen it. It stays the one of the project.
     pub(super) fn choose_nested(&mut self, name: String) -> Task<Msg> {

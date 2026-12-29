@@ -73,8 +73,9 @@ impl App {
             None => {
                 let chat = self.fresh_chat(conn, dir);
                 self.serial += 1;
-                self.tabs
-                    .push(Tab::new(self.serial, chat, "Yeni sohbet".into()));
+                let mut tab = Tab::new(self.serial, chat, "Yeni sohbet".into());
+                self.begin_mode(&mut tab);
+                self.tabs.push(tab);
                 // No test starts an assistant.
                 #[cfg(test)]
                 if let Some(t) = self.tabs.last_mut() {

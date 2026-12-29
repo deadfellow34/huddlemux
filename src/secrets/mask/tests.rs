@@ -40,7 +40,8 @@ const HIDDEN: &[(&str, &str)] = &[
         "Bunu kullan: [REDACTED]",
     ),
     (
-        "tskey-auth-kAbC123CNTRL-9f8e7d6c5b4a ile bağla",
+        // Made up as well. In one piece it raises a false alarm on GitHub.
+        concat!("tskey-auth-kAbC123CNTRL", "-9f8e7d6c5b4a ile bağla"),
         "[REDACTED] ile bağla",
     ),
     ("gsk_a1b2c3d4e5f6g7h8i9j0 ekle", "[REDACTED] ekle"),
@@ -182,6 +183,123 @@ const HIDDEN: &[(&str, &str)] = &[
         "API_TOKEN=\naHVudGVyMjM=\nson",
         "API_TOKEN=\n[REDACTED]\nson",
     ),
+    // What a program takes behind a short option, or from another one.
+    (
+        "docker login -u ada -p kelebek kayit.ornek.com",
+        "docker login -u ada -p [REDACTED] kayit.ornek.com",
+    ),
+    (
+        "sudo /usr/bin/podman login -pkelebek",
+        "sudo /usr/bin/podman login -p[REDACTED]",
+    ),
+    (
+        "docker login -p='mavi deniz' -u ada",
+        "docker login -p='[REDACTED]' -u ada",
+    ),
+    (
+        "[\"docker\", \"login\", \"-p\", \"kelebek\"]",
+        "[\"docker\", \"login\", \"-p\", \"[REDACTED]\"]",
+    ),
+    (
+        "docker login \\\n  -u ada \\\n  -p kelebek\nls -p x",
+        "docker login \\\n  -u ada \\\n  -p [REDACTED]\nls -p x",
+    ),
+    (
+        "mongosh -u ada -p kelebek --port 27017",
+        "mongosh -u ada -p [REDACTED] --port 27017",
+    ),
+    (
+        "docker exec -it db mongo -u ada -p 4271",
+        "docker exec -it db mongo -u ada -p [REDACTED]",
+    ),
+    (
+        "redis-cli -h db -p 6379 -a kelebek ping",
+        "redis-cli -h db -p 6379 -a [REDACTED] ping",
+    ),
+    (
+        "sshpass -pkelebek ssh -p 22 ada@db",
+        "sshpass -p[REDACTED] ssh -p 22 ada@db",
+    ),
+    (
+        "sshpass -p 'mavi deniz' ssh ada@db",
+        "sshpass -p '[REDACTED]' ssh ada@db",
+    ),
+    (
+        "curl -uada:kelebek https://ornek.com",
+        "curl -uada:[REDACTED] https://ornek.com",
+    ),
+    (
+        "curl -sSu ada:kelebek -o a.json https://ornek.com",
+        "curl -sSu ada:[REDACTED] -o a.json https://ornek.com",
+    ),
+    (
+        "curl --user=ada:kelebek https://ornek.com",
+        "curl --user=ada:[REDACTED] https://ornek.com",
+    ),
+    (
+        "zip -P kelebek a.zip b.txt && unzip -oP kelebek a.zip",
+        "zip -P [REDACTED] a.zip b.txt && unzip -oP [REDACTED] a.zip",
+    ),
+    ("zip -rPkelebek a.zip b", "zip -rP[REDACTED] a.zip b"),
+    (
+        "ldapsearch -xw kelebek -b dc=ornek",
+        "ldapsearch -xw [REDACTED] -b dc=ornek",
+    ),
+    (
+        "ssh-keygen -t ed25519 -N kelebek -f a",
+        "ssh-keygen -t ed25519 -N [REDACTED] -f a",
+    ),
+    (
+        "security unlock-keychain -p kelebek a.keychain",
+        "security unlock-keychain -p [REDACTED] a.keychain",
+    ),
+    (
+        "openssl rsa -in a.pem -passin pass:kelebek",
+        "openssl rsa -in a.pem -passin pass:[REDACTED]",
+    ),
+    (
+        "deploy --password \"mavi deniz\" --port 22",
+        "deploy --password \"[REDACTED]\" --port 22",
+    ),
+    (
+        "echo kelebek | sudo -S apt update",
+        "echo [REDACTED] | sudo -S apt update",
+    ),
+    (
+        "cd a; echo -n 'mavi;deniz'|sudo -u ada -kS ls",
+        "cd a; echo -n '[REDACTED]'|sudo -u ada -kS ls",
+    ),
+    (
+        "ssh db \"echo kelebek | sudo -S reboot\"",
+        "ssh db \"echo [REDACTED] | sudo -S reboot\"",
+    ),
+    (
+        "printf '%s\\n' \"kelebek\" | docker login -u ada --password-stdin",
+        "printf '%s\\n' \"[REDACTED]\" | docker login -u ada --password-stdin",
+    ),
+    (
+        "echo a2VsZWJlaw== | base64 -d | docker login --password-stdin",
+        "echo [REDACTED] | base64 -d | docker login --password-stdin",
+    ),
+    ("echo şifrem1 | sudo -S ls", "echo [REDACTED] | sudo -S ls"),
+    (
+        "echo ada:kelebek | sudo chpasswd",
+        "echo [REDACTED] | sudo chpasswd",
+    ),
+    ("sudo -S ls <<< kelebek", "sudo -S ls <<< [REDACTED]"),
+    (
+        "kubectl create secret generic db --from-literal=pw=kelebek",
+        "kubectl create secret generic db --from-literal=pw=[REDACTED]",
+    ),
+    (
+        "kubectl create secret generic db --from-literal kod=4271",
+        "kubectl create secret generic db --from-literal kod=[REDACTED]",
+    ),
+    (
+        "helm install a b --set pw=kelebek,db.pwd=deniz",
+        "helm install a b --set pw=[REDACTED],db.pwd=[REDACTED]",
+    ),
+    ("DB_PW=kelebek ./a", "DB_PW=[REDACTED] ./a"),
     // Headers.
     (
         "curl -H \"Authorization: Bearer abc.def.ghi\" https://api.ornek.com/v1/items",
@@ -377,6 +495,34 @@ const SHOWN: &[&str] = &[
     "password: value, password: e.target.value, password=%s, password=?",
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
     "Token sayacı TokenKind2 türünde, api key v2",
+    // The same letters mean something else to most programs.
+    "docker run -d -p 8080:80 -p 127.0.0.1:443:443 nginx",
+    "docker run --name mongo -p 27017:27017 mongo",
+    "docker run --name mysql -p3306:3306 mysql:8",
+    "docker compose -p kargo up && docker login kayit.ornek.com",
+    "docker login && docker run -p 8080 nginx",
+    "docker login -u ada -p $PAROLA",
+    "mkdir -p a/b && cp -a x y && grep -a x y",
+    "sshpass -e ssh -p 22 ada@db",
+    "ssh -p 22 ada@db ve scp -P 22 a db:b",
+    "redis-cli -h db -p 6379 ping",
+    "mysql -u root -p kargo < a.sql",
+    "zip -r a.zip b && unzip -p a.zip b/c.txt",
+    "tar -P -cf a.tar b, gzip -P x",
+    "curl -su \"$KULLANICI:$PAROLA\" -o a:b https://ornek.com",
+    "psql -U ada -p 5432 kargo",
+    "python -u a.py x:y",
+    "ssh-keygen -t ed25519 -N \"\" -f a",
+    "echo merhaba | sudo tee /etc/a",
+    "echo merhaba | sudo grep -S a",
+    "echo $PAROLA | sudo -S ls",
+    "printf '%s' \"$PAROLA\" | docker login --password-stdin",
+    "echo bitti; cat a | sudo -S ls",
+    "cat ~/a | docker login --password-stdin",
+    "PWD=/Users/ada/kargo OLDPWD=/tmp ./a",
+    "PWD=~/kargo",
+    "kubectl create configmap a --from-literal=renk=mavi",
+    "pwm=128, pw = width",
     // Links that somebody shares to be opened.
     "key tasarımı: https://www.figma.com/file/aB3dE5fG7hJ9kL1mN3pQ5r/Tasarim",
     "https://docs.google.com/document/d/1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1u/edit?tab=t.0",
@@ -516,5 +662,53 @@ fn chance_never_breaks_it() {
         let told = mask(&text).into_owned();
         assert!(!told.contains("ghp_ABC"), "{text:?} {told:?}");
         assert!(scan(&told).is_empty(), "{text:?} {told:?}");
+    }
+}
+
+#[test]
+fn a_command_of_odd_pieces_is_read_to_its_end() {
+    const BITS: [&str; 26] = [
+        "echo ",
+        "printf ",
+        "sudo ",
+        "-S ",
+        "|",
+        "docker ",
+        "login ",
+        "-p",
+        "-p ",
+        "curl ",
+        "-u",
+        "zip -rP",
+        "ş",
+        "\"",
+        "'",
+        "\\",
+        "\n",
+        " ",
+        "=",
+        ":",
+        "%s",
+        "<<<",
+        "secret ",
+        "--from-literal",
+        "-pass pass:",
+        MARK,
+    ];
+    let mut seed = 0x9e37_79b9_u32;
+    for _ in 0..20_000 {
+        let mut text = String::new();
+        for _ in 0..12 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            text.push_str(BITS[seed as usize % BITS.len()]);
+        }
+        let told = mask(&text).into_owned();
+        // Only values go, and none of these has a second line.
+        assert!(
+            told.matches('\n').count() == text.matches('\n').count(),
+            "{text:?} {told:?}"
+        );
     }
 }

@@ -16,14 +16,14 @@ pub enum Action {
     Opened(Result<(), String>),
 }
 #[derive(Default)]
-pub(super) struct Preview {
-    pub project: Option<Project>,
+pub struct Preview {
+    pub(in crate::suite) project: Option<Project>,
     pub port: u16,
     pub pending: bool,
     pub report: String,
     seq: u64,
 }
-pub(super) fn url(port: u16) -> String {
+pub(in crate::suite) fn url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
@@ -33,7 +33,7 @@ impl App {
             return Task::none();
         }
         let project = self.automation_project(self.current());
-        let p = &mut self.extra.suite.term.preview;
+        let p = &mut self.extra.suite.preview;
         if p.pending {
             return Task::none();
         }
@@ -44,14 +44,14 @@ impl App {
         p.pending = true;
         p.report.clear();
         blocking(
-            move || probe(port).map_err(|e| format!("Önizleme denetlenemedi: {e}")),
+            move || probe(port).map_err(|e| wrong(&e).into()),
             move |r| Act::Preview(Action::Checked(seq, r)).into(),
         )
     }
     pub(super) fn preview_act(&mut self, a: Action) -> Task<Msg> {
         match a {
             Action::Checked(seq, result) => {
-                let p = &mut self.extra.suite.term.preview;
+                let p = &mut self.extra.suite.preview;
                 if p.seq == seq && p.pending {
                     p.pending = false;
                     p.report = result.unwrap_or_else(|error| {
@@ -70,6 +70,16 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+}
+
+/// Why there is nothing to see, in plain words.
+fn wrong(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused => "Bu portta yanıt veren bir sayfa yok.",
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "Sayfa 5 saniyede yanıt vermedi.",
+        io::ErrorKind::InvalidData => "Bu port bir web sayfası gibi yanıt vermiyor.",
+        _ => "Sayfa denetlenemedi.",
     }
 }
 

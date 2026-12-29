@@ -1,9 +1,8 @@
 //! Commands that Antigravity goes on running in the background. Each one that takes longer
 //! than a few seconds becomes such a command: its step is over then, and the assistant waits
 //! for it without a word. The log of the chat tells when one begins and when it ends.
-use super::{Chore, Chores, MAX, title};
+use super::{Chore, Chores, Log, MAX, log, title, whole};
 use crate::json::Value;
-use std::time::Instant;
 
 const BEGINS: &str = "Tool is running as a background task with task id: ";
 const ASKED: &str = "Task Description: ";
@@ -37,6 +36,12 @@ pub(crate) fn begun(content: &str) -> Option<(&str, &str)> {
     let id = Some(id.trim()).filter(|id| !id.is_empty() && id.len() <= 256)?;
     let command = rest.strip_prefix(ASKED)?;
     Some((id, command.split(LOGS).next().unwrap_or_default()))
+}
+/// Where it writes what the command prints.
+fn log_of(content: &str) -> Log {
+    let told = content.split_once(LOGS).map(|(_, rest)| rest);
+    let path = told.and_then(|rest| log::path(rest.lines().next()?));
+    path.map_or(Log::None, Log::File)
 }
 /// Who sends a message to the assistant, and what it says.
 pub(crate) fn message(content: &str) -> Option<(&str, &str)> {
@@ -99,10 +104,9 @@ impl Chores {
             self.asked.lasting.push(id.into())
         }
         self.rows.push(Chore {
-            id: id.into(),
-            title: title(command),
-            since: Instant::now(),
-            ends: false,
+            command: whole(command),
+            log: log_of(row["content"].text()),
+            ..Chore::new(id, title(command))
         });
         true
     }
@@ -198,6 +202,9 @@ mod tests {
         assert!(!sees(&mut c, &asks(7, &format!("{run},{run}"))).0);
         let first = sees(&mut c, &begins(8, 14, r"cd web\nnpm   test"));
         assert_eq!(first, (true, "cd web npm test".into()));
+        assert_eq!(c.rows()[0].command, "cd web\nnpm   test");
+        #[cfg(unix)]
+        assert_eq!(c.rows()[0].log, Log::File("/tmp/task-14.log".into()));
         assert!(!c.rows()[0].ends, "nobody can end only this one");
         assert!(!sees(&mut c, &begins(8, 14, "npm test")).0, "told again");
         assert!(sees(&mut c, &begins(9, 15, "cargo build")).0);

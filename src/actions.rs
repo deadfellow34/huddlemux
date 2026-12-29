@@ -86,6 +86,11 @@ pub enum ResultView {
     Notice(String),
 }
 impl Supervisor {
+    /// A task here runs with the program of this assistant.
+    pub(crate) fn uses(&self, provider: crate::model::Provider) -> bool {
+        let mut all = self.jobs.jobs.iter();
+        all.any(|job| job.brief().works_with(provider))
+    }
     // A refresh queued before an explicit selection must not switch the output back.
     pub fn refresh(&mut self) -> TaskList {
         self.list(self.selected)
@@ -411,12 +416,14 @@ impl Supervisor {
             git.view = git::wire::View::read(dir, past).ok().map(Box::new)
         }
     }
-    /// Adds what the chat has done itself to an answer that has the state.
-    pub fn mine(&mut self, chat: &Chat, result: &mut ResultView) {
+    /// Adds what the chat has done itself to an answer that has the state of the repository
+    /// of `dir`, or why that is not known.
+    pub fn mine(&mut self, chat: &Chat, dir: &Path, result: &mut ResultView) {
         if let ResultView::Git(git) = result
             && let Some(view) = &mut git.view
         {
-            view.mine = self.deeds.mine(chat, &view.status).ok()
+            let status = view.here(dir);
+            view.mine = Some(status.and_then(|status| self.deeds.mine(chat, &status)))
         }
     }
     /// The repositories below the folder of a chat that is in none.
@@ -475,7 +482,7 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::fixture::Repo;
+    use crate::{git::fixture::Repo, json};
 
     #[test]
     fn a_look_brings_all_that_somebody_would_read() {
@@ -497,6 +504,41 @@ mod tests {
         assert!(!git.patch.contains("rapor.pdf"));
         assert_eq!((git.count, &*git.scope, git.files.len()), (2, "--all", 4));
         assert_eq!(git.view.unwrap().status.changes.len(), 4);
+    }
+
+    #[test]
+    fn an_answer_for_another_computer_tells_what_the_chat_did() {
+        let r = Repo::new();
+        r.write("yeni.txt", "x\n");
+        r.write("başka.txt", "von jemand anderem\n");
+        let logs = Repo::new();
+        let file = json::quote(r.dir.join("yeni.txt").to_str().unwrap());
+        let call = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Write","input":{{"file_path":{file}}}}}]}},"timestamp":"2026-12-20T07:40:01.250Z"}}"#
+        );
+        logs.write("sohbet-1.jsonl", &(call + "\n"));
+        let mut chat = Chat::new(Provider::Claude, None).unwrap();
+        (chat.id, chat.cwd) = (Some("sohbet-1".into()), r.dir.clone());
+        let mut work = Supervisor::default();
+        work.deeds
+            .read(&logs.dir.join("sohbet-1.jsonl"), &chat)
+            .unwrap();
+        let mut told = |chat: &Chat| {
+            let mut result = work.look(&r.dir).unwrap();
+            work.mine(chat, &r.dir, &mut result);
+            let ResultView::Git(git) = result else {
+                panic!("no look")
+            };
+            // As the other computer reads it: without the folders of this one.
+            let text = git.view.unwrap().write();
+            assert!(!text.contains(r.dir.to_str().unwrap()));
+            let view = json::parse(text.as_bytes()).unwrap();
+            git::wire::View::parse(&view).unwrap().mine.unwrap()
+        };
+        assert_eq!(told(&chat).unwrap().files, ["yeni.txt"]);
+        // Whoever cannot be told hears why.
+        chat.id = Some("no-such-chat-anywhere".into());
+        assert!(told(&chat).unwrap_err().contains("kaydı bulunamadı"));
     }
 
     #[test]

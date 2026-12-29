@@ -72,7 +72,7 @@ pub struct Missed {
 }
 #[derive(Default)]
 pub(crate) struct List {
-    tries: u64,
+    pub(super) tries: u64,
     cancel: Arc<AtomicBool>,
     looking: bool,
     pub(super) rows: Vec<Copy>,
@@ -81,6 +81,9 @@ pub(crate) struct List {
     asked: Option<(PathBuf, Result<Removal, String>)>,
     /// It is being taken away.
     pub(super) going: Option<PathBuf>,
+    /// The same of other computers, and how many of them have not answered yet.
+    pub(super) far: Vec<super::far_list::Heard>,
+    pub(super) far_asked: usize,
 }
 impl List {
     /// Says what is not in the list, and looks there after a press.
@@ -112,8 +115,8 @@ impl List {
         self.asked.take().is_some()
     }
     #[cfg(feature = "visual-test")]
-    pub(super) fn settled(&self) -> bool {
-        !self.looking && !self.rows.is_empty()
+    pub(crate) fn settled(&self) -> bool {
+        !self.looking && self.far_asked == 0 && self.rows.len() + self.far_rows() > 0
     }
     #[cfg(feature = "visual-test")]
     pub(super) fn asks(&self) -> bool {
@@ -241,16 +244,20 @@ impl App {
         list.missed = Missed::default();
         let (n, cancel) = (list.tries, list.cancel.clone());
         let (tell, heard) = unbounded();
+        let far = self.read_far_copies();
         // Nothing waits for it: it only reads.
         let work = move || look((n, most), &homes, &cancel, &tell);
         let _ = thread::Builder::new().name("copies".into()).spawn(work);
-        Task::run(heard, Msg::from).chain(Task::done(Ask::Over(n).into()))
+        let own = Task::run(heard, Msg::from).chain(Task::done(Ask::Over(n).into()));
+        Task::batch([own, far])
     }
 
     pub(crate) fn copies_page(&self, c: Ink) -> El<'_> {
         let list = &self.apart.all;
-        if list.rows.is_empty() {
-            let (title, more) = match list.looking {
+        let looking = list.looking || list.far_asked > 0;
+        let count = list.rows.len() + list.far_rows();
+        if count == 0 {
+            let (title, more) = match looking {
                 true => ("Kopyalar aranıyor…", ""),
                 false => (
                     "Hiç kopya yok",
@@ -259,10 +266,13 @@ impl App {
             };
             let none = empty("branch", title, more, None, c);
             let none = container(none).height(260);
-            return column![list.gaps(c), none].spacing(12).into();
+            return column![list.gaps(c), none, self.far_copies(c)]
+                .spacing(12)
+                .into();
         }
         let all: u64 = list.rows.iter().filter_map(|r| r.size).map(|s| s.0).sum();
-        let words = match (list.looking, list.rows.len()) {
+        let all = all + list.far_bytes();
+        let words = match (looking, count) {
             (true, n) => format!("{n} kopya, boyutlar hesaplanıyor…"),
             (false, n) => format!("{n} kopya, toplam {}", bytes(all)),
         };
@@ -283,7 +293,7 @@ impl App {
             let name = heading(folder_name(project), c);
             page = page.push(column![name, card].spacing(8))
         }
-        page.into()
+        page.push(self.far_copies(c)).into()
     }
     fn copy_card<'a>(&'a self, copy: &'a Copy, c: Ink) -> El<'a> {
         let list = &self.apart.all;
@@ -299,17 +309,7 @@ impl App {
             Some(Ok(n)) => Some(badge(format!("{n} dosya commit edilmedi"), c.gold)),
             Some(Err(_)) => Some(badge("Okunamadı", c.red)),
         };
-        let branch = match &copy.branch {
-            Some(branch) => format!("{} dalı", clean(branch)),
-            None => "Hiçbir dalda değil".into(),
-        };
-        let size = match copy.size {
-            None => "…".into(),
-            Some((size, true)) => bytes(size),
-            Some((size, false)) => format!("{} ya da daha çok", bytes(size)),
-        };
-        let facts = fit(format!("{branch} · {size} · {}", tilde(&copy.dir)));
-        let facts = facts.size(12.).color(c.muted).width(Fill);
+        let facts = words_of(copy.branch.as_deref(), copy.size, &tilde(&copy.dir), c);
         let mut words = column![row![name, work].spacing(8).align_y(Center), facts].spacing(4);
         let rows = self.library.rows.iter().enumerate();
         let inside = rows.filter(|(_, r)| r.chat.cwd.starts_with(&copy.dir));
@@ -346,6 +346,43 @@ impl App {
         column![bar, question].spacing(12).into()
     }
 }
+/// The branch, the size and the folder of a copy.
+pub(super) fn words_of<'a>(
+    branch: Option<&str>,
+    size: Option<(u64, bool)>,
+    dir: &str,
+    c: Ink,
+) -> El<'a> {
+    let branch = match branch {
+        Some(branch) => format!("{} dalı", clean(branch)),
+        None => "Hiçbir dalda değil".into(),
+    };
+    let size = match size {
+        None => "…".into(),
+        Some((size, true)) => bytes(size),
+        Some((size, false)) => format!("{} ya da daha çok", bytes(size)),
+    };
+    let facts = fit(format!("{branch} · {size} · {dir}"));
+    facts.size(12.).color(c.muted).width(Fill).into()
+}
+/// What the user is asked before a copy goes, and what goes with it.
+pub(super) fn question(branch: Option<&str>, ignored: &[String], more: usize) -> String {
+    let mut words = String::from("Bu kopya kaldırılsın mı? Bütün işi commit edilmiş.");
+    if let Some(branch) = branch {
+        words.push_str(&format!(" {} dalı projede kalır.", clean(branch)))
+    }
+    if !ignored.is_empty() {
+        let more = match more {
+            0 => String::new(),
+            n => format!(" ve {n} tane daha"),
+        };
+        words.push_str(&format!(
+            "\nGit’in yok saydığı şunlar da silinir ve geri gelmez: {}{more}.",
+            ignored.join(", ")
+        ))
+    }
+    words
+}
 fn clearing<'a>(removal: &Result<Removal, String>, chats: usize, c: Ink) -> El<'a> {
     let answer = |yes| Some(Ask::Answer(yes).into());
     let removal = match removal {
@@ -357,21 +394,8 @@ fn clearing<'a>(removal: &Result<Removal, String>, chats: usize, c: Ink) -> El<'
                 .into();
         }
     };
-    let mut words = String::from("Bu kopya kaldırılsın mı? Bütün işi commit edilmiş.");
-    if let Some(branch) = removal.branch() {
-        words.push_str(&format!(" {} dalı projede kalır.", clean(branch)))
-    }
     let (ignored, more) = removal.ignored();
-    if !ignored.is_empty() {
-        let more = match more {
-            0 => String::new(),
-            n => format!(" ve {n} tane daha"),
-        };
-        words.push_str(&format!(
-            "\nGit’in yok saydığı şunlar da silinir ve geri gelmez: {}{more}.",
-            ignored.join(", ")
-        ))
-    }
+    let mut words = question(removal.branch(), ignored, more);
     if chats > 0 {
         words.push_str(&format!(
             "\nBuradaki {chats} sohbeti okuyabilirsin ama sürdüremezsin."

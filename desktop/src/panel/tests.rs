@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    app::Doc,
+    app::{Doc, Popup},
     git::tests::Project,
     testing::{Window, run},
 };
@@ -444,6 +444,39 @@ fn a_request_closes_what_is_only_read_and_leaves_the_palette() {
     assert!(sees(&a, "izin bekliyor"));
     let _ = a.update(Msg::TypeOn("g".into()));
     assert!(a.current().draft.is_empty());
+}
+
+#[test]
+fn the_head_always_has_its_cross_and_a_menu_for_the_other_tabs() {
+    let mut a = plain();
+    let _ = a.update(Act::Show(Tab::Details).into());
+    for width in [300., 340., 520.] {
+        a.prefs.right = width;
+        let (named, rest) = a.head_tabs(width);
+        assert!(named.contains(&Tab::Details), "{named:?}");
+        // Whatever comes to the tabs stands in one of the two.
+        for tab in Tab::ALL.into_iter().filter(|tab| a.has_tab(*tab)) {
+            assert!(named.contains(&tab) != rest.contains(&tab), "{tab:?}");
+        }
+        let mut w = Window::of(LAPTOP);
+        let msgs = w.stops(&a);
+        assert!(msgs.iter().any(|m| matches!(m, Msg::ToggleRight)));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::Popup(Some(Popup::Tabs))))
+        );
+    }
+    a.prefs.right = 340.;
+    let (named, rest) = a.head_tabs(340.);
+    assert_eq!(named, [Tab::Details, Tab::Changes, Tab::Files]);
+    assert!(rest.contains(&Tab::Console) && !rest.contains(&Tab::Pair));
+    // The menu names them, and the one that was opened stands in the head as well.
+    let _ = a.update(Msg::Popup(Some(Popup::Tabs)));
+    assert!(sees(&a, crate::console::TITLE));
+    let _ = a.update(Act::Show(Tab::Console).into());
+    assert!(a.popup.is_none());
+    let (named, rest) = a.head_tabs(a.panel_room());
+    assert!(named.contains(&Tab::Console) && !rest.contains(&Tab::Console));
 }
 
 #[test]

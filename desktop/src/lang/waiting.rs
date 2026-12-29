@@ -4,7 +4,9 @@ use std::fmt;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Style {
+    /// The words of the language that the window speaks.
     #[default]
+    Window,
     Mixed,
     Turkish,
     English,
@@ -12,7 +14,8 @@ pub enum Style {
     Classic,
 }
 impl Style {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Window,
         Self::Mixed,
         Self::Turkish,
         Self::English,
@@ -21,7 +24,9 @@ impl Style {
     ];
     pub fn key(self) -> &'static str {
         match self {
-            Self::Mixed => "mix",
+            Self::Window => "window",
+            // "mix" was the first choice for everybody, so it says nothing about anybody.
+            Self::Mixed => "mixed",
             Self::Turkish => "tr",
             Self::English => "en",
             Self::Whimsy => "whimsy",
@@ -38,6 +43,8 @@ impl Style {
     /// turn, and visit every word before repeating a single-language list.
     pub fn word(self, seed: u64, slot: u64) -> Option<String> {
         let kind = match self {
+            Self::Window if super::english() => Self::English,
+            Self::Window => Self::Turkish,
             Self::Mixed => match (slot + seed % 5) % 5 {
                 0 | 2 => Self::Turkish,
                 1 | 3 => Self::English,
@@ -55,13 +62,14 @@ impl Style {
             ),
             Self::Turkish => format!("{tr}…"),
             Self::English => format!("{en}…"),
-            Self::Classic | Self::Mixed => return None,
+            Self::Classic | Self::Mixed | Self::Window => return None,
         })
     }
 }
 impl fmt::Display for Style {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Window => "Pencerenin dili",
             Self::Turkish => "Türkçe",
             Self::English => "English",
             Self::Mixed => "Karışık",
@@ -145,6 +153,19 @@ mod tests {
         for style in [Style::English, Style::Turkish, Style::Whimsy] {
             assert!((0..5).any(|n| Style::Mixed.word(425, n) == style.word(425, n)));
         }
-        assert_eq!(Style::read("unknown"), Style::Mixed);
+        assert_eq!(Style::read("unknown"), Style::Window);
+    }
+    #[test]
+    fn the_words_follow_the_language_of_the_window() {
+        use crate::lang::{Language, choose};
+        let words = |language| {
+            choose(language);
+            (0..60)
+                .map(|n| Style::Window.word(77, n))
+                .collect::<Vec<_>>()
+        };
+        let of = |style: Style| (0..60).map(|n| style.word(77, n)).collect::<Vec<_>>();
+        assert_eq!(words(Language::English), of(Style::English));
+        assert_eq!(words(Language::Turkish), of(Style::Turkish));
     }
 }

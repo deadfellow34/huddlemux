@@ -277,13 +277,9 @@ fn another_computer_shows_both_versions_without_buttons() {
     for words in ["Bu dal", "Gelen dal", "ana bir", "yan bir"] {
         assert!(sees(&a, words), "{words}");
     }
-    for words in [
-        "Bunu al",
-        "iptal et",
-        "İşaretle",
-        "<<<<<<<",
-        "yerde çakışma var",
-    ] {
+    // It can be given up there, but nobody chooses a side from here.
+    assert!(sees(&a, "Birleştirmeyi iptal et"));
+    for words in ["Bunu al", "İşaretle", "<<<<<<<", "yerde çakışma var"] {
         assert!(!sees(&a, words), "{words}");
     }
 }

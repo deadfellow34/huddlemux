@@ -66,7 +66,7 @@ fn only_the_selected_agents_detail_can_fill_in_a_missing_task() {
     assert!(shown.contains("Check the shipment"), "{shown}");
     let sheet = a.current().aides.open.as_ref().unwrap();
     assert_eq!(sheet.docs.last().unwrap().raw, "Done");
-    assert!(!shown.contains("ilk talimat görünmüyor"));
+    assert!(!shown.contains("şifreli saklıyor"));
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn an_early_follow_up_does_not_replace_the_original_assignment() {
     later(&mut a);
     let before = Window::new().texts(&a).join("\n");
     assert!(
-        before.contains("ilk talimat görünmüyor") && before.contains("Ek talimat"),
+        before.contains("şifreli saklıyor") && before.contains("Ek talimat"),
         "{before}"
     );
     asked(&host);
@@ -86,10 +86,39 @@ fn an_early_follow_up_does_not_replace_the_original_assignment() {
     later(&mut a);
     assert_eq!(asked(&host)[0]["task"], true);
     let after = Window::new().texts(&a).join("\n");
-    assert!(!after.contains("ilk talimat görünmüyor"));
+    assert!(!after.contains("şifreli saklıyor"));
     assert_eq!(after.matches("Check the shipment").count(), 1, "{after}");
     assert_eq!(after.matches("Include the tests").count(), 1, "{after}");
     assert!(after.find("Check the shipment") < after.find("Include the tests"));
+}
+
+#[test]
+fn a_task_that_nobody_can_read_is_shown_in_the_words_of_the_sub_agent() {
+    let (mut a, host) = crew(true);
+    Window::new().settle_on(&mut a, "Kargo paketi");
+    host.says(json!({"agent":{"number":1},"sealed":true,"entries":[
+            {"user":false,"kind":"remark","text":"Task: Kargo paketini yalnızca oku."}]}));
+    later(&mut a);
+    host.says(json!({"agent":{"number":1},"sealed":true,
+        "entries":[{"user":false,"text":"Task: temiz"}]}));
+    later(&mut a);
+    let shown = Window::new().texts(&a).join("\n");
+    assert!(!shown.contains("şifreli saklıyor"), "{shown}");
+    assert!(shown.contains("kendi sözleriyle") && !shown.contains("Task: Kargo"));
+    assert!(shown.contains("Kargo paketini yalnızca oku."), "{shown}");
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    let last = &sheet.docs.last().unwrap().raw;
+    assert_eq!(last, "Task: temiz", "only the first words are the task");
+    // After a lost connection all of it is told once more.
+    a.tab().aides.open.as_mut().unwrap().anew();
+    host.says(json!({"agent":{"number":1},"sealed":true,"entries":[
+        {"user":false,"text":"Task: Kargo paketini yalnızca oku.\n\nPaket temiz."}]}));
+    later(&mut a);
+    let shown = Window::new().texts(&a).join("\n");
+    assert_eq!(shown.matches("Kargo paketini yalnızca oku.").count(), 1);
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    // One that needs no tool answers in the same message.
+    assert_eq!(sheet.docs.last().unwrap().raw, "Paket temiz.");
 }
 
 #[test]
@@ -115,7 +144,7 @@ fn a_sub_agent_of_another_computer_is_read_there() {
     assert_eq!(first[0]["there"], true);
     let texts = Window::new().texts(&a).join("\n");
     assert!(texts.contains("Kargoya bak"), "{texts}");
-    assert!(!texts.contains("ilk talimat görünmüyor") && !texts.contains("şifreli saklıyor"));
+    assert!(!texts.contains("şifreli saklıyor"));
     assert!(!texts.contains("Durdur\n"), "only the terminal can stop it");
     host.says(json!({"entries":[{"user":false,"text":"Kargo temiz"}],"now":now}));
     later(&mut a);

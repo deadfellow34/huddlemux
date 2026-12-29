@@ -400,12 +400,22 @@ fn a_branch_that_went_apart_from_its_remote_can_be_joined() {
 }
 
 #[test]
-fn another_computer_only_tells_how_the_branch_stands() {
+fn another_computer_tells_how_the_branch_stands_and_joins_it() {
     let p = both();
     let mut a = far::far(&p);
+    super::there::knows_less(&mut a);
     send(&mut a, Call::Pane(Pane::Whole));
     assert!(sees(&a, "main dalında burada olmayan 1 commit var."));
     assert!(!sees(&a, "main dalındakileri al…"));
+    // One that can do it has the button as well.
+    let mut a = far::far(&p);
+    send(&mut a, Call::Pane(Pane::Whole));
+    click(&mut a, "main dalındakileri al…");
+    assert!(a.git_asks() && sees(&a, "alınsın mı?"));
+    send(&mut a, Call::Answer(true));
+    let last = a.current().far.last.as_ref().unwrap();
+    assert!(!last.failed, "{}", last.words);
+    assert!(!sees(&a, "main dalında burada olmayan"));
     // Its branches are listed there, as here.
     send(&mut a, Call::Merge);
     assert!(a.palette_open());

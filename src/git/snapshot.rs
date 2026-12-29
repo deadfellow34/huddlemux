@@ -38,6 +38,7 @@ pub mod history;
 mod home;
 mod index;
 mod keeps;
+mod kept;
 mod lists;
 mod names;
 mod place;
@@ -54,6 +55,7 @@ mod watch;
 
 use compare::Compared;
 use home::Home;
+pub use kept::{Chain, Link};
 use place::Place;
 use record::Record;
 pub use restore::{Left, Restore};

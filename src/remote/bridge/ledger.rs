@@ -2,7 +2,7 @@
 //! the requests, for the first look at long ones takes its time and a host answers nobody
 //! else meanwhile. An older host does not know the question.
 use crate::{
-    archive::ledger::{Ledger, Ledgers, Turn},
+    archive::ledger::{HEAVY, Ledger, Ledgers, Turn},
     chat::Chat,
     index::Stats,
     json::{Value, quote},
@@ -68,9 +68,12 @@ pub fn encode(ledger: &Ledger) -> String {
     let skip = ledger.turns.len().saturating_sub(TURNS);
     let turns = ledger.turns.iter().skip(skip);
     let turns = turns.map(|t| format!("[{},{},{}]", t.at, t.tools, stats(&t.stats)));
+    let words = ledger.words.iter().take(HEAVY);
+    let words = words.map(|(at, words)| format!("[{at},{}]", quote(words)));
     let (tools, turns): (Vec<_>, Vec<_>) = (tools.collect(), turns.collect());
+    let words: Vec<_> = words.collect();
     format!(
-        r#"{{"whole":{},"partial_coverage":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"skipped_turns":{},"turns":[{}]}}"#,
+        r#"{{"whole":{},"partial_coverage":{},"now":{},"stats":{},"agents":{},"seconds":{},"tools":[{}],"skipped_turns":{},"turns":[{}],"words":[{}]}}"#,
         ledger.whole,
         ledger.partial_coverage,
         time::now(),
@@ -79,7 +82,8 @@ pub fn encode(ledger: &Ledger) -> String {
         ledger.seconds,
         tools.join(","),
         ledger.skipped_turns.saturating_add(skip),
-        turns.join(",")
+        turns.join(","),
+        words.join(",")
     )
 }
 fn read_stats(v: &Value<'_>) -> Option<Stats> {
@@ -122,6 +126,14 @@ pub fn decode(v: &Value<'_>) -> Option<Ledger> {
             stats: read_stats(stats)?,
         })
     };
+    let words = |v: &Value<'_>| {
+        let [at, words] = v.items() else {
+            return None;
+        };
+        let words: String = clean(words.text()).chars().take(90).collect();
+        Some((at.number()?, words)).filter(|(_, words)| !words.is_empty())
+    };
+    let opened = v["words"].items().iter().take(HEAVY);
     let tools = v["tools"].items().iter().take(256);
     let turns = v["turns"].items().iter().take(TURNS);
     Some(Ledger {
@@ -131,6 +143,7 @@ pub fn decode(v: &Value<'_>) -> Option<Ledger> {
         seconds: v["seconds"].number()?,
         skipped_turns: v["skipped_turns"].number::<usize>().unwrap_or_default(),
         turns: turns.filter_map(turn).collect(),
+        words: opened.filter_map(words).collect(),
         partial_coverage: v["partial_coverage"].yes(),
         whole: v["whole"].yes(),
     })
@@ -169,6 +182,7 @@ mod tests {
             seconds: 77,
             skipped_turns: 0,
             turns: (0..300).map(turn).collect(),
+            words: vec![(7, "“Havuzu” kur".into())],
             partial_coverage: true,
             whole: true,
         };

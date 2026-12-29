@@ -32,8 +32,7 @@ const fn tool(
 }
 
 impl DialogKind {
-    /// Its one name: in the tools centre, over its dialog, in the search window and in the list
-    /// of the commands.
+    /// Its one name: in the tools centre, in the search window and in the list of the commands.
     pub(crate) const fn title(self) -> &'static str {
         match self {
             Hub => super::super::HUB_TITLE,
@@ -42,41 +41,43 @@ impl DialogKind {
             Resources => "Kaynaklar ve süreçler",
             History => "Geri dönüş noktaları",
             Checkpoints => "Dosya yedekleri",
-            Hunks => "Değişiklik blokları",
             Pipeline => "Asistan zinciri",
             Verify => "Testi geçene kadar düzelt",
             Sprint => "İşleri sırayla yaptır",
             Ghost => "İki asistanı karşılaştır",
-            Intel => "Deneme alanı ve araçlar",
+            Intel => "Deneme kopyaları",
             Github => "GitHub",
             Release => "Sürüm yöneticisi",
             Secrets => "Gizli bilgi taraması",
+            Packages => "Paket denetimi",
             Map => "Proje haritası",
             Timeline => "Proje zaman çizelgesi",
             Conflicts => "Dosya çakışmaları",
             Decisions => "Karar defteri",
+            Rules => "Proje kuralları",
+            Fixes => "Çözüm notları",
             Xray => "Bağlamda ne var",
-            Context => "Bağlam seç",
+            Context => "Bağlam boyutu ve alıntılar",
             Prune => "Sohbeti hafiflet",
-            Split => "Bölünmüş ekran",
-            Terminal => "Proje terminali",
-            Files => "Proje dosyaları",
             Tags => "Sohbet etiketleri",
+            Standup => "Çalışma raporu",
+            Continuity => "Cihazlar arası devam",
             Services => "Servisler ve portlar",
             Tunnels => "SSH portları",
             Fleet => "Sunucular",
             Db => "Veritabanı",
             Logs => "Günlüklerde hata ara",
+            Bench => "Hız ölçümü",
+            Clipboard => "Uzak pano",
             Profile => "Proje profili",
             Mcp => "MCP ve beceriler",
-            Webhook => "Telegram ve Discord bildirimleri",
+            Webhook => "Telegram ve Discord",
             Backup => "Ayarları yedekle",
-            Continuity => "Cihazlar arası devam",
         }
     }
     /// It starts turns of an assistant, which use up quota.
     pub(super) fn asks(self) -> bool {
-        matches!(self, Pipeline | Ghost | Sprint | Verify | Github | Split)
+        matches!(self, Pipeline | Ghost | Sprint | Verify | Github)
     }
 }
 
@@ -94,7 +95,7 @@ pub(crate) static FAMILIES: [Family; 10] = [
             ),
             tool(
                 Resources,
-                "server",
+                "bars",
                 "Bellek, işlemci ve boşta bekleme",
                 "/resources",
                 "ram cpu surecler ve kaynaklar process",
@@ -115,23 +116,16 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 History,
                 "clock",
-                "Projenin eski bir halini gör veya ayrı klasöre çıkar",
+                "Projenin eski halini gör veya ayrı klasöre çıkar",
                 "/historypoints",
                 "zaman makinesi time machine gecmis",
             ),
             tool(
                 Checkpoints,
-                "undo",
-                "Çalışma dosyalarını kaydet ve geri al, Git geçmişi değişmez",
+                "archive",
+                "Dosyaları şimdi kaydet, sonra tek tıkla geri al",
                 "/checkpoints",
                 "checkpoint anlik goruntu snapshot geri al",
-            ),
-            tool(
-                Hunks,
-                "diff",
-                "Dosyanın kalanına dokunmadan tek bir değişikliği geri al",
-                "/hunks",
-                "hunk blok bazli geri alma diff revert parca al",
             ),
         ],
     },
@@ -142,21 +136,21 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Pipeline,
                 "swap",
-                "Birkaç asistan sırayla çalışır veya aynı işi birlikte değerlendirir",
+                "Birkaç asistan aynı işte sırayla çalışır",
                 "/pipeline",
                 "orkestrator zinciri ajan konseyi council pipeline orchestrator coklu claude codex antigravity",
             ),
             tool(
                 Verify,
                 "check",
-                "Yanıt bitince test veya derleme çalışır, hata asistana geri gider",
+                "Test geçmezse hata asistana geri gider",
                 "/verify",
                 "otomatik dogrulama dongusu verify test derleme check duzelt",
             ),
             tool(
                 Sprint,
                 "list",
-                "İş panosundaki işler sırayla yapılır ve raporlanır",
+                "İş panosundaki işler sırayla yapılır",
                 "/sprint",
                 "otonom gece modu sprint night mode",
             ),
@@ -168,17 +162,17 @@ pub(crate) static FAMILIES: [Family; 10] = [
         tools: &[
             tool(
                 Ghost,
-                "branch",
-                "Aynı iş iki ayrı Git kopyasında yapılır, sonuçlar yan yana durur",
+                "columns",
+                "Aynı işi iki asistan ayrı kopyalarda yapar",
                 "/ghost",
                 "ghost workspace",
             ),
             tool(
                 Intel,
-                "tools",
-                "Deneme kopyası, hata hafızası, paket denetimi ve çalışma raporu",
+                "branch",
+                "Projenin kopyasında dene, beğenirsen aktar",
                 "/sandbox",
-                "sandbox akilli araclar intel kural cikarici paket kalkani arena standup pano",
+                "sandbox akilli araclar intel artik dosya orphan worktree kopya",
             ),
         ],
     },
@@ -189,7 +183,7 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Github,
                 "branch",
-                "Sorunlar, çekme istekleri, inceleme yorumları ve CI hataları",
+                "Sorunlar, çekme istekleri ve CI hataları",
                 "/issues",
                 "issue pr pull request actions ci /prs /ci gh coz build kirmizi log pipeline",
             ),
@@ -203,9 +197,16 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Secrets,
                 "shield",
-                "Anahtar ve parolaları göndermeden veya commit’ten önce bul",
+                "Anahtar ve parolaları commit’ten önce bul",
                 "/secrets",
                 "gizli bilgi sizinti korumasi secret api anahtari .env pii key anahtar tarama",
+            ),
+            tool(
+                Packages,
+                "archive",
+                "Sürümü belirsiz veya riskli bağımlılıkları bul",
+                "/packages",
+                "paket kalkani bagimlilik dependency npm cargo pip",
             ),
         ],
     },
@@ -214,16 +215,9 @@ pub(crate) static FAMILIES: [Family; 10] = [
         icon: "folder",
         tools: &[
             tool(
-                Files,
-                "folder",
-                "Yerel ve SSH dosyalarını oku, mesaja ekle veya yaz",
-                "/files",
-                "dosya gezgini aktarim explorer ssh sftp aktar oku yaz",
-            ),
-            tool(
                 Map,
                 "branch",
-                "Dosyalar, semboller ve asistanların dokunduğu yerler",
+                "Dosyalar, işlevler ve asistanların dokunduğu yerler",
                 "/map",
                 "harita sembol",
             ),
@@ -237,7 +231,7 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Conflicts,
                 "merge",
-                "Birden çok sohbetin değiştirdiği dosyalar ve yazma kilitleri",
+                "Birden çok sohbetin değiştirdiği dosyalar",
                 "/conflicts",
                 "cakisma kilit",
             ),
@@ -248,6 +242,20 @@ pub(crate) static FAMILIES: [Family; 10] = [
                 "/decisions",
                 "proje karar gunlugu mimari decisions kayit",
             ),
+            tool(
+                Rules,
+                "write",
+                "Asistanların her sohbette uyacağı kurallar",
+                "/rules",
+                "kural cikarici agents.md claude.md hata hafizasi intel rule",
+            ),
+            tool(
+                Fixes,
+                "bug",
+                "Bir hatanın çözümünü yaz, sonra yine bul",
+                "/fixes",
+                "hata hafizasi cozum error recall",
+            ),
         ],
     },
     Family {
@@ -257,55 +265,48 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Xray,
                 "eye",
-                "Asistana ne gittiğini ve tekrarları gör",
+                "Asistana neyin gittiğini gör",
                 "/xray",
                 "context x-ray taslak",
             ),
             tool(
                 Context,
-                "search",
-                "Yalnızca bir işlevi veya bir web sayfasının metnini ekle",
+                "columns",
+                "Asistanın ne kadarını aklında tutacağını seç, mesaja alıntı ekle",
                 "/context",
-                "akilli baglam araclari @fn @url sembol symbol url docs dokuman token tasarrufu",
+                "boyut kapasite pencere 200k 1m akilli baglam araclari @fn @url sembol symbol url docs dokuman token tasarrufu baska proje graft",
             ),
             tool(
                 Prune,
                 "bars",
-                "Büyük mesajları ayıkla ve hafif bir sohbetle devam et",
+                "Büyük mesajları ayıkla, hafif bir sohbetle devam et",
                 "/prune",
                 "cerrahi baglam budama token prune buda azalt",
             ),
         ],
     },
     Family {
-        title: "Çalışma alanı",
-        icon: "columns",
+        title: "Sohbetler",
+        icon: "chat",
         tools: &[
             tool(
-                Split,
-                "columns",
-                "İki veya dört sohbet yan yana",
-                "/split",
-                "coklu split pane 2x1 2x2 grid yan yana ssh",
-            ),
-            tool(
-                Terminal,
-                "shell",
-                "Projenin klasöründe terminal, istersen kalıcı tmux ile",
-                "/term",
-                "gomulu terminal vt100 pty kabuk term ansi shell",
-            ),
-            tool(
                 Tags,
-                "list",
+                "pin",
                 "Sohbetleri etiketlerle grupla",
                 "/tags",
                 "etiket calisma alanlari workspace tag alani",
             ),
             tool(
+                Standup,
+                "write",
+                "Son günlerin commit ve işlerinden kısa rapor",
+                "/standup",
+                "standup gunluk rapor ozet",
+            ),
+            tool(
                 Continuity,
-                "server",
-                "Açık sohbetleri ve taslakları başka bilgisayara taşı",
+                "computer",
+                "Açık sohbetleri başka bilgisayara taşı",
                 "/continuity",
                 "cihaz tasi",
             ),
@@ -325,21 +326,21 @@ pub(crate) static FAMILIES: [Family; 10] = [
             tool(
                 Tunnels,
                 "globe",
-                "Uzaktaki bir portu burada aç ve sayfayı denetle",
+                "Uzaktaki bir sayfayı bu bilgisayarda aç",
                 "/ports",
                 "tunel canli onizleme port forward localhost preview",
             ),
             tool(
                 Fleet,
-                "server",
-                "Kayıtlı SSH sunucularının durumu ve bakım komutları",
+                "computer",
+                "SSH sunucularının durumu ve bakım komutları",
                 "/fleet",
                 "coklu sunucu filosu makine fleet filo ssh bakim",
             ),
             tool(
                 Db,
                 "table",
-                "SQLite veya Postgres şemasını gör ve SELECT çalıştır",
+                "SQLite veya Postgres tablolarına bak",
                 "/db",
                 "veritabani sema salt-okunur sorgu sql db sqlite postgres select",
             ),
@@ -350,40 +351,95 @@ pub(crate) static FAMILIES: [Family; 10] = [
                 "/logs",
                 "canli log hata avcisi error panic crash docker tail",
             ),
+            tool(
+                Bench,
+                "bolt",
+                "Derleme süreleri ve iki komutun karşılaştırması",
+                "/bench",
+                "hiz arena a/b benchmark sure olcum build derleme",
+            ),
+            tool(
+                Clipboard,
+                "copy",
+                "Uzaktaki panoyu buraya al veya oraya gönder",
+                "/clipboard",
+                "pano clipboard kopyala yapistir ssh",
+            ),
         ],
     },
     Family {
-        title: "Proje ayarları",
+        title: "Ayarlar",
         icon: "settings",
         tools: &[
             tool(
                 Profile,
                 "settings",
-                "Projenin varsayılanları ve onaylı olay komutları (huddlemux.toml)",
+                "Projenin varsayılanları (huddlemux.toml)",
                 "/profile",
                 "olay kancalari hooks toml",
             ),
             tool(
                 Mcp,
                 "tools",
-                "Projenin MCP sunucularını ve becerilerini aç veya kapat",
+                "Projenin MCP sunucularını ve becerilerini yönet",
                 "/mcp",
                 "mcp beceri yoneticisi skill",
             ),
             tool(
                 Webhook,
                 "bell",
-                "Yanıt, hata ve izin isteğini Telegram, Discord veya webhook ile bildir",
+                "Yanıt, hata ve izin isteklerini telefona bildir",
                 "/notify",
-                "webhook telegram discord",
+                "webhook telegram discord bildirim",
             ),
             tool(
                 Backup,
                 "shield",
-                "Tema, kısayol, kural ve istemleri parolayla şifreleyip taşı",
+                "Ayarları parolayla şifreleyip taşı",
                 "/backup",
                 "sifreli ayar yedekleme geri yukleme backup yedek aktar senkron",
             ),
         ],
     },
 ];
+
+/// What another part of the window does. The commands that such a tool once had lead there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Files,
+    Terminal,
+    Beside,
+    Git,
+}
+impl Place {
+    pub(crate) const ALL: [Self; 4] = [Self::Files, Self::Terminal, Self::Beside, Self::Git];
+    /// Its sign, its name, where it is, and what else it is looked for with.
+    pub(super) const fn told(self) -> [&'static str; 4] {
+        match self {
+            Self::Files => [
+                "folder",
+                "Proje dosyaları",
+                "Sağ paneldeki Dosyalar sekmesinde",
+                "/files dosya gezgini aktarim explorer ssh sftp aktar oku",
+            ],
+            Self::Terminal => [
+                "shell",
+                "Proje terminali",
+                "Sağ panelde, projenin klasöründe açılır",
+                "/term gomulu terminal vt100 tmux pty kabuk ansi shell",
+            ],
+            Self::Beside => [
+                "columns",
+                "İki sohbeti yan yana aç",
+                "Sağ paneldeki Yan sohbet sekmesinde",
+                "/split bolunmus ekran pane grid yan yana",
+            ],
+            Self::Git => [
+                "diff",
+                "Tek bir değişikliği geri al",
+                "Git sayfasında, dosyanın farkının yanında",
+                "/hunks degisiklik bloklari hunk diff revert parca",
+            ],
+        }
+    }
+}

@@ -1,6 +1,12 @@
 mod auxiliary;
+mod homes;
+mod packed;
 use crate::{
-    archive::follow::{End, SILENCE},
+    accounts::Account,
+    archive::{
+        follow::{End, SILENCE},
+        working::{Crew, PATIENCE, Working},
+    },
     cache,
     model::{Log, Provider, Tokens},
     parse,
@@ -9,7 +15,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime},
@@ -23,6 +29,7 @@ struct Stamp {
 struct FileInfo {
     path: PathBuf,
     provider: Provider,
+    account: Account,
     stamp: Stamp,
     parent: Option<String>,
     cached: Option<cache::Cached>,
@@ -114,6 +121,7 @@ fn discover<const CHILDREN: bool>(
             files.push(FileInfo {
                 path,
                 provider,
+                account: Account::default(),
                 stamp,
                 parent,
                 cached: None,
@@ -166,6 +174,8 @@ pub struct Lively {
     /// When that was, in Unix seconds.
     pub last: i64,
     pub end: End,
+    /// Its sub-agents that work, also after the answer.
+    pub crew: Crew,
 }
 /// A look at the logs that reads none of them whole.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -180,40 +190,41 @@ pub struct Index {
     data: HashMap<PathBuf, (Stamp, Log)>,
     direct: HashMap<PathBuf, (Stamp, Log)>,
     local: Vec<Log>,
+    /// Chats of the archive by their id, with their sub-agents.
+    packed: HashMap<String, (Stamp, Vec<Log>)>,
     aux: auxiliary::Auxiliary,
     preview_only: bool,
     pub own: PathBuf,
     titles: HashMap<String, String>,
     errors: usize,
-    claude_limits: Option<Quota>,
+    claude_limits: HashMap<Account, Quota>,
     /// Logs that `grew` has called new. One that cannot be read stays unknown.
     announced: HashMap<PathBuf, Stamp>,
     /// How the logs ended that were written to lately.
     ends: HashMap<PathBuf, (Stamp, End)>,
+    working: Working,
 }
 impl Index {
     pub fn new() -> Result<Self, String> {
-        let root = |var: &str, default: &str| {
-            env::var_os(var)
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| crate::model::home().map(|s| PathBuf::from(s).join(default)))
-                .ok_or_else(|| format!("HOME veya {var} ayarlanmalı."))
+        let root = |p: Provider, var: &str| {
+            crate::accounts::ordinary(p).ok_or_else(|| format!("HOME veya {var} ayarlanmalı."))
         };
         Ok(Self {
-            codex: root("CODEX_HOME", ".codex")?,
-            claude: root("CLAUDE_CONFIG_DIR", ".claude")?,
+            codex: root(Provider::Codex, "CODEX_HOME")?,
+            claude: root(Provider::Claude, "CLAUDE_CONFIG_DIR")?,
             data: HashMap::new(),
             direct: HashMap::new(),
             local: Vec::new(),
+            packed: HashMap::new(),
             aux: Default::default(),
             preview_only: false,
             own: crate::system::own()?,
             titles: HashMap::new(),
             errors: 0,
-            claude_limits: None,
+            claude_limits: HashMap::new(),
             announced: HashMap::new(),
             ends: HashMap::new(),
+            working: Working::default(),
         })
     }
 
@@ -226,15 +237,35 @@ impl Index {
             data: HashMap::new(),
             direct: HashMap::new(),
             local: logs,
+            packed: HashMap::new(),
             aux: Default::default(),
             preview_only: false,
             own: PathBuf::new(),
             titles: HashMap::new(),
             errors: 0,
-            claude_limits: None,
+            claude_limits: HashMap::new(),
             announced: HashMap::new(),
             ends: HashMap::new(),
+            working: Working::default(),
         }
+    }
+    /// Reads the chats of this folder of Claude Code from now on.
+    #[cfg(test)]
+    pub(crate) fn at(&mut self, claude: &Path) {
+        self.claude = claude.to_owned()
+    }
+    /// A look that keeps nothing in the home of the user.
+    #[cfg(test)]
+    pub(crate) fn look(&mut self) {
+        self.data.clear();
+        for f in self.logs().0 {
+            let log = parse::read(&f.path, f.provider, 0, f.parent.as_deref(), None, false);
+            let mut log = log.unwrap();
+            log.account = f.account;
+            self.data.insert(f.path, (f.stamp, log));
+        }
+        self.scan_packed();
+        self.settle()
     }
     pub fn home(&self, p: Provider) -> &Path {
         match p {
@@ -250,7 +281,7 @@ impl Index {
         if !crate::model::safe_id(id) {
             return None;
         }
-        let base = match provider {
+        match provider {
             Provider::Acp(crate::connection::Profile::Antigravity) => {
                 if let Some(path) = crate::chat::antigravity_transcript(id) {
                     return Some(path);
@@ -280,16 +311,23 @@ impl Index {
                 });
             }
             Provider::Acp(_) => return None,
-            Provider::Codex => self.codex.join("sessions"),
-            Provider::Claude => self.claude.join("projects"),
-        };
-        let hit = named_transcript(&base, provider, id, cwd, 0);
-        if hit.is_some() || provider == Provider::Claude {
+            _ => {}
+        }
+        let hit = self.newest(provider, |base| {
+            named_transcript(base, provider, id, cwd, 0)
+        });
+        if provider == Provider::Claude {
+            return hit.or_else(|| self.packed_transcript(id, cwd));
+        }
+        if hit.is_some() {
             return hit;
         }
         let mut files = Vec::new();
         let mut errors = 0;
-        discover::<true>(&base, &base, provider, 0, &mut files, &mut errors);
+        for (_, home) in self.homes(provider) {
+            let base = home.join(homes::below(provider));
+            discover::<true>(&base, &base, provider, 0, &mut files, &mut errors);
+        }
         let suffix = format!("-{id}");
         let named = |f: &FileInfo| {
             f.path
@@ -307,14 +345,18 @@ impl Index {
     }
 
     pub fn latest_quota(&self, provider: Provider) -> Option<&Quota> {
+        self.quota_of(provider, Account::default())
+    }
+    pub fn quota_of(&self, provider: Provider, account: Account) -> Option<&Quota> {
         match provider {
             Provider::Acp(_) => None,
             Provider::Codex => self
                 .data
                 .values()
+                .filter(|(_, log)| log.account == account)
                 .filter_map(|(_, log)| log.quota.as_ref())
                 .max_by_key(|q| q.rank()),
-            Provider::Claude => self.claude_limits.as_ref(),
+            Provider::Claude => self.claude_limits.get(&account),
         }
     }
     pub fn refresh(&mut self) {
@@ -351,7 +393,7 @@ impl Index {
         let agy = local
             .iter()
             .map(|f| (f.path.as_path(), f.provider, f.stamp));
-        Self::lively(&mut self.ends, logs.chain(agy)).0
+        Self::lively(&mut self.ends, &mut self.working, logs.chain(agy)).0
     }
     fn recent(&mut self, files: &[FileInfo]) -> (Vec<Lively>, bool) {
         let logs = files.iter().filter(|f| {
@@ -365,7 +407,7 @@ impl Index {
         let all = logs
             .chain(&local)
             .map(|f| (f.path.as_path(), f.provider, f.stamp));
-        Self::lively(&mut self.ends, all)
+        Self::lively(&mut self.ends, &mut self.working, all)
     }
     /// On-disk transcripts of Antigravity chats in the local registry.
     fn antigravity_files(&self) -> Vec<FileInfo> {
@@ -394,6 +436,7 @@ impl Index {
             out.push(FileInfo {
                 path,
                 provider: Provider::Acp(crate::connection::Profile::Antigravity),
+                account: Account::default(),
                 stamp: Stamp {
                     modified,
                     len: meta.len(),
@@ -408,15 +451,24 @@ impl Index {
     /// end of each log that has grown.
     fn lively<'a>(
         previous: &mut HashMap<PathBuf, (Stamp, End)>,
+        working: &mut Working,
         files: impl Iterator<Item = (&'a Path, Provider, Stamp)>,
     ) -> (Vec<Lively>, bool) {
-        let since = time::now() - SILENCE;
+        let now = time::now();
         let mut ends = HashMap::new();
+        let mut crews = HashMap::new();
         let mut new = false;
         let mut all = Vec::new();
         for (path, provider, stamp) in files {
             let last = time::seconds(stamp.modified);
-            if last < since {
+            // The log of the chat is silent while its sub-agents go on.
+            let mut crew = Crew::default();
+            if provider == Provider::Claude && last >= now - PATIENCE {
+                crew = working.of(path);
+                // Also when it is over by now, or it would be read again at every look.
+                crews.insert(path.to_owned(), crew);
+            }
+            if last < now - SILENCE && crew.agents == 0 {
                 continue;
             }
             let before = previous.get(path).copied();
@@ -434,10 +486,12 @@ impl Index {
             ends.insert(path.to_owned(), (stamp, end));
             all.push(Lively {
                 path: path.to_owned(),
-                last,
+                last: last.max(crew.heard),
                 end,
+                crew,
             })
         }
+        new |= working.tell(crews);
         new |= previous.keys().any(|path| !ends.contains_key(path));
         *previous = ends;
         (all, new)
@@ -468,20 +522,11 @@ impl Index {
     fn logs(&self) -> (Vec<FileInfo>, usize) {
         self.logs_with_children::<true>()
     }
-    fn logs_with_children<const CHILDREN: bool>(&self) -> (Vec<FileInfo>, usize) {
-        let (mut files, mut errors) = (Vec::new(), 0);
-        for (base, p) in [
-            (self.codex.join("sessions"), Provider::Codex),
-            (self.claude.join("projects"), Provider::Claude),
-        ] {
-            discover::<CHILDREN>(&base, &base, p, 0, &mut files, &mut errors);
-        }
-        (files, errors)
-    }
     fn scan(&mut self, preview: bool) {
         if self.preview_only && !preview {
             self.data.clear();
             self.direct.clear();
+            self.packed.clear();
         }
         self.preview_only = preview;
         let store = cache::path(&self.codex, &self.claude)
@@ -571,7 +616,8 @@ impl Index {
                     };
                     for (file, res) in results {
                         match res {
-                            Ok(log) => {
+                            Ok(mut log) => {
+                                log.account = file.account;
                                 self.data.insert(file.path.clone(), (file.stamp, log));
                             }
                             Err(_) => {
@@ -618,8 +664,10 @@ impl Index {
             }
         }
         self.direct = current;
+        self.scan_packed();
         self.scan_titles();
-        self.claude_limits = quota::load_claude();
+        self.settle();
+        self.claude_limits = quota::load_claude(self.homes(Provider::Claude));
     }
 
     pub fn snapshot(&self, filter: &Filter, days: u32, now: i64) -> Report<'_> {
@@ -629,23 +677,29 @@ impl Index {
             .chain(self.direct.values())
             .map(|(_, l)| l)
             .chain(&self.local)
+            .chain(self.packed_logs())
             .collect();
         // A parent transcript takes precedence over history copied into a subagent.
-        logs.sort_unstable_by_key(|l| (l.parent.is_some(), std::cmp::Reverse(l.last), &l.id));
+        logs.sort_unstable_by_key(|l| {
+            let last = std::cmp::Reverse(l.last);
+            (l.parent.is_some(), l.older, last, &l.id, l.account)
+        });
         let owners = codex_owners(&logs);
         let mut result = Report {
             errors: self.errors,
-            claude: self.claude_limits.as_ref(),
+            claude: self.latest_quota(Provider::Claude),
             ..Report::default()
         };
         let mut roots = HashMap::new();
         let mut seen = HashMap::new();
+        // A chat that went on in another account has its sub-agents in both folders.
+        let mut helpers = HashSet::new();
         let query = fold(&filter.search);
         let since = time::since(now, days);
         let month = time::since(now, 30);
         for log in logs {
             result.skipped += log.skipped;
-            if let Some(q) = &log.quota
+            if let Some(q) = log.quota.as_ref().filter(|_| log.account.usual())
                 && result.codex.is_none_or(|prev| q.rank() > prev.rank())
             {
                 result.codex = Some(q)
@@ -681,6 +735,7 @@ impl Index {
                 let ok = query.is_empty()
                     || [
                         label,
+                        &log.first,
                         &log.model,
                         parent,
                         &log.cwd.to_string_lossy(),
@@ -708,7 +763,9 @@ impl Index {
                 .map(|i| &mut result.sessions[*i]);
             if let Some(s) = &mut session {
                 s.partial |= log.partial;
-                s.agents += usize::from(log.parent.is_some());
+                let helper = log.parent.is_some();
+                let new = helper && helpers.insert((log.connection, parent, log.id.as_str()));
+                s.agents += usize::from(new);
             }
             // Antigravity step numbers restart at zero in each transcript.
             // Keep the global identity for copied Claude/Codex history.

@@ -237,6 +237,7 @@ impl App {
         }
         let change = t.transfer.as_ref().unwrap();
         let to = change.plan.to;
+        let account = change.account;
         if self.cannot_continue() || change.waiting.as_ref() != Some(&Waiting::snapshot(self)) {
             let t = self.tab();
             t.transfer = None;
@@ -258,7 +259,7 @@ impl App {
             let save = self.queue_checkpoint();
             return self.ssh_request_after(id, Op::Queue, req, save);
         }
-        self.move_queue_to(to)
+        self.move_queue_to(super::Aim { to, account })
     }
 
     pub(crate) fn handed_off_queue(&mut self, id: u64, result: Result<Value, String>) -> Task<Msg> {
@@ -300,7 +301,10 @@ impl App {
                 if !self.cannot_continue()
                     && change.waiting.as_ref() == Some(&Waiting::snapshot(self)) =>
             {
-                self.move_queue_to(change.plan.to)
+                self.move_queue_to(super::Aim {
+                    to: change.plan.to,
+                    account: change.account,
+                })
             }
             _ => {
                 self.tab().transfer = None;
@@ -315,7 +319,7 @@ impl App {
         task
     }
 
-    fn move_queue_to(&mut self, to: Connection) -> Task<Msg> {
+    fn move_queue_to(&mut self, aim: super::Aim) -> Task<Msg> {
         let t = self.tab();
         t.transfer = None;
         let mut waiting = std::mem::take(&mut t.followups);
@@ -329,7 +333,7 @@ impl App {
         if let Some(previous) = &mut t.continuation {
             previous.sessions.clear();
         }
-        let task = self.continue_now(to);
+        let task = self.continue_now(aim);
         self.tab().followups = waiting;
         task
     }

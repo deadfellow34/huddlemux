@@ -49,10 +49,6 @@ const NAME: usize = 44;
 pub const MENU_W: f32 = 290.;
 pub const REVIEW_W: f32 = 366.;
 
-/// Width of the list beside a file.
-pub(crate) fn list_width(page: f32) -> f32 {
-    (page * 0.33).clamp(300., 390.)
-}
 pub(crate) fn edge<'a>(c: Ink) -> El<'a> {
     container(space().width(1).height(Fill))
         .style(move |_| surface(c.edge, Color::TRANSPARENT, 0.))
@@ -72,19 +68,26 @@ impl App {
             ),
             (_, None) => hollow("clock", "Depo okunuyor…", "", c),
             (_, Some(repo)) => match &repo.status {
-                Some(status) => {
-                    let below = |line_of: Option<El<'a>>| line_of.map(|bar| column![bar, line(c)]);
-                    let away = below(super::away::away_line(repo, c));
-                    let hub = below(self.hub_line(repo, status, c));
-                    let strip = self.strip(repo, status, c);
-                    column![strip, line(c), away, hub, self.columns(repo, c)].into()
-                }
+                Some(status) => self.standing_page(repo, status, self.strip(repo, status, c), c),
                 None => self.troubled(repo, Call::Look.into(), c),
             },
         };
         column![self.git_bar(c), line(c), container(body).height(Fill)].into()
     }
-    pub(super) fn columns<'a>(&'a self, repo: &'a Repo, c: Ink) -> El<'a> {
+    /// The page of a repository that is known, with this line about its branch.
+    pub(super) fn standing_page<'a>(
+        &'a self,
+        repo: &'a Repo,
+        status: &'a Status,
+        strip: El<'a>,
+        c: Ink,
+    ) -> El<'a> {
+        let below = |line_of: Option<El<'a>>| line_of.map(|bar| column![bar, line(c)]);
+        let away = below(super::away::away_line(repo, c));
+        let hub = below(self.hub_line(repo, status, c));
+        column![strip, line(c), away, hub, self.columns(repo, c)].into()
+    }
+    fn columns<'a>(&'a self, repo: &'a Repo, c: Ink) -> El<'a> {
         let width = self.width - self.left_width();
         if !self.git_wide() {
             return match repo.side {
@@ -94,11 +97,12 @@ impl App {
                 _ => self.git_side(repo, width, c),
             };
         }
-        let list = list_width(width);
+        let list = self.git_list_width();
+        let side = width - list - super::width::HANDLE;
         row![
             container(self.git_list(repo, list, c)).width(list),
-            edge(c),
-            container(self.git_side(repo, width - list - 1., c)).width(Fill)
+            super::width::handle(c),
+            container(self.git_side(repo, side, c)).width(Fill)
         ]
         .into()
     }
@@ -114,6 +118,15 @@ impl App {
         let back = Msg::Page(Page::Chat);
         bar = bar.push(tool("back", "Sohbete dön (Esc)", back, c));
         let t = self.current();
+        // The files and commits are on that computer.
+        if let Some(link) = self.ssh_link() {
+            let name = link.profile.name.as_str();
+            let words = (!narrow).then(|| small(cut(name, 24), c.fg));
+            let device = row![glyph("server", c.muted, 15.), words].spacing(7);
+            let device = container(device.align_y(Center)).padding([0, 6]);
+            let hint = format!("{name}: {}", crate::lang::say(super::far::THERE));
+            bar = bar.push(tip(device, hint, tooltip::Position::Bottom))
+        }
         let project = self.project_name(t);
         if !narrow && !project.is_empty() {
             let most = if t.nested().is_some() { 20 } else { 30 };
@@ -158,7 +171,7 @@ impl App {
         if self.git_folder().is_some() || !near {
             bar = bar.push(tool("refresh", "Yeniden oku", Call::Look.into(), c))
         }
-        if status.is_some() && near {
+        if status.is_some() {
             let open = self.popup == Some(Popup::Git);
             let msg = Msg::Popup(Some(Popup::Git));
             bar = bar.push(toggle("more", "Git işlemleri", msg, open, c))
@@ -190,7 +203,7 @@ impl App {
 
     /// One line about the branch, about what runs, or about how it ended. It
     /// is always there, so nothing below it moves.
-    fn strip<'a>(&'a self, repo: &'a Repo, status: &'a Status, c: Ink) -> El<'a> {
+    pub(super) fn strip<'a>(&'a self, repo: &'a Repo, status: &'a Status, c: Ink) -> El<'a> {
         let bar = match (&repo.run, &repo.last) {
             (Some(run), _) => running(run, c),
             (None, Some(last)) => self.ended_line(repo, last, status, c),
@@ -206,6 +219,8 @@ impl App {
     }
     fn standing<'a>(&'a self, repo: &'a Repo, status: &Status, c: Ink) -> Row<'a, Msg> {
         let s = state(status);
+        // Over there it needs a computer that can do it, and the permission to write.
+        let locked = repo.far.then(|| self.far_locked()).flatten();
         let (sign, tone) = match s.mood {
             Mood::Calm => ("check", c.muted),
             Mood::Note => ("info", c.muted),
@@ -233,10 +248,16 @@ impl App {
             let free = repo.changes().is_empty() && repo.pane != Pane::Whole;
             let next = ahead && free || matches!(way, Way::Finish(_));
             let look = if next { Look::Primary } else { Look::Outline };
-            let button = press(title, look, Some(way.call().into()));
-            tip(button, way.hint(), tooltip::Position::Bottom)
+            // The message box and the list of branches say themselves what they need.
+            let other = matches!(way, Way::Hand | Way::Branch);
+            let (msg, hint) = match locked.as_deref().filter(|_| !other) {
+                Some(why) => (None, why.to_owned()),
+                None => (Some(way.call().into()), way.hint().to_owned()),
+            };
+            tip(press(title, look, msg), hint, tooltip::Position::Bottom)
         });
-        let quit = status.operation.map(|operation| {
+        let quit = status.operation.filter(|_| locked.is_none());
+        let quit = quit.map(|operation| {
             let title = match (self.git_wide(), deeds(operation).1) {
                 (false, long) if s.way.is_some() && !long.is_empty() => "İptal et",
                 (_, long) => long,
@@ -313,16 +334,23 @@ impl App {
     /// after its own are to its right.
     pub(crate) fn review_end(&self) -> f32 {
         let near = self.current().ssh.is_none();
-        let status = near && self.repo().is_some_and(|r| r.status.is_some());
+        let status = self.shown_repo().is_some_and(|r| r.status.is_some());
         let refresh = self.git_folder().is_some() || !near;
         12. + if refresh { 34. + 2. } else { 0. } + if status { 34. + 2. } else { 0. }
     }
     /// The menu behind the dots.
     pub(crate) fn git_menu(&self, c: Ink) -> Column<'_, Msg> {
         let row = |sign, title: &str, call: Call| entry(sign, title, call.into(), false, c);
-        let far = self.repo().is_some_and(Repo::tied);
+        let shown = self.shown_repo();
+        let there = shown.is_some_and(|repo| repo.far);
+        let locked = there.then(|| self.far_locked()).flatten();
+        let far = shown.is_some_and(Repo::tied);
         let mut list = Column::new().spacing(2);
-        if far {
+        if let Some(why) = &locked {
+            // What only needs a look is still there.
+            let why = container(small(why.clone(), c.muted)).padding([6, 10]);
+            list = list.push(why).push(line(c))
+        } else if far {
             list = list
                 .push(row("cloud", "Uzaktaki yenilikleri denetle", Call::Fetch))
                 .push(row("pull", "Yenilikleri al", Call::Pull))
@@ -331,8 +359,8 @@ impl App {
             list = list.push(row("link", "Uzak depo bağla…", Call::Bind))
         }
         list = list.push(row("branch", "Dal değiştir veya aç…", Call::Branches));
-        let repo = self.repo().filter(|r| !r.halted());
-        if let Some(whole) = repo.and_then(Repo::whole) {
+        let repo = shown.filter(|r| !r.halted());
+        if let Some(whole) = repo.and_then(Repo::whole).filter(|_| locked.is_none()) {
             let main = cut(&clean(&whole.main), 18);
             if whole.behind > 0 {
                 let title = format!("{main} dalındakileri al…");
@@ -345,7 +373,7 @@ impl App {
         if repo.is_some_and(Repo::named) {
             list = list.push(row("merge", "Başka bir dalı birleştir…", Call::Merge))
         }
-        if let Some(repo) = repo {
+        if let Some(repo) = repo.filter(|_| locked.is_none()) {
             list = list.push(line(c));
             if repo.changes().is_empty() && repo.mends_not().is_none() {
                 list = list.push(row("rename", super::amend::TITLE, Call::Amend))
@@ -355,18 +383,19 @@ impl App {
                     .push(row("archive", super::away::PUT, Call::PutAside))
                     .push(row("trash", super::throw::CHOSEN, Call::Throw(None)))
             }
-            if let Some(name) = repo.bin.title() {
+            if let Some(name) = repo.returns_next() {
                 let title = format!("Atılanı geri getir: {}", cut(&name, 18));
                 list = list.push(row("restore", &title, Call::Restore))
             }
         }
-        let asked = self.repo().and_then(Repo::no_request).is_none() && far;
+        let able = !there || self.far_able();
+        let asked = shown.and_then(Repo::no_request).is_none() && far && able;
         let ask = |sign, title, card| row(sign, title, Call::Hub(Ask::Look(card)));
         let page = asked.then(|| {
             let state = ask("refresh", STATE, false);
             column![ask("globe", OPEN, true), state].spacing(2)
         });
-        let open = self.editor().map(|editor| {
+        let open = self.editor().filter(|_| !there).map(|editor| {
             let title = format!("Projeyi {} ile aç", editor.name);
             order("external", title, Do::Open, Open::Project.into(), c)
         });
@@ -428,6 +457,8 @@ impl App {
             list = list.push(line(c)).push(what.padding([4, 10]));
             list = list.push(container(pills(each, c)).padding(Padding::from([0, 8]).bottom(4)))
         }
+        let own = container(small("Aboneliğinle çalışır.", c.muted));
+        list = list.push(own.padding(Padding::from([0, 10]).bottom(2)));
         for (conn, key) in both {
             let title = format!("{} incelesin…", short_name(conn));
             let words = ["/review", key, focus.option(), &scope];
@@ -435,7 +466,9 @@ impl App {
             list = list.push(asks(conn, title, words.join(" ")))
         }
         if near || self.ssh_link().is_some_and(|l| l.review && l.write) {
-            list = list.push(line(c));
+            let price = small(super::opinion::KEY, c.muted);
+            let price = column![price, small(crate::view::PRICE, c.muted)];
+            list = list.push(line(c)).push(container(price).padding([4, 10]));
             for (conn, key) in both {
                 let title = format!("Satır seçip {} sor…", to_name(conn));
                 list = list.push(asks(conn, title, format!("/review {key} --select {scope}")))

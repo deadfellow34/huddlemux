@@ -34,6 +34,13 @@ impl Level {
     pub fn read(n: u8) -> Self {
         Self::EACH.get(n as usize).map_or(Self::All, |(l, _)| *l)
     }
+    pub(crate) fn about(self) -> &'static str {
+        match self {
+            Self::Off => "Huddlemux arka plandayken hiçbir şey bildirilmez.",
+            Self::Needed => "Bir sohbet izin, yanıt veya düzeltme beklediğinde bildirilir.",
+            Self::All => "Bir sohbet seni beklediğinde ve yanıtı hazır olduğunda bildirilir.",
+        }
+    }
     fn tells(self, news: News) -> bool {
         match self {
             Self::Off => false,
@@ -55,7 +62,7 @@ enum News {
 impl News {
     fn of(t: &Tab) -> Option<Self> {
         if let Some(want) = t.wants() {
-            let number = t.pending.first().map_or(0, |r| r.key);
+            let number = t.front().map_or(0, |r| r.key);
             return Some(Self::Waiting(want, number));
         }
         if t.overdue() && !t.busy {
@@ -69,7 +76,8 @@ impl News {
         } else if t.unread {
             Some(Self::Failed)
         } else {
-            t.fresh.then_some(Self::Ready)
+            // Its sub-agents go on: the answer is ready with the last of them.
+            (t.fresh && !t.goes_on_after()).then_some(Self::Ready)
         }
     }
     /// Nothing of the chat itself: a locked screen may show it.
@@ -172,12 +180,7 @@ impl App {
     pub(crate) fn alert_settings(&self, c: Ink) -> El<'_> {
         let level = self.prefs.alerts;
         let each = Level::EACH.map(|(l, title)| (title, l == level, Set::Alerts(l).into()));
-        let hint = match level {
-            Level::Off => "Huddlemux arka plandayken hiçbir şey bildirilmez.",
-            Level::Needed => "Bir sohbet izin, yanıt veya düzeltme beklediğinde bildirilir.",
-            Level::All => "Bir sohbet seni beklediğinde ve yanıtı hazır olduğunda bildirilir.",
-        };
-        let row = setting("Sistem bildirimleri", hint, segmented(each, c), c);
+        let row = setting("Sistem bildirimleri", level.about(), segmented(each, c), c);
         let trouble = self.alerts.trouble().filter(|_| level != Level::Off);
         let sample = (self.alerts.runs() && level != Level::Off)
             .then(|| press("Örnek göster", Look::Outline, Some(Msg::SampleNote)));
@@ -275,13 +278,12 @@ impl App {
     /// On the task bar this is all there is to see of Ortak.
     pub fn window_title(&self) -> String {
         let t = self.current();
-        let waiting = self.tabs.iter().filter(|t| t.waiting()).count();
-        let count = match waiting {
+        let count = match self.calls() {
             0 => String::new(),
             n => format!("({n}) "),
         };
         // Two windows are told apart by the first words.
-        let there = self.there().map(|p| format!("{} · SSH - ", p.place()));
+        let there = self.there().map(|p| format!("{} - ", p.name));
         let there = there.unwrap_or_default();
         let title = t.title.trim();
         if t.docs.is_empty() || title.is_empty() {

@@ -77,12 +77,12 @@ fn names(dark: bool) -> impl Iterator<Item = (String, Set)> {
     own.chain(ready)
 }
 impl App {
-    pub(super) fn colors(&self, c: Ink) -> El<'_> {
+    /// Light, dark or as the system, each as a small picture.
+    pub(crate) fn mode_cards(&self, c: Ink) -> El<'_> {
         let p = &self.prefs;
-        let dark = p.dark(self.system_dark);
         let mode = match p.theme {
             0 => 0,
-            _ if dark => 2,
+            _ if p.dark(self.system_dark) => 2,
             _ => 1,
         };
         let cards = MODES.iter().enumerate().map(|(n, name)| {
@@ -94,7 +94,13 @@ impl App {
             };
             mode_card(name, drawn, mode == n, Set::Mode(n as u8), c)
         });
-        let cards = Row::with_children(cards).spacing(12).wrap();
+        Row::with_children(cards).spacing(12).wrap().into()
+    }
+    pub(super) fn colors(&self, c: Ink) -> El<'_> {
+        let p = &self.prefs;
+        let both = p.theme == 0;
+        let dark = p.dark(self.system_dark);
+        let cards = self.mode_cards(c);
         let modes = named(
             "Renk modu",
             "tema koyu açık sistem",
@@ -108,14 +114,14 @@ impl App {
             ]
             .spacing(8),
         );
-        let halves: &[bool] = match mode {
-            0 => &[false, true],
-            1 => &[false],
-            _ => &[true],
+        let halves: &[bool] = match (both, dark) {
+            (true, _) => &[false, true],
+            (_, true) => &[true],
+            _ => &[false],
         };
         let themes = halves
             .iter()
-            .map(|&half| Some(self.theme_row(half, mode == 0, c)));
+            .map(|&half| Some(self.theme_row(half, both, c)));
         let rows = std::iter::once(Some(modes)).chain(themes);
         let dark = self.extra.color_target.unwrap_or(dark);
         let target = kit::segmented(

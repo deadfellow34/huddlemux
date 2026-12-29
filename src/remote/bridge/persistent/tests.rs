@@ -120,7 +120,7 @@ fn a_message_that_was_given_up_is_never_begun() {
     assert!(wait(true).unwrap_err().contains("Mesaj gönderilmedi"));
     assert_eq!(state(), ["failed", "failed"]);
     let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
-    let order = json::parse(br#"{"form":2}"#).unwrap();
+    let order = json::parse(br#"{"form":3}"#).unwrap();
     assert_eq!(begin(&root, &mut slot, &order).err(), Some(STALE.into()));
     drop(door);
     fs::remove_dir_all(base).unwrap();
@@ -224,5 +224,81 @@ fn an_owner_that_cannot_begin_with_a_message_stays_at_its_answer() {
     assert_eq!((slot.revision, slot.chat.id.as_deref()), (5, Some("s1")));
     assert!(door.ticket.rests());
     drop((door, receipt, held));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_next_message_goes_to_an_assistant_that_rests() {
+    let (root, door, receipt, next, base) = resting();
+    let old = door.ticket.clone();
+    // Nothing works for the answer any more, but its process is still there.
+    drop(receipt);
+    assert!(!old.rests() && warm::takes_next(&old));
+    let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
+    (slot.revision, slot.over) = (1, true);
+    slot.detached = Some(old.clone());
+    let owner = thread::spawn(move || {
+        let stream = loop {
+            match door.next().unwrap() {
+                Some(stream) => break stream,
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let asked = frame(&mut BufReader::new(&stream), MAX_FRAME).unwrap();
+        writeln!(&stream, r#"{{"body":{{}}}}"#).unwrap();
+        (door, asked.unwrap())
+    });
+    let able = Able {
+        rest: Some(40),
+        ..Able::default()
+    };
+    let action = Action::Send("dene".into(), Vec::new());
+    let rights = Rights::default();
+    let told = launch(&mut slot, &root, action, None, able, rights, next.clone());
+    let (door, asked) = owner.join().unwrap();
+    assert_eq!(told, Ok(r#"{"revision":2,"active":true}"#.into()));
+    let asked = json::parse(&asked).unwrap();
+    let order = &asked["request"]["order"];
+    assert_eq!(order["text"].text(), "dene");
+    assert_eq!(warm::asked(order), Some(40));
+    assert_eq!(slot.detached.as_ref().unwrap().id, next.id);
+    // One that still answers takes nothing, and neither does one that is gone.
+    old.record("running", "received", None).unwrap();
+    assert!(!warm::takes_next(&old));
+    old.record("done", "accepted", None).unwrap();
+    drop(door);
+    assert!(!warm::takes_next(&old) && !warm::let_go(&old));
+    slot.detached = None;
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn an_assistant_rests_for_as_long_as_the_window_allows_and_goes_when_its_chat_closes() {
+    let order = |rest: &str| {
+        let order = format!(r#"{{"rest":{rest}}}"#);
+        warm::asked(&json::parse(order.as_bytes()).unwrap())
+    };
+    assert_eq!(order("40"), Some(40));
+    assert_eq!(order("43200"), Some(900));
+    assert_eq!((order("0"), order("null")), (None, None));
+    let (root, door, receipt, _, base) = resting();
+    let slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
+    assert_eq!(warm::stays(&slot), LINGER);
+    // What still works for the chat is not ended with it.
+    assert!(!warm::let_go(&door.ticket));
+    drop(receipt);
+    let owner = door.ticket.clone();
+    let closes = thread::spawn(move || warm::let_go(&owner));
+    let stream = loop {
+        match door.next().unwrap() {
+            Some(stream) => break stream,
+            None => thread::sleep(Duration::from_millis(1)),
+        }
+    };
+    let mut slot = slot;
+    let kept = (&mut Readers::default(), &mut Former::default());
+    assert!(handle(&root, &door.ticket, &mut slot, kept, stream).is_ok());
+    assert!(closes.join().unwrap() && !slot.has_assistant());
+    drop(door);
     fs::remove_dir_all(base).unwrap();
 }

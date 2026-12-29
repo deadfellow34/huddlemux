@@ -10,10 +10,11 @@ use crate::{
     layer::focusable,
     palette::{Level, Move, Sign},
     sidebar::order::{above, folder_name, when},
+    ssh::places::{self, Anchor},
     theme::{Ink, RADIUS, control, weight},
     view::{El, glyph, short_name},
 };
-use huddlemux_core::{chat::Chat, connection::Connection, mode::Mode, time};
+use huddlemux_core::{chat::Chat, connection::Connection, time};
 use iced::{
     Alignment::Center,
     Border, Color,
@@ -108,11 +109,9 @@ impl App {
     /// and chosen for it. What the assistant may do without asking was meant for
     /// the folder it was chosen in.
     pub(crate) fn move_to(&mut self, dir: PathBuf) -> Task<Msg> {
+        let picked = self.picked_mode();
         self.settle_in(self.active, dir);
-        let t = self.tab();
-        if !matches!(t.rights.mode, Mode::Ask | Mode::Edits) {
-            t.rights.mode = Mode::default()
-        }
+        self.begin_over(picked);
         self.activate()
     }
     /// A chat that has not begun gets another folder, and keeps all that was
@@ -125,17 +124,20 @@ impl App {
         chat.model = old.chat.model.take();
         chat.effort = old.chat.effort.take();
         chat.thinking = old.chat.thinking;
-        chat.requested_window = old.chat.requested_window;
+        chat.account = old.chat.account;
         let mut next = Tab::new(id, chat, std::mem::take(&mut old.title));
         next.named = old.named;
         next.draft = std::mem::take(&mut old.draft);
         (next.pictures, next.along) = old.unload();
+        next.opening = std::mem::take(&mut old.opening);
         next.show_hud = old.show_hud;
         next.wrap = old.wrap;
         next.rights.plan = old.rights.plan;
         next.rights.mode = old.rights.mode;
+        next.rights.begin = old.rights.begin.clone();
         next.followups = std::mem::take(&mut old.followups);
         next.picks = std::mem::take(&mut old.picks);
+        next.size = std::mem::take(&mut old.size);
         *old = next
     }
     /// The start page names the assistants, and which one was chosen.
@@ -368,8 +370,8 @@ impl App {
             let line = container(words("Ne yapalım?"));
             return line.center_y(LINE).padding([0, INSET as u16]).into();
         }
-        let msg = if t.ssh.is_some() {
-            Msg::Projects
+        let msg: Msg = if t.ssh.is_some() {
+            places::Act::Open(Anchor::Start).into()
         } else {
             Move::Open(Level::Projects, String::new()).into()
         };
@@ -410,7 +412,8 @@ impl App {
             t.chat.cwd.display().to_string()
         };
         let hint = format!("{hint}\nBaşka bir proje seç");
-        let face = tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom);
+        let face = container(focusable(face.into(), msg)).id(Anchor::Start.name());
+        let face = tip(face, hint, tooltip::Position::Bottom);
         // The name gives way, not the question.
         let room = roomy - TITLE_GAP - question;
         let pad = Padding::ZERO.left(INSET - 8.);

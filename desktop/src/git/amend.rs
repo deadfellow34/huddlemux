@@ -1,6 +1,6 @@
 //! The next commit takes the place of the last one. The box shows the message
 //! that it has, and one press ends it all.
-use super::{Call, Repo, run::What};
+use super::{Call, Repo, run::What, there::is_far};
 use crate::{
     app::{App, Msg, blocking},
     kit::tick,
@@ -15,6 +15,7 @@ use iced::{
     Padding, Task,
     widget::{container, operation, row, space, text_editor::Content},
 };
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub(crate) const TITLE: &str = "Son commit’i düzelt";
@@ -86,26 +87,36 @@ impl Repo {
 impl App {
     /// Turns it on or off.
     pub(super) fn amend(&mut self, dir: PathBuf) -> Task<Msg> {
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if repo.run.is_some() {
+        let Some(repo) = self.at_hand(&dir).filter(|r| r.run.is_none()) else {
             return Task::none();
-        }
+        };
         if repo.amend.is_some() {
             repo.mend_no_more();
             return Task::none();
         }
         let at = dir.clone();
-        blocking(
-            move || Commit::last(&dir),
-            move |last| Call::Mended(at.clone(), last).into(),
-        )
+        let told = move |last| Call::Mended(at.clone(), last).into();
+        if !is_far(&dir) {
+            return blocking(move || Commit::last(&dir), told);
+        }
+        let wire = match self.wire(&dir, true) {
+            Ok(wire) => wire,
+            Err(why) => return self.refuse(&dir, What::Commit, why),
+        };
+        let look = move || {
+            let last = wire.ask(json!({"what":"last"}))?;
+            let v: Value = serde_json::from_str(&last).unwrap_or_default();
+            let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+            Ok((text("oid"), text("message")))
+        };
+        blocking(look, told)
     }
     pub(super) fn mended(
         &mut self,
         dir: &Path,
         last: Result<(String, String), String>,
     ) -> Task<Msg> {
-        let Some(repo) = self.repos.get_mut(dir) else {
+        let Some(repo) = self.at(dir) else {
             return Task::none();
         };
         match last {
@@ -125,7 +136,7 @@ impl App {
                 repo.amend = Some(Amend { oid, old, typed });
                 let field = operation::focus(super::save::MESSAGE);
                 match behind {
-                    true => Task::batch([field, self.look_at(dir.to_owned(), true)]),
+                    true => Task::batch([field, self.look_anew(dir)]),
                     false => field,
                 }
             }

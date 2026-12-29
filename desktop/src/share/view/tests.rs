@@ -276,8 +276,15 @@ fn rights_and_codes_are_written_for_people() {
             write,
             cancel,
             decide,
+            approve: false,
         })
     };
+    let approves = Rights {
+        decide: true,
+        approve: true,
+        ..Default::default()
+    };
+    assert_eq!(says(approves), "İzler ve izinleri onaylar");
     assert_eq!(all(false, false, false), "Yalnızca izler");
     assert_eq!(all(true, false, false), "İzler ve mesaj gönderir");
     assert_eq!(

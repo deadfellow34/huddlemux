@@ -52,7 +52,7 @@ pub(crate) fn escape(input: &mut impl Read) -> io::Result<String> {
     }
     Ok(seq)
 }
-fn unicode(input: &mut impl Read, first: u8) -> io::Result<Option<char>> {
+pub(crate) fn unicode(input: &mut impl Read, first: u8) -> io::Result<Option<char>> {
     let n = match first {
         0..=127 => 1,
         194..=223 => 2,
@@ -312,12 +312,12 @@ impl Editor {
         };
         if enabled() {
             if !chat.connection.api() && chat.native.is_none() {
-                hud.limits = huddlemux_core::allowance::kept::read(chat.connection.provider())
+                hud.limits = huddlemux_core::allowance::kept::read_of(hud.owner())
             }
             if chat.id.is_some() {
                 if !chat.connection.api()
                     && chat.native.is_none()
-                    && let Some(q) = data.latest_quota(chat.connection.provider())
+                    && let Some(q) = data.quota_of(chat.connection.provider(), chat.account)
                     && hud.quota.as_ref().is_none_or(|live| q.rank() > live.rank())
                 {
                     hud.quota = Some(q.clone())
@@ -973,6 +973,8 @@ pub struct Draft {
     steer_failed: bool,
     direction: Option<String>,
     submitted: bool,
+    /// The answer to a question that nobody waits for. It is the next message.
+    pub answer: Option<String>,
     pub queue: huddlemux_core::queue::Queue,
     pub turn: u64,
     chars: Vec<char>,
@@ -1019,12 +1021,17 @@ impl Draft {
         if status == Steering::Ready {
             return;
         }
-        if let Some(text) = self.direction.take()
-            && status == Steering::Accepted
-            && self.chars.iter().copied().eq(text.chars())
-        {
-            self.chars.clear();
-            self.pos = 0;
+        if let Some(text) = self.direction.take() {
+            let same = self.chars.iter().copied().eq(text.chars());
+            match status {
+                Steering::Accepted if same => {
+                    self.chars.clear();
+                    self.pos = 0;
+                }
+                // An answer that was written on a card stands nowhere else.
+                Steering::Unconfirmed if !same => self.keep(&text),
+                _ => {}
+            }
         }
         self.submitted = false;
         if status == Steering::Unconfirmed {
@@ -1038,6 +1045,37 @@ impl Draft {
         let text = self.direction.clone()?;
         self.submitted = true;
         Some(text)
+    }
+    /// Words for the answer that runs, before anything that waits. False: it takes none now.
+    pub fn direct(&mut self, words: &str) -> bool {
+        let free = self.can_steer && self.direction.is_none();
+        if free {
+            self.direction = Some(words.into())
+        }
+        free
+    }
+    fn keep(&mut self, words: &str) {
+        let written = std::mem::take(&mut self.chars);
+        self.chars = words.chars().collect();
+        if !written.is_empty() {
+            join(&mut self.chars, &written)
+        }
+        self.pos = self.chars.len()
+    }
+    /// The answer to a question, when the turn that it was for is over. Words that nobody has
+    /// read are the next message.
+    pub fn answered(&mut self, goes_on: bool) -> Option<String> {
+        let boxed = |text: &String| self.chars.iter().copied().eq(text.chars());
+        let unread = !self.submitted && self.direction.as_ref().is_some_and(|text| !boxed(text));
+        if unread {
+            self.answer = self.answer.take().or(self.direction.take())
+        }
+        let answer = self.answer.take()?;
+        if goes_on {
+            return Some(answer);
+        }
+        self.keep(&answer);
+        None
     }
     pub fn uncertain(&self) -> bool {
         self.steer_failed || self.direction.is_some()
@@ -1411,6 +1449,32 @@ mod tests {
         assert!(d.uncertain() && d.queue.next_after(true).is_none());
         assert_eq!(d.chars.iter().collect::<String>(), "taslak");
         assert!(d.take_direction().is_none());
+    }
+    #[test]
+    fn an_answer_goes_into_the_turn_or_is_the_next_message() {
+        use huddlemux_core::stream::Steering;
+        let written = |d: &Draft| d.chars.iter().collect::<String>();
+        let mut d = Draft::default();
+        d.feed(b"taslak");
+        assert!(!d.direct("Go"), "it takes nothing yet");
+        d.steering(Steering::Ready);
+        assert!(d.direct("Go") && !d.direct("Rust"));
+        assert_eq!(d.take_direction().as_deref(), Some("Go"));
+        d.steering(Steering::Accepted);
+        assert_eq!((written(&d), d.answered(true)), ("taslak".into(), None));
+        // Nobody knows whether it has arrived, so the user has the words again.
+        d.direct("Go");
+        d.take_direction();
+        d.steering(Steering::Unconfirmed);
+        assert_eq!(written(&d), "Go\ntaslak");
+        // The turn was over before it was read.
+        let mut d = Draft::default();
+        d.steering(Steering::Ready);
+        d.direct("Go");
+        assert_eq!(d.answered(true).as_deref(), Some("Go"));
+        assert!(!d.uncertain());
+        d.answer = Some("Go".into());
+        assert_eq!((d.answered(false), written(&d)), (None, "Go".into()));
     }
     #[test]
     fn draft_keeps_split_unicode_and_never_sends_enter() {

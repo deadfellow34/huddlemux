@@ -22,6 +22,7 @@ use huddlemux_core::{
     files::Files,
     jobs::SHELL_SIGN,
     progress::Detail,
+    servers,
     stream::{CommandInfo, Event, Settings, Tool},
     system,
 };
@@ -58,6 +59,8 @@ pub enum SettingsTab {
     Persona,
     Keys,
     Copies,
+    Storage,
+    Sync,
     Tools,
     About,
 }
@@ -83,14 +86,16 @@ pub enum Drag {
     Left,
     Right,
     Bottom,
+    /// The list of the Git page.
+    Git,
 }
 #[derive(Debug, Clone)]
 pub enum Msg {
     /// A question that nobody waits for, by its chat and turn.
-    Standing((u64, u64), crate::permit::StandingAct),
     Queue(crate::follow::Action),
     /// A chat in a copy of its project.
     Apart(crate::apart::Act),
+    Returned(crate::returned::Act),
     /// A question beside the chat.
     Side(crate::side::Act),
     /// Saved prompts and drafts that were set aside.
@@ -114,6 +119,7 @@ pub enum Msg {
     Terminal(crate::terminal::Act),
     Walk(crate::walk::Act),
     Renewed(crate::renewed::Act),
+    Broken(crate::broken::Act),
     After(crate::held::Act),
     Shortcut(Box<Msg>),
     Viewport(u64, f32),
@@ -122,6 +128,7 @@ pub enum Msg {
     SettingsDone,
     ComposerSize(u64, iced::Rectangle),
     Peer(crate::remote::Ui),
+    Versions(crate::preferences::VersionsAct),
     System(iced::theme::Mode),
     Init(Box<(Prefs, Notes)>),
     Choose,
@@ -236,12 +243,16 @@ pub enum Msg {
     Aide(crate::aide::Act),
     Team(crate::team_panel::TeamAct),
     Step(u64, String),
+    /// Opens or closes a thought: the key of its message and its place there.
+    Thought(u64, usize),
     /// Opens a step with all of its command.
     WholeStep(u64, String),
     Preferences(SettingsTab),
     QueryModel(String),
     LimitInput(String),
     AgentLimit(Option<std::num::NonZeroU8>),
+    /// What is done to the size of a chat, and which one.
+    ContextSize(u64, crate::size::Act),
     FullCode(Option<(u64, usize)>),
     Projects,
     Navigate(bool),
@@ -276,7 +287,11 @@ pub enum Msg {
     Aside(crate::details::Act),
     Ledger(crate::ledger::Act),
     Above(crate::above::Act),
+    /// Where the messages inside an answer stand: the chat, the answer and its pieces.
+    Placed(u64, u64, Vec<crate::own::Placed>),
     Chore(crate::chores::Act),
+    Mcp(crate::mcp::Act),
+    Server(crate::server::Act),
     Panel(crate::panel::Act),
     Reader(crate::reader::Act),
     Desk(crate::tasks::Act),
@@ -321,6 +336,7 @@ pub enum Msg {
     Rounds(crate::rounds::Act),
     Timed(crate::timed::Act),
     Extra(crate::extra::Act),
+    Waiting(crate::waiting::Act),
     Pair(crate::pair::Act),
     /// Opens the page of the connections at this one.
     Program(Connection),
@@ -394,6 +410,8 @@ pub struct Doc {
     /// Its own among all messages of the app, whatever its place in a chat.
     pub key: u64,
     pub input: Option<u64>,
+    /// It went out from this window to an assistant that the chat has left since.
+    pub(crate) sent: bool,
     pub attempt: Option<Box<Attempt>>,
     /// What the answer used, as the log of the assistant tells.
     pub(crate) spent: Option<Box<crate::ledger::Spent>>,
@@ -416,12 +434,16 @@ pub struct Doc {
     pub at: Option<i64>,
     /// Where the session of the assistant can be cut after it (branch.rs).
     pub(crate) mark: Option<huddlemux_core::fork::Fork>,
+    /// What the answers that it repeats did to the files (returned.rs).
+    pub(crate) did: Vec<crate::touched::Touched>,
     /// `height` counts the clock line under a dated user bubble (see
     /// Tab::clocks).
     clock_counted: bool,
     pub raw: String,
     /// What was said and done, in order (story.rs).
     pub pieces: Vec<Piece>,
+    /// Where those of the user were drawn last (own.rs).
+    pub(crate) placed: Vec<crate::own::Placed>,
     /// End of the thinking that the pieces hold, in everything shared of it.
     pub(crate) thought: usize,
     /// Unfolded by the user: a long question, or the old turn it ends.
@@ -456,6 +478,7 @@ impl Doc {
         let mut doc = Self {
             key: NEXT.fetch_add(1, atomic::Ordering::Relaxed),
             input: None,
+            sent: false,
             attempt: None,
             spent: None,
             height: 68. + line_count(&m.text).max(1) as f32 * 21.,
@@ -463,6 +486,7 @@ impl Doc {
             continued: false,
             quote: false,
             lent: false,
+            did: Vec::new(),
             recap: m.user && huddlemux_core::chat::recap(&m.text),
             pictures: Vec::new(),
             unseen: m.pictures,
@@ -481,6 +505,7 @@ impl Doc {
             thought: 0,
             open: false,
             tucked: false,
+            placed: Vec::new(),
             came: None,
             raw_view: false,
             selection: None,
@@ -496,7 +521,7 @@ impl Doc {
     }
     /// It went to the assistant from this window, whose clock told when.
     pub(crate) fn sent_here(&self) -> bool {
-        self.input.is_some_and(|id| id < crate::turn::PAST)
+        self.sent || self.input.is_some_and(|id| id < crate::turn::PAST)
     }
     /// The user wrote it.
     pub fn asked(&self) -> bool {
@@ -545,6 +570,7 @@ pub(crate) struct Quotes {
 }
 pub struct Tab {
     pub(crate) context_pick: crate::suite::context::Selection,
+    pub(crate) size: crate::size::State,
     /// Questions of the assistant that it goes on without.
     pub(crate) standing: crate::permit::Standing,
     pub ssh: Option<crate::ssh::Target>,
@@ -559,6 +585,7 @@ pub struct Tab {
     pub model_query: String,
     pub agent_limit: Option<std::num::NonZeroU8>,
     pub limit_input: String,
+    pub(crate) next: crate::composer::next::Next,
     pub full_code: Option<(u64, usize)>,
     pub(crate) block_find: crate::find::BlockFind,
     /// Unloaded pages immediately preceding the keyed message, newest first.
@@ -595,6 +622,8 @@ pub struct Tab {
     pub(crate) continuation: Option<crate::transfer::Continuation>,
     /// What was said with the assistant before this one.
     pub(crate) earlier: crate::earlier::Earlier,
+    /// What its answers knew besides their words.
+    pub(crate) former: Vec<crate::transfer::Former>,
     /// Its first request, while only later pages are open.
     pub(crate) goal: crate::goal::Goal,
     /// What this assistant was told of it, once the messages themselves stand there.
@@ -674,6 +703,7 @@ pub struct Tab {
     pub(crate) picks: Vec<(String, String)>,
     pub rights: crate::composer::Rights,
     pub(crate) chores: crate::chores::Chores,
+    pub(crate) servers: crate::mcp::Servers,
     /// Where it will work, and the copy that is being made for it.
     pub(crate) place: Option<crate::apart::Place>,
     pub(crate) making: Option<crate::apart::Making>,
@@ -698,6 +728,7 @@ impl Tab {
             chat,
             title,
             context_pick: Default::default(),
+            size: Default::default(),
             standing: Default::default(),
             limits_known: false,
             limits: vec![],
@@ -710,6 +741,7 @@ impl Tab {
             model_query: String::new(),
             agent_limit: None,
             limit_input: String::new(),
+            next: Default::default(),
             full_code: None,
             block_find: Default::default(),
             skipped_pages: Default::default(),
@@ -730,6 +762,7 @@ impl Tab {
             carry: None,
             continuation: None,
             earlier: Default::default(),
+            former: Vec::new(),
             goal: Default::default(),
             quoted: Vec::new(),
             spent: None,
@@ -786,6 +819,7 @@ impl Tab {
             picks: Vec::new(),
             rights: Default::default(),
             chores: Default::default(),
+            servers: Default::default(),
             place: None,
             making: None,
             viewport: 0.,
@@ -877,20 +911,24 @@ impl Tab {
             && !self.waiting()
             && !self.loading
             && !self.makes()
+            && !self.goes_on_after()
             && self.transfer.is_none()
             && self.followups.direction.is_none()
             && self.followups.queue.rows().is_empty()
+    }
+    /// A new worker builds its initial HUD from Chat instead of carrying forward the previous
+    /// worker's live measurements.
+    pub(crate) fn chat_measured(&mut self) {
+        self.chat.stats = self.state.stats;
+        self.chat.context = self.state.context;
+        self.chat.capacity = self.state.capacity
     }
     pub(crate) fn release_idle_worker(&mut self, delay: Duration) -> bool {
         if !self.releasable(delay) {
             return false;
         }
         if let Some(worker) = self.worker.take() {
-            // A new worker builds its initial HUD from Chat instead of
-            // carrying forward the previous worker's live measurements.
-            self.chat.stats = self.state.stats;
-            self.chat.context = self.state.context;
-            self.chat.capacity = self.state.capacity;
+            self.chat_measured();
             if self.options_ready && self.chat.connection.profile().is_some() {
                 self.chat.remember_acp_options(&self.options);
             }
@@ -928,9 +966,20 @@ impl Tab {
             return self.left_running(rows);
         }
         if self.id == wire.id
+            && let Output::Notice(Event::Servers(rows)) = wire.value
+        {
+            return self.servers_are(rows);
+        }
+        if self.id == wire.id
             && let Output::Touched(touched) = wire.value
         {
             return self.learn(wire.turn, *touched);
+        }
+        if self.id == wire.id
+            && self.turn == wire.turn
+            && let Output::Notice(Event::Next(words)) = wire.value
+        {
+            return self.next_told(&words);
         }
         if self.id != wire.id || self.turn != wire.turn || !self.busy {
             return;
@@ -947,7 +996,9 @@ impl Tab {
                 self.open_attempt().is_some_and(|a| a.plan != *items)
             }
             Output::Notice(Event::Tool(tool)) => !self.tools.contains(tool),
-            Output::Notice(Event::Limits(_) | Event::Options(..) | Event::Commands(_))
+            Output::Notice(
+                Event::Limits(_) | Event::Options(..) | Event::Commands(_) | Event::Servers(_),
+            )
             | Output::Done(..)
             | Output::Touched(_) => false,
             _ => true,
@@ -1007,11 +1058,14 @@ impl Tab {
                     self.limits_known = true;
                     self.limits = cards;
                     if self.ssh.is_none() && self.chat.native.is_none() {
-                        crate::usage::keep(self.chat.connection.provider(), &self.limits)
+                        crate::usage::keep(crate::accounts::owner(&self.chat), &self.limits)
                     }
                 }
                 Event::Agents(_) => unreachable!(),
                 Event::Chores(rows) => self.left_running(rows),
+                Event::Servers(rows) => self.servers_are(rows),
+                // The list of servers says it, and a mark under the message box.
+                Event::Notice(s) if servers::told(&s) => (),
                 Event::Failure(e) => {
                     if let Some(a) = self.attempt()
                         && a.failure.is_none()
@@ -1094,6 +1148,8 @@ impl Tab {
                     }
                 }
                 Event::Standing(questions) => self.questions_stand(questions),
+                // Told between two turns, see `receive`.
+                Event::Next(_) => {}
                 Event::Mode(real) => self.mode_told(real),
                 Event::Mark(mark) => self.marked(mark),
                 Event::Session(id) => self.aides.named = Some((self.turn, id)),
@@ -1236,7 +1292,6 @@ pub(crate) const STOPPING: &str = "Durduruluyor…";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Popup {
     Chat,
-    SshSync(u64),
     SshRuns(u64),
     SshAccess(u64),
     /// The editors behind the arrow in the bar.
@@ -1249,11 +1304,17 @@ pub enum Popup {
     Commit,
     /// The dots of a changed file.
     Change,
+    /// The other tabs of the panel at the right.
+    Tabs,
     Palette,
     Row(Option<u64>, Option<usize>, u32),
     /// A chat of another computer that is not open here (ssh/list.rs).
     Far(u32),
     Message(usize),
+    /// The dots of a message in the queue.
+    Waiting(u64),
+    /// Who waits for the user (waiting/bell.rs).
+    Bell,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArchiveRow {
@@ -1302,6 +1363,8 @@ pub struct App {
     /// What the chat that was looked at last did, as its log tells.
     pub(crate) deeds: Arc<Mutex<huddlemux_core::archive::deeds::Deeds>>,
     pub(crate) ledgers: Arc<Mutex<huddlemux_core::archive::ledger::Ledgers>>,
+    /// What the chats have used that others went on from.
+    pub(crate) past: crate::ledger::kept::Kept,
     /// The branches, by the folder of a chat as well. To list them is no work
     /// in it yet, so they do not stand among the repositories.
     pub(crate) branches:
@@ -1309,6 +1372,7 @@ pub struct App {
     pub(crate) scribe: crate::git::Scribe,
     pub(crate) forge: crate::git::Forge,
     pub(crate) apart: crate::apart::Apart,
+    pub(crate) returned: crate::returned::Returns,
     pub(crate) place: crate::arrive::Place,
     pub(crate) shell: crate::shell::Shell,
     pub width: f32,
@@ -1325,6 +1389,9 @@ pub struct App {
     pub(crate) panel: crate::panel::Panel,
     pub(crate) reader: crate::reader::Reader,
     pub(crate) desk: crate::tasks::Desk,
+    pub(crate) sure: Option<crate::side::Sure>,
+    /// Ports of this computer that lead to servers of a chat on another one.
+    pub(crate) leads: Vec<crate::server::Lead>,
     /// Where the files are recorded before and after a turn.
     pub(crate) records: crate::touched::Records,
     pub tasks: bool,
@@ -1341,8 +1408,11 @@ pub struct App {
     pub asked: crate::usage::Asked,
     pub diagnostics: crate::probes::Probes,
     pub(crate) about: crate::preferences::About,
+    pub(crate) versions: crate::preferences::Versions,
     pub(crate) tools: crate::preferences::Tools,
     pub library: Arc<Library>,
+    /// Where the context sizes of the chats are kept.
+    pub(crate) sizes: huddlemux_core::context_size::Shelf,
     pub all: bool,
     pub palette: Palette,
     /// The sidebar, with the scroll arithmetic of its rows.
@@ -1355,6 +1425,7 @@ pub struct App {
     pub archive_heights: Heights,
     pub archive_offset: f32,
     standing: u64,
+    pub(crate) turned: crate::motion::Turned,
     pub notes: Notes,
     pub naming: Option<Naming>,
     pub(crate) labels: Option<crate::labels::Labels>,
@@ -1378,6 +1449,7 @@ pub struct App {
     /// The window has the keyboard, so the open chat counts as seen.
     pub focused: bool,
     pub alerts: crate::alert::Alerts,
+    pub(crate) waiting: crate::waiting::State,
     pub scanning: bool,
     scan_pending: Option<bool>,
     pub(crate) scanned: Instant,
@@ -1454,10 +1526,12 @@ impl App {
             repos: Default::default(),
             deeds: Default::default(),
             ledgers: Default::default(),
+            past: Default::default(),
             branches: Default::default(),
             scribe: Default::default(),
             forge: Default::default(),
             apart: Default::default(),
+            returned: Default::default(),
             place: Default::default(),
             shell: Default::default(),
             width: 1366.,
@@ -1478,6 +1552,8 @@ impl App {
             rekey: None,
             mild: false,
             desk: Default::default(),
+            sure: None,
+            leads: Vec::new(),
             records: Default::default(),
             tasks: false,
             big: false,
@@ -1489,9 +1565,11 @@ impl App {
             },
             diagnostics: Default::default(),
             about: Default::default(),
+            versions: Default::default(),
             tools: Default::default(),
             asked: Default::default(),
             library: Default::default(),
+            sizes: crate::platform::size_shelf(),
             all: true,
             palette: Default::default(),
             rows: vec![],
@@ -1501,6 +1579,7 @@ impl App {
             archive_heights: Heights::default(),
             archive_offset: 0.,
             standing: 0,
+            turned: Default::default(),
             notes: Notes::default(),
             naming: None,
             labels: None,
@@ -1520,6 +1599,7 @@ impl App {
             marking: Default::default(),
             focused: true,
             alerts: Default::default(),
+            waiting: Default::default(),
             scanning: true,
             scan_pending: None,
             scanned: Instant::now(),
@@ -1545,7 +1625,7 @@ impl App {
             #[cfg(feature = "visual-test")]
             visual: Default::default(),
         };
-        let persona = app.persona_look();
+        let persona = Task::batch([app.persona_look(), app.kept_begin()]);
         (
             app,
             Task::batch([
@@ -1563,6 +1643,7 @@ impl App {
                 persona,
                 blocking(crate::ssh::fetch::tidy, |()| pictures::Act::Seen.into()),
                 blocking(pictures::sweep, |()| pictures::Act::Seen.into()),
+                blocking(crate::preview::sweep, |()| pictures::Act::Seen.into()),
                 window::oldest()
                     .and_then(window::scale_factor)
                     .map(|f| Msg::Graphics(crate::graphics::Event::Scale(f))),
@@ -1603,6 +1684,7 @@ impl App {
     }
     pub(crate) fn save(&mut self) -> Task<Msg> {
         self.prefs.hand_over();
+        self.extra.alike.note();
         blocking(crate::platform::many::save, Msg::Saved)
     }
     pub(crate) fn settings_open(&self) -> bool {
@@ -1614,7 +1696,10 @@ impl App {
     /// Says no to what a page of the settings asks, if it asks something.
     fn unask(&mut self) -> bool {
         self.rekey = None;
-        self.ssh.doubt.take().is_some() || self.ssh.folders.unask() || self.apart.all.unask()
+        if self.extra.sought.leave() {
+            return true;
+        }
+        self.ssh.doubt.take().is_some() || self.ssh.folders.unask() || self.apart.unask()
     }
     /// A dialog of the chat stands over the page and takes what is typed.
     pub(crate) fn sheet(&self) -> bool {
@@ -1625,10 +1710,13 @@ impl App {
             || t.restore.is_some()
             || t.listing
             || t.pasted.is_some()
+            || t.looks_at_chore()
             || t.aides.open.is_some() && self.aide_dock().is_none() && !self.aide_rests();
         let own = self.apart.setup.is_some() || self.saved.open.is_some();
+        let own = own || self.apart.leaving.is_some() || self.returning();
         let own = own || self.onward_open() || self.labels.is_some() || self.rounds.is_some();
         let own = own || self.timed.open.is_some() || self.extra.card.is_some();
+        let own = own || self.welcome_open();
         window || form || own || self.asks_full()
     }
     pub(crate) fn close_popup(&mut self) {
@@ -1721,7 +1809,8 @@ impl App {
             let dir = Some(dir).filter(|dir| !dir.as_os_str().is_empty());
             let dir = dir.unwrap_or(&self.prefs.dir).to_owned();
             let chat = self.fresh_chat(old.chat.connection, dir);
-            let tab = Tab::new(self.serial, chat, "Yeni sohbet".into());
+            let mut tab = Tab::new(self.serial, chat, "Yeni sohbet".into());
+            self.begin_mode(&mut tab);
             self.tabs.push(tab)
         }
         let before = usize::from(i < self.active);
@@ -1795,13 +1884,17 @@ impl App {
         }
     }
     fn set_going(&mut self, cmd: Command, retry: Option<u64>) -> Task<Msg> {
+        if let Some(waits) = self.waits_for_version() {
+            return waits;
+        }
         if self.current().ssh.is_some() {
             return self.ssh_dispatch(cmd, retry);
         }
         let bus = self.bus.clone();
         let records = self.records.clone();
         let cat = self.library.catalog.clone();
-        let subagent_limit = self.agent_limit();
+        let (subagent_limit, no_agents) = (self.agent_limit(), self.agents_off());
+        let suggests = self.wants_next(self.current());
         let alone = self.goes_alone(&cmd);
         let t = self.tab();
         if t.busy || t.loading || t.transfer.is_some() || t.approval.is_some() {
@@ -1836,6 +1929,8 @@ impl App {
             }
             _ => cmd.clone(),
         };
+        self.size_goes();
+        let t = self.tab();
         t.leave_terminal();
         t.turn += 1;
         t.busy = true;
@@ -1850,7 +1945,7 @@ impl App {
             t.arm();
             t.quotes_leave(alone);
             if t.docs.is_empty() && !t.named {
-                t.title = huddlemux_core::model::title(&message.text)
+                t.title = huddlemux_core::naming::of(&message.text)
             }
             t.follow = true;
             t.begin_attempt(message, retry);
@@ -1858,7 +1953,8 @@ impl App {
         let worker = t
             .worker
             .get_or_insert_with(|| Handle::start(&bus, t.id, base, records));
-        t.chat.subagent_limit = subagent_limit;
+        (t.chat.subagent_limit, t.chat.no_agents) = (subagent_limit, no_agents);
+        t.chat.suggests = suggests;
         let result = worker.run(Input {
             chat: t.chat.clone(),
             turn: t.turn,
@@ -2061,7 +2157,11 @@ impl App {
             self.bus.events().map(Msg::Wire),
             self.logs(),
             self.listen_to_keys(),
+            self.extra.consoles.events(),
             self.aides(),
+            self.chore_log(),
+            self.chore_pages(),
+            crate::drawing::store::work(),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Msg::Held(m)),
                 iced::Event::Window(window::Event::FileDropped(path)) => {
@@ -2115,8 +2215,15 @@ impl App {
             }));
         }
         subs.extend(self.ledger_pulse());
+        subs.extend(self.welcome_keys());
         if let Some(pulse) = self.git_pulse() {
             subs.push(iced::time::every(pulse).map(|_| crate::git::Call::Pulse.into()))
+        }
+        if let Some(pulse) = self.storage_pulse() {
+            subs.push(iced::time::every(pulse).map(|_| crate::storage::Act::Look.into()))
+        }
+        if let Some(pulse) = self.alike_pulse() {
+            subs.push(iced::time::every(pulse).map(|_| crate::alike::Act::Pulse.into()))
         }
         if let Some(pulse) = self.reader_pulse() {
             subs.push(iced::time::every(pulse).map(|_| crate::reader::Act::Pulse.into()))
@@ -2179,6 +2286,9 @@ impl App {
                 })),
                 _ => None,
             }));
+        }
+        if self.settings_open() && self.extra.sought.on() {
+            subs.push(crate::preferences::sought_keys())
         }
         if self.toast.is_some() || self.copied.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Msg::ToastTime))
@@ -2253,7 +2363,7 @@ impl App {
             "/recovery" => self.guide_page(crate::suite::guide::Page::Recovery),
             "/whatsnew" => self.guide_page(crate::suite::guide::Page::News),
             "/simple" | "/expert" => self.guide_mode(cmd == "/simple"),
-            "/new" => self.update(Msg::New(self.current().chat.connection)),
+            "/new" => self.update(Msg::New(self.new_partner())),
             "/connect" => self.update(Msg::Menu(Menu::Providers)),
             "/api" | "/sub" | "/acp" => match Connection::slash(cmd, arg) {
                 Ok(c) => self.update(Msg::New(c)),
@@ -2315,6 +2425,7 @@ impl App {
             "/options" | "/settings" => self.update(Msg::Page(Page::Settings)),
             "/doctor" => self.update(Msg::Page(Page::Connections)),
             "/remember" => self.take_note(arg),
+            "/chrome" => self.turn_chrome(),
             "/hud" => {
                 self.tab().show_hud = !self.current().show_hud;
                 Task::none()
@@ -2356,7 +2467,7 @@ impl App {
             }
             "/sprint" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Sprint)),
             "/issues" | "/prs" => {
-                self.extra.suite.github.tab = 0;
+                self.extra.suite.github.tab = if cmd == "/prs" { 3 } else { 0 };
                 self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Github))
             }
             "/ci" => {
@@ -2367,14 +2478,12 @@ impl App {
                 Task::batch([open, ci])
             }
             "/logs" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Logs)),
-            "/hunks" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Hunks)),
+            "/hunks" => self.suite_act(crate::suite::Act::Go(crate::suite::hub::Place::Git)),
             "/secrets" => {
                 self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Secrets))
             }
-            "/context" => {
-                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Context))
-            }
-            "/files" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Files)),
+            "/context" => self.size_order(arg),
+            "/files" => self.suite_act(crate::suite::Act::Go(crate::suite::hub::Place::Files)),
             "/fleet" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Fleet)),
             "/services" => {
                 self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Services))
@@ -2383,16 +2492,20 @@ impl App {
             "/prune" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Prune)),
             "/tags" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Tags)),
             "/backup" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Backup)),
-            command @ ("/sandbox" | "/intel" | "/standup") => {
-                use crate::suite::intel_ui::IntelTab;
-                if command != "/intel" {
-                    self.extra.suite.intel.tab = if command == "/standup" {
-                        IntelTab::BridgeAndReport
-                    } else {
-                        IntelTab::Sandbox
-                    };
-                }
-                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Intel))
+            "/sandbox" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Intel)),
+            "/rules" | "/intel" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Rules))
+            }
+            "/fixes" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Fixes)),
+            "/packages" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Packages))
+            }
+            "/bench" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Bench)),
+            "/standup" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Standup))
+            }
+            "/clipboard" => {
+                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Clipboard))
             }
             "/team" => self.panel_act(crate::panel::Act::Show(crate::panel::Tab::Team)),
             "/failover" => self.suite_act(crate::suite::Act::FailoverNow),
@@ -2405,16 +2518,13 @@ impl App {
                     self.toast(Toast::new("Sesli okunacak yanıt yok."))
                 }
             }
-            "/split" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Split)),
+            "/split" => self.suite_act(crate::suite::Act::Go(crate::suite::hub::Place::Beside)),
             "/term" => {
-                if !arg.is_empty() {
-                    let open =
-                        self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Terminal));
-                    self.extra.suite.term.input = arg.into();
-                    let run = self.suite_act(crate::suite::Act::TermRun);
-                    return Task::batch([open, run]);
+                if arg.is_empty() {
+                    return self
+                        .suite_act(crate::suite::Act::Go(crate::suite::hub::Place::Terminal));
                 }
-                self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Terminal))
+                self.console_act(crate::console::Act::Type(Ok(arg.into()), true))
             }
             "/ports" => self.suite_act(crate::suite::Act::Open(crate::suite::DialogKind::Tunnels)),
             "/checkpoints" => self.suite_act(crate::suite::Act::Open(
@@ -2442,6 +2552,7 @@ impl App {
     fn unfolds(&self, msg: &Msg) -> bool {
         match msg {
             Msg::Step(..) | Msg::WholeStep(..) | Msg::Group(..) | Msg::Expand(..) => true,
+            Msg::Thought(..) => true,
             Msg::Details(_) | Msg::WholePlan(_) | Msg::Unfold(_) | Msg::DiffLines(..) => true,
             Msg::Proposal(crate::story::proposal::Act::Fold(_)) => true,
             // The task panel shows the same agents beside the list.
@@ -2457,6 +2568,8 @@ impl App {
                 | Msg::ComposerSize(..)
                 | Msg::Panel(crate::panel::Act::Scrolled(_))
         ) || matches!(&msg, Msg::Edit(a) if !a.is_edit())
+            || matches!(&msg, Msg::Extra(crate::extra::Act::Preview(act)) if act.light())
+            || matches!(&msg, Msg::Extra(crate::extra::Act::Sketch(act)) if act.light())
         {
             return self.apply(msg);
         }
@@ -2497,7 +2610,6 @@ impl App {
         let covered = self.chat_covered() || self.sheet() || self.asks_stop();
         let covered = covered || self.popup.is_some() || self.projects || self.is_mini();
         let shown = self.page == Page::Chat && !covered;
-        let command = self.drafted() != Line::Message;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if let Some((key, _)) = t.full_code
                 && !t.docs.iter().any(|d| d.key == key)
@@ -2507,7 +2619,7 @@ impl App {
             t.density(self.prefs.compact);
             t.show_clocks(self.prefs.clock);
             t.fold(self.prefs.collapse && self.prefs.show_summary(t.chat.connection));
-            t.follow_card(shown && i == self.active, command)
+            t.follow_card(shown && i == self.active)
         }
         if self.focused && self.page == Page::Chat && !self.is_mini() && self.current().follow {
             (self.tab().fresh, self.tab().unread) = (false, false)
@@ -2515,6 +2627,8 @@ impl App {
         let read = self.read_marked();
         self.see_chat();
         self.trail_follows();
+        self.sees_place();
+        self.servers_follow();
         let standing = self.standing_key();
         if self.standing != standing {
             self.standing = standing;
@@ -2526,6 +2640,7 @@ impl App {
             self.remind_follows(),
             self.jobs_follow(),
             self.suite_follows(),
+            self.sizes_follow(),
             self.mini_follows(),
             read,
             self.settle_names(),
@@ -2536,10 +2651,12 @@ impl App {
             self.commands_here(),
             self.look_at_place(),
             self.panel_follows(),
+            self.preview_follows(),
             self.ledger_follows(),
             self.follow_aides(),
         ]);
         self.raw_editors();
+        self.tidy_follows();
         self.read_answer();
         let task = Task::batch([task, self.read_finds(), self.tab().update_previews()]);
         self.stay_awake();
@@ -2554,6 +2671,7 @@ impl App {
                 self.enters_now(),
                 self.tell(),
                 self.tell_low(),
+                self.waiting_follows(),
                 self.watch_cap(),
                 self.cache_size_follow(),
                 self.seat(),
@@ -2580,7 +2698,7 @@ impl App {
         if let Some(task) = self.keep_route(&msg) {
             return task;
         }
-        if self.holds_words(&msg) || self.mini_keeps(&msg) {
+        if self.holds_words(&msg) || self.mini_keeps(&msg) || self.welcome_keeps(&msg) {
             return Task::none();
         }
         if self.arriving() {
@@ -2594,6 +2712,7 @@ impl App {
         }
         if self.closing {
             return if matches!(msg, Msg::Closed) {
+                self.servers_close();
                 iced::exit()
             } else {
                 Task::none()
@@ -2610,6 +2729,7 @@ impl App {
                 | Msg::ToggleRight
                 | Msg::Aside(crate::details::Act::Open)
                 | Msg::Chore(_)
+                | Msg::Mcp(_)
                 | Msg::Choose
                 | Msg::Free(_)
                 | Msg::Select(_)
@@ -2619,6 +2739,7 @@ impl App {
                 | Msg::Details(_)
                 | Msg::EditAgain(_)
                 | Msg::Retry(..)
+                | Msg::Broken(_)
                 | Msg::FullCode(_)
                 | Msg::CopyLink(_)
                 | Msg::OpenLink(_)
@@ -2632,6 +2753,7 @@ impl App {
         }
         if let Msg::Window(focused) = msg {
             self.focused = focused;
+            self.snip_sees(focused);
             if !focused {
                 let _ = self.numbers.hold(false);
                 self.picked.held(Default::default());
@@ -2649,7 +2771,8 @@ impl App {
             let calm = crate::motion::ask();
             let quotas = self.ask_quotas();
             let left = self.ask_for_left();
-            let others = Task::batch([self.look_at_others(), self.take_place(), left]);
+            let greet = self.welcome_note();
+            let others = Task::batch([self.look_at_others(), self.take_place(), left, greet]);
             let ssh_sync = self.ssh_sync_now();
             return Task::batch([
                 archive,
@@ -2693,9 +2816,8 @@ impl App {
                 match p {
                     None => return focus(),
                     Some(Popup::Message(i)) => return crate::story::menu::find(i),
-                    Some(control @ (Popup::SshSync(_) | Popup::SshAccess(_))) => {
-                        return crate::ssh::find_control(control);
-                    }
+                    Some(Popup::Waiting(id)) => return crate::composer::waiting::find(id),
+                    Some(Popup::SshAccess(_)) => return crate::ssh::find_control(),
                     Some(_) => {}
                 }
             }
@@ -2712,11 +2834,13 @@ impl App {
             Msg::Viewport(id, h) if id == self.current().id => self.tab().viewport = h,
             Msg::ComposerSize(id, h) if id == self.current().id => self.tab().composer_bounds = h,
             Msg::Peer(msg) => return self.peer(msg),
+            Msg::Versions(act) => return self.versions_act(act),
             Msg::Cancel if self.page == Page::Remote => {
                 return self.peer(crate::remote::Ui::Cancel);
             }
             Msg::Quit => {
                 self.leave_place();
+                self.waiting = Default::default();
                 self.ssh.close();
                 self.remote.live.clear();
                 if self.ready {
@@ -2736,13 +2860,18 @@ impl App {
                 let work = std::mem::take(&mut self.work);
                 let mut runs = self.stop_git();
                 runs.extend(self.stop_copies());
+                runs.extend(self.consoles_close());
                 runs.extend(self.hand_overs());
                 let records = self.records.clone();
                 let notes = self.alerts.close();
                 let icon = self.shell.close();
+                let preview = self.extra.preview.close();
                 return blocking(
                     move || {
                         keep();
+                        if let Some(over) = preview {
+                            over()
+                        }
                         let _ = crate::platform::many::save();
                         if let Some(h) = host.and_then(|h| Arc::try_unwrap(h).ok()) {
                             h.shutdown()
@@ -2784,6 +2913,7 @@ impl App {
                 }
                 self.stand();
                 self.homes_kept();
+                crate::preferences::tidy();
                 let auto_check = if self.prefs.auto_update && !cfg!(test) {
                     self.news(crate::preferences::News::AskSilent)
                 } else {
@@ -2807,6 +2937,7 @@ impl App {
                     self.listen_to_notes(),
                     self.look_at_shelf(),
                     self.arrived(),
+                    self.welcome_begins(),
                     auto_check,
                     Task::done(Msg::Rescan(true)),
                 ]);
@@ -2841,6 +2972,7 @@ impl App {
                 return Task::batch([task, self.scan(false), self.scan_programs(true)]);
             }
             Msg::Apart(act) => return self.apart_act(act),
+            Msg::Returned(act) => return self.return_act(act),
             Msg::Side(act) => return self.side_act(act),
             Msg::Shelf(act) => return self.shelf_act(act),
             Msg::Along(act) => return self.along_act(act),
@@ -2975,11 +3107,12 @@ impl App {
             }
             Msg::Focus(id) => {
                 self.ssh.stay();
+                let greet = self.welcome_yields();
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;
                     let activated = self.activate();
                     let woke = self.ssh_wake_tab(id);
-                    return Task::batch([activated, woke]);
+                    return Task::batch([greet, activated, woke]);
                 }
             }
             Msg::Close(id) => {
@@ -3028,16 +3161,8 @@ impl App {
                 return self.activate();
             }
             Msg::Escape if self.bar_shuts() => return focus(),
-            Msg::Escape
-                if self.page == Page::Chat
-                    && self.popup.is_none()
-                    && self.menu.is_none()
-                    && !self.sheet()
-                    && !self.chat_covered()
-                    && self.questions_leave() =>
-            {
-                return focus();
-            }
+            Msg::Escape if self.sketches() => return self.sketch_leaves(),
+            Msg::Escape if self.welcome_front() => return self.welcome_escape(self.mild),
             Msg::Escape => {
                 if self.labels.take().is_some()
                     || self.rounds.take().is_some()
@@ -3071,10 +3196,19 @@ impl App {
                 if let Some(task) = self.leave_note() {
                     return task;
                 }
+                if self.preview_shuts() {
+                    return focus();
+                }
                 if self.saved.open.is_some() {
                     return self.shelf_act(crate::shelf::Act::Leave);
                 }
                 if self.apart.setup.take().is_some() || self.leave_onward() {
+                    return focus();
+                }
+                if self.apart.leaving.take().is_some() || self.leaves_return() {
+                    return focus();
+                }
+                if self.tab().leaves_chore() {
                     return focus();
                 }
                 if !self.aide_rests() && self.tab().aides.open.take().is_some() {
@@ -3087,7 +3221,7 @@ impl App {
                 if t.restore.take().is_some() || t.lines.take().is_some() {
                     return focus();
                 }
-                if self.menu.take().is_some() {
+                if self.menu.take().is_some() || self.tidy_leaves() {
                     return focus();
                 }
                 if self.asks_full() {
@@ -3143,6 +3277,7 @@ impl App {
                 return focus();
             }
             Msg::SettingsDone if self.settings_open() => {
+                self.extra.sought.leave();
                 self.unask();
                 self.ssh.abort();
                 self.page = self.return_page;
@@ -3153,8 +3288,11 @@ impl App {
                 if self.remote.hosted()
                     && let Some(h) = self.remote.live.hub.clone()
                 {
-                    h.consume(self);
-                    self.share_asked()
+                    let answered = h.consume(self);
+                    self.share_asked();
+                    if answered.units() > 0 {
+                        return answered;
+                    }
                 }
                 if self.remote.host.is_some() && !self.remote.hosted() {
                     return self.share_over();
@@ -3196,8 +3334,9 @@ impl App {
             }
             Msg::Drag(side) => self.drag = Some(side),
             Msg::Move(p) => match self.drag {
-                Some(Drag::Left) => self.prefs.left = p.x.clamp(216., 380.),
+                Some(Drag::Left) => self.prefs.left = p.x.clamp(216., self.list_most()),
                 Some(Drag::Right) => self.draw_panel(p.x),
+                Some(Drag::Git) => self.draw_list(p.x),
                 Some(Drag::Bottom) => {
                     let y = p.y - self.bar_height();
                     self.prefs.bottom = (self.height - y).clamp(146., self.height * 0.6)
@@ -3218,7 +3357,10 @@ impl App {
                         self.renew_library(lib);
                         self.settle_levels();
                         let heard = self.hear_logs(lively);
+                        let known = self.library.accounts.clone();
+                        let known = known.map(|known| self.accounts_read((*known).clone()));
                         let mut updates = vec![heard, self.look_for_homes(), self.ask_quotas()];
+                        updates.extend(known);
                         updates.extend(again);
                         for t in &mut self.tabs {
                             if !std::mem::take(&mut t.reload_after_share)
@@ -3263,7 +3405,14 @@ impl App {
             Msg::ArchiveScroll(y) => self.archive_offset = y,
             Msg::Minute => {
                 self.arrange();
-                return Task::batch([self.timed_look(), self.remind_look(), self.look_from_afar()]);
+                return Task::batch([
+                    self.timed_look(),
+                    self.remind_look(),
+                    self.look_from_afar(),
+                    self.storage_remind(),
+                    self.eyes_open(),
+                    self.alike_minute(),
+                ]);
             }
             Msg::Act(act) => return self.act(act),
             Msg::Alerted(chat) => return self.come_to(chat),
@@ -3284,6 +3433,10 @@ impl App {
             }
             Msg::Numbers(press) => self.numbers.show(press),
             Msg::Nth(n) => {
+                if self.current().ssh.is_some() {
+                    let open = self.far_nth(n);
+                    return open.map_or_else(Task::none, |msg| self.apply(msg));
+                }
                 let mut chats = self.rows.iter().filter(|r| r.chat());
                 return match chats.nth(n) {
                     Some(&ArchiveRow::Open(id, _)) => self.apply(Msg::Focus(id)),
@@ -3294,9 +3447,15 @@ impl App {
             Msg::MenuEnter if self.menu.is_some() => return self.update(Msg::Send),
             Msg::Navigate(down) => return self.navigate(down),
             Msg::Edit(a) => {
+                if let Some(task) = self.edit_answers(&a) {
+                    return task;
+                }
                 self.cursor = None;
                 let edited = a.is_edit();
                 self.hushed &= !edited;
+                if edited {
+                    self.tab().next_leaves()
+                }
                 self.tab().draft.perform(a);
                 return self.follow_mention(edited);
             }
@@ -3309,6 +3468,13 @@ impl App {
             Msg::Over(i) => self.cursor = Some(i),
             Msg::Recall(up) => return self.recall(up),
             Msg::TypeOn(text) => return self.type_on(&text),
+            Msg::Projects if self.ssh_link().is_some() => {
+                let anchor = match self.left_width() > 0. {
+                    true => crate::ssh::places::Anchor::List,
+                    false => crate::ssh::places::Anchor::Head,
+                };
+                return self.open_places(anchor);
+            }
             Msg::Projects => {
                 self.menu = None;
                 self.projects = !self.projects;
@@ -3343,7 +3509,7 @@ impl App {
             Msg::Write(words) => return self.add_to_message(&words),
             Msg::EditAgain(id) => {
                 if let Some(doc) = self.current().docs.iter().find(|d| d.input == Some(id)) {
-                    let (raw, pictures) = (doc.raw.clone(), doc.pictures.clone());
+                    let (raw, pictures) = (doc.raw.clone(), crate::pictures::again(&doc.pictures));
                     let t = self.tab();
                     if t.draft.text().is_empty() && !t.laden() {
                         t.take_back(&raw);
@@ -3391,6 +3557,11 @@ impl App {
                 let detail = self.prefs.detail;
                 if let Some(s) = self.tab().turn(id).and_then(|a| a.find(&key)) {
                     s.open = Some(!s.shown(detail))
+                }
+            }
+            Msg::Thought(key, n) => {
+                if let Some(d) = self.tab().docs.iter_mut().find(|d| d.key == key) {
+                    d.turn_thought(n)
                 }
             }
             Msg::DiffLines(id, step, path, count) => {
@@ -3441,6 +3612,7 @@ impl App {
                 }
                 self.settings_index = false;
                 self.rekey = None;
+                self.extra.sought.leave();
                 self.preferences = tab;
                 self.menu = None;
                 self.page = Page::Settings;
@@ -3455,6 +3627,12 @@ impl App {
                 }
                 if tab == SettingsTab::Persona {
                     return self.persona_look();
+                }
+                if tab == SettingsTab::Storage {
+                    return self.storage_look();
+                }
+                if tab == SettingsTab::Sync {
+                    return self.alike_look();
                 }
                 if tab == SettingsTab::Tools {
                     self.prime_tools();
@@ -3497,7 +3675,7 @@ impl App {
                 let text = t.draft.text();
                 let line = text.trim();
                 if line.is_empty() && !t.laden() {
-                    return Task::none();
+                    return self.answer_card();
                 }
                 match self.judge(line) {
                     Line::Ours => return self.slash_typed(line),
@@ -3508,7 +3686,9 @@ impl App {
                     Line::Message => {}
                 }
                 if let Some((key, _)) = self.boxed() {
-                    return self.permit_act(key, crate::permit::Act::Go);
+                    let taken = self.permit_act(key, crate::permit::Act::Box);
+                    let sent = self.permit_act(key, crate::permit::Act::Go);
+                    return Task::batch([taken, sent]);
                 }
                 if let Some(why) = self.no_pictures().filter(|_| !t.pictures.is_empty()) {
                     self.tab().error = why;
@@ -3523,11 +3703,11 @@ impl App {
                 if t.busy {
                     return self.queue_action(self.during());
                 }
+                // The line over the words says how much is too much.
                 if t.written().text.len() > crate::composer::MOST {
-                    self.tab().error = "Mesaj sınırı 96 KiB.".into();
                     return Task::none();
                 }
-                if self.suite_check_secrets(crate::suite::SendRoute::Send) {
+                if self.asks_first() || self.suite_check_secrets(crate::suite::SendRoute::Send) {
                     return Task::none();
                 }
                 if let Some(task) = self.copy_first() {
@@ -3576,8 +3756,12 @@ impl App {
                         && (t.turn == w.turn && t.busy
                             || matches!(
                                 &w.value,
-                                Output::Notice(Event::Agents(_) | Event::Chores(_))
-                                    | Output::Touched(_)
+                                Output::Notice(
+                                    Event::Agents(_)
+                                        | Event::Chores(_)
+                                        | Event::Next(_)
+                                        | Event::Servers(_)
+                                ) | Output::Touched(_)
                             ))
                 }) {
                     if let Output::Done(chat, _) = &w.value
@@ -3586,7 +3770,13 @@ impl App {
                         return Task::none();
                     }
                     let approval = matches!(w.value, Output::Ask(_));
+                    let named = matches!(w.value, Output::Notice(Event::Session(_)));
                     t.receive(w);
+                    if named {
+                        // The list may have found the log before the chat had its name.
+                        self.filter();
+                        return Task::none();
+                    }
                     if approval && front && t.waiting() {
                         return Task::none();
                     }
@@ -3631,10 +3821,6 @@ impl App {
                     }
                 }
             }
-            Msg::Standing(key, act) => {
-                self.standing_act(key, act);
-                return focus();
-            }
             Msg::Permit(key, act) => return self.permit_act(key, act),
             Msg::History => return self.load(false),
             Msg::Earlier(id, serial, r) => return self.earlier_came(id, serial, r),
@@ -3658,9 +3844,9 @@ impl App {
                                     &t.chat,
                                     &self.library.catalog,
                                 ));
-                                if let Some(source) = page.log {
-                                    t.log = Some(source.into())
-                                }
+                            }
+                            if let Some(source) = page.log.filter(|_| !t.busy) {
+                                t.follows(source)
                             }
                             t.end = page.end;
                             let docs = page.docs.take();
@@ -3674,7 +3860,9 @@ impl App {
                                 t.notice = "Bu bölümde mesaj yok.".into()
                             }
                             let looks = t.read_pictures();
-                            if t.follow && self.current().id == id {
+                            let looks = Task::batch([looks, self.finds_turns(id)]);
+                            let here = self.current();
+                            if here.follow && here.id == id {
                                 return Task::batch([looks, bottom()]);
                             }
                             return looks;
@@ -3683,11 +3871,12 @@ impl App {
                 }
             }
             Msg::Measure(id, count, i, h) => {
-                if let Some(t) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.id == id && t.docs.len() == count)
-                    && let Some(d) = t.docs.get_mut(i)
+                let t = self.tabs.iter_mut();
+                let Some(t) = t.into_iter().find(|t| t.id == id && t.docs.len() == count) else {
+                    return Task::none();
+                };
+                let words = t.seek_words(i);
+                if let Some(d) = t.docs.get_mut(i)
                     && (d.height - h).abs() > 0.5
                 {
                     let delta = h - d.height;
@@ -3709,6 +3898,12 @@ impl App {
                         t.follow = true;
                         t.scroll = 0.
                     }
+                }
+                return words;
+            }
+            Msg::Placed(id, key, placed) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.words_placed(key, placed)
                 }
             }
             Msg::Wheel(up) => {
@@ -3836,9 +4031,12 @@ impl App {
                 return self.pick(k, v);
             }
             Msg::Aside(act) => return self.detail_act(act),
+            Msg::ContextSize(id, act) => return self.size_act(id, act),
             Msg::Ledger(act) => return self.ledger_act(act),
             Msg::Above(act) => return self.above_act(act),
             Msg::Chore(act) => return self.chore_act(act),
+            Msg::Mcp(act) => return self.servers_act(act),
+            Msg::Server(act) => return self.server_act(act),
             Msg::Panel(act) => return self.panel_act(act),
             Msg::Reader(act) => return self.reader_act(act),
             Msg::Desk(act) => return self.desk(act),
@@ -3903,7 +4101,7 @@ impl App {
                             ResultView::Confirm(a) => {
                                 self.permission += 1;
                                 let key = self.permission;
-                                let known = self.agreed(&a.action);
+                                let known = self.agreed(&a.action) || self.side_sure(id, &a);
                                 let t = self.tabs.iter_mut().find(|t| t.id == id);
                                 if let Some(t) = t {
                                     t.about = of.about(t);
@@ -4024,6 +4222,7 @@ impl App {
                 if !self.settings_open() {
                     self.return_page = self.page;
                 }
+                self.extra.sought.leave();
                 self.unask();
                 self.settings_index = false;
                 self.page = page;
@@ -4051,8 +4250,12 @@ impl App {
                         let look = self.scan_programs(false);
                         return Task::batch([look, self.totals(), self.ask_for_page(false)]);
                     }
-                    Page::Connections if self.current().ssh.is_none() => {
-                        return self.scan_programs(true);
+                    Page::Connections => {
+                        let versions = self.versions_look();
+                        if self.current().ssh.is_some() {
+                            return versions;
+                        }
+                        return Task::batch([versions, self.scan_programs(true)]);
                     }
                     Page::Git => return self.git(crate::git::Call::Look),
                     Page::Chat => return self.activate(),
@@ -4125,6 +4328,7 @@ impl App {
             Msg::Rounds(act) => return self.rounds_act(act),
             Msg::Timed(act) => return self.timed_act(act),
             Msg::Extra(act) => return self.extra_act(act),
+            Msg::Waiting(act) => return self.waiting_act(act),
             Msg::Pair(act) => return self.pair_act(act),
             Msg::Program(c) => {
                 self.diagnostics.detail = Some(c);
@@ -4153,7 +4357,9 @@ impl App {
             Msg::QuotaTime => {
                 return Task::batch([self.idle_sweep(), self.ask_for_page(false)]);
             }
-            Msg::Quota(provider, answer) => return self.quota_told(provider, answer),
+            Msg::Quota(provider, answer) => {
+                return self.quota_told((provider, Default::default()), answer);
+            }
             Msg::UsageDay(day) => self.usage.day = Some(day),
             Msg::Totals(n, owner, r) if n == self.usage_epoch && owner == self.usage_owner() => {
                 self.usage.loading = false;
@@ -4173,8 +4379,8 @@ impl App {
                                 .as_ref()
                                 .is_some_and(|s| !s.terminal.is_empty() && !s.released)
                         {
-                            let p = t.chat.connection.provider();
-                            report.cards.retain(|c| c.provider != p);
+                            let own = crate::accounts::owner(&t.chat);
+                            report.cards.retain(|c| c.owner() != own);
                             report.cards.extend(t.limits.iter().cloned());
                         }
                         self.usage.report = report
@@ -4208,6 +4414,7 @@ impl App {
             Msg::Terminal(act) => return self.terminal(act),
             Msg::Walk(act) => return self.walk(act),
             Msg::Renewed(act) => return self.renewed(act),
+            Msg::Broken(act) => return self.broken(act),
             Msg::After(act) => return self.held_act(act),
             Msg::CopyLink(url) => {
                 let path = crate::paths::is_one(&url);

@@ -25,6 +25,9 @@ pub struct Timed {
     pub at: u32,
     /// A bit for each day, Monday first.
     pub days: u8,
+    /// It goes out on one day only, the one after `last`. It has no days of the week, so an
+    /// older window never sends it.
+    pub once: bool,
     pub on: bool,
     /// The day on which it went out last, or on which it no longer has to.
     pub last: i64,
@@ -35,7 +38,21 @@ impl Timed {
     }
     /// The day whose message has to go out.
     fn slot(&self, now: i64) -> Option<i64> {
-        timetable::due(now, self.at, self.days, self.last).filter(|_| self.on)
+        match self.once {
+            _ if !self.on => None,
+            true => timetable::due_once(now, self.at, self.last),
+            false => timetable::due(now, self.at, self.days, self.last),
+        }
+    }
+    /// It goes out now. One that does so once is over then, and also when its hour has gone
+    /// by without anybody who could send it.
+    fn goes(&mut self, now: i64) -> Option<()> {
+        let day = self.slot(now);
+        if self.once && (day.is_some() || timetable::missed(now, self.at, self.last)) {
+            self.on = false
+        }
+        self.last = day?;
+        Some(())
     }
     /// A time that has gone by today is meant for the next day.
     pub fn begin(&mut self, now: i64) {
@@ -49,13 +66,14 @@ impl Timed {
             format!(r#""far":{},"computer":{},"#, quote(space), quote(name))
         });
         format!(
-            r#"{{"id":{},"dir":{},{far}"assistant":{},"text":{},"at":{},"days":{},"on":{},"last":{}}}"#,
+            r#"{{"id":{},"dir":{},{far}"assistant":{},"text":{},"at":{},"days":{},"once":{},"on":{},"last":{}}}"#,
             self.id,
             quote(&self.dir),
             quote(&self.connection.command()),
             quote(&self.text),
             self.at,
             self.days,
+            self.once,
             self.on,
             self.last
         )
@@ -91,6 +109,7 @@ fn parse(data: &[u8]) -> Vec<Timed> {
             text: v["text"].text().into(),
             at: v["at"].number().filter(|n| *n < 24 * 60)?,
             days: v["days"].number::<u8>()? & ALL_DAYS,
+            once: v["once"].yes(),
             on: v["on"].yes(),
             last: v["last"].number().unwrap_or(0),
         })
@@ -138,7 +157,7 @@ pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
         Edit::Take(now, reach) => {
             let due = all.iter_mut().filter(|t| reach.has(t));
             let taken = due.filter_map(|t| {
-                t.last = t.slot(*now)?;
+                t.goes(*now)?;
                 Some(t.clone())
             });
             return taken.collect();
@@ -189,9 +208,34 @@ mod tests {
             text: "Testleri \"çalıştır\"\nve yaz".into(),
             at: minutes(at).unwrap(),
             days: ALL_DAYS,
+            once: false,
             on: true,
             last: 0,
         }
+    }
+    #[test]
+    fn one_that_goes_out_once_is_switched_off_after_that() {
+        let _clock = time::pin(|_| time::ISTANBUL);
+        let mut one = Timed {
+            days: 0,
+            once: true,
+            ..order("10:50")
+        };
+        one.begin(NOW);
+        let mut all = parse(encode(&[one.clone()]).as_bytes());
+        assert_eq!(all, [one.clone()]);
+        assert!(change(&mut all, &Edit::Take(NOW, HERE)).is_empty() && all[0].on);
+        assert_eq!(change(&mut all, &Edit::Take(NOW + 900, HERE)).len(), 1);
+        assert!(!all[0].on);
+        // It never comes back by itself, not even on the same day of the next week.
+        for day in [1, 7] {
+            let later = NOW + 900 + day * time::DAY;
+            assert!(change(&mut all, &Edit::Take(later, HERE)).is_empty());
+        }
+        // The program was closed on that day.
+        let mut all = vec![one];
+        assert!(change(&mut all, &Edit::Take(NOW + time::DAY, HERE)).is_empty());
+        assert!(!all[0].on);
     }
     #[test]
     fn an_order_goes_out_once_a_day_and_not_much_too_late() {

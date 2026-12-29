@@ -360,7 +360,8 @@ fn questions_come_back_under_their_ids_in_the_words_of_codex() {
             ("scope", true, false, false, 2),
             // Without choices there is nothing but own words.
             ("key", true, true, false, 0),
-            ("db", false, false, false, 1),
+            // Own words are always possible beside the choices.
+            ("db", true, false, false, 1),
         ]
     );
     assert_eq!(ask.questions[0].options[1].label, "Geniş kapsam");
@@ -377,7 +378,7 @@ fn questions_come_back_under_their_ids_in_the_words_of_codex() {
         Answer::Deny,
         Answer::Allow,
         Answer::Session,
-        rows(&[&[], &[], &["Postgres"]]),
+        rows(&[&[], &[], &["SQLite", "Postgres"]]),
         rows(&[&["Geniş kapsam"]]),
     ] {
         assert_eq!(answers(no), (r#""result":{"answers":{}}"#.into(), None));

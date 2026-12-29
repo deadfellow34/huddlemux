@@ -226,7 +226,7 @@ impl App {
         let now = time::now();
         let list = git_rows(lines.len(), repo.offset, self.height, |i| match &lines[i] {
             Line::Head(words) => head(words.clone(), c),
-            Line::Commit(entry) => commit(repo, entry, now, c),
+            Line::Commit(entry) => commit(repo, entry, now, false, c),
             Line::File(path) => match repo.change(path) {
                 Some(change) => self.change_row(repo, change, true, c),
                 None => space().height(ROW).into(),

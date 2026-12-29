@@ -4,6 +4,7 @@ use crate::lang::{Said, say, text};
 use crate::{
     app::Msg,
     layer::focusable,
+    scroll::Scroll,
     theme::{Ink, RADIUS, colors, raised, surface, weight},
     view::{El, glyph, line, small},
 };
@@ -16,7 +17,7 @@ use iced::{
     font::Weight,
     overlay::menu,
     widget::{
-        Column, Row, Scrollable, TextInput, button, column, container, pick_list, row,
+        Column, Row, TextInput, button, column, container, pick_list, row,
         scrollable::{self, Direction, Scrollbar},
         stack, text_editor, text_input, toggler, tooltip,
     },
@@ -183,30 +184,34 @@ fn menu_style(theme: &Theme) -> menu::Style {
 }
 
 fn thin() -> Scrollbar {
-    let width = if BOLD_SCROLLBARS.get() { 10. } else { SCROLLER };
     Scrollbar::new()
         .width(SCROLL_LANE)
-        .scroller_width(width)
+        .scroller_width(scroller())
         .margin(0)
 }
+fn scroller() -> f32 {
+    if BOLD_SCROLLBARS.get() { 10. } else { SCROLLER }
+}
+fn scrolling<'a>(content: impl Into<El<'a>>, direction: Direction) -> Scroll<'a> {
+    Scroll::new(content, direction, [SCROLL_LANE, scroller()], scroll_style)
+}
 /// A vertical list with a thin scroller over its right edge.
-pub fn scroll<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
-    Scrollable::with_direction(content, Direction::Vertical(thin())).style(scroll_style)
+pub fn scroll<'a>(content: impl Into<El<'a>>) -> Scroll<'a> {
+    scrolling(content, Direction::Vertical(thin()))
 }
 /// The same scroller in a lane of its own beside the content.
-pub fn scroll_beside<'a>(content: impl Into<El<'a>>, gap: f32) -> Scrollable<'a, Msg> {
-    Scrollable::with_direction(content, Direction::Vertical(thin().spacing(gap)))
-        .style(scroll_style)
+pub fn scroll_beside<'a>(content: impl Into<El<'a>>, gap: f32) -> Scroll<'a> {
+    scrolling(content, Direction::Vertical(thin().spacing(gap)))
 }
-pub fn scroll_sideways<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
-    Scrollable::with_direction(content, Direction::Horizontal(thin())).style(scroll_style)
+pub fn scroll_sideways<'a>(content: impl Into<El<'a>>) -> Scroll<'a> {
+    scrolling(content, Direction::Horizontal(thin()))
 }
-pub fn scroll_both<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
+pub fn scroll_both<'a>(content: impl Into<El<'a>>) -> Scroll<'a> {
     let both = Direction::Both {
         vertical: thin(),
         horizontal: thin(),
     };
-    Scrollable::with_direction(content, both).style(scroll_style)
+    scrolling(content, both)
 }
 /// A button that lies over the page.
 pub fn floating(radius: f32, c: Ink) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -228,7 +233,7 @@ pub fn floating(radius: f32, c: Ink) -> impl Fn(&Theme, button::Status) -> butto
 /// An overflowing list fades at the bottom and offers a page-down button in
 /// its own row when space permits. Content starts `left` from the edge of `name`.
 pub fn more_below<'a>(
-    list: Scrollable<'a, Msg>,
+    list: Scroll<'a>,
     name: &'static str,
     left: f32,
     tone: Color,
@@ -434,18 +439,37 @@ fn wide_press<'a>(
     }
 }
 
-/// One choice out of a few, all in view.
+/// One choice out of a few, all in view. Where they do not fit side by side, they take a second
+/// line.
 pub fn segmented<'a>(options: impl IntoIterator<Item = (&'a str, bool, Msg)>, c: Ink) -> El<'a> {
-    let bar = Row::with_children(options.into_iter().map(segment)).spacing(2);
-    container(bar)
+    segments(options.into_iter().map(segment), c)
+}
+/// The same for the head of a card.
+pub fn segmented_small<'a>(
+    options: impl IntoIterator<Item = (&'a str, bool, Msg)>,
+    c: Ink,
+) -> El<'a> {
+    let small = |option| sized_segment(option, 12., [2, 8]);
+    segments(options.into_iter().map(small), c)
+}
+fn segments<'a>(options: impl Iterator<Item = El<'a>>, c: Ink) -> El<'a> {
+    let bar = Row::with_children(options).spacing(2);
+    container(bar.wrap())
         .padding(2)
         .style(move |_| surface(c.sunken, c.edge, RADIUS))
         .into()
 }
 
-fn segment<'a>((title, chosen, msg): (&'a str, bool, Msg)) -> El<'a> {
-    let face = button(text(title).size(13).wrapping(text::Wrapping::None))
-        .padding([5, 11])
+fn segment<'a>(option: (&'a str, bool, Msg)) -> El<'a> {
+    sized_segment(option, 13., [5, 11])
+}
+fn sized_segment<'a>(
+    (title, chosen, msg): (&'a str, bool, Msg),
+    size: f32,
+    pad: [u16; 2],
+) -> El<'a> {
+    let face = button(text(title).size(size).wrapping(text::Wrapping::None))
+        .padding(pad)
         .style(move |theme, status| {
             let c = colors(theme);
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -486,6 +510,33 @@ pub fn pills<'a>(options: impl IntoIterator<Item = (&'a str, bool, Msg)>, c: Ink
         .width(Fill)
         .style(move |_| surface(c.sunken, c.edge, RADIUS))
         .into()
+}
+
+/// One of several that can be on together, such as the days of a week. Whether it is on is
+/// seen at once, and not only by the colour of its words.
+pub fn chip<'a>(title: impl Into<String>, on: bool, msg: Msg, c: Ink) -> El<'a> {
+    let words = text(title.into()).size(12.5).font(weight(match on {
+        true => Weight::Semibold,
+        false => Weight::Medium,
+    }));
+    let face = button(words.wrapping(text::Wrapping::None))
+        .padding([4, 10])
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let (fill, ink, edge) = match (on, hot) {
+                (true, _) => (c.mint.scale_alpha(0.2), c.mint, c.mint.scale_alpha(0.75)),
+                (false, true) => (c.active, c.fg, c.strong),
+                (false, false) => (Color::TRANSPARENT, c.muted, c.strong.scale_alpha(0.6)),
+            };
+            button::Style {
+                background: Some(fill.into()),
+                text_color: ink,
+                border: Border::default().rounded(13).width(1).color(edge),
+                ..Default::default()
+            }
+        })
+        .on_press(msg.clone());
+    focusable(face.into(), msg)
 }
 
 /// One setting: its name and what it does on the left, the control on the right.

@@ -57,6 +57,17 @@ fn own() -> Result<PathBuf, String> {
     let home = tests::HOME.with(|home| home.borrow().clone());
     home.ok_or_else(|| "Bu testte liste yok.".into())
 }
+/// Whether the list says who is pinned. One that is damaged says nobody, and that is no reason
+/// to take a chat for one that nobody needs.
+pub(crate) fn readable() -> bool {
+    let Ok(home) = own() else {
+        return cfg!(test);
+    };
+    match fs::read(home.join(FILE)) {
+        Ok(data) => json::parse(&data).is_some_and(|v| v["chats"].exists()),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
 fn key(connection: Connection, session: &str) -> String {
     format!("{connection}:{session}")
 }

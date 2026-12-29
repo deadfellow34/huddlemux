@@ -130,8 +130,8 @@ impl App {
             );
             note(words, c.muted)
         });
-        let folder = self.git_folder();
-        let agent = folder.is_some_and(|dir| self.at_work(&dir)).then(|| {
+        let place = self.git_place();
+        let agent = place.is_some_and(|dir| self.busy_at(&dir)).then(|| {
             let words = "Bir yanıt sürüyor, dosyalar hâlâ değişebilir.";
             note(words.into(), c.gold)
         });
@@ -241,7 +241,7 @@ impl App {
     /// The menu over the arrow. It holds choices only: the button does the
     /// work, and says so.
     pub(crate) fn commit_menu(&self, c: Ink) -> El<'_> {
-        let repo = self.repo();
+        let repo = self.shown_repo();
         let Some((repo, status)) = repo.and_then(|r| Some((r, r.status.as_deref()?))) else {
             return space().into();
         };
@@ -278,7 +278,7 @@ impl App {
         // Its right edge is that of the arrow.
         let (left, page) = (self.left_width(), self.width - self.left_width());
         let list_width = match self.git_wide() {
-            true => super::view::list_width(page),
+            true => self.git_list_width(),
             false => page,
         };
         let end = left + list_width - AROUND - EDGE;

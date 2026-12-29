@@ -1,6 +1,6 @@
-//! On which computer the open chat works. It stands over the list of the sidebar,
-//! in the bar over the chat and on the task bar, with the address first: whoever
-//! works on two computers at once must not have to look for it.
+//! On which computer the open chat works. It stands over the list of the sidebar, in the
+//! title bar and on the task bar, everywhere by the name that the user gave it. Its address
+//! is in the hints and in the form.
 use super::{Access, Profile, Ui, message, page};
 use crate::{
     app::App,
@@ -26,6 +26,13 @@ const GAP: f32 = 4.;
 const BELOW: f32 = 8.;
 
 impl Profile {
+    /// The name and the address for a hint. A computer without a name of its own has only one.
+    pub(crate) fn hint(&self) -> String {
+        match self.name.eq_ignore_ascii_case(&self.host) {
+            true => self.address(),
+            false => format!("{}\n{}", self.name, self.address()),
+        }
+    }
     /// Its address without the account. The usual port goes without saying.
     pub(crate) fn place(&self) -> String {
         match self.port.as_str() {
@@ -52,16 +59,11 @@ impl App {
     pub(crate) fn place_card(&self, c: Ink) -> Option<El<'_>> {
         let link = self.ssh_link()?;
         let there = &link.profile;
-        let same = |host: &str| there.name.eq_ignore_ascii_case(host);
         let (words, tone) = match link.pipe.closed() {
-            true => ("Bağlantı kesildi".to_owned(), c.red),
-            // Its name in the list says more, unless it is the address again.
-            false if !same(&there.host) && !same(&there.guess()) => {
-                (format!("Uzak sunucu · {}", there.name), c.muted)
-            }
-            false => ("Uzak sunucu".to_owned(), c.muted),
+            true => ("Bağlantı kesildi", c.red),
+            false => ("Uzak bilgisayar", c.muted),
         };
-        let name = raw(there.place())
+        let name = raw(there.name.as_str())
             .width(Fill)
             .size(14.)
             .font(weight(Weight::Semibold))
@@ -79,7 +81,7 @@ impl App {
         .padding([0, 10])
         .clip(true)
         .style(move |_| surface(c.copper.scale_alpha(0.1), c.copper.scale_alpha(0.4), RADIUS));
-        let hint = format!("{}\n{}", there.name, there.address());
+        let hint = there.hint();
         // A window of its own shows nothing of this computer.
         let back = (!self.is_far()).then(|| {
             let back = entry("back", "Bu bilgisayara dön", message(Ui::Local), false, c);

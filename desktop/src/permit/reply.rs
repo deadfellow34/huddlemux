@@ -1,6 +1,10 @@
-//! What the user picks and writes on the card of a request before it is sent. An
-//! answer in own words is written in the message box below the card.
-use super::{Want, question::SECRET};
+//! What the user picks and writes on the card of a request before it is sent.
+use super::{
+    Want,
+    own::{self, OWN},
+    question::SECRET,
+    standing::{OPEN, front},
+};
 use crate::{
     app::{App, Msg, Tab, focus},
     composer::spoken,
@@ -12,7 +16,7 @@ use iced::{
     Task,
     widget::{
         operation,
-        text_editor::{Action, Content, Motion},
+        text_editor::{self, Content},
     },
 };
 use std::time::{Duration, Instant};
@@ -34,8 +38,16 @@ pub enum Act {
     Note(Option<String>),
     /// Takes a choice, or gives it back.
     Pick(usize),
-    /// The answer in own words counts.
+    /// The answer in own words counts, and its field takes the keyboard.
     Own,
+    /// Something was done in that field.
+    Write(text_editor::Action),
+    /// What stands in the message box is the answer.
+    Box,
+    /// The next choice, or the one before it.
+    Step(bool),
+    /// The choice on which the arrows stand, of a question that takes several.
+    Mark,
     /// An answer that must not be readable on the screen.
     Secret(String),
     /// Shows another question.
@@ -54,24 +66,34 @@ pub struct Reply {
     /// The question in view.
     pub(super) at: usize,
     pub(super) rows: Vec<Row>,
-    /// The message box holds the answer to the question in view. Otherwise there
-    /// is a message in it that was begun before.
+    /// What is written in the message box now is for the question in view. Otherwise
+    /// there is a message in it that was begun before.
     pub(super) typed: bool,
     pub(super) note: Option<String>,
-    /// The question in view has a field of its own that waits for the keyboard.
-    seat: bool,
+    /// The field for the own answer to each question.
+    pub(super) fields: Vec<Content>,
+    /// The question in view has a field that waits for the keyboard.
+    pub(super) seat: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Row {
     /// Numbers of the choices, in their order.
     pub picked: Vec<usize>,
     pub own: String,
+    /// The own answer was chosen, maybe before anything is written there.
+    pub mine: bool,
+    /// The row on which the arrows stand when several can be picked.
+    pub mark: Option<usize>,
 }
 impl Row {
     /// Whether the own words are part of the answer. Of a question with one
     /// answer the last thing the user did counts.
     pub fn owns(&self, q: &Question) -> bool {
-        q.free && !self.own.trim().is_empty() && (q.many || self.picked.is_empty())
+        !self.own.trim().is_empty() && (q.many || self.picked.is_empty())
+    }
+    /// The same for its sign on the card.
+    pub fn chosen(&self, q: &Question) -> bool {
+        self.owns(q) || self.mine && (q.many || self.picked.is_empty())
     }
     /// The answer as the core takes it: labels, and at most one own text.
     pub fn words(&self, q: &Question) -> Vec<String> {
@@ -104,9 +126,23 @@ impl Reply {
         let empty = |row: &Row| row.picked.is_empty() && row.own.trim().is_empty();
         !self.rows.iter().all(empty)
     }
-    fn answers(&self, ask: &Ask) -> Answer {
+    fn answers(&self, ask: &Ask) -> Vec<Vec<String>> {
         let rows = ask.questions.iter().zip(&self.rows);
-        Answer::Choices(rows.map(|(q, row)| row.words(q)).collect())
+        rows.map(|(q, row)| row.words(q)).collect()
+    }
+    /// It is about questions that nobody in the program waits for.
+    pub(super) fn is_open(&self) -> bool {
+        self.of.is_some_and(|(_, key)| key == OPEN)
+    }
+    /// What was written and never sent. A secret is kept nowhere.
+    fn unsent(&self) -> String {
+        let words = self.rows.iter().zip(&self.fields);
+        let words = words.map(|(row, field)| match field.is_empty() {
+            true => "",
+            false => row.own.trim(),
+        });
+        let words = words.filter(|words| !words.is_empty());
+        words.collect::<Vec<_>>().join("\n\n")
     }
     /// The card as if it had been in view for a while.
     #[cfg(any(test, feature = "visual-test"))]
@@ -115,11 +151,11 @@ impl Reply {
     }
 }
 
-/// The question can be answered in the message box.
+/// The answer can be read while it is written.
 fn open(q: &Question) -> bool {
-    q.free && !q.secret
+    !q.secret
 }
-/// The answer is typed on the card.
+/// It is typed into a field that shows nothing of it.
 fn secret(q: &Question) -> bool {
     q.free && q.secret
 }
@@ -127,31 +163,43 @@ impl Tab {
     /// What the assistant of this chat waits for. A card about something the user
     /// asked for himself is in front of him anyway.
     pub(crate) fn wants(&self) -> Option<Want> {
-        self.pending.first().map(|r| Want::of(&r.ask))
+        self.front().map(|r| Want::of(&r.ask))
     }
-    /// The message box holds an answer to the assistant, not a message.
+    /// What is written in the message box is an answer to the assistant, not a message.
     pub(crate) fn answering(&self) -> bool {
         self.reply.typed && self.question().is_some_and(|(_, q)| open(q))
     }
     /// The question in view.
     pub(super) fn question(&self) -> Option<(Key, &Question)> {
-        let r = self.pending.first()?;
+        let r = self.front()?;
         let q = r.ask.questions.get(self.reply.at)?;
         Some(((self.id, r.turn, r.key), q))
     }
     /// Keeps the card in step with the request in front and with the message box.
-    /// `shown`: nothing covers it. `command`: the box holds a command.
-    pub(crate) fn follow_card(&mut self, shown: bool, command: bool) {
-        let first = self.pending.first();
+    /// `shown`: nothing covers it.
+    pub(crate) fn follow_card(&mut self, shown: bool) {
+        let free = self.approval.is_none() && !self.loading && !self.cancelled;
+        let first = front(&self.pending, &self.standing, self.turn, free);
         let of = first.map(|r| (r.turn, r.key));
-        let empty = self.draft.is_empty();
+        let mut empty = self.draft.is_empty();
         if self.reply.of != of {
             let count = first.map_or(0, |r| r.ask.questions.len());
-            self.reply = Reply {
-                of,
-                rows: vec![Row::default(); count],
-                typed: empty,
-                ..Default::default()
+            let old = std::mem::replace(
+                &mut self.reply,
+                Reply {
+                    of,
+                    rows: vec![Row::default(); count],
+                    fields: vec![Content::new(); count],
+                    typed: empty,
+                    ..Default::default()
+                },
+            );
+            // The question was taken back, or its turn is over. Nothing written gets lost, and
+            // it is no answer to the next question either.
+            let words = old.unsent();
+            if !words.is_empty() {
+                self.draft = own::written(&crate::follow::before(&words, &self.draft.text()));
+                (empty, self.reply.typed) = (false, false)
             }
         }
         let reply = &mut self.reply;
@@ -159,45 +207,24 @@ impl Tab {
             reply.seen = None;
             return;
         }
+        reply.typed |= empty;
         let q = first.and_then(|r| r.ask.questions.get(reply.at));
-        // It came into view, or a menu over it has closed.
-        reply.seat |= reply.seen.is_none() && q.is_some_and(secret);
+        // It came into view, or a menu over it has closed. Without choices only its field
+        // is of use, but it does not take the keyboard from a message that is being written.
+        let field = q.is_some_and(|q| secret(q) || empty && q.options.is_empty());
+        reply.seat |= reply.seen.is_none() && field;
         reply.seen.get_or_insert_with(Instant::now);
-        let Some(q) = q.filter(|q| open(q)) else {
-            return;
-        };
-        let row = &mut reply.rows[reply.at];
-        reply.typed |= empty && row.own.is_empty();
-        if reply.typed && !command {
-            let text = self.draft.text().trim_end().to_owned();
-            // A single "/" is on its way to become a command.
-            if row.own != text && text != "/" {
-                if !q.many && !text.is_empty() {
-                    row.picked.clear()
-                }
-                row.own = text
-            }
-        }
     }
-    /// Shows another question. The message box goes along with it.
+    /// Shows another question.
     fn turn_to(&mut self, next: usize) {
-        let Some(r) = self.pending.first() else {
+        let Some(q) = self.front().and_then(|r| r.ask.questions.get(next)) else {
             return;
         };
-        let asked = &r.ask.questions;
-        let (Some(q), true) = (asked.get(next), next != self.reply.at) else {
-            return;
-        };
-        if self.reply.typed && asked.get(self.reply.at).is_some_and(open) {
-            self.draft = Content::new()
-        }
-        self.reply.at = next;
-        self.reply.seat = secret(q);
-        self.reply.typed = self.draft.is_empty();
-        if self.reply.typed && open(q) {
-            let mut draft = Content::with_text(&self.reply.rows[next].own);
-            draft.perform(Action::Move(Motion::DocumentEnd));
-            self.draft = draft
+        let seat = secret(q) || q.options.is_empty();
+        if next != self.reply.at {
+            (self.reply.at, self.reply.seat) = (next, seat);
+            // What stands in the box was written for something else.
+            self.reply.typed = self.draft.is_empty()
         }
     }
 }
@@ -221,7 +248,10 @@ impl App {
         if seat && self.hidden_answer().is_some() {
             return crate::layer::take(SECRET);
         }
-        Task::none()
+        match seat && self.asked().is_some_and(|(_, q)| open(q)) {
+            true => crate::layer::take(OWN),
+            false => Task::none(),
+        }
     }
     /// Letters typed while nothing has the keyboard belong to it as well.
     pub(crate) fn add_secret(&mut self, typed: &str) -> Option<Task<Msg>> {
@@ -233,8 +263,16 @@ impl App {
     }
     /// The question whose answer stands in the message box.
     pub(crate) fn boxed(&self) -> Option<(Key, &Question)> {
-        let typed = self.current().reply.typed;
+        let t = self.current();
+        let typed = t.reply.typed && !t.draft.is_empty();
         self.asked().filter(|(_, q)| typed && open(q))
+    }
+    /// Sending from an empty box means what was chosen on the card.
+    pub(crate) fn answer_card(&mut self) -> Task<Msg> {
+        match self.asked().map(|(key, _)| key).filter(|_| self.settled()) {
+            Some(key) => self.permit_act(key, Act::Go),
+            None => Task::none(),
+        }
     }
     /// Whether the question in view has an answer, so that Enter may go on.
     pub(crate) fn settled(&self) -> bool {
@@ -243,17 +281,24 @@ impl App {
         let words = t.question().zip(row).map(|((_, q), row)| row.words(q));
         words.is_some_and(|words| !words.is_empty())
     }
-    /// The choice that a digit stands for while the message box is empty.
+    /// The choice that a digit stands for while the message box is empty. The one after
+    /// the last choice stands for the own answer.
     pub(crate) fn digit(&self, typed: &str) -> Option<Msg> {
         let (key, q) = self.asked()?;
         let n: usize = typed.parse().ok()?;
-        let fits = (1..=q.options.len().min(9)).contains(&n) && self.current().draft.is_empty();
-        fits.then_some(Msg::Permit(key, Act::Pick(n - 1)))
+        let count = q.options.len();
+        let act = match n {
+            _ if !self.current().draft.is_empty() || count == 0 => return None,
+            n if (1..=count.min(9)).contains(&n) => Act::Pick(n - 1),
+            n if n == count + 1 && n <= 9 && open(q) => Act::Own,
+            _ => return None,
+        };
+        Some(Msg::Permit(key, act))
     }
     /// What Escape does to the card in front. None without one.
     pub(crate) fn leave_card(&mut self) -> Option<Task<Msg>> {
         let t = self.current();
-        let r = t.pending.first()?;
+        let r = t.front()?;
         let key = (t.id, r.turn, r.key);
         Some(if t.reply.note.is_some() {
             Task::batch([self.permit_act(key, Act::Note(None)), focus()])
@@ -269,10 +314,11 @@ impl App {
         let Some(t) = self.tabs.iter_mut().find(mine) else {
             return Task::none();
         };
-        let Some(r) = t.pending.first() else {
+        let Some(r) = t.front() else {
             return Task::none();
         };
-        let q = r.ask.questions.get(t.reply.at);
+        let last = t.reply.last(&r.ask);
+        let q = r.ask.questions.get(t.reply.at).cloned();
         match act {
             Act::Give(answer) if t.reply.ready() => return self.respond(id, turn, number, answer),
             Act::Give(_) => {}
@@ -283,44 +329,10 @@ impl App {
                     return operation::focus(NOTE);
                 }
             }
-            Act::Pick(i) => {
-                let Some(q) = q.filter(|q| i < q.options.len()) else {
-                    return Task::none();
-                };
-                let (many, secret) = (q.many, q.secret);
-                let row = &mut t.reply.rows[t.reply.at];
-                let had = row.picked.iter().position(|&p| p == i);
-                match had {
-                    Some(at) => drop(row.picked.remove(at)),
-                    None if many => {
-                        row.picked.push(i);
-                        row.picked.sort_unstable()
-                    }
-                    None => row.picked = vec![i],
-                }
-                if !secret {
-                    return focus();
-                }
-            }
-            Act::Own => {
-                let single = q.is_some_and(|q| !q.many);
-                let row = &mut t.reply.rows[t.reply.at];
-                if single {
-                    row.picked.clear()
-                }
-                // From here on the message in the box is the answer.
-                if t.draft.is_empty() {
-                    t.draft = Content::with_text(&row.own);
-                    t.draft.perform(Action::Move(Motion::DocumentEnd))
-                }
-                t.reply.typed = true;
-                return focus();
-            }
             Act::Secret(text) if text.len() <= Ask::WORDS => {
-                let single = q.is_some_and(|q| !q.many);
                 let row = &mut t.reply.rows[t.reply.at];
                 row.own = text;
-                if single {
+                if q.is_some_and(|q| !q.many) {
                     row.picked.clear()
                 }
             }
@@ -329,11 +341,14 @@ impl App {
                 t.turn_to(next);
                 return focus();
             }
-            Act::Go if !t.reply.last(&r.ask) => {
+            Act::Go if !last => {
                 let next = t.reply.at + 1;
                 return self.permit_act(key, Act::Turn(next));
             }
             Act::Go => return self.send_answers(key),
+            Act::Pick(_) | Act::Own | Act::Write(_) | Act::Box | Act::Step(_) | Act::Mark => {
+                return q.map_or_else(Task::none, |q| self.choose(key, &q, act));
+            }
         }
         Task::none()
     }
@@ -342,7 +357,7 @@ impl App {
         let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
             return Task::none();
         };
-        let Some(r) = t.pending.first() else {
+        let Some(r) = t.front() else {
             return Task::none();
         };
         if !t.reply.ready() || t.reply.answered(&r.ask) == 0 {
@@ -353,20 +368,48 @@ impl App {
                 "Kendi yanıtın 4 KiB sınırını aşıyor. Kısaltıp yeniden dene.",
             ));
         }
+        let rows = t.reply.answers(&r.ask);
+        let mut all = r.ask.questions.iter().zip(&t.reply.rows);
+        if all.any(|(q, row)| !q.free && row.owns(q)) {
+            let words = r.ask.told(&rows, true);
+            return self.answer_beside(key, words);
+        }
         // What does not fit would arrive as a no, and nobody would know.
-        let Answer::Choices(rows) = r.ask.settle(t.reply.answers(&r.ask)) else {
+        let Answer::Choices(rows) = r.ask.settle(Answer::Choices(rows)) else {
             return self.toast(Toast::error("Bu yanıt gönderilemiyor. Yeniden seç."));
         };
-        let used = t.reply.typed
-            && t.question().is_some_and(|(_, q)| open(q))
-            && t.question()
-                .is_some_and(|(_, q)| t.reply.rows[t.reply.at].owns(q));
         let task = self.respond(id, turn, number, Answer::Choices(rows));
-        let gone = |t: &&mut Tab| t.id == id && !t.pending.iter().any(|r| is(r, turn, number));
-        if used && let Some(t) = self.tabs.iter_mut().find(gone) {
-            t.draft = Content::new()
-        }
+        self.card_leaves(key);
         Task::batch([task, focus()])
+    }
+    /// The form takes nothing but its own choices, so it is closed and the words go out as
+    /// a message.
+    fn answer_beside(&mut self, key: Key, words: String) -> Task<Msg> {
+        let (id, turn, number) = key;
+        if self.current().id != id {
+            return Task::none();
+        }
+        let task = self.respond(id, turn, number, Answer::Deny);
+        if !self.card_leaves(key) {
+            return task;
+        }
+        let (sent, said) = self.say(words.clone());
+        if !sent {
+            self.tab().keep_said(&words)
+        }
+        Task::batch([task, said, focus()])
+    }
+    /// What was answered is not left in the box when the card goes. False: it is still there.
+    fn card_leaves(&mut self, (id, turn, number): Key) -> bool {
+        let there = |t: &Tab| t.front().is_some_and(|r| is(r, turn, number));
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let gone = !there(t);
+        if gone {
+            t.reply = Reply::default()
+        }
+        gone
     }
 }
 fn is(r: &Request, turn: u64, number: u64) -> bool {

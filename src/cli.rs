@@ -38,6 +38,7 @@ fn render_history(items: &[(bool, String)], chat: &Chat) -> Result<(), String> {
 const HELP: &str = r#"
   /model [ad]             Model seç · Ctrl+P
   /effort [seviye]        Akıl yürütme seviyesi · Ctrl+G
+  /context [boyut]        Bağlam boyutu · 800k, 1m, en büyük, otomatik · kaydet: yeni sohbetlerde de
   /options                Düşünme ve işlem özeti seçenekleri
   /thinking [seviye]      İşlem görünümü · off, on, low, medium, high, full
   /activity               Son yanıtın işlem özeti
@@ -46,6 +47,7 @@ const HELP: &str = r#"
   /codex                  Codex ile yeni sohbet
   /acp agy|opencode|copilot    Yerel ACP sohbeti
   /remember NOT           Bütün asistanlar her yeni sohbette bilsin
+  /chrome                 Claude’un tarayıcını kullanmasını aç veya kapat
   /hud                    Kullanım çubuklarını aç veya kapat
   /sub codex              Yeni ChatGPT abonelik sohbeti
   /sub claude             Yeni Claude abonelik sohbeti
@@ -69,7 +71,7 @@ const HELP: &str = r#"
   /ask codex|claude @output:N:ilk-son SORU   Görevden alıntı
   /agent codex|claude [--api] GÖREV    Bağımsız ajan başlat
   /subagents              Alt ajanları izle · Ctrl+B   İşlem ayrıntısı · Ctrl+T
-  /shells [stop N]        Asistanın arkada çalıştırdığı komutlar · Panelde Ctrl+X durdurur
+  /shells [N | stop N]    Asistanın arkada çalıştırdığı komutlar · Panelde Ctrl+X durdurur
   /agents                 Canlı görevler · Enter büyüt · x durdur
   /run [--writes DOSYA] PROGRAM [ARG...]   Onayla ve arka planda çalıştır
   /run !SATIR                              Aynısı kabukta: boru ve değişkenler çalışır
@@ -132,6 +134,7 @@ fn local_command(
             next.effort = chat.effort.clone();
             next.connection = chat.connection;
             next.native = chat.native.clone();
+            next.account = chat.account;
             return Ok(Some(next));
         }
         "/new" | "/sub" | "/api" | "/acp" | "/claude" | "/codex" => {
@@ -148,6 +151,9 @@ fn local_command(
             }
             next.connection = huddlemux_core::connection::Connection::slash(command, name)?;
             next.cwd = chat.cwd.clone();
+            if next.connection == chat.connection {
+                next.account = chat.account
+            }
             return Ok(Some(next));
         }
         "/usage" if line == "/usage --quota" => {
@@ -314,6 +320,17 @@ fn change(line: &str, chat: &mut Chat, cat: &Catalog, hud: &mut Hud) -> Result<b
 }
 
 /// The prompt does not show the queue, and nothing goes out of it by itself.
+/// `/chrome`: gives Claude Code the browser of the user, or takes it away again.
+fn turn_chrome(chat: &Chat) -> String {
+    if chat.connection != huddlemux_core::connection::Connection::Claude {
+        return persona::CHROME_WHERE.into();
+    }
+    match persona::change(persona::Persona::turn_chrome) {
+        Ok(kept) if kept.chrome == Some(true) => persona::CHROME_ON.into(),
+        Ok(_) => persona::CHROME_OFF.into(),
+        Err(why) => why,
+    }
+}
 fn tell_waiting(queue: &huddlemux_core::queue::Queue, changed: bool, hud: &mut Hud) {
     let waiting = queue.rows().len();
     if queue.paused && waiting > 0 && hud.notice.is_empty() {
@@ -355,8 +372,10 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
     let mut editor = crate::editor::Editor::start(&chat, data, &mut hud);
     let mut work = crate::work::Work::default();
     let mut queue = huddlemux_core::queue::Queue::default();
+    let mut answer: Option<String> = None;
     let mut history = crate::portable::History::default();
     let mut turn = 0u64;
+    let mut size = crate::context_view::Held::default();
     let mut new = true;
     if rich {
         transcript::open()
@@ -416,11 +435,20 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 hud.notice = "Konuşma açıldı  ·  Ctrl+O ile tam ekran oku".into();
             }
         }
-        new = false;
-        let queued = queue.next_after(true);
-        let Some(line) = (if let Some(item) = queued {
-            editor.remember(&item.text);
-            Some(item.text)
+        if std::mem::take(&mut new) {
+            size.opened(&chat)
+        }
+        size.follow(&mut chat, &cat, &mut hud);
+        // An answer to the assistant goes before anything that waits.
+        let queued = match answer.take() {
+            // No answer is a command.
+            Some(words) if words.starts_with('/') => Some(format!("/{words}")),
+            Some(words) => Some(words),
+            None => queue.next_after(true).map(|item| item.text),
+        };
+        let Some(line) = (if let Some(text) = queued {
+            editor.remember(&text);
+            Some(text)
         } else {
             drop(keys.take());
             drop(stay.take());
@@ -654,6 +682,19 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 };
                 continue;
             }
+            if verb == "/context" {
+                editor.welcome = false;
+                match size.command(line, &mut chat, &cat, &mut hud) {
+                    Ok(rows) => rows.iter().try_for_each(|row| crate::output(row))?,
+                    Err(e) if tty => transcript::warning(&e),
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            if verb == "/chrome" {
+                hud.notice = turn_chrome(&chat);
+                continue;
+            }
             if verb == "/hud" {
                 hud.visible = !hud.visible;
                 hud.notice = if hud.visible {
@@ -775,6 +816,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                     monitor = None;
                     chat = next;
                     chat.thinking = level;
+                    size = Default::default();
                     new = true;
                     let visible = hud.visible;
                     huddlemux_core::archive::ledger::catch_up(&mut chat);
@@ -836,6 +878,9 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 reply.monitor = Some(m);
             }
         }
+        if !own {
+            size.begins(&mut chat, &cat, &reply.hud.model)
+        }
         let result = if own {
             engine.listen(&mut chat, &mut reply)
         } else {
@@ -857,11 +902,16 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 history.add(false, &reply.excerpt)
             }
         }
+        let goes_on = result.is_ok() && !reply.cancelled;
+        if goes_on {
+            reply.answer_open(false)
+        }
         let cancelled = reply.cancelled;
         let mut draft = reply.finish();
+        answer = draft.answered(goes_on);
         keys = still();
         if !chat.connection.api() && chat.native.is_none() {
-            huddlemux_core::allowance::kept::keep(chat.connection.provider(), &hud.limits)
+            huddlemux_core::allowance::kept::keep(hud.owner(), &hud.limits)
         }
         let changed = draft.end_queue();
         queue = std::mem::take(&mut draft.queue);

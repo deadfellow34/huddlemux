@@ -158,10 +158,17 @@ impl App {
         let w = self.pane_width();
         let gutter = ((w - 600.) * 0.35).clamp(18., 56.);
         match self.prefs.chat_width {
-            0 => (w - 2. * gutter).clamp(1., 640.),
-            2 => (w - 2. * gutter).clamp(1., 1020.),
             3 => (w - 36.).max(1.),
-            _ => (w - 2. * gutter).clamp(1., 736.),
+            _ => (w - 2. * gutter).clamp(1., self.prose_width()),
+        }
+    }
+    /// The most that a line of words may take, by the setting for the chat.
+    pub(crate) fn prose_width(&self) -> f32 {
+        match self.prefs.chat_width {
+            0 => 640.,
+            2 => 1020.,
+            3 => f32::INFINITY,
+            _ => 736.,
         }
     }
     pub fn scrim(&self, action: Msg, dim: bool) -> El<'_> {
@@ -210,11 +217,12 @@ impl App {
             Some(Popup::Change) => {
                 return stack![self.scrim(Msg::Escape, false), self.change_menu(c)].into();
             }
+            Some(Popup::Bell) => return self.bell_menu(c),
             Some(Popup::SshRuns(id)) => {
                 return self.delivery_panel(id, c);
             }
-            Some(control @ (Popup::SshSync(_) | Popup::SshAccess(_))) => {
-                let menu = self.ssh_control_menu(control, c);
+            Some(Popup::SshAccess(id)) => {
+                let menu = self.ssh_control_menu(id, c);
                 return stack![self.scrim(Msg::Escape, false), menu].into();
             }
             Some(Popup::Chat) => {
@@ -259,13 +267,18 @@ impl App {
                     .push(line(c))
                     .push(self.row_menu(self.this_chat(), true, c));
             }
+            Some(Popup::Tabs) => {
+                width = crate::panel::head::MENU_W;
+                left = Some(self.width - 8. - width);
+                items = self.tabs_menu(c)
+            }
             Some(Popup::Row(tab, row, y)) => {
-                left = Some(self.prefs.left - 54.);
+                left = Some(self.list_width() - 54.);
                 top = y as f32;
                 items = self.row_menu(crate::sidebar::act::Which { tab, row }, false, c);
             }
             Some(Popup::Far(y)) => {
-                left = Some(self.prefs.left - 54.);
+                left = Some(self.list_width() - 54.);
                 top = y as f32;
                 items = self.far_menu(c);
             }
@@ -273,18 +286,27 @@ impl App {
                 let menu = self.message_menu(i, self.popup_at, c);
                 return stack![self.scrim(Msg::Escape, false), menu].into();
             }
-            None => return stack![self.scrim(Msg::Escape, false), self.project_menu(c)].into(),
+            Some(Popup::Waiting(id)) => {
+                let menu = self.waiting_menu(id, self.popup_at, c);
+                return stack![self.scrim(Msg::Escape, false), menu].into();
+            }
+            None => {
+                let menu = self.places_menu(c).unwrap_or_else(|| self.project_menu(c));
+                return stack![self.scrim(Msg::Escape, false), menu].into();
+            }
         }
         let x = left.unwrap_or(self.width - self.right_width() - width - 18.);
         let list = crate::kit::scroll(items)
             .id(MENU_LIST)
             .height(iced::Length::Shrink);
         let items = container(list).max_height((self.height - top - 24.).max(ROW));
-        let panel = container(self.arrives(card(items, width, c), -6.)).padding(Padding {
-            top,
-            left: x,
-            ..Default::default()
-        });
+        let panel =
+            container(self.arrives(card(items, width, c), -10., crate::motion::Veil::card(c)))
+                .padding(Padding {
+                    top,
+                    left: x,
+                    ..Default::default()
+                });
         stack![self.scrim(Msg::Escape, false), panel].into()
     }
 }

@@ -2,7 +2,7 @@
 //! one. Which work is light is told by a few words of the message, nobody is asked for it.
 use super::{
     menu::Choice,
-    queue::{drawer, small_press},
+    queue::{drawer, small_main, small_press},
 };
 use crate::{
     app::{App, Msg, Tab, focus},
@@ -217,8 +217,8 @@ impl App {
             glyph("info", c.muted, 14.),
             crate::fit::fit(words).size(13.).color(c.fg).width(Fill),
             small("Yalnızca bu sohbet", c.muted),
-            small_press("Kullan", Act::Take(id).into(), c),
-            small_press("Kalsın", Act::Leave.into(), c)
+            small_main("Kullan", Act::Take(id).into()),
+            small_press("Kalsın", Act::Leave.into())
         ];
         Some(drawer(line.spacing(8).align_y(Center).padding([3, 6]), c))
     }

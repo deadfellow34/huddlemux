@@ -683,10 +683,8 @@ fn a_chat_whose_command_still_runs_stays_beside_the_new_one() {
     let t = a.tab();
     t.worker = Some(worker);
     t.left_running(vec![huddlemux_core::chores::Chore {
-        id: "s1".into(),
-        title: "npm run dev".into(),
-        since: std::time::Instant::now(),
         ends: true,
+        ..huddlemux_core::chores::Chore::new("s1", "npm run dev")
     }]);
     let _ = a.update(Msg::Switch(Connection::Claude));
     act(&mut a, Act::Go(false));

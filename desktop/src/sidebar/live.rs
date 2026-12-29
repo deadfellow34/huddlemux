@@ -4,6 +4,7 @@
 use crate::{
     app::{App, Msg, Page, Tab},
     notes,
+    stand::Crew,
 };
 use huddlemux_core::{index::Lively, time};
 use iced::Task;
@@ -12,9 +13,12 @@ use std::collections::HashMap;
 struct Log {
     last: i64,
     runs: bool,
+    /// Sub-agents that work, and since when.
+    agents: usize,
+    since: Option<i64>,
 }
 /// A chat by its tab, by its key, or by both.
-pub(super) type Who = (Option<u64>, Option<String>);
+pub(crate) type Who = (Option<u64>, Option<String>);
 
 pub(crate) struct Live {
     /// The chats that were written to lately, by their key.
@@ -23,8 +27,10 @@ pub(crate) struct Live {
     told: HashMap<String, i64>,
     /// What was answered before Ortak started is no news.
     since: i64,
-    /// Chats at work in the order they began.
-    order: Vec<Who>,
+    order: Ranks,
+    /// When nothing went on any more in a chat that this window worked on. The logs of what
+    /// was stopped end in the middle and look as if it still ran.
+    over: HashMap<String, i64>,
 }
 impl Default for Live {
     fn default() -> Self {
@@ -32,11 +38,14 @@ impl Default for Live {
             logs: HashMap::new(),
             told: HashMap::new(),
             since: time::now(),
-            order: Vec::new(),
+            order: Ranks::default(),
+            over: HashMap::new(),
         }
     }
 }
-fn same(a: &Who, b: &Who) -> bool {
+/// The last line of a log can be written a moment after its program was stopped.
+const SLACK: i64 = 5;
+pub(crate) fn same(a: &Who, b: &Who) -> bool {
     a.0.is_some() && a.0 == b.0 || a.1.is_some() && a.1 == b.1
 }
 impl Live {
@@ -50,8 +59,18 @@ impl Live {
                 self.told.insert(key.clone(), at);
                 fresh.push(key.clone())
             }
-            let (last, runs) = (log.last, log.end.runs);
-            self.logs.insert(key, Log { last, runs });
+            let over = self
+                .over
+                .get(&key)
+                .is_some_and(|at| log.last <= *at + SLACK);
+            let crew = if over { Default::default() } else { log.crew };
+            let log = Log {
+                last: log.last,
+                runs: log.end.runs && !over,
+                agents: crew.agents,
+                since: crew.since,
+            };
+            self.logs.insert(key, log);
         }
         fresh
     }
@@ -62,19 +81,47 @@ impl Live {
     pub(super) fn runs(&self, key: &str) -> bool {
         self.logs.get(key).is_some_and(|log| log.runs)
     }
-    pub(super) fn last(&self, key: &str) -> Option<i64> {
+    /// Sub-agents of a chat that work after its answer.
+    pub(crate) fn crew(&self, key: &str) -> Option<Crew> {
+        let log = self.logs.get(key).filter(|log| log.agents > 0)?;
+        let seconds = log.since.map_or(0, |at| (time::now() - at).max(0) as u64);
+        Some(Crew {
+            agents: log.agents,
+            seconds,
+        })
+    }
+    pub(crate) fn works(&self, key: &str) -> bool {
+        self.logs
+            .get(key)
+            .is_some_and(|log| log.runs || log.agents > 0)
+    }
+    /// This window has the chat open, and nothing goes on in it now.
+    pub(super) fn rests(&mut self, key: &str, now: i64) {
+        match self.over.get_mut(key) {
+            Some(at) => *at = now,
+            None => drop(self.over.insert(key.to_owned(), now)),
+        }
+    }
+    pub(crate) fn last(&self, key: &str) -> Option<i64> {
         self.logs.get(key).map(|log| log.last)
     }
-    /// The places of the chats at work: each keeps its own until it is done.
     pub(super) fn ranks(&mut self, all: &[Who]) -> Vec<usize> {
-        self.order
-            .retain(|old| all.iter().any(|who| same(old, who)));
+        self.order.of(all)
+    }
+}
+/// Chats at work in the order they began.
+#[derive(Default)]
+pub(crate) struct Ranks(Vec<Who>);
+impl Ranks {
+    /// Their places: each keeps its own until it is done.
+    pub(crate) fn of(&mut self, all: &[Who]) -> Vec<usize> {
+        self.0.retain(|old| all.iter().any(|who| same(old, who)));
         let place = |who: &Who| {
-            let old = self.order.iter().position(|old| same(old, who));
-            let at = old.unwrap_or(self.order.len());
+            let old = self.0.iter().position(|old| same(old, who));
+            let at = old.unwrap_or(self.0.len());
             match old {
-                Some(at) => self.order[at] = who.clone(),
-                None => self.order.push(who.clone()),
+                Some(at) => self.0[at] = who.clone(),
+                None => self.0.push(who.clone()),
             }
             at
         };
@@ -89,6 +136,15 @@ impl App {
         let opening = t.log.is_none() && t.docs.is_empty() && !t.busy && t.ssh.is_none();
         let key = || notes::key(&t.chat);
         t.runs_there() || opening && key().is_some_and(|key| self.live.runs(&key))
+    }
+    /// What was stopped here leaves a log that ends in the middle and looks as if it still ran.
+    pub(super) fn settle_logs(&mut self, now: i64) {
+        let ours = |t: &&Tab| t.worker.is_some() && t.log.is_none() && !t.at_work();
+        for t in self.tabs.iter().filter(ours) {
+            if let Some(key) = notes::key(&t.chat) {
+                self.live.rests(&key, now)
+            }
+        }
     }
     /// Marks the chats in which an answer came while the user was elsewhere.
     pub(crate) fn hear_logs(&mut self, all: Vec<Lively>) -> Task<Msg> {

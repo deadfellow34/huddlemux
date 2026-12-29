@@ -1,9 +1,11 @@
 //! One bounded, redacted projection per explicitly shared tab. Engine and
 //! permission ownership never move to the browser or to a second Bus reader.
+mod approve;
 #[cfg(test)]
 mod face;
 mod facts;
 mod http;
+mod news;
 pub mod panel;
 #[cfg(any(test, feature = "visual-test"))]
 mod samples;
@@ -13,9 +15,10 @@ use crate::{
     platform::Prefs,
     worker::{Command, Request},
 };
+use approve::Permit;
 use huddlemux_core::{
     connection::Connection,
-    remote::{Web, random_code},
+    remote::{Web, random_code, record},
     stream::Answer,
 };
 pub use panel::Sharing;
@@ -73,12 +76,15 @@ pub struct Rights {
     pub write: bool,
     pub cancel: bool,
     pub decide: bool,
+    /// Answers every request of an assistant, once for each.
+    pub approve: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Right {
     Write,
     Cancel,
     Decide,
+    Approve,
 }
 impl Rights {
     fn has(mut self, right: Right) -> bool {
@@ -89,6 +95,7 @@ impl Rights {
             Right::Write => &mut self.write,
             Right::Cancel => &mut self.cancel,
             Right::Decide => &mut self.decide,
+            Right::Approve => &mut self.approve,
         }
     }
     fn flip(&mut self, right: Right) {
@@ -111,6 +118,23 @@ struct Device {
     last: Instant,
     rights: Rights,
     kind: &'static str,
+    /// When it last listened for what happens while its page is not in view.
+    news: Option<Instant>,
+}
+impl Device {
+    /// How long it still stays in without somebody touching its page. One that answers
+    /// requests, or listens for news just now, is of no use when it is gone before they come.
+    fn left(&self) -> Duration {
+        let whole = TTL.saturating_sub(self.at.elapsed());
+        if self.rights.approve {
+            return whole;
+        }
+        let last = self.news.map_or(self.last, |news| news.max(self.last));
+        whole.min(IDLE.saturating_sub(last.elapsed()))
+    }
+    fn over(&self) -> bool {
+        self.left().is_zero()
+    }
 }
 /// What a browser says it runs on. Only a hint for people: the code on both
 /// screens tells who it is.
@@ -140,34 +164,14 @@ impl Entry {
         json!({"user":self.user,"text":self.text,"summary":self.summary,"error":self.error,"spend":self.spend})
     }
 }
-struct Permit {
-    key: u64,
-    external: String,
-    read: Option<String>,
-}
-fn safe_read(t: &Tab, r: &Request) -> Option<String> {
-    // All commands, writes, external paths and agent-defined actions stay local.
-    if !t.chat.connection.subscription()
-        || t.chat.connection.provider().bin() != "claude"
-        || !r.ask.permission()
-        || r.ask.action != "Read"
-    {
-        return None;
-    }
-    let args: Value = serde_json::from_str(&r.ask.detail).ok()?;
-    let file = args["file_path"].as_str()?;
-    matches!(
-        file,
-        "README.md" | "Cargo.toml" | "CHANGELOG.md" | "LICENSE"
-    )
-    .then(|| file.into())
-}
 struct Slot {
     id: String,
     owner: Option<String>,
     tab: u64,
     dir: PathBuf,
     connection: Connection,
+    /// The computer on which the assistant works.
+    computer: String,
     project: String,
     title: String,
     model: String,
@@ -200,6 +204,7 @@ impl Slot {
             tab: t.id,
             dir: t.chat.cwd.clone(),
             connection: t.chat.connection,
+            computer: record::computer(),
             project: safe_text(&t.label()),
             title: String::new(),
             model: String::new(),
@@ -245,9 +250,10 @@ impl Slot {
     fn sync(&mut self, t: &Tab, summary: bool) {
         let first = t.pending.first();
         let waiting = first.is_some();
-        // A question or a plan needs more than a yes or no.
-        let permit = first.filter(|r| r.ask.permission());
+        let permission = first.is_some_and(|r| r.ask.permission());
+        let wanted = first.map(|r| r.key);
         let permitted = self.permit.as_ref().map(|p| p.key);
+        let old = self.permit.as_ref().is_some_and(Permit::old);
         let mut reset = self.number == 0 || self.size != t.docs.len() || summary != self.summary;
         let model = t
             .chat
@@ -262,18 +268,13 @@ impl Slot {
             || self.busy != busy
             || self.model != model
             || self.waiting != waiting
-            || permitted != permit.map(|p| p.key)
+            || permitted != wanted
+            || old
             || reset
         {
             self.revision += 1;
-            if self.turn != t.turn || permitted != permit.map(|p| p.key) {
-                self.permit = permit.and_then(|r| {
-                    Some(Permit {
-                        key: r.key,
-                        external: random_code().ok()?,
-                        read: safe_read(t, r),
-                    })
-                })
+            if self.turn != t.turn || permitted != wanted || old {
+                self.permit = first.and_then(|r| Permit::new(t, r, &self.computer))
             }
             self.turn = t.turn;
             self.waiting = waiting;
@@ -289,7 +290,7 @@ impl Slot {
         reset |= spent != self.spent;
         self.spent = spent;
         let a = t.docs.last().and_then(|d| d.attempt.as_ref());
-        let stage = if permit.is_some() {
+        let stage = if permission {
             "İzin bekleniyor"
         } else if waiting {
             "Bilgisayarda yanıtın bekleniyor"
@@ -382,14 +383,10 @@ impl Slot {
             self.publish("facts", self.facts.clone())
         }
     }
-    fn page(&self, rights: Rights, before: usize) -> Value {
+    fn page(&self, rights: Rights, device: &str, before: usize) -> Value {
         let end = before.min(self.lines.len());
         let start = end.saturating_sub(24);
-        let permit = self
-            .permit
-            .as_ref()
-            .filter(|_| rights.decide)
-            .map(|p| json!({"id":p.external,"read":p.read}));
+        let permit = self.permit.as_ref().map(|p| p.page(rights, device));
         json!({"id":self.id,"project":self.project,"title":self.title,"provider":self.connection.label(),"model":self.model,
             "messages":self.lines[start..end].iter().map(Entry::encode).collect::<Vec<_>>(),"before":start,"limited":self.size>self.lines.len(),
             "event":self.number,"rev":self.revision,"turn":self.turn,"busy":self.busy,"stage":self.stage,"waiting":self.waiting,
@@ -400,6 +397,7 @@ enum Act {
     Send(String),
     Stop,
     Answer(u64, bool),
+    Approve(approve::Given),
     New(String),
 }
 struct Intent {
@@ -427,6 +425,9 @@ struct State {
     attempts: VecDeque<Instant>,
     queue: VecDeque<Intent>,
     receipts: HashMap<(String, String), Receipt>,
+    /// What was answered from other devices, the newest last.
+    told: VecDeque<approve::Told>,
+    news: news::News,
 }
 /// A chat of this computer that can be shared now.
 fn shareable(t: &Tab) -> bool {
@@ -477,8 +478,7 @@ impl State {
     }
     fn expire(&mut self) {
         self.pending.retain(|_, p| p.at.elapsed() < PAIR);
-        self.devices
-            .retain(|_, d| d.last.elapsed() < IDLE && d.at.elapsed() < TTL);
+        self.devices.retain(|_, d| !d.over());
         self.slots.retain(|s| {
             s.owner
                 .as_ref()
@@ -555,12 +555,18 @@ impl Hub {
             slot.stands(app, t);
             true
         });
+        s.follow(app)
     }
-    pub fn consume(&self, app: &mut App) {
+    pub fn consume(&self, app: &mut App) -> iced::Task<crate::app::Msg> {
+        let mut tasks = Vec::new();
         let mut s = self.0.lock().unwrap();
         s.expire();
         while let Some(q) = s.queue.pop_front() {
-            let authorized = !s.closed && s.devices.values().any(|d| d.id == q.device);
+            let mut devices = s.devices.values();
+            let device = devices.find(|d| !s.closed && d.id == q.device);
+            let device = device.map(|d| (d.rights, d.kind));
+            let authorized = device.is_some_and(|(rights, _)| approve::may(rights, &q.act));
+            let mut told = None;
             let Some(at) = s.slots.iter().position(|p| p.id == q.slot) else {
                 continue;
             };
@@ -604,19 +610,14 @@ impl Hub {
                             ok = true;
                         }
                     }
-                    Act::Answer(key, yes) if tab.busy => {
-                        if let Some(i) = tab.pending.iter().position(|p| {
-                            p.key == key
-                                && p.turn == tab.turn
-                                && p.ask.permission()
-                                && (!yes || safe_read(tab, p).is_some())
-                        }) && let Some(w) = &tab.worker
-                        {
-                            let answer = if yes { Answer::Allow } else { Answer::Deny };
-                            ok = w.answer(&tab.pending[i], answer);
-                            if ok {
-                                tab.pending.remove(i);
-                            }
+                    Act::Answer(key, yes) if tab.busy => ok = approve::decide(tab, key, yes),
+                    Act::Approve(given) if tab.busy => {
+                        let from = (q.device.as_str(), device.map_or("", |d| d.1));
+                        let done = approve::carry(app, idx, slot.permit.as_ref(), given, from);
+                        if let Some((task, line)) = done {
+                            tasks.push(task);
+                            told = Some(line);
+                            ok = true
                         }
                     }
                     Act::New(id) if slot.writable() => {
@@ -626,8 +627,10 @@ impl Hub {
                             tab.chat.model.clone(),
                         ) {
                             app.serial += 1;
+                            let account = tab.chat.account;
                             let mut tab = Tab::new(app.serial, chat, "Yeni sohbet".into());
                             tab.chat.thinking = app.prefs.detail;
+                            tab.chat.account = account;
                             created = Some(Slot::new(
                                 id,
                                 &tab,
@@ -651,7 +654,11 @@ impl Hub {
             if let Some(receipt) = s.receipts.get_mut(&(q.device, q.op)) {
                 receipt.result["state"] = json!(if ok { "accepted" } else { "conflict" });
             }
+            if let Some(line) = told {
+                s.tell(line)
+            }
         }
+        iced::Task::batch(tasks)
     }
 }
 

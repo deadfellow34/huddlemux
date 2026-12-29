@@ -110,6 +110,10 @@ pub fn say(words: &str) -> Cow<'_, str> {
     });
     told.map_or(Cow::Borrowed(words), |told| Cow::Owned(told.into()))
 }
+/// The English text of a whole one that is known, whatever language is chosen.
+pub(crate) fn table_of(words: &str) -> Option<&'static str> {
+    TABLE.whole(words)
+}
 /// For a Turkish word that means several things, "Açık": what is meant here is said beside it.
 pub fn pick(turkish: &'static str, english: &'static str) -> &'static str {
     if self::english() { english } else { turkish }

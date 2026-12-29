@@ -16,7 +16,7 @@ use std::{
 };
 
 /// The first piece. The others follow the speed of the line.
-pub(super) const FIRST: usize = 64 * 1024;
+pub(crate) const FIRST: usize = 64 * 1024;
 
 /// Why the other computer takes no files.
 pub(super) fn lacks(hello: &Value) -> Option<String> {
@@ -110,7 +110,7 @@ impl Drop for Bringing {
     }
 }
 /// Other chats use the same connection, so a piece should take about a second.
-pub(super) fn next(piece: usize, took: Duration) -> usize {
+pub(crate) fn next(piece: usize, took: Duration) -> usize {
     let next = match took.as_millis() {
         0..=500 => piece * 2,
         501..=1500 => piece,

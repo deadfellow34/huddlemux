@@ -4,7 +4,12 @@
 //! content security policy and the promise of the share allow.
 use super::*;
 use crate::{share::panel::Control, testing::Window, theme::Ink, view::short_name};
-use huddlemux_core::{connection::Profile, model::Provider, remote::Page, stream::Ask};
+use huddlemux_core::{
+    connection::Profile,
+    model::Provider,
+    remote::{Page, WORKER},
+    stream::Ask,
+};
 use iced::Color;
 
 const LOOK: &str = include_str!("../../../src/remote/look.css");
@@ -15,6 +20,11 @@ const PARTS: &str = include_str!("../../../src/remote/parts.js");
 const STEPS: &str = include_str!("../../../src/remote/steps.js");
 const FACTS: &str = include_str!("../../../src/remote/facts.js");
 const FEED: &str = include_str!("../../../src/remote/feed.js");
+const PERMIT_CSS: &str = include_str!("../../../src/remote/permit.css");
+const PERMIT: &str = include_str!("../../../src/remote/permit.js");
+const HERALD: &str = include_str!("../../../src/remote/herald.js");
+/// The scripts of both pages, in the order in which they are joined.
+const SCRIPTS: [&str; 7] = [RENDER, PARTS, STEPS, FACTS, FEED, PERMIT, HERALD];
 /// What each page adds: its name, its markup, its look and what it does.
 const PAGES: [[&str; 4]; 2] = [
     [
@@ -107,7 +117,7 @@ fn the_pages_have_the_colours_of_the_app() {
     }
     // Everything else names a role, so that no theme can miss a colour.
     let [desktop, terminal] = PAGES.map(|page| page[2]);
-    for css in [rest, FEED_CSS, FACTS_CSS, desktop, terminal] {
+    for css in [rest, FEED_CSS, FACTS_CSS, PERMIT_CSS, desktop, terminal] {
         assert!(!css.contains(": #") && !css.contains(" #fff"));
     }
 }
@@ -215,16 +225,16 @@ fn the_server_hands_out_the_whole_page() {
         get("/style.css"),
         (
             "text/css",
-            [LOOK, FEED_CSS, FACTS_CSS, css].join("\n").as_str()
+            [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css]
+                .join("\n")
+                .as_str()
         )
     );
     assert_eq!(
         get("/app.js"),
         (
             "text/javascript",
-            [RENDER, PARTS, STEPS, FACTS, FEED, script]
-                .join("\n")
-                .as_str()
+            [SCRIPTS.join("\n").as_str(), script].join("\n").as_str()
         )
     );
 }
@@ -244,18 +254,18 @@ fn nothing_in_the_markup_and_the_look_works_around_the_policy() {
         assert!(!html.split_whitespace().any(handler), "{name}");
         // Nothing moves by itself, so there is nothing to switch off either.
         for forbidden in ["url(", "@import", "@font-face", "animation", "transition"] {
-            for css in [LOOK, FEED_CSS, FACTS_CSS, css] {
+            for css in [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css] {
                 assert!(!css.contains(forbidden), "{name}: {forbidden}");
             }
         }
     }
 }
-/// Text of a chat becomes a text node and nothing else, and only one switch
-/// is remembered.
+/// Text of a chat becomes a text node and nothing else, and only two switches
+/// are remembered.
 #[test]
 fn no_script_makes_markup_or_keeps_what_it_saw() {
     let [desktop, terminal] = PAGES.map(|page| page[3]);
-    let all = [RENDER, PARTS, STEPS, FACTS, FEED, desktop, terminal].concat();
+    let all = [SCRIPTS.concat().as_str(), WORKER, desktop, terminal].concat();
     for forbidden in [
         "innerHTML",
         "outerHTML",
@@ -279,7 +289,9 @@ fn no_script_makes_markup_or_keeps_what_it_saw() {
     assert_eq!(all.matches("://").count(), 1);
     assert!(PARTS.contains("\"http://www.w3.org/2000/svg\""));
     assert_eq!(desktop.matches("localStorage").count(), 2);
-    assert_eq!(desktop.matches("Item(\"summary\"").count(), 2);
+    assert_eq!(desktop.matches("Item(name").count(), 2);
+    let keys = |word: &str| desktop.matches(&format!("{word}\"")).count();
+    assert_eq!((keys("name = \"summary"), keys("\"notes")), (2, 5));
     assert_eq!(all.matches("localStorage").count(), 2);
 }
 
@@ -311,7 +323,7 @@ fn everything_a_script_asks_for_is_on_its_page() {
             let found = html.matches(&format!(" id=\"{id}\"")).count();
             assert_eq!(found, 1, "{name}: {id}");
         };
-        for script in [RENDER, PARTS, STEPS, FACTS, FEED, script] {
+        for script in SCRIPTS.into_iter().chain([script]) {
             for rest in script.split("$(\"").skip(1) {
                 once(unquoted(rest.split(')').next().unwrap()));
             }
@@ -326,5 +338,47 @@ fn everything_a_script_asks_for_is_on_its_page() {
             let sign = rest.split('"').next().unwrap();
             assert!(PARTS.contains(&format!("\n  {sign}:")), "{name}: {sign}");
         }
+    }
+}
+
+/// A request reads on the phone as it does in the window: the same names for its fields
+/// and for what it does, and nothing is left out that the window shows.
+#[test]
+fn a_request_has_the_words_of_the_card_in_the_app() {
+    let script = unix(PERMIT);
+    let wish = unix(include_str!("../permit/wish.rs"));
+    let card = unix(include_str!("../permit.rs"));
+    let arms = |text: &str| -> HashMap<String, String> {
+        let arms = text
+            .split("\",\n")
+            .filter_map(|arm| arm.split_once(" => \""));
+        let named = arms.flat_map(|(names, label)| {
+            let label = label.trim_matches(['"', ',', '\n', ' ']).to_owned();
+            let names = names.split('|').map(|name| unquoted(name).to_owned());
+            names
+                .map(move |name| (name, label.clone()))
+                .collect::<Vec<_>>()
+        });
+        named.collect()
+    };
+    let labels = arms(between(&wish, "match key {\n", "        other => other"));
+    let wishes = arms(between(
+        &card,
+        "Some(match action {\n",
+        "        _ => return None",
+    ));
+    for (table, all, least) in [("FIELDS", labels, 20), ("WISHES", wishes, 18)] {
+        let rows = entries(&script, table);
+        assert!(rows.len() >= least, "{table}");
+        for row in rows {
+            let (name, label) = row.split_once(": ").unwrap();
+            let app = all.get(unquoted(name)).map(String::as_str);
+            assert_eq!(app, Some(unquoted(label)), "{table}: {name}");
+        }
+    }
+    let quiet = between(&wish, "fn silent(key: &str) -> bool {", "\n}\n");
+    for name in between(&script, "const SILENT = [", "\n]").split(',') {
+        let name = name.trim();
+        assert!(name.is_empty() || quiet.contains(name), "{name}");
     }
 }

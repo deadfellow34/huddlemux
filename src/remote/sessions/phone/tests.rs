@@ -2,7 +2,7 @@ use super::*;
 use crate::{remote::bridge::chats::tests::Place, stream::Tool};
 use std::fs;
 
-/// Everything here is secret but the kind of the step, its state and its time.
+/// Whatever is called GIZLI here stays on this computer.
 fn tool() -> Tool {
     Tool {
         id: "t1".into(),
@@ -10,8 +10,8 @@ fn tool() -> Tool {
         kind: "Bash".into(),
         detail: "Komut · cargo".into(),
         status: "Hata".into(),
-        input: "cargo test --token=GIZLI".into(),
-        output: "GIZLI çıktı".into(),
+        input: "make test DB=https://ada:GIZLI4271kx@db/a".into(),
+        output: "101 test geçti".into(),
         reason: "GIZLI neden".into(),
         patch: "--- a/GIZLI.rs\n+++ b/GIZLI.rs\n@@ -1,1 +1,1 @@\n-a\n+b".into(),
         duration: Some(5200),
@@ -41,8 +41,8 @@ fn board(name: &str, write: bool) -> (Place, Board) {
     let log = dir.join("log.jsonl");
     let rows = [
         r#"{"type":"user","timestamp":"2026-12-20T10:00:00Z","sessionId":"a1","uuid":"u1","message":{"role":"user","content":"Testleri çalıştır"}}"#,
-        r#"{"type":"assistant","timestamp":"2026-12-20T10:00:02Z","sessionId":"a1","uuid":"u2","message":{"id":"m1","role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test --token=GIZLI"}}]}}"#,
-        r#"{"type":"user","timestamp":"2026-12-20T10:00:05Z","sessionId":"a1","uuid":"u3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"GIZLI çıktı"}]}}"#,
+        r#"{"type":"assistant","timestamp":"2026-12-20T10:00:02Z","sessionId":"a1","uuid":"u2","message":{"id":"m1","role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make test DB=https://ada:GIZLI4271kx@db/a"}}]}}"#,
+        r#"{"type":"user","timestamp":"2026-12-20T10:00:05Z","sessionId":"a1","uuid":"u3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"101 test geçti"}]}}"#,
         r#"{"type":"assistant","timestamp":"2026-12-20T10:00:06Z","sessionId":"a1","uuid":"u4","message":{"id":"m2","role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"Hepsi geçti."}]}}"#,
     ];
     fs::write(&log, rows.join("\n") + "\n").unwrap();
@@ -60,13 +60,15 @@ fn turn(done: bool) -> Turn {
         at: 1_797_752_400,
         since: Instant::now(),
         question: Some("Testleri çalıştır".into()),
+        title: String::new(),
+        asks: false,
     };
     let mut output = turn.output.lock().unwrap();
     let p = &mut *output;
     p.done = done;
     p.text = "Önce bakıyorum. ".into();
     p.steps.said(p.text.len());
-    p.steps.step(&tool());
+    p.steps.step(&shown(&tool()));
     p.text.push_str("Bitti.");
     p.steps.said(p.text.len());
     drop(output);
@@ -74,15 +76,21 @@ fn turn(done: bool) -> Turn {
 }
 
 #[test]
-fn a_phone_gets_the_names_of_the_steps_and_never_what_is_in_them() {
-    let row = told(&entry(Part::Step(Box::new(tool())))).unwrap();
-    assert!(!row.contains("GIZLI") && !row.contains("101"), "{row}");
+fn a_phone_gets_the_command_of_a_step_and_what_it_printed_without_the_secrets() {
+    let row = entry(Part::Step(Box::new(tool())));
+    let row = told(&row, Path::new("/proje"), "9.0").unwrap();
+    assert!(!row.contains("GIZLI"), "{row}");
     let step = read(&row);
     let step = &step["step"];
     assert_eq!(
         (step["kind"].text(), step["status"].text()),
         ("Bash", "Hata")
     );
+    assert_eq!(
+        step["about"].text(),
+        "make test DB=https://ada:[REDACTED]@db/a"
+    );
+    assert_eq!(step["output"].text(), "101 test geçti");
 
     let (_place, board) = board("phone-names", false);
     let page = ask(&board, "{'page':true,'op':'read','key':1,'before':''}").unwrap();
@@ -91,17 +99,31 @@ fn a_phone_gets_the_names_of_the_steps_and_never_what_is_in_them() {
     let rows = v["entries"].items();
     assert_eq!(rows.len(), 3, "{page}");
     assert!(rows[0]["user"].yes() && rows[0]["text"].text() == "Testleri çalıştır");
-    assert_eq!(rows[1]["step"]["kind"].text(), "Bash");
+    let step = &rows[1]["step"];
+    assert_eq!(step["kind"].text(), "Bash");
+    assert_eq!(
+        step["about"].text(),
+        "make test DB=https://ada:[REDACTED]@db/a"
+    );
+    assert_eq!(step["output"].text(), "101 test geçti");
     assert_eq!(rows[2]["text"].text(), "Hepsi geçti.");
     assert!(!v["turn"].exists() && !v["writable"].yes());
 }
 
 #[test]
 fn a_thought_loses_the_lines_that_may_hold_a_secret() {
-    let part = |text: &str| told(&entry(Part::Thought(text.into())));
+    let dir = Path::new("/proje");
+    let part = |text: &str| told(&entry(Part::Thought(text.into())), dir, "9.0");
     let row = part("Önce listeye bakıyorum\napi_key=abc").unwrap();
     assert!(row.contains("listeye") && !row.contains("abc"), "{row}");
     assert_eq!(part("password=abc"), None);
+    let rows = ["Bekliyor · Testleri yaz", "Bekliyor · password=abc"];
+    let plan = entry(Part::Plan(rows.map(String::from).to_vec()));
+    let plan = told(&plan, dir, "9.0").unwrap();
+    assert!(
+        plan.contains("Testleri yaz") && !plan.contains("abc"),
+        "{plan}"
+    );
 }
 
 #[test]
@@ -130,6 +152,11 @@ fn a_running_answer_comes_with_its_steps_and_is_joined_in_the_middle() {
     let v = read(&page);
     assert_eq!(v["delta"].text(), "Önce bakıyorum. Bitti.");
     assert_eq!(v["entries"].items().len(), 1, "{page}");
+    let step = &v["entries"].items()[0]["step"];
+    assert_eq!(
+        step["about"].text(),
+        "make test DB=https://ada:[REDACTED]@db/a"
+    );
     assert!(v["now"]["seconds"].number::<u64>().is_some());
     assert!(poll(9_999, 3).is_err() && poll(0, 2).is_err());
     // When it has ended the page reads it from the log, without the question.
@@ -261,4 +288,64 @@ fn a_chat_is_lifted_and_put_away_from_the_phone() {
     );
     assert_eq!(answer.unwrap_err(), WATCH);
     assert_eq!(now(), Default::default())
+}
+
+#[test]
+fn the_logs_of_codex_and_antigravity_tell_the_same_of_a_command_and_a_file() {
+    use crate::connection::Profile;
+    let codex = [
+        r#"{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"a1","cwd":"DIR","cli_version":"0.90.0"}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Bak","images":[],"local_images":["DIR/ekran.png"]}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"t1","arguments":"{\"cmd\":\"cargo test --locked\"}"}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"geçti"}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"t2","input":"*** Begin Patch\n*** Update File: DIR/src/a.rs\n@@\n-GIZLI1\n+GIZLI2\n*** End Patch"}}"#,
+    ];
+    let agy = [
+        r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nBak\n</USER_REQUEST>"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test --locked"}}]}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\ngeçti"}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"DIR/src/a.rs","Target":"GIZLI1","Replacement":"GIZLI2"}}]}"#,
+    ];
+    let local = Connection::LocalAcp(Profile::Antigravity);
+    for (connection, rows) in [(Connection::Codex, &codex[..]), (local, &agy[..])] {
+        let place = Place::new("phone-others", &["proje"]);
+        let dir = place.0.join("proje");
+        let picture = dir.join("ekran.png");
+        fs::write(
+            &picture,
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03",
+        )
+        .unwrap();
+        // As old as the message.
+        let picture = fs::File::options().write(true).open(&picture).unwrap();
+        let sent = crate::time::parse("2026-12-20T10:00:00Z").unwrap() as u64;
+        let sent = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sent);
+        picture.set_modified(sent).unwrap();
+        let log = dir.join("log.jsonl");
+        let rows = rows.join("\n").replace("DIR", &dir.to_string_lossy());
+        fs::write(&log, rows + "\n").unwrap();
+        let board = Board::new(dir.clone(), true, false, None).unwrap();
+        let mut chat = Chat::at(connection, dir, None).unwrap();
+        (chat.id, chat.source) = (Some("a1".into()), Some(log));
+        board.holds(1, chat);
+        let page = ask(&board, "{'page':true,'op':'read','key':1,'before':''}").unwrap();
+        assert!(!page.contains("GIZLI"), "{page}");
+        let v = read(&page);
+        let steps = v["entries"].items().iter().map(|entry| &entry["step"]);
+        let steps: Vec<_> = steps.filter(|step| step.exists()).collect();
+        assert_eq!(steps.len(), 2, "{page}");
+        assert_eq!(steps[0]["about"].text(), "cargo test --locked", "{page}");
+        assert!(steps[0]["output"].text().contains("geçti"), "{page}");
+        assert_eq!(steps[1]["about"].text(), "src/a.rs", "{page}");
+        if connection == local {
+            continue;
+        }
+        let asked = &v["entries"].items()[0];
+        assert_eq!(asked["files"].items()[0]["name"].text(), "ekran.png");
+        let question = format!(
+            r#"{{"page":true,"key":1,"place":"{}","index":0}}"#,
+            asked["place"].text()
+        );
+        assert_eq!(board.picture(question.as_bytes()).unwrap().0, "image/png");
+    }
 }

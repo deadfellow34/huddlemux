@@ -31,6 +31,7 @@ impl Play<'_> {
             paths: all(self.repo),
             parts: vec![],
             provider: self.provider,
+            account: Default::default(),
             model: None,
         };
         let script = format!("{TOP}{script}");
@@ -208,6 +209,7 @@ fn a_program_that_fails_is_told_in_our_words() {
         paths: all(&r),
         parts: vec![],
         provider: Provider::Codex,
+        account: Default::default(),
         model: None,
     };
     let blame = |prove: &dyn Fn(&Path, &Patience<'_>) -> Result<()>| {
@@ -323,6 +325,7 @@ fn a_git_that_hangs_is_stopped_too() {
         paths: names(&["a.txt"]),
         parts: vec![],
         provider: Provider::Codex,
+        account: Default::default(),
         model: None,
     };
     let ask = |patience: &Patience<'_>| {

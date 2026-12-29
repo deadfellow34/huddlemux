@@ -4,7 +4,6 @@ use super::{Act, Along, FIELD, Kept, Noting, Remark, talk};
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
-    composer::MOST,
     dialog::Dialog,
     diff::{Between, Offer, Page},
     fit::fit,
@@ -282,7 +281,11 @@ impl App {
         });
         let pastes = along.pastes.iter().map(|paste| {
             let act = |act| Act::Paste(paste.key, act);
-            let words = named("file", format!("{} yapıştırıldı", paste.much()), c);
+            let words = match paste.about() {
+                Some(about) => format!("Sayfadan: {}", crate::view::cut(about, 32)),
+                None => format!("{} yapıştırıldı", paste.much()),
+            };
+            let words = named(paste.sign(), words, c);
             let show = ("Göster veya kutuya yaz", act(Kept::Show(true)));
             chip(words, show, ("Metni çıkar", act(Kept::Drop)), c)
         });
@@ -295,22 +298,8 @@ impl App {
         });
         let list = Row::with_children(talks.chain(pastes).chain(notes));
         let list = list.spacing(8).wrap().vertical_spacing(8);
-        // Nobody should find out by pressing a button that does nothing.
-        let long = t.draft.text().len();
-        let long = long + along.size(long);
-        let long = (long > MOST).then(|| {
-            let words = format!(
-                "Mesaj {} KiB, en fazla {} KiB olabilir. Bir metni çıkar veya kısalt.",
-                long.div_ceil(1024),
-                MOST / 1024
-            );
-            let words = fit(words).size(12.).color(c.gold).width(Fill);
-            row![glyph("warn", c.gold, 13.), words]
-                .spacing(6)
-                .align_y(Center)
-        });
         Some(
-            container(column![list, long].spacing(8))
+            container(list)
                 .padding(Padding::from([0, 4]).bottom(10))
                 .into(),
         )

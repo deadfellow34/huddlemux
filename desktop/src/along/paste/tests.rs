@@ -127,7 +127,7 @@ fn a_message_that_is_too_long_says_so_before_it_is_sent() {
     let mut a = app();
     paste(&mut a, &"uzun bir satır\n".repeat(8000));
     assert!(!a.writes());
-    assert!(sees(&a, "en fazla 96 KiB olabilir"));
+    assert!(sees(&a, "en fazla 96 KB olabilir"));
     // What is no text for a message at all is not taken.
     paste(&mut a, &"a".repeat(MOST + 1));
     assert!(a.current().along.pastes.len() == 1 && a.toast.is_some());

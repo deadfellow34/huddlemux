@@ -175,6 +175,7 @@ pub const SCENES: &[Scene] = &[
         let since = Instant::now() - Duration::from_secs(4);
         app.tab().making = Some(Making {
             cancel: Arc::default(),
+            halt: Default::default(),
             since,
             over: None,
             onward: None,

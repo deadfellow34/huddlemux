@@ -1,6 +1,6 @@
 //! A commit message by the user's assistant, when somebody asks for one. Its words only go
 //! into a field that the user still reads, and never over something that was typed.
-use super::{Call, Repo, save::MESSAGE};
+use super::{Call, Repo, save::MESSAGE, there::is_far};
 use crate::{
     app::{App, Msg, Page, blocking},
     probes::State,
@@ -19,6 +19,7 @@ use iced::{
     futures::channel::mpsc::unbounded,
     widget::{operation, text_editor::Content},
 };
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -234,6 +235,9 @@ impl App {
     /// An assistant that answered before goes first, and one that just failed last.
     pub(super) fn writer(&self) -> Option<Connection> {
         let chat = &self.current().chat;
+        if self.current().ssh.is_some() {
+            return self.far_writer();
+        }
         let (dir, probes) = (&chat.cwd, &self.diagnostics);
         // Until somebody looks for the program, the chat is reason enough to believe in it.
         if BOTH.contains(&chat.connection) && probes.state(chat.connection, dir) != State::Missing {
@@ -249,6 +253,23 @@ impl App {
         };
         BOTH.into_iter().filter(works).min_by_key(order)
     }
+    /// The same on the computer of the chat, which says what is installed there.
+    fn far_writer(&self) -> Option<Connection> {
+        if self.far_locked().is_some() {
+            return None;
+        }
+        let open = self.current().chat.connection;
+        if BOTH.contains(&open) {
+            return Some(open);
+        }
+        let known = self.ssh_link()?.providers.as_array()?;
+        let there = |c: &Connection| {
+            let own = known.iter().find(|p| p["bin"] == c.provider().bin());
+            own.is_some_and(|p| p["installed"] == true)
+        };
+        let failed = |c: &Connection| self.scribe.unable == Some(*c);
+        BOTH.into_iter().filter(there).min_by_key(failed)
+    }
     /// Looks for the programs, when that of the open chat cannot write and nobody knows yet
     /// which others are here.
     pub(super) fn find_writer(&mut self) -> Task<Msg> {
@@ -263,7 +284,7 @@ impl App {
         if pen == Pen::Write {
             return self.ask_writer(dir);
         }
-        let Some(repo) = self.repos.get_mut(&dir) else {
+        let Some(repo) = self.at(&dir) else {
             return Task::none();
         };
         match pen {
@@ -285,20 +306,43 @@ impl App {
         };
         let (chat, provider) = (&self.current().chat, by.provider());
         let model = message::model(&self.library.catalog, chat, provider);
+        let wire = is_far(&dir).then(|| self.wire(&dir, true)).transpose();
+        let write = self.scribe.write.clone();
+        let account = match is_far(&dir) {
+            true => self.account_there(super::there::chat(&dir), by),
+            false => self.account_for(by),
+        };
         let ready = |r: &&mut Repo| !r.desk.busy() && r.blocked().is_none();
-        let Some(repo) = self.repos.get_mut(&dir).filter(ready) else {
+        let Some(repo) = self.at(&dir).filter(ready) else {
             return Task::none();
+        };
+        let write: Arc<Write> = match wire {
+            Ok(None) => write,
+            Ok(Some(wire)) => {
+                let mut ask = super::deeds::files(repo);
+                ask["what"] = json!("suggest");
+                ask["provider"] = json!(provider.bin());
+                ask["account"] = json!(account.to_string());
+                Arc::new(move |_: &Request, cancel: &Arc<AtomicBool>| {
+                    wire.words(ask.clone(), cancel)
+                })
+            }
+            Err(why) => {
+                repo.desk.failure = Some(why);
+                return Task::none();
+            }
         };
         let request = Request {
             dir,
             paths: repo.chosen().map(|c| c.path.clone()).collect(),
             parts: repo.parts(),
             provider,
+            account,
             model,
         };
         repo.desk.tries += 1;
         repo.desk.failure = None;
-        let (work, task) = start(repo.desk.tries, by, request, self.scribe.write.clone());
+        let (work, task) = start(repo.desk.tries, by, request, write);
         repo.desk.work = Some(work);
         task
     }
@@ -308,34 +352,39 @@ impl App {
         n: u64,
         result: Result<Suggestion, Failure>,
     ) -> Task<Msg> {
-        let seen = self.git_shown() && self.git_folder().as_deref() == Some(dir);
-        let Some(repo) = self.repos.get_mut(dir).filter(|r| r.desk.tries == n) else {
+        let seen = self.repo_in_view(dir);
+        let Some(repo) = self.at(dir).filter(|r| r.desk.tries == n) else {
             return Task::none();
         };
         let Some(work) = repo.desk.work.take().filter(|work| !work.stopping) else {
             return Task::none();
         };
         let by = work.by;
+        let mut unable = None;
         let news = match result {
             Ok(new) => {
-                self.scribe.unable = self.scribe.unable.filter(|c| *c != by);
                 repo.receive(n, work, new);
                 Toast::new(format!("{} commit mesajını yazdı.", short_name(by)))
             }
             Err(failure) => {
-                if failure.assistant {
-                    self.scribe.unable = Some(by)
-                }
+                unable = failure.assistant.then_some(by);
                 let toast = Toast::error(&failure.words);
                 repo.desk.failure = Some(failure.words);
                 toast
             }
         };
+        let fine = repo.desk.failure.is_none();
+        match unable {
+            Some(_) => self.scribe.unable = unable,
+            None if fine => self.scribe.unable = self.scribe.unable.filter(|c| *c != by),
+            None => {}
+        }
         // Somebody who went back to a chat hears of it there.
-        let news = (!seen).then(|| news.action("Göster", Msg::Page(Page::Git)));
+        let show = Call::GoIn(dir.to_owned(), Box::new(Msg::Page(Page::Git)));
+        let news = (!seen).then(|| news.action("Göster", show.into()));
         let news = news.map_or_else(Task::none, |toast| self.toast(toast));
         // The files had time to change.
-        Task::batch([news, self.look_at(dir.to_owned(), true)])
+        Task::batch([news, self.look_anew(dir)])
     }
     /// Asks whether the files are still as the suggestion knows them.
     pub(super) fn restamp(&self, dir: &Path) -> Task<Msg> {

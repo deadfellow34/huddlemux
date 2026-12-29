@@ -63,7 +63,22 @@ pub(crate) fn home(app: &mut App) {
     let ours = |t: &crate::app::Tab| {
         t.ssh.is_none() && !t.docs.is_empty() && t.chat.cwd.ends_with("kargo-takip")
     };
-    app.active = app.tabs.iter().position(ours).unwrap_or(0);
+    let mut place = app.tabs.iter().position(ours);
+    if place.is_none() {
+        // A scene before this one has taken it away. Any other of this computer will do.
+        let near = |t: &crate::app::Tab| t.ssh.is_none();
+        place = app.tabs.iter().position(near)
+    }
+    if place.is_none() {
+        let (claude, dir) = (
+            huddlemux_core::connection::Connection::Claude,
+            app.prefs.dir.clone(),
+        );
+        let chat = app.fresh_chat(claude, dir);
+        let _ = app.new_tab(chat, "Kargo takip hatasını düzelt".into());
+        place = Some(app.active)
+    }
+    app.active = place.unwrap_or_default();
     app.page = Page::Chat;
     app.right = false;
     let t = app.tab();

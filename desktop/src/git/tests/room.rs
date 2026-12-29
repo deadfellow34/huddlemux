@@ -87,14 +87,14 @@ fn both_versions_stand_beside_each_other_where_there_is_room() {
     let mut a = p.app();
     let _ = a.update(Msg::Size(ROOM));
     open(&mut a);
-    assert!(broad(&a, "Alt alta") && !a.prefs.split);
+    assert!(broad(&a, "Alt alta") && a.prefs.split.is_none());
     let times = |a: &App, words: &str| {
         let texts = Window::of(ROOM).texts(a);
         texts.iter().filter(|t| t.contains(words)).count()
     };
     assert_eq!([times(&a, "satır 12"), times(&a, "yeni 10")], [1, 1]);
     press(&mut a, "Yan yana");
-    assert!(a.prefs.split);
+    assert_eq!(a.prefs.split, Some(true));
     // What has not changed is on both sides.
     assert_eq!([times(&a, "satır 12"), times(&a, "yeni 10")], [2, 1]);
     // The tools of a block stand there once.
@@ -104,9 +104,31 @@ fn both_versions_stand_beside_each_other_where_there_is_room() {
     assert!(broad(&a, "satır 60"));
     // Without room nothing is offered, and the choice is kept.
     let _ = a.update(Msg::Size(Size::new(680., 700.)));
-    assert!(!sees(&a, "Alt alta") && sees(&a, "yeni 10") && a.prefs.split);
+    assert!(!sees(&a, "Alt alta") && sees(&a, "yeni 10"));
     let known = crate::platform::Prefs::parse(a.prefs.encode().as_bytes());
-    assert!(known.split);
+    assert_eq!(known.split, Some(true));
+}
+#[test]
+fn much_room_brings_two_columns_until_somebody_chooses() {
+    let p = long();
+    let mut a = p.app();
+    let large = Size::new(2200., 1200.);
+    let _ = a.update(Msg::Size(large));
+    open(&mut a);
+    let times = |a: &App| {
+        let texts = Window::of(large).texts(a);
+        texts.iter().filter(|t| t.contains("satır 12")).count()
+    };
+    assert_eq!(times(&a), 2);
+    for msg in Window::of(large).clicked(&a, "Alt alta") {
+        let _ = a.update(msg);
+    }
+    assert_eq!((times(&a), a.prefs.split), (1, Some(false)));
+    // It is the same after a start, and what an older version wrote says nothing.
+    let known = |text: &str| crate::platform::Prefs::parse(text.as_bytes()).split;
+    assert_eq!(known(&a.prefs.encode()), Some(false));
+    assert_eq!(known(r#"{"split":false}"#), None);
+    assert_eq!(known(r#"{"split":true}"#), Some(true));
 }
 #[test]
 fn a_new_file_has_one_column() {
@@ -114,7 +136,7 @@ fn a_new_file_has_one_column() {
     p.write("ek.txt", "bir\niki\n");
     let mut a = p.app();
     let _ = a.update(Msg::Size(ROOM));
-    a.prefs.split = true;
+    a.prefs.split = Some(true);
     open(&mut a);
     send(&mut a, Call::Open("ek.txt".into()));
     assert!(broad(&a, "bir\niki") && !broad(&a, "Alt alta"));

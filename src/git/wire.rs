@@ -5,11 +5,14 @@
 //! without what it does not find. All that was read is untrusted, like the names themselves.
 use super::{
     Path, Result,
-    log::{self, Entry, Whole},
+    log::{self, Entry, Found, Whole},
     mine::Mine,
+    run::Place,
     status::{self, Bulk, Change, Head, Kind, Operation, Status},
 };
 use crate::json::{Value, quote};
+
+pub mod errand;
 
 /// As many files travel at most. The list says when some are missing.
 const FILES: usize = 2000;
@@ -17,6 +20,8 @@ const FILES: usize = 2000;
 const COMMITS: u32 = 60;
 /// And as many of one chat.
 const OWN: usize = 500;
+/// Letters of the reason why the work of a chat is not known.
+const REASON: usize = 300;
 const KINDS: [(Kind, &str); 7] = [
     (Kind::Modified, "modified"),
     (Kind::Added, "added"),
@@ -52,8 +57,9 @@ pub struct View {
     pub more: bool,
     /// An answer about one file does not tell it.
     pub whole: Option<Whole>,
-    /// What the chat that asked has done itself. Only there when it wanted to know.
-    pub mine: Option<Mine>,
+    /// What the chat that asked has done itself, or why nobody can tell. Only there when it
+    /// wanted to know.
+    pub mine: Option<Result<Mine>>,
     /// Only names were told. The kinds and counts of the files mean nothing.
     pub bare: bool,
 }
@@ -102,6 +108,13 @@ impl View {
             bare: false,
         }
     }
+    /// The state on the computer of the repository, where it has a root again.
+    pub fn here(&self, dir: &Path) -> Result<Status> {
+        Ok(Status {
+            root: Place::find(dir)?.root,
+            ..self.status.clone()
+        })
+    }
     pub fn write(&self) -> String {
         let s = &self.status;
         let (head, name) = match &s.head {
@@ -123,6 +136,10 @@ impl View {
             format!(r#"{{"main":{main},"base":{base},"commits":{commits},"behind":{behind}}}"#)
         });
         let mine = self.mine.as_ref().map_or(String::new(), |mine| {
+            let mine = match mine {
+                Ok(mine) => mine,
+                Err(why) => return format!(r#","unknown":{}"#, quote(why)),
+            };
             let commits: Vec<_> = mine.commits.iter().take(OWN).map(entry).collect();
             let files: Vec<_> = mine.files.iter().take(FILES).map(|f| quote(f)).collect();
             let (commits, files) = (commits.join(","), files.join(","));
@@ -177,7 +194,7 @@ impl View {
             past: v["past"].items().iter().filter_map(commit).collect(),
             more: v["more"].yes(),
             whole: whole(&v["whole"]),
-            mine: mine(&v["mine"]),
+            mine: own(v),
             bare: false,
         })
     }
@@ -241,6 +258,15 @@ impl View {
     }
 }
 
+/// What the chat did, or the reason why that is not known. Older computers tell none.
+fn own(view: &Value) -> Option<Result<Mine>> {
+    let why = view["unknown"].text().trim();
+    let why = (!why.is_empty()).then(|| {
+        let plain = why.chars().filter(|c| !c.is_control());
+        Err(plain.take(REASON).collect())
+    });
+    mine(&view["mine"]).map(Ok).or(why)
+}
 fn mine(v: &Value) -> Option<Mine> {
     let files = v["files"].items().iter().take(FILES).map(Value::text);
     let odd = |path: &&str| path.is_empty() || path.chars().any(char::is_control);
@@ -314,6 +340,23 @@ fn entry(e: &Entry) -> String {
         e.unsent
     )
 }
+/// The commits that a search has found.
+pub fn found(found: &Found) -> String {
+    let commits: Vec<_> = found.commits.iter().map(entry).collect();
+    format!(
+        r#"{{"commits":[{}],"more":{},"cut":{}}}"#,
+        commits.join(","),
+        found.more,
+        found.cut
+    )
+}
+pub fn read_found(v: &Value) -> Found {
+    Found {
+        commits: v["commits"].items().iter().filter_map(commit).collect(),
+        more: v["more"].yes(),
+        cut: v["cut"].yes(),
+    }
+}
 /// Whether a text is an id. Everything else could be read as an option.
 fn id(text: &str) -> bool {
     (7..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -383,10 +426,12 @@ mod tests {
         // What a chat did itself comes along when it was asked for.
         assert_eq!(back.mine, None);
         let mut view = view;
-        view.mine = Some(Mine {
+        view.mine = Some(Ok(Mine {
             commits: view.past.clone(),
             files: vec!["alt/iki \"üç\".txt".into()],
-        });
+        }));
+        assert_eq!(read(&view.write()).unwrap(), view);
+        view.mine = Some(Err("Kayıt \"uzun\".".into()));
         assert_eq!(read(&view.write()).unwrap(), view);
         let older = View::read(&r.dir, Some(1)).unwrap();
         assert!(

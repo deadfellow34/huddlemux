@@ -364,7 +364,7 @@ fn a_long_message_shortens_the_chat_at_its_start() {
     assert!(sent(&a).contains("\"0. uzun"));
     // No chat makes room for words that are too long by themselves.
     a.tab().draft = Content::with_text(&"a".repeat(MOST));
-    assert!(!a.writes() && sees(&a, "en fazla 96 KiB olabilir"));
+    assert!(!a.writes() && sees(&a, "en fazla 96 KB olabilir"));
 }
 
 #[test]

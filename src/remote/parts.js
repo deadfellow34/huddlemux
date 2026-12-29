@@ -64,11 +64,12 @@ function assistant(label = "") {
 
 /** The longest answer of the computer is much shorter. */
 const MOST_BYTES = 16 * 1024 * 1024
+const asJson = async (blob) => JSON.parse(await blob.text())
 /**
  * Asks the computer. What comes back has data only when it said yes. Gives up
  * when nothing comes for a while, not when a slow network takes its time.
  */
-async function request(path, options, patience) {
+async function request(path, options, patience, read = asJson) {
   const stop = new AbortController()
   let timer
   const wait = () => {
@@ -88,7 +89,8 @@ async function request(path, options, patience) {
       size += part.value.length
       if (size > MOST_BYTES) throw new RangeError("Longer than any answer")
     }
-    return { status: reply.status, data: JSON.parse(await new Blob(parts).text()) }
+    const type = reply.headers.get("Content-Type") ?? ""
+    return { status: reply.status, data: await read(new Blob(parts, { type })) }
   } finally {
     clearTimeout(timer)
     // What is still on its way is not wanted any more.

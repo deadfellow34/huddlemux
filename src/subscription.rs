@@ -14,6 +14,7 @@ use crate::{
     progress::Detail,
     quiet::{self, Child},
     rules::{Rules, Ruling},
+    servers::{Order, Server},
     stream::{Event, Sink, Steering, Tool},
 };
 use std::{
@@ -30,6 +31,7 @@ mod claude;
 mod claude_ask;
 mod claude_clear;
 mod claude_compact;
+mod claude_crew;
 mod claude_full;
 mod claude_live;
 mod claude_mode;
@@ -43,6 +45,7 @@ mod codex_answer;
 mod codex_ask;
 mod codex_commands;
 mod codex_compact;
+pub mod codex_crew;
 mod codex_limits;
 mod codex_mode;
 mod codex_model;
@@ -51,17 +54,19 @@ mod codex_plan;
 mod codex_steer;
 pub(crate) mod codex_steps;
 mod codex_stop;
+mod codex_waits;
 mod codex_work;
 mod edits;
 mod helpers;
 mod in_force;
 mod questions;
+mod servers;
 mod steer;
 pub(crate) mod trace;
 #[cfg(test)]
 pub(crate) mod window;
 pub use beside::Told;
-pub(crate) use beside::told as beside_told;
+pub(crate) use beside::{told as beside_told, told_of_servers};
 use claude_ask::End;
 pub(crate) use claude_clear::told as clear_told;
 pub(crate) use codex_compact::told as summary_told;
@@ -142,6 +147,8 @@ fn remark(reply: &mut dyn Sink, text: &str) {
 }
 pub(crate) struct Pipe {
     offers: steer::Offers,
+    /// The version of Codex, for what only the newer ones can do.
+    version: Option<(u32, u32)>,
     /// Claude Code tells its quota beside a turn.
     usage: bool,
     /// The commands with which it leaves the session of the chat.
@@ -162,6 +169,9 @@ pub(crate) struct Pipe {
     dir: std::path::PathBuf,
     /// What the chat was told about settings and servers. None: nobody reads that here.
     told: Option<Told>,
+    servers: servers::Board,
+    /// Whether it was started with the browser of the user.
+    chrome: Option<bool>,
 }
 impl Pipe {
     /// Why the command that this input runs is refused: a deny rule of the user stands in it.
@@ -181,12 +191,9 @@ impl Pipe {
     ) -> Result<Self, String> {
         let mut cmd = spec.command(&chat.cwd)?;
         let provider = chat.connection.provider();
-        if !check
-            && !chat.background
-            && chat.connection == crate::connection::Connection::Codex
-            && let Some(window) = chat.requested_window
-        {
-            cmd.arg("-c").arg(format!("model_context_window={window}"));
+        crate::accounts::enter(&mut cmd, provider, chat.account)?;
+        if !check && !chat.background {
+            crate::context_size::tell(&mut cmd, chat);
         }
         if !check
             && !chat.background
@@ -203,13 +210,20 @@ impl Pipe {
                 _ => {}
             }
         }
+        if !check && !chat.background && crate::subagents::codex_off(chat) {
+            cmd.args(["-c", crate::subagents::CODEX]);
+        }
         let memory = (!check).then(|| persona::memory(&persona::of(chat), provider));
         let memory = memory.flatten();
+        let chrome = persona::chrome(chat).filter(|_| !check);
         match provider {
             Provider::Acp(_) => return Err("ACP bağlantısı gerekli.".into()),
             Provider::Codex => {
                 if let Some(profile) = &chat.native {
                     cmd.arg("--profile").arg(profile);
+                }
+                if !check {
+                    crate::accounts::prepare(chat)?;
                 }
                 if let Some(on) = memory {
                     cmd.args(["-c", &format!("features.memories={on}")]);
@@ -230,9 +244,15 @@ impl Pipe {
                     "--permission-prompt-tool",
                     "stdio",
                 ]);
-                let deny = Rules::for_project(&chat.cwd).for_claude();
+                let deny = denied(chat);
                 if let Some(settings) = claude::settings(chat, memory, &deny, check) {
                     cmd.args(["--settings", &settings]);
+                }
+                // A check needs no browser, and starting with one takes longer.
+                match chrome {
+                    Some(true) => _ = cmd.arg("--chrome"),
+                    Some(false) => _ = cmd.arg("--no-chrome"),
+                    None => {}
                 }
                 if chat.background {
                     cmd.env(foreign::AS_WRITTEN.0, foreign::AS_WRITTEN.1);
@@ -251,10 +271,16 @@ impl Pipe {
                     cmd.arg("--no-session-persistence");
                 }
                 if let Some(id) = &chat.id {
+                    // From the archive of old chats, if it went there.
+                    crate::storage::back(chat.account, id)?;
                     cmd.arg("--resume").arg(id);
                 } else if let Some(from) = chat.fork.as_ref().filter(|_| !check) {
                     cmd.args(fork::flags(from, &spec, chat)?);
                 }
+                if !check {
+                    cmd.args(crate::accounts::prepare(chat)?);
+                }
+                cmd.args(crate::accounts::flags(&spec, chat));
                 if let Some(agent) = &chat.native {
                     cmd.arg("--agent").arg(agent);
                 }
@@ -292,6 +318,7 @@ impl Pipe {
         })?;
         let mut pipe = Self::from_child(child)?;
         pipe.dir = chat.cwd.clone();
+        pipe.chrome = chrome;
         pipe.told = (!check && !chat.background).then(|| chat.told.clone());
         #[cfg(unix)]
         {
@@ -330,7 +357,9 @@ impl Pipe {
             _tree: crate::process_tree::Tree::attach(&child),
             #[cfg(unix)]
             leads: false,
+            chrome: None,
             offers: Default::default(),
+            version: None,
             usage: false,
             clears: vec![],
             probe: None,
@@ -342,6 +371,7 @@ impl Pipe {
             serial: 0,
             dir: Default::default(),
             told: None,
+            servers: Default::default(),
         })
     }
     pub(crate) fn send(&mut self, line: &str) -> Result<(), String> {
@@ -455,10 +485,11 @@ fn rpc(
             codex_ask::control(pipe, &v, None, None)?;
             continue;
         }
-        if let Some(out) = reply.as_deref_mut()
-            && pipe.warned(&v, out)
-        {
-            continue;
+        if let Some(out) = reply.as_deref_mut() {
+            pipe.hear_servers(&v, None, out);
+            if pipe.warned(&v, out) {
+                continue;
+            }
         }
         if v["id"].number::<u32>() != Some(id) {
             continue;
@@ -511,7 +542,7 @@ pub(crate) fn signed_in(
     match chat.connection.provider() {
         Provider::Acp(_) => Err("ACP bağlantısı gerekli.".into()),
         Provider::Codex => codex_account(&mut pipe, false, reply),
-        Provider::Claude => claude_start(&mut pipe, None, reply),
+        Provider::Claude => claude_start(&mut pipe, None, false, reply),
     }
 }
 
@@ -540,9 +571,12 @@ fn codex_account(
         if chats { more } else { "" }
     );
     let hello = rpc(pipe, 1, "initialize", &init, reply.as_deref_mut())?;
-    if let (Some((spec, cwd)), Some(v)) = (pipe.probe.take(), json::parse(&hello)) {
+    let hello = json::parse(&hello).unwrap_or(Value::Null);
+    let hello = &hello["result"];
+    pipe.version = codex_crew::version(hello["userAgent"].text());
+    if let Some((spec, cwd)) = pipe.probe.take().filter(|_| hello.exists()) {
         let stop = || reply.as_deref().is_some_and(|out| out.cancelled());
-        pipe.offers = steer::offers(&v["result"], &spec, &cwd, &stop)
+        pipe.offers = steer::offers(hello, &spec, &cwd, &stop)
     }
     pipe.send(r#"{"method":"initialized"}"#)?;
     let line = rpc(pipe, 2, "account/read", r#"{"refreshToken":false}"#, reply)?;
@@ -578,9 +612,18 @@ fn codex_start(
     if chat.background {
         fields.push(r#""sandbox":"read-only""#.into());
     }
-    if let Some(words) = persona::of(chat).words() {
+    let shows = !chat.background && reply.questions();
+    let waits = codex_waits::wish(pipe.version, shows);
+    if let Some(words) = codex_waits::beside(persona::of(chat).words(), waits.as_ref()) {
         let words = codex_mode::beside_own(pipe, &chat.cwd, &words, reply)?;
         fields.push(format!(r#""developerInstructions":{}"#, quote(&words)));
+    }
+    let mut settings: Vec<_> = waits.iter().map(|wish| wish.switch.to_owned()).collect();
+    if codex_crew::takes(pipe.version) && !chat.background {
+        settings.extend(codex_crew::wish(pipe, &chat.cwd, reply)?)
+    }
+    if !settings.is_empty() {
+        fields.push(format!(r#""config":{{{}}}"#, settings.join(",")))
     }
     let method = if let Some(id) = &chat.id {
         fields.push(format!(r#""threadId":{},"excludeTurns":true"#, quote(id)));
@@ -632,16 +675,23 @@ pub(crate) fn whole_turns(spec: &crate::discovery::LaunchSpec, cwd: &std::path::
     steer::schema(spec, cwd, &|| false).is_some_and(|offers| offers.fork)
 }
 /// `words`: what the user has told all assistants. Claude Code puts it behind its own
-/// instructions, and keeps it with the chat.
+/// instructions, and keeps it with the chat. `suggests`: it is asked for what the user could
+/// write next. An older one does not know that and goes on without.
 fn claude_start(
     pipe: &mut Pipe,
     words: Option<&str>,
+    suggests: bool,
     mut reply: Option<&mut (dyn Sink + '_)>,
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now();
     let words = words.map(|words| format!(r#","appendSystemPrompt":{}"#, quote(words)));
+    let next = if suggests {
+        r#","promptSuggestions":true"#
+    } else {
+        ""
+    };
     pipe.send(&format!(
-        r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}}}}}"#,
+        r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}{next}}}}}"#,
         words.unwrap_or_default()
     ))?;
     loop {
@@ -711,7 +761,11 @@ enum Own {
 /// The deny rules that only the process itself keeps, where it asks nobody.
 fn denied(chat: &Chat) -> Vec<String> {
     match chat.connection.provider() {
-        Provider::Claude if !chat.background => Rules::for_project(&chat.cwd).for_claude(),
+        Provider::Claude if !chat.background => {
+            let mut all = Rules::for_project(&chat.cwd).for_claude();
+            all.extend(crate::subagents::claude_off(chat));
+            all
+        }
         _ => Vec::new(),
     }
 }
@@ -720,16 +774,22 @@ pub struct Backend {
     pipe: Pipe,
     pub id: Option<String>,
     provider: Provider,
+    account: crate::accounts::Account,
     cwd: std::path::PathBuf,
     turn: u32,
+    /// The window does not know yet under which name the new chat is on the disk.
+    unnamed: bool,
     requested_window: Option<u64>,
     subagent_limit: Option<std::num::NonZeroU8>,
+    no_agents: bool,
     effort: Option<String>,
     model: Option<String>,
     plan: claude_plan::Plan,
     modes: codex_mode::Modes,
     rights: claude_mode::Modes,
     mail: claude_steer::Mail,
+    /// What the sub-agents of Claude Code run with.
+    crew: claude_crew::Crew,
     turns: codex_stop::Turns,
     goal: codex_own::Goal,
     stead: codex_model::Stead,
@@ -742,6 +802,8 @@ pub struct Backend {
     helpers: helpers::Helpers,
     /// What Claude Code said of its mode between two turns.
     ruled: Vec<Vec<u8>>,
+    /// What it thinks that the user could write next.
+    next: Option<String>,
     /// When the last line between two turns was read.
     quiet: Instant,
     /// The process has ended.
@@ -805,7 +867,8 @@ impl Backend {
             }
             Provider::Claude => {
                 let words = persona::of(chat).words();
-                claude_start(&mut pipe, words.as_deref(), Some(reply))
+                let suggests = chat.suggests && !chat.background;
+                claude_start(&mut pipe, words.as_deref(), suggests, Some(reply))
                     .map_err(|why| claude_mode::unfit(chat, why, reply))?;
                 rights = claude_mode::Modes::new(chat, past);
                 chat.id.clone()
@@ -815,17 +878,21 @@ impl Backend {
             pipe,
             id,
             provider: chat.connection.provider(),
+            account: chat.account,
             cwd: chat.cwd.clone(),
             reported_diff: String::new(),
             turn: 3,
+            unnamed: chat.id.is_none(),
             requested_window: chat.requested_window,
             subagent_limit: chat.subagent_limit,
+            no_agents: crate::subagents::codex_off(chat),
             effort: chat.effort.clone(),
             model: chat.model.clone(),
             plan: Default::default(),
             modes,
             rights,
             mail: Default::default(),
+            crew: Default::default(),
             turns: Default::default(),
             commands,
             background: chat.background,
@@ -834,6 +901,7 @@ impl Backend {
             own: Own::None,
             helpers: Default::default(),
             ruled: Vec::new(),
+            next: None,
             goal: Default::default(),
             stead: Default::default(),
             quiet: Instant::now(),
@@ -877,6 +945,9 @@ impl Backend {
     pub(crate) fn pass_on(&mut self, out: &mut dyn Sink) {
         if self.provider != Provider::Claude {
             return;
+        }
+        if let Some(next) = self.next.take() {
+            out.event(Event::Next(next))
         }
         for line in std::mem::take(&mut self.ruled) {
             if let Some(v) = json::parse(&line)
@@ -925,13 +996,19 @@ impl Backend {
             Provider::Acp(_) => Ok(Ready::Yes),
         }
     }
-    /// Whether the connection can go on with the model and the effort of the chat.
-    pub fn reconfigure(&mut self, chat: &Chat) -> bool {
+    /// Whether the connection can go on with the model and the effort of the chat. `crew`: its
+    /// sub-agents still work.
+    pub fn reconfigure(&mut self, chat: &Chat, crew: bool) -> bool {
         // Both CLIs read their concurrency limit at startup. Resume this same
         // session with the new setting before sending the next message.
-        if self.subagent_limit != chat.subagent_limit
-            || self.requested_window != chat.requested_window
+        if self.account != chat.account
+            || self.subagent_limit != chat.subagent_limit
+            || self.no_agents != crate::subagents::codex_off(chat)
+            // Another size is no reason to end sub-agents or to hold the message back. It
+            // comes with the first message after them.
+            || self.requested_window != chat.requested_window && !crew
             || self.deny != denied(chat)
+            || self.pipe.chrome != persona::chrome(chat)
         {
             return false;
         }
@@ -1005,6 +1082,23 @@ impl Backend {
         let way = way((self.provider, &self.chores, &self.turns), crew, id);
         end(way, &mut self.pipe)
     }
+    /// The MCP servers that it has. None any more when its process is gone.
+    pub(crate) fn servers(&self) -> &[Server] {
+        if self.gone {
+            &[]
+        } else {
+            self.pipe.servers.rows()
+        }
+    }
+    /// Something about them is still to be asked or answered.
+    pub(crate) fn tends(&self) -> bool {
+        !self.gone && self.pipe.servers.busy()
+    }
+    /// What the user wants of one of them between two turns.
+    pub(crate) fn order_server(&mut self, order: Order) -> Result<(), String> {
+        let line = self.pipe.servers.order(order, self.provider);
+        line.map_or(Ok(()), |line| self.pipe.send(&line))
+    }
     /// Reads what the assistant has begun to say by itself, as a turn.
     pub(crate) fn listen(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
         reply.state().progress.phase = "Yanıt bekleniyor".into();
@@ -1054,6 +1148,9 @@ impl Backend {
         use mpsc::TryRecvError;
         let mut changed = false;
         self.chores.comes();
+        // Whether the program is still there is seen by the lines below.
+        let thread = self.id.clone().unwrap_or_default();
+        let _ = self.pipe.tend_servers(self.provider, &thread);
         if self.lonely() {
             self.unheard()
         }
@@ -1092,10 +1189,22 @@ impl Backend {
                 self.commands.see(&v, None);
                 self.chores.codex(&v);
                 changed |= self.helpers.codex(id, &v, r);
+            } else {
+                self.chores.details(&v);
             }
             let (mut keep, mut asks) = (false, false);
+            if self.provider == Provider::Codex {
+                let kept = self.hears() && beside::about(&v);
+                self.pipe.servers.codex(&v, Some(id), kept);
+            }
             match self.provider {
+                _ if self.pipe.servers.heard(&v).is_some() => (),
                 Provider::Claude if self.chores.claude(&v) => (),
+                Provider::Claude if v["type"].text() == "prompt_suggestion" => {
+                    let next = clean(v["suggestion"].text());
+                    let ours = [id, ""].contains(&v["session_id"].text());
+                    self.next = Some(next).filter(|next| ours && next.len() <= 4096)
+                }
                 Provider::Claude if v["type"].text() == "control_request" => {
                     asks = self.may_ask(&v, r);
                     if !asks {
@@ -1105,13 +1214,20 @@ impl Backend {
                 Provider::Claude
                     if v["type"].text() == "system"
                         && (v["session_id"].text().is_empty() || v["session_id"].text() == id)
-                        && ["task_id", "tool_use_id", "agent_id"]
+                        && (["task_id", "tool_use_id", "agent_id"]
                             .iter()
-                            .any(|k| r.contains(v[*k].text())) =>
+                            .any(|k| r.contains(v[*k].text()))
+                            | r.tells_flow(&v)) =>
                 {
                     r.claude(&v);
+                    self.crew.look(self.id.as_deref(), &self.cwd, r);
                     changed = true
                 }
+                Provider::Claude
+                    if self.crew.answered(&v, r).is_some_and(|new| {
+                        changed |= new;
+                        true
+                    }) => {}
                 Provider::Claude if self.rights.concerns(&v) => self.ruled.push(line.clone()),
                 // Sub-agents in the background can still change the task list.
                 Provider::Claude => {
@@ -1125,7 +1241,7 @@ impl Backend {
                         if v["type"].text() == "assistant" {
                             r.claude(&v)
                         }
-                        changed |= r.returned(&v) || r.rows.len() != known
+                        changed |= r.returned(&v) | r.spoke(&v) || r.rows.len() != known
                     }
                     keep = !aside
                 }
@@ -1249,6 +1365,7 @@ impl Backend {
                     sink.event(Event::Tool(tool))
                 }
                 end_asked((self.provider, &self.chores, &self.turns), pipe, sink)?;
+                pipe.servers_asked(Provider::Codex, id, sink)?;
                 direction.poll(pipe, sink, id, &turn)
             });
             if reply.cancelled() {
@@ -1276,7 +1393,11 @@ impl Backend {
             if direction.settle(&v, &turn, reply) {
                 continue;
             }
-            if self.limits(&v, reply) || self.pipe.warned(&v, reply) {
+            self.pipe.hear_servers(&v, Some(id), reply);
+            if self.limits(&v, reply)
+                || self.pipe.warned(&v, reply)
+                || self.pipe.servers_heard(&v, reply)
+            {
                 continue;
             }
             if v["id"].exists() {
@@ -1338,7 +1459,9 @@ impl Backend {
                 && ((p["threadId"].text() == id && !here.is_empty() && p["turnId"].text() == here)
                     || known)
             {
-                reply.state().progress.agents.codex(id, p);
+                let hud = reply.state();
+                hud.progress.agents.led(&hud.model, &hud.effort);
+                hud.progress.agents.codex(id, p);
                 reply.agents();
                 continue;
             }
@@ -1487,7 +1610,11 @@ impl Backend {
         }
     }
     /// Now a message can go into the turn, and a copy of the chat can end with it.
-    fn codex_named(&self, id: &str, turn: &str, reply: &mut (dyn Sink + '_)) {
+    fn codex_named(&mut self, id: &str, turn: &str, reply: &mut (dyn Sink + '_)) {
+        // Its log grows from now on. Whoever shows this chat has to know that it is this one.
+        if std::mem::take(&mut self.unnamed) && safe_id(id) {
+            reply.event(Event::Session(id.into()))
+        }
         reply.event(Event::Mark(fork::Fork::new(id, Some(turn))));
         if self.pipe.offers.steer && !turn.is_empty() {
             reply.steering(Steering::Ready)
@@ -1519,6 +1646,7 @@ impl Backend {
         // The error that Claude Code named last.
         let mut named = String::new();
         self.plan.begin();
+        self.crew.begin();
         self.tell_refused(reply);
         loop {
             // Nobody watches a task in the background.
@@ -1528,6 +1656,7 @@ impl Backend {
                     return Ok(());
                 }
                 end_asked((self.provider, &self.chores, &self.turns), pipe, sink)?;
+                pipe.servers_asked(Provider::Claude, "", sink)?;
                 let id = self.id.as_deref();
                 self.rights.poll(pipe, &mut self.lock, id, sink)?;
                 self.mail.poll(pipe, id.unwrap_or_default(), sink)
@@ -1552,10 +1681,19 @@ impl Backend {
                 }
                 continue;
             }
+            if let Some(new) = self.crew.answered(&v, &mut reply.state().progress.agents) {
+                if new {
+                    reply.agents()
+                }
+                continue;
+            }
+            if self.pipe.servers_heard(&v, reply) {
+                continue;
+            }
             if self.mail.see(&v, reply) {
                 self.rights.begun(reply)?
             }
-            let came = self.chores.comes();
+            let came = self.chores.comes() | self.chores.details(&v);
             if self.chores.plans(&v) || came {
                 reply.event(Event::Chores(self.chores.rows().to_vec()))
             }
@@ -1588,10 +1726,11 @@ impl Backend {
                         .iter()
                         .any(|b| matches!(b["name"].text(), "Agent" | "Task"))
             {
-                reply.state().progress.agents.claude(&v);
+                self.claude_crew(&v, reply)?;
                 reply.agents();
             }
-            if reply.state().progress.agents.returned(&v) {
+            let crew = &mut reply.state().progress.agents;
+            if crew.returned(&v) | crew.spoke(&v) {
                 reply.agents()
             }
             // Also from sub-agents: they share the task list of the session.
@@ -1670,6 +1809,9 @@ impl Backend {
                         }
                     }
                     self.pipe.missing(&v, reply);
+                    if self.pipe.servers.claude(&v) {
+                        self.pipe.tell_servers(reply)
+                    }
                     self.claude_named(reply)?;
                     self.rights.opened(&v, self.mail.ours(), reply)?
                 }

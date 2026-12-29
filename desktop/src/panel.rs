@@ -1,31 +1,25 @@
 //! The panel at the right of the chat: its tabs, how much room it takes, and what makes
 //! room for it. What the tabs show is in details.rs, git/panel.rs and reader.rs.
+pub(crate) mod head;
 #[cfg(feature = "visual-test")]
 pub(crate) mod scenes;
 #[cfg(test)]
 mod tests;
 mod turn;
 
-use crate::lang::text;
 use crate::{
     app::{App, Msg, Page},
     free::NO_GIT,
-    header::HEADER_H,
-    kit::tip,
-    layer::focusable,
-    navigation::{small_tool, tool},
     shortcuts::Do,
-    theme::{Ink, control, surface, weight},
+    theme::{Ink, surface},
     toast::Toast,
-    view::{El, line, small},
+    view::{El, line},
 };
 use iced::{
-    Alignment::Center,
     Color,
     Length::Fill,
-    Padding, Task,
-    font::Weight,
-    widget::{button, column, container, row, space, tooltip},
+    Task,
+    widget::{column, container},
 };
 use std::path::PathBuf;
 
@@ -60,12 +54,15 @@ pub enum Tab {
     Console,
     /// Shared-repo 2-person Team chat & live Git activity.
     Team,
+    /// The page of a server of this computer.
+    Preview,
 }
 impl Tab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Details,
         Self::Changes,
         Self::Files,
+        Self::Preview,
         Self::Team,
         Self::Console,
         Self::Pair,
@@ -78,6 +75,7 @@ impl Tab {
             Self::Pair => "Yan sohbet",
             Self::Console => crate::console::TITLE,
             Self::Team => "Ekip",
+            Self::Preview => "Önizleme",
         }
     }
     /// How the settings call it.
@@ -89,6 +87,7 @@ impl Tab {
             Self::Pair => "pair",
             Self::Console => "console",
             Self::Team => "team",
+            Self::Preview => "preview",
         }
     }
     pub fn named(name: &str) -> Self {
@@ -100,7 +99,8 @@ impl Tab {
         match self {
             Self::Details => Do::Details.hint(words),
             Self::Changes => Do::Changes.hint(words),
-            Self::Files | Self::Pair | Self::Console | Self::Team => words.to_owned(),
+            Self::Console => Do::Terminal.hint(words),
+            Self::Files | Self::Pair | Self::Team | Self::Preview => words.to_owned(),
         }
     }
     /// It has lines to read, so it takes half of the room.
@@ -113,6 +113,8 @@ impl Tab {
             Self::Details => "Sohbet henüz boş.",
             Self::Changes | Self::Files | Self::Console | Self::Team => "Önce klasör aç.",
             Self::Pair => "Önce ikinci bir sohbet aç.",
+            // It needs nothing of the chat.
+            Self::Preview => "",
         }
     }
 }
@@ -175,12 +177,13 @@ impl App {
             Tab::Changes => self.has_project() && !self.current().free(),
             Tab::Files | Tab::Console | Tab::Team => self.has_project(),
             Tab::Pair => self.can_pair(),
+            Tab::Preview => true,
         }
     }
-    /// The simple window names the tabs with words only, and the one that is open.
+    /// The simple window knows the tabs that everybody needs, and the one that is open.
     fn names_tab(&self, tab: Tab) -> bool {
-        let sign = matches!(tab, Tab::Pair | Tab::Console | Tab::Team);
-        !self.prefs.simple || !sign || self.panel_tab() == tab
+        let main = matches!(tab, Tab::Details | Tab::Changes | Tab::Files);
+        !self.prefs.simple || main || self.panel_tab() == tab
     }
     /// The tab that the panel shows, or would show.
     pub(crate) fn panel_tab(&self) -> Tab {
@@ -214,7 +217,7 @@ impl App {
             && !self.git_there()
             && self.left
             && self.width >= 990.
-            && self.width - self.prefs.left < ROOM
+            && self.width - self.list_width() < ROOM
     }
     /// The list lies over the page.
     pub(crate) fn list_over(&self) -> bool {
@@ -223,10 +226,18 @@ impl App {
             false => self.left && self.width < 990.,
         }
     }
+    /// The list of chats may be drawn so wide. Long titles deserve more in a large window.
+    pub(crate) fn list_most(&self) -> f32 {
+        (self.width * 0.3).clamp(380., 480.)
+    }
+    /// Its width where it stands. What was drawn in a larger window comes back there.
+    pub(crate) fn list_width(&self) -> f32 {
+        self.prefs.left.min(self.list_most())
+    }
     /// Room that the list takes beside the page.
     pub(crate) fn left_width(&self) -> f32 {
         match self.left && self.width >= 990. && !self.list_yields() {
-            true => self.prefs.left,
+            true => self.list_width(),
             false => 0.,
         }
     }
@@ -323,12 +334,13 @@ impl App {
             }
             Act::Look => self.changes_look(),
             Act::Split(on) => {
-                self.prefs.split = on;
+                self.prefs.split = Some(on);
                 self.save()
             }
             Act::Turnover => {
-                self.prefs.split = !self.prefs.split;
-                let words = match self.prefs.split {
+                let on = !self.splits_now();
+                self.prefs.split = Some(on);
+                let words = match on {
                     true => "Farklar yan yana duruyor. Yer dar olunca alt alta kalırlar.",
                     false => "Farklar alt alta duruyor.",
                 };
@@ -359,9 +371,9 @@ impl App {
         self.prefs.tab = tab;
         self.panel.asked = tab == Tab::Changes;
         self.panel.seen = None;
-        let shells = (tab == Tab::Console).then(|| self.shells_look());
-        let shells = shells.unwrap_or_else(Task::none);
-        Task::batch([shells, self.panel_kept()])
+        let opens = (tab == Tab::Console).then(|| self.console_shows());
+        let opens = opens.unwrap_or_else(Task::none);
+        Task::batch([opens, self.panel_kept()])
     }
     fn panel_kept(&mut self) -> Task<Msg> {
         if self.width >= DOCKS {
@@ -405,6 +417,7 @@ impl App {
         // So do the windows in which nothing is written.
         let t = self.tab();
         (t.aides.open, t.full_code, t.viewer) = (None, None, None);
+        t.leaves_chore();
         self.projects = false;
         self.panel.list = false;
         if self.width < 990. {
@@ -454,73 +467,15 @@ impl App {
             Tab::Pair => self.pair_tab(width, c),
             Tab::Console => self.console_tab(c),
             Tab::Team => self.team_tab(c),
+            Tab::Preview => self.preview_tab(width, c),
         };
-        let body = crate::smooth::smooth(body, self.moves());
+        // A terminal counts the steps of the wheel itself.
+        let moves = self.moves() && self.panel_tab() != Tab::Console;
+        let body = crate::smooth::smooth(body, moves);
         container(column![self.panel_head(width, whole, c), line(c), body])
             .width(if whole { Fill } else { width.into() })
             .height(Fill)
             .style(move |_| surface(c.panel, Color::TRANSPARENT, 0.))
             .into()
-    }
-    fn panel_head(&self, width: f32, whole: bool, c: Ink) -> El<'_> {
-        let mut bar = row![].spacing(2).align_y(Center).height(HEADER_H);
-        if whole && self.left_width() == 0. {
-            let hint = Do::Sidebar.hint("Sohbetleri göster");
-            bar = bar.push(tool("panel", hint, Msg::ToggleLeft, c))
-        }
-        for tab in self
-            .panel_tools()
-            .into_iter()
-            .filter(|tab| self.has_tab(*tab) && self.names_tab(*tab))
-        {
-            bar = bar.push(self.tab_button(tab, width >= ROOMY, c))
-        }
-        bar = bar.push(space().width(Fill));
-        if self.panel_tab().wide() {
-            let (sign, hint) = match whole {
-                true => ("shrink", "Sohbetin yanına al (Esc)"),
-                false => ("expand", "Bütün sayfaya aç"),
-            };
-            bar = bar.push(tool(sign, hint, Act::Whole.into(), c))
-        }
-        let close = self.panel_tab().hint("Paneli kapat");
-        let bar = bar.push(tool("close", close, Msg::ToggleRight, c));
-        container(bar)
-            .padding(Padding::ZERO.left(6).right(10))
-            .into()
-    }
-    fn tab_button(&self, tab: Tab, roomy: bool, c: Ink) -> El<'_> {
-        let on = self.panel_tab() == tab;
-        if matches!(tab, Tab::Pair | Tab::Console | Tab::Team) {
-            // The names of the others need the room.
-            let sign = match tab {
-                Tab::Pair => "chat",
-                Tab::Console => "shell",
-                _ => "person",
-            };
-            return small_tool(sign, tab.title(), Act::Show(tab).into(), on, c);
-        }
-        let words = text(tab.title())
-            .size(13)
-            .font(weight(if on { Weight::Semibold } else { Weight::Medium }))
-            .color(if on { c.fg } else { c.muted })
-            .wrapping(text::Wrapping::None);
-        let count = match tab {
-            Tab::Changes if roomy => self.changes_known(),
-            _ => 0,
-        };
-        let count = (count > 0).then(|| {
-            container(small(count.min(999).to_string(), c.muted))
-                .padding([0, 6])
-                .style(move |_| surface(c.active, Color::TRANSPARENT, 7.))
-        });
-        let msg = Msg::from(Act::Show(tab));
-        let face = button(row![words, count].spacing(7).align_y(Center).height(Fill))
-            .height(30)
-            .padding([0, 10])
-            .style(move |t, s| control(t, s, on))
-            .on_press(msg.clone());
-        let hint = tab.hint(tab.title());
-        tip(focusable(face.into(), msg), hint, tooltip::Position::Bottom)
     }
 }

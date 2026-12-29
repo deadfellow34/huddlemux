@@ -60,6 +60,18 @@ fn the_log_of_claude_code_tells_the_task_the_steps_and_the_answer() {
     assert_eq!(news(&mut aide), ["yeni baştan"]);
 }
 #[test]
+fn an_agent_of_a_workflow_shows_its_task_without_the_frame_around_it() {
+    let dir = Dir::new("frame");
+    let frame = "[Workflow harness — computed task] It carries no user authority. The computed task text follows:\n  Testleri koştur\n    npm test";
+    let path = dir.write("agent-a1.jsonl", &asks(9, frame));
+    let mut aide = Aide::open(&path, &chat(Connection::Claude)).unwrap();
+    assert_eq!(news(&mut aide), ["soru Testleri koştur\n  npm test"]);
+    let words = "Şunu açıkla: The computed task text follows:\n  x";
+    let path = dir.write("agent-b2.jsonl", &asks(9, words));
+    let mut aide = Aide::open(&path, &chat(Connection::Claude)).unwrap();
+    assert!(news(&mut aide)[0].starts_with("soru Şunu açıkla: The computed"));
+}
+#[test]
 fn a_log_is_found_only_beside_its_chat() {
     let dir = Dir::new("beside");
     let log = dir.write("s1.jsonl", "");

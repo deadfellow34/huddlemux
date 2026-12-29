@@ -54,7 +54,7 @@ fn worked(app: &mut App) {
     let mut watch = Watch::begin(&app.records, &chat).unwrap();
     during(&work);
     watch.end();
-    turn(app, ASK, ANSWER, watch.compare());
+    turn(app, ASK, ANSWER, watch.compare(&chat));
 }
 fn show(app: &mut App, tab: Tab) -> Task<Msg> {
     let panel = app.update(Act::Show(tab).into());

@@ -87,7 +87,11 @@ pub fn lock(path: &Path, wait: bool) -> Result<Lock, String> {
     Ok(Lock(f, 0))
 }
 pub fn session_lock(c: Connection, id: &str) -> Result<Lock, String> {
-    let dir = own()?.join("locks");
+    session_lock_in(&own()?, c, id)
+}
+/// The same for the data folder of a given home.
+pub(crate) fn session_lock_in(own: &Path, c: Connection, id: &str) -> Result<Lock, String> {
+    let dir = own.join("locks");
     private(&dir).map_err(|e| e.to_string())?;
     let key = crate::takeover::key(c, id);
     let mut lock = lock(&dir.join(format!("{key:016x}.lock")), false)?;
@@ -97,6 +101,10 @@ pub fn session_lock(c: Connection, id: &str) -> Result<Lock, String> {
 /// Replaces a file of the user or of a project. It keeps its rights, a link goes on pointing
 /// to the same file, and a new one is as open to others as the user has it.
 pub fn overwrite(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    overwrite_if(path, bytes, &|| true)
+}
+/// The same, if it still is as somebody has seen it when the new one is ready.
+pub(crate) fn overwrite_if(path: &Path, bytes: &[u8], same: &dyn Fn() -> bool) -> io::Result<()> {
     let real = match fs::symlink_metadata(path) {
         Ok(_) => path.canonicalize()?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
@@ -119,6 +127,9 @@ pub fn overwrite(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        if !same() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
         fs::rename(&tmp, &real)
     })();
     if result.is_err() {
@@ -260,6 +271,7 @@ pub fn background(cmd: &mut Command) -> &mut Command {
 }
 pub fn local(cmd: &mut Command, cwd: &Path) {
     background(cmd).current_dir(cwd).env("PWD", cwd);
+    crate::accounts::leave(cmd);
     for (name, _) in env::vars_os() {
         let n = name.to_string_lossy().to_ascii_uppercase();
         if n.ends_with("_API_KEY")

@@ -9,7 +9,8 @@ use crate::{
     ssh::{Profile, Ui, devices},
 };
 use iced::Task;
-use std::fmt;
+use serde_json::{Map, Value};
+use std::{fmt, path::Path};
 
 /// What the files say. The numbers tell how far this window was when they were read.
 #[derive(Clone)]
@@ -21,6 +22,16 @@ pub struct News {
 impl fmt::Debug for News {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("News")
+    }
+}
+impl News {
+    /// Settings and notes in the files of this folder. `asked` is what `Prefs::known` says.
+    pub(crate) fn read_in(home: &Path, asked: Map<String, Value>, notes: u64) -> Self {
+        Self {
+            prefs: many::News::read_in(home, asked).ok(),
+            notes: Notes::read_in(home).ok().map(|file| (file, notes)),
+            computers: None,
+        }
     }
 }
 impl App {
@@ -50,6 +61,7 @@ impl App {
         if news.prefs.is_some_and(|news| self.prefs.follow(news)) {
             self.homes_kept();
             tasks.push(self.adapt(&before));
+            tasks.push(self.begin_told(&before));
             self.filter()
         }
         let named = |(file, turn)| self.notes.follow(file, turn);

@@ -2,9 +2,11 @@
 use super::{
     Call, Pane, Side,
     amend::Amend,
+    away::Away,
     card::Plan,
     mine::Told,
     order::{self, Order},
+    past::Hunt,
     place::Place,
     request::Hub,
     run::{Last, Run, What},
@@ -128,7 +130,9 @@ pub struct Repo {
     pub(super) plan: Option<Plan>,
     /// What was thrown away and can come again.
     pub(super) bin: Bin,
-    pub(super) aside: Option<Box<Aside>>,
+    /// The same on another computer: what would come next.
+    pub(super) thrown: String,
+    pub(super) aside: Option<Away>,
     /// The file whose menu is open.
     pub(super) aimed: String,
     /// The address of a remote repository.
@@ -137,10 +141,12 @@ pub struct Repo {
     /// The pull request of the branch.
     pub(super) hub: Hub,
     pub(super) past: Vec<Entry>,
-    pub(super) filters: huddlemux_core::git::log::Filter,
-    pub(super) applied_filters: huddlemux_core::git::log::Filter,
+    /// What is looked for among them.
+    pub(super) hunt: Hunt,
     /// There are no older commits.
     pub(super) past_ends: bool,
+    /// How many commits were not sent when the list was last wanted below a clean tree.
+    past_ahead: u32,
     pub(super) brought: Brought,
     /// What a chat of the folder did itself, and whether that is being read.
     pub(super) told: Option<Told>,
@@ -257,6 +263,31 @@ impl Repo {
             None => "../".repeat(self.below.matches('/').count()) + path,
         }
     }
+    /// What was thrown away last and can come again.
+    pub(super) fn returns_next(&self) -> Option<String> {
+        match self.far {
+            true => Some(self.thrown.clone()).filter(|name| !name.is_empty()),
+            false => self.bin.title(),
+        }
+    }
+    /// The latest commits belong below the word that nothing changed, and are missing or old.
+    pub(super) fn past_due(&mut self) -> bool {
+        let oid = self.status.as_ref().map(|s| s.oid.clone());
+        let clean = self.pane == Pane::Changes && self.changes().is_empty();
+        let Some(oid) = oid.filter(|oid| clean && !oid.is_empty()) else {
+            return false;
+        };
+        // They are not those that somebody looked for in the history.
+        if !self.hunt.asked.empty() {
+            self.hunt = Hunt::default();
+            self.past.clear();
+            self.past_ends = false
+        }
+        // A push changes nothing but the marks of what was not sent.
+        let ahead = self.status.as_ref().map_or(0, |s| s.ahead);
+        let same = std::mem::replace(&mut self.past_ahead, ahead) == ahead;
+        !same || self.past.first().is_none_or(|top| top.id != oid)
+    }
     /// The file or commit after the open one, or before it.
     pub(super) fn neighbour(&self, down: bool) -> Option<Side> {
         if self.pane == Pane::Chat {
@@ -269,11 +300,11 @@ impl Repo {
             return rows.into_iter().nth(next);
         }
         let rows: Vec<&str> = match self.pane {
-            Pane::Changes => {
+            Pane::Changes if !self.lists_past() => {
                 let rows = self.order.files();
                 rows.map(|i| self.changes()[i].path.as_str()).collect()
             }
-            Pane::Past => self.past.iter().map(|e| e.id.as_str()).collect(),
+            Pane::Changes | Pane::Past => self.past.iter().map(|e| e.id.as_str()).collect(),
             Pane::Whole => {
                 let files = self.brought.files().iter();
                 files.map(|f| f.path.as_str()).collect()
@@ -293,8 +324,8 @@ impl Repo {
         };
         let name = (*rows.get(next)?).to_owned();
         Some(match self.pane {
-            Pane::Changes => Side::File(name),
-            Pane::Past | Pane::Chat => Side::Commit(name),
+            Pane::Changes if !self.lists_past() => Side::File(name),
+            Pane::Changes | Pane::Past | Pane::Chat => Side::Commit(name),
             Pane::Whole => Side::Part(name),
         })
     }
@@ -320,8 +351,12 @@ impl Repo {
             });
         }
         let id = &self.status.as_ref()?.oid;
+        // Somebody reads an older one. It stays until there is a new one.
+        let known = self.past.first().is_some_and(|top| top.id == *id);
+        let reads = |id: &String| known && self.past.iter().any(|e| e.id == *id);
         let last = Side::Commit(id.clone());
-        (!id.is_empty() && self.side != last).then_some(last)
+        let stays = matches!(&self.side, Side::Commit(id) if reads(id));
+        (!id.is_empty() && !stays && self.side != last).then_some(last)
     }
     /// Closes an answer or an output. Gives what a wide page shows instead:
     /// what was open before it, if that is still in the list.
@@ -331,7 +366,9 @@ impl Repo {
         let there = match (&back, self.pane) {
             (Side::All, Pane::Changes) => !self.changes().is_empty(),
             (Side::File(path), Pane::Changes) => self.change(path).is_some(),
-            (Side::Commit(id), Pane::Past) => self.past.iter().any(|e| e.id == *id),
+            (Side::Commit(id), Pane::Changes | Pane::Past) => {
+                self.lists_past() && self.past.iter().any(|e| e.id == *id)
+            }
             (Side::Part(path), Pane::Whole) => self.brought.file(path).is_some(),
             (side, Pane::Chat) => self.owns(side),
             _ => false,
@@ -418,7 +455,11 @@ impl Repo {
                 self.trouble.clear();
                 self.status = Some(status);
                 self.split_look();
-                (self.below, self.aside) = (below, aside);
+                self.below = below;
+                // Another computer tells of it apart from the list.
+                if !self.far {
+                    self.aside = aside.map(|aside| (*aside).into())
+                }
                 self.mend_check()
             }
             Err(e) => {

@@ -90,6 +90,81 @@ fn store(home: &Path, all: &[Changed]) -> Result<(), String> {
     }
     system::atomic(&file, notes.encode().as_bytes()).map_err(|e| e.to_string())
 }
+/// What two computers of the user say about a chat of a third one (alike.rs).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Mark {
+    name: String,
+    folder: String,
+    tint: u8,
+    pub pin: bool,
+}
+impl Mark {
+    fn of(note: &Note) -> Self {
+        Self {
+            name: note.name.clone(),
+            folder: note.folder.clone(),
+            tint: note.tint,
+            pin: false,
+        }
+    }
+    pub fn encode(&self) -> serde_json::Value {
+        let Self {
+            name,
+            folder,
+            tint,
+            pin,
+        } = self;
+        serde_json::json!({"name":name,"folder":folder,"tint":tint,"pin":pin})
+    }
+    pub fn read(v: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            name: tidy(v["name"].as_str()?),
+            folder: folder_name(v["folder"].as_str()?),
+            tint: u8::try_from(v["tint"].as_u64()?)
+                .ok()
+                .filter(|n| *n <= TINTS)?,
+            pin: v["pin"].as_bool()?,
+        })
+    }
+}
+/// Those of the chats whose key begins so, in the text of the file. The pins stand elsewhere.
+pub(crate) fn marks_in(text: &[u8], front: &str) -> BTreeMap<String, Mark> {
+    let all = Notes::parse(text).chats.into_iter();
+    let one = |(key, note): (String, Note)| {
+        let key = key.strip_prefix(front)?.to_owned();
+        let mark = Mark::of(&note);
+        (mark != Mark::default()).then_some((key, mark))
+    };
+    all.filter_map(one).collect()
+}
+/// Puts the new marks in place of the old ones, where those still stand. Tells which.
+pub(crate) fn take_marks(
+    home: &Path,
+    front: &str,
+    marks: BTreeMap<String, (Mark, Mark)>,
+) -> Result<BTreeSet<String>, String> {
+    system::private(home).map_err(|e| e.to_string())?;
+    let _lock = shared::hold(home, "desktop-chats")?;
+    let mut notes = Notes::read_in(home)?;
+    let mut done = BTreeSet::new();
+    for (id, (old, new)) in marks {
+        let note = notes.chats.entry(format!("{front}{id}")).or_default();
+        let old = Mark { pin: false, ..old };
+        if Mark::of(note) == old {
+            (note.name, note.folder, note.tint) = (new.name, new.folder, new.tint);
+            done.insert(id);
+        }
+    }
+    notes.chats.retain(|_, note| *note != Note::default());
+    let text = notes.encode();
+    // Nobody could read a file that is too large.
+    if json::parse(text.as_bytes()).is_none() {
+        return Err("Sohbet adları için yer kalmadı.".into());
+    }
+    let file = home.join(FILE);
+    system::atomic(&file, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(done)
+}
 /// Writes what was handed over.
 pub(crate) fn save() -> Result<(), String> {
     CHANGED.write(|all| store(&system::own()?, all)).map(|_| ())
@@ -100,7 +175,7 @@ impl Notes {
         let read = system::own().and_then(|home| Self::read_in(&home));
         read.unwrap_or_default()
     }
-    fn read_in(home: &Path) -> Result<Self, String> {
+    pub(crate) fn read_in(home: &Path) -> Result<Self, String> {
         let text = shared::text(&home.join(FILE));
         let text = text.map_err(|e| format!("Sohbet notları okunamadı. {e}"))?;
         Ok(text.map_or_else(Self::default, |data| Self::parse(&data)))

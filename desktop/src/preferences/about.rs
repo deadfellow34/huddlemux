@@ -21,7 +21,12 @@ use iced::{
 };
 use std::path::Path;
 mod latest;
+mod load;
+mod release;
+mod renew;
+mod setup;
 use latest::{PROJECT, Version};
+pub(crate) use renew::tidy;
 
 /// Width of the names of the facts.
 const NAMES: f32 = 132.;
@@ -42,6 +47,7 @@ pub struct About {
     cache_bytes: Option<u64>,
     measuring: bool,
     measured: u64,
+    renewal: renew::Renewal,
 }
 #[derive(Clone, Debug)]
 pub enum News {
@@ -55,6 +61,7 @@ pub enum News {
     ClearCache,
     CacheCleared(u64),
     Measured(u64, u64),
+    Renew(renew::Act),
 }
 impl From<News> for Msg {
     fn from(news: News) -> Self {
@@ -135,9 +142,12 @@ impl App {
                     if !v.newer() || !self.prefs.auto_update {
                         return Task::none();
                     }
-                    let msg =
-                        format!("Huddlemux {v} hazır. Ayarlar → Hakkında’dan indirebilirsin.");
-                    return self.toast(crate::toast::Toast::new(msg));
+                    let name = match self.about.renewal.here() {
+                        true => "İndir ve kur",
+                        false => "İndir",
+                    };
+                    let toast = crate::toast::Toast::new(format!("Huddlemux {v} hazır."));
+                    return self.toast(toast.action(name, renew::Act::Load.into()));
                 }
             }
             News::ClearCache => {
@@ -145,6 +155,7 @@ impl App {
                     News::CacheCleared(left).into()
                 });
             }
+            News::Renew(act) => return self.renew(act),
             News::Measured(revision, bytes) => {
                 self.about.measuring = false;
                 if revision == crate::fast_cache::revision() {
@@ -169,7 +180,6 @@ impl App {
             press(title, Look::Outline, open(url))
         };
         let latest = self.about.latest.as_ref();
-        let newer = latest.and_then(|told| told.as_ref().ok().filter(|v| v.newer()));
         let more = match latest {
             _ if self.about.asking => ", yenisi soruluyor…".to_owned(),
             Some(Ok(version)) if version.newer() => format!(", {version} hazır"),
@@ -177,13 +187,12 @@ impl App {
             _ => String::new(),
         };
         let version = format!("Sürüm {}{more}", env!("HUDDLEMUX_VERSION"));
-        let act = match newer {
-            Some(version) => press("İndir", Look::Primary, open(version.page())),
-            None => {
-                let ask = (!self.about.asking).then(|| News::Ask.into());
-                press("Güncellemeyi denetle", Look::Outline, ask)
-            }
-        };
+        let (renewal, act) = self.renewal_view(c);
+        let act = act.or_else(|| {
+            let ask = (!self.about.asking).then(|| News::Ask.into());
+            let ask = press("Güncellemeyi denetle", Look::Outline, ask);
+            renewal.is_none().then_some(ask)
+        });
         let name = text("Huddlemux Desktop")
             .size(17)
             .font(weight(Weight::Semibold));
@@ -273,7 +282,7 @@ impl App {
         ];
         let auto_update = setting(
             "Açılışta güncellemeyi denetle",
-            "Yeni Huddlemux sürümü çıktığında Hakkında sayfasında bildirir.",
+            "Yeni sürüm çıkınca haber verir. Sen istemeden hiçbir şey indirilmez.",
             switch(
                 self.prefs.auto_update,
                 super::Set::AutoUpdate(!self.prefs.auto_update).into(),
@@ -296,12 +305,13 @@ impl App {
             c,
         );
         let guide = self.about.safety.then(|| small(
-            "“İndir” düğmesi GitHub sürüm sayfasını açar. Kurulumdan önce ayarlarını yedekle ve dosyanın SHA-256 değerini yayımlanan özetle karşılaştır. Geri dönmek için Sürümler’den önceki paketi seç. Yeni verilerin eski sürümle uyumunu kontrol et.",
+            "Windows’ta “İndir ve kur” kurulumu GitHub’dan alır, SHA-256 özetini iki yerden doğrular ve programı kapatıp yenisini açar. Diğer sistemlerde sürüm sayfası açılır, dosyayı yayımlanan özetle kendin karşılaştır. Geri dönmek için Sürümler’den önceki paketi seç. Yeni verilerin eski sürümle uyumunu kontrol et.",
             c.muted
         ));
         column![
             column![
                 head,
+                renewal,
                 trouble,
                 row![
                     press(

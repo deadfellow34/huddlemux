@@ -266,10 +266,7 @@ fn it_says_why_it_cannot_be_done() {
             |t| t.chat.connection = Connection::Anthropic,
             "Doğrudan API dosyalarda çalışmaz",
         ),
-        (
-            |t| t.ssh = Some(Default::default()),
-            "Uzak bilgisayarda yapılamaz",
-        ),
+        (|t| t.ssh = Some(Default::default()), "Önce bağlan"),
     ] {
         let mut a = begun(&p, Connection::Claude);
         change(a.tab());

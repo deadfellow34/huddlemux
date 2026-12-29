@@ -3,7 +3,7 @@
 //! proportional font.
 use crate::app::Msg;
 use iced::{
-    Color, Element, Font, Length, Pixels, Rectangle, Renderer, Size, Theme,
+    Color, Element, Font, Length, Pixels, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
         self, Layout, Widget, layout, mouse, renderer,
         text::{self, Paragraph as _, Renderer as _, paragraph::Plain},
@@ -11,7 +11,7 @@ use iced::{
     },
     alignment,
 };
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, cell::RefCell, ops::Range};
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 
@@ -22,6 +22,8 @@ pub struct Fit {
     font: Option<Font>,
     color: Option<Color>,
     lit: Option<(Range<usize>, Color)>,
+    /// The letters are drawn this much lower.
+    drop: f32,
 }
 pub fn fit(content: impl Into<String>) -> Fit {
     let content = content.into();
@@ -47,6 +49,7 @@ fn line(content: String) -> Fit {
         font: None,
         color: None,
         lit: None,
+        drop: 0.,
     }
 }
 impl Fit {
@@ -66,12 +69,51 @@ impl Fit {
         self.color = Some(color);
         self
     }
+    /// Centred in a row beside text of this size in the face of the window, its letters stand
+    /// on the same line as those. Call it after the size and the font.
+    pub fn beside(mut self, size: f32) -> Self {
+        let own = middle(self.size, self.font.unwrap_or_else(crate::theme::face));
+        // Whole pixels at the usual scale keep the letters sharp.
+        self.drop = (middle(size, crate::theme::face()) - own).clamp(-4., 4.);
+        self
+    }
     /// Gives a part of the line a colour of its own.
     pub fn lit(mut self, part: Range<usize>, color: Color) -> Self {
         // The words may be others now than the ones that were searched.
         self.lit = self.content.get(part.clone()).map(|_| (part, color));
         self
     }
+}
+
+/// How far below the middle of its line the letters of a face stand. Each face divides the
+/// line in its own way: with Consolas they stand more than 2 px higher than with Segoe UI.
+fn middle(size: f32, font: Font) -> f32 {
+    thread_local! {
+        static KNOWN: RefCell<Vec<(f32, Font, f32)>> = const { RefCell::new(Vec::new()) };
+    }
+    let find = |known: &RefCell<Vec<(f32, Font, f32)>>| {
+        let known = known.borrow();
+        let same = known.iter().find(|(s, f, _)| (*s, *f) == (size, font));
+        same.map(|(.., drop)| *drop)
+    };
+    if let Some(drop) = KNOWN.with(find) {
+        return drop;
+    }
+    let line = Paragraph::with_text(text::Text {
+        content: "x",
+        bounds: Size::INFINITE,
+        size: size.into(),
+        line_height: Default::default(),
+        font,
+        align_x: Default::default(),
+        align_y: alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    });
+    let base = line.buffer().layout_runs().next().map(|run| run.line_y);
+    let drop = base.map_or(0., |base| base - line.min_height() / 2.);
+    KNOWN.with_borrow_mut(|known| known.push((size, font, drop)));
+    drop
 }
 
 /// The width of one line, outside of a widget.
@@ -212,7 +254,7 @@ impl Widget<Msg, Theme, Renderer> for Fit {
         advanced::widget::text::draw(
             r,
             style,
-            layout.bounds(),
+            layout.bounds() + Vector::new(0., self.drop),
             state.colored.as_ref().unwrap_or(state.line.raw()),
             advanced::widget::text::Style { color: self.color },
             viewport,
@@ -249,6 +291,20 @@ mod tests {
         assert_eq!(shorten("İğdır şubesi", within(5)), "İğdı…");
         // No space is left in front of the mark.
         assert_eq!(shorten("Kargo takip", within(7)), "Kargo…");
+    }
+
+    #[test]
+    fn code_stands_on_the_same_line_as_the_words_beside_it() {
+        let (words, code) = (crate::theme::face(), crate::theme::mono());
+        let line = fit("a").size(12.5).font(code).beside(13.);
+        assert!((middle(12.5, code) + line.drop - middle(13., words)).abs() < 0.01);
+        assert_eq!(fit("a").size(13.).beside(13.).drop, 0.);
+        // The faces of Windows, by the numbers in their files: how much of a line stands over
+        // and under the letters. This is the gap that was seen there.
+        let middle = |over: f32, under: f32, size: f32| (over - under) / 2. * size;
+        let segoe = middle(2210. / 2048., 514. / 2048., 13.);
+        let consolas = middle(1521. / 2048., 527. / 2048., 12.5);
+        assert!((2.0..2.6).contains(&(segoe - consolas)));
     }
 
     #[test]

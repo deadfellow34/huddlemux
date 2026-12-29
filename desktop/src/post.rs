@@ -58,6 +58,12 @@ impl Post {
             ear: None,
         })
     }
+    /// What a window that is gone has left. Only for an id that no window takes again.
+    pub fn forget(home: &Path, id: &str) {
+        for left in [Self::lock(home, id), Self::call(home, id)] {
+            let _ = fs::remove_file(left);
+        }
+    }
     /// `hears` makes a message of what was called. It may look at files.
     pub fn listen(&mut self, hears: fn(String) -> Msg) -> Task<Msg> {
         let (calls, ear) = Task::run(calls(self.call.clone()), hears).abortable();

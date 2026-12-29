@@ -166,6 +166,8 @@ pub(super) struct Reader {
     codex: codex::Reader,
     /// The pictures of the next message, from a record before it.
     copies: Vec<Option<Sent>>,
+    /// What is read now is not shown, so its pictures are not unpacked.
+    aside: bool,
     /// The turn of Codex that is being read.
     turn: Option<String>,
     /// Entries that `news` has looked at, and those it has handed over.
@@ -182,6 +184,7 @@ impl Reader {
             claude: Default::default(),
             codex: Default::default(),
             copies: Vec::new(),
+            aside: false,
             turn: None,
             told: 0,
             shown: HashSet::new(),
@@ -223,7 +226,9 @@ impl Reader {
         if let Some(end) = older {
             let (start, bytes) = log.chunk(end)?;
             self.codex.cut = start > 0;
-            self.read(&bytes)
+            self.aside = true;
+            self.read(&bytes);
+            self.aside = false
         }
         Ok(())
     }
@@ -324,12 +329,15 @@ impl Reader {
             return Vec::new();
         }
         let mut copies = std::mem::take(&mut self.copies);
+        if self.aside {
+            return Vec::new();
+        }
         if copies.len() != named.len() {
             copies = vec![None; named.len()]
         }
-        // The user may have moved the file since then.
+        // The file may be gone since then, or hold something else.
         let sent = named.into_iter().zip(copies);
-        sent.filter_map(|(named, copy)| named.sent().or(copy))
+        sent.filter_map(|(named, copy)| copy.or_else(|| named.sent()))
             .collect()
     }
     /// Some step of the page has no result yet.

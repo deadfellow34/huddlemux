@@ -7,7 +7,11 @@ use huddlemux_core::{
 };
 
 const KEPT: &str = "Sohbet kapanınca durur";
-const USAGE: &str = "/shells listeler, /shells stop N durdurur.";
+const USAGE: &str = "/shells listeler, /shells N gösterir, /shells stop N durdurur.";
+const SILENT: &str = "Henüz bir şey yazmadı.";
+/// Lines of an output below the row of its command, and in answer to `/shells N`.
+const BELOW: usize = 6;
+const LAST: usize = 40;
 
 fn age(chore: &Chore) -> String {
     time::elapsed(chore.since.elapsed().as_secs())
@@ -83,7 +87,10 @@ pub fn panel(
         }
         from = below.len() - 1;
         if details {
-            below.extend(wrapped(&chore.title, w))
+            below.extend(wrapped(written(chore), w));
+            below.extend(
+                printed(chore, BELOW).map(|row| style(DIM, clip(&format!("     {row}"), w))),
+            )
         }
         below.push(style(DIM, clip(&format!("     {}", fate(chore, left)), w)));
         seen = below.len()
@@ -108,10 +115,25 @@ pub fn panel(
     rows.extend(below.into_iter().skip(skip).take(room));
     rows
 }
+/// All of a command, or what is known of it.
+fn written(chore: &Chore) -> &str {
+    match chore.command.is_empty() {
+        true => &chore.title,
+        false => &chore.command,
+    }
+}
+/// The last lines that it has printed. None for one whose output nobody tells.
+fn printed(chore: &Chore, lines: usize) -> impl Iterator<Item = String> {
+    let told = chore.log.read().map(|told| match told.text.is_empty() {
+        true => vec![SILENT.to_owned()],
+        false => told.last(lines).map(str::to_owned).collect(),
+    });
+    told.unwrap_or_default().into_iter()
+}
 /// A whole command below its row, at most four lines of it.
 fn wrapped(text: &str, w: usize) -> Vec<String> {
     let room = w.saturating_sub(6).max(8);
-    let signs: Vec<char> = text.chars().collect();
+    let signs: Vec<char> = text.replace(['\n', '\t'], " ").chars().collect();
     let rows = signs.chunks(room).take(4);
     rows.map(|row| clip(&format!("     {}", row.iter().collect::<String>()), w))
         .collect()
@@ -125,10 +147,11 @@ pub fn command(
     let words: Vec<_> = line.split_whitespace().skip(1).collect();
     match words.as_slice() {
         [] => Ok(list(left)),
+        [number] if number.trim_start_matches('#').parse::<u32>().is_ok() => {
+            Ok(shown(numbered(left, number)?))
+        }
         ["stop", number] => {
-            let number = number.trim_start_matches('#').parse::<u32>().ok();
-            let row = left.rows().iter().find(|(n, _)| Some(*n) == number);
-            let (_, chore) = row.ok_or("Bu numarayla çalışan bir komut yok. /shells ile bak.")?;
+            let chore = numbered(left, number)?;
             if !chore.ends {
                 return Err(format!("Bu komut tek başına durdurulamıyor. {KEPT}."));
             }
@@ -139,6 +162,25 @@ pub fn command(
         }
         _ => Err(USAGE.into()),
     }
+}
+fn numbered<'a>(left: &'a Shown, number: &str) -> Result<&'a Chore, String> {
+    let number = number.trim_start_matches('#').parse::<u32>().ok();
+    let row = left.rows().iter().find(|(n, _)| Some(*n) == number);
+    let row = row.ok_or("Bu numarayla çalışan bir komut yok. /shells ile bak.")?;
+    Ok(&row.1)
+}
+/// One command as a whole, and what it has printed last.
+fn shown(chore: &Chore) -> Vec<String> {
+    let mut lines = vec![format!("  {}  ·  {}", chore.title, age(chore))];
+    if !chore.command.is_empty() {
+        lines.extend(chore.command.lines().map(|row| format!("    {row}")))
+    }
+    let mut printed = printed(chore, LAST).peekable();
+    if printed.peek().is_some() {
+        lines.push("  Son çıktı".into());
+        lines.extend(printed.map(|row| format!("    {row}")))
+    }
+    lines
 }
 fn list(left: &Shown) -> Vec<String> {
     if left.rows().is_empty() {
@@ -167,10 +209,9 @@ mod tests {
             .checked_sub(Duration::from_secs(720))
             .unwrap();
         let chore = |(title, ends): &(&str, bool)| Chore {
-            id: format!("id-{title}"),
-            title: (*title).into(),
             since,
             ends: *ends,
+            ..Chore::new(format!("id-{title}"), *title)
         };
         let mut left = Shown::default();
         left.tell(&rows.iter().map(chore).collect::<Vec<_>>());
@@ -245,6 +286,36 @@ mod tests {
             (title(2, 2), title(2, 3), title(2, 5)),
             (None, Some("a"), None)
         );
+    }
+    #[test]
+    fn a_command_is_shown_as_a_whole_with_what_it_has_printed_last() {
+        let file = std::env::temp_dir().join(format!("ortak-shells-{}", std::process::id()));
+        let rows: String = (1..=50).map(|i| format!("satır {i}\n")).collect();
+        std::fs::write(&file, rows).unwrap();
+        let mut commands = Shown::default();
+        commands.tell(&[
+            Chore {
+                command: "cd web\nnpm run dev".into(),
+                log: huddlemux_core::chores::Log::File(file.clone()),
+                ..Chore::new("a", "Sunucu")
+            },
+            Chore::new("b", "agy bekler"),
+        ]);
+        let none = |_: &str| -> Result<(), String> { panic!("nothing is ended") };
+        let all = command("/shells 1", &mut commands, none).unwrap();
+        assert!(all[0].contains("Sunucu") && all.contains(&"    npm run dev".into()));
+        assert_eq!(all.last().unwrap(), "    satır 50");
+        assert!(!all.contains(&"    satır 10".into()), "only the end of it");
+        let other = command("/shells #2", &mut commands, none).unwrap();
+        assert_eq!(other.len(), 1, "nobody tells more of it");
+        assert!(command("/shells 7", &mut commands, none).is_err());
+        let text = |details| panel(&[], &commands, (80, 20), 1, details).join("\n");
+        let whole = text(true);
+        assert!(whole.contains("cd web npm run dev") && whole.contains("satır 50"));
+        assert!(!text(false).contains("satır 50"));
+        std::fs::write(&file, "").unwrap();
+        assert!(text(true).contains(SILENT));
+        std::fs::remove_file(file).unwrap();
     }
     #[test]
     fn a_command_is_ended_by_the_number_of_its_row() {

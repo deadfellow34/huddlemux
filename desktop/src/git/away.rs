@@ -2,8 +2,9 @@
 //! tells of them and brings them back.
 use super::{
     BUSY, Call, Repo,
-    card::{Plan, asking, field, note, ready},
+    card::{Deed, Plan, asking, field, note, ready},
     run::{Errand, What},
+    there::is_far,
 };
 use crate::{
     app::{App, Msg, blocking},
@@ -14,12 +15,16 @@ use crate::{
     theme::{Ink, surface},
     view::{El, glyph, small},
 };
-use huddlemux_core::git::write::{Aside, PutAside};
+use huddlemux_core::git::{
+    wire::errand::Lying,
+    write::{Aside, PutAside},
+};
 use iced::{
     Length::{Fill, Shrink},
     Task,
     widget::{Column, column, container, row, tooltip},
 };
+use serde_json::json;
 use std::path::PathBuf;
 
 pub(crate) const PUT: &str = "Değişiklikleri kenara koy…";
@@ -27,20 +32,42 @@ pub(crate) const RETURN: &str = "Kenardakileri geri getir";
 /// Files that the tip names.
 const NAMES: usize = 8;
 
+/// Changes that lie aside, here or on another computer.
+#[derive(Clone, Debug)]
+pub struct Away {
+    pub(super) lying: Lying,
+    /// None: only that computer can bring them back.
+    own: Option<Box<Aside>>,
+}
+impl Away {
+    pub(super) fn there(lying: Lying) -> Self {
+        Self { lying, own: None }
+    }
+}
+impl From<Aside> for Away {
+    fn from(aside: Aside) -> Self {
+        Self {
+            lying: (&aside).into(),
+            own: Some(aside.into()),
+        }
+    }
+}
+
 impl App {
     /// Asks whether all open changes go aside, and with a name whether that
     /// branch opens afterwards.
     pub(super) fn put_aside(&mut self, dir: PathBuf) -> Task<Msg> {
-        let working = self.at_work(&dir);
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if working {
-            repo.say(What::Aside, Err(BUSY.into()));
+        if self.busy_at(&dir) {
+            return self.refuse(&dir, What::Aside, BUSY.into());
         }
-        if working || repo.run.is_some() {
+        if self.at_hand(&dir).is_none_or(|repo| repo.run.is_some()) {
             return Task::none();
         }
+        if is_far(&dir) {
+            return self.far_plan(dir, What::Aside, json!({"what":"aside"}));
+        }
         let at = dir.clone();
-        let look = move || PutAside::prepare(&dir).map(|plan| Plan::Aside(plan.into()));
+        let look = move || PutAside::prepare(&dir).map(|plan| Deed::Aside(plan.into()).into());
         blocking(look, ready(at, What::Aside))
     }
     /// A branch did not open. Maybe only open changes are in the way.
@@ -60,41 +87,50 @@ impl App {
         let still = still.is_some_and(|l| l.failed && l.what == What::Switch);
         if let Some(plan) = plan.filter(|_| still && repo.run.is_none() && repo.plan.is_none()) {
             repo.last = None;
-            repo.plan = Some(Plan::Aside(plan))
+            repo.plan = Some(Deed::Aside(plan).into())
         }
         Task::none()
     }
     pub(super) fn return_aside(&mut self, dir: PathBuf) -> Task<Msg> {
-        let working = self.at_work(&dir);
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if working {
-            repo.say(What::Return, Err(BUSY.into()));
-            return Task::none();
+        if self.busy_at(&dir) {
+            return self.refuse(&dir, What::Return, BUSY.into());
         }
+        let Some(repo) = self.at_hand(&dir) else {
+            return Task::none();
+        };
         match repo.aside.clone() {
-            Some(aside) => self.set_off(dir, Errand::Return(aside), false),
-            None if repo.status.is_none() => self.wish(dir, Call::Return),
-            None => {
-                repo.say(What::Return, Err("Kenarda bir şey yok.".into()));
-                Task::none()
+            Some(Away { own: Some(own), .. }) => self.set_off(dir, Errand::Return(own), false),
+            Some(Away { lying, .. }) => {
+                let ask = json!({"what":"return","lying":lying.id});
+                self.sets_off_there(dir, What::Return, ask, false)
             }
+            None if repo.status.is_none() => self.wish(dir, Call::Return),
+            None => self.refuse(&dir, What::Return, "Kenarda bir şey yok.".into()),
         }
     }
-}
-impl Repo {
     /// Asks before what lies aside is deleted for good.
-    pub(super) fn forgets(&mut self) {
-        if self.run.is_none()
-            && let Some(aside) = self.aside.clone()
-        {
-            self.plan = Some(Plan::Forget(aside))
-        }
+    pub(super) fn forgets(&mut self, dir: PathBuf) -> Task<Msg> {
+        let wire = is_far(&dir).then(|| self.wire(&dir, true));
+        let Some(repo) = self.at(&dir).filter(|repo| repo.run.is_none()) else {
+            return Task::none();
+        };
+        let plan = match (repo.aside.clone(), wire) {
+            (Some(Away { own: Some(own), .. }), _) => Deed::Forget(own).into(),
+            (Some(Away { lying, .. }), Some(Ok(wire))) => {
+                let ask = json!({"what":"forget","lying":lying.id});
+                Plan::there((&lying).into(), wire, What::Forget, ask)
+            }
+            (Some(_), Some(Err(why))) => return self.refuse(&dir, What::Forget, why),
+            _ => return Task::none(),
+        };
+        repo.plan = Some(plan);
+        Task::none()
     }
 }
 
 /// The line over the list, as long as something of ours lies aside.
 pub(super) fn away_line<'a>(repo: &Repo, c: Ink) -> Option<El<'a>> {
-    let aside = repo.aside.as_ref()?;
+    let aside = &repo.aside.as_ref()?.lying;
     let place = match aside.branch.as_str() {
         "" => String::new(),
         branch => format!("{branch} dalındaki "),
@@ -150,18 +186,22 @@ fn files<'a>(names: &'a [String], total: usize, room: f32, c: Ink) -> El<'a> {
         .style(move |_| surface(c.sunken, c.edge, 8.))
         .into()
 }
-pub(super) fn putting<'a>(plan: &'a PutAside, room: f32, c: Ink) -> Dialog<'a> {
-    let (names, total) = plan.files();
+pub(super) fn putting<'a>(
+    names: &'a [String],
+    total: usize,
+    target: Option<&(String, Vec<String>)>,
+    room: f32,
+    c: Ink,
+) -> Dialog<'a> {
     let all = files(names, total, room, c);
     let words = "Commit etmediğin bütün değişiklikler kenara konur. Bu sayfadaki bir satırdan istediğin zaman, istediğin dala geri getirirsin.";
-    let Some((branch, stops)) = plan.target() else {
+    let Some((branch, stops)) = target else {
         let title = format!("{total} dosyadaki değişiklikler kenara konsun mu?");
         let body = column![all, note(words, c.muted)];
         return asking("archive", title, body, ("Kenara koy", Look::Primary), c);
     };
-    let branch = huddlemux_core::model::clean(branch);
     let title = format!("{branch} dalına geçmek için değişiklikler kenara konsun mu?");
-    let stops = match stops {
+    let stops = match &stops[..] {
         [one] => one.clone(),
         [one, rest @ ..] => format!("{one} ve {} dosya daha", rest.len()),
         [] => String::new(),
@@ -176,13 +216,10 @@ pub(super) fn putting<'a>(plan: &'a PutAside, room: f32, c: Ink) -> Dialog<'a> {
         c,
     )
 }
-pub(super) fn forgetting<'a>(aside: &'a Aside, room: f32, c: Ink) -> Dialog<'a> {
-    let title = format!(
-        "Kenardaki {} dosyanın değişiklikleri silinsin mi?",
-        aside.total
-    );
+pub(super) fn forgetting<'a>(names: &'a [String], total: usize, room: f32, c: Ink) -> Dialog<'a> {
+    let title = format!("Kenardaki {total} dosyanın değişiklikleri silinsin mi?");
     let words = "Bu değişiklikler başka bir yerde yok. Silince geri getiremezsin.";
-    let list = files(&aside.files, aside.total, room, c);
+    let list = files(names, total, room, c);
     let body = column![list, note(words, c.gold)];
     asking("trash", title, body, ("Sil", Look::Danger), c)
 }

@@ -9,7 +9,7 @@ use crate::{
     kit::{Look, field, labelled, press},
     layer::take,
     permit::shell_sign,
-    platform::tilde,
+    reader::space_of,
     theme::Ink,
     view::{El, glyph, small},
 };
@@ -64,12 +64,23 @@ pub(crate) struct Form {
     picked: Vec<String>,
 }
 fn suggested(home: &Path) -> String {
-    let there = |(file, _): &&(&str, &str)| home.join(file).is_file();
+    // Of a project on another computer the list of its files is kept here.
+    let far = space_of(home).map(crate::fast_cache::load_files);
+    let known = far.map(|list| list.map_or_else(Vec::new, |(_, files)| files.paths.to_vec()));
+    let there = |(file, _): &&(&str, &str)| match &known {
+        Some(names) => names.iter().any(|name| **name == **file),
+        None => home.join(file).is_file(),
+    };
     let found = TELLING.iter().find(there);
     found.map_or(String::new(), |(_, line)| (*line).into())
 }
 /// Why the command cannot be kept.
 fn wrong(home: &Path, line: &str) -> Option<String> {
+    if space_of(home).is_some() {
+        // Whether the program is there, only the other computer knows.
+        let shell = line.trim_start().starts_with('!');
+        return shell_refuses(line).filter(|_| !shell).map(Into::into);
+    }
     let plan = match Plan::new(home, line) {
         Ok(plan) => plan,
         Err(why) => return Some(why),
@@ -95,7 +106,7 @@ impl App {
     pub(super) fn setup_act(&mut self, set: Set) -> Task<Msg> {
         if let Set::Open = set {
             self.menu = None;
-            let dir = self.current().chat.cwd.clone();
+            let dir = self.chat_ground(self.current());
             let home = self.home_of(&dir).to_owned();
             let picked = self.picked(&dir).to_vec();
             let text = self.setup_of(&home).unwrap_or_default().to_owned();
@@ -161,7 +172,7 @@ impl App {
     }
     /// Starts it in the copy that the chat in view has just got.
     pub(super) fn set_up(&mut self) -> Task<Msg> {
-        match self.setup_of(&self.current().chat.cwd) {
+        match self.setup_of(&self.chat_ground(self.current())) {
             Some(line) => self.work(format!("/run {line}")),
             None => Task::none(),
         }
@@ -190,7 +201,7 @@ impl App {
             .push(text(what).size(13.5).line_height(1.5).color(c.fg))
             .push(labelled("Komut", line, form.wrong.as_deref(), c))
             .push(files)
-            .push(small(tilde(&form.home), c.muted));
+            .push(small(self.told_dir(&form.home), c.muted));
         let dialog = Dialog {
             sign: glyph("shell", c.muted, 18.),
             title: "Yeni kopyaların hazırlığı".into(),

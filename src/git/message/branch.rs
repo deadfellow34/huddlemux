@@ -15,6 +15,8 @@ use super::{Path, Patience, Result};
 use std::collections::HashMap;
 
 pub(super) fn collect(dir: &Path, base: &str, patience: &Patience<'_>) -> Result<Material> {
+    // It can come from another computer.
+    super::super::log::known(base)?;
     let root = Place::find(dir)?.root;
     let range = format!("{base}..HEAD");
     let changes = changes(&root, &range)?;
@@ -119,6 +121,6 @@ mod tests {
         let (question, _) = prompt::write(&m);
         assert!(question.starts_with("Write the title and the text of one pull request"));
         assert!(question.contains("Subjects of its commits, newest first:\n- Yerini"));
-        assert_eq!(look("HEAD").err().unwrap(), NO_BRANCH);
+        assert_eq!(look(&r.head()).err().unwrap(), NO_BRANCH);
     }
 }

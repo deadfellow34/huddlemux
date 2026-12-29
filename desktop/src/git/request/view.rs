@@ -11,7 +11,7 @@ use crate::{
         view::{stripe, switch},
     },
     header::flag,
-    kit::{Look, badge, field, labelled, notice, press, press_small, scroll, tip, writing},
+    kit::{Look, badge, field, labelled, mark, notice, press, press_small, scroll, tip, writing},
     navigation::tool,
     theme::{Ink, weight},
     view::{El, glyph, short_name, small, to_name},
@@ -105,24 +105,30 @@ impl App {
         let title = said(format!("#{} {}", request.number, request.title), c);
         let bar = row![glyph("merge", tone, 16.), title, badge(state, tone)];
         let bar = bar.push(summary(request, hub.listed, c));
+        let alive = open(known);
+        let bar = bar.push(alive.then(|| self.eye_flags(hub, c)).flatten());
         let bar = bar.push((!open(known) && self.git_wide()).then(new));
         let page = Msg::OpenLink(request.url.clone());
         let page = match self.git_wide() {
             true => web(page),
             false => tool("external", "Tarayıcıda aç", page, c),
         };
-        let bar = stripe(bar.push(page).push(again).push(close()).spacing(9), 6.);
+        // Whoever watches over it is not to be forgotten.
+        let close = (!self.forge.watches(hub)).then(close);
+        let bar = stripe(bar.push(page).push(again).push(close).spacing(9), 6.);
         let checks = request.checks.as_deref().filter(|_| hub.listed);
         let checks = checks.filter(|all| !all.is_empty());
-        Some(match checks {
-            Some(all) => column![bar, list(all, hub, c)].into(),
-            None => bar,
-        })
+        let checks = checks.map(|all| list(all, hub, c));
+        let eye = alive.then(|| self.eye_card(hub, c)).flatten();
+        Some(column![bar, checks, eye].into())
     }
 
     /// Everything that goes out stands here, so the card is the question as well.
     pub(in crate::git) fn request_card<'a>(&'a self, repo: &'a Repo, c: Ink) -> Option<El<'a>> {
         let hub = &repo.hub;
+        if let Some(agreed) = &hub.merging {
+            return self.merge_card(repo, agreed, c);
+        }
         let (card, known) = (hub.card.as_ref()?, hub.known.as_ref()?);
         let free = hub.does().is_none();
         let goal = &known.goal;
@@ -200,7 +206,10 @@ impl App {
                 to_name(by)
             );
             let msg = free.then(|| Ask::Write.into());
-            tip(press("Metni yaz", Look::Outline, msg), hint, Bottom)
+            let title = format!("{} yazsın", short_name(by));
+            let write = press(title, Look::Outline, msg);
+            let sign = mark(by.provider(), 15., c);
+            tip(row![sign, write].spacing(7).align_y(Center), hint, Bottom)
         });
         let back = card.before.as_ref().map(|_| {
             let msg = free.then(|| Ask::Back.into());
@@ -220,7 +229,7 @@ fn said<'a>(words: impl Into<String>, c: Ink) -> El<'a> {
 /// The worst of the checks in a word. A press lists them all.
 fn summary<'a>(request: &Request, listed: bool, c: Ink) -> Option<El<'a>> {
     let Some(checks) = &request.checks else {
-        return Some(small("Denetimler okunamadı", c.muted));
+        return Some(small("Kontroller okunamadı", c.muted));
     };
     let count = |outcome| checks.iter().filter(|c| c.outcome == outcome).count();
     let all = [Outcome::Failed, Outcome::Running, Outcome::Passed];
@@ -230,10 +239,10 @@ fn summary<'a>(request: &Request, listed: bool, c: Ink) -> Option<El<'a>> {
         .find(|(_, n)| *n > 0)?;
     let (sign, word, tone) = shows(outcome, c);
     let hint = match listed {
-        true => "Denetimleri gizle",
-        false => "Denetimleri göster",
+        true => "Kontrolleri gizle",
+        false => "Kontrolleri göster",
     };
-    let words = format!("{n} denetim {word}");
+    let words = format!("{n} kontrol {word}");
     Some(flag(sign, words, tone, hint.into(), Ask::Checks.into()))
 }
 fn list<'a>(all: &'a [Check], hub: &Hub, c: Ink) -> El<'a> {

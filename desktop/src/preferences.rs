@@ -7,6 +7,7 @@ use crate::{
     bleed::bleed,
     kit::{Look, more_below, press, scroll, scroll_beside},
     navigation::{entry, tool},
+    scroll::Scroll,
     squeeze::squeeze,
     theme::{Ink, surface, weight},
     view::{El, label},
@@ -19,11 +20,12 @@ use iced::{
     advanced::widget::Id,
     border::Radius,
     font::Weight,
-    widget::{Column, Scrollable, column, container, opaque, row, space, stack},
+    widget::{Column, column, container, opaque, row, space, stack},
 };
 mod about;
 mod colors;
 mod depth;
+mod fresh;
 mod general;
 #[cfg(any(test, feature = "visual-test"))]
 mod geometry;
@@ -32,18 +34,25 @@ mod links;
 mod look;
 mod persona;
 mod picture;
+mod reading;
 mod rows;
+pub(crate) mod search;
 mod set;
 mod talk;
 mod tools;
-pub(crate) use about::{About, News};
+pub(crate) use about::{About, News, tidy};
+#[cfg(test)]
+pub(crate) use colors::Part;
 pub(crate) use colors::{Act as ColorAct, Picker, Typed};
 pub(crate) use depth::{Depth, NAME as DEPTH};
+pub(crate) use fresh::{ALL as MODES, about as mode_about, unknowing};
 #[cfg(any(test, feature = "visual-test"))]
 pub(crate) use geometry::Geometry;
-pub(crate) use links::far_programs;
+pub(crate) use links::{Versions, VersionsAct, far_programs};
 pub(crate) use persona::{Act as PersonaAct, Own};
+pub(crate) use reading::Reading;
 pub(crate) use rows::{Goal, Row, named};
+pub(crate) use search::{Act as SoughtAct, Sought, keys as sought_keys};
 pub(crate) use set::{Set, ZOOMS, minimum_size};
 pub(crate) use tools::{Finds, Tools};
 #[cfg(test)]
@@ -112,7 +121,7 @@ fn beside_lane<'a>(content: impl Into<El<'a>>) -> El<'a> {
     container(content).padding(lane).width(Fill).into()
 }
 /// Vertical scroller for a settings page body.
-pub(crate) fn pane<'a>(content: impl Into<El<'a>>) -> Scrollable<'a, Msg> {
+pub(crate) fn pane<'a>(content: impl Into<El<'a>>) -> Scroll<'a> {
     scroll(beside_lane(content)).height(Fill)
 }
 /// A page with its buttons right below what it says. In a low window that part scrolls,
@@ -177,18 +186,22 @@ impl Leaf {
         self.tab.map_or(Msg::Page(self.page), Msg::Preferences)
     }
 }
-pub(crate) static PAGES: [Leaf; 11] = [
+pub(crate) static PAGES: [Leaf; 13] = [
     Leaf::tab("Genel", "settings", SettingsTab::General)
         .words("ayar açılış taslak devam bildirim ses içerik uyarı kota editör düzenleyici terminal kabuk powershell cmd bash zsh tercih uyku tepsi tray simge arka plan windows ile başla her yerden çağır tuş"),
     Leaf::tab("Görünüm", "sun", SettingsTab::Look)
         .words("ayar tema renk mod vurgu arka plan ön plan koyu açık yazı punto boyut büyüt yakınlaştır saat gösterge"),
     Leaf::tab("Sohbet", "chat", SettingsTab::Chat)
-        .words("ayar özet düşünme işlem adım ayrıntı alt ajan enter gönder sıra yeni satır"),
+        .words("ayar özet düşünme işlem adım ayrıntı alt ajan enter gönder sıra yeni satır tarayıcı chrome"),
     Leaf::tab("Kişiselleştirme", "person", SettingsTab::Persona)
         .words("ayar üslup ton samimi coşku emoji uzunluk yanıt dili özel talimat custom instructions hakkında bellek hafıza hatırla memory not"),
     Leaf::tab("Kısayollar", "key", SettingsTab::Keys).words("ayar tuş klavye"),
     Leaf::tab("Çalışma kopyaları", "branch", SettingsTab::Copies)
         .words("ayar kopyalar worktree çalışma ağacı klasör boyut yer sil kaldır temizle"),
+    Leaf::tab("Eski sohbetler", "clock", SettingsTab::Storage)
+        .words("ayar silme süre gün sınır boyut gb yer disk arşiv sakla otomatik temizlik cleanup"),
+    Leaf::tab("Eşitleme", "swap", SettingsTab::Sync)
+        .words("ayar aynı iki bilgisayar pc senkron senkronizasyon sync taşı ortak yedek geri al"),
     Leaf::tab("Talimatlar ve bakım", "shield", SettingsTab::Tools)
         .words("ayar araçlar mcp sunucu beceri skill talimat claude.md agents.md gemini.md şablon kural kalıcı izin komut alt ajan eklenti bakım temizlik önbellek"),
     Leaf::page("Bağlantılar", "link", Page::Connections)
@@ -221,7 +234,9 @@ impl App {
         if !narrow || index {
             layout = layout.push(anew(PAGES.len() as u64, self.settings_nav(narrow, c)))
         }
-        if !index {
+        if self.extra.sought.on() && !index {
+            layout = layout.push(anew(PAGES.len() as u64 + 1, self.sought_page(c)))
+        } else if !index {
             let shown = PAGES
                 .iter()
                 .position(|leaf| std::ptr::eq(leaf, self.leaf()));
@@ -272,7 +287,12 @@ impl App {
             scroll_beside(list, SCROLL_GAP).id(INDEX).height(Fill),
             self.moves(),
         );
-        container(column![head, list].spacing(6))
+        let list: El = match narrow && self.extra.sought.on() {
+            true => self.sought_list(c),
+            false => list,
+        };
+        let find = self.sought_field(c);
+        container(column![head, find, list].spacing(8))
             .padding(12)
             .height(Fill)
             .width(if narrow { Fill } else { NAV.into() })
@@ -319,6 +339,8 @@ impl App {
             (_, Some(SettingsTab::Persona)) => form(self.persona_settings(c), reset),
             (_, Some(SettingsTab::Keys)) => form(self.key_table(c), reset),
             (_, Some(SettingsTab::Copies)) => form(self.copies_page(c), reset),
+            (_, Some(SettingsTab::Storage)) => form(self.storage_page(c), reset),
+            (_, Some(SettingsTab::Sync)) => form(self.alike_page(c), reset),
             (_, Some(SettingsTab::Tools)) => form(self.tools_page(c), reset),
             (_, Some(SettingsTab::About)) => form(self.about(c), reset),
             _ => form(self.general_settings(c), reset),
@@ -332,6 +354,7 @@ impl App {
         let head = column![head, error].spacing(10);
         // What has been scrolled away goes under a line, not into nothing.
         let body = crate::smooth::smooth(crate::fade::ruled(body, c.edge), self.moves());
+        let body = self.turns_tab(body, c);
         container(column![head, body].spacing(14))
             .padding(iced::Padding::from([16., INSET]).bottom(0))
             .height(Fill)

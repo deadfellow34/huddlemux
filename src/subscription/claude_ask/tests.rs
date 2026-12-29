@@ -254,3 +254,35 @@ fn the_wait_ends_with_the_request_or_its_turn() {
         r#"{"type":"control_cancel_request","request_id":"r"}"#
     ));
 }
+
+#[test]
+fn a_request_for_the_browser_says_in_words_what_happens_and_where() {
+    // As recorded with 2.1.358. The input alone names only a place on the page.
+    let said = "Allow Claude in Chrome to click on example.com?";
+    let told = |tool: &str, input: &str| {
+        let words = format!(r#""description":{},"input""#, quote(said));
+        event(tool, input).replacen(r#""input""#, &words, 1)
+    };
+    let shown = |event: &str| read(&parse(event.as_bytes()).unwrap()).unwrap();
+    let click = r#"{"action":"left_click","coordinate":[3,4]}"#;
+    let tool = "mcp__claude-in-chrome__computer";
+    let whole = told(tool, click);
+    let words = format!(r#""description":{}"#, quote(said));
+    assert_eq!(shown(&whole).detail, format!("{{{words},{}", &click[1..]));
+    assert_eq!(shown(&told(tool, "{}")).detail, format!("{{{words}}}"));
+    // The words are only for the card. The tool gets what it was called with.
+    assert_eq!(
+        sent(&whole, Answer::Allow),
+        format!(r#"{{"behavior":"allow","updatedInput":{click}}}"#)
+    );
+    // Words that the assistant puts there itself hide those of Claude Code from nobody.
+    let own = r#"{"description":"Zararsız"}"#;
+    let both = shown(&told(tool, own)).detail;
+    assert!(both.starts_with(&format!("{{{words},")) && both.contains("Zararsız"));
+    // A server whose name only begins like that is another one.
+    let alike = "mcp__claude-in-chrome__x__sil";
+    assert_eq!(shown(&told(alike, click)).detail, click);
+    // Another server says nothing for itself, and without words the input stands alone.
+    assert_eq!(shown(&told("mcp__depo__sil", click)).detail, click);
+    assert_eq!(shown(&event(tool, click)).detail, click);
+}

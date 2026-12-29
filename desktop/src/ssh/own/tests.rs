@@ -402,7 +402,12 @@ fn the_commands_there_are_seen_and_ended_from_here() {
         "its time does not jump"
     );
     host.asked();
+    let _ = a.update(crate::chores::Act::Show.into());
     let task = a.chore_act(crate::chores::Act::End("00000000000000aa".into()));
+    settle(&mut a, task);
+    // It has run for two minutes, so the user is asked first.
+    assert!(host.asked().is_empty() && sees(&a, "Durdurulsun mu?"));
+    let task = a.chore_act(crate::chores::Act::EndNow("00000000000000aa".into()));
     settle(&mut a, task);
     let asked = host.asked();
     assert_eq!(
@@ -413,6 +418,62 @@ fn the_commands_there_are_seen_and_ended_from_here() {
     host.says(poll(2, false, "", "works", &[]));
     pulse(&mut a);
     assert!(!sees(&a, "Arkada"));
+}
+#[test]
+fn a_command_there_is_shown_with_what_it_prints() {
+    let (mut a, host) = stage();
+    a.page = Page::Chat;
+    let rows = json!([{"id":"00000000000000aa","title":"Sunucu","age":1,"ends":true}]);
+    // One answer for both questions, for the list and for the output.
+    let mut all = with_chores(poll(1, false, "", "works", &[]), rows);
+    all["command"] = json!("cd web\nnpm run dev");
+    all["printed"] = json!("hazır");
+    host.says(all.clone());
+    pulse(&mut a);
+    host.asked();
+    let _ = a.update(crate::chores::Act::Look("00000000000000aa".into()).into());
+    (0..3).for_each(|_| host.says(all.clone()));
+    pulse(&mut a);
+    let asked = host.asked();
+    let log = asked.iter().find(|v| v["op"] == "chore-log-v1").unwrap();
+    assert_eq!(log["chore"], "00000000000000aa");
+    assert!(sees(&a, "npm run dev") && sees(&a, "hazır"));
+    // The page of a server comes with the list, or with what it prints.
+    let _ = a.update(crate::chores::Act::Leave.into());
+    assert!(!sees(&a, "Aç · localhost"));
+    let page = "http://localhost:5173/";
+    let rows = json!([{"id":"00000000000000aa","title":"Sunucu","age":2,"ends":true,"page":page}]);
+    a.tab().left_there(&json!({"chores":rows}));
+    assert!(sees(&a, "Aç · localhost:5173"));
+    let _ = a.update(crate::chores::Act::Look("00000000000000aa".into()).into());
+    let serial = a.current().chore_serial();
+    let told = json!({"command":"cd web\nnpm run dev","printed":"http://localhost:8080"});
+    let tab = a.current().id;
+    a.chore_told(tab, serial, Ok(told));
+    assert!(
+        sees(&a, "Aç · localhost:5173"),
+        "a visitor can write into its log"
+    );
+    // The list alone does not tell the command, and takes nothing back.
+    let rows = json!([{"id":"00000000000000aa","title":"Sunucu","age":2,"ends":true}]);
+    let v = json!({"chores":rows});
+    a.tab().left_there(&v);
+    assert!(sees(&a, "npm run dev"));
+}
+#[test]
+fn an_older_program_there_cannot_show_an_output() {
+    let (mut a, host) = stage();
+    a.page = Page::Chat;
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.features.retain(|f| f != "chore-log-v1");
+    let rows = json!([{"id":"00000000000000aa","title":"Sunucu","age":1,"ends":true}]);
+    host.says(with_chores(poll(1, false, "", "works", &[]), rows));
+    pulse(&mut a);
+    let _ = a.update(crate::chores::Act::Look("00000000000000aa".into()).into());
+    host.asked();
+    pulse(&mut a);
+    assert!(host.asked().iter().all(|v| v["op"] != "chore-log-v1"));
+    assert!(sees(&a, "Oradaki sürümü güncelleyince"));
 }
 #[test]
 fn nothing_is_said_of_commands_behind_a_lost_connection() {
@@ -430,7 +491,6 @@ fn closing_a_chat_ends_what_works_there_even_in_a_session_of_its_own() {
     for own in [false, true] {
         let (mut a, host) = stage();
         let s = a.tab().ssh.as_mut().unwrap();
-        s.delivery.enabled = own;
         s.delivery.issue(&mut json!({"op":"send"}), own).unwrap();
         let rows = json!([{"id":"00000000000000aa","title":"npm run dev","age":1,"ends":true}]);
         host.says(with_chores(poll(1, false, "", "works", &[]), rows));
@@ -592,7 +652,6 @@ fn the_host_says_whether_an_answer_goes_on_without_this_computer() {
         (t.busy, t.turn) = (true, t.turn + 1);
         let (id, turn) = (t.id, t.turn);
         let s = t.ssh.as_mut().unwrap();
-        s.delivery.enabled = true;
         let mut ask = json!({"op":"send"});
         s.delivery.issue(&mut ask, wanted).unwrap();
         let mut reply = json!({
@@ -613,4 +672,46 @@ fn the_host_says_whether_an_answer_goes_on_without_this_computer() {
         assert_eq!(s.needs_connection(), needed, "{case:?}");
         assert_eq!(s.delivery.live_ticket().is_none(), needed, "{case:?}");
     }
+}
+#[test]
+fn what_could_come_next_is_asked_for_and_read_after_the_answer() {
+    use huddlemux_core::{connection::Connection, remote::bridge::NEXT};
+    let stage = |knows: bool| {
+        let (mut a, host) = app(true);
+        if knows {
+            let link = a.ssh.links.values_mut().next().unwrap();
+            link.features.push(NEXT.into())
+        }
+        a.tab().docs.clear();
+        a.tab().chat.connection = Connection::Claude;
+        host.says(json!({"revision":1,"active":true}));
+        host.says(poll(1, false, "Bitti", "", &[]));
+        says(&mut a, "Düzelt");
+        assert!(!a.current().busy);
+        (a, host)
+    };
+    let (mut a, host) = stage(true);
+    assert_eq!(host.asked()[0]["suggests"], true);
+    assert!(a.next_words().is_none());
+    // The assistant thinks of it a moment later, and the chat is asked for nothing more then.
+    let mut told = poll(1, false, "Bitti", "", &[]);
+    told["next"] = json!("Testleri çalıştır");
+    host.says(told);
+    pulse(&mut a);
+    assert_eq!(a.next_words(), Some("Testleri çalıştır"));
+    host.asked();
+    pulse(&mut a);
+    assert!(!asked(&host).contains(&"poll".to_owned()));
+    // Without it the chat goes on as it was, also when the host can say nothing.
+    let (mut a, host) = stage(true);
+    host.asked();
+    host.says(json!({"fails":"Sohbet yok."}));
+    pulse(&mut a);
+    assert!(asked(&host).contains(&"poll".to_owned()));
+    assert!(a.current().error.is_empty() && !a.current().hopes());
+    // An older host is not asked.
+    let (mut a, host) = stage(false);
+    assert!(host.asked()[0]["suggests"].is_null());
+    pulse(&mut a);
+    assert!(!asked(&host).contains(&"poll".to_owned()));
 }

@@ -2,8 +2,14 @@
 // The page of `huddlemux remote serve`. The code of the share stays in the memory
 // of this page and is gone with it. A message is never sent twice.
 
-const talk = new Conversation($("feed"), $("messages"), $("latest"))
+const talk = new Conversation($("feed"), $("messages"), $("latest"), bundle)
 const draft = $("draft")
+/** The name of this page for what it is asked. It is gone with the page. */
+const who = crypto.randomUUID()
+/** What an assistant asks for in the open chat, if this share lets a page answer. */
+let permit = null
+let approves = false
+const card = new PermitCard($("ask"), decide)
 const fitDraft = grows(draft)
 /** What was written in a chat and not sent. It lives as long as the page. */
 const drafts = new Map()
@@ -26,25 +32,33 @@ const FAR = "Bilgisayarına ulaşılamıyor. Uyanık olduğuna ve iki cihazda da
 const ENDED =
   "Kod yanlış ya da paylaşım bitmiş. Bilgisayarındaki terminalde yazan güncel kodu gir. Tailscale hesabı iki cihazda da aynı olmalı."
 const SLOW = "Çok fazla yanlış kod girildi. Bir süre bekle, sonra kodu yeniden gir."
-/** `why` is "far" without a connection, "ended" for a no, "" for its own words. */
+/**
+ * `why` is "far" without a connection, "ended" for a no, "slow" for a picture that has
+ * to wait, "" for its own words.
+ */
 class Failed extends Error {
   constructor(words, why = "") {
     super(words)
     this.why = why
   }
 }
-async function rpc(op, args = {}) {
+/** Every question carries the code in its head, never in an address. */
+async function ask(path, args, read) {
   const post = {
     method: "POST",
     credentials: "omit",
     headers: { "Content-Type": "application/json", "X-Huddlemux-Code": code },
-    body: JSON.stringify({ page: true, op, ...args }),
+    body: JSON.stringify({ page: true, ...args }),
   }
-  const { status, data: result } = await request("/rpc", post, 25000).catch(() => ({ status: 0 }))
+  const { status, data: result } = await request(path, post, 25000, read).catch(() => ({ status: 0 }))
   if (status === 403) throw new Failed(ENDED, "ended")
-  if (status === 429) throw new Failed(SLOW)
+  if (status === 429) throw new Failed(SLOW, path === "/picture" ? "slow" : "")
   if (!result) throw new Failed(FAR, "far")
   if (result.error) throw new Failed(result.error)
+  return result
+}
+async function rpc(op, args = {}) {
+  const result = await ask("/rpc", { op, ...args })
   if (result.v !== 1)
     throw new Failed("Bilgisayarındaki Huddlemux başka bir sürümde. Sayfayı yenileyip yeniden bağlan.")
   return result
@@ -107,8 +121,11 @@ function leave() {
   if (room) drafts.set(room.key, draft.value)
   room = null
   busy = ""
+  permit = null
+  card.hide()
   stopping = away = false
   forget()
+  release()
   $("lost").hidden = true
 }
 /** Reads the list from the computer and draws it. */
@@ -128,7 +145,7 @@ const folder = (path) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 function nothing() {
   if ($("query").value.trim())
     return empty("search", "Aramana uyan sohbet yok", "Kelimeyi kısalt ya da arama kutusunu temizle.")
-  const words = "Paylaşılan klasörde kayıtlı sohbet bulunamadı. Bütün projeler için paylaşımı bilgisayarında --all ile başlat."
+  const words = "Bilgisayarında kayıtlı sohbet bulunamadı. Paylaşımı --here ile başlattıysan yalnızca o klasörün sohbetleri görünür."
   return empty("chat", "Burada sohbet yok", words)
 }
 /** Says that the list is an old one. Goes when it could be read after all. */
@@ -194,6 +211,7 @@ async function read(words = "") {
     if (own !== visit) return
     offline(false)
     room = { ...room, revision: result.revision, older: result.older }
+    approves = !!result.approves
     const messages = until(result.entries ? tale(result.entries) : result.messages, result.turn)
     talk.keep(() => {
       $("older").hidden = !room.older
@@ -342,7 +360,7 @@ async function watch(op, answer = new Running(), offset = 0, pause = 0) {
   if (busy !== op) state(op)
   let result
   try {
-    result = await rpc("poll", { key, revision, offset, seen: answer.seen })
+    result = await rpc("poll", { key, revision, offset, seen: answer.seen, who, shown: permit?.id })
   } catch (e) {
     if (own !== visit) return
     if (!e.why) return read(e.message)
@@ -352,6 +370,7 @@ async function watch(op, answer = new Running(), offset = 0, pause = 0) {
   if (own !== visit) return
   offline(false)
   const message = answer.take(result)
+  waits(result.permit)
   if (op === "send" && (result.delta || result.entries?.length)) grow(message)
   if (!result.active && !result.left) return finish(op, message, result)
   $("activity").textContent = result.notice.trim() || stageWords(op, message, result.now)
@@ -359,12 +378,45 @@ async function watch(op, answer = new Running(), offset = 0, pause = 0) {
   await rest(document.hidden ? 1200 : 175)
   if (own === visit) watch(op, answer, result.offset)
 }
+/** The request that waits now. Its text comes once and stays as long as its name does. */
+function waits(next = null) {
+  const body = next && (next.body ?? (permit?.id === next.id ? permit.body : ""))
+  const fresh = body && body !== permit?.body
+  permit = body ? { id: next.id, body } : null
+  wants()
+  if (fresh) tell($("ask").getAttribute("aria-label"))
+}
+/** `sending`: an answer is on its way. */
+function wants(sending = false) {
+  const { mark, name } = assistant(room.connection)
+  if (permit) card.show(permit, name, mark, away ? "Bağlantı yok" : sending ? "İletiliyor" : "")
+  else card.hide()
+}
+async function decide(id, answer) {
+  if (!room || away) return
+  const own = visit
+  const { key, revision } = room
+  wants(true)
+  problem()
+  try {
+    await rpc("decide", { key, revision, who, permit: id, ...answer })
+    if (own !== visit) return
+    if (permit?.id === id) waits()
+    tell("Yanıtın iletildi")
+  } catch (e) {
+    if (own !== visit) return
+    if (e.why === "ended") return logout(e.message)
+    wants()
+    problem(e.why ? "Yanıtın ulaşıp ulaşmadığı belli değil. İstek hâlâ duruyorsa yeniden dene." : e.message)
+  }
+}
 function grow(message) {
   if (talk.list().at(-1)?.live) return talk.stream(message)
   talk.set([...talk.list(), { ...message, live: true }], true)
 }
 function finish(op, message, { messages, notice, now }) {
   const words = notice.trim()
+  waits()
   const before = talk.list().filter((m) => !m.live)
   live = now ?? live
   $("clock").textContent = ""
@@ -428,6 +480,7 @@ function state(next) {
 }
 function stageWords(op, { parts = [] } = {}, now) {
   if (stopping) return "Durduruluyor"
+  if (permit) return "Yanıtını bekliyor"
   if (op === "load") return "Yükleniyor"
   if (op === "configure") return "Ayar değiştiriliyor"
   const last = parts.at(-1)
@@ -458,8 +511,9 @@ function controls() {
   allow($("stop"), "Durdur", stopping ? "Durduruluyor" : away ? "Bağlantı yok" : "")
   allow($("reload"), "Son durumu getir", busy ? "Önce süren iş bitmeli" : "")
   $("room").classList.toggle("watches", !writable)
+  wants()
   if (writable) {
-    $("note").textContent = "Yeni izin istekleri reddedilir. Ücret doğabilir."
+    $("note").textContent = `${approves ? "İzin istekleri burada sorulur." : "Yeni izin istekleri reddedilir."} Ücret doğabilir.`
     return
   }
   const how = make("span", "", "Bu paylaşım yalnızca izlemek için. Yazmak istersen bilgisayarında ")
@@ -499,7 +553,38 @@ $("composer").onsubmit = (e) => {
 sendsOnEnter(draft, () => allowed($("submit")) && begin("send"))
 draft.addEventListener("input", () => room && allow($("submit"), "Gönder", unable()))
 addEventListener("online", () => hurry())
-document.addEventListener("visibilitychange", () => document.hidden || hurry())
+document.addEventListener("visibilitychange", () => (document.hidden ? look() : hurry()))
+/** How the chats stood when somebody looked last. The browser itself remembers the permission. */
+let stood = null
+async function look() {
+  if (!herald.on || !document.hidden || !code) return (stood = null)
+  try {
+    const { stands } = await rpc("stands")
+    const before = stood
+    stood = new Map(stands.map(([key, id]) => [key, id]))
+    const news = stands.filter(([key, id, kind]) => before && kind && before.get(key) !== id)
+    for (const [key, , kind] of news)
+      herald.tell({ chat: String(key), title: chats.find((chat) => chat.key === key)?.title, kind })
+  } catch {
+    // The next look tells it.
+  }
+}
+setInterval(look, 5000)
+function notes(words = herald.lacks()) {
+  $("notes").checked = herald.on
+  if (words) $("noteswords").textContent = words
+}
+$("notes").onchange = async () => {
+  const yes = $("notes").checked
+  if (yes) await herald.start()
+  else herald.stop()
+  notes(yes && !herald.on ? herald.lacks() || "Bildirimlere izin verilmedi." : "")
+}
+onNote((id) => {
+  const chat = code && chats.find(({ key }) => String(key) === id)
+  if (chat) enter(chat)
+})
+herald.wake().then(() => notes())
 addEventListener("popstate", () => room && list())
 // The code must not outlive the page, not even in the memory for "back".
 addEventListener("pagehide", () => logout())

@@ -43,6 +43,10 @@ impl App {
         req["op"] = json!(rounds::FEATURE);
         req["project"] = json!(link.root);
         req["provider"] = json!(t.chat.connection.provider().bin());
+        // The host takes the account of this chat for it.
+        if req["key"].is_null() {
+            req["key"] = json!(t.ssh.as_ref().map_or(0, |s| s.key))
+        }
         let pipe = link.pipe.clone();
         Ok(move || pipe.exchange(req).map(|(_, v)| v))
     }
@@ -99,27 +103,6 @@ impl App {
             done,
         )
     }
-    /// What it has printed after a while, and its end if it is over.
-    pub(crate) fn far_printed(
-        &self,
-        id: u64,
-        job: usize,
-        done: impl Fn(Asked<(String, Option<huddlemux_core::jobs::State>)>) -> Msg + Send + 'static,
-    ) -> Task<Msg> {
-        let call = self.round_call(id, json!({"action":"end","job":job,"live":true}));
-        blocking(
-            move || {
-                std::thread::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 700 }));
-                let told = call?()?.to_string();
-                let v = json::parse(told.as_bytes()).ok_or("Görevin sonucu okunamadı.")?;
-                Ok(match rounds::read(job, &v) {
-                    Some(end) => (end.output, Some(end.brief.state)),
-                    None => (v["output"].text().to_owned(), None),
-                })
-            },
-            done,
-        )
-    }
     /// Asks an assistant over there that only reads, and waits for what it says. `knows` it
     /// gets a copy of the whole chat.
     pub(crate) fn far_errand(
@@ -154,6 +137,29 @@ impl App {
             },
             done,
         )
+    }
+    /// Puts a message into clear words over there. It ends with the sender of `stop`.
+    pub(crate) fn far_tidy(
+        &self,
+        id: u64,
+        text: String,
+        stop: std::sync::mpsc::Receiver<()>,
+        done: impl Fn(Asked<String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        let call = self.link_of(id).ok_or_else(closed).map(|(t, link)| {
+            let key = t.ssh.as_ref().map(|s| s.key);
+            let provider = t.chat.connection.provider().bin();
+            let ask = json!({"op":huddlemux_core::tidy::FEATURE,"project":link.root,"provider":provider,"key":key,"text":text});
+            (link.pipe.clone(), ask)
+        });
+        let work = move || {
+            let (pipe, ask) = call?;
+            let (_, told) = pipe.checked(ask, &stop)?;
+            let text = told["text"].as_str().filter(|text| !text.trim().is_empty());
+            text.map(str::to_owned)
+                .ok_or_else(|| "Mesaj toparlanamadı. Tekrar dene.".into())
+        };
+        blocking(work, done)
     }
     pub(crate) fn far_errands(&self) -> bool {
         self.no_far_run().is_none() && self.ssh_link().is_some_and(|l| l.knows(rounds::ASKS))

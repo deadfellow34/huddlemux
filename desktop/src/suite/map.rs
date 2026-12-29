@@ -1,18 +1,10 @@
 //! Project map. Search definitions on demand, then read only a selected file.
 //! Observed changes come from the open project tabs, never a guessed assignment.
-use super::{
-    Act, App, Dialog, El, Ink, Look, Msg, Task, automation::Project, extra, field, glyph, press,
-    press_small, small,
-};
-use crate::{touched, view::cut};
+use super::{Act, App, Msg, Task, automation::Project, extra};
+use crate::touched;
 use huddlemux_core::{
     json as wire, ops,
     symbols::{self, SymbolHit},
-};
-use iced::{
-    Alignment::Center,
-    Length::Fill,
-    widget::{column, row, space},
 };
 use serde_json::json;
 use std::{
@@ -20,35 +12,37 @@ use std::{
     path::Path,
 };
 
-const PAGE: usize = 12;
 #[derive(Default)]
 pub struct State {
-    project: Option<Project>,
-    revision: u64,
-    query: String,
-    index: BTreeMap<String, Vec<SymbolHit>>,
-    activity: BTreeMap<String, Vec<Visit>>,
-    changed: bool,
-    page: usize,
-    detail: Option<String>,
-    source: String,
-    edges: BTreeSet<String>,
-    line: usize,
-    error: String,
-    busy: bool,
+    pub(super) project: Option<Project>,
+    pub(super) revision: u64,
+    pub(super) query: String,
+    pub(super) index: BTreeMap<String, Vec<SymbolHit>>,
+    pub(super) activity: BTreeMap<String, Vec<Visit>>,
+    pub(super) changed: bool,
+    /// The project is too large, so only a part of it is here.
+    pub(super) cut: bool,
+    pub(super) page: usize,
+    pub(super) detail: Option<String>,
+    pub(super) source: String,
+    pub(super) edges: BTreeSet<String>,
+    pub(super) line: usize,
+    pub(super) error: String,
+    pub(super) busy: bool,
 }
-struct Visit {
-    tab: u64,
-    turn: u64,
-    agent: String,
-    time: i64,
+pub(super) struct Visit {
+    pub(super) tab: u64,
+    pub(super) turn: u64,
+    pub(super) agent: String,
+    pub(super) time: i64,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
     Open,
     Query(String),
     Search,
-    Changed,
+    /// Only the files that the open chats have changed.
+    Changed(bool),
     Page(usize),
     File(String),
     Line(usize),
@@ -57,7 +51,7 @@ pub enum Action {
     Indexed(u64, Result<symbols::Found, String>),
     Read(u64, Result<String, String>),
 }
-fn msg(a: Action) -> Msg {
+pub(super) fn msg(a: Action) -> Msg {
     Act::Map(a).into()
 }
 
@@ -135,7 +129,8 @@ impl App {
                             events.push(Visit {
                                 tab: t.id,
                                 turn: a.id,
-                                agent: a.connection.provider().bin().to_owned(),
+                                agent: crate::view::provider_name(a.connection.provider())
+                                    .to_owned(),
                                 time: a.ended.or(d.at).or(a.started).unwrap_or_default(),
                             });
                         }
@@ -181,9 +176,7 @@ impl App {
                 s.busy = false;
                 match res {
                     Ok(found) => {
-                        if found.cut {
-                            s.error = "Proje çok büyük, haritada bir kısmı var.".into()
-                        }
+                        s.cut = found.cut;
                         for hit in found.hits {
                             s.index.entry(hit.path.clone()).or_default().push(hit);
                         }
@@ -198,8 +191,8 @@ impl App {
                 s.query = q;
                 s.page = 0;
             }
-            Action::Changed => {
-                s.changed = !s.changed;
+            Action::Changed(only) => {
+                s.changed = only;
                 s.page = 0;
             }
             Action::Page(n) => s.page = n,
@@ -271,189 +264,6 @@ impl App {
             _ => {}
         }
         Task::none()
-    }
-
-    pub(super) fn map_card(&self, c: Ink) -> El<'_> {
-        let s = &self.extra.suite.map;
-        let mut body = column![].spacing(8);
-        if s.project.as_ref() != Some(&self.automation_project(self.current())) {
-            body = body.push(small("Proje değişti. Haritayı yenile.", c.muted));
-        } else if let Some(path) = &s.detail {
-            body = body.push(
-                row![
-                    press_small("‹ Liste", Look::Outline, Some(msg(Action::Back))),
-                    small(path, c.fg)
-                ]
-                .align_y(Center)
-                .spacing(8),
-            );
-            if let Some(events) = s.activity.get(path) {
-                body = body.push(small("Açık sohbetlerdeki son değişiklikler", c.muted));
-                let mut actions = row![].spacing(4);
-                for (n, v) in events.iter().take(6).enumerate() {
-                    let when = if v.time > 0 {
-                        huddlemux_core::time::clock(v.time)
-                    } else {
-                        "—".into()
-                    };
-                    actions = actions.push(press_small(
-                        format!("{} · {when}", v.agent),
-                        Look::Outline,
-                        Some(msg(Action::Visit(n))),
-                    ));
-                }
-                body = body.push(actions.wrap());
-            }
-            if !s.edges.is_empty() {
-                body = body.push(small(
-                    "Olası bağımlılıklar · İçeri aktarma satırlarına göre",
-                    c.muted,
-                ));
-                for edge in s.edges.iter().take(16) {
-                    body = body.push(press_small(
-                        format!("→ {}", cut(edge, 75)),
-                        Look::Outline,
-                        Some(msg(Action::File(edge.clone()))),
-                    ));
-                }
-            }
-            if !s.source.is_empty() {
-                let code = s
-                    .source
-                    .lines()
-                    .enumerate()
-                    .skip(s.line - 1)
-                    .take(8)
-                    .map(|(n, l)| format!("{:>4}  {}", n + 1, cut(l, 92)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                body = body.push(small(code, c.fg));
-            }
-            if let Some(hits) = s.index.get(path) {
-                for h in hits.iter().take(80) {
-                    body = body.push(press_small(
-                        format!("L{} · {}", h.line, cut(&h.signature, 74)),
-                        if s.line == h.line {
-                            Look::Primary
-                        } else {
-                            Look::Plain
-                        },
-                        Some(msg(Action::Line(h.line))),
-                    ));
-                }
-            }
-        } else {
-            body = body.push(
-                row![
-                    field("Dosya, sembol veya ajan ara…", &s.query)
-                        .on_input(|q| msg(Action::Query(q)))
-                        .on_submit(msg(Action::Search))
-                        .width(Fill),
-                    press_small(
-                        "Sembol tara",
-                        Look::Outline,
-                        (!s.busy).then(|| msg(Action::Search))
-                    ),
-                    press_small(
-                        "Değişenler",
-                        if s.changed {
-                            Look::Primary
-                        } else {
-                            Look::Outline
-                        },
-                        Some(msg(Action::Changed))
-                    )
-                ]
-                .spacing(6)
-                .align_y(Center),
-            );
-            body = body.push(small(
-                if self.current().ssh.is_some() {
-                    "SSH · En fazla 40 sembol. Daraltmak için sembol tara."
-                } else {
-                    "En fazla 600 kaynak dosyada 2.000 sembol ve açık sohbetlerdeki değişiklikler."
-                },
-                c.muted,
-            ));
-            let q = s.query.trim().to_lowercase();
-            let contains = |x: &str| x.to_lowercase().contains(&q);
-            let paths = s
-                .index
-                .keys()
-                .chain(s.activity.keys())
-                .filter(|p| {
-                    let hits = s.index.get(*p);
-                    let events = s.activity.get(*p);
-                    (!s.changed || events.is_some())
-                        && (q.is_empty()
-                            || contains(p)
-                            || hits.is_some_and(|hs| hs.iter().any(|h| contains(&h.name)))
-                            || events.is_some_and(|vs| vs.iter().any(|v| contains(&v.agent))))
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let pages = paths.len().div_ceil(PAGE).max(1);
-            let page = s.page.min(pages - 1);
-            body = body.push(
-                row![
-                    small(format!("{} dosya", paths.len()), c.fg),
-                    space().width(Fill),
-                    press_small(
-                        "‹",
-                        Look::Plain,
-                        page.checked_sub(1).map(|p| msg(Action::Page(p)))
-                    ),
-                    small(format!("{} / {pages}", page + 1), c.muted),
-                    press_small(
-                        "›",
-                        Look::Plain,
-                        (page + 1 < pages).then(|| msg(Action::Page(page + 1)))
-                    )
-                ]
-                .align_y(Center)
-                .spacing(6),
-            );
-            for p in paths.into_iter().skip(page * PAGE).take(PAGE) {
-                let count = s.index.get(p).map_or(0, Vec::len);
-                let last = s.activity.get(p).and_then(|v| v.first());
-                body = body.push(
-                    row![
-                        press_small(
-                            cut(p, 54),
-                            Look::Outline,
-                            (!s.busy).then(|| msg(Action::File(p.clone())))
-                        ),
-                        space().width(Fill),
-                        last.map(|v| small(&v.agent, c.success)),
-                        small(format!("ƒ {count}"), c.muted)
-                    ]
-                    .align_y(Center)
-                    .spacing(6),
-                );
-            }
-        }
-        if s.busy {
-            body = body.push(small("Bekleniyor…", c.muted))
-        }
-        if !s.error.is_empty() {
-            body = body.push(small(&s.error, c.red))
-        }
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Map.title().into(),
-                sign: glyph("branch", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press("Yenile", Look::Outline, Some(msg(Action::Open))),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 740.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 }
 

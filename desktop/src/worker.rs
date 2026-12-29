@@ -13,6 +13,7 @@ use huddlemux_core::{
     mode::Mode,
     picture::Picture,
     progress::Progress,
+    servers::{Order, Server},
     stream::{Answer, Ask, Event, Sink, Steering},
 };
 use iced::{Subscription, futures::stream};
@@ -263,6 +264,7 @@ pub struct Handle {
     answers: mpsc::SyncSender<(u64, u64, Answer)>,
     picked: Picked,
     ends: Ends,
+    orders: Orders,
     attends: Arc<AtomicBool>,
     resumable: Arc<AtomicBool>,
     /// Whatever it is asked to run, it starts nothing.
@@ -277,6 +279,11 @@ type Picked = Arc<Mutex<Option<(u64, Mode)>>>;
 type Ends = Arc<Mutex<Vec<String>>>;
 fn next_end(ends: &Ends) -> Option<String> {
     ends.lock().ok()?.pop()
+}
+/// What the user wants of an MCP server.
+type Orders = Arc<Mutex<Vec<Order>>>;
+fn next_order(orders: &Orders) -> Option<Order> {
+    orders.lock().ok()?.pop()
 }
 /// The mode that was picked in this turn or since its end.
 fn next_mode(picked: &Mutex<Option<(u64, Mode)>>, turn: u64) -> Option<Mode> {
@@ -299,6 +306,8 @@ impl Handle {
         let picks = picked.clone();
         let ends = Ends::default();
         let ending = ends.clone();
+        let orders = Orders::default();
+        let ordered = orders.clone();
         let attends = Arc::new(AtomicBool::new(false));
         let attending = attends.clone();
         let resumable = Arc::new(AtomicBool::new(false));
@@ -339,13 +348,15 @@ impl Handle {
                         && hud.as_ref().is_some_and(|h| !h.progress.agents.running()),
                     Ordering::Release,
                 );
-                if let Some(news) = left.news(engine.chores())
-                    && !tell(previous, news)
-                {
+                while let Some(order) = next_order(&ordered) {
+                    engine.order_server(order)
+                }
+                let news = [left.news(engine.chores()), left.served(engine.servers())];
+                if !news.into_iter().flatten().all(|news| tell(previous, news)) {
                     break;
                 }
                 let input = if let Some(old) = hud.as_mut()
-                    && (old.progress.agents.running() || engine.attends())
+                    && (old.progress.agents.running() || engine.attends() || engine.tends())
                 {
                     let result = rx.recv_timeout(LOOK);
                     if matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)) {
@@ -452,6 +463,7 @@ impl Handle {
                     cancel: &cancel,
                     picked: &picks,
                     ends: &ending,
+                    orders: &ordered,
                     hud: state,
                     last: Instant::now(),
                     last_hud: Instant::now(),
@@ -523,7 +535,8 @@ impl Handle {
                 // The files stand under the answer, so they come together with its end.
                 let files = watch.map(|watch| {
                     let (tell, files) = mpsc::sync_channel(1);
-                    thread::spawn(move || tell.send(Box::new(watch.compare())));
+                    let chat = chat.clone();
+                    thread::spawn(move || tell.send(Box::new(watch.compare(&chat))));
                     files
                 });
                 let soon = files.as_ref().and_then(|f| f.recv_timeout(SOON).ok());
@@ -557,6 +570,7 @@ impl Handle {
             directions,
             picked,
             ends,
+            orders,
             attends,
             resumable,
             #[cfg(test)]
@@ -572,7 +586,7 @@ impl Handle {
         (handle, given)
     }
     /// A worker that starts nothing; what it is asked to run can be read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-test"))]
     pub(crate) fn idle() -> (Self, mpsc::Receiver<Input>) {
         let (inbox, asked) = mpsc::sync_channel(4);
         // Directions are taken and answered by nobody.
@@ -586,8 +600,10 @@ impl Handle {
             directions,
             picked: Picked::default(),
             ends: Ends::default(),
+            orders: Orders::default(),
             attends: Arc::default(),
             resumable: Arc::default(),
+            #[cfg(test)]
             tame: true,
         };
         (handle, asked)
@@ -606,6 +622,7 @@ impl Handle {
             directions: mpsc::sync_channel(1).0,
             picked: Picked::default(),
             ends: Ends::default(),
+            orders: Orders::default(),
             attends: Arc::default(),
             resumable: Arc::default(),
             #[cfg(test)]
@@ -650,6 +667,18 @@ impl Handle {
             ends.push(id)
         }
     }
+    /// Connects an MCP server again, or switches it off or on.
+    pub fn order(&self, order: Order) {
+        if let Ok(mut orders) = self.orders.lock()
+            && !orders.contains(&order)
+        {
+            orders.push(order)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn ordered(&self) -> Vec<Order> {
+        self.orders.lock().unwrap().clone()
+    }
     /// The process of the assistant is there and can still say something.
     pub fn attends(&self) -> bool {
         self.attends.load(Ordering::Acquire)
@@ -693,6 +722,7 @@ struct Gui<'a> {
     cancel: &'a AtomicBool,
     picked: &'a Mutex<Option<(u64, Mode)>>,
     ends: &'a Ends,
+    orders: &'a Orders,
     hud: Hud,
     last: Instant,
     last_hud: Instant,
@@ -707,15 +737,21 @@ struct Gui<'a> {
     left: Left,
     serial: u64,
 }
-/// What the window knows of the commands that run on.
+/// What the window knows of the commands that run on, and of the MCP servers.
 #[derive(Default)]
-struct Left(Vec<huddlemux_core::chores::Chore>);
+struct Left(Vec<huddlemux_core::chores::Chore>, Vec<Server>);
 impl Left {
     /// What it has to be told now.
     fn news(&mut self, now: &[huddlemux_core::chores::Chore]) -> Option<Output> {
         (self.0 != now).then(|| {
             self.0 = now.to_vec();
             Output::Notice(Event::Chores(now.to_vec()))
+        })
+    }
+    fn served(&mut self, now: &[Server]) -> Option<Output> {
+        (self.1 != now).then(|| {
+            self.1 = now.to_vec();
+            Output::Notice(Event::Servers(now.to_vec()))
         })
     }
 }
@@ -772,6 +808,13 @@ impl Gui<'_> {
     }
 }
 impl Sink for Gui<'_> {
+    /// An assistant over ACP has made the chat by now, so the lists have a row of it.
+    fn session(&mut self, chat: &huddlemux_core::chat::Chat) {
+        let id = chat.id.as_ref().filter(|_| chat.remote.is_some());
+        if let Some(id) = id.filter(|id| huddlemux_core::model::safe_id(id)) {
+            self.emit(Output::Notice(Event::Session(id.clone())))
+        }
+    }
     fn steering(&mut self, state: Steering) {
         self.settle();
         self.flush();
@@ -797,6 +840,9 @@ impl Sink for Gui<'_> {
     fn take_end(&mut self) -> Option<String> {
         next_end(self.ends)
     }
+    fn take_server(&mut self) -> Option<Order> {
+        next_order(self.orders)
+    }
     fn state(&mut self) -> &mut Hud {
         &mut self.hud
     }
@@ -813,6 +859,9 @@ impl Sink for Gui<'_> {
             e => {
                 if let Event::Chores(rows) = &e {
                     self.left.0.clone_from(rows)
+                }
+                if let Event::Servers(rows) = &e {
+                    self.left.1.clone_from(rows)
                 }
                 self.settle();
                 self.flush();

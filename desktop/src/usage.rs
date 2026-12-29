@@ -27,7 +27,7 @@ mod tests;
 pub(crate) mod week;
 pub(crate) use ask::{Answer, Asked, keep};
 use card::Shape;
-pub(crate) use card::{moment, renewal};
+pub(crate) use card::{again, moment, renewal};
 pub(crate) use low::Told;
 #[cfg(any(test, feature = "visual-test"))]
 pub(crate) use samples::{sample_cards, sample_report};
@@ -142,7 +142,7 @@ impl App {
         // Those that told nothing stand below the others.
         let (told, silent): (Vec<&Card>, Vec<&Card>) =
             cards.into_iter().partition(|card| !card.windows.is_empty());
-        let told = told.chunk_by(|a, b| a.provider == b.provider);
+        let told = told.chunk_by(|a, b| a.owner() == b.owner());
         let told = told.map(|cards| self.account(cards, shape, now, c));
         let silent = silent.iter().map(|card| self.no_quota(card, shape, now, c));
         sheet(told.chain(silent), Padding::from(INSET), c)
@@ -165,7 +165,6 @@ impl App {
     }
 
     fn quota_cards_of(&self, t: &Tab) -> Vec<Card> {
-        let conn = t.chat.connection;
         let cleared = t.limits_known
             && t.limits.is_empty()
             && t.ssh
@@ -184,8 +183,8 @@ impl App {
                 sources.push(&self.usage.report.cards)
             }
             sources.push(&t.limits);
-            huddlemux_core::allowance::combined(
-                conn.provider(),
+            huddlemux_core::allowance::combined_of(
+                crate::accounts::owner(&t.chat),
                 if local { t.chat.quota.as_ref() } else { None },
                 &sources,
             )

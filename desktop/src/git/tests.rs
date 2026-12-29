@@ -21,16 +21,21 @@ mod away;
 mod before;
 mod below;
 mod check;
+#[cfg(unix)]
+mod eye;
 mod far;
 mod finds;
 mod join;
 mod mine;
+mod opinion;
+mod past;
 mod picker;
 #[cfg(unix)]
 mod pull;
 mod room;
 mod solve;
 mod split;
+mod there;
 mod throw;
 mod whole;
 mod writer;
@@ -315,7 +320,7 @@ fn a_push_goes_only_after_a_yes() {
     let far = |p: &Project| p.git(&["log", "-1", "--format=%s", "origin/main"]);
     let mut a = p.app();
     open(&mut a);
-    assert!(sees(&a, "1 commit henüz origin/main dalına gönderilmedi."));
+    assert!(sees(&a, "1 commit gönderilmedi."));
     // The files are all committed, so the page shows the last commit.
     assert!(sees(&a, "Gönderilmedi"));
     send(&mut a, Call::Send);
@@ -366,7 +371,7 @@ fn a_remote_repository_is_tied_by_its_address() {
     p.write("a.txt", "değişti\n");
     let mut a = p.app();
     open(&mut a);
-    assert!(sees(&a, "commit’ler yalnızca bu bilgisayarda"));
+    assert!(sees(&a, "commit’ler yalnızca burada"));
     // There is nothing to fetch from or to send to yet.
     let _ = a.update(Msg::Popup(Some(Popup::Git)));
     assert!(sees(&a, "Uzak depo bağla…") && !sees(&a, "Yenilikleri al"));
@@ -436,7 +441,7 @@ fn a_refused_push_leads_to_the_pull() {
     let mut a = p.app();
     open(&mut a);
     // The remote was not asked since.
-    assert!(sees(&a, "origin/main ile aynı."));
+    assert!(sees(&a, "Gönderilecek commit yok."));
     send(&mut a, Call::Fetch);
     assert!(!last(&a).1);
     assert_eq!(repo(&a).status.as_ref().unwrap().behind, 1);

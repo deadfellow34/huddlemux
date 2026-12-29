@@ -46,15 +46,15 @@ fn another_computer_tells_what_changed_there() {
     for words in [
         "main",
         "Ofis",
-        "1 commit henüz origin/main",
+        "1 commit gönderilmedi.",
         "iki buçuk",
         "başka",
         "debugger;",
-        "2 dosya değişti, 1 yeni",
+        "3 dosya seçili",
     ] {
         assert!(sees(&a, words), "{words}")
     }
-    assert!(!sees(&a, "Önce bir mesaj yaz"));
+    assert!(sees(&a, "Önce bir mesaj yaz"));
 
     // Nobody has to be asked for the lines that came along.
     let _ = a.update(Call::Open("alt/b.txt".into()).into());
@@ -71,9 +71,9 @@ fn another_computer_tells_what_changed_there() {
     // A failure stays on the page, above what was there, until it was read.
     send(&mut a, Msg::Work("/git --hepsi".into()));
     assert!(!a.current().git_error.is_empty() && a.page == Page::Git);
-    assert!(sees(&a, &a.current().git_error) && sees(&a, "2 dosya değişti, 1 yeni"));
+    assert!(sees(&a, &a.current().git_error) && sees(&a, "3 dosya seçili"));
     let _ = a.update(Call::Dismiss.into());
-    assert!(sees(&a, "1 commit henüz origin/main"));
+    assert!(sees(&a, "1 commit gönderilmedi."));
 }
 
 #[test]
@@ -92,9 +92,9 @@ fn a_narrow_page_of_another_computer_goes_from_the_list_to_a_file_and_back() {
     assert!(a.page == Page::Git && sees(&a, "b.txt"));
     // A review covers the list as well.
     send(&mut a, Call::Check);
-    assert!(sees(&a, "Yerel denetim") && !sees(&a, "2 dosya değişti"));
+    assert!(sees(&a, "Yerel denetim") && !sees(&a, "2 dosya seçili"));
     let _ = a.update(Msg::Escape);
-    assert!(a.page == Page::Git && sees(&a, "2 dosya değişti"));
+    assert!(a.page == Page::Git && sees(&a, "2 dosya seçili"));
     let _ = a.update(Msg::Escape);
     assert!(a.page == Page::Chat);
 }
@@ -122,7 +122,14 @@ fn the_history_of_another_computer_opens_its_commits() {
     send(&mut a, Call::Look);
     assert_eq!(page(&a).past.len(), 3);
     send(&mut a, Call::Pane(Pane::Changes));
-    assert!(sees(&a, "Dosyalar son commit ile aynı."));
+    for words in [
+        "Commit edilecek değişiklik yok.",
+        "Son commit’ler",
+        "Son commit",
+        "Dördü ekle",
+    ] {
+        assert!(sees(&a, words), "{words}");
+    }
 }
 
 #[test]
@@ -131,7 +138,7 @@ fn an_older_ortak_over_there_is_no_obstacle() {
     p.write("a.txt", "bir\niki buçuk\nüç\n");
     p.write("yeni.js", "debugger;\n");
     let mut a = from(&p, true);
-    assert!(page(&a).bare && sees(&a, "origin/main ile aynı."));
+    assert!(page(&a).bare && sees(&a, "Gönderilecek commit yok."));
     // What it does not say can be told from the lines that it sends.
     assert!(sees(&a, "1 dosya değişti, 1 yeni") && sees(&a, "iki buçuk"));
     assert_eq!(page(&a).side, Side::File("a.txt".into()));
@@ -241,6 +248,9 @@ fn what_is_left_to_do_there_is_handed_to_the_assistant() {
     let p = Project::shared();
     p.write("a.txt", "değişti\n");
     let mut a = far(&p);
+    // A newer host does it itself, after a press on the page.
+    assert!(!sees(&a, "bırak"));
+    super::there::knows_less(&mut a);
     click(&mut a, "Claude’a bırak");
     assert!(a.page == Page::Chat);
     let draft = |a: &App| a.current().draft.text().trim().to_owned();
@@ -253,7 +263,7 @@ fn what_is_left_to_do_there_is_handed_to_the_assistant() {
     // Nothing is left, and nobody is asked.
     p.git(&["push", "-q"]);
     open(&mut a);
-    assert!(sees(&a, "origin/main ile aynı.") && !sees(&a, "bırak"));
+    assert!(sees(&a, "Gönderilecek commit yok.") && !sees(&a, "bırak"));
     // Without the right to write there is nobody to ask either.
     p.write("a.txt", "yine değişti\n");
     send(&mut a, Call::Look);
@@ -359,7 +369,7 @@ fn a_block_on_another_computer_is_taken_back_after_a_yes() {
     assert_eq!(p.read("a.txt"), "bir\niki buçuk\nüç\n");
     send(&mut a, Msg::Decide(id, key, true));
     assert_eq!(p.read("a.txt"), "bir\niki\nüç\n");
-    assert!(sees(&a, "Dosyalar son commit ile aynı."));
+    assert!(sees(&a, "Commit edilecek değişiklik yok."));
     assert!(!sees(&a, "iki buçuk"), "the old answer has gone");
 }
 

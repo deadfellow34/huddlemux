@@ -18,6 +18,8 @@ type Local = (&'static str, &'static str, &'static str);
 const PLAN: &str = "/plan";
 /// Not called the same in every chat.
 const MODE: &str = "/mode";
+/// Only Claude Code has it.
+const CHROME: &str = "/chrome";
 const LOCAL: &[Local] = &[
     ("/new", "Yeni sohbet", "write"),
     ("/model", "Model seç", "bolt"),
@@ -50,6 +52,11 @@ const LOCAL: &[Local] = &[
     ("/status", "Bağlam ve kota ayrıntıları", "info"),
     ("/hud", "Kota göstergelerini aç veya kapat", "pulse"),
     ("/remember ", "Bunu her sohbette hatırla", "person"),
+    (
+        CHROME,
+        "Claude’un tarayıcını kullanmasını aç veya kapat",
+        "globe",
+    ),
     ("/usage", "Kullanım", "bars"),
     ("/remote", "Uzak erişim", "phone"),
     ("/doctor", "Bağlantıları denetle", "link"),
@@ -71,10 +78,15 @@ const LOCAL: &[Local] = &[
     ("/tools", DialogKind::Hub.title(), "tools"),
     ("/team", "Ekip sohbetini aç", "person"),
     ("/sandbox", DialogKind::Intel.title(), "branch"),
-    ("/intel", DialogKind::Intel.title(), "tools"),
-    ("/standup", "Çalışma raporu", "list"),
-    ("/split", DialogKind::Split.title(), "columns"),
-    ("/term", DialogKind::Terminal.title(), "shell"),
+    ("/rules", DialogKind::Rules.title(), "list"),
+    ("/intel", DialogKind::Rules.title(), "list"),
+    ("/fixes", DialogKind::Fixes.title(), "check"),
+    ("/packages", DialogKind::Packages.title(), "shield"),
+    ("/bench", DialogKind::Bench.title(), "pulse"),
+    ("/standup", DialogKind::Standup.title(), "list"),
+    ("/clipboard", DialogKind::Clipboard.title(), "copy"),
+    ("/split", "Yan sohbeti göster", "aside"),
+    ("/term", "Terminali aç", "shell"),
     ("/verify", DialogKind::Verify.title(), "check"),
     ("/checkpoints", DialogKind::Checkpoints.title(), "undo"),
     ("/api ", "API ile yeni sohbet", "link"),
@@ -98,10 +110,10 @@ const LOCAL: &[Local] = &[
     ("/decisions", DialogKind::Decisions.title(), "list"),
     ("/ci", "CI çalıştırmaları", "check"),
     ("/logs", DialogKind::Logs.title(), "list"),
-    ("/hunks", DialogKind::Hunks.title(), "diff"),
+    ("/hunks", "Değişiklikleri Git sayfasında göster", "diff"),
     ("/secrets", DialogKind::Secrets.title(), "shield"),
     ("/context", DialogKind::Context.title(), "eye"),
-    ("/files", DialogKind::Files.title(), "list"),
+    ("/files", "Proje dosyalarını göster", "folder"),
     ("/fleet", DialogKind::Fleet.title(), "server"),
     ("/services", DialogKind::Services.title(), "server"),
     ("/db", DialogKind::Db.title(), "server"),
@@ -111,9 +123,9 @@ const LOCAL: &[Local] = &[
     ("/failover", "Yedek asistana geç", "swap"),
     ("/speak", "Yanıtı sesli oku", "mic"),
     ("/guide", DialogKind::Guide.title(), "info"),
-    ("/health", "Bağlantı sağlığı", "pulse"),
-    ("/layout", "Çalışma alanı düzeni", "columns"),
-    ("/recovery", "Oturum kurtarma merkezi", "undo"),
+    ("/health", "Sürüm ve bağlantı", "pulse"),
+    ("/layout", "Pencere düzeni", "columns"),
+    ("/recovery", "Yarım kalanlar", "undo"),
     ("/whatsnew", "Yenilikler", "bell"),
     ("/simple", "Sade arayüz", "eye"),
     ("/expert", "Uzman arayüzü", "tools"),
@@ -286,6 +298,7 @@ impl App {
         let theirs = |c: &CommandInfo| typed.strip_prefix('/') == Some(&c.name);
         LOCAL.iter().any(|(name, ..)| name.trim_end() == typed)
             || self.their_commands().iter().any(theirs)
+            || crate::size::complete(typed)
     }
     /// The commands the assistant of this chat reported. Until it has, those
     /// it reported in another chat stand in.
@@ -299,12 +312,17 @@ impl App {
         lists.find(|c| !c.is_empty()).map_or(&[], Vec::as_slice)
     }
     pub(super) fn commands(&self, typed: &str) -> Vec<Choice> {
+        if let Some(words) = typed.strip_prefix("/context ") {
+            return self.size_rows(words);
+        }
         let t = self.current();
         let plans = t.plans();
         let mut rows = local(typed);
         let loads = t.chat.connection.profile().is_some();
         rows.retain(|row| plans || row.title != PLAN);
         rows.retain(|row| loads || row.title != "/load");
+        let claude = t.chat.connection == Connection::Claude;
+        rows.retain(|row| claude || row.title != CHROME);
         if let Some(mode) = rows.iter_mut().find(|row| row.title == MODE) {
             mode.note = t.mode_name().into()
         }
@@ -424,6 +442,15 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_is_offered_in_a_chat_with_claude_code_alone() {
+        let (mut a, _) = App::new();
+        for (conn, offered) in [(Connection::Claude, true), (Connection::Codex, false)] {
+            a.tab().chat.connection = conn;
+            assert_eq!(titles(&a.commands("/chr")).contains(&CHROME), offered);
+        }
+    }
+
+    #[test]
     fn a_new_chat_offers_what_the_assistant_told_in_another() {
         let (mut a, _) = App::new();
         a.tab().chat.id = Some("bir".into());
@@ -456,18 +483,16 @@ mod tests {
 
     #[test]
     fn suite_shortcuts_reach_the_expected_page_through_send() {
-        use crate::suite::intel_ui::IntelTab;
         for (cmd, page) in [
-            ("/standup", IntelTab::BridgeAndReport),
-            ("/sandbox", IntelTab::Sandbox),
-            ("/intel", IntelTab::Sandbox),
+            ("/standup", DialogKind::Standup),
+            ("/sandbox", DialogKind::Intel),
+            ("/intel", DialogKind::Rules),
         ] {
             let mut a = App::new().0;
             a.tab().draft = text_editor::Content::with_text(cmd);
             assert_eq!(a.judge(cmd), Line::Ours);
             let _ = a.update(Msg::Send);
-            assert_eq!(a.extra.suite.intel.tab, page);
-            assert!(a.extra.card.is_some());
+            assert!(matches!(a.extra.card, Some(crate::extra::Card::Suite(kind)) if kind == page));
             assert!(!a.current().busy);
         }
         assert_eq!(App::new().0.judge("/team"), Line::Ours);

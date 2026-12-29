@@ -14,7 +14,7 @@ use crate::{
 };
 use huddlemux_core::{
     connection::Connection,
-    persona::{self, ABOUT, CHOICES, NOTE, Persona, RULES},
+    persona::{self, ABOUT, CHOICES, CHROME, CHROME_OFF, CHROME_ON, NOTE, Persona, RULES},
 };
 use iced::{
     Alignment::Center,
@@ -37,6 +37,22 @@ impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.1)
     }
+}
+/// A choice that an assistant can also be left to make by itself.
+fn three<'a>(
+    title: &'static str,
+    hint: &'static str,
+    now: Option<bool>,
+    act: impl Fn(Option<bool>) -> Act,
+    c: Ink,
+) -> El<'a> {
+    let options = [
+        (USUAL, None),
+        (crate::lang::pick("Açık", "On"), Some(true)),
+        ("Kapalı", Some(false)),
+    ];
+    let options = options.map(|(name, on)| (name, now == on, act(on).into()));
+    setting(title, hint, segmented(options, c), c)
 }
 /// What the page knows, and what is typed there and not kept yet.
 #[derive(Default)]
@@ -64,6 +80,8 @@ pub enum Act {
     Kept(Result<Persona, String>),
     Pick(usize, &'static str),
     Memory(Memory, Option<bool>),
+    /// Whether Claude Code may use the browser of the user.
+    Chrome(Option<bool>),
     Name(String),
     Work(String),
     About(Action),
@@ -107,6 +125,10 @@ impl Own {
         all.work = self.work.trim().into();
         (all.about, all.rules) = (typed(&self.about), typed(&self.rules));
         all
+    }
+    /// Somebody is writing about themselves, and nothing of it is kept yet.
+    pub(crate) fn written(&self) -> bool {
+        self.changed()
     }
     fn changed(&self) -> bool {
         self.whole() != self.kept
@@ -182,6 +204,7 @@ impl App {
         }
         own.learn(now.clone());
         own.writing += 1;
+        self.extra.alike.note();
         blocking(
             move || write(now, Box::new(does)),
             |kept| Act::Kept(kept).into(),
@@ -197,6 +220,27 @@ impl App {
         let note = note.to_owned();
         let kept = self.persona_keep(move |p| p.remember(&note));
         let words = "Not alındı. Yeni sohbetlerde bütün asistanlar bilecek.";
+        Task::batch([kept, self.toast(Toast::new(words))])
+    }
+    /// `/chrome` in the message box.
+    pub(crate) fn turn_chrome(&mut self) -> Task<Msg> {
+        let on = self.extra.persona.kept.chrome != Some(true);
+        let t = self.current();
+        let why = if t.chat.connection != Connection::Claude {
+            Some(persona::CHROME_WHERE)
+        } else if on && t.ssh.is_some() && !self.ssh_link().is_some_and(|l| l.knows(CHROME)) {
+            Some(
+                "Uzak bilgisayardaki Huddlemux Claude in Chrome’u henüz bilmiyor. Önce orayı güncelle.",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.tab().error = why.into();
+            return Task::none();
+        }
+        let kept = self.persona_act(Act::Chrome(Some(on)));
+        let words = if on { CHROME_ON } else { CHROME_OFF };
         Task::batch([kept, self.toast(Toast::new(words))])
     }
     pub(crate) fn persona_act(&mut self, act: Act) -> Task<Msg> {
@@ -230,6 +274,12 @@ impl App {
                     Ok(())
                 });
             }
+            Act::Chrome(on) => {
+                return self.persona_keep(move |p| {
+                    p.chrome = on;
+                    Ok(())
+                });
+            }
             Act::Name(text) => own.name = text,
             Act::Work(text) => own.work = text,
             Act::About(action) => own.about.perform(action),
@@ -256,7 +306,7 @@ impl App {
             }
             Act::Words => own.shown = !own.shown,
             Act::Share => {
-                let all = own.kept.clone();
+                let all = own.kept.shared();
                 let place = self.persona_place();
                 return place
                     .map_or_else(Task::none, |(place, _)| self.persona_ask(place, Some(&all)));
@@ -266,7 +316,9 @@ impl App {
                 let there = there.and_then(|(place, _)| self.extra.persona.there.get(&place));
                 if let Some(there) = there.cloned() {
                     return self.persona_keep(move |p| {
+                        let chrome = p.chrome;
                         *p = there.clone();
+                        p.chrome = chrome;
                         Ok(())
                     });
                 }
@@ -406,14 +458,7 @@ impl App {
         let notes = (!own.kept.notes.is_empty()).then_some(notes);
         let notes = named(title, hint, column![words, notes, line].spacing(8));
         let whose = |title: &'static str, hint: &'static str, whose, now: Option<bool>| {
-            let options = [
-                (USUAL, None),
-                (crate::lang::pick("Açık", "On"), Some(true)),
-                ("Kapalı", Some(false)),
-            ];
-            let options =
-                options.map(|(name, on)| (name, now == on, Act::Memory(whose, on).into()));
-            setting(title, hint, segmented(options, c), c)
+            three(title, hint, now, move |on| Act::Memory(whose, on), c)
         };
         [
             notes,
@@ -431,6 +476,20 @@ impl App {
             ),
         ]
     }
+    /// The browser stands with the chats: it is a right and no wish for the answers.
+    pub(super) fn browser_settings(&self, c: Ink) -> El<'_> {
+        let chrome = three(
+            "Claude in Chrome",
+            "Claude Code Chrome’da sayfa açar, okur ve tıklar. Çalıştığı bilgisayarda Chrome, Claude in Chrome eklentisi ve Claude aboneliği gerekir.",
+            self.extra.persona.kept.chrome,
+            Act::Chrome,
+            c,
+        );
+        let note = "Claude, Chrome’da oturum açtığın sitelere senin hesabınla girer. Tam yetkide çoğu işlemi sormadan yapar. Sonraki mesajda geçerli olur, sohbette /chrome ile de açıp kapatırsın.";
+        column![group("Tarayıcı", [Some(chrome)], c), small(note, c.muted)]
+            .spacing(10)
+            .into()
+    }
     /// The computer of the open chat.
     fn persona_there(&self, c: Ink) -> Option<El<'_>> {
         let (.., name) = self.far_place()?;
@@ -444,9 +503,10 @@ impl App {
             Some((place, _)) => {
                 let own = &self.extra.persona;
                 let there = own.there.get(&place);
-                let same = there == Some(&own.kept);
+                let there = there.map(Persona::shared);
+                let same = there == Some(own.kept.shared());
                 let take = there
-                    .filter(|there| !same && **there != Persona::default())
+                    .filter(|there| !same && *there != Persona::default())
                     .map(|_| press("Oradakini al", Look::Plain, Some(Act::Take.into())));
                 let next = match same {
                     true => small("Orada da aynı", c.muted),

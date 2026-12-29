@@ -129,7 +129,7 @@ fn a_text_over_the_limit_is_never_lost() {
     let _ = a.update(Msg::Send);
     assert_eq!(draft(&a), format!("Bunu incele.\n\n{}", long.trim_end()));
     let _ = a.update(Msg::Send);
-    assert_eq!(a.current().error, "Mesaj sınırı 96 KiB.");
+    assert!(sees(&a, "Mesaj çok uzun") && a.current().error.is_empty());
     assert!(a.current().docs.is_empty());
 }
 #[test]

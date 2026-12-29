@@ -78,6 +78,9 @@ impl Wish {
 }
 
 const LATE: &str = "Mesajın kota yenilenince gönderilmeyecek.";
+const FORGOTTEN: &str = "Sohbetleri geri getirme kapalı: göndermediğin yazılar silinir.";
+/// What the main button of the question about the whole window does.
+const STAYS: &str = "Tepside sürdürürsen yanıtlar sürer.";
 
 /// Gives the keyboard to the first button, wherever it was before. One question
 /// can take the place of another.
@@ -127,6 +130,10 @@ impl Tab {
             self.busy || self.helpers() > 0 || !self.chores().is_empty()
         }
     }
+    /// It would stop with Huddlemux. Many answers of another computer go on without it.
+    fn ends_with_us(&self) -> bool {
+        self.works() && !self.ssh.as_ref().is_some_and(crate::ssh::Target::outlives)
+    }
     /// Closing it would stop something, or a message would not go out.
     pub(crate) fn needs_a_yes(&self) -> bool {
         self.works() || self.sends_later()
@@ -163,14 +170,43 @@ impl App {
     }
     /// Work would stop with Ortak, half done.
     pub(super) fn runs(&self) -> bool {
-        self.tabs.iter().any(Tab::works)
+        self.tabs.iter().any(Tab::ends_with_us)
             || self.tasks_left() > 0
             || self.git_work().next().is_some()
             || self.puts_back()
+            || self.consoles_busy() > 0
+            || self.versions.runs_here().is_some()
     }
     /// Something would stop with Ortak, or a message would not go out.
     pub(super) fn holds(&self) -> bool {
-        self.runs() || self.remote.hosted() || self.owes()
+        let lost = (self.renewal_wanted() || self.keep.leaves) && self.loses_text();
+        self.runs() || self.remote.hosted() || self.owes() || lost
+    }
+    /// Something was written that the next start would not bring back. Whoever ends the program
+    /// knows that, but an update ends it as well.
+    fn loses_text(&self) -> bool {
+        let written = |t: &Tab| {
+            !t.draft.text().trim().is_empty() || t.laden() || !t.followups.queue.rows().is_empty()
+        };
+        !self.saves() && self.tabs.iter().any(written)
+    }
+    /// The setup of another version wants this window to end. It asks again while the question
+    /// is open, and that is no yes: only the user can give one.
+    pub(crate) fn setup_asks(&mut self) -> Task<Msg> {
+        self.keep.leaves = true;
+        if self.keep.wish == Some(Wish::Quit) {
+            return self.come_forward();
+        }
+        self.update(Msg::Quit)
+    }
+    /// Whatever wanted the end has to ask again.
+    fn stays_for_now(&mut self) {
+        self.keep.leaves = false;
+        self.renewal_waits()
+    }
+    /// An end for an update would have to ask first.
+    pub(crate) fn asks_before_end(&self) -> bool {
+        self.holds() || self.loses_text()
     }
     /// A message goes out by itself when its quota is renewed.
     fn owes(&self) -> bool {
@@ -186,7 +222,7 @@ impl App {
                 // Nobody who asks twice is held up.
                 let open = std::mem::take(&mut self.keep.wish);
                 if open == Some(Wish::Quit) || !self.holds() {
-                    return None;
+                    return self.renewal_starts();
                 }
                 Wish::Quit
             }
@@ -233,6 +269,7 @@ impl App {
         let recount = if wish == Wish::Quit {
             self.ssh_recount()
         } else {
+            self.stays_for_now();
             Task::none()
         };
         self.keep.wish = Some(wish);
@@ -300,6 +337,7 @@ impl App {
         };
         self.hold_toast(false);
         if !yes {
+            self.stays_for_now();
             return operate(Again::default());
         }
         let Some(id) = wish.chat() else {
@@ -376,17 +414,22 @@ impl App {
             .padding([10, 12])
             .width(Fill)
             .style(move |_| surface(c.sunken, c.edge, 8.));
-        let words = text(self.what_happens(wish))
+        let words = match wish == Wish::Quit && crate::shell::HERE && self.runs() {
+            true => format!("{STAYS} {}", self.what_happens(wish)),
+            false => self.what_happens(wish),
+        };
+        let words = text(words)
             .size(13)
             .line_height(1.45)
             .color(c.muted)
             .width(Fill);
         let leave = Msg::from(Event::Answer(false));
         let stays = wish == Wish::Quit && crate::shell::HERE;
+        // Where the answers can go on, that is what most people want.
         let bar = row![
             press("Vazgeç", Look::Outline, Some(leave.clone())),
-            stays.then(|| press("Tepside sürdür", Look::Outline, Some(Event::Stay.into()))),
-            press(yes, Look::Danger, Some(Event::Answer(true).into()))
+            press(yes, Look::Danger, Some(Event::Answer(true).into())),
+            stays.then(|| press("Tepside sürdür", Look::Primary, Some(Event::Stay.into())))
         ];
         let dialog = Dialog {
             sign: glyph("warn", c.fg, 18.),
@@ -400,7 +443,8 @@ impl App {
     }
     fn what_runs(&self, wish: Wish, c: Ink) -> Column<'_, Msg> {
         let mut list = Column::new();
-        let asked = |t: &&Tab| wish.chat().map_or(t.needs_a_yes(), |id| id == t.id);
+        let stops = |t: &Tab| t.ends_with_us() || t.sends_later();
+        let asked = |t: &&Tab| wish.chat().map_or_else(|| stops(t), |id| id == t.id);
         let chats: Vec<&Tab> = self.tabs.iter().filter(asked).collect();
         for t in chats.iter().take(NAMED) {
             let (state, tone) = t.doing(c);
@@ -435,6 +479,19 @@ impl App {
             let sign = glyph("undo", c.muted, 16.);
             list = list.push(line(sign, "Dosyalar", small("Yazılıyor", c.muted), c))
         }
+        let terminals = self.consoles_busy();
+        if terminals > 0 {
+            let title = match terminals {
+                1 => "Terminal".into(),
+                n => format!("{n} terminal"),
+            };
+            let sign = glyph("shell", c.muted, 16.);
+            list = list.push(line(sign, &title, small("Program çalışıyor", c.muted), c))
+        }
+        if let Some(name) = self.versions.runs_here() {
+            let sign = glyph("install", c.muted, 16.);
+            list = list.push(line(sign, name, small("Güncelleme sürüyor…", c.muted), c))
+        }
         if self.remote.hosted() {
             let state = match self.remote.live.devices() {
                 0 => "Bağlı cihaz yok".into(),
@@ -464,6 +521,7 @@ impl App {
                 ""
             };
             let stops = match (self.runs(), self.remote.hosted()) {
+                (false, false) if !self.owes() => FORGOTTEN,
                 (false, false) => LATE,
                 (false, _) if self.owes() => {
                     "Çıkarsan paylaşım durur, bağlı cihazların erişimi kesilir ve mesajın kota yenilenince gönderilmez."
@@ -474,7 +532,11 @@ impl App {
                     "Çıkarsan bunlar durur, çalışan iş yarım kalır ve bağlı cihazların erişimi kesilir."
                 }
             };
-            return format!("{stops}{back}");
+            let renews = match self.renewal_wanted() {
+                true => "Güncelleme kurulacak, sonra Huddlemux yeniden açılacak. ",
+                false => "",
+            };
+            return format!("{renews}{stops}{back}");
         };
         let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
             return String::new();

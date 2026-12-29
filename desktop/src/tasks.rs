@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
 };
+mod beside;
 mod found;
 #[cfg(test)]
 mod tests;
@@ -136,8 +137,6 @@ pub enum Act {
     Fix,
     /// Asks about the same command again, for a shell.
     InShell,
-    /// Opens the page that a server of the output gives.
-    Visit(String),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
@@ -155,27 +154,6 @@ fn tail(output: &str) -> &str {
     let from = from.max(output.len().saturating_sub(HAND_BYTES));
     let from = (from..=output.len()).find(|at| output.is_char_boundary(*at));
     &output[from.unwrap_or(output.len())..]
-}
-/// The last page of this computer that a server in the output names. Nothing else that a
-/// program writes is worth a press.
-fn page(output: &str) -> Option<String> {
-    let words = output.split(|c: char| c.is_whitespace() || "\"'`<>()|".contains(c));
-    let own = |word: &&str| {
-        let rest = word
-            .strip_prefix("http://")
-            .or(word.strip_prefix("https://"));
-        let hosts = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
-        let after = rest.and_then(|rest| hosts.iter().find_map(|h| rest.strip_prefix(h)));
-        after.is_some_and(|rest| {
-            // Before an "@" stands the name of a user, and the computer comes behind it.
-            let place = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            (rest.is_empty() || rest.starts_with([':', '/'])) && !place.contains('@')
-        })
-    };
-    let last = words.rev().find(own)?.trim_end_matches(['.', ',', ';']);
-    // A browser cannot go to the address that stands for all of them.
-    let last = last.replacen("//0.0.0.0", "//localhost", 1);
-    Some(last.replacen("//[::]", "//localhost", 1))
 }
 /// The output of a job as a part of a message. The fence is longer than any in
 /// the output, so the output cannot leave it.
@@ -367,7 +345,6 @@ impl App {
                     return self.work(format!("/run {SHELL_SIGN}{}", plan.line));
                 }
             }
-            Act::Visit(url) => return self.update(Msg::OpenLink(url)),
         }
         Task::none()
     }
@@ -391,7 +368,7 @@ impl App {
     /// The panel stands below the chat. It gives way to a request of the assistant, but
     /// not to a question that covers the whole window anyway.
     pub(crate) fn tasks_shown(&self) -> bool {
-        self.tasks && self.current().pending.is_empty()
+        self.tasks && self.current().front().is_none()
     }
     /// It has everything below the header, and the chat is not in view.
     pub(crate) fn tasks_whole(&self) -> bool {

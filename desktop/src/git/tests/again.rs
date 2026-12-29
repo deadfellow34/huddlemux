@@ -47,6 +47,7 @@ fn what_was_pressed_when_a_turn_ends_is_shown() {
     p.write("a.txt", "bir\niki buçuk\nüç\n");
     p.commit("Yazıyı düzelt");
     let mut a = far(&p);
+    super::there::knows_less(&mut a);
     send(&mut a, Call::Pane(Pane::Past));
     let id = page(&a).past[1].id.clone();
     let shown = a.update(Call::Commit(id).into());
@@ -109,7 +110,7 @@ fn an_answer_that_is_gone_makes_room_for_the_page() {
     // A new connection begins without the answers of the one before.
     (a.tab().git, a.tab().patch) = Default::default();
     open(&mut a);
-    assert!(sees(&a, "iki buçuk") && !sees(&a, "Dosyalar son commit ile aynı."));
+    assert!(sees(&a, "iki buçuk") && !sees(&a, "Commit edilecek değişiklik yok."));
     // A chat with another assistant takes the answer along, and this one stays.
     send(&mut a, Msg::Work("/diff --staged".into()));
     let _ = a.update(Msg::Page(Page::Chat));
@@ -125,7 +126,7 @@ fn an_answer_that_is_gone_makes_room_for_the_page() {
     let _ = a.update(Msg::Focus(id));
     assert!(a.current().followups.queue.paused);
     open(&mut a);
-    assert!(sees(&a, "iki buçuk") && !sees(&a, "Dosyalar son commit ile aynı."));
+    assert!(sees(&a, "iki buçuk") && !sees(&a, "Commit edilecek değişiklik yok."));
 }
 
 #[test]
@@ -233,6 +234,48 @@ fn a_message_that_was_given_up_during_the_look_does_not_go_out() {
     assert!(sent(&a).is_empty() && a.current().ssh.as_ref().unwrap().lost);
     assert!(!sees(&a, "Git bilgisi okunuyor"));
     assert_eq!(a.current().draft.text().trim(), "Testleri çalıştır");
+}
+
+#[test]
+fn an_answer_from_a_card_that_cannot_wait_for_git_any_more_comes_into_the_box() {
+    let p = changed();
+    let begun = |words: &str| {
+        let mut a = far(&p);
+        let look = a.far_ends();
+        let _ = a.update(Msg::Page(Page::Chat));
+        write(&mut a, "Yarım");
+        // The card is gone by now, so these words stand nowhere else.
+        let (waits, _) = a.say(words.into());
+        assert!(waits && sent(&a).is_empty() && a.current().error.is_empty());
+        assert_eq!(a.current().draft.text().trim(), "Yarım");
+        (a, look)
+    };
+    let kept = "Rust olsun\n\nYarım";
+    // Another chat is open.
+    let (mut a, look) = begun("Rust olsun");
+    let id = a.current().id;
+    let _ = a.update(Msg::New(Connection::Claude));
+    run(&mut a, look, own);
+    let _ = a.update(Msg::Focus(id));
+    assert_eq!(a.current().draft.text().trim(), kept);
+    // The connection has ended.
+    let (mut a, look) = begun("Rust olsun");
+    a.ssh.links.values().for_each(|l| l.pipe.close());
+    run(&mut a, look, own);
+    let _ = a.update(Msg::Minute);
+    assert!(sent(&a).is_empty() && a.current().ssh.as_ref().unwrap().lost);
+    assert_eq!(a.current().draft.text().trim(), kept);
+    // The message in the box is sent as well: they go together, and once.
+    let (mut a, look) = begun("Rust olsun");
+    let _ = a.update(Msg::Send);
+    run(&mut a, look, own);
+    assert_eq!(sent(&a), [kept]);
+    // Two answers, one after the other.
+    let (mut a, look) = begun("Rust olsun");
+    assert!(a.say("Test de yaz".into()).0);
+    run(&mut a, look, own);
+    assert_eq!(sent(&a), ["Rust olsun\n\nTest de yaz"]);
+    assert_eq!(a.current().draft.text().trim(), "Yarım");
 }
 
 #[test]

@@ -149,7 +149,6 @@ fn a_stop_that_was_lost_with_the_connection_is_sent_again() {
         let mut a = running();
         let bin = a.current().chat.connection.provider().bin();
         let s = a.tab().ssh.as_mut().unwrap();
-        s.delivery.enabled = true;
         s.delivery.issue(&mut json!({"op":"send"}), true).unwrap();
         let space = s.space.clone();
         if stopped {

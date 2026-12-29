@@ -52,12 +52,12 @@ fn each_answer_gets_its_share_at_its_last_message() {
         turn(AT + 101, 30),
         turn(AT + 105, 5),
     ];
-    share(&mut docs, &turns, false);
+    share(&mut docs, &turns, false, 0);
     assert_eq!(
         told(&docs),
         [None, None, Some((20, 1)), None, Some((35, 2))]
     );
-    share(&mut docs, &turns, true);
+    share(&mut docs, &turns, true, 0);
     assert_eq!(told(&docs), [None, None, Some((20, 1)), None, None]);
 }
 
@@ -65,10 +65,10 @@ fn each_answer_gets_its_share_at_its_last_message() {
 fn a_question_of_this_window_may_be_logged_later_but_no_other_one() {
     let turns = [turn(AT + 30, 20)];
     let mut docs = [doc(true, AT), doc(false, AT + 40)];
-    share(&mut docs, &turns, false);
+    share(&mut docs, &turns, false, 0);
     assert_eq!(told(&docs), [None, None]);
     docs[0].input = Some(3);
-    share(&mut docs, &turns, false);
+    share(&mut docs, &turns, false, 0);
     assert_eq!(told(&docs), [None, Some((20, 1))]);
 }
 
@@ -99,6 +99,10 @@ fn the_log_is_asked_for_after_an_answer_and_only_once() {
     assert!(!a.tab().book_asked() && a.ledger_pulse().is_none());
     // It stands under the answer and beside the chat.
     (a.width, a.right, a.page) = (1366., true, Page::Chat);
+    // Nobody needs the tools every day, so they are folded at first.
+    assert!(a.detail_folded("tools"));
+    let _ = a.update(crate::details::Act::Toggle("tools").into());
+    assert!(!a.detail_folded("tools") && !a.detail_folded("spent"));
     let texts = Window::new().texts(&a);
     for words in ["30 token", "Bu sohbette harcanan", "Bash", "×16", "Araçlar"] {
         assert!(
@@ -159,7 +163,7 @@ fn match_usage_for_long_history() {
     let mut samples = Vec::new();
     for _ in 0..9 {
         let start = Instant::now();
-        share(&mut docs, &turns, false);
+        share(&mut docs, &turns, false, 0);
         samples.push(start.elapsed().as_micros());
         for (i, pair) in docs.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[1].spent.as_ref().unwrap().stats, turns[4500 + i].stats);

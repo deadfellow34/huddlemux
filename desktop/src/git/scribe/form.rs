@@ -71,6 +71,9 @@ impl App {
 
 /// A button that leaves the one for the commit alone in the front.
 fn quiet<'a>(sign: &'static str, title: &'a str, hint: String, msg: Option<Pen>, c: Ink) -> El<'a> {
+    signed(glyph(sign, c.muted, 14.), title.into(), hint, msg, c)
+}
+fn signed<'a>(sign: El<'a>, title: String, hint: String, msg: Option<Pen>, c: Ink) -> El<'a> {
     let msg = msg.map(|pen| Msg::from(Call::Pen(pen)));
     let tone = if msg.is_some() { c.fg } else { c.muted };
     let title = text(title)
@@ -78,7 +81,7 @@ fn quiet<'a>(sign: &'static str, title: &'a str, hint: String, msg: Option<Pen>,
         .font(weight(Weight::Medium))
         .color(tone)
         .wrapping(text::Wrapping::None);
-    let face = row![glyph(sign, c.muted, 14.), title].spacing(7);
+    let face = row![sign, title].spacing(7);
     let face = button(face.align_y(Center).height(Fill))
         .height(BAR)
         .padding([0, 8])
@@ -108,7 +111,10 @@ fn idle<'a>(by: Option<Connection>, repo: &Repo, c: Ink) -> Option<El<'a>> {
         let why = repo.blocked();
         let ask = why.is_none().then_some(Pen::Write);
         let hint = why.map_or_else(|| sends(by), Into::into);
-        quiet("rename", "Mesaj yaz", hint, ask, c)
+        // Whose words they will be stands on the button.
+        let title = format!("{} yazsın", short_name(by));
+        let sign = mark(by.provider(), 14., c);
+        signed(sign, title, hint, ask, c)
     });
     let before = repo.desk.draft.as_ref().and_then(|d| d.before.as_ref());
     let back = before.filter(|text| !text.trim().is_empty()).map(|_| {

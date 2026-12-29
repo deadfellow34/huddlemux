@@ -50,6 +50,34 @@ fn a_changed_subagent_limit_resumes_the_same_chat_once() {
 }
 
 #[test]
+fn another_context_size_resumes_the_same_chat_once() {
+    let name = "live::another_context_size_resumes_the_same_chat_once";
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {
+        return;
+    };
+    stage.send("bir").unwrap();
+    let id = stage.chat.id.clone().unwrap();
+    for (window, starts) in [
+        (Some(600_000), 2),
+        (Some(600_000), 2),
+        (Some(1_000_000), 3),
+        (None, 4),
+    ] {
+        stage.chat.requested_window = window;
+        stage.send("dene").unwrap();
+        assert_eq!(
+            (stage.chat.id.as_ref(), stage.starts()),
+            (Some(&id), starts)
+        );
+    }
+    let argv = stage.file("argv");
+    let resumed = argv
+        .lines()
+        .filter(|line| line.contains(&format!("\"{id}\"")));
+    assert_eq!(resumed.count(), 3, "{argv}");
+}
+
+#[test]
 fn another_model_or_effort_needs_no_new_process() {
     let name = "live::another_model_or_effort_needs_no_new_process";
     let Some(mut stage) = Stage::new(name, Connection::Claude, &play("")) else {

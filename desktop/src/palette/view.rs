@@ -160,7 +160,7 @@ impl App {
             ("Burada henüz bir şey yok.", "Esc ile geri dönebilirsin.")
         } else {
             let words = match p.level {
-                Level::Chats if p.hunt.is_some() => "Ne başlıklarda ne mesajlarda geçiyor.",
+                Level::Chats if p.hunts() => "Ne başlıklarda ne mesajlarda geçiyor.",
                 Level::Merge => "Dal adı veya son commit’inin başlığını yaz.",
                 Level::Files => "Dosyanın adından ya da yolundan birkaç harf yaz.",
                 _ => "Sohbet başlığı, proje, asistan, komut veya ayar adı yaz.",

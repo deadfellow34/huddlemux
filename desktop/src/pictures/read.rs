@@ -2,6 +2,7 @@
 use iced::widget::image::Handle;
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use std::{
+    io::{BufRead, Cursor, Seek},
     path::Path,
     sync::{Mutex, PoisonError},
 };
@@ -40,12 +41,27 @@ pub(super) fn large(path: &Path) -> Option<Handle> {
 pub(crate) fn sized(path: &Path) -> Option<(Handle, (u32, u32))> {
     read(path, LARGE).map(|(picture, size)| (handle(picture), size))
 }
+/// All of its points, to draw on them.
+pub(crate) fn whole(path: &Path) -> Option<image::RgbaImage> {
+    read(path, u32::MAX).map(|(picture, _)| picture.into_rgba8())
+}
+/// The same for a file of another computer, which is not on this disk.
+pub(crate) fn sized_in(bytes: &[u8]) -> Option<(Handle, (u32, u32))> {
+    let reader = ImageReader::new(Cursor::new(bytes));
+    drawn(reader, LARGE).map(|(picture, size)| (handle(picture), size))
+}
 /// The picture no longer than `most`, and the size of the file.
 fn read(path: &Path, most: u32) -> Option<(DynamicImage, (u32, u32))> {
+    drawn(ImageReader::open(path).ok()?, most)
+}
+fn drawn<R: BufRead + Seek>(
+    reader: ImageReader<R>,
+    most: u32,
+) -> Option<(DynamicImage, (u32, u32))> {
     // A photo takes hundreds of megabytes while it is read: one at a time.
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let reader = reader.with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
     if decoder.total_bytes() > MEMORY {
         return None;

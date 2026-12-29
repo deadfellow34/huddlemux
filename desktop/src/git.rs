@@ -7,12 +7,14 @@ pub(crate) mod below;
 mod branches;
 mod card;
 mod check;
+mod deeds;
 mod far;
 mod finds;
 mod join;
 pub(crate) mod list;
 mod look;
 mod mine;
+mod opinion;
 mod order;
 mod panel;
 mod past;
@@ -24,6 +26,7 @@ pub(crate) mod request;
 mod reveal;
 pub(crate) mod roads;
 mod room;
+mod rows;
 mod run;
 mod save;
 #[cfg(feature = "visual-test")]
@@ -35,14 +38,16 @@ mod split;
 mod state;
 #[cfg(test)]
 pub(crate) mod tests;
+mod there;
 mod throw;
 mod tie;
 pub(crate) mod view;
 mod whole;
+pub(crate) mod width;
 pub(crate) mod wishes;
 
 use crate::{
-    app::{App, Msg, Page, blocking},
+    app::{App, Msg, Page},
     palette::{Level, Move},
     toast::Toast,
 };
@@ -53,15 +58,16 @@ use huddlemux_core::git::{
     Checked,
     branch::Branch,
     focus::Focus,
-    log::{Entry, Whole},
+    log::{Found, Query, Whole},
     message::{self, Suggestion},
     mine::Mine,
     nested::Nested,
-    write::{Done, Failure, PutAside, Source, Step, pull_request_page},
+    write::{Done, Failure, PutAside, Source, Step},
 };
 use iced::{Task, widget::text_editor};
 pub(crate) use order::size as bytes;
 pub(crate) use panel::{LIST as CHANGED, into_view};
+pub use past::Seek;
 pub use repo::Repo;
 use repo::Seen;
 pub use report::Of;
@@ -77,10 +83,12 @@ pub(crate) use sheet::LIST as PATCH;
 use sheet::Sheet;
 use solve::{Act, Solved};
 use std::{
+    ops::ControlFlow::{Break, Continue},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use there::Lies;
 pub use view::{MENU_W, REVIEW_W};
 use whole::{Asked, Brings};
 
@@ -225,15 +233,12 @@ pub enum Call {
     /// The same, to pick one that comes into the open one.
     Merge,
     Listed(PathBuf, Result<Vec<Branch>, String>),
-    Filter(usize, String),
-    SearchPast,
-    Past(
-        PathBuf,
-        u32,
-        huddlemux_core::git::log::Filter,
-        Result<Vec<Entry>, String>,
-    ),
+    /// About the search among the commits.
+    Seek(Seek),
+    Past(PathBuf, u32, Query, Result<Found, String>),
     Older,
+    /// What lies aside on another computer.
+    Lies(PathBuf, Option<Lies>),
     Told(PathBuf, u64, Step),
     Ended(PathBuf, u64, Result<Done, Failure>),
     /// The thread is gone, with or without an answer.
@@ -267,6 +272,8 @@ pub enum Call {
     Checked(PathBuf, bool, Result<Arc<Checked>, String>),
     Auto(bool),
     Narrow,
+    /// The list has the width again that the window gives it.
+    Fit,
     /// What a second opinion looks at.
     Focus(Focus),
     Scrolled(f32, f32),
@@ -360,8 +367,14 @@ impl App {
     }
     /// Brings a chat of the folder into view first. Never does it in another project.
     fn go_in(&mut self, dir: &Path, msg: Msg) -> Task<Msg> {
-        if self.git_folder().as_deref() == Some(dir) {
+        if self.git_place().as_deref() == Some(dir) {
             return self.update(msg);
+        }
+        if there::is_far(dir) {
+            return match self.at(dir).is_some().then(|| there::chat(dir)).flatten() {
+                Some(id) => Task::batch([self.update(Msg::Focus(id)), self.update(msg)]),
+                None => self.toast(Toast::error("O projenin açık sohbeti kalmadı.")),
+            };
         }
         let of = |t: &&crate::app::Tab| t.git_dir().as_deref() == Some(dir);
         let Some(id) = self.tabs.iter().find(of).map(|t| t.id) else {
@@ -455,35 +468,13 @@ impl App {
                 return Task::none();
             }
             Call::Read(dir, side, result) => return self.sheet_came(&dir, side, result),
-            Call::Past(dir, skip, filters, result) => {
-                if self
-                    .repos
-                    .get(&dir)
-                    .is_some_and(|r| r.applied_filters == filters)
-                {
-                    return self.past_came(&dir, skip, result);
-                }
-                return Task::none();
+            Call::Past(dir, skip, query, found) => {
+                return self.past_came(&dir, skip, (&query, found));
             }
-            Call::Filter(i, value) => {
-                if let Some(f) = self.shown_mut().and_then(|r| r.filters.get_mut(i)) {
-                    *f = value;
-                }
+            Call::Seek(seek) => return self.seek(seek),
+            Call::Lies(dir, lies) => {
+                self.lies_came(&dir, lies);
                 return Task::none();
-            }
-            Call::SearchPast => {
-                let Some(repo) = self.shown_mut() else {
-                    return Task::none();
-                };
-                repo.applied_filters = repo.filters.clone();
-                repo.past.clear();
-                repo.turn(Side::Nothing);
-                repo.offset = 0.;
-                let task = match self.git_folder() {
-                    Some(dir) => self.read_past(dir, 0),
-                    None => self.far_look(),
-                };
-                return Task::batch([self.list_top(), task]);
             }
             Call::Whole(dir, asked, whole) => return self.whole_came(&dir, &asked, whole),
             Call::Since(dir, asked, base, result) => {
@@ -502,7 +493,7 @@ impl App {
             }
             Call::Ready(dir, what, plan) => {
                 let plan = plan.and_then(|plan| self.free(plan));
-                if let Some(repo) = self.repos.get_mut(&dir) {
+                if let Some(repo) = self.at(&dir) {
                     match plan {
                         Ok(plan) if repo.run.is_none() => repo.plan = Some(plan),
                         Ok(_) => {}
@@ -520,7 +511,7 @@ impl App {
                 };
             }
             Call::Page(dir, page) => {
-                let last = self.repos.get_mut(&dir).and_then(|r| r.last.as_mut());
+                let last = self.at(&dir).and_then(|r| r.last.as_mut());
                 if let Some(last) = last.filter(|l| l.what == What::Push) {
                     last.page = page
                 }
@@ -538,10 +529,14 @@ impl App {
             Call::Quote(block) => return self.quote_block(block),
             Call::Nested(chat, of, list) => return self.nested_came(chat, &of, list),
             Call::Repos => return self.list_nested(),
+            Call::Fit => {
+                self.prefs.git_list = 0.;
+                return self.save();
+            }
             _ => {}
         }
         // Commands and the palette lead here from a chat as well.
-        let opens = call.shows() && !self.git_shown();
+        let opens = call.shows() && self.page != Page::Git;
         if opens {
             self.page = Page::Git
         }
@@ -552,14 +547,24 @@ impl App {
             Call::Look => self.page_returns(),
             _ => self.page_goes_on(),
         };
+        let call = match self.git_place().map(|dir| self.deed(dir, call.clone())) {
+            Some(Break(task)) => return Task::batch([place, task, self.page_opened(opens)]),
+            Some(Continue(call)) => call,
+            None => call,
+        };
         let Some(dir) = self.git_folder() else {
             return Task::batch([place, self.far_click(call)]);
         };
         let task = Task::batch([place, self.git_click(dir.clone(), call)]);
-        if !opens {
-            return task;
+        Task::batch([task, self.page_opened(opens)])
+    }
+    /// The page has come into view with a press: it may not know the folder yet.
+    fn page_opened(&mut self, opens: bool) -> Task<Msg> {
+        match self.git_folder() {
+            _ if !opens => Task::none(),
+            Some(dir) => self.look_at(dir, false),
+            None => self.far_look(),
         }
-        Task::batch([task, self.look_at(dir, false)])
     }
     /// A typed command has ended without anything to show but a sentence.
     fn said(&mut self, dir: PathBuf, result: Result<String, String>) -> Task<Msg> {
@@ -586,8 +591,6 @@ impl App {
             Call::Pane(pane) => return self.turn_to(pane),
             Call::Open(path) => return self.show(Side::File(path)),
             Call::All => return self.show(Side::All),
-            Call::Fold(folder) => repo.fold(&folder),
-            Call::TickFold(folder) => repo.tick_fold(&folder),
             Call::Find(path, line) => return self.find_line(path, line),
             Call::Found(down) => return self.find_next(down),
             Call::Commit(id) => return self.show(Side::Commit(id)),
@@ -599,105 +602,18 @@ impl App {
             }
             Call::Close => return self.close_side(),
             Call::Wider(block) => return self.widen_block(block),
-            Call::More => repo.shown = repo.shown.saturating_add(sheet::LINES * 3),
-            Call::Output => {
-                repo.turn(Side::Output);
-            }
             Call::Report => {
                 repo.turn(Side::Report(id));
             }
-            Call::Tick(path) => repo.tick(path),
-            Call::TickAll => repo.tick_all(),
-            Call::TickBlock(block) => repo.tick_block(block),
-            Call::Edit(action) => {
-                if action.is_edit() {
-                    repo.desk.typed()
-                }
-                repo.message.perform(action)
-            }
-            Call::Pen(pen) => return self.pen(dir, pen),
-            Call::Aside(true) => {
-                repo.mend_no_more();
-                repo.branch.get_or_insert_default();
-                return iced::widget::operation::focus(save::BRANCH);
-            }
-            Call::Aside(false) => repo.branch = None,
-            Call::Onward => repo.send = !repo.send,
-            Call::Name(name) => repo.branch = Some(name),
-            Call::Save if self.prefs.checks && !std::mem::take(&mut self.extra.checked) => {
-                return self.before_here(dir);
-            }
-            Call::Save | Call::Reviewed(_) => {
-                let review = if let Call::Reviewed(patch) = call {
-                    Some(patch)
-                } else {
-                    None
-                };
-                if repo.hindrance().is_none() {
-                    // The message is there, and soon there is nothing left to write about.
-                    repo.desk.stop();
-                    let errand = Errand::Commit {
-                        review,
-                        message: repo.message.text(),
-                        paths: repo.chosen().map(|c| c.path.clone()).collect(),
-                        parts: repo.parts(),
-                        branch: repo.branch.as_deref().map(branch_name),
-                        amend: repo.amend.as_ref().map(|a| a.oid.clone()),
-                    };
-                    let send = repo.sends();
-                    return self.set_off(dir, errand, send);
-                }
-            }
-            Call::Throw(path) => return self.throw(dir, path),
-            Call::Restore => return self.throw_back(dir),
-            Call::Amend => return self.amend(dir),
-            Call::PutAside => return self.put_aside(dir),
-            Call::Return => return self.return_aside(dir),
-            Call::Forget => repo.forgets(),
-            Call::Bind => return self.ask_address(dir),
-            Call::Address(typed) => self.address_typed(dir, typed),
-            Call::Tie(yes) => return self.tie_to(dir, yes),
-            // There is nothing to ask yet.
-            Call::Fetch | Call::Pull | Call::Send if repo.status.is_some() && !repo.tied() => {
-                return self.ask_address(dir);
-            }
-            Call::Fetch => return self.set_off(dir, Errand::Fetch, false),
-            Call::Pull if working => repo.say(What::Pull, Err(BUSY.into())),
-            Call::Pull => return self.set_off(dir, Errand::Pull, false),
             Call::Start => return self.set_off(dir, Errand::Start, false),
             Call::Switch(..) if working => return self.toast(Toast::error(BUSY)),
             Call::Switch(name, create) => {
                 return self.set_off(dir, Errand::Switch { name, create }, false);
             }
-            Call::Send if repo.run.is_none() => return Plan::push(dir),
-            Call::Take(_) if working => repo.say(What::Merge, Err(BUSY.into())),
-            Call::Take(from) if repo.run.is_none() => return Plan::take(dir, from),
-            Call::Land if repo.run.is_none() => return Plan::land(dir),
-            Call::Answer(yes) => {
-                if let Some(plan) = repo.plan.take().filter(|_| yes) {
-                    return self.agreed_to(dir, plan);
-                }
-            }
             Call::Branches => {
                 return self.palette_event(Move::Open(Level::Branches, String::new()));
             }
             Call::Merge => return self.palette_event(Move::Open(Level::Merge, String::new())),
-            Call::Older => {
-                let skip = repo.past.len() as u32;
-                return self.read_past(dir, skip);
-            }
-            Call::Hub(ask) => return self.hub(ask),
-            Call::Web => {
-                return blocking(
-                    move || pull_request_page(&dir),
-                    |page| Call::Webbed(page).into(),
-                );
-            }
-            Call::Stop => {
-                if let Some(run) = &mut repo.run {
-                    run.stop()
-                }
-            }
             Call::Dismiss => {
                 repo.last = None;
                 if repo.side == Side::Output {
@@ -723,13 +639,6 @@ impl App {
                 } else {
                     "Yerel denetim artık kendiliğinden çalışmayacak."
                 }));
-            }
-            Call::Narrow => repo.narrowed = !repo.narrowed,
-            Call::Focus(focus) => repo.focus = focus,
-            Call::Scrolled(y, height) => (repo.offset, repo.view) = (y, height),
-            // Not while somebody reads what it printed.
-            Call::Time if repo.side != Side::Output => {
-                repo.last = repo.last.take().filter(|last| !last.over())
             }
             _ => {}
         }

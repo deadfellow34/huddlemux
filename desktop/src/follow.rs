@@ -2,7 +2,7 @@
 //! the provider takes directions.
 use crate::{
     along::Along,
-    app::{App, Msg, Page, Tab, focus},
+    app::{App, Msg, Page, Popup, Tab, focus},
     composer::{Later, Line},
     pictures::{self, Shot, paste::Found},
     suite::SendRoute,
@@ -63,7 +63,6 @@ pub struct State {
     // Only a request made *after* pausing can bypass the pause.
     paused_live: Vec<u64>,
     pub(crate) sent_at: Option<Instant>,
-    pub(crate) accepted_at: Option<Instant>,
     /// The waiting message that it was. Without one it came from the box.
     from: Option<u64>,
     /// The words as they stood in the box, and the notes that are part of the direction.
@@ -153,7 +152,6 @@ impl State {
         self.can_steer = false;
         self.can_steer_images = false;
         self.live_upload = None;
-        self.accepted_at = None;
         if !self.live.is_empty() {
             self.halt();
         }
@@ -165,7 +163,6 @@ impl State {
     /// The assistant has read the direction, so it waits no longer.
     pub(crate) fn taken(&mut self) -> Vec<Shot> {
         self.live_upload = None;
-        self.accepted_at = Some(Instant::now());
         self.sent_at = None;
         self.load = None;
         if let Some(id) = self.from.take() {
@@ -599,7 +596,7 @@ impl Tab {
     }
     /// Hands a text to the assistant while it answers. `from` is the waiting message
     /// it was, which stays until the assistant has taken it.
-    fn direct(&mut self, text: String, from: Option<u64>) {
+    pub(crate) fn direct(&mut self, text: String, from: Option<u64>) {
         if let Err(e) = huddlemux_core::queue::validate(&text) {
             if from.is_some() {
                 self.followups.halt();
@@ -630,13 +627,12 @@ impl Tab {
             if from.is_some() {
                 self.followups.halt();
             }
-            self.error = "Yönlendirme gönderilemedi.".into()
+            self.error = "Mesaj yanıta iletilemedi. Yeniden dene.".into()
         }
     }
     /// The box is free for the next message while the assistant has not read this one.
     pub(crate) fn on_way(&mut self, text: String, from: Option<u64>) {
         self.followups.sent_at = Some(Instant::now());
-        self.followups.accepted_at = None;
         self.followups.load = None;
         if let Some(id) = from {
             self.followups.unmark(id);
@@ -665,7 +661,7 @@ impl Tab {
         self.followups.halt();
         self.followups.from = None;
         let Some((text, along)) = typed else {
-            return Some("Yönlendirme doğrulanamadı. Mesaj sırada duruyor.");
+            return Some("Asistanın mesajı okuyup okumadığı bilinmiyor. Mesaj sırada duruyor.");
         };
         if matches!(self.followups.pending, Some(Action::Add | Action::AddLive)) {
             self.followups.restored = text.trim_end().to_owned();
@@ -675,7 +671,7 @@ impl Tab {
         self.draft = text_editor::Content::with_text(&text);
         let end = text_editor::Action::Move(text_editor::Motion::DocumentEnd);
         self.draft.perform(end);
-        Some("Yönlendirme doğrulanamadı. Taslağı kontrol et.")
+        Some("Asistanın mesajı okuyup okumadığı bilinmiyor. Yazdıkların kutuda.")
     }
 }
 /// Words that come back to the box, and what was written there since.
@@ -881,7 +877,18 @@ impl App {
         Task::none()
     }
     pub fn queue_action(&mut self, action: Action) -> Task<Msg> {
-        self.queue_checked(action, false)
+        if matches!(self.popup, Some(Popup::Waiting(_))) {
+            self.close_popup()
+        }
+        let on_way = self.current().followups.direction.is_some();
+        let task = self.queue_checked(action, false);
+        let t = self.tab();
+        if on_way || t.followups.direction.is_none() {
+            return task;
+        }
+        // It stands at the end of the chat now, like every message that was just sent.
+        (t.follow, t.scroll) = (true, 0.);
+        Task::batch([task, crate::app::bottom()])
     }
     fn queue_checked(&mut self, action: Action, interrupt_checked: bool) -> Task<Msg> {
         // A read belongs to its edit, even when a different tab is locked.
@@ -1239,7 +1246,9 @@ impl App {
         if t.busy || t.brings() || t.followups.staged || t.followups.queue.rows().is_empty() {
             return Task::none();
         }
-        if t.runs_there() {
+        // What waits is no answer to a question that is still open, so it goes after that.
+        let asks = t.asks_openly() && restart.is_none();
+        if t.runs_there() || asks {
             // `go_on` asks again until the answer in the terminal is over.
             t.followups.ready = true;
             return Task::none();

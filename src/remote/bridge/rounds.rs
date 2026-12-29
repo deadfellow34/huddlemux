@@ -38,6 +38,10 @@ pub fn answer(
     source: Option<&Chat>,
 ) -> Result<String, String> {
     let job = || v["job"].number::<usize>().ok_or(BAD);
+    let about = || -> Result<Chat, String> {
+        let chat = Chat::at(connection(v["provider"].text())?, dir.into(), None)?;
+        Ok(super::accounts::beside(chat, source))
+    };
     let begun = match v["action"].text() {
         "run" => {
             let line = v["line"].text();
@@ -45,16 +49,16 @@ pub fn answer(
             if line.trim().is_empty() || line.len() > LINE || line.contains(['\0', '\n', '\r']) {
                 return Err(BAD.into());
             }
-            let chat = Chat::at(connection(v["provider"].text())?, dir.into(), None)?;
+            let chat = about()?;
             work.round_run(&chat, line)?
         }
         "review" => {
-            let chat = Chat::at(connection(v["provider"].text())?, dir.into(), None)?;
+            let chat = about()?;
             let to = Provider::parse(v["to"].text())?;
             work.round_review(&chat, to, v["seen"].number())?
         }
         "ask" => {
-            let mut chat = Chat::at(connection(v["provider"].text())?, dir.into(), None)?;
+            let mut chat = about()?;
             let to = Provider::parse(v["to"].text())?;
             let (prompt, knows) = (v["prompt"].text(), v["knows"].yes());
             if prompt.trim().is_empty() || prompt.len() > PROMPT || prompt.contains('\0') {

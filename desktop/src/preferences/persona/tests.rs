@@ -130,3 +130,61 @@ fn an_older_host_is_named_and_asked_nothing() {
     let texts = open(&mut a);
     assert!(has(&texts, "Bağlı bilgisayar") && !has(&texts, "Orada da sakla"));
 }
+/// `/chrome` as it is typed, with all that follows from it.
+fn chrome(a: &mut App) -> Option<bool> {
+    let task = a.slash("/chrome");
+    for msg in answers(task) {
+        let _ = a.update(msg);
+    }
+    a.extra.persona.kept.chrome
+}
+#[test]
+fn claude_code_gets_the_browser_on_the_page_and_in_the_message_box() {
+    let mut a = App::new().0;
+    a.tab().chat.connection = Connection::Claude;
+    let _ = a.update(Msg::Preferences(SettingsTab::Chat));
+    assert!(has(&Window::new().texts(&a), "Claude in Chrome"));
+    run(&mut a, Act::Chrome(Some(true)));
+    assert_eq!(a.extra.persona.sent().unwrap(), json!({"chrome":"on"}));
+    assert_eq!(chrome(&mut a), Some(false));
+    assert_eq!(chrome(&mut a), Some(true));
+    // Nobody else has it, and there nothing changes.
+    a.tab().chat.connection = Connection::Codex;
+    assert_eq!(chrome(&mut a), Some(true));
+    assert_eq!(a.current().error, persona::CHROME_WHERE);
+}
+#[test]
+fn an_older_host_is_named_before_the_browser_is_turned_on() {
+    for (old, now) in [(true, None), (false, Some(true))] {
+        let mut a = App::new().0;
+        a.ssh_saved();
+        a.far_from("Ofis", "/srv/proje".into(), old);
+        a.tab().chat.connection = Connection::Claude;
+        assert_eq!(chrome(&mut a), now, "{old}");
+        assert_eq!(a.current().error.is_empty(), !old);
+    }
+}
+#[test]
+fn the_browser_neither_comes_from_another_computer_nor_goes_there() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", "/srv/proje".into());
+    let heard = a.far_tells_back(|_| json!({"tone":"plain","chrome":"on"}));
+    let task = a.persona_look();
+    for msg in answers(task) {
+        let _ = a.update(msg);
+    }
+    run(&mut a, Act::Take);
+    let kept = &a.extra.persona.kept;
+    assert_eq!((kept.pick(0), kept.chrome), ("plain", None));
+    run(&mut a, Act::Chrome(Some(false)));
+    assert!(has(&open(&mut a), "Orada da aynı"));
+    run(&mut a, Act::Take);
+    assert_eq!(a.extra.persona.kept.chrome, Some(false));
+    run(&mut a, Act::Share);
+    let heard = heard.lock().unwrap();
+    assert_eq!(
+        heard.last(),
+        Some(&json!({"op":"persona","set":{"tone":"plain"}}))
+    );
+}

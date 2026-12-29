@@ -3,7 +3,7 @@
 //! line a running answer gains. Here the topmost message in view keeps its
 //! place instead. It happens in the pass that lays the list out: no frame is
 //! drawn with the text moved.
-use crate::{app::Msg, view::El};
+use crate::{app::Msg, own::Placed, view::El};
 use iced::{
     Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector,
     advanced::{
@@ -125,10 +125,21 @@ pub fn steady_in<'a>(list: El<'a>, name: &'static str, hold: bool) -> El<'a> {
     El::new(Steady { list, name, hold })
 }
 
+/// The name of a piece inside a message.
+pub fn piece(key: u64, n: usize) -> Id {
+    Id::from(format!("message-{key}-{n}"))
+}
 /// Scrolls the list so that this message starts at the top of the view. It has
 /// to be among those that are laid out.
 pub fn reveal(key: u64) -> Task<Msg> {
-    struct Reveal(Id, Look);
+    bring(name(key), ABOVE)
+}
+/// The same for a piece of it, with this much of what stands above.
+pub fn reveal_piece(key: u64, n: usize, above: f32) -> Task<Msg> {
+    bring(piece(key, n), above)
+}
+fn bring(id: Id, above: f32) -> Task<Msg> {
+    struct Reveal(Id, Look, f32);
     impl Operation<Msg> for Reveal {
         fn traverse(&mut self, each: &mut dyn FnMut(&mut dyn Operation<Msg>)) {
             if !std::mem::take(&mut self.1.skip) {
@@ -154,13 +165,57 @@ pub fn reveal(key: u64) -> Task<Msg> {
         fn finish(&self) -> Outcome<Msg> {
             match self.1.messages.first() {
                 Some((_, at)) => {
-                    Outcome::Chain(Box::new(Start(LIST, at.y - self.1.origin - ABOVE)))
+                    Outcome::Chain(Box::new(Start(LIST, at.y - self.1.origin - self.2)))
                 }
                 None => Outcome::None,
             }
         }
     }
-    iced::advanced::widget::operate(Reveal(name(key), Look::default()))
+    iced::advanced::widget::operate(Reveal(id, Look::default(), above))
+}
+/// Reads where these pieces of a message stand, counted from its top. Nothing is said when
+/// the message is not laid out.
+pub fn pieces(key: u64, numbers: Vec<usize>) -> Task<Vec<Placed>> {
+    struct Places {
+        message: Id,
+        pieces: Vec<(usize, Id)>,
+        top: Option<f32>,
+        placed: Vec<Placed>,
+    }
+    impl Operation<Vec<Placed>> for Places {
+        fn traverse(&mut self, each: &mut dyn FnMut(&mut dyn Operation<Vec<Placed>>)) {
+            if self.placed.len() < self.pieces.len() {
+                each(self)
+            }
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            let Some(id) = id else { return };
+            if *id == self.message {
+                self.top = Some(bounds.y)
+            } else if let (Some(top), Some((piece, _))) =
+                (self.top, self.pieces.iter().find(|(_, one)| one == id))
+            {
+                self.placed.push(Placed {
+                    piece: *piece,
+                    top: bounds.y - top,
+                    height: bounds.height,
+                })
+            }
+        }
+        fn finish(&self) -> Outcome<Vec<Placed>> {
+            match self.top {
+                Some(_) => Outcome::Some(self.placed.clone()),
+                None => Outcome::None,
+            }
+        }
+    }
+    let named = |n| (n, piece(key, n));
+    iced::advanced::widget::operate(Places {
+        message: name(key),
+        pieces: numbers.into_iter().map(named).collect(),
+        top: None,
+        placed: Vec::new(),
+    })
 }
 
 /// Names a text, so that words in it can be brought into view.

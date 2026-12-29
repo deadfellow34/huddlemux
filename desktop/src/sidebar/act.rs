@@ -379,7 +379,7 @@ impl App {
                 t.title.clone_from(&name);
                 t.named = n.key.is_none();
             } else if let Some(d) = t.docs.iter().find(|d| d.asked()) {
-                t.title = huddlemux_core::model::title(&d.raw)
+                t.title = huddlemux_core::naming::of(&d.raw)
             }
         }
         let Some(key) = n.key else {
@@ -418,9 +418,11 @@ impl App {
             }
         }
         if changed {
+            let tags = heirs.iter().map(|(to, from)| self.tags_along(to, from));
+            let tags = Task::batch(tags.collect::<Vec<_>>());
             let labels = heirs.iter().map(|(to, from)| self.label_along(to, from));
             let labels = Task::batch(labels.collect::<Vec<_>>());
-            Task::batch([labels, self.save_notes()])
+            Task::batch([labels, tags, self.save_notes()])
         } else {
             Task::none()
         }

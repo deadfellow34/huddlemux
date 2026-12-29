@@ -4,9 +4,10 @@ use super::super::{
     run::{self, Chunk, End, Tail},
     write::Temp,
 };
-use super::answer::{self, Message, Report};
+use super::answer::{self, Report, Take};
 use super::{Path, PathBuf, Patience, Result};
 use crate::{
+    accounts::Account,
     chat::Chat,
     connection::Connection,
     discovery::LaunchSpec,
@@ -26,7 +27,7 @@ use std::{
 
 /// No message needs more than this.
 const OUTPUT: usize = 1024 * 1024;
-const SCHEMA: &str = r#"{"type":"object","properties":{"subject":{"type":"string"},"body":{"type":"string"}},"required":["subject","body"],"additionalProperties":false}"#;
+pub(super) const SCHEMA: &str = r#"{"type":"object","properties":{"subject":{"type":"string"},"body":{"type":"string"}},"required":["subject","body"],"additionalProperties":false}"#;
 /// Commands, the web and the user's own additions are off. The sandbox alone is not enough: it
 /// keeps a command from writing, but not from reading every file of the user.
 const CODEX: &[&str] = &[
@@ -59,8 +60,6 @@ const CLAUDE: &[&str] = &[
     "--print",
     "--output-format",
     "json",
-    "--json-schema",
-    SCHEMA,
     "--effort",
     "low",
     "--safe-mode",
@@ -166,8 +165,15 @@ pub(super) struct Host<'a> {
     pub prove: &'a dyn Fn(&Path, &Patience<'_>) -> Result<()>,
 }
 impl Host<'_> {
-    /// `mark` stands around the material of the question.
-    pub fn ask(&self, question: String, mark: &str, patience: &Patience<'_>) -> Result<Message> {
+    /// `mark` stands around the material of the question. The answer is an object of this
+    /// `shape`, and `read` takes out of it what is wanted.
+    pub fn ask<T>(
+        &self,
+        (question, mark): (String, &str),
+        shape: &str,
+        read: Take<'_, T>,
+        patience: &Patience<'_>,
+    ) -> Result<T> {
         system::private(&self.room).map_err(|e| {
             format!("Huddlemux’un kendi klasörü açılamadı. Diskte yer olduğunu kontrol et. {e}")
         })?;
@@ -180,7 +186,7 @@ impl Host<'_> {
             _ => None,
         };
         let mut cmd = (self.start)(&self.room)?;
-        let file = self.arguments(&mut cmd, temp.as_ref())?;
+        let file = self.arguments(&mut cmd, temp.as_ref(), shape)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -203,7 +209,8 @@ impl Host<'_> {
                 // Codex repeats the question there before it says anything of its own.
                 let err = err.text();
                 let err = err.rsplit(mark).next().unwrap_or_default();
-                match self.answer(&String::from_utf8_lossy(&out), file.as_deref(), err, code) {
+                let out = String::from_utf8_lossy(&out);
+                match self.answer(&out, file.as_deref(), err, code, read) {
                     Ok(message) => return Ok(message),
                     Err(trouble) => trouble,
                 }
@@ -212,12 +219,18 @@ impl Host<'_> {
         Err(trouble.words(self.provider))
     }
     /// Returns the file that Codex writes its answer to.
-    fn arguments(&self, cmd: &mut Command, temp: Option<&Temp>) -> Result<Option<PathBuf>> {
+    fn arguments(
+        &self,
+        cmd: &mut Command,
+        temp: Option<&Temp>,
+        shape: &str,
+    ) -> Result<Option<PathBuf>> {
         let model = self.model.iter().flat_map(|m| ["--model", m]);
         let Some(temp) = temp else {
             // A patch can hold any name, also `@~/.ssh/config`. The rule against reading in the
             // settings above says it once more.
-            cmd.args(CLAUDE).args(model).env(AS_WRITTEN.0, AS_WRITTEN.1);
+            cmd.args(CLAUDE).args(["--json-schema", shape]).args(model);
+            cmd.env(AS_WRITTEN.0, AS_WRITTEN.1);
             return Ok(None);
         };
         let place = |name: &str, text: &str| -> Result<PathBuf> {
@@ -238,22 +251,23 @@ impl Host<'_> {
         }
         let file = place("answer.json", "")?;
         cmd.arg("--output-schema")
-            .arg(place("schema.json", SCHEMA)?)
+            .arg(place("schema.json", shape)?)
             .arg("--output-last-message")
             .arg(&file)
             .arg("-");
         Ok(Some(file))
     }
-    fn answer(
+    fn answer<T>(
         &self,
         out: &str,
         file: Option<&Path>,
         err: &str,
         code: Option<i32>,
-    ) -> std::result::Result<Message, Trouble> {
+        read: Take<'_, T>,
+    ) -> std::result::Result<T, Trouble> {
         let done = code == Some(0);
         if self.provider == Provider::Claude {
-            match answer::report(out) {
+            match answer::report(out, read) {
                 Some(Report::Written(message)) if done => return Ok(message),
                 Some(Report::Failed(why, words)) => {
                     return Err(Trouble::of(&why, &format!("{words}\n{err}"), code));
@@ -267,8 +281,10 @@ impl Host<'_> {
             return Err(Trouble::read(&format!("{err}\n{out}"), code));
         }
         // In the file the answer stands alone, on the screen perhaps in company.
-        let alone = file.and_then(|file| answer::find(&written(file)));
-        alone.or_else(|| answer::find(out)).ok_or(Trouble::Unclear)
+        let alone = file.and_then(|file| answer::find(&written(file), read));
+        alone
+            .or_else(|| answer::find(out, read))
+            .ok_or(Trouble::Unclear)
     }
 }
 fn written(file: &Path) -> String {
@@ -297,13 +313,13 @@ impl Sink for Waiting<'_> {
 /// The same handshake as before a chat, in the folder of the run.
 pub(super) fn prove(
     spec: &LaunchSpec,
-    provider: Provider,
+    (provider, account): (Provider, Account),
     room: &Path,
     patience: &Patience<'_>,
 ) -> Result<()> {
     let connection = Connection::resolve(provider, Some(false))?;
     let mut chat = Chat::at(connection, room.into(), None)?;
-    chat.background = true;
+    (chat.background, chat.account) = (true, account);
     let pipe = Pipe::start(spec.clone(), &chat, true, &[]);
     let pipe = pipe.map_err(|_| Trouble::Unstarted.words(provider))?;
     let mut waiting = Waiting {

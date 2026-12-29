@@ -1177,3 +1177,56 @@ fn huddlemux_home_help_and_version_leave_the_previous_profile_untouched() {
     assert!(!h.0.join(".huddlemux-migration.lock").exists());
     assert_eq!(fs::read(h.0.join(".ortak/marker")).unwrap(), b"old");
 }
+
+/// The stand-in is chosen by hand, so that the program of the user is never found.
+#[cfg(unix)]
+#[test]
+fn an_account_is_added_used_and_taken_away_in_the_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let program = home.0.join("claude-yerine");
+    let told = home.0.join("told");
+    let script = format!(
+        "#!/bin/sh\necho \"$1 $2|$CLAUDE_CONFIG_DIR|$CLAUDE_CODE_OAUTH_TOKEN\" >> '{}'\n",
+        told.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    home.put(".huddlemux/programs/claude", "$ROOT/claude-yerine");
+    home.put(
+        ".claude/projects/-is/$CL.jsonl".replace("$CL", CL).as_str(),
+        "{\"type\":\"user\",\"sessionId\":\"$CL\",\"cwd\":\"$ROOT\",\"timestamp\":\"2026-12-28T07:40:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Kargo\"}}\n",
+    );
+    let mut add = home.command();
+    add.args(["account", "add", "claude", "İş; rm -rf ~"]);
+    let out = add
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "gizli")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = fs::read_to_string(&told).unwrap();
+    let (words, rest) = line.trim().split_once('|').unwrap();
+    let (dir, token) = rest.split_once('|').unwrap();
+    assert_eq!((words, token), ("auth login", ""));
+    assert!(dir.starts_with(home.0.join(".huddlemux/accounts").to_str().unwrap()));
+    assert!(home.ok(&["account"]).contains("  İş; rm -rf ~"));
+    let plan = home.ok(&["new", "claude", "--account", "iş; rm -rf ~", "--dry-run"]);
+    assert!(plan.contains("İş; rm -rf ~"), "{plan}");
+    assert!(
+        !home
+            .run(&["new", "claude", "--account", "Ev", "--dry-run"])
+            .status
+            .success()
+    );
+
+    let gone = home.run(&["account", "remove", "claude", "İş; rm -rf ~"]);
+    assert!(!gone.status.success());
+    home.ok(&["account", "remove", "claude", "İş; rm -rf ~", "--yes"]);
+    assert!(!home.ok(&["account"]).contains("rm -rf"));
+    assert!(fs::read_to_string(&told).unwrap().contains("auth logout|"));
+    assert!(home.0.join(".claude/projects/-is").is_dir());
+}

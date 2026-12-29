@@ -15,6 +15,7 @@ struct Room {
     cancel: AtomicBool,
     picked: Picked,
     ends: Ends,
+    orders: Orders,
 }
 const TURN: u64 = 3;
 impl Room {
@@ -30,6 +31,7 @@ impl Room {
             cancel: AtomicBool::new(false),
             picked: Picked::default(),
             ends: Ends::default(),
+            orders: Orders::default(),
         }
     }
     fn gui(&self) -> Gui<'_> {
@@ -44,6 +46,7 @@ impl Room {
             cancel: &self.cancel,
             picked: &self.picked,
             ends: &self.ends,
+            orders: &self.orders,
             hud: Hud::new(&chat, &Default::default()),
             last: Instant::now(),
             last_hud: Instant::now(),
@@ -68,12 +71,35 @@ impl Room {
     }
 }
 #[test]
+fn a_chat_over_acp_is_named_as_soon_as_its_assistant_has_made_it() {
+    let mut room = Room::new();
+    let acp = Connection::LocalAcp(huddlemux_core::connection::Profile::Antigravity);
+    let mut chat = Chat::at(acp, PathBuf::new(), None).unwrap();
+    let told = |room: &mut Room, chat: &Chat| {
+        room.gui().session(chat);
+        let named = |out| match out {
+            Output::Notice(Event::Session(id)) => Some(id),
+            _ => None,
+        };
+        room.outputs().into_iter().find_map(named)
+    };
+    assert_eq!(told(&mut room, &chat), None);
+    chat.id = Some("a1".into());
+    assert_eq!(
+        told(&mut room, &chat),
+        None,
+        "the others tell it themselves"
+    );
+    chat.remote = Some("uzak".into());
+    assert_eq!(told(&mut room, &chat).as_deref(), Some("a1"));
+    chat.id = Some("--help".into());
+    assert_eq!(told(&mut room, &chat), None);
+}
+#[test]
 fn a_command_of_a_turn_that_broke_off_does_not_stay_in_the_window() {
     let row = huddlemux_core::chores::Chore {
-        id: "b1".into(),
-        title: "npm run dev".into(),
-        since: Instant::now(),
         ends: true,
+        ..huddlemux_core::chores::Chore::new("b1", "npm run dev")
     };
     let room = Room::new();
     let mut gui = room.gui();

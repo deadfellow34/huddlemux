@@ -318,7 +318,8 @@ impl App {
                     let quote = only.and_then(|file| quotes(file, Call::Quote(0).into(), c));
                     bar = bar.push(undo).push(quote)
                 }
-                if change.is_some() && !repo.far && !repo.halted() {
+                let able = !repo.far || self.far_able();
+                if change.is_some() && able && !repo.halted() {
                     let throw = Call::Throw(Some(path.clone())).into();
                     bar = bar.push(tool("trash", super::throw::TITLE, throw, c))
                 }
@@ -358,8 +359,9 @@ impl App {
                 }
             }
             Side::Commit(id) => {
-                let entry = repo.entry(id);
-                bar = bar.push(title(entry.map_or("Commit", |e| &e.subject), c));
+                // Its words stand below, whole.
+                let last = repo.status.as_ref().is_some_and(|s| s.oid == *id);
+                bar = bar.push(title(if last { "Son commit" } else { "Commit" }, c));
                 if let Some(Ok(sheet)) = &repo.sheet {
                     let sum = |of: fn(&File) -> u32| sheet.files.iter().map(of).sum();
                     bar = bar
@@ -557,7 +559,7 @@ fn together<'a>(repo: &Repo, sheet: &'a Sheet, look: diff::Look<'a, '_>, c: Ink)
     scroll(page).id(LIST).width(Fill).height(Fill).into()
 }
 /// The words and the files of a commit.
-fn past<'a>(repo: &Repo, sheet: &'a Sheet, look: diff::Look<'a, '_>, c: Ink) -> El<'a> {
+fn past<'a>(repo: &'a Repo, sheet: &'a Sheet, look: diff::Look<'a, '_>, c: Ink) -> El<'a> {
     let entry = match &repo.side {
         Side::Commit(id) => repo.entry(id),
         _ => None,
@@ -572,6 +574,17 @@ fn past<'a>(repo: &Repo, sheet: &'a Sheet, look: diff::Look<'a, '_>, c: Ink) -> 
         .spacing(10)
         .align_y(Center)
     });
+    // Nothing cuts it here, however long it is.
+    let subject = entry.map(|e| {
+        crate::lang::own(&e.subject)
+            .size(15)
+            .line_height(1.4)
+            .font(weight(Weight::Semibold))
+            .color(c.fg)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Fill)
+    });
+    let about = column![subject, about].spacing(5);
     let words = (!sheet.words.is_empty()).then(|| {
         text(&sheet.words)
             .size(13.5)

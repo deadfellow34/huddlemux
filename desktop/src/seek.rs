@@ -1,21 +1,6 @@
 //! Finding things by what a person types.
-/// Lower case and without the marks of Turkish letters, so that "caba" finds
-/// "Çaba" and "ISIK" finds "ışık".
-pub fn letters(c: char) -> impl Iterator<Item = char> {
-    // macOS writes the marks in the names of files after their letters.
-    let apart = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
-    let base = |c| match c {
-        'ç' => 'c',
-        'ğ' => 'g',
-        'ı' | 'î' => 'i',
-        'ö' => 'o',
-        'ş' => 's',
-        'ü' | 'û' => 'u',
-        'â' => 'a',
-        other => other,
-    };
-    c.to_lowercase().filter(move |c| !apart(c)).map(base)
-}
+pub use huddlemux_core::seek::letters;
+
 pub fn plain(text: &str) -> String {
     text.chars().flat_map(letters).collect()
 }

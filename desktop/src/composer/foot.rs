@@ -91,14 +91,7 @@ impl App {
         let t = self.current();
         let f = &t.followups;
         let conn = t.chat.connection;
-        // The words from the box stand over it.
-        if f.direction.is_some() && f.sent().is_none() && !self.writes() {
-            if f.sent_at.is_some_and(|at| at.elapsed().as_secs() >= 2) {
-                ("info", "Asistanın mesajı kabul etmesi bekleniyor…".into())
-            } else {
-                ("", "Mesaj çalışan yanıta iletiliyor…".into())
-            }
-        } else if f.later.is_some() {
+        if f.later.is_some() {
             ("", "Git bilgisi okunuyor, bitince mesajın gidecek…".into())
         } else if t.busy && t.response.is_none() && !t.cancelled {
             let words = match &t.order {
@@ -118,22 +111,12 @@ impl App {
             )
         } else if t.busy && f.can_steer && self.writes() {
             ("", self.sending())
-        } else if t.busy
-            && !t.cancelled
-            && f.accepted_at.is_some_and(|at| at.elapsed().as_secs() < 5)
-        {
-            (
-                "info",
-                "Asistan mesajı aldı. Çalışan işlem devam edebilir.".into(),
-            )
         } else if t.makes() {
             self.place_words()
         } else if conn.api() {
             ("info", crate::view::PRICE.into())
         } else if t.ssh.is_some() {
-            let link = self.ssh_link();
-            let place = link.map(|l| format!("{}: {}", l.profile.name, l.place()));
-            ("server", place.unwrap_or_default())
+            self.place_words()
         } else if t.homeless() {
             (
                 "info",
@@ -194,6 +177,7 @@ impl App {
             None
         };
         let aside = self.drafts_aside(c);
+        let servers = self.servers_mark(c);
         let rule_pill = self.has_suggested_rule().then(|| {
             let btn = button(
                 row![glyph("plus", c.mint, 11.), small("Kurala ekle", c.mint)]
@@ -213,7 +197,7 @@ impl App {
             )
         });
         container(
-            row![left, rule_pill, aside, right]
+            row![left, rule_pill, aside, servers, right]
                 .spacing(12)
                 .align_y(Center),
         )

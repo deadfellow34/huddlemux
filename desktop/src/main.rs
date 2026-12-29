@@ -1,7 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod above;
+mod accounts;
 mod aide;
 mod alert;
+mod alike;
 mod alone;
 mod along;
 mod anew;
@@ -17,6 +19,7 @@ mod beside;
 mod bleed;
 mod board;
 mod branch;
+mod broken;
 mod busy_line;
 mod cap;
 mod chores;
@@ -25,11 +28,14 @@ mod compare;
 mod composer;
 mod console;
 mod conversation;
+#[cfg(not(feature = "visual-test"))]
+mod crash;
 mod data;
 mod details;
 mod dialog;
 mod diff;
 mod digest;
+mod drawing;
 mod earlier;
 mod elsewhere;
 mod errand;
@@ -46,6 +52,7 @@ mod git;
 mod glyphs;
 mod goal;
 mod graphics;
+mod grip;
 mod header;
 mod held;
 mod jobs;
@@ -57,13 +64,16 @@ mod layer;
 mod layout;
 mod ledger;
 mod markup;
+mod mcp;
 mod mini;
+mod mosaic;
 mod motion;
 mod navigation;
 mod notes;
 mod notify;
 mod open;
 mod others;
+mod own;
 mod paint;
 mod pair;
 mod palette;
@@ -75,6 +85,7 @@ mod pictures;
 mod platform;
 mod post;
 mod preferences;
+mod preview;
 mod probes;
 mod prose;
 mod quote;
@@ -82,8 +93,11 @@ mod reader;
 mod remind;
 mod remote;
 mod renewed;
+mod returned;
 mod rounds;
+mod scroll;
 mod seek;
+mod server;
 mod share;
 mod shared;
 mod sheets;
@@ -93,11 +107,15 @@ mod shells;
 mod shortcuts;
 mod side;
 mod sidebar;
+mod size;
+mod sketch;
 mod smooth;
 mod squeeze;
 mod ssh;
+mod stand;
 mod start;
 mod steady;
+mod storage;
 mod stored;
 mod story;
 mod suite;
@@ -122,7 +140,9 @@ mod veil;
 mod view;
 #[cfg(feature = "visual-test")]
 mod visual;
+mod waiting;
 mod walk;
+mod welcome;
 mod work;
 mod worker;
 use std::{
@@ -147,7 +167,7 @@ fn boot(
     let task = iced::Task::batch([task, app.keep_from(kept), app.settle_place(place)]);
     let far = far.map_or_else(iced::Task::none, |own| app.ssh_enter(own));
     let alone = alone.map_or_else(iced::Task::none, |own| app.alone_enter(own));
-    let task = iced::Task::batch([task, far, alone]);
+    let task = iced::Task::batch([task, far, alone, app.waiting_begins()]);
     #[cfg(target_os = "macos")]
     let task = iced::Task::batch([task, keep::listen()]);
     #[cfg(windows)]
@@ -156,6 +176,8 @@ fn boot(
     let real = notify::demo::app();
     #[cfg(not(feature = "visual-test"))]
     let real = true;
+    #[cfg(not(feature = "visual-test"))]
+    let task = iced::Task::batch([task, app.tell_crash()]);
     if real {
         huddlemux_core::git::snapshot::history::maintain();
         app.alerts.allow()
@@ -209,7 +231,15 @@ fn main() -> iced::Result {
     // While there is no window and no other thread.
     huddlemux_core::quiet::prepare();
     graphics::install();
+    #[cfg(not(feature = "visual-test"))]
+    crash::watch();
+    #[cfg(feature = "visual-test")]
+    visual::fail::watch();
     let prefs = platform::Prefs::read();
+    let greets = match place.first() && !cfg!(feature = "visual-test") {
+        true => welcome::look(huddlemux_core::system::own().ok().as_deref()),
+        false => welcome::Start::Quiet,
+    };
     lang::choose(prefs.language);
     fonts::prepare(&prefs.face, &prefs.code_face);
     let kept = match (&far, &alone) {
@@ -230,7 +260,9 @@ fn main() -> iced::Result {
     let first = Cell::new(Some((prefs, kept, far, alone, place)));
     let boot = move || {
         let (prefs, kept, far, alone, place) = first.take().unwrap_or_default();
-        boot(prefs, kept, far, alone, place)
+        let (mut app, task) = boot(prefs, kept, far, alone, place);
+        app.extra.welcome.start = greets.clone();
+        (app, task)
     };
     iced::application(boot, app::App::update, app::App::view)
         .scale_factor(|_: &app::App| graphics::app_scale())

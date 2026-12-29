@@ -28,7 +28,8 @@ fn app(names: &[&str]) -> App {
             query: (*name).to_owned(),
             key: notes::key(&chat).unwrap(),
             chat,
-            last: now - 600 * (i as i64 + 1),
+            // All of them are of today, also right after midnight.
+            last: now - (i as i64 + 1),
         }
     };
     a.library = Arc::new(Library {
@@ -44,6 +45,7 @@ fn log(name: &str, runs: bool, answered: Option<i64>) -> Lively {
         path: path(name),
         last: time::now(),
         end: End { runs, answered },
+        crew: Default::default(),
     }
 }
 fn hear(a: &mut App, logs: Vec<Lively>) {
@@ -162,4 +164,32 @@ fn a_first_answer_here_is_not_listed_beside_its_own_chat() {
         .iter()
         .filter(|r| matches!(r, ArchiveRow::Session(_)));
     assert_eq!((own.count(), logs.count()), (1, 1));
+}
+
+#[test]
+fn a_log_that_the_list_found_first_joins_its_chat_when_the_chat_gets_its_name() {
+    let mut a = app(&["bir", "iki"]);
+    let t = a.tab();
+    t.chat = Chat::at(Connection::Claude, "/proje".into(), None).unwrap();
+    t.add_doc(crate::app::Doc::new(true, "Soru".into()));
+    t.busy = true;
+    let (id, turn) = (t.id, t.turn);
+    let rows = |a: &App| {
+        let own = a.rows.iter().filter(|r| matches!(r, ArchiveRow::Open(..)));
+        let logs = a.rows.iter();
+        let logs = logs.filter(|r| matches!(r, ArchiveRow::Session(_)));
+        (own.count(), logs.count())
+    };
+    a.filter();
+    assert_eq!(rows(&a), (1, 2));
+    let value = crate::worker::Output::Notice(huddlemux_core::stream::Event::Session("iki".into()));
+    let wire = crate::worker::Wire {
+        #[cfg(feature = "visual-test")]
+        arrived: std::time::Instant::now(),
+        id,
+        turn,
+        value,
+    };
+    let _ = a.update(Msg::Wire(wire));
+    assert_eq!(rows(&a), (1, 1));
 }

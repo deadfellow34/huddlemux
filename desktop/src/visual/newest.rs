@@ -32,8 +32,20 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     scene("show-console", |app| {
         home(app);
-        app.console_shown();
+        app.console_shown(false);
         app.update(crate::panel::Act::Show(crate::panel::Tab::Console).into())
+    }),
+    scene("show-console-end", |app| {
+        home(app);
+        app.console_shown(true);
+        app.update(crate::panel::Act::Show(crate::panel::Tab::Console).into())
+    }),
+    // A real program in it, over the whole page.
+    scene("show-console-full", |app| {
+        home(app);
+        app.console_filled(&std::env::temp_dir());
+        let _ = app.update(crate::panel::Act::Show(crate::panel::Tab::Console).into());
+        app.update(crate::panel::Act::Whole.into())
     }),
     scene("show-timed-form", |app| {
         home(app);
@@ -56,6 +68,7 @@ pub(super) const SCENES: &[Scene] = &[
     scene("show-broken", |app| {
         home(app);
         let t = app.tab();
+        t.pending.clear();
         t.turn += 1;
         t.busy = true;
         t.begin_attempt("Posta kutularını tarat".into(), None);

@@ -64,6 +64,7 @@ impl App {
             } else {
                 "Mac veya iPad"
             },
+            news: None,
         };
         hub.0.lock().unwrap().devices.insert(id.into(), device);
     }

@@ -237,6 +237,9 @@ fn a_request_waits_as_long_as_a_window_looks_at_the_chat() {
     let hours = slot.progress.lock().unwrap().permits[0].until - Instant::now();
     assert!(hours > Duration::from_secs(60 * 60), "{hours:?}");
     let token = told["permits"].items()[0]["token"].text();
+    // Nobody but the user can answer a question, however long no window was there.
+    slot.progress.lock().unwrap().permits[0].until = Instant::now();
+    assert_eq!(out.decision(), None);
     let given = Answer::Choices(vec![vec!["Evet".into()]]);
     slot.answer(token, given.clone()).unwrap();
     assert_eq!(out.decision(), Some((1, given)));

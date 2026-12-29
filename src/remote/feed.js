@@ -53,7 +53,9 @@ function recap() {
   }
   return item
 }
-function question() {
+/** `along` draws what went with the message, on the page that is told of it. */
+function question(along) {
+  const files = along?.()
   const bubble = make("div", "bubble")
   const foot = make("footer", "foot")
   const line = make("div", "line", copier("Mesajı kopyala", () => item.now.text), bubble)
@@ -75,11 +77,13 @@ function question() {
   const item = {
     kind: "question",
     now: {},
-    node: make("article", "mine", make("h2", "sr", "Sen"), line, foot),
+    node: make("article", "mine", make("h2", "sr", "Sen"), files?.node ?? "", line, foot),
     set(next) {
       const old = item.now
       item.now = next
       if (next.text !== old.text) draw(false)
+      line.hidden = !next.text
+      files?.set(next)
       if (next.at !== old.at) stamp(foot, next.at)
       foot.hidden = !next.at
     },
@@ -269,11 +273,12 @@ function kindOf(message) {
   if (recapped(message)) return "recap"
   return message.user ? "question" : "answer"
 }
-/** The messages of the open chat: { user, text, summary, error, calm, at }. */
+/** The messages of the open chat: { user, text, summary, error, calm, at, files }. */
 class Conversation {
   #feed
   #root
   #latest
+  #along
   #place
   #items = []
   #who = assistant()
@@ -284,10 +289,11 @@ class Conversation {
   #timer = 0
   #pace = 60
 
-  constructor(feed, root, latest) {
+  constructor(feed, root, latest, along) {
     this.#feed = feed
     this.#root = root
     this.#latest = latest
+    this.#along = along
     this.#place = new Place(feed, root, latest, () => this.#arrived())
   }
   toEnd() {
@@ -349,7 +355,9 @@ class Conversation {
   }
 
   #create(message) {
-    return { recap, question }[kindOf(message)]?.() ?? answer(this.#who)
+    const kind = kindOf(message)
+    if (kind === "question") return question(this.#along)
+    return kind === "recap" ? recap() : answer(this.#who)
   }
   #label() {
     const words = this.#fresh ? "Yanıt hazır, sona git" : this.#live ? "Yanıt sürüyor, sona git" : "En sona git"

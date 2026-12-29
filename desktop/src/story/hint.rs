@@ -1,25 +1,31 @@
 //! The few words that say which file, command or search a step was about. They stand only
 //! in this window, so they are what was asked, and nothing is held back. Whatever leaves it,
 //! for a phone, a note or a shared page, goes through `public` in the core.
-use super::deed::Deed;
+use super::{
+    deed::Deed,
+    home::{does, entered, shorten},
+};
 use crate::turn::Step;
-use huddlemux_core::{chores::does, model::clean};
-use std::path::Path;
+use huddlemux_core::model::clean;
 
 /// No row is so wide.
 const MOST: usize = 300;
 
-/// What a row says about its step. Empty when nothing is known.
-pub fn about(step: &Step, cwd: &Path) -> String {
+/// What a row says about its step in a project that is in `dir`. Empty when nothing is known.
+pub fn about(step: &Step, dir: &str) -> String {
     let deed = Deed::of(&step.name);
     if let [first, rest @ ..] = step.files.as_slice() {
-        let name = line(&inside(&first.path, cwd));
+        let name = line(&inside(&first.path, dir));
         return match rest.len() {
             0 => name,
             n => format!("{name} ve {n} dosya daha"),
         };
     }
-    let mut lines = step.input.lines().filter(|l| !l.trim().is_empty());
+    let input = match deed {
+        Deed::Run => entered(&step.input, dir),
+        _ => &step.input,
+    };
+    let mut lines = input.lines().filter(|l| !l.trim().is_empty());
     let asked = lines.next();
     // The core names a command only in part.
     if deed != Deed::Run && !step.detail.is_empty() {
@@ -30,11 +36,11 @@ pub fn about(step: &Step, cwd: &Path) -> String {
     };
     match deed {
         Deed::Fetch => line(host(asked)),
-        Deed::Read | Deed::Change | Deed::Look => line(&inside(asked, cwd)),
+        Deed::Read | Deed::Change | Deed::Look => line(&inside(asked, dir)),
         Deed::Run => {
-            let does = does(&step.input).lines().next();
+            let does = does(input, dir);
             let more = if lines.next().is_some() { " …" } else { "" };
-            line(&inside(does.unwrap_or(asked), cwd)) + more
+            line(&inside(does.lines().next().unwrap_or(asked), "")) + more
         }
         _ => line(asked),
     }
@@ -47,19 +53,13 @@ fn line(text: &str) -> String {
     }
     line
 }
+/// What the list of background work says of a command, or of what the assistant called it.
+pub fn named(title: &str, dir: &str) -> String {
+    line(&does(title, dir))
+}
 /// Without the way to the project. A file elsewhere shows only its name.
-fn inside(text: &str, cwd: &Path) -> String {
-    let root = cwd.to_string_lossy();
-    let mut text = text.trim().to_owned();
-    if root.len() > 1 {
-        for (from, to) in [
-            (format!("{root}/"), ""),
-            (format!("{root}\\"), ""),
-            (root.into_owned(), "."),
-        ] {
-            text = text.replace(&from, to)
-        }
-    }
+fn inside(text: &str, dir: &str) -> String {
+    let text = shorten(text.trim(), dir);
     let absolute = text.starts_with('/') || text.get(1..3) == Some(":\\");
     if absolute && !text.contains(char::is_whitespace) {
         let name = text.rsplit(['/', '\\']).next();
@@ -90,7 +90,7 @@ mod tests {
             patch: patch.into(),
             ..Default::default()
         });
-        about(&a.steps[0], Path::new("/Users/deniz/kargo"))
+        about(&a.steps[0], "/Users/deniz/kargo")
     }
 
     #[test]
@@ -108,7 +108,10 @@ mod tests {
             ("Read", "", r"C:\Users\deniz\notlar\ozel.txt", "ozel.txt"),
             ("Bash", "", "pytest -q tests/a.py", "pytest -q tests/a.py"),
             ("Bash", "cargo test", "cargo test -p a", "cargo test -p a"),
-            ("Bash", "", "cd /Users/deniz/kargo && make", "cd . && make"),
+            ("Bash", "", "cd /Users/deniz/kargo && make", "make"),
+            ("Bash", "", "cd /Users/deniz/kargo\nmake", "make"),
+            ("Bash", "", "cd /Users/deniz/kargo\nmake\nls", "make …"),
+            ("Bash", "", "cat /Users/deniz/kargo/a.rs", "cat a.rs"),
             ("Bash", "", "\nls src\nls tests\n", "ls src …"),
             ("execute", "", "export A=1\nset -e\nmake", "make …"),
             ("execute", "", "export A=1", "export A=1"),

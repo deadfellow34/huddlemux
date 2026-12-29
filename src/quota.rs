@@ -1,10 +1,13 @@
 //! Quota snapshots are independent of token accounting.
 use crate::{
+    accounts::{self, Account},
     allowance::Card,
     json::{self, Value},
+    model::Provider,
     time,
 };
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read, Write},
     path::PathBuf,
@@ -161,12 +164,29 @@ impl Quota {
     }
 }
 
-fn cache_file() -> Option<PathBuf> {
-    Some(crate::system::cache_dir()?.join("claude-limits.json"))
+/// Each account has its own numbers.
+fn cache_file(account: Account) -> Option<PathBuf> {
+    let name = match account.usual() {
+        true => "claude-limits.json".into(),
+        false => format!("claude-limits-{account}.json"),
+    };
+    Some(crate::system::cache_dir()?.join(name))
 }
 
-pub fn load_claude() -> Option<Quota> {
-    let file = fs::File::open(cache_file()?).ok()?;
+/// The account is gone, and nothing asks for its numbers any more.
+pub(crate) fn forget(account: Account) {
+    if let Some(file) = cache_file(account).filter(|_| !account.usual()) {
+        let _ = fs::remove_file(file);
+    }
+}
+pub fn load_claude(homes: Vec<(Account, PathBuf)>) -> HashMap<Account, Quota> {
+    let known = homes.into_iter();
+    known
+        .filter_map(|(account, _)| Some((account, load(account)?)))
+        .collect()
+}
+fn load(account: Account) -> Option<Quota> {
+    let file = fs::File::open(cache_file(account)?).ok()?;
     let mut data = Vec::new();
     file.take(4096).read_to_end(&mut data).ok()?;
     let v = json::parse(&data)?;
@@ -178,7 +198,9 @@ pub fn load_claude() -> Option<Quota> {
 // A partial statusLine sample may only inherit another period within the
 // same identified session. Neither the session id nor account text is kept.
 fn save_claude(q: &mut Quota, v: &Value<'_>) -> io::Result<()> {
-    let path = cache_file().ok_or_else(|| io::Error::other("Önbellek dizini bulunamadı"))?;
+    // Claude Code runs this, in the account that it works for.
+    let account = accounts::inherited(Provider::Claude);
+    let path = cache_file(account).ok_or_else(|| io::Error::other("Önbellek dizini bulunamadı"))?;
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::other("Önbellek klasörü gerekli."))?;
@@ -267,13 +289,12 @@ mod tests {
     use super::*;
     #[test]
     fn a_sign_in_without_a_quota_takes_the_old_numbers_away() {
-        use crate::model::Provider;
         let v = json::parse(br#"{"five_hour":{"used_percentage":40}}"#).unwrap();
         let logged = Quota::read(&v, 50, true);
         let used =
             |answer: &[Card]| Quota::newest(logged.as_ref(), answer).map(|q| q.windows[0].used);
         assert_eq!(used(&[]), Some(40.));
-        let empty = |at| Card::cleared(Provider::Claude, at);
+        let empty = |at| Card::cleared((Provider::Claude, Account::USUAL), at);
         assert_eq!(used(&[empty(60)]), None);
         // The account after it has a quota again, and told it to the statusLine.
         assert_eq!(used(&[empty(49)]), Some(40.));

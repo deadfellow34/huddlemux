@@ -1,253 +1,503 @@
-//! Which lines wait for keys and draw on a whole screen. The console has neither, so they
-//! go to a terminal.
+//! What a key means in the terminal: something for the terminal itself, or the signs that the
+//! program in it gets.
+use alacritty_terminal::{grid::Scroll, term::TermMode};
+use iced::keyboard::{
+    Key, Location, Modifiers,
+    key::{Code, Named, Physical},
+};
 
-/// They fill a screen, or ask for something that nobody else may read.
-const SCREEN: &[&str] = &[
-    "atop",
-    "bashtop",
-    "bpytop",
-    "btop",
-    "byobu",
-    "emacs",
-    "fzf",
-    "gitui",
-    "glances",
-    "helix",
-    "htop",
-    "hx",
-    "iftop",
-    "iotop",
-    "joe",
-    "k9s",
-    "lazydocker",
-    "lazygit",
-    "lf",
-    "mc",
-    "micro",
-    "nano",
-    "ncdu",
-    "nethogs",
-    "nmtui",
-    "nnn",
-    "nvim",
-    "nvtop",
-    "passwd",
-    "pico",
-    "ranger",
-    "ssh-copy-id",
-    "tig",
-    "top",
-    "vi",
-    "vim",
-    "watch",
-    "yazi",
-];
-/// They talk with a person as long as nothing else is said to them.
-const TALK: &[&str] = &[
-    "agy",
-    "bash",
-    "claude",
-    "cmd",
-    "codex",
-    "fish",
-    "gemini",
-    "ghci",
-    "irb",
-    "lua",
-    "mongosh",
-    "mysql",
-    "node",
-    "opencode",
-    "powershell",
-    "psql",
-    "pwsh",
-    "py",
-    "python",
-    "python3",
-    "redis-cli",
-    "screen",
-    "sh",
-    "sqlite3",
-    "tmux",
-    "zellij",
-    "zsh",
-];
-/// They only lead to the program that is meant.
-const BEFORE: &[&str] = &["&", "command", "env", "exec", "sudo", "time"];
-/// With one of these nothing is drawn.
-const QUIET: &[&str] = &["--version", "--help", "-V", "-h", "--headless", "--batch"];
-/// How programs say that they have no terminal.
-const MISSED: &[&str] = &[
-    "a terminal is required",
-    "error opening terminal",
-    "failed tty get",
-    "inappropriate ioctl for device",
-    "interactive shell",
-    "interactive terminal",
-    "no tty",
-    "not a terminal",
-    "not a tty",
-    "not from a terminal",
-    "open terminal failed",
-    "requires a terminal",
-    "stdin isn't a terminal",
-    "terminal is dumb",
-    "the input device is not a tty",
-];
+/// A key press as iced tells it.
+pub(super) struct Press<'a> {
+    pub key: &'a Key,
+    /// What it means with Shift and AltGr.
+    pub typed: &'a Key,
+    pub code: Physical,
+    pub place: Location,
+    pub held: Modifiers,
+    pub text: Option<&'a str>,
+}
+/// What the terminal does itself.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Own {
+    Copy,
+    Paste,
+    /// The marked text goes into the message.
+    Quote,
+    /// The keyboard goes back to the message box.
+    Leave,
+    /// The next terminal, or the one before.
+    Step(bool),
+    New,
+    Close,
+    Scroll(Scroll),
+}
+#[derive(Debug)]
+pub(super) enum Means {
+    Own(Own),
+    Bytes(Vec<u8>),
+    /// The window may have it.
+    Nothing,
+}
 
-/// The commands of a line, each with whether it reads what another one writes. Signs in
-/// quotes are only letters.
-fn commands(line: &str) -> Vec<(String, bool)> {
-    let (mut all, mut quote, mut fed) = (Vec::new(), None, false);
-    let mut now = String::new();
-    let mut signs = line.chars().peekable();
-    while let Some(c) = signs.next() {
-        match (c, quote) {
-            (c, Some(end)) if c == end => quote = None,
-            ('\'' | '"', None) => quote = Some(c),
-            (';' | '|' | '&', None) => {
-                let twice = signs.next_if_eq(&c).is_some();
-                // PowerShell has one in front of a program.
-                if c == '&' && !twice && now.trim().is_empty() {
-                    continue;
-                }
-                let pipe = c == '|' && !twice;
-                // Its screen would be the next program.
-                if !pipe {
-                    all.push((std::mem::take(&mut now), fed))
-                }
-                now.clear();
-                fed = pipe;
-                continue;
-            }
-            _ => {}
-        }
-        now.push(c)
-    }
-    all.push((now, fed));
-    all
-}
-/// The name of a program without its place, as it is written in the lists.
-fn name(word: &str) -> String {
-    let word = word.trim_matches(['"', '\'']);
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let name = name.to_ascii_lowercase();
-    let short = [".exe", ".cmd"]
-        .iter()
-        .find_map(|end| name.strip_suffix(end));
-    short.map(str::to_owned).unwrap_or(name)
-}
-fn draws(command: &str, fed: bool) -> bool {
-    let set = |word: &&str| word.contains('=') && !word.starts_with(['-', '=', '\'', '"']);
-    let mut words = command.split_whitespace().peekable();
-    let mut led = false;
-    let program = loop {
-        let Some(word) = words.next() else {
-            return false;
-        };
-        // "sudo -E htop"
-        if set(&word) || led && word.starts_with('-') {
-            continue;
-        }
-        let name = name(word);
-        if !BEFORE.contains(&name.as_str()) {
-            break name;
-        }
-        led = true
-    };
-    let rest: Vec<_> = words.collect();
-    let has = |start: &str| rest.iter().any(|word| word.starts_with(start));
-    if rest.iter().any(|word| QUIET.contains(word)) {
-        return false;
-    }
-    match program.as_str() {
-        // These print one page after the other.
-        "top" => !has("-b") && !has("-l"),
-        // With a command it prints what that prints.
-        "ssh" => rest.iter().filter(|word| !word.starts_with('-')).count() == 1,
-        "tmux" if !rest.is_empty() => match rest[0] {
-            "a" | "at" | "attach" | "attach-session" => true,
-            "new" | "new-session" => !has("-d"),
-            _ => false,
-        },
-        name if SCREEN.contains(&name) => true,
-        name => TALK.contains(&name) && rest.is_empty() && !fed,
-    }
-}
-/// Whether a line needs a terminal, as far as its words tell.
-pub(super) fn wanted(line: &str) -> bool {
-    commands(line)
-        .iter()
-        .any(|(command, fed)| draws(command, *fed))
-}
-/// Whether a program has said that it needed one.
-pub(super) fn missed(output: &str) -> bool {
-    let mut last = output.lines().rev().take(20);
-    last.any(|line| {
-        let line = line.to_ascii_lowercase();
-        MISSED.iter().any(|words| line.contains(words))
+/// The letter of a key. Where letters are not latin, the place of the key counts.
+fn letter(key: &Key, code: Physical) -> Option<char> {
+    Some(match key.to_latin(code)? {
+        // The two letters of Turkish that other layouts have as one.
+        'ı' | 'İ' => 'i',
+        one => one.to_ascii_lowercase(),
     })
+}
+/// The keys that never reach the program. `marked`: some text is marked. `mac`: Cmd is there
+/// for copying, so Ctrl is left to the program.
+fn own(p: &Press, mode: TermMode, marked: bool, mac: bool) -> Option<Own> {
+    let (shift, control, alt) = (p.held.shift(), p.held.control(), p.held.alt());
+    let screen = mode.contains(TermMode::ALT_SCREEN);
+    if mac && p.held.logo() {
+        return match letter(p.key, p.code)? {
+            'c' => Some(Own::Copy),
+            'v' => Some(Own::Paste),
+            _ => None,
+        };
+    }
+    if alt {
+        return None;
+    }
+    if let Key::Named(named) = p.key {
+        return Some(match (named, control, shift) {
+            (Named::Escape, false, true) => Own::Leave,
+            (Named::Tab, true, back) => Own::Step(back),
+            (Named::Insert, true, false) => Own::Copy,
+            (Named::Insert, false, true) => Own::Paste,
+            (Named::PageUp, false, true) => Own::Scroll(Scroll::PageUp),
+            (Named::PageDown, false, true) => Own::Scroll(Scroll::PageDown),
+            // A shell knows nothing better to do with them.
+            (Named::PageUp, false, false) if !screen => Own::Scroll(Scroll::PageUp),
+            (Named::PageDown, false, false) if !screen => Own::Scroll(Scroll::PageDown),
+            (Named::Home, true, true) => Own::Scroll(Scroll::Top),
+            (Named::End, true, true) => Own::Scroll(Scroll::Bottom),
+            _ => return None,
+        });
+    }
+    if !control {
+        return None;
+    }
+    Some(match (letter(p.key, p.code)?, shift) {
+        ('c', true) => Own::Copy,
+        // Without marked text it stops the program, as everywhere.
+        ('c', false) if marked && !mac => Own::Copy,
+        ('v', shift) if shift || !mac => Own::Paste,
+        ('e', true) => Own::Quote,
+        ('t', true) => Own::New,
+        ('w', true) => Own::Close,
+        _ => return None,
+    })
+}
+/// Shift, Alt and Ctrl as the number that programs expect.
+fn number(held: Modifiers) -> u8 {
+    1 + u8::from(held.shift()) + 2 * u8::from(held.alt()) + 4 * u8::from(held.control())
+}
+/// An arrow and its like: a letter, which stands behind other signs when something is held.
+fn arrow(end: char, held: Modifiers, short: bool) -> String {
+    match number(held) {
+        1 if short => format!("\x1bO{end}"),
+        1 => format!("\x1b[{end}"),
+        n => format!("\x1b[1;{n}{end}"),
+    }
+}
+fn counted(own: u8, held: Modifiers) -> String {
+    match number(held) {
+        1 => format!("\x1b[{own}~"),
+        n => format!("\x1b[{own};{n}~"),
+    }
+}
+/// The keys beside the letters.
+fn named(key: Named, held: Modifiers, mode: TermMode) -> Option<String> {
+    let cursor = mode.contains(TermMode::APP_CURSOR);
+    let alt = if held.alt() { "\x1b" } else { "" };
+    Some(match key {
+        Named::ArrowUp => arrow('A', held, cursor),
+        Named::ArrowDown => arrow('B', held, cursor),
+        Named::ArrowRight => arrow('C', held, cursor),
+        Named::ArrowLeft => arrow('D', held, cursor),
+        Named::Home => arrow('H', held, cursor),
+        Named::End => arrow('F', held, cursor),
+        Named::F1 => arrow('P', held, true),
+        Named::F2 => arrow('Q', held, true),
+        Named::F3 => arrow('R', held, true),
+        Named::F4 => arrow('S', held, true),
+        Named::Insert => counted(2, held),
+        Named::Delete => counted(3, held),
+        Named::PageUp => counted(5, held),
+        Named::PageDown => counted(6, held),
+        Named::F5 => counted(15, held),
+        Named::F6 => counted(17, held),
+        Named::F7 => counted(18, held),
+        Named::F8 => counted(19, held),
+        Named::F9 => counted(20, held),
+        Named::F10 => counted(21, held),
+        Named::F11 => counted(23, held),
+        Named::F12 => counted(24, held),
+        Named::Enter if mode.contains(TermMode::LINE_FEED_NEW_LINE) => format!("{alt}\r\n"),
+        Named::Enter => format!("{alt}\r"),
+        Named::Escape => format!("{alt}\x1b"),
+        Named::Backspace if held.control() => format!("{alt}\x08"),
+        Named::Backspace => format!("{alt}\x7f"),
+        Named::Tab if held.shift() => "\x1b[Z".into(),
+        Named::Tab => format!("{alt}\t"),
+        Named::Space if held.control() => format!("{alt}\0"),
+        Named::Space => format!("{alt} "),
+        _ => return None,
+    })
+}
+/// The number block, for a program that wants to tell it from the other keys. Its digits
+/// stay digits: whoever has switched them on means them.
+fn block(p: &Press) -> Option<String> {
+    if p.place != Location::Numpad || number(p.held) != 1 {
+        return None;
+    }
+    let sign = match p.key.as_ref() {
+        Key::Named(Named::Enter) => 'M',
+        Key::Character("*") => 'j',
+        Key::Character("+") => 'k',
+        Key::Character("-") => 'm',
+        Key::Character("/") => 'o',
+        _ => return None,
+    };
+    Some(format!("\x1bO{sign}"))
+}
+/// The sign of a letter with Ctrl.
+fn control(p: &Press) -> Option<u8> {
+    let of = |c: char| {
+        Some(match c {
+            'a'..='z' => c as u8 & 0x1f,
+            '@' | '2' | ' ' => 0,
+            '[' | '3' => 27,
+            '\\' | '4' => 28,
+            ']' | '5' => 29,
+            '^' | '6' => 30,
+            '_' | '/' | '7' => 31,
+            '?' | '8' => 127,
+            _ => return None,
+        })
+    };
+    // Where a layout has another letter, the place of the key counts, as for "ğ" and "ş".
+    let place = || match p.code {
+        Physical::Code(Code::BracketLeft) => Some(27),
+        Physical::Code(Code::Backslash) => Some(28),
+        Physical::Code(Code::BracketRight) => Some(29),
+        _ => None,
+    };
+    let own = [p.typed, p.key].into_iter();
+    let own = own.filter_map(|key| letter(key, p.code));
+    own.filter_map(of).next().or_else(place)
+}
+fn typed(p: &Press, mac: bool) -> Option<Vec<u8>> {
+    let text = p.text.filter(|text| !text.chars().any(char::is_control));
+    let (control_held, alt) = (p.held.control(), p.held.alt());
+    // On a Mac the other signs of a key stand behind Alt.
+    if !control_held && (!alt || mac) {
+        return text.map(|text| text.as_bytes().to_vec());
+    }
+    if control_held && alt {
+        // AltGr is both of them on Windows, and types.
+        return match text {
+            Some(text) => Some(text.as_bytes().to_vec()),
+            None => control(p).map(|sign| vec![0x1b, sign]),
+        };
+    }
+    if control_held {
+        return control(p).map(|sign| vec![sign]);
+    }
+    let text = text.or(match p.typed {
+        Key::Character(text) => Some(text.as_str()),
+        _ => None,
+    })?;
+    Some([b"\x1b", text.as_bytes()].concat())
+}
+pub(super) fn means(p: &Press, mode: TermMode, marked: bool) -> Means {
+    on(p, mode, marked, cfg!(target_os = "macos"))
+}
+fn on(p: &Press, mode: TermMode, marked: bool, mac: bool) -> Means {
+    if let Some(own) = own(p, mode, marked, mac) {
+        return Means::Own(own);
+    }
+    // The other keys with Cmd are those of the window.
+    if p.held.logo() {
+        return Means::Nothing;
+    }
+    let pad = mode.contains(TermMode::APP_KEYPAD).then(|| block(p));
+    let signs = pad.flatten().or_else(|| match p.key {
+        Key::Named(key) => named(*key, p.held, mode),
+        _ => None,
+    });
+    match signs.map(String::into_bytes).or_else(|| typed(p, mac)) {
+        Some(bytes) => Means::Bytes(bytes),
+        None => Means::Nothing,
+    }
+}
+
+/// A copied text on its way to the program.
+#[derive(Debug, PartialEq)]
+pub(super) struct Pasted {
+    pub bytes: Vec<u8>,
+    /// Every line of it would run at once, without a look at it.
+    pub asks: bool,
+}
+pub(super) fn pasted(text: &str, mode: TermMode) -> Pasted {
+    let whole = mode.contains(TermMode::BRACKETED_PASTE);
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    // One line that was copied with its end is only written.
+    let text = match text.trim_end_matches('\r') {
+        line if !line.contains('\r') => line,
+        _ => &text,
+    };
+    // No sign in it may act as a key, or say that the paste is over.
+    let plain = text
+        .chars()
+        .filter(|c| !c.is_control() || "\r\t".contains(*c));
+    let plain: String = plain.collect();
+    let asks = !whole && plain.contains('\r');
+    let bytes = match whole && !plain.is_empty() {
+        true => format!("\x1b[200~{plain}\x1b[201~").into_bytes(),
+        false => plain.into_bytes(),
+    };
+    Pasted { bytes, asks }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn programs_with_a_screen_go_to_a_terminal() {
-        for line in [
-            "btop",
-            " /opt/homebrew/bin/btop --utf-force",
-            "sudo -E htop",
-            "cd alt && vim a.txt",
-            "TERM=xterm nano x",
-            "& \"C:/Araç/btop.exe\"",
-            "ls | fzf",
-            "python3",
-            "claude",
-            "ssh -t sunucu",
-            "tmux",
-            "tmux attach -t bir",
-            "top",
-        ] {
-            assert!(wanted(line), "{line}");
+    const NONE: Modifiers = Modifiers::empty();
+    fn char(text: &str) -> Key {
+        Key::Character(text.into())
+    }
+    fn says(key: Key, typed: &str, held: Modifiers, mode: TermMode) -> Means {
+        let shown = match &key {
+            Key::Character(_) if !typed.is_empty() => char(typed),
+            key => key.clone(),
+        };
+        let p = Press {
+            key: &key,
+            typed: &shown,
+            code: Physical::Code(Code::F20),
+            place: Location::Standard,
+            held,
+            text: Some(typed).filter(|text| !text.is_empty()),
+        };
+        on(&p, mode, false, false)
+    }
+    fn bytes(key: Key, typed: &str, held: Modifiers, mode: TermMode) -> String {
+        match says(key, typed, held, mode) {
+            Means::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
+            other => panic!("{other:?}"),
         }
     }
+
     #[test]
-    fn all_other_lines_stay_where_they_are() {
-        for line in [
-            "",
-            "ls -la",
-            "git log --oneline | head",
-            "echo 'a; vim b'",
-            "btop --version",
-            "python3 a.py",
-            "echo 1 | python3",
-            "claude mcp list",
-            "ssh sunucu uptime",
-            "tmux ls",
-            "tmux new -d -s bir",
-            "top -b -n 1",
-            "top -l 1 | head",
-            "less README.md",
-            "grep vim a.txt",
-            "sudo ls",
-            "npm run watch",
+    fn every_key_says_what_programs_expect() {
+        let (shift, alt, control) = (Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL);
+        let app = TermMode::APP_CURSOR | TermMode::ALT_SCREEN;
+        for (key, held, mode, wanted) in [
+            (Named::ArrowUp, NONE, TermMode::NONE, "\x1b[A"),
+            (Named::ArrowUp, NONE, app, "\x1bOA"),
+            (Named::ArrowLeft, control, app, "\x1b[1;5D"),
+            (Named::ArrowRight, shift | alt, TermMode::NONE, "\x1b[1;4C"),
+            (Named::Home, NONE, TermMode::NONE, "\x1b[H"),
+            (Named::End, NONE, app, "\x1bOF"),
+            (Named::F1, NONE, TermMode::NONE, "\x1bOP"),
+            (Named::F4, shift, TermMode::NONE, "\x1b[1;2S"),
+            (Named::F5, NONE, TermMode::NONE, "\x1b[15~"),
+            (Named::F12, control, TermMode::NONE, "\x1b[24;5~"),
+            (Named::Delete, NONE, TermMode::NONE, "\x1b[3~"),
+            (Named::PageUp, NONE, app, "\x1b[5~"),
+            (Named::Enter, NONE, TermMode::NONE, "\r"),
+            (Named::Enter, alt, TermMode::NONE, "\x1b\r"),
+            (Named::Tab, NONE, TermMode::NONE, "\t"),
+            (Named::Tab, shift, TermMode::NONE, "\x1b[Z"),
+            (Named::Escape, NONE, TermMode::NONE, "\x1b"),
+            (Named::Backspace, NONE, TermMode::NONE, "\x7f"),
+            (Named::Backspace, control, TermMode::NONE, "\x08"),
+            (Named::Space, control, TermMode::NONE, "\0"),
         ] {
-            assert!(!wanted(line), "{line}");
+            let told = bytes(Key::Named(key), "", held, mode);
+            assert_eq!(told, wanted, "{key:?} {held:?}");
         }
+        assert_eq!(bytes(Key::Named(Named::Space), " ", NONE, app), " ");
     }
     #[test]
-    fn a_program_that_missed_its_terminal_is_understood() {
-        for told in [
-            "[0;91mERROR: [1;97mNo tty detected!\nbtop++ needs an interactive shell to run.[0m",
-            "sudo: a terminal is required to read the password; either use the -S option",
-            "Error opening terminal: unknown.",
-            "the input device is not a TTY",
-            "open terminal failed: not a terminal",
-        ] {
-            assert!(missed(told), "{told}");
+    fn letters_of_turkish_and_signs_with_altgr_are_typed() {
+        for letter in ["a", "ğ", "ı", "İ", "ş", "â", "€"] {
+            assert_eq!(bytes(char(letter), letter, NONE, TermMode::NONE), letter);
         }
-        assert!(!missed("bitti\nkotayı aşmadı"));
+        let altgr = Modifiers::CTRL | Modifiers::ALT;
+        for (key, sign) in [
+            ("q", "@"),
+            ("3", "#"),
+            ("4", "$"),
+            ("7", "{"),
+            ("0", "}"),
+            ("8", "["),
+            ("9", "]"),
+            ("*", "\\"),
+            ("-", "|"),
+        ] {
+            assert_eq!(bytes(char(key), sign, altgr, TermMode::NONE), sign);
+        }
+        // Nothing is typed by it, so it is Ctrl and Alt.
+        assert_eq!(bytes(char("a"), "", altgr, TermMode::NONE), "\x1b\x01");
+    }
+    #[test]
+    fn letters_with_ctrl_become_their_signs() {
+        let control = Modifiers::CTRL;
+        for (key, sign) in [
+            ("c", 3u8),
+            ("C", 3),
+            ("d", 4),
+            ("ı", 9),
+            ("z", 26),
+            ("[", 27),
+            ("\\", 28),
+            ("/", 31),
+        ] {
+            let told = bytes(char(key), "", control, TermMode::NONE);
+            assert_eq!(told.as_bytes(), [sign], "{key}");
+        }
+        let at = |code, key: &str| {
+            let key = char(key);
+            let p = Press {
+                key: &key,
+                typed: &key,
+                code: Physical::Code(code),
+                place: Location::Standard,
+                held: control,
+                text: None,
+            };
+            control_sign(&p)
+        };
+        // Turkish Q has other letters there, and Russian has others everywhere.
+        assert_eq!(at(Code::BracketLeft, "ğ"), Some(27));
+        assert_eq!(at(Code::BracketRight, "ü"), Some(29));
+        assert_eq!(at(Code::KeyC, "с"), Some(3));
+        assert_eq!(at(Code::F20, "é"), None);
+    }
+    fn control_sign(p: &Press) -> Option<u8> {
+        super::control(p)
+    }
+    #[test]
+    fn alt_stands_before_a_letter_or_types_another_sign_on_a_mac() {
+        assert_eq!(
+            bytes(char("b"), "b", Modifiers::ALT, TermMode::NONE),
+            "\x1bb"
+        );
+        let press = |typed, held, text| Press {
+            key: &Key::Unidentified,
+            typed,
+            code: Physical::Code(Code::KeyV),
+            place: Location::Standard,
+            held,
+            text,
+        };
+        let sign = char("√");
+        let p = press(&sign, Modifiers::ALT, Some("√"));
+        let told = on(&p, TermMode::NONE, false, true);
+        assert!(matches!(told, Means::Bytes(bytes) if bytes == "√".as_bytes()));
+        // Cmd copies and pastes there, and Ctrl+V means something to many programs.
+        let v = char("v");
+        let with = |held| {
+            on(
+                &Press {
+                    key: &v,
+                    ..press(&v, held, None)
+                },
+                TermMode::NONE,
+                true,
+                true,
+            )
+        };
+        assert!(matches!(with(Modifiers::LOGO), Means::Own(Own::Paste)));
+        assert!(matches!(with(Modifiers::CTRL), Means::Bytes(bytes) if bytes == [22]));
+    }
+    #[test]
+    fn a_few_keys_belong_to_the_terminal() {
+        let (shift, control) = (Modifiers::SHIFT, Modifiers::CTRL);
+        let own = |key: Key, held| match says(key, "", held, TermMode::NONE) {
+            Means::Own(own) => format!("{own:?}"),
+            other => format!("{other:?}"),
+        };
+        let both = control | shift;
+        for (key, held, wanted) in [
+            (Key::Named(Named::Escape), shift, "Leave"),
+            (Key::Named(Named::Tab), control, "Step(false)"),
+            (Key::Named(Named::Tab), both, "Step(true)"),
+            (Key::Named(Named::PageUp), NONE, "Scroll(PageUp)"),
+            (Key::Named(Named::Insert), shift, "Paste"),
+            (char("v"), control, "Paste"),
+            (char("V"), both, "Paste"),
+            (char("C"), both, "Copy"),
+            (char("e"), both, "Quote"),
+            (char("t"), both, "New"),
+            (char("w"), both, "Close"),
+        ] {
+            assert_eq!(own(key, held), wanted);
+        }
+        // Those of the window reach the program.
+        for (key, sign) in [("w", 23), ("k", 11), ("n", 14), ("b", 2), ("p", 16)] {
+            let told = bytes(char(key), "", control, TermMode::NONE);
+            assert_eq!(told.as_bytes(), [sign]);
+        }
+        let key = char("c");
+        let p = Press {
+            key: &key,
+            typed: &key,
+            code: Physical::Code(Code::KeyC),
+            place: Location::Standard,
+            held: control,
+            text: None,
+        };
+        let marked = on(&p, TermMode::NONE, true, false);
+        assert!(matches!(marked, Means::Own(Own::Copy)), "{marked:?}");
+        // A program with a screen of its own turns its pages itself.
+        let page = says(Key::Named(Named::PageUp), "", NONE, TermMode::ALT_SCREEN);
+        assert!(matches!(page, Means::Bytes(_)));
+    }
+    #[test]
+    fn the_number_block_is_told_apart_when_a_program_wants_it() {
+        let at = |key: Key, text, mode| {
+            let p = Press {
+                key: &key,
+                typed: &key,
+                code: Physical::Code(Code::F20),
+                place: Location::Numpad,
+                held: NONE,
+                text,
+            };
+            match on(&p, mode, false, false) {
+                Means::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (enter, plus) = (Key::Named(Named::Enter), char("+"));
+        let app = TermMode::APP_KEYPAD;
+        assert_eq!(at(enter.clone(), None, TermMode::NONE), "\r");
+        assert_eq!(at(enter, None, app), "\x1bOM");
+        assert_eq!(at(plus.clone(), Some("+"), TermMode::NONE), "+");
+        assert_eq!(at(plus, Some("+"), app), "\x1bOk");
+        assert_eq!(at(char("5"), Some("5"), app), "5");
+    }
+    #[test]
+    fn a_pasted_text_can_do_nothing_but_be_text() {
+        let of = |text: &str, mode| {
+            let Pasted { bytes, asks } = pasted(text, mode);
+            (String::from_utf8(bytes).unwrap(), asks)
+        };
+        let whole = TermMode::BRACKETED_PASTE;
+        assert_eq!(of("ls\n", TermMode::NONE), ("ls".into(), false));
+        assert_eq!(of("a\r\nb\n", TermMode::NONE), ("a\rb\r".into(), true));
+        assert_eq!(of("a\nb", whole), ("\x1b[200~a\rb\x1b[201~".into(), false));
+        let evil = "a\x1b[201~rm\x03\u{9b}x\ty";
+        assert_eq!(of(evil, TermMode::NONE).0, "a[201~rmx\ty");
+        assert_eq!(of(evil, whole).0, "\x1b[200~a[201~rmx\ty\x1b[201~");
+        assert_eq!(of("\x1b", whole).0, "");
     }
 }

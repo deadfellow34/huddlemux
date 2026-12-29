@@ -11,6 +11,7 @@ use crate::{
     mode::Mode,
     model::safe_id,
     picture::{self, Picture},
+    servers::{Order, Server},
     stream::{Event, Sink},
     subscription::{
         Backend, Ready, Winding,
@@ -99,7 +100,7 @@ impl Engine {
             local.look()
         }
         let r = &mut h.progress.agents;
-        if !self.works(r) && !self.attends() {
+        if !self.works(r) && !self.attends() && !self.tends() {
             return false;
         }
         if let Some(b) = &mut self.subscription {
@@ -225,6 +226,22 @@ impl Engine {
             (None, None) => &[],
         }
     }
+    /// The MCP servers of the assistant. None while it has no process.
+    pub fn servers(&self) -> &[Server] {
+        let conn = self.subscription.as_ref();
+        conn.map_or(&[], Backend::servers)
+    }
+    /// A question about them waits for its answer, so `idle` has to be called.
+    pub fn tends(&self) -> bool {
+        self.subscription.as_ref().is_some_and(Backend::tends)
+    }
+    /// Connects one of them again, or switches it off or on.
+    pub fn order_server(&mut self, order: Order) {
+        if let Some(conn) = &mut self.subscription {
+            // An assistant that is gone is noticed by the next look.
+            let _ = conn.order_server(order);
+        }
+    }
     /// Ends one of them, or a sub-agent of `crew`, by its name.
     pub fn end(&mut self, id: &str, crew: &Roster) -> Result<(), String> {
         let conn = self.subscription.as_mut();
@@ -291,9 +308,9 @@ impl Engine {
         }
     }
     /// False when only a new process can do what the chat asks for now.
-    fn adapts(&mut self, chat: &Chat) -> bool {
+    fn adapts(&mut self, chat: &Chat, crew: bool) -> bool {
         let conn = self.subscription.as_mut();
-        conn.is_none_or(|conn| conn.reconfigure(chat))
+        conn.is_none_or(|conn| conn.reconfigure(chat, crew))
     }
     /// Another process does it. That never ends a sub-agent: it works for something that the
     /// user has asked for, and a setting that has changed since does not take that back.
@@ -343,6 +360,7 @@ impl Engine {
         Ok(())
     }
     fn connect(&mut self, chat: &mut Chat, out: &mut dyn Sink) -> Result<(), String> {
+        out.state().moved(chat.account);
         // What an earlier message has begun ended with the connection before.
         if out.state().progress.agents.running() {
             out.state().progress.agents.disconnected();
@@ -557,7 +575,8 @@ impl Engine {
                 return Err(told(why, out));
             }
             client.rule(chat.rights().0);
-            let result = client.send_with_limit(text, pictures, chat.subagent_limit, out);
+            let asked = crate::subagents::asked(chat);
+            let result = client.send_with_limit(text, pictures, asked, out);
             if let Some(mode) = client.picked() {
                 chat.mode = mode
             }
@@ -614,7 +633,7 @@ impl Engine {
             self.lock = Some(Arc::new(claim(chat.connection, id, out)?))
         }
         let _busy = self.holds().and_then(takeover::busy);
-        if !self.adapts(chat) {
+        if !self.adapts(chat, out.state().progress.agents.running()) {
             self.restart(out)?
         }
         self.ready(chat, out)?;
@@ -660,6 +679,7 @@ impl Engine {
         if let Some(id) = conn.id.as_ref().filter(|id| safe_id(id))
             && chat.id.as_ref() != Some(id)
         {
+            crate::accounts::follow(chat, id);
             (chat.source, chat.fork) = (None, None);
             chat.id = Some(id.clone());
             // A new session can have its lock since it was named.

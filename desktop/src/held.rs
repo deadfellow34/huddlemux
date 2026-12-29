@@ -5,7 +5,7 @@ use crate::{
     along::Along,
     app::{App, Msg, Tab, focus},
     branch,
-    composer::queue::{drawer, small_press},
+    composer::queue::{drawer, small_main, small_press},
     fit::fit,
     follow::before,
     pictures::Shot,
@@ -294,8 +294,8 @@ impl App {
                 .color(c.fg)
                 .width(Fill),
             small(words, c.muted),
-            now.map(|(words, act)| small_press(words, act.into(), c)),
-            back.then(|| small_press("Vazgeç", Act::Back(id).into(), c))
+            now.map(|(words, act)| small_main(words, act.into())),
+            back.then(|| small_press("Vazgeç", Act::Back(id).into()))
         ];
         let line = line.spacing(8).align_y(Center).padding([3, 6]);
         Some(drawer(line, c))

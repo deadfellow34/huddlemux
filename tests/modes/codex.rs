@@ -132,6 +132,19 @@ fn a_refused_picture_is_never_retried_as_text() {
 }
 
 #[test]
+fn a_new_chat_has_its_name_while_the_first_turn_runs() {
+    let name = "codex::a_new_chat_has_its_name_while_the_first_turn_runs";
+    let Some(mut stage) = Stage::new(name, Connection::Codex, &play(THREAD, "{}", DONE)) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    assert_eq!(stage.window.named, ["demo"]);
+    assert_eq!(stage.chat.id.as_deref(), Some("demo"));
+    stage.send("devam").unwrap();
+    assert!(stage.window.named.is_empty(), "nothing new");
+}
+
+#[test]
 fn a_mode_is_said_with_every_message_and_taken_back() {
     let name = "codex::a_mode_is_said_with_every_message_and_taken_back";
     let play = play(THREAD, "{}", DONE);

@@ -40,7 +40,7 @@ impl From<&str> for Trouble {
 }
 impl Trouble {
     /// The words of the program choose one of our own sentences. Others are shown as they are.
-    fn read(err: &str) -> Self {
+    fn heard(err: &str) -> Self {
         let small = err.to_lowercase();
         let says = |all: &[&str]| all.iter().any(|part| small.contains(part));
         let login = says(&[
@@ -183,7 +183,7 @@ impl Gh {
         match answer.code {
             _ if answer.cut => Err(ODD.into()),
             Some(0) => Ok(String::from_utf8_lossy(&answer.out).into_owned()),
-            _ => Err(Trouble::read(&answer.err)),
+            _ => Err(Trouble::heard(&answer.err)),
         }
     }
     pub(super) fn ask(
@@ -211,6 +211,10 @@ pub(super) fn plain(name: &str) -> bool {
     };
     name.split_once('/')
         .is_some_and(|(owner, name)| part(owner) && part(name))
+}
+/// The full id of a commit.
+pub(super) fn id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 /// Without the codes that colour a line in a terminal.
 pub(super) fn bare(line: &str) -> String {

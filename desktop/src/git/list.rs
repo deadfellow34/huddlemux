@@ -134,36 +134,24 @@ impl App {
         let own = own.then(|| self.own_count(repo));
         let tabs = tabs(repo, own, room, c);
         let body = match repo.pane {
-            Pane::Changes => self.changes(repo, c),
-            Pane::Past => self.past(repo, c),
+            Pane::Changes => self.changes(repo, room, c),
+            Pane::Past => self.past(repo, room, c),
             Pane::Whole => self.brought(repo, room, c),
             Pane::Chat => self.own(repo, c),
         };
-        column![tabs, line(c), body].into()
+        column![tabs, line(c), self.turns_pane(body, c)].into()
     }
-    fn changes<'a>(&'a self, repo: &'a Repo, c: Ink) -> El<'a> {
+    fn changes<'a>(&'a self, repo: &'a Repo, room: f32, c: Ink) -> El<'a> {
         let changes = repo.changes();
         if changes.is_empty() {
-            let fresh = repo.status.as_ref().is_some_and(|s| s.oid.is_empty());
-            let more = if fresh {
-                "Klasöre dosya eklenince burada görünür."
-            } else {
-                "Dosyalar son commit ile aynı."
-            };
-            let none = hollow("check", "Commit edilecek değişiklik yok.", more, c);
-            // The last commit can get other words all the same.
-            let form = repo.amend.is_some().then(|| {
-                let form = responsive(move |room| self.commit_box(repo, room, c));
-                form.height(Shrink)
-            });
-            return column![none, form].into();
+            return self.unchanged(repo, room, c);
         }
         let cut = repo.status.as_ref().is_some_and(|s| s.truncated);
         let cut = cut.then(|| {
             let words = "Liste çok uzun, bir bölümü gösterilmiyor. .gitignore dosyasına bak.";
             container(small(words, c.gold)).padding([6, 14])
         });
-        let plain = repo.far || repo.halted();
+        let plain = repo.halted() || repo.far && !self.far_commits();
         let rows = &repo.order.rows;
         let list = git_rows(rows.len(), repo.offset, self.height, |i| match rows[i] {
             Row::File(at) => {
@@ -174,11 +162,34 @@ impl App {
             Row::Fold(at) => fold_row(repo, &repo.order.folds[at], plain, c),
         });
         if plain {
-            return column![summary(repo, c), list, cut].into();
+            let foot = (repo.far && !repo.halted()).then(|| self.far_foot(c));
+            return column![summary(repo, plain, c), list, cut, foot.flatten()].into();
         }
         // The form has to know how much room the page leaves to it.
         let form = responsive(move |room| self.commit_box(repo, room, c));
-        column![summary(repo, c), list, cut, form.height(Shrink)].into()
+        column![summary(repo, plain, c), list, cut, form.height(Shrink)].into()
+    }
+    /// Nothing waits for a commit. Below that stand the latest ones.
+    fn unchanged<'a>(&'a self, repo: &'a Repo, room: f32, c: Ink) -> El<'a> {
+        const NONE: &str = "Commit edilecek değişiklik yok.";
+        // The last commit can get other words all the same.
+        let form = repo.amend.is_some().then(|| {
+            let form = responsive(move |room| self.commit_box(repo, room, c));
+            form.height(Shrink)
+        });
+        let fresh = repo.status.as_ref().is_some_and(|s| s.oid.is_empty());
+        if fresh || repo.past.is_empty() || !repo.hunt.asked.empty() {
+            let more = match fresh {
+                true => "Klasöre dosya eklenince burada görünür.",
+                false => "Dosyalar son commit ile aynı. Eski commit’ler Geçmiş sekmesinde.",
+            };
+            return column![hollow("check", NONE, more, c), form].into();
+        }
+        let words = row![glyph("check", c.muted, 14.), small(NONE, c.fg)];
+        let words = container(words.spacing(9).align_y(Center).height(ROW + 6.))
+            .padding(Padding::ZERO.left(18).right(8).top(4));
+        let past = self.commits(repo, room, c);
+        column![words, line(c), super::past::latest(c), past, form].into()
     }
     /// A list that takes the place of another one starts at its top.
     pub(super) fn list_top(&self) -> Task<Msg> {
@@ -189,9 +200,15 @@ impl App {
         if self.beside() {
             return self.reveal_beside();
         }
-        let (wide, height) = (self.git_wide(), self.height);
+        let (wide, height, width) = (self.git_wide(), self.height, self.git_list_width());
         let Some(repo) = self.shown_mut() else {
             return Task::none();
+        };
+        // Rows of commits are not all of one height.
+        let commit = |id: &String| {
+            let at = repo.past.iter().position(|e| e.id == *id)?;
+            let tops = repo.past_tops(width);
+            Some((tops[at], tops[at + 1] - tops[at]))
         };
         let at = match &repo.side {
             side if repo.pane == Pane::Chat => repo.own_row(side),
@@ -200,14 +217,17 @@ impl App {
                 let row = |file| repo.order.rows.iter().position(|r| *r == Row::File(file));
                 file.and_then(row)
             }
-            Side::Commit(id) => repo.past.iter().position(|e| e.id == *id),
             Side::Part(path) => {
                 let mut files = repo.brought.files().iter();
                 files.position(|f| f.path == *path)
             }
             _ => None,
         };
-        let Some(at) = at.filter(|_| wide) else {
+        let row = match &repo.side {
+            Side::Commit(id) if repo.lists_past() => commit(id),
+            _ => at.map(|at| (at as f32 * ROW, ROW)),
+        };
+        let Some((top, tall)) = row.filter(|_| wide) else {
             return Task::none();
         };
         // Until the list was scrolled its height is a guess.
@@ -216,11 +236,10 @@ impl App {
         } else {
             (height - 330.).max(3. * ROW)
         };
-        let top = at as f32 * ROW;
         let y = if top < repo.offset {
             top
-        } else if top + ROW > repo.offset + room {
-            top + ROW - room
+        } else if top + tall > repo.offset + room {
+            top + tall - room
         } else {
             return Task::none();
         };
@@ -280,8 +299,7 @@ fn tabs<'a>(repo: &Repo, own: Option<usize>, room: f32, c: Ink) -> El<'a> {
         .into()
 }
 /// Above the files: a tick for all of them, and what they add up to.
-fn summary<'a>(repo: &Repo, c: Ink) -> El<'a> {
-    let plain = repo.far || repo.halted();
+fn summary<'a>(repo: &Repo, plain: bool, c: Ink) -> El<'a> {
     let hint = match repo.part() {
         Part::All => "Hepsini bırak",
         _ => "Hepsini seç",

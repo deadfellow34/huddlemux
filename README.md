@@ -49,7 +49,7 @@ huddlemux new agy
 huddlemux panel
 huddlemux usage --quota
 huddlemux ssh
-huddlemux remote serve --write --all
+huddlemux remote serve --write
 ```
 
 ### Build from source

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app::{Menu, Popup},
     composer::Choice,
-    kit::{Look, heading, lamp, press, press_small, tip},
+    kit::{Look, heading, lamp, press, press_small, switch, tip},
     navigation::{card, entry, small_tool},
     theme::Ink,
     view::{El, cut, glyph, line, small},
@@ -13,41 +13,26 @@ use iced::{
     widget::{Column, column, container, row, tooltip},
 };
 
-const SYNC: &str = "ssh-sync";
 const ACCESS: &str = "ssh-access";
+/// The leave to write that outlives the window.
+const KEEP: &str = "Bu projede hep açık tut";
 
-pub(crate) fn find_control(control: Popup) -> Task<Msg> {
-    let id = if matches!(control, Popup::SshSync(_)) {
-        SYNC
-    } else {
-        ACCESS
-    };
-    crate::beside::find(id.into()).map(Msg::PopupAt)
+pub(crate) fn find_control() -> Task<Msg> {
+    crate::beside::find(ACCESS.into()).map(Msg::PopupAt)
 }
 
 impl App {
-    pub(crate) fn ssh_control_menu(&self, control: Popup, c: Ink) -> El<'_> {
+    /// Behind the dots over the message box: how old each part of the chat is, and the leave
+    /// to write.
+    pub(crate) fn ssh_control_menu(&self, id: u64, c: Ink) -> El<'_> {
         let t = self.current();
-        let menu = match (&t.ssh, self.ssh_link(), control) {
-            (Some(s), Some(l), Popup::SshSync(id)) if t.id == id => s
-                .sync
-                .panel(t, l, c)
-                .map(|body| card(container(body).padding(6), 400., c)),
-            (Some(s), Some(l), Popup::SshAccess(id))
-                if t.id == id && l.write && !s.lost && !l.pipe.closed() =>
-            {
-                let name = &l.profile.name;
-                let notice = format!(
-                    "{name} üzerinde çalışıyor. Önceden izin verdiğin araçlar orada sormadan çalışır."
-                );
-                let body = column![
-                    small(notice, c.muted),
-                    small("Yazmayı kapatmak bağlı işleri durdurur.", c.gold),
-                    line(c),
-                    entry("eye", "Yazmayı kapat", message(Ui::Revoke(id)), false, c)
-                ]
-                .spacing(8);
-                Some(card(container(body).padding(6), 310., c))
+        let menu = match (&t.ssh, self.ssh_link()) {
+            (Some(s), Some(l)) if t.id == id && !s.lost && !l.pipe.closed() => {
+                let sync = s.sync.panel(t, l, c);
+                let write = l.write.then(|| self.write_menu(id, l, c));
+                let both = (sync.is_some() && write.is_some()).then(|| line(c));
+                let body = column![sync, both, write].spacing(10);
+                Some(card(container(body).padding(6), 380., c))
             }
             _ => None,
         };
@@ -55,6 +40,35 @@ impl App {
             menu.unwrap_or_else(|| card(small("Bağlantı yok", c.muted), 240., c)),
             self.popup_at,
         )
+    }
+    fn write_menu(&self, id: u64, l: &Link, c: Ink) -> El<'static> {
+        let name = &l.profile.name;
+        let notice = format!(
+            "{name} üzerinde çalışıyor. Önceden izin verdiğin araçlar orada sormadan çalışır."
+        );
+        let kept = self
+            .current()
+            .ssh
+            .as_ref()
+            .is_some_and(|s| self.ssh.keeps_writing(&s.space));
+        let always = row![
+            column![
+                small(KEEP, c.fg),
+                small("Program yeniden açılınca da sorulmaz.", c.muted)
+            ]
+            .width(Fill),
+            switch(kept, message(Ui::Kept(kept::Act::Write(!kept))), c)
+        ]
+        .spacing(10)
+        .align_y(Center);
+        column![
+            small(notice, c.muted),
+            always,
+            small("Yazmayı kapatmak bağlı işleri durdurur.", c.gold),
+            entry("eye", "Yazmayı kapat", message(Ui::Revoke(id)), false, c)
+        ]
+        .spacing(8)
+        .into()
     }
 
     // Only count live persistent runs observed in this project. Opening the
@@ -78,15 +92,10 @@ impl App {
             1 if crate::lang::english() => "1 task".into(),
             _ => crate::lang::say(&format!("{count} görev")).into_owned(),
         };
-        let label = if s.delivery.enabled {
-            format!("{} · {label}", crate::lang::say("Kalıcı"))
-        } else {
-            label
-        };
         let open = message(Ui::Delivery(delivery::Action::Open));
         tip(
             press_small(label, Look::Plain, Some(open)),
-            "Bu pencerede izlenen kalıcı görevler. Projedeki tüm uzak görevleri görmek için aç.",
+            "Bağlantı kesilse de süren yanıtlar. Bu projede uzakta çalışan ve bitenlerin hepsini görmek için aç.",
             tooltip::Position::Top,
         )
     }
@@ -119,7 +128,8 @@ impl App {
             heading(format!("{name} üzerindeki programlar"), c),
             crate::preferences::far_programs(super::way::known(&l.providers), c)
         ];
-        column![top.spacing(16).align_y(Center), list.spacing(8)]
+        let versions = self.versions_view(c);
+        column![top.spacing(16).align_y(Center), list.spacing(8), versions]
             .spacing(22)
             .into()
     }
@@ -155,13 +165,12 @@ impl App {
             ))
         }
         if let Some(l) = self.ssh_link() {
-            col = col.push((!far).then(|| line(c))).push(entry(
-                "folder",
-                "Uzak proje seç",
-                message(Ui::Projects(l.profile.clone())),
-                false,
-                c,
-            ));
+            // In the own window of the computer its projects are the list above.
+            if !far {
+                let choose = message(Ui::Projects(l.profile.clone()));
+                let choose = entry("folder", "Uzak proje seç", choose, false, c);
+                col = col.push(line(c)).push(choose)
+            }
             if !l.pipe.closed() {
                 col = col
                     .push(entry(
@@ -233,7 +242,10 @@ impl App {
         let narrow = self.chat_width() < 480.;
         let compact = self.chat_width() < 365.;
         let (sign, tone, words, act) = if s.lost || l.pipe.closed() {
-            let words = format!("{name} bağlantısı kesildi");
+            let words = match s.uncertain && s.runs_on() {
+                true => format!("{name} bağlantısı kesildi, yanıt orada sürüyor"),
+                false => format!("{name} bağlantısı kesildi"),
+            };
             let words = if let Some(why) = self.ssh.retry_errors.get(&l.profile.id()) {
                 format!("{name} · {why}")
             } else if self.ssh_returns(t) && self.ssh.auto_retries.contains_key(&l.profile.id()) {
@@ -291,45 +303,41 @@ impl App {
         } else {
             ("server", c.success, String::new(), None)
         };
-        let controls = connected && l.knows("persistent-v1");
+        let grants = act
+            .as_ref()
+            .is_some_and(|(title, _)| *title == "Yazmayı aç");
+        let controls = connected && l.knows(lasting::RUNS);
         let jobs = controls.then(|| self.remote_tasks_button(s, narrow));
-        let access = Popup::SshAccess(t.id);
-        let more = (connected && l.write).then(|| {
+        let menu = Popup::SshAccess(t.id);
+        let more = (connected && (l.write || s.key != 0)).then(|| {
             container(small_tool(
                 "more",
-                "SSH yazma izni",
-                Msg::Popup(Some(access)),
-                self.popup == Some(access),
+                "Eşitleme ve yazma izni",
+                Msg::Popup(Some(menu)),
+                self.popup == Some(menu),
                 c,
             ))
             .id(ACCESS)
         });
-        let sync = (connected && s.key != 0).then(|| {
-            let fresh = s.sync.fresh()
-                && s.previous_agents.is_empty()
-                && !s.uncertain
-                && !s.unsure
-                && !s.reattach
-                && !s.cache_pending
-                && !s.delivery.queue_pending()
-                && !s.delivery.pending_send()
-                && !s.delivery.label().starts_with('!');
-            let control = Popup::SshSync(t.id);
-            let msg = Msg::Popup(Some(control));
-            let button = if compact {
-                small_tool("refresh", "Eşitleme", msg, self.popup == Some(control), c)
-            } else {
-                tip(
-                    press_small(
-                        if fresh { "✓ Güncel" } else { "Eşitleme" },
-                        Look::Plain,
-                        Some(msg),
-                    ),
-                    "Eşitleme ayrıntıları ve yenileme",
-                    tooltip::Position::Top,
-                )
-            };
-            container(button).id(SYNC)
+        // While the connection is alive there is nothing to say about it.
+        let stale = (connected && !compact && s.sync.stale(t)).then(|| {
+            tip(
+                press_small("Güncel değil", Look::Plain, Some(Msg::Popup(Some(menu)))),
+                "Gördüğün sohbet eski olabilir. Ayrıntıları aç ve yenile.",
+                tooltip::Position::Top,
+            )
+        });
+        // The same leave, for every start of the program.
+        let always = (connected && !l.write && grants).then(|| {
+            tip(
+                press_small(
+                    KEEP,
+                    Look::Outline,
+                    Some(message(Ui::Kept(kept::Act::Write(true)))),
+                ),
+                "Yazmayı bu bilgisayar ve klasör için açar, program yeniden açılınca da sorulmaz. “Yazmayı kapat” geri alır.",
+                tooltip::Position::Top,
+            )
         });
         let receipt = s.delivery.label();
         let normal = words.is_empty();
@@ -339,12 +347,16 @@ impl App {
                 .latency_ms()
                 .filter(|_| !narrow)
                 .map_or(String::new(), |ms| format!(" · {ms} ms"));
-            let host = format!("{name} · SSH{delay}");
+            // Which computer it is stands over the list and in the title bar.
+            let host = format!("{}{delay}", crate::lang::say("Bağlı"));
             let text = if receipt.is_empty() {
                 host
             } else {
                 format!("{host} · {}", crate::lang::say(receipt))
             };
+            let health = self.current_health_summary();
+            let health = health.map_or(String::new(), |h| format!("\n{h}"));
+            let hint = format!("{}{health}", l.profile.hint());
             let light = if s.unsure || s.delivery.queue_uncertain() {
                 c.gold
             } else {
@@ -356,7 +368,7 @@ impl App {
                 .width(Fill);
             tip(
                 row![lamp(light), title].align_y(Center).spacing(8),
-                text,
+                hint,
                 tooltip::Position::Top,
             )
         } else {
@@ -370,7 +382,7 @@ impl App {
         };
         let act = act.map(|(title, msg)| press_small(title, Look::Outline, Some(msg)));
         let actions = row![
-            sync,
+            stale,
             jobs,
             (!s.lost
                 && !l.pipe.closed()
@@ -392,6 +404,7 @@ impl App {
                 Some(message(Ui::Disconnect(l.profile.id())))
             )),
             act,
+            always,
             more
         ]
         .spacing(4)
@@ -458,6 +471,45 @@ impl App {
         items(&provider["models"])
             .iter()
             .find(|m| m["name"] == name)
+    }
+    /// What a computer has told of an assistant there.
+    pub(crate) fn ssh_provider(&self, space: &str, c: Connection) -> Option<&Value> {
+        let link = self.ssh.links.get(space)?;
+        let bin = c.provider().bin();
+        items(&link.providers).iter().find(|p| p["bin"] == bin)
+    }
+    /// The computers that are connected, as the user calls them.
+    pub(crate) fn ssh_names(&self) -> Vec<String> {
+        let here = self.ssh.links.values().filter(|l| !l.pipe.closed());
+        let mut all: Vec<_> = here
+            .map(|link| match link.profile.name.trim() {
+                "" => link.profile.host.clone(),
+                name => name.to_owned(),
+            })
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+    /// Whether a computer that is connected has this assistant.
+    pub(crate) fn ssh_has_program(&self, c: Connection) -> bool {
+        let there = |space: &String| self.ssh_provider(space, c);
+        let mut there = self.ssh.links.keys().filter_map(there);
+        there.any(|p| p["installed"] == true)
+    }
+    /// The models of an assistant on the computers that are connected, with their levels.
+    pub(crate) fn ssh_catalogs(
+        &self,
+        c: Connection,
+    ) -> impl Iterator<Item = (String, Vec<String>)> + '_ {
+        let all = self.ssh.links.keys();
+        let all = all.filter_map(move |space| self.ssh_provider(space, c));
+        let all = all.flat_map(|p| items(&p["models"]));
+        all.map(|m| {
+            let levels = get(m, "levels");
+            let levels = levels.split_whitespace().map(str::to_owned);
+            (get(m, "name"), levels.collect())
+        })
     }
     /// A host may know the levels but have no default for this particular model.
     pub(crate) fn ssh_default_effort(&self, t: &Tab) -> Option<String> {
@@ -554,11 +606,7 @@ mod tests {
 
     #[test]
     fn lost_pipe_releases_only_its_own_menus() {
-        for menu in [
-            Popup::SshSync as fn(u64) -> Popup,
-            Popup::SshAccess,
-            Popup::SshRuns,
-        ] {
+        for menu in [Popup::SshAccess as fn(u64) -> Popup, Popup::SshRuns] {
             let (mut a, _) = app(true);
             let id = a.current().id;
             a.popup = Some(menu(id));
@@ -588,11 +636,9 @@ mod tests {
         w.texts(&a);
         w.settle(&mut a);
         let dots = w.place(&a, ACCESS).unwrap();
-        let sync = w.place(&a, SYNC).unwrap();
-        assert!((dots.center_y() - sync.center_y()).abs() < 2.);
         assert!(w.spot(&a, "Yazmayı kapat").is_none());
         assert!(w.spot(&a, "Canlı akışı yenile").is_none());
-        open(&mut w, &mut a, Popup::SshSync(id));
+        open(&mut w, &mut a, Popup::SshAccess(id));
         assert!(w.spot(&a, "Canlı akışı yenile").is_some());
         assert!(w.spot(&a, "henüz veri alınmadı").is_none());
         assert!(w.spot(&a, "İzinler ·").is_none());
@@ -624,18 +670,12 @@ mod tests {
         w.texts(&a);
         w.settle(&mut a);
         let dots = w.place(&a, ACCESS).unwrap();
-        let sync = w.place(&a, SYNC).unwrap();
         assert!(
             dots.x + dots.width <= size.width && dots.width > 12.,
             "{dots:?}"
         );
-        assert!(
-            sync.x + sync.width <= dots.x && sync.width > 12.,
-            "{sync:?}"
-        );
         a.tab().ssh.as_mut().unwrap().lost = true;
         assert!(w.place(&a, ACCESS).is_none());
-        assert!(w.place(&a, SYNC).is_none());
         assert!(w.spot(&a, "Yeniden bağlan").is_some());
     }
 
@@ -644,7 +684,6 @@ mod tests {
         let (mut a, _) = app(true);
         let s = a.tab().ssh.as_mut().unwrap();
         let space = s.space.clone();
-        s.delivery.enabled = true;
         s.delivery.issue(&mut json!({"op":"send"}), true).unwrap();
         assert_eq!(a.observed_runs(&space), 0);
         a.tab().busy = true;

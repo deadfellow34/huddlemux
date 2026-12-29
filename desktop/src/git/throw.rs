@@ -2,10 +2,11 @@
 //! they go, and the way back.
 use super::{
     BUSY, Call, Repo,
-    card::{Plan, asking, note, ready},
+    card::{Deed, asking, note, ready},
     list::sign,
     run::{Errand, What},
     split::HALF,
+    there::is_far,
 };
 use crate::{
     app::{App, Msg, Popup, blocking},
@@ -22,12 +23,10 @@ use crate::{
     touched::Records,
     view::{El, icon, small},
 };
-use huddlemux_core::{
-    git::{
-        status::{Change, Kind},
-        write::{Discard, Done, Failure, Fate, Thrown},
-    },
-    model::clean,
+use huddlemux_core::git::{
+    status::{Change, Kind},
+    wire::errand::{self, Face},
+    write::{Discard, Done, Failure, Fate, Thrown},
 };
 use iced::{
     Alignment::Center,
@@ -37,6 +36,7 @@ use iced::{
     advanced::widget::Id,
     widget::{Column, button, column, container, hover, mouse_area, row},
 };
+use serde_json::json;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -48,8 +48,6 @@ pub(crate) const CHOSEN: &str = "Seçili değişiklikleri at…";
 pub(crate) const BACK: &str = "Son atılanı geri getir";
 /// As many can be brought back, one after the other.
 const KEPT: usize = 10;
-/// Rows of the question that are drawn.
-const ROWS: usize = 200;
 const WIDTH: f32 = 250.;
 const RUNS: &str =
     "Bu projede bir Git işlemi sürüyor. Bitince Git sayfasındaki menüden geri getirebilirsin.";
@@ -92,6 +90,9 @@ pub struct Throw {
     bin: Bin,
 }
 impl Throw {
+    pub(super) fn face(&self) -> Face {
+        (&self.discard).into()
+    }
     pub(super) fn run(self) -> Result<Done, Failure> {
         let discard = self.discard;
         let (mut done, thrown) = self.records.with(|store| Ok(discard.run(store)))??;
@@ -141,7 +142,7 @@ impl App {
         place
     }
     pub(crate) fn change_menu(&self, c: Ink) -> El<'_> {
-        let repo = self.repo();
+        let repo = self.shown_repo();
         let found = repo.and_then(|r| Some((r, r.change(&r.aimed)?)));
         let rows = found.map_or_else(Column::new, |(repo, change)| {
             self.change_rows(repo, change, c)
@@ -158,7 +159,8 @@ impl App {
             let title = format!("Seçili {count} dosyayı at…");
             rows = rows.push(row("trash", title, Call::Throw(None).into()))
         }
-        let root = repo.status.as_ref().map(|s| &s.root);
+        // No editor of this computer reaches the other one.
+        let root = repo.status.as_ref().filter(|_| !repo.far).map(|s| &s.root);
         if let Some(root) = root.filter(|_| change.kind != Kind::Deleted) {
             let file = root.join(path).display().to_string();
             let open = Open::File(file, None).into();
@@ -169,12 +171,11 @@ impl App {
     }
     /// Asks before this file, or all that are ticked, go back to the last commit.
     pub(super) fn throw(&mut self, dir: PathBuf, path: Option<String>) -> Task<Msg> {
-        let working = self.at_work(&dir);
+        let working = self.busy_at(&dir);
         let records = self.records.clone();
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if repo.run.is_some() {
+        let Some(repo) = self.at_hand(&dir).filter(|r| r.run.is_none()) else {
             return Task::none();
-        }
+        };
         let all = path.is_none();
         if all && repo.status.is_none() {
             return self.wish(dir, Call::Throw(None));
@@ -194,35 +195,41 @@ impl App {
             } else {
                 "Önce en az bir dosya seç."
             };
-            repo.say(What::Throw, Err(why.into()));
-            return Task::none();
+            return self.refuse(&dir, What::Throw, why.into());
+        }
+        if is_far(&dir) {
+            let paths = format!("{{{}}}", errand::files(&paths, &[]));
+            let mut ask = serde_json::from_str(&paths).unwrap_or_else(|_| json!({}));
+            ask["what"] = json!("throw");
+            return self.far_plan(dir, What::Throw, ask);
         }
         let (at, bin) = (dir.clone(), repo.bin.clone());
         let look = move || {
             let discard = records.with(|store| Discard::prepare(store, &dir, &paths))?;
-            Ok(Plan::Throw(Box::new(Throw {
+            let throw = Throw {
                 discard,
                 records,
                 bin,
-            })))
+            };
+            Ok(Deed::Throw(throw.into()).into())
         };
         blocking(look, ready(at, What::Throw))
     }
     pub(super) fn throw_back(&mut self, dir: PathBuf) -> Task<Msg> {
-        let records = self.records.clone();
-        let working = self.at_work(&dir);
-        let repo = self.repos.entry(dir.clone()).or_default();
-        if working {
-            repo.say(What::Restore, Err(BUSY.into()));
-            return Task::none();
+        if self.busy_at(&dir) {
+            return self.refuse(&dir, What::Restore, BUSY.into());
         }
-        let bin = repo.bin.clone();
+        if is_far(&dir) {
+            return self.sets_off_there(dir, What::Restore, json!({"what":"restore"}), false);
+        }
+        let records = self.records.clone();
+        let bin = self.repos.entry(dir.clone()).or_default().bin.clone();
         self.set_off(dir, Errand::Restore(bin, records), false)
     }
     /// From the line over another page, which stays open. The answer comes there as well.
     pub(super) fn restore_in(&mut self, dir: PathBuf) -> Task<Msg> {
-        let runs = self.repos.get(&dir).is_some_and(|r| r.run.is_some());
-        if self.at_work(&dir) || runs {
+        let runs = self.at(&dir).is_some_and(|r| r.run.is_some());
+        if self.busy_at(&dir) || runs {
             let why = if runs { RUNS } else { BUSY };
             return self.toast(Toast::error(why));
         }
@@ -239,24 +246,29 @@ fn told(fate: Fate) -> (&'static str, Kind) {
         Fate::Name => ("eski adını alır", Kind::Renamed),
     }
 }
-pub(super) fn throwing<'a>(throw: &'a Throw, room: f32, c: Ink) -> Dialog<'a> {
-    let files: Vec<_> = throw.discard.files().collect();
-    let new = files.iter().all(|(_, fate)| *fate == Fate::Gone);
-    let title = match (&files[..], new) {
-        ([(one, _)], true) => format!("{} silinsin mi?", clean(one)),
-        ([(one, _)], _) => format!("{} dosyasındaki değişiklik atılsın mı?", clean(one)),
-        (all, true) => format!("{} yeni dosya silinsin mi?", all.len()),
-        (all, _) => format!("{} dosyadaki değişiklikler atılsın mı?", all.len()),
+/// How many files there are, whether all of them are new, and whether they are on another
+/// computer.
+pub(super) fn throwing<'a>(
+    files: &'a [(String, Fate)],
+    (total, new, far): (usize, bool, bool),
+    room: f32,
+    c: Ink,
+) -> Dialog<'a> {
+    let title = match (files, new) {
+        ([(one, _)], true) => format!("{one} silinsin mi?"),
+        ([(one, _)], _) => format!("{one} dosyasındaki değişiklik atılsın mı?"),
+        (_, true) => format!("{total} yeni dosya silinsin mi?"),
+        _ => format!("{total} dosyadaki değişiklikler atılsın mı?"),
     };
     let mut list = Column::new().spacing(7);
-    for (path, fate) in files.iter().take(ROWS) {
+    for (path, fate) in files {
         let (words, kind) = told(*fate);
         let tone = if *fate == Fate::Gone { c.red } else { c.muted };
-        let name = fit::own(clean(path)).size(13.).color(c.fg).width(Fill);
+        let name = fit::own(path.clone()).size(13.).color(c.fg).width(Fill);
         let row = row![sign(kind, c), name, small(words, tone)].spacing(9);
         list = list.push(row.align_y(Center))
     }
-    if let more @ 1.. = files.len().saturating_sub(ROWS) {
+    if let more @ 1.. = total.saturating_sub(files.len()) {
         list = list.push(small(format!("{more} dosya daha"), c.muted))
     }
     let list = scroll(container(list).padding([10, 12]).width(Fill)).height(Shrink);
@@ -264,7 +276,14 @@ pub(super) fn throwing<'a>(throw: &'a Throw, room: f32, c: Ink) -> Dialog<'a> {
         .max_height(room)
         .width(Fill)
         .style(move |_| surface(c.sunken, c.edge, 8.));
-    let words = "Bir kopyaları alındı, Huddlemux kapanana kadar geri getirebilirsin. Sonra geri dönüşü yok.";
+    let words = match far {
+        true => {
+            "Bir kopyaları alındı, bağlantı kapanana kadar geri getirebilirsin. Sonra geri dönüşü yok."
+        }
+        false => {
+            "Bir kopyaları alındı, Huddlemux kapanana kadar geri getirebilirsin. Sonra geri dönüşü yok."
+        }
+    };
     let yes = if new { "Sil" } else { "At" };
     let body = column![list, note(words, c.muted)];
     asking("trash", title, body, (yes, Look::Danger), c)

@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod codex;
+mod flow;
+mod lead;
+mod name;
 pub const MAX: usize = 64;
 pub(crate) const MAX_ASSIGNMENT: usize = 32 * 1024;
 
@@ -115,7 +118,7 @@ pub struct Agent {
     pub role: String,
     pub title: String,
     pub model: String,
-    /// The child's own setting, never inferred from the parent.
+    /// Without a choice for the child this is the one its chat had when it began.
     pub effort: String,
     /// Spawn parameters are requests. Activity events report the actual values.
     pub model_requested: bool,
@@ -136,6 +139,9 @@ pub struct Agent {
     run: String,
     aliases: Vec<String>,
     id: String,
+    flow: String,
+    /// The model and the effort were only taken over from the chat.
+    assumed: (bool, bool),
     assignment: Option<Assignment>,
 }
 impl Agent {
@@ -169,24 +175,26 @@ impl Agent {
         self.apply_settings(v, false);
     }
     fn apply_settings(&mut self, v: &Value<'_>, requested: bool) {
-        let update = |name: &mut String, provisional: &mut bool, value: &str| {
-            if requested && !name.is_empty() {
+        let update = |name: &mut String, marks: (&mut bool, &mut bool), value: &str| {
+            let (provisional, assumed) = marks;
+            if requested && !name.is_empty() && !*assumed {
                 return;
             }
             let value = public(value);
             if !value.is_empty() {
                 *name = value;
-                *provisional = requested;
+                (*provisional, *assumed) = (requested, false);
             }
         };
+        let (model, effort) = &mut self.assumed;
         update(
             &mut self.model,
-            &mut self.model_requested,
+            (&mut self.model_requested, model),
             v["model"].text(),
         );
         update(
             &mut self.effort,
-            &mut self.effort_requested,
+            (&mut self.effort_requested, effort),
             effort_level(v),
         );
     }
@@ -289,6 +297,8 @@ impl Agent {
             run: String::new(),
             aliases: vec![],
             id: String::new(),
+            flow: String::new(),
+            assumed: (false, false),
             assignment: None,
         }
     }
@@ -321,8 +331,12 @@ impl Agent {
             Status::Lost => format!(r#""quiet":{},"#, self.updated.elapsed().as_secs()),
             _ => String::new(),
         };
+        let flow = match self.flow.is_empty() {
+            true => String::new(),
+            false => format!(r#""flow":"{}","#, crate::chores::alias(&self.flow)),
+        };
         format!(
-            r#"{{{quiet}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
+            r#"{{{quiet}{flow}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
             self.number,
             opt(self.parent),
             quote(&self.role),
@@ -352,6 +366,10 @@ impl Agent {
             .find(|x| x.label() == v["status"].text())?;
         a.permission_wait = a.status == Waiting && v["permission_wait"].yes();
         a.background = v["background"].yes();
+        let flow = v["flow"].text();
+        if crate::chores::is_alias(flow) {
+            a.flow = flow.into()
+        }
         a.tokens = v["tokens"].number();
         a.breakdown = breakdown(v, a.tokens);
         a.tools = v["tools"].number();
@@ -458,6 +476,8 @@ pub struct Roster {
     ignored: Vec<(u64, String)>,
     serial: u64,
     threads: codex::Threads,
+    flows: flow::Flows,
+    lead: lead::Lead,
 }
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
@@ -490,7 +510,11 @@ impl Roster {
     pub fn move_on(&mut self) {
         self.rows.retain(|a| a.status.live());
         if self.rows.is_empty() {
-            *self = Self::default()
+            *self = Self {
+                flows: std::mem::take(&mut self.flows),
+                lead: std::mem::take(&mut self.lead),
+                ..Self::default()
+            }
         }
     }
     /// The user stopped the turn and everything that worked for it.
@@ -524,9 +548,10 @@ impl Roster {
         }
         new
     }
-    /// The running agent that goes by this name.
+    /// The running agent that goes by this name, and can be ended by it.
     pub(crate) fn works(&self, id: &str) -> bool {
-        self.rows.iter().any(|a| a.id == id && a.status.live())
+        let named = |a: &Agent| a.id == id && a.status.live() && a.flow.is_empty();
+        self.rows.iter().any(named)
     }
     /// Whether an agent runs that goes by none of the known names.
     pub(crate) fn stray(&self, known: impl Fn(&str) -> bool) -> bool {
@@ -615,6 +640,9 @@ impl Roster {
                     a.apply_settings(input, true);
                     a.background |= input["run_in_background"].yes();
                 }
+                if let Some(i) = self.find(part["id"].text()) {
+                    self.follow(i);
+                }
             }
             return;
         }
@@ -627,6 +655,9 @@ impl Roster {
             "task_started" | "task_progress" | "task_updated" | "task_notification"
         ) {
             return;
+        }
+        if self.tells_flow(v) {
+            return self.flow(kind, v);
         }
         let ty = v["task_type"].text();
         if !matches!(ty, "" | "local_agent" | "agent" | "subagent") {
@@ -724,13 +755,16 @@ impl Roster {
             }
             if !pending.model.is_empty() {
                 a.model = pending.model;
-                a.model_requested = false;
+                (a.model_requested, a.assumed.0) = (false, false);
             }
             if !pending.effort.is_empty() {
                 a.effort = pending.effort;
-                a.effort_requested = false;
+                (a.effort_requested, a.assumed.1) = (false, false);
             }
             replace(&mut a.title, &pending.description)
+        }
+        if let Some(i) = ids.iter().find_map(|id| self.find(id)) {
+            self.follow(i);
         }
     }
     /// A thread's last context is not its cumulative usage. Only accept
@@ -801,6 +835,9 @@ impl Roster {
                         a.set(status, None);
                         a.wait_reason(state)
                     }
+                    if let Some(i) = self.find(id) {
+                        self.follow(i);
+                    }
                 }
             }
             "subAgentActivity" => {
@@ -830,6 +867,9 @@ impl Roster {
                         a.set(status, None);
                         a.wait_reason(item)
                     }
+                }
+                if let Some(i) = self.find(id) {
+                    self.follow(i);
                 }
             }
             _ => (),

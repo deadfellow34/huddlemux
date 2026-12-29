@@ -1,5 +1,5 @@
 use super::*;
-use huddlemux_core::remote::{Page, cookie};
+use huddlemux_core::remote::{MANIFEST, Page, WORKER, cookie};
 
 /// The look and the parts are those of the page of the terminal program. What
 /// a page may do stands in its own files, which come last.
@@ -9,6 +9,8 @@ const STYLE: &str = concat!(
     include_str!("../../../src/remote/feed.css"),
     "\n",
     include_str!("../../../src/remote/facts.css"),
+    "\n",
+    include_str!("../../../src/remote/permit.css"),
     "\n",
     include_str!("style.css")
 );
@@ -22,6 +24,10 @@ const SCRIPT: &str = concat!(
     include_str!("../../../src/remote/facts.js"),
     "\n",
     include_str!("../../../src/remote/feed.js"),
+    "\n",
+    include_str!("../../../src/remote/permit.js"),
+    "\n",
+    include_str!("../../../src/remote/herald.js"),
     "\n",
     include_str!("gates.js"),
     "\n",
@@ -50,6 +56,10 @@ impl Web for Hub {
             "GET / HTTP/1.1" => return Page::Asset("text/html", include_str!("index.html")),
             "GET /app.js HTTP/1.1" => return Page::Asset("text/javascript", SCRIPT),
             "GET /style.css HTTP/1.1" => return Page::Asset("text/css", STYLE),
+            "GET /worker.js HTTP/1.1" => return Page::Asset("text/javascript", WORKER),
+            "GET /manifest.json HTTP/1.1" => {
+                return Page::Asset("application/manifest+json", MANIFEST);
+            }
             _ => {}
         }
         let Some(req) = path.strip_suffix(" HTTP/1.1") else {
@@ -144,10 +154,12 @@ impl Web for Hub {
                     last: Instant::now(),
                     rights,
                     kind,
+                    news: None,
                 },
             );
+            let left = remaining.min(if rights.approve { TTL } else { IDLE });
             return Page::Json(
-                json!({"csrf":csrf,"expires_ms":remaining.min(IDLE).as_millis()}).to_string(),
+                json!({"csrf":csrf,"expires_ms":left.as_millis()}).to_string(),
                 Some(session),
             );
         }
@@ -163,9 +175,7 @@ impl Web for Hub {
             d.last = Instant::now()
         }
         if (url == "state" && !post) || (url == "activity" && post) {
-            let left = remaining
-                .min(IDLE.saturating_sub(d.last.elapsed()))
-                .min(TTL.saturating_sub(d.at.elapsed()));
+            let left = remaining.min(d.left());
             return reply(json!({"csrf":d.csrf,"expires_ms":left.as_millis()}));
         }
         if url == "disconnect" && post {
@@ -178,6 +188,17 @@ impl Web for Hub {
             );
         }
         let parts = url.split('/').collect::<Vec<_>>();
+        match parts.as_slice() {
+            ["news", "now"] if !post => {
+                d.news = Some(Instant::now());
+                return news::listen(&s, self.0.clone(), token, header("last-event-id"));
+            }
+            ["news", "off"] if post => {
+                d.news = None;
+                return reply(json!({}));
+            }
+            _ => {}
+        }
         if let ["operations", op] = parts.as_slice() {
             // The page gives up what never came. If it is still on its way, it
             // finds its number taken and is refused.
@@ -209,10 +230,10 @@ impl Web for Hub {
         let p = &s.slots[at];
         if !post {
             return match parts.as_slice() {
-                ["sessions", _] => reply(p.page(rights, usize::MAX)),
+                ["sessions", _] => reply(p.page(rights, &device, usize::MAX)),
                 ["sessions", _, "before", before] => before
                     .parse()
-                    .map_or(Page::Denied, |b| reply(p.page(rights, b))),
+                    .map_or(Page::Denied, |b| reply(p.page(rights, &device, b))),
                 ["sessions", _, "events", start] => {
                     let Ok(mut after) = start.parse::<u64>() else {
                         return Page::Denied;
@@ -226,7 +247,7 @@ impl Web for Hub {
                     Page::Events(Box::new(move || {
                         let s = shared.lock().ok()?;
                         let d = s.devices.get(&token)?;
-                        if d.last.elapsed() >= IDLE || d.at.elapsed() >= TTL {
+                        if d.over() {
                             return None;
                         }
                         let p = s.slots.iter().find(|p| p.id == id && p.visible_to(&d.id))?;
@@ -312,18 +333,15 @@ impl Web for Hub {
                 Act::Stop
             }
             ["sessions", _, "approvals", request]
-                if rights.decide && data["turn"].as_u64() == Some(p.turn) =>
+                if (rights.decide || rights.approve) && data["turn"].as_u64() == Some(p.turn) =>
             {
-                let Some(permit) = p.permit.as_ref().filter(|r| r.external == *request) else {
+                let Some(permit) = &p.permit else {
                     return Page::Conflict;
                 };
-                let Some(yes) = data["allow"].as_bool() else {
-                    return Page::Denied;
-                };
-                if yes && permit.read.is_none() {
-                    return Page::Denied;
+                match permit.order(rights, &device, request, &data) {
+                    Ok(act) => act,
+                    Err(page) => return page,
                 }
-                Act::Answer(permit.key, yes)
             }
             _ => return Page::Denied,
         };

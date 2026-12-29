@@ -20,6 +20,10 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
             && tab.chat.id.as_ref().is_some_and(|id| r["session"] == *id)
     });
     tab.earlier.again();
+    if let Some(row) = row {
+        // It can have gone on with another account there meanwhile.
+        tab.chat.account = crate::accounts::named(row)
+    }
     let same_space = old.space == space;
     if let Some((entry, pictures)) = old.cancel_bringing() {
         tab.followups.put_back(entry, pictures);
@@ -178,6 +182,9 @@ impl App {
             .map(|(from, to)| self.ssh_rehang(from, to, new));
         let links = Task::batch(links.collect::<Vec<_>>());
         self.notes.relocate(old, &id);
+        for change in self.tabs.iter_mut().filter_map(|t| t.continuation.as_mut()) {
+            change.relocate(old, &id)
+        }
         let mut pins = false;
         for pin in &mut self.prefs.pinned {
             if let Some(chat) = pin.strip_prefix(old).filter(|rest| rest.starts_with('/')) {
@@ -241,6 +248,7 @@ impl App {
         }
         // The right to write was given for the old address.
         self.ssh.granted.remove(from);
+        tasks.push(self.kept_forget(list::computer_of(from)));
         if let Some(mut link) = self.ssh.links.remove(from) {
             link.profile.goes_to(new);
             self.ssh.links.insert(to.into(), link);

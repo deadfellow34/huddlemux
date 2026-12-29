@@ -1,33 +1,35 @@
 //! Local budget inspection. Read file contents only on explicit excerpt requests.
-use super::{Act, App, Dialog, El, Ink, Look, Msg, Task, blocking, extra, glyph, press, small};
+use super::{Act, App, Msg, Task, blocking, extra};
 use crate::{app::Tab, lang::pick, view::cut};
 use huddlemux_core::{handoff, model::clean};
-use iced::widget::{column, row};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct State {
-    tab: u64,
-    sequence: u64,
-    rules: Option<String>,
-    parts: Vec<(String, usize)>,
-    removable: usize,
-    files: Vec<(String, bool, Option<usize>)>,
-    bytes: usize,
-    repeated: usize,
-    risks: Vec<usize>,
-    reading: bool,
-    draft: Draft,
-    undo: Vec<Draft>,
-    preview: String,
-    range: String,
-    failed: bool,
-    sources: Vec<(u64, usize)>,
+    pub(super) tab: u64,
+    pub(super) sequence: u64,
+    pub(super) rules: Option<String>,
+    pub(super) parts: Vec<(String, usize)>,
+    pub(super) removable: usize,
+    pub(super) files: Vec<(String, bool, Option<usize>)>,
+    pub(super) bytes: usize,
+    pub(super) repeated: usize,
+    pub(super) risks: Vec<usize>,
+    pub(super) reading: bool,
+    pub(super) draft: Draft,
+    pub(super) undo: Vec<Draft>,
+    pub(super) preview: String,
+    pub(super) range: String,
+    pub(super) failed: bool,
+    pub(super) sources: Vec<(u64, usize)>,
+    /// What is being made shorter: the typed text, or the file with this number.
+    pub(super) shortens: Option<Option<usize>>,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
     Open,
     Range(String),
+    Shorten(Option<usize>),
     Source(u64),
     Edit(u64, Change),
     Excerpt(u64, usize, Option<String>),
@@ -44,10 +46,10 @@ pub enum Change {
 }
 
 #[derive(Default, Clone, PartialEq)]
-struct Draft {
-    text: String,
-    along: crate::along::Along,
-    pictures: Vec<crate::pictures::Shot>,
+pub(super) struct Draft {
+    pub(super) text: String,
+    pub(super) along: crate::along::Along,
+    pub(super) pictures: Vec<crate::pictures::Shot>,
 }
 impl Draft {
     fn capture(tab: &Tab) -> Self {
@@ -138,7 +140,7 @@ fn excerpt(text: &str, range: &str, error: bool) -> Option<String> {
     (!selected.trim().is_empty()).then_some(selected)
 }
 
-const LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const LIMIT: usize = 2 * 1024 * 1024;
 fn read_excerpt(
     path: &std::path::Path,
     selected: Option<&huddlemux_core::picture::Picture>,
@@ -210,10 +212,12 @@ fn duplicates<'a>(
     }
     (repeated, sources)
 }
-fn estimate(n: usize) -> String {
-    format!("≈ {}–{} token", n.div_ceil(4), n.div_ceil(2))
+/// About how many tokens a text of this many bytes is. Nobody can say it to the letter.
+pub(super) fn estimate(bytes: usize) -> String {
+    let tokens = crate::busy_line::tokens(bytes.div_ceil(3) as u64);
+    format!("yaklaşık {tokens} token")
 }
-fn share(n: usize, total: usize) -> f64 {
+pub(super) fn share(n: usize, total: usize) -> f64 {
     if total == 0 {
         return 0.;
     }
@@ -380,7 +384,7 @@ impl State {
     }
 }
 impl App {
-    fn can_reduce(&self, seq: u64) -> bool {
+    pub(super) fn can_reduce(&self, seq: u64) -> bool {
         let s = &self.extra.suite.xray;
         let t = self.current();
         s.sequence == seq
@@ -452,6 +456,11 @@ impl App {
                 }
             }
             Action::Range(value) => self.extra.suite.xray.range = value.chars().take(24).collect(),
+            Action::Shorten(what) => {
+                let s = &mut self.extra.suite.xray;
+                s.failed = false;
+                s.shortens = (s.shortens != Some(what)).then_some(what);
+            }
             Action::Source(doc) => {
                 let tab = self.current().id;
                 if self.extra.suite.xray.tab == tab
@@ -558,206 +567,6 @@ impl App {
             _ => {}
         }
         Task::none()
-    }
-    pub(super) fn xray_card(&self, c: Ink) -> El<'_> {
-        let t = self.current();
-        let s = &self.extra.suite.xray;
-        let mut body = column![small(
-            "Yerel önizleme · Hiçbir içerik gönderilmedi.",
-            c.muted
-        )]
-        .spacing(8);
-        if s.tab != t.id {
-            body = body.push(small("Sohbet değişti. Yenile.", c.gold));
-        } else {
-            body=body.push(small(format!("{} · {} · {}",t.chat.connection.label(),crate::lang::say(t.chat.mode.label()),estimate(s.bytes)),c.fg))
-                .push(small("Metin için 2–4 bayt/token. Dosya içeriği, görseller ve sağlayıcının eklediği bağlam hariç.",c.muted));
-            if s.reading {
-                body = body.push(small("Ekler yükleniyor. Bitince yenile.", c.gold))
-            }
-            let context = t.state.context_snapshot();
-            if let Some((used, capacity)) = context
-                .used
-                .zip(context.capacity)
-                .filter(|(u, d)| u <= d && *d > 0)
-            {
-                let high = used.saturating_add(s.bytes.div_ceil(2) as u64);
-                let color = if high >= capacity { c.gold } else { c.mint };
-                body = body
-                    .push(small(
-                        format!(
-                            "{} · {} / {} + {}",
-                            crate::lang::say("Son bağlam ve taslak tahmini"),
-                            used,
-                            capacity,
-                            estimate(s.bytes)
-                        ),
-                        color,
-                    ))
-                    .push(crate::details::gauge(
-                        100. * high as f64 / capacity as f64,
-                        color,
-                        c.edge,
-                    ));
-                if high >= capacity {
-                    body = body.push(small("Metin tahmini bağlam sınırına ulaşabilir.", c.gold));
-                }
-            }
-            let seq = s.sequence;
-            let enabled = self.can_reduce(seq);
-            let edit = |change| enabled.then(|| Act::Xray(Action::Edit(seq, change)).into());
-            let lines = |index| {
-                row![
-                    super::press_small(
-                        "Satırları kullan",
-                        Look::Outline,
-                        edit(Change::Lines(index, false))
-                    ),
-                    super::press_small("Son hata", Look::Outline, edit(Change::Lines(index, true))),
-                ]
-                .spacing(5)
-            };
-            body = body
-                .push(crate::kit::heading("Gönderilecek metin", c))
-                .push(small(&s.preview, c.fg))
-                .push(small("Değişiklikler taslağa uygulanır. Son hata en fazla 40 satır alır. Dosya seçimi, en çok 2 MiB UTF-8 metni yerel olarak okur ve dosyanın yerine seçili metni koyar.", c.muted))
-                .push(row![
-                    super::field("Satır aralığı (ör. 5-12)", &s.range)
-                        .on_input(|v| Act::Xray(Action::Range(v)).into()),
-                    super::press_small("Geri al", Look::Outline, if s.undo.is_empty() { None } else { edit(Change::Undo) }),
-                ].spacing(6));
-            if !enabled {
-                body = body.push(small("Taslak değişti veya meşgul. Yenile.", c.gold));
-            }
-            if s.failed {
-                body = body.push(small("Kesit alınamadı. Satır aralığını, hata kaydını ve dosyanın değişmediğini denetle.", c.gold));
-            }
-            let total = s.parts.iter().map(|(_, size)| size).sum();
-            if total > 0 {
-                body = body.push(crate::kit::heading("Metin payları", c));
-            }
-            for (i, (label, n)) in s.parts.iter().enumerate() {
-                let percent = share(*n, total);
-                body = body
-                    .push(small(
-                        format!("{} · {} · {percent:.1}%", cut(label, 76), estimate(*n)),
-                        c.fg,
-                    ))
-                    .push(crate::details::gauge(percent, c.mint, c.edge));
-                let typed = !s.draft.text.trim().is_empty();
-                if i < s.removable {
-                    let mut controls = row![super::press_small(
-                        "Çıkar",
-                        Look::Outline,
-                        edit(Change::Remove(i))
-                    )]
-                    .spacing(5);
-                    if typed && i == 0 {
-                        controls = controls.push(lines(None));
-                    }
-                    body = body.push(controls);
-                }
-            }
-            if !s.risks.is_empty() {
-                body = body
-                    .push(small(
-                        "Olası gizli bilgi. Göndermeden önce şu satırları kontrol et.",
-                        c.red,
-                    ))
-                    .push(small(format!("{:?}", s.risks), c.gold))
-            }
-            if s.repeated > 0 {
-                body = body.push(small(
-                    format!(
-                        "{} · {}",
-                        pick("Tekrarlanan satırlar", "Repeated lines"),
-                        estimate(s.repeated)
-                    ),
-                    c.gold,
-                ));
-            }
-            for &(doc, line) in &s.sources {
-                body = body.push(super::press_small(
-                    format!(
-                        "{} · {line}",
-                        crate::lang::say("Tekrarın kaynağına git · satır")
-                    ),
-                    Look::Outline,
-                    Some(Act::Xray(Action::Source(doc)).into()),
-                ));
-            }
-            let all = s.files.iter().filter_map(|f| f.2).sum();
-            if !s.files.is_empty() {
-                body=body.push(crate::kit::heading("Eklerin olası etkisi",c))
-                    .push(small("Çubuklar, boyutu bilinen metin dosyalarının payını gösterir. Tamamı okunursa oluşacak tahmin üstteki toplama dahil değildir.",c.muted));
-            }
-            for (i, (name, again, size)) in s.files.iter().enumerate() {
-                let label = if *again {
-                    pick("Aynı dosya yolu", "Same file path")
-                } else {
-                    pick("Ek", "Attachment")
-                };
-                body = body.push(small(
-                    format!(
-                        "{label} · {} · {}",
-                        cut(name, 72),
-                        size.map(estimate)
-                            .unwrap_or_else(
-                                || crate::lang::say("Token miktarı bilinmiyor").into_owned()
-                            )
-                    ),
-                    if *again { c.gold } else { c.fg },
-                ));
-                let mut controls = row![super::press_small(
-                    "Çıkar",
-                    Look::Outline,
-                    edit(Change::DropFile(i))
-                )]
-                .spacing(5);
-                if size.is_some_and(|n| n <= LIMIT) {
-                    controls = controls.push(lines(Some(i)));
-                }
-                body = body.push(controls);
-                if let Some(n) = size {
-                    body = body.push(crate::details::gauge(share(*n, all), c.mint, c.edge));
-                }
-            }
-            body=body.push(small("Taslakta ve son 32 iletideki metin ve araç çıktılarında en az 32 baytlık aynı satırlar aranır. Geçmiş taraması en fazla 512 KB. Eklerin yalnızca yolları karşılaştırılır.",c.muted));
-            match &s.rules {
-                Some(names) if !names.is_empty() => body = body
-                    .push(small(
-                        "Proje kökünde görülen kurallar · Ajanın bunları okuması garanti edilmez.",
-                        c.muted,
-                    ))
-                    .push(small(names, c.fg)),
-                Some(_) => {
-                    body = body.push(small(
-                        "Proje kökünde bilinen kural dosyası görülmedi.",
-                        c.muted,
-                    ))
-                }
-                None => body = body.push(small("Proje kuralları doğrulanmadı.", c.muted)),
-            }
-        }
-        self.dialog(
-            Dialog {
-                title: super::DialogKind::Xray.title().into(),
-                sign: glyph("eye", c.fg, 18.),
-                body,
-                bar: row![
-                    super::back_to_hub(),
-                    press(
-                        "Yenile",
-                        Look::Outline,
-                        Some(Act::Xray(Action::Open).into())
-                    ),
-                    press("Kapat", Look::Outline, Some(extra::Act::Leave.into()))
-                ],
-                width: 620.,
-                leave: extra::Act::Leave.into(),
-            },
-            c,
-        )
     }
 }
 

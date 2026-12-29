@@ -3,15 +3,13 @@
 //! connected over SSH shows the work of that computer.
 use crate::lang::text;
 use crate::{
-    app::{App, Msg, Tab},
+    app::{App, Msg},
     extra, fit,
-    kit::lamp,
     navigation::tool,
     shortcuts::Do,
     theme::{Ink, weight},
     view::{El, small},
 };
-use huddlemux_core::time;
 use iced::{
     Alignment::Center,
     Color,
@@ -38,35 +36,20 @@ pub struct Mini {
     place: Option<Point>,
     height: f32,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Act {
     /// Small, or large again.
     Turn,
     /// The window as it is now: whether it fills the screen, and where it stands.
     Seen(bool, Option<Point>),
     /// Large again, with this chat.
-    Open(u64),
+    Open(Box<Msg>),
 }
 impl From<Act> for Msg {
     fn from(act: Act) -> Self {
         extra::Act::Mini(act).into()
     }
 }
-fn state(t: &Tab, c: Ink) -> Option<(String, Color)> {
-    Some(match () {
-        _ if t.waiting() => ("Senden yanıt bekliyor".into(), c.gold),
-        _ if t.busy => {
-            let secs = t.start.map_or(0, |start| start.elapsed().as_secs());
-            let took = (secs > 0).then(|| format!(" · {}", time::duration(secs as i64)));
-            (format!("Çalışıyor{}", took.unwrap_or_default()), c.mint)
-        }
-        _ if t.runs_there() => ("Terminalde çalışıyor".into(), c.mint),
-        _ if t.unread => ("Hata oldu".into(), c.red),
-        _ if t.fresh => ("Yanıt hazır".into(), c.success),
-        _ => return None,
-    })
-}
-
 impl App {
     pub(crate) fn is_mini(&self) -> bool {
         self.extra.mini.is_some()
@@ -80,12 +63,8 @@ impl App {
         };
         page && self.is_mini()
     }
-    fn mini_rows(&self) -> impl Iterator<Item = &Tab> {
-        let c = self.ink();
-        self.tabs.iter().filter(move |t| state(t, c).is_some())
-    }
     fn mini_height(&self) -> f32 {
-        let rows = self.mini_rows().count().min(ROWS);
+        let rows = self.in_window().len().min(ROWS);
         HEAD + FOOT + if rows == 0 { NONE } else { rows as f32 * ROW }
     }
     pub(crate) fn mini_act(&mut self, act: Act) -> Task<Msg> {
@@ -128,9 +107,9 @@ impl App {
                         .chain(window::set_level(id, window::Level::AlwaysOnTop))
                 })
             }
-            Act::Open(tab) => {
+            Act::Open(chat) => {
                 let large = self.mini_ends();
-                Task::batch([large, self.update(Msg::Focus(tab))])
+                Task::batch([large, self.update(*chat)])
             }
         }
     }
@@ -182,27 +161,20 @@ impl App {
             self.dragged(title),
             tool("expand", "Pencereyi büyüt", Msg::Do(Do::Mini), c)
         ];
-        let rows = self.mini_rows().filter_map(|t| {
-            let (words, tone) = state(t, c)?;
-            let name = match t.title.trim() {
-                "" => "Yeni sohbet",
-                name => name,
-            };
+        let rows = self.in_window().into_iter().map(|said| {
+            let state = said.row.standing(true, c).view();
+            let project = fit::raw(said.row.project).size(12.).color(c.muted);
             let words = column![
-                fit::own(name.to_owned()).size(13.5).color(c.fg).width(Fill),
-                small(words, c.muted)
+                fit::own(said.row.title).size(13.5).color(c.fg).width(Fill),
+                row![state, project.width(Fill)].spacing(8).align_y(Center)
             ];
-            let face = row![lamp(tone), words.spacing(2)]
-                .spacing(10)
-                .align_y(Center)
-                .height(Fill);
-            let face = button(face)
+            let face = button(container(words.spacing(3)).center_y(Fill))
                 .width(Fill)
                 .height(ROW)
                 .padding([4, 8])
                 .style(|theme, status| crate::theme::control(theme, status, false))
-                .on_press(Act::Open(t.id).into());
-            Some(El::from(face))
+                .on_press(Act::Open(Box::new(said.open)).into());
+            El::from(face)
         });
         let rows: Vec<_> = rows.collect();
         let body: El<'_> = match rows.is_empty() {
@@ -251,7 +223,7 @@ mod tests {
             let _ = a.update(Msg::Size(Size::new(WIDTH, low)));
             let _ = a.update(Msg::Do(Do::Settings));
             assert!(a.width == width && !a.sheet());
-            let _ = a.update(Act::Open(open).into());
+            let _ = a.update(Act::Open(Box::new(Msg::Focus(open))).into());
             assert!(!a.is_mini() && a.current().id == open)
         }
     }

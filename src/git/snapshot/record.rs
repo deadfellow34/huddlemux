@@ -58,6 +58,33 @@ pub(super) struct Record {
     kept: Vec<u8>,
 }
 
+impl Record {
+    /// One that nobody took: it stands for only some files of the folder. `ids` are its own and
+    /// that of its store. Nothing is hidden in it, and no snapshot goes on from it.
+    pub fn alone(
+        ids: (u64, u64),
+        (site, at): (Site, Moment),
+        (place, index): (Arc<Place>, Arc<File>),
+        (modes, opaque): (Modes, Entries),
+    ) -> Self {
+        Self {
+            id: ids.0,
+            store: ids.1,
+            at,
+            place,
+            index,
+            hidden: Arc::default(),
+            gone: Arc::default(),
+            modes: Arc::new(modes),
+            opaque: Arc::new(opaque),
+            ignores_case: site.ignores_case(),
+            stamp: None,
+            kept: Vec::new(),
+            site,
+        }
+    }
+}
+
 pub(super) struct Job<'a> {
     pub inner: &'a Inner,
     pub dir: &'a Path,

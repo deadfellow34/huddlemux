@@ -220,6 +220,13 @@ pub(crate) fn moment(at: Option<i64>) -> Instant {
 }
 
 impl Tab {
+    /// Its log is read on from here.
+    pub(crate) fn follows(&mut self, source: Source) {
+        let mut log = Log::from(source);
+        // Then it is the assistant of this window that has gone on.
+        log.runs &= !self.worker.as_ref().is_some_and(|w| w.attends());
+        self.log = Some(log)
+    }
     /// Its log says that somebody works on it outside of Ortak.
     pub(crate) fn runs_there(&self) -> bool {
         let runs = |log: &Log| log.runs && !log.insists;
@@ -271,7 +278,7 @@ impl Tab {
         self.held_hears(news.state)
     }
     fn asked_there(&mut self, entry: &Entry, last: Option<i64>) {
-        let Some(mut asked) = past::message(entry.clone()) else {
+        let Some((quotes, mut asked)) = past::asked(&self.docs, entry.clone()) else {
             return;
         };
         // Codex says that a turn has begun before it says with what.
@@ -294,6 +301,9 @@ impl Tab {
         }
         self.turn += 1;
         asked.input = Some(self.turn);
+        for quote in quotes {
+            self.add_doc(quote)
+        }
         self.add_doc(asked)
     }
     /// Shows a turn that runs. Its question stands there already, if it has one.
@@ -420,11 +430,9 @@ impl App {
             Event::Settled(id, turn, source) => {
                 let idle = |t: &&mut Tab| t.id == id && t.turn == turn && !t.busy;
                 if let Some(t) = self.tabs.iter_mut().find(idle) {
-                    t.log = source.map(Log::from);
-                    // Then it is the assistant of this window that has gone on.
-                    let own = t.worker.as_ref().is_some_and(|w| w.attends());
-                    if let Some(log) = t.log.as_mut().filter(|_| own) {
-                        log.runs = false
+                    t.log = None;
+                    if let Some(source) = source {
+                        t.follows(source)
                     }
                 }
             }
@@ -448,7 +456,10 @@ impl App {
         };
         let (store, chat, turn) = (self.store.clone(), t.chat.clone(), t.turn);
         let look = move || {
-            let path = chat.source.clone().or_else(|| data::log(&store, &chat))?;
+            // One of the archive of old chats went back to its place for this turn.
+            let known = chat.source.as_deref();
+            let known = known.and_then(|path| huddlemux_core::storage::ready(path).ok());
+            let path = known.or_else(|| data::log(&store, &chat))?;
             Follow::behind(&path, &chat).ok().map(Source::new)
         };
         // Waiting on a thread would hold up the end of the program.

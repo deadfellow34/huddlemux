@@ -3,7 +3,7 @@
 use crate::lang::text;
 use crate::{
     app::{App, Menu, Msg, Page},
-    branch, clock,
+    branch, broken, clock,
     details::Act,
     kit::{Look, press},
     navigation::tool,
@@ -55,6 +55,7 @@ impl App {
         if a.refusal.is_some() {
             return Some("Mesajın gönderilmedi.".into());
         }
+        let begun = self.current().may_go_on(a.id);
         let words = match f.kind {
             Kind::Model if self.same_model(a) => {
                 "Başka bir model seç. Mesajın yalnızca yeniden denediğinde gönderilir."
@@ -87,12 +88,14 @@ impl App {
             Kind::Timeout => {
                 "Asistanın çalıştığı bilgisayarda bağlantıyı ve oturumu denetle. Tekrar göndermeden önce sohbet geçmişini kontrol et."
             }
-            Kind::Silent => {
-                "Yapılanlar yerinde duruyor. Uzun bir komut çalışıyorduysa bittiğini denetle, sonra “devam et” yazabilirsin."
+            Kind::Silent if begun => {
+                "Yapılanlar yerinde duruyor. Uzun bir komut çalışıyorduysa önce bittiğini denetle."
             }
-            Kind::Closed => {
-                "Yapılanlar yerinde duruyor. Yeni mesajın programı yeniden başlatır. Sürerse Bağlantılar’da girişi ve sürümü denetle."
+            Kind::Silent => "Biraz bekleyip yeniden dene.",
+            Kind::Closed if begun => {
+                "Yapılanlar yerinde duruyor. Devam edince program yeniden başlar."
             }
+            Kind::Closed => "Yeniden deneyince program baştan başlar.",
             Kind::Garbled => {
                 "Asistanın programı ya da Huddlemux eski kalmış olabilir, ikisini de güncelle."
             }
@@ -132,29 +135,29 @@ impl App {
         }
         match kind {
             Kind::Model if self.same_model(a) => step("Model değiştir", Msg::Menu(Menu::Model)),
-            Kind::Interrupted | Kind::Closed | Kind::Garbled
-                if self.current().ssh.as_ref().is_some_and(|s| s.lost) =>
-            {
-                None
-            }
-            Kind::Login | Kind::Interrupted | Kind::Missing | Kind::Closed | Kind::Garbled => {
-                step("Bağlantıları aç", Msg::Page(Page::Connections))
-            }
-            Kind::Quota => match self.stand_in_choice() {
-                Some((to, unknown)) => {
-                    let name = if unknown {
-                        format!("{} ile sürdür · kota bilinmiyor", short_name(to))
-                    } else {
-                        format!("{} ile sürdür", short_name(to))
-                    };
-                    Some((name.into(), Msg::Relieve(to, a.input)))
+            Kind::Login | Kind::Missing => step("Bağlantıları aç", Msg::Page(Page::Connections)),
+            Kind::Quota => match (self.account_offer(), self.other_assistant(a)) {
+                (Some((to, whose)), _) => {
+                    let go = crate::accounts::Act::GoOn(self.current().id, to);
+                    Some((format!("{whose} hesabıyla devam et").into(), go.into()))
                 }
-                None => step("Kullanımı aç", Msg::Page(Page::Usage)),
+                (None, Some(other)) => Some(other),
+                (None, None) => step("Kullanımı aç", Msg::Page(Page::Usage)),
             },
             Kind::Length if self.may_compact() => step("Sohbeti özetle", Act::Compact.into()),
             Kind::Refused if asked => step("Düzenle", Msg::EditAgain(a.input)),
             _ => None,
         }
+    }
+    /// Another assistant that could go on when the quota is used up.
+    fn other_assistant(&self, a: &Attempt) -> Option<(Cow<'static, str>, Msg)> {
+        let (to, unknown) = self.stand_in_choice()?;
+        let name = if unknown {
+            format!("{} ile sürdür · kota bilinmiyor", short_name(to))
+        } else {
+            format!("{} ile sürdür", short_name(to))
+        };
+        Some((name.into(), Msg::Relieve(to, a.input)))
     }
     pub fn failure_row<'a>(&'a self, a: &'a Attempt, c: Ink, index: usize) -> El<'a> {
         let Some(f) = &a.failure else {
@@ -172,6 +175,12 @@ impl App {
         let writable = t.ssh.is_none() || self.ssh_writable();
         let again = t.retries(a.id) && !futile && writable;
         let again = again.then(|| Msg::Retry(t.id, a.id));
+        let onward = writable && still && t.may_go_on(a.id);
+        let onward = onward.then(|| broken::Act::GoOn(t.id, a.id).into());
+        let anew = match onward {
+            Some(_) => broken::ANEW,
+            None => "Yeniden dene",
+        };
         if f.kind == Kind::Cancelled {
             // The log records the interruption, but not necessarily who requested it.
             let edit = a.observed
@@ -187,8 +196,9 @@ impl App {
                     Some(Msg::EditAgain(a.input)),
                 ))
             } else {
-                again.map(|msg| press("Yeniden dene", Look::Outline, Some(msg)))
+                again.map(|msg| press(anew, Look::Outline, Some(msg)))
             };
+            let onward = onward.map(|msg| press(broken::TITLE, Look::Outline, Some(msg)));
             let label = if !t.docs[index].answered() {
                 "Yanıt gelmeden durduruldu."
             } else {
@@ -198,7 +208,7 @@ impl App {
             let stopped = row![glyph("stop", c.muted, 16.), words]
                 .spacing(7)
                 .align_y(Center);
-            let line = row![stopped, again, more, space().width(Fill), end].spacing(8);
+            let line = row![stopped, onward, again, more, space().width(Fill), end].spacing(8);
             return column![line.align_y(Center), self.trace(a, f, c)]
                 .spacing(8)
                 .into();
@@ -217,18 +227,25 @@ impl App {
         let scene = scene.map(|words| text(words).size(12.5).line_height(1.45).color(c.muted));
         let mut words = column![title, advice, scene].spacing(3).width(Fill);
         if still && f.kind == Kind::Quota {
-            for detail in self.alternative_details() {
-                words = words.push(small(detail, c.muted));
+            let accounts = self.account_lines().into_iter();
+            for line in accounts.chain(self.alternative_line()) {
+                words = words.push(small(line, c.muted));
             }
         }
         let remedy = self.remedy(a, f.kind).filter(|_| still);
-        let look = if remedy.is_some() {
-            Look::Outline
-        } else {
-            Look::Primary
+        let main = |taken: bool| match taken {
+            true => Look::Outline,
+            false => Look::Primary,
         };
+        let look = main(remedy.is_some() || onward.is_some());
+        let onward = onward.map(|msg| press(broken::TITLE, main(remedy.is_some()), Some(msg)));
+        // An own account comes first, and the other assistant stands beside it.
+        let other = (still && f.kind == Kind::Quota && self.account_offer().is_some())
+            .then(|| self.other_assistant(a))
+            .flatten();
+        let other = other.map(|(name, msg)| press(name, Look::Outline, Some(msg)));
         let remedy = remedy.map(|(name, msg)| press(name, Look::Primary, Some(msg)));
-        let again = again.map(|msg| press("Yeniden dene", look, Some(msg)));
+        let again = again.map(|msg| press(anew, look, Some(msg)));
         let wait = (still && f.kind == Kind::Quota && self.no_wait().is_none()).then(|| {
             let msg = renewed::Act::Wait(t.id).into();
             press(renewed::TITLE, Look::Outline, Some(msg))
@@ -237,14 +254,23 @@ impl App {
         let trace = self.trace(a, f, c).map(|t| container(t).padding(indented));
         let head = row![sign, words].spacing(10);
         // Without a step to take, one line is enough.
-        let plain = remedy.is_none() && again.is_none();
+        let plain = remedy.is_none() && onward.is_none() && again.is_none();
         let card = if plain {
             let end = row![end, more].spacing(6).align_y(Center);
             // The dots are taller than the line they stand in.
             let end = container(end).height(LINE).align_y(Center);
             column![head.push(end), trace]
         } else {
-            let acts = row![remedy, wait, again, more, space().width(Fill), end];
+            let acts = row![
+                remedy,
+                other,
+                onward,
+                wait,
+                again,
+                more,
+                space().width(Fill),
+                end
+            ];
             let acts = acts.spacing(6).align_y(Center);
             column![head, container(acts).padding(indented), trace]
         };

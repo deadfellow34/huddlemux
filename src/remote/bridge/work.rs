@@ -52,6 +52,9 @@ pub(super) struct Workspace {
     pending: HashMap<String, Pending>,
 }
 impl Workspace {
+    pub fn uses(&self, provider: crate::model::Provider) -> bool {
+        self.work.uses(provider)
+    }
     pub fn revoke(&mut self) {
         self.pending.clear()
     }
@@ -89,7 +92,8 @@ impl Workspace {
             "" => root.dir.clone(),
             name => nested::place(&root.dir, name).ok_or(NONE)?,
         };
-        let mut chat = Chat::at(connection, dir.clone(), None)?;
+        let chat = Chat::at(connection, dir.clone(), None)?;
+        let mut chat = super::accounts::beside(chat, source);
         chat.last_diff = source.and_then(|s| s.last_diff.clone());
         let scope = (
             v["key"].number().unwrap_or_default(),
@@ -195,7 +199,7 @@ impl Workspace {
                 self.work.view(&dir, &mut result, past);
             }
             if let Some(chat) = own {
-                self.work.mine(chat, &mut result)
+                self.work.mine(chat, &dir, &mut result)
             }
         } else if let ResultView::Git(git) = &mut result {
             git.view = None
@@ -529,7 +533,11 @@ mod tests {
         let new = Chat::at(connection("codex").unwrap(), root.dir.clone(), None).unwrap();
         let mine = Workspace::default().request(&v, &root, Some(&new), Some(&new));
         let mine = read(&mine.unwrap()).0.unwrap().mine;
-        assert_eq!(mine, Some(Default::default()), "it has done nothing yet");
+        assert_eq!(
+            mine,
+            Some(Ok(Default::default())),
+            "it has done nothing yet"
+        );
 
         let told = ask(r#""action":"file","path":"a.txt","state":true"#).unwrap();
         let (view, patch) = read(&told);

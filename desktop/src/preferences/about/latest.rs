@@ -1,4 +1,4 @@
-//! Check for a published stable release. Never download or execute an asset.
+//! Check for a published stable release. Nothing is downloaded here, see `renew.rs`.
 use crate::platform;
 use huddlemux_core::json;
 use std::fmt;

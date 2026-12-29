@@ -9,6 +9,7 @@
 //! What a hostile computer can do with this: nothing it could not do before. It gets a
 //! program that everybody can download, and it answers with words that are only compared,
 //! or shown after `clean` and cut. Its output, and the time it may be silent, are limited.
+mod click;
 mod page;
 #[cfg(test)]
 pub(super) mod tests;

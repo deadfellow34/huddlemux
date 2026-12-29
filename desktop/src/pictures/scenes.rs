@@ -127,6 +127,14 @@ fn turn(app: &mut App, text: &str, pictures: Vec<Shot>, answer: &str) {
 fn act(app: &mut App, act: Act) -> Task<Msg> {
     app.update(act.into())
 }
+/// A picture that waits in the message box, for the drawing editor.
+pub(crate) fn boxed(app: &mut App) -> Task<Msg> {
+    chat(app);
+    let (shots, look) = shots(vec![list()]);
+    app.tab().pictures = shots;
+    app.tab().draft = Content::with_text("Geciken kargolar neden sarı?");
+    Task::batch([look, app.update(Msg::Latest)])
+}
 /// HUDDLEMUX_CASE=pictures: pictures that are dropped on the window reach the stand-in
 /// Codex, and one that is gone keeps its message here. scripts/turn_smoke.py looks at
 /// what was sent.

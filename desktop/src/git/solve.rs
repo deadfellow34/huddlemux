@@ -1,7 +1,12 @@
 //! A file with a conflict: somebody chooses between its two versions and then
 //! says that it is solved. And the merge that stopped because of it goes on,
 //! or is given up.
-use super::{BUSY, Call, Repo, Side, run::Errand, view::stripe};
+use super::{
+    BUSY, Call, Repo, Side,
+    run::{Errand, What},
+    there::is_far,
+    view::stripe,
+};
 use crate::lang::text;
 use crate::{
     app::{App, Msg, blocking},
@@ -26,6 +31,7 @@ use iced::{
     Task,
     widget::{Column, column, container, row},
 };
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const WIDTH: f32 = 520.;
@@ -310,8 +316,18 @@ impl Repo {
 impl App {
     pub(super) fn solve(&mut self, dir: PathBuf, act: Act) -> Task<Msg> {
         let asks = matches!(act, Act::Quit | Act::Answer(false));
-        if !asks && self.at_work(&dir) {
+        if !asks && self.busy_at(&dir) {
             return self.toast(Toast::error(BUSY));
+        }
+        if is_far(&dir) {
+            // Its files are not here, so nobody can choose between their versions.
+            return match act {
+                Act::Finish => {
+                    self.sets_off_there(dir, What::Finish, json!({"what":"finish"}), false)
+                }
+                Act::Quit => self.far_plan(dir, What::Quit, json!({"what":"quit"})),
+                _ => Task::none(),
+            };
         }
         let repo = self.repos.entry(dir.clone()).or_default();
         if repo.run.is_some() || repo.solve.busy {
@@ -425,10 +441,16 @@ impl App {
             .style(move |_| surface(tone.scale_alpha(0.07), Color::TRANSPARENT, 0.));
         Some(line.into())
     }
-    /// Whether the merge is given up.
-    pub(super) fn quit_card<'a>(&'a self, quit: &'a GiveUp, c: Ink) -> El<'a> {
+    /// Whether the merge is given up. These files had a conflict.
+    pub(super) fn quit_card<'a>(
+        &'a self,
+        operation: Operation,
+        files: Vec<String>,
+        answer: fn(bool) -> Msg,
+        c: Ink,
+    ) -> El<'a> {
         const BACK: &str = "Dosyalar işlemden önceki haline döner. Çakışmaları çözerken yaptığın değişiklikler de gider.";
-        let (title, words) = match quit.operation {
+        let (title, words) = match operation {
             Operation::Merge => ("Birleştirme iptal edilsin mi?", BACK),
             Operation::Rebase => ("Rebase iptal edilsin mi?", BACK),
             Operation::CherryPick => ("Cherry-pick iptal edilsin mi?", BACK),
@@ -445,11 +467,11 @@ impl App {
             .color(c.fg)
             .width(Fill);
         let mut list = Column::new().spacing(7);
-        for name in quit.files().take(NAMES) {
-            let name = container(diff::name(&clean(name), c)).width(Fill);
+        for name in files.iter().take(NAMES) {
+            let name = container(diff::name(name, c)).width(Fill);
             list = list.push(row![glyph("file", c.muted, 14.), name].spacing(9))
         }
-        let all = quit.files().count();
+        let all = files.len();
         if all > NAMES {
             list = list.push(small(format!("{} dosya daha", all - NAMES), c.muted))
         }
@@ -459,18 +481,14 @@ impl App {
                 .width(Fill)
                 .style(move |_| surface(c.sunken, c.edge, 8.))
         });
-        let leave = Msg::from(Act::Answer(false));
+        let leave = answer(false);
         let dialog = Dialog {
             sign: glyph("warn", c.gold, 18.),
             title: title.into(),
             body: column![words, list],
             bar: row![
                 press("Vazgeç", Look::Outline, Some(leave.clone())),
-                press(
-                    deeds(quit.operation).1,
-                    Look::Danger,
-                    Some(Act::Answer(true).into())
-                )
+                press(deeds(operation).1, Look::Danger, Some(answer(true)))
             ],
             width: WIDTH,
             leave,

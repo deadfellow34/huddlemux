@@ -160,6 +160,8 @@ fn what_was_open_comes_back_in_its_order() {
     t.chat.model = Some("claude-opus-5-6".into());
     t.chat.effort = Some("high".into());
     t.agent_limit = std::num::NonZeroU8::new(11);
+    let size = huddlemux_core::context_size::Size::Tokens(600_000);
+    t.size = crate::size::State::of(Some(size));
     write_in(&mut a, "hiç gönderilmedi\n");
     // Nobody touched this one.
     open(&mut a, Connection::Codex, "");
@@ -176,6 +178,7 @@ fn what_was_open_comes_back_in_its_order() {
     assert_eq!(new.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(new.effort.as_deref(), Some("high"));
     assert_eq!(a.tabs[1].agent_limit, std::num::NonZeroU8::new(11));
+    assert_eq!(a.tabs[1].size.picked(), Some(size));
     assert_eq!(new.cwd, std::env::temp_dir());
     assert!(new.id.is_none());
 }

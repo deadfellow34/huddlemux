@@ -10,6 +10,7 @@ use crate::{
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Model seç"),
     ("/effort", "Akıl yürütme seviyesini seç"),
+    ("/context", "Bağlam boyutu · 800k · en büyük · otomatik"),
     ("/thinking", "Düşünme ve işlem ayrıntısını seç"),
     ("/options", "Özet görünümünü ayarla"),
     ("/activity", "Son yanıtın işlem özeti"),
@@ -31,6 +32,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/remember",
         "NOT · Bütün asistanlar her yeni sohbette bilsin",
     ),
+    ("/chrome", "Claude’un tarayıcını kullanmasını aç veya kapat"),
     ("/hud", "Kullanım çubuklarını aç veya kapat"),
     ("/load", "ACP geçmişini yükle"),
     ("/mode", "ACP çalışma modu"),
@@ -82,6 +84,7 @@ pub enum Kind {
     Effort,
     Connections,
     Thinking,
+    Size,
 }
 pub struct Entry {
     pub name: String,
@@ -180,6 +183,13 @@ impl Menu {
                 }
                 Kind::Models
             }
+            // The name alone shows how full the chat is.
+            "/context" if line.contains(' ') => {
+                for (name, detail, value, active) in crate::context_view::choices(chat, cat) {
+                    add(&name, detail, value, active)
+                }
+                Kind::Size
+            }
             "/thinking" | "/options" => {
                 for (level, desc) in [
                     ("low", "Özet kapalı · Yalnızca durum ve süre"),
@@ -268,6 +278,7 @@ impl Menu {
             Kind::Effort => "Effort",
             Kind::Thinking => "İşlem ayrıntısı",
             Kind::Connections => "Asistan",
+            Kind::Size => "Bağlam boyutu",
         };
         let label = self
             .entries

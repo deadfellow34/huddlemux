@@ -60,7 +60,7 @@ impl Prefs {
             _ => Self::default(),
         }
     }
-    fn map(&self) -> Map<String, Value> {
+    pub(crate) fn map(&self) -> Map<String, Value> {
         serde_json::from_str(&self.encode()).unwrap_or_default()
     }
     /// What this window knows to stand in the file.
@@ -81,6 +81,15 @@ impl Prefs {
         let said = self.said();
         if said.before != said.now {
             SAID.add(said)
+        }
+    }
+    /// What a new chat starts with was chosen on another computer (alike.rs).
+    pub(crate) fn begin_with(&mut self, usual: &Value) {
+        let mut all = self.map();
+        all.insert("usual".into(), usual.clone());
+        self.usual = Self::parse(Value::Object(all).to_string().as_bytes()).usual;
+        if let Some(seen) = &mut self.seen {
+            seen.insert("usual".into(), usual.clone());
         }
     }
     /// Takes over what another window has changed.
@@ -112,7 +121,7 @@ impl News {
         save()?;
         Self::read_in(&system::own()?, asked)
     }
-    fn read_in(home: &Path, asked: Map<String, Value>) -> Result<Self, String> {
+    pub(crate) fn read_in(home: &Path, asked: Map<String, Value>) -> Result<Self, String> {
         let text = shared::text(&home.join(NAME)).map_err(|e| e.to_string())?;
         let file = text.and_then(|text| serde_json::from_slice(&text).ok());
         let file = file.unwrap_or_default();

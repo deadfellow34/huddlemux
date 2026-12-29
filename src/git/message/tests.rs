@@ -140,6 +140,7 @@ fn what_no_commit_can_take_gets_no_message() {
         paths: names(&["a.txt"]),
         parts: vec![],
         provider: Provider::Acp(crate::connection::Profile::Copilot),
+        account: Default::default(),
         model: None,
     };
     let error = suggest(&acp, &Arc::default()).unwrap_err();
@@ -339,3 +340,22 @@ fn a_stamp_follows_the_files_and_not_the_index() {
 
 #[cfg(unix)]
 mod play;
+
+#[test]
+fn a_beginning_that_is_no_commit_is_refused() {
+    let r = Repo::new();
+    r.git(&["checkout", "-qb", "iş"]);
+    r.write("a.txt", "yeni\n");
+    r.commit("feat: yeni");
+    let cancel = Arc::default();
+    let look = |base: &str| {
+        super::branch::collect(&r.dir, base, &Patience::new(&cancel, TIME)).map(|_| ())
+    };
+    let aside = r.beside("yazıldı");
+    let base = format!("--output={}", aside.display());
+    for base in [&*base, "HEAD~1", "main", ""] {
+        assert!(look(base).is_err(), "{base}");
+    }
+    assert!(!r.beside("yazıldı..HEAD").exists());
+    look(&r.git(&["rev-parse", "HEAD~1"])).unwrap();
+}

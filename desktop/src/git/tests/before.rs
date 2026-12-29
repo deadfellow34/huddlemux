@@ -41,56 +41,22 @@ fn the_same_on_another_computer() {
     p.write("yeni.txt", "taze\n");
     let mut a = super::far::far(&p);
     a.prefs.checks = true;
-    assert!(sees(&a, "Commit et…"));
-    go(&mut a, Act::There);
     // Without a message nothing happens.
-    go(&mut a, Act::Commit);
-    assert!(asks(&a));
-    let words = std::sync::Arc::new("uzak iş".to_owned());
-    let paste = iced::widget::text_editor::Edit::Paste(words);
-    go(
-        &mut a,
-        Act::Text(iced::widget::text_editor::Action::Edit(paste)),
-    );
+    go(&mut a, Call::Save);
+    assert!(!asks(&a));
+    super::there::say(&mut a, "uzak iş");
     BRINGS.set(Some("- yeni.txt:1 yanlış"));
-    go(&mut a, Act::Go);
+    go(&mut a, Call::Save);
     assert!(sees(&a, "yeni.txt:1 yanlış"));
     let asked = crate::errand::ASKED.with_borrow_mut(|all| all.pop().unwrap());
     assert!(asked.1.contains("+taze") && asked.1.contains("+uzakta"));
     go(&mut a, Act::Hand);
-    assert!(a.current().draft.text().contains("yeni.txt:1 yanlış"));
+    assert!(!asks(&a) && a.current().draft.text().contains("yeni.txt:1 yanlış"));
     // The message is still there, and what was changed since goes along.
     p.write("düzeltme.txt", "yeni\n");
     open(&mut a);
-    go(&mut a, Act::There);
     BRINGS.set(Some("TEMİZ."));
-    go(&mut a, Act::Go);
+    go(&mut a, Call::Save);
     assert_eq!(p.git(&["log", "-1", "--format=%s"]), "uzak iş");
     assert!(p.git(&["status", "--porcelain"]).is_empty());
-}
-
-#[test]
-fn ssh_commit_keeps_the_unchecked_files() {
-    let p = Project::new();
-    for name in ["one", "two", "three", "four", "five"] {
-        p.write(name, name);
-    }
-    let mut a = super::far::far(&p);
-    a.prefs.checks = false;
-    go(&mut a, Act::There);
-    for name in ["three", "four", "five"] {
-        go(&mut a, Act::Toggle(name.into()));
-    }
-    go(&mut a, Act::Preview);
-    let paste = iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("two files".into()));
-    go(
-        &mut a,
-        Act::Text(iced::widget::text_editor::Action::Edit(paste)),
-    );
-    go(&mut a, Act::Go);
-    assert_eq!(
-        p.git(&["show", "--format=", "--name-only", "HEAD"]),
-        "one\ntwo"
-    );
-    assert_eq!(p.git(&["status", "--porcelain"]).lines().count(), 3);
 }

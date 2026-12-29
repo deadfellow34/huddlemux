@@ -257,7 +257,7 @@ impl App {
         let free = !t.loading && t.transfer.is_none() && t.approval.is_none();
         free && t.proposed() == Some(i) && t.making.is_none()
     }
-    fn carry_out(&mut self, i: usize, plan: &str) -> Task<Msg> {
+    pub(crate) fn carry_out(&mut self, i: usize, plan: &str) -> Task<Msg> {
         let old = self.current();
         let far = old.ssh.as_ref().map(|s| s.space.clone());
         let (dir, model) = (old.chat.cwd.clone(), old.chat.model.clone());
@@ -269,6 +269,7 @@ impl App {
             }
         };
         chat.effort.clone_from(&old.chat.effort);
+        chat.account = old.chat.account;
         // More than edits is allowed for one chat only, by its own question.
         let mode = Mode::parse(old.rights.mode.name()).unwrap_or_default();
         let name = title(plan);
@@ -282,6 +283,7 @@ impl App {
                 let shown = self.update(Msg::Focus(id));
                 let t = self.tab();
                 (t.chat.model, t.chat.effort) = (chat.model, chat.effort);
+                t.chat.account = chat.account;
                 t.title.clone_from(&name);
                 shown
             }
@@ -291,8 +293,12 @@ impl App {
         t.named = true;
         t.rights.mode = mode;
         let text = format!("{PLAN}{name}\n\n{plan}");
-        let sent = self.dispatch(Command::Send(text.into()), None);
-        Task::batch([shown, sent])
+        let (sent, task) = self.say(text.clone());
+        if !sent {
+            // It waits in the box of the new chat, for its buttons are gone here.
+            self.tab().keep_said(&text)
+        }
+        Task::batch([shown, task])
     }
 }
 fn save(plan: String, dir: PathBuf) -> Task<Msg> {

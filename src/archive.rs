@@ -21,6 +21,7 @@ pub mod named;
 pub mod story;
 pub mod week;
 mod whole;
+pub mod working;
 
 const WINDOW: u64 = 1024 * 1024;
 const RECORD_LIMIT: u64 = 16 * WINDOW;
@@ -69,7 +70,10 @@ impl Archive {
         })
     }
     fn of(path: &Path, provider: Provider, api: bool) -> io::Result<Self> {
-        let file = File::open(path)?;
+        // One of the archive of old chats is opened for it.
+        Self::over(File::open(crate::storage::ready(path)?)?, provider, api)
+    }
+    fn over(file: File, provider: Provider, api: bool) -> io::Result<Self> {
         let end = file.metadata()?.len();
         Ok(Self {
             file,
@@ -253,7 +257,22 @@ impl Archive {
         wanted: &dyn Fn() -> bool,
         each: &mut dyn FnMut(Message) -> bool,
     ) -> io::Result<()> {
-        let mut a = Self::new(path, chat, "")?;
+        let (api, provider) = (chat.connection.api(), chat.connection.provider());
+        if let Some((lines, all)) = crate::storage::lines(path, last, wanted)? {
+            let mut fits =
+                |line: &[u8]| !said(line, api, provider).into_iter().rev().all(&mut *each);
+            if !lines.iter().rev().any(|line| fits(line)) && !all {
+                // Many lines looked right and none was. Now every one is tried, from the
+                // first to the last, and the last that was right is told again.
+                if let Some(line) = crate::storage::line(path, last, wanted, &mut fits)? {
+                    fits(&line);
+                }
+            }
+            return Ok(());
+        }
+        // Whoever looks through all chats has not opened this one.
+        let mut a = Self::over(File::open(crate::storage::found(path)?)?, provider, api)?;
+        a.whole = whole::Whole::beside(path, provider);
         let mut end = a.ends[0];
         while end > 0 && wanted() {
             let (start, bytes) = a.told(end)?;
@@ -263,7 +282,11 @@ impl Archive {
                 let from = rest[..at].iter().rposition(new).map_or(0, |i| i + 1);
                 let to = rest[at..].iter().position(new);
                 let line = &rest[from..to.map_or(rest.len(), |i| at + i)];
-                if !a.said(line).into_iter().rev().all(&mut *each) {
+                if !said(line, a.api, a.provider)
+                    .into_iter()
+                    .rev()
+                    .all(&mut *each)
+                {
                     return Ok(());
                 }
                 rest = &rest[..from.saturating_sub(1)]
@@ -272,24 +295,24 @@ impl Archive {
         }
         Ok(())
     }
-    /// The messages in one line.
-    fn said(&self, line: &[u8]) -> Vec<Message> {
-        let mut found = Vec::new();
-        if let Some(v) = json::parse(line) {
-            chat::message(&v, self.api, self.provider, |user, text, at| {
-                let text = safe(text).trim_matches('\n').to_owned();
-                if !text.trim().is_empty() {
-                    found.push(Message {
-                        user,
-                        text,
-                        at,
-                        ..Default::default()
-                    })
-                }
-            })
-        }
-        found
+}
+/// The messages in one line.
+fn said(line: &[u8], api: bool, provider: Provider) -> Vec<Message> {
+    let mut found = Vec::new();
+    if let Some(v) = json::parse(line) {
+        chat::message(&v, api, provider, |user, text, at| {
+            let text = safe(text).trim_matches('\n').to_owned();
+            if !text.trim().is_empty() {
+                found.push(Message {
+                    user,
+                    text,
+                    at,
+                    ..Default::default()
+                })
+            }
+        })
     }
+    found
 }
 /// The pictures in a record of the user.
 enum Pictured {

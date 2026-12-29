@@ -5,15 +5,18 @@ pub mod folders;
 mod host;
 pub mod live;
 mod metrics;
+pub mod permit;
 mod proxy;
+pub mod record;
 mod sessions;
+mod shots;
 use crate::{
     chat::Message,
     http,
     json::{self, quote},
     model::{clean, safe},
 };
-pub use host::{Host, Page, Web, random_code};
+pub use host::{Host, MANIFEST, Page, WORKER, Web, random_code};
 pub use proxy::{Plan, prepare, ssh_devices};
 use std::{
     ffi::CString,

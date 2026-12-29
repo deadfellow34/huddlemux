@@ -5,11 +5,12 @@ use crate::{
     app::{App, Msg, Page},
     probes::programs,
     toast::Toast,
-    view::of_name,
+    view::{in_name, of_name},
 };
 use huddlemux_core::{
-    allowance::{Card, combined, pct},
+    allowance::{Card, combined_of, pct},
     connection::{Connection, Profile},
+    failure::Kind,
     indicators::{Indicator, rights_for},
     time,
 };
@@ -56,15 +57,22 @@ impl Told {
     }
 }
 
+/// The name of a quota inside of a sentence. Only the words of Ortak begin with a small
+/// letter there.
+fn lower(name: &str) -> String {
+    match name.split_once(" · ") {
+        Some((first, rest)) => format!("{} · {rest}", lower(first)),
+        None => match name {
+            "Haftalık" => "haftalık".into(),
+            "Oturum" => "oturum".into(),
+            name => name.into(),
+        },
+    }
+}
 /// "Claude’un haftalık kotasında %8 kaldı. 3sa sonra yenilenir."
-fn words(conn: Connection, quota: &Indicator, now: i64) -> Option<String> {
+fn words(whose: String, quota: &Indicator, now: i64) -> Option<String> {
     let left = 100. - quota.used?;
-    // Only the words of Ortak begin with a small letter inside of a sentence.
-    let name = match quota.name.as_str() {
-        "Haftalık" => "haftalık",
-        "Oturum" => "oturum",
-        name => name,
-    };
+    let name = lower(&quota.name);
     let state = match 100. - left >= EMPTY {
         true => "kotası doldu.".to_owned(),
         false => format!("kotasında %{} kaldı.", pct(left)),
@@ -73,7 +81,7 @@ fn words(conn: Connection, quota: &Indicator, now: i64) -> Option<String> {
         .reset
         .map(|at| format!(" {}.", super::card::again(at, now)));
     let again = again.unwrap_or_default();
-    Some(format!("{} {name} {state}{again}", of_name(conn)))
+    Some(format!("{} {name} {state}{again}", whose))
 }
 
 /// The quota page shows every group, but warnings and handoffs should only
@@ -109,6 +117,15 @@ impl App {
             return Task::none();
         }
         let place = self.current().ssh.as_ref().map(|far| far.space.clone());
+        // Each account has periods of its own.
+        let place = match t.chat.account.usual() {
+            true => place,
+            false => Some(format!("{}{}", place.unwrap_or_default(), t.chat.account)),
+        };
+        let whose = match self.account_name(t) {
+            Some(whose) => format!("{} “{whose}” hesabının", crate::view::short_name(conn)),
+            None => of_name(conn),
+        };
         let model = t.model_id().unwrap_or_default();
         let mut cards = self.quota_cards_of(t);
         applicable(&mut cards, model);
@@ -139,11 +156,11 @@ impl App {
                 reset: r.reset,
             })
         });
-        let Some(words) = new.and_then(|r| words(conn, &r, time::now())) else {
+        let Some(words) = new.and_then(|r| words(whose, &r, time::now())) else {
             return Task::none();
         };
-        // Its page shows it in red.
-        if self.page == Page::Usage {
+        // Its page shows it in red, and the card of the answer says it already.
+        if self.page == Page::Usage || self.shows_quota_card() {
             return Task::none();
         }
         let toast = Toast::low(words);
@@ -152,6 +169,7 @@ impl App {
     /// Match exactly the model and computer that would receive the handoff.
     fn alternative_cards(&self, conn: Connection) -> Option<(Vec<Card>, String)> {
         let far = self.current().ssh.is_some();
+        let mut account = Default::default();
         let model = if far {
             let link = self.ssh_link()?;
             let provider = link
@@ -162,6 +180,7 @@ impl App {
             provider["default"].as_str().unwrap_or_default().to_owned()
         } else {
             let target = self.fresh_chat(conn, self.current().chat.cwd.clone());
+            account = target.account;
             self.library.catalog.current(&target).id
         };
         let owner = self.usage_owner();
@@ -181,7 +200,7 @@ impl App {
                 sources.push(&t.limits);
             }
         }
-        let mut cards = combined(conn.provider(), None, &sources);
+        let mut cards = combined_of((conn.provider(), account), None, &sources);
         applicable(&mut cards, &model);
         Some((cards, model))
     }
@@ -211,81 +230,34 @@ impl App {
         known.then_some(true)
     }
 
-    pub(crate) fn alternative_details(&self) -> Vec<String> {
-        use crate::lang::say;
-        let t = self.current();
-        let far = t.ssh.is_some();
-        let link = self.ssh_link();
-        let now = time::now();
-        let preferred = self.stand_in();
-        let mut rows = Vec::new();
-        for conn in programs().filter(|&c| c != t.chat.connection) {
-            if !self.alternative_installed(conn, far) {
-                continue;
-            }
-            let Some((cards, model)) = self.alternative_cards(conn) else {
-                continue;
-            };
-            let mut details = vec![conn.label().to_string()];
-            let mut measured = false;
-            for r in rights_for(conn, &cards, &model, now) {
-                if let Some(used) = r.used {
-                    measured = true;
-                    details.push(format!("{} %{}", r.name, pct(100. - used)));
-                    if let Some(reset) = r.reset {
-                        details.push(super::card::again(reset, now));
-                    }
-                }
-            }
-            let mut at = None;
-            for card in &cards {
-                for w in card.windows.iter().filter(|w| !w.stale(card.at, now)) {
-                    if let Some(left) = w.units {
-                        details.push(format!("{} {left}", say("Kalan")));
-                        measured = true;
-                        if let Some(reset) = w.reset {
-                            details.push(super::card::again(reset, now));
-                        }
-                    }
-                    at = Some(at.unwrap_or(0).max(w.measured.unwrap_or(card.at)));
-                }
-            }
-            if measured {
-                if let Some(at) = at {
-                    details.push(format!(
-                        "{} {}",
-                        say("Ölçüm"),
-                        time::ago(now.saturating_sub(at))
-                    ));
-                }
-            } else {
-                details.push(say("Ölçülmedi").into_owned());
-            }
-            let files = link.map_or(conn.known().pictures, |l| l.lacks.is_none());
-            let live = conn == Connection::Codex && link.is_none_or(|l| l.steer);
-            details.push(
-                say(if files {
-                    "Ek desteği"
-                } else {
-                    "Ekler taşınamaz"
-                })
-                .into_owned(),
-            );
-            details.push(
-                say(if live {
-                    "Canlı yönlendirme"
-                } else {
-                    "Canlı destek doğrulanmadı"
-                })
-                .into_owned(),
-            );
-            if preferred == Some(conn) && measured {
-                details.push(say("Öneri · kota var").into_owned());
-            }
-            rows.push((!measured, details.join(" · ")));
+    /// What the assistant that could go on has left, "Codex’te haftalık %42, 5 saatlik %74
+    /// kaldı". None when nobody has measured that.
+    pub(crate) fn alternative_line(&self) -> Option<String> {
+        let (conn, unknown) = self.stand_in_choice()?;
+        if unknown {
+            return None;
         }
-        rows.sort_by_key(|(unknown, _)| *unknown);
-        rows.into_iter().map(|(_, line)| line).collect()
+        let now = time::now();
+        let (cards, model) = self.alternative_cards(conn)?;
+        let rights = rights_for(conn, &cards, &model, now).into_iter();
+        let left = rights.filter_map(|r| Some((lower(&r.name), pct(100. - r.used?))));
+        let mut parts: Vec<_> = left.map(|(name, left)| format!("{name} %{left}")).collect();
+        if parts.is_empty() {
+            // Antigravity can give an absolute count without a percentage.
+            let windows = cards.iter().flat_map(|card| {
+                let fresh = card.windows.iter().filter(|w| !w.stale(card.at, now));
+                fresh.filter_map(|w| w.units)
+            });
+            parts.extend(windows.min().map(|n| format!("{n} istek")))
+        }
+        parts.truncate(2);
+        (!parts.is_empty()).then(|| format!("{} {} kaldı", in_name(conn), parts.join(", ")))
+    }
+    /// The answer in view ended at the quota, and its card says all of this.
+    fn shows_quota_card(&self) -> bool {
+        let last = self.current().docs.last().and_then(|d| d.attempt.as_ref());
+        let failure = last.and_then(|a| a.failure.as_ref());
+        self.page == Page::Chat && failure.is_some_and(|f| f.kind == Kind::Quota)
     }
 
     pub(crate) fn stand_in(&self) -> Option<Connection> {

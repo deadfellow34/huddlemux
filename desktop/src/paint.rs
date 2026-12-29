@@ -238,6 +238,8 @@ pub fn title(language: Option<&str>) -> String {
         "diff" | "patch" => "Fark",
         "markdown" | "md" => "Markdown",
         "dockerfile" | "docker" => "Dockerfile",
+        "mermaid" | "mmd" => "Mermaid",
+        "math" | "latex" | "tex" => "LaTeX",
         _ => return word.to_owned(),
     };
     known.to_owned()

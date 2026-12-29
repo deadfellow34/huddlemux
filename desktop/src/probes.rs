@@ -187,6 +187,16 @@ impl Probes {
 pub fn programs() -> impl Iterator<Item = Connection> {
     Connection::ALL.iter().copied().filter(|c| !c.api())
 }
+/// Where a program is opened to ask it. Without a project that is the folder for chats
+/// that belong to none, so that a sign-in can be looked at before anything was opened.
+fn place(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.as_os_str().is_empty() {
+        return Ok(dir.to_owned());
+    }
+    let free = crate::free::dir().ok_or("Huddlemux klasörü bulunamadı.")?;
+    huddlemux_core::system::private(&free).map_err(|e| e.to_string())?;
+    Ok(free)
+}
 fn run(ticket: Ticket) -> Arc<ResultRow> {
     let c = ticket.connection;
     let p = c.provider();
@@ -203,10 +213,8 @@ fn run(ticket: Ticket) -> Arc<ResultRow> {
         if !matches!(ticket.action, Probe::Check | Probe::Sync(_)) {
             return Ok(None);
         }
-        if dir.as_os_str().is_empty() {
-            return Err("Önce bir proje aç.".into());
-        }
-        let found = crate::data::diagnose(c, dir.clone(), &ticket.action)?;
+        let place = place(dir)?;
+        let found = crate::data::diagnose(c, place, &ticket.action)?;
         if discovery::resolve(p, dir)?.ne(spec) {
             return Err("Program bu sırada değişti. Yeniden dene.".into());
         }
@@ -258,6 +266,15 @@ impl App {
 /// What a search and a check could have found, for pictures and tests.
 #[cfg(any(test, feature = "visual-test"))]
 impl Probes {
+    /// Nothing was found.
+    pub fn none(dir: &Path) -> Self {
+        let mut probes = Self::sample(dir, 0);
+        probes.proofs.clear();
+        for row in probes.results.values_mut().filter_map(Arc::get_mut) {
+            (row.program, row.status) = (None, Err(String::new()))
+        }
+        probes
+    }
     pub fn sample(dir: &Path, now: i64) -> Self {
         use huddlemux_core::connection::Profile;
         let mut probes = Self::default();

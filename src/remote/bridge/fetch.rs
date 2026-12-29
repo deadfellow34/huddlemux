@@ -114,6 +114,16 @@ impl Loans {
                 "{name} çok büyük: {has} MB. En çok {most} MB’lık dosya getirilir."
             ));
         }
+        let id = self.lend(file, size)?;
+        Ok(format!(
+            r#"{{"file":{},"name":{},"path":{},"size":{size}}}"#,
+            quote(&id),
+            quote(&name),
+            quote(&crate::editors::plain(&path.to_string_lossy()))
+        ))
+    }
+    /// Keeps a file open whose pieces are asked for by the id that this gives.
+    pub(super) fn lend(&mut self, file: File, size: u64) -> Result<String, String> {
         if self.0.len() >= OPEN {
             return Err("Aynı anda çok fazla dosya getiriliyor. Biri bitince yeniden dene.".into());
         }
@@ -121,12 +131,7 @@ impl Loans {
         if size > 0 {
             self.0.insert(id.clone(), Loan { file, size, at: 0 });
         }
-        Ok(format!(
-            r#"{{"file":{},"name":{},"path":{},"size":{size}}}"#,
-            quote(&id),
-            quote(&name),
-            quote(&crate::editors::plain(&path.to_string_lossy()))
-        ))
+        Ok(id)
     }
     fn piece(&mut self, id: &str, at: u64, most: usize) -> Result<Vec<u8>, String> {
         let loan = self.0.get_mut(id).ok_or(BAD)?;
@@ -143,7 +148,7 @@ impl Loans {
     }
 }
 /// A pipe can have come to its place since the look at it, and would wait all the same.
-fn opened(path: &Path) -> std::io::Result<File> {
+pub(super) fn opened(path: &Path) -> std::io::Result<File> {
     let mut how = File::options();
     #[cfg(unix)]
     {
@@ -156,7 +161,7 @@ fn opened(path: &Path) -> std::io::Result<File> {
     }
     how.read(true).open(path)
 }
-fn missing(name: &str) -> String {
+pub(super) fn missing(name: &str) -> String {
     format!("{name} uzak bilgisayarda bulunamadı. Taşınmış ya da silinmiş olabilir.")
 }
 /// Keys and passwords are kept there.
@@ -164,6 +169,13 @@ fn safe(path: &Path) -> bool {
     let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
     let folder = format!("{path}/");
     KEYS.iter().any(|key| path.ends_with(key)) || SAFES.iter().any(|safe| folder.contains(safe))
+}
+/// Refuses a file of the project whose name says that it holds keys. It need not be there.
+pub(super) fn plain(root: &Path, given: &str) -> Result<(), String> {
+    match safe(&root.join(given)) {
+        true => Err(PRIVATE.into()),
+        false => Ok(()),
+    }
 }
 /// Whether a link on the way to a file leads out of the project. It is not told what is there.
 fn leaves(root: &Path, below: &Path) -> bool {
@@ -173,6 +185,23 @@ fn leaves(root: &Path, below: &Path) -> bool {
         let real = way.canonicalize();
         way.is_symlink() && !real.is_ok_and(|real| real.starts_with(root))
     })
+}
+/// The file of the project with exactly this path in it.
+pub(super) fn exact(given: &str, root: &Path) -> Result<PathBuf, String> {
+    let odd = given.is_empty() || given.len() > LONGEST || given.chars().any(char::is_control);
+    let plain = |part| matches!(part, Component::Normal(_));
+    let strange = cfg!(windows) && given.contains([':', '\\']);
+    if odd || strange || !Path::new(given).components().all(plain) {
+        return Err(BAD.into());
+    }
+    match root.join(given).canonicalize() {
+        Ok(real) if !real.starts_with(root) => Err(LEADS_OUT.into()),
+        // By the name that was asked for as well: a link can hide what it leads to.
+        Ok(real) if safe(&real) || safe(&root.join(given)) => Err(PRIVATE.into()),
+        Ok(real) => Ok(real),
+        Err(_) if leaves(root, Path::new(given)) => Err(LEADS_OUT.into()),
+        Err(_) => Err(missing(given)),
+    }
 }
 /// The file that a name in an answer means.
 fn place(given: &str, root: &Path, log: &dyn Fn() -> Option<PathBuf>) -> Result<PathBuf, String> {

@@ -10,6 +10,7 @@
     <meta name="theme-color" content="#1c1e20" media="(prefers-color-scheme: dark)" />
     <title>Huddlemux</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="manifest" href="/manifest.json" />
     <script src="/app.js" defer></script>
   </head>
   <body data-view="gate">
@@ -65,6 +66,13 @@
             </span>
             <input id="summaries" class="switch" type="checkbox" role="switch" checked />
           </label>
+          <label class="setting">
+            <span>
+              Bildirimler
+              <small id="noteswords">Sayfa arka planda açıkken bir asistan seni beklerse ya da bitirirse haber verir. Kilit ekranında yalnızca sohbetin adı ve türü görünür.</small>
+            </span>
+            <input id="notes" class="switch" type="checkbox" role="switch" />
+          </label>
           <button id="disconnect" class="press danger" type="button">Erişimi kes</button>
           <div id="sure" hidden>
             <p>Bu cihaz sohbetlerini göremez olur. Yeniden bakmak için bilgisayarında bir daha onaylarsın.</p>
@@ -108,6 +116,7 @@
           <p id="lostwords"></p>
           <button id="now" class="press" type="button">Şimdi dene</button>
         </div>
+        <section id="ask" class="permit" hidden></section>
         <section id="permit" class="permit" aria-labelledby="wish" hidden>
           <h2 id="wish"></h2>
           <p id="file" class="file"></p>

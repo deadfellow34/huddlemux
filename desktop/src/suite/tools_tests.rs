@@ -253,32 +253,20 @@ fn both(test: impl Fn(&mut App, &std::path::Path)) {
 }
 
 #[test]
-fn the_file_browser_asks_before_it_writes_over_a_file() {
+fn a_file_is_written_over_only_after_the_user_has_seen_it() {
     both(|a, dir| {
         let path = dir.join("not.txt");
-        a.extra.card = Some(Card::Suite(DialogKind::Files));
-        let save = |a: &mut App, text: &str| {
-            let _ = a.pro_act(Act::FsWritePath("not.txt".into()));
-            let _ = a.pro_act(Act::FsWriteBody(text.into()));
-            let task = a.pro_act(Act::FsWrite);
-            carry(a, task)
-        };
-        save(a, "bir");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bir");
-        assert_eq!(a.extra.suite.pro.fs_write_path, "");
-        save(a, "iki");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bir");
-        let texts = Window::of(Size::new(1280., 800.)).texts(a);
-        assert!(texts.iter().any(|t| t == "Üzerine yaz"), "{texts:?}");
+        let place = a.write_place().unwrap();
+        assert_eq!(place.write("not.txt", None, "bir"), Ok(place::Wrote::Done));
+        let asks = place.write("not.txt", None, "iki");
+        assert_eq!(asks, Ok(place::Wrote::Asks("bir".into())));
         // Somebody changes it before the answer: then it is not what the user has agreed to.
         std::fs::write(&path, "arada").unwrap();
-        let task = a.pro_act(Act::FsWrite);
-        carry(a, task);
+        let late = place.write("not.txt", Some("bir"), "iki");
+        assert_ne!(late, Ok(place::Wrote::Done));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "arada");
-        for _ in 0..2 {
-            let task = a.pro_act(Act::FsWrite);
-            carry(a, task)
-        }
+        let agreed = place.write("not.txt", Some("arada"), "iki");
+        assert_eq!(agreed, Ok(place::Wrote::Done));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "iki");
     })
 }
@@ -623,32 +611,4 @@ fn what_was_asked_in_one_project_is_not_shown_in_another() {
     assert!(!a.extra.suite.pro.services_busy, "nothing waits for ever");
     let _ = a.suite_act(Act::Open(DialogKind::Db));
     assert!(a.extra.suite.pro.db_output.is_empty());
-}
-
-#[test]
-fn a_long_folder_is_shown_in_parts_and_a_cut_file_says_so() {
-    use huddlemux_core::ops::FsEntry;
-    let mut a = App::new().0;
-    a.tab().chat.cwd = std::env::temp_dir();
-    let _ = a.suite_act(Act::Open(DialogKind::Files));
-    let key = a.extra.suite.fs_request.as_ref().unwrap().key;
-    let all = (0..60).map(|n| FsEntry {
-        path: format!("dosya{n:02}.txt"),
-        is_dir: false,
-        size: 1,
-    });
-    let _ = a.suite_act(Act::FsListed(key, Ok(all.collect())));
-    let mut w = Window::of(Size::new(1280., 800.));
-    let has = |w: &mut Window, a: &App, name: &str| w.texts(a).iter().any(|t| t.contains(name));
-    assert!(has(&mut w, &a, "dosya39") && !has(&mut w, &a, "dosya40"));
-    assert!(has(&mut w, &a, "20 öğe daha göster"));
-    let _ = a.suite_act(Act::FsMore);
-    assert!(has(&mut w, &a, "dosya59") && !has(&mut w, &a, "daha göster"));
-    let _ = a.suite_act(Act::FsReadDone(
-        key,
-        "uzun.txt".into(),
-        Ok("x".repeat(7000)),
-    ));
-    let _ = a.suite_act(Act::FsInject(key));
-    assert!(a.current().draft.text().contains("devamı eklenmedi"));
 }

@@ -22,6 +22,8 @@ use iced::{
     widget::{Column, column, container, row, tooltip},
 };
 
+pub(crate) mod short;
+
 /// "2 çalışıyor, 1 tamamlandı".
 fn states(rows: &[Agent]) -> String {
     use Status::*;
@@ -31,10 +33,11 @@ fn states(rows: &[Agent]) -> String {
     let told = told.map(|s| format!("{} {}", count(s), s.label().to_lowercase()));
     told.collect::<Vec<_>>().join(", ")
 }
-pub(super) fn state(agent: &Agent) -> &'static str {
+pub(crate) fn state(agent: &Agent) -> &'static str {
     match agent.status {
         Status::Waiting if agent.permission_wait => "İzin bekliyor",
-        Status::Waiting => "Bekleme nedeni bildirilmedi",
+        // The next one begins when another is done.
+        Status::Waiting if !agent.flow().is_empty() => "Sırada",
         status => status.label(),
     }
 }
@@ -52,30 +55,38 @@ pub(super) fn icon(status: Status) -> &'static str {
 /// The parent chat can use different settings from every member of its crew.
 pub(super) fn settings(agent: &Agent) -> Option<String> {
     let model = crate::titles::model(&agent.model);
-    let level = &agent.effort;
-    if model.is_empty() && level.is_empty() {
-        return None;
-    }
-    let model = if model.is_empty() {
-        "Model —"
-    } else {
-        &model
+    let effort = match &*agent.effort {
+        "" => String::new(),
+        level => say(&crate::composer::effort_name(level)).into_owned(),
     };
-    let effort = if level.is_empty() {
-        say("Çaba —").into_owned()
-    } else {
-        say(&crate::composer::effort_name(level)).into_owned()
+    // What nobody has told is left out.
+    let (model, effort) = match (model.is_empty(), effort.is_empty()) {
+        (true, true) => return None,
+        (true, false) => (say("Çaba").into_owned(), effort),
+        (false, _) => (model, effort),
     };
     let requested = say("istenen");
+    let wished = |asked: bool| {
+        if asked {
+            format!(" ({requested})")
+        } else {
+            String::new()
+        }
+    };
     Some(match (agent.model_requested, agent.effort_requested) {
+        _ if effort.is_empty() => format!("{model}{}", wished(agent.model_requested)),
         (true, true) => format!("{} {model} · {effort}", say("İstenen")),
-        (true, false) => format!("{model} ({requested}) · {effort}"),
-        (false, true) => format!("{model} · {effort} ({requested})"),
-        (false, false) => format!("{model} · {effort}"),
+        (of_model, of_effort) => {
+            format!(
+                "{model}{} · {effort}{}",
+                wished(of_model),
+                wished(of_effort)
+            )
+        }
     })
 }
 
-pub(super) fn settings_line(agent: &Agent, c: Ink) -> Option<El<'static>> {
+pub(crate) fn settings_line(agent: &Agent, c: Ink) -> Option<El<'static>> {
     settings(agent).map(|words| {
         crate::fit::own(words)
             .size(11.5)
@@ -83,6 +94,14 @@ pub(super) fn settings_line(agent: &Agent, c: Ink) -> Option<El<'static>> {
             .color(c.muted)
             .into()
     })
+}
+
+/// The name of a sub-agent of Codex is made from its path, which stands in the hint.
+pub(crate) fn titled<'a>(agent: &Agent, title: impl Into<El<'a>>) -> El<'a> {
+    match agent.path() {
+        Some(path) => crate::kit::tip(title, path.to_owned(), tooltip::Position::Top),
+        None => title.into(),
+    }
 }
 
 fn exact(n: u64) -> String {
@@ -145,12 +164,25 @@ impl App {
         let own = c.provider(a.connection.provider());
         let sheet = self.reads_aides();
         let mut list = Column::new().width(Fill).spacing(1);
-        for agent in &a.agents {
+        let folded = short::folded(&a.agents, a.selected);
+        let count = folded.iter().filter(|f| **f).count();
+        let open = self.current().aides.done.contains(&a.id);
+        let mut line = false;
+        // Those that are done stand below the line that counts them.
+        let shown = a.agents.iter().zip(&folded).filter(|(_, f)| !**f);
+        let done = a.agents.iter().zip(&folded).filter(|(_, f)| **f && open);
+        for (over, agent) in shown
+            .map(|(agent, _)| (false, agent))
+            .chain(done.map(|(agent, _)| (true, agent)))
+        {
+            if over && !std::mem::replace(&mut line, true) {
+                list = list.push(short::fold_line(a.id, count, open, c))
+            }
             let chosen = !sheet && a.selected == Some(agent.number);
             let tone = tone(agent.status, own, c);
             let seconds = agent.millis() / 1000;
             let icon = container(glyph(icon(agent.status), tone, 14.)).center_x(LANE);
-            let title = crate::fit::own(&agent.title)
+            let title = crate::fit::own(agent.name())
                 .size(13.)
                 .color(c.fg)
                 .width(Fill);
@@ -158,7 +190,15 @@ impl App {
                 .rates
                 .warning(Some(agent.number))
                 .map(|s| small(s, c.gold));
-            let name = column![title, settings_line(agent, c), warning]
+            let title = self.gleams(title, agent.status == Status::Running, c);
+            let doing = short::doing(agent, &a.agents);
+            let title = match doing {
+                Some((what, false)) => crate::kit::tip(title, what, tooltip::Position::Top),
+                _ => titled(agent, title),
+            };
+            let doing = doing.filter(|(_, room)| *room);
+            let doing = doing.map(|(what, _)| crate::fit::own(what).size(11.5).color(c.muted));
+            let name = column![title, settings_line(agent, c), doing, warning]
                 .width(Fill)
                 .spacing(1);
             let arrow = glyph(if chosen { "down" } else { "next" }, c.muted, 12.);
@@ -195,7 +235,8 @@ impl App {
                 list = list.push(container(about(agent, c)).padding(inset))
             }
         }
-        list.into()
+        let rest = (count > 0 && !line).then(|| short::fold_line(a.id, count, open, c));
+        list.push(rest).into()
     }
 }
 /// The colour of a row. `own` is the one of the assistant.

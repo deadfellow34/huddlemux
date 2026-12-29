@@ -6,7 +6,7 @@ use crate::{
     worker::{Handle, PATIENCE},
 };
 use huddlemux_core::{connection::Connection, stream::Choice};
-use iced::widget::text_editor::Edit;
+use iced::widget::text_editor::{Action, Edit};
 use std::{
     sync::{Arc, mpsc::Receiver},
     thread::sleep,
@@ -158,17 +158,29 @@ fn digits_and_enter_answer_from_an_empty_box() {
     }
     assert!(a.current().draft.is_empty());
     assert_eq!(a.current().reply.rows[0].picked, [1]);
-    // There is no third choice, so this is the start of an own answer.
-    for msg in w.press(&a, "3", Default::default()) {
+    // The digit after the last choice is for the own answer, and its field takes the keyboard.
+    let tasks: Vec<_> = w.press(&a, "3", Default::default());
+    for msg in tasks {
+        let task = a.update(msg);
+        w.carry(&a, task);
+    }
+    assert!(a.current().reply.rows[0].picked.is_empty());
+    assert!(!w.focused(&a), "the message box has let go of the keyboard");
+    for letter in ["3", "2"] {
+        for msg in w.press(&a, letter, Default::default()) {
+            let _ = a.update(msg);
+        }
+    }
+    let shift = iced::keyboard::Modifiers::SHIFT;
+    for msg in w.key(&a, iced::keyboard::key::Named::Enter, shift) {
         let _ = a.update(msg);
     }
-    assert_eq!(a.current().draft.text(), "3");
-    assert!(a.current().reply.rows[0].picked.is_empty());
-    for msg in w.press(&a, "2", Default::default()) {
+    assert!(given.try_recv().is_err(), "a new line");
+    for msg in w.press(&a, "!", Default::default()) {
         let _ = a.update(msg);
     }
     enter(&mut w, &mut a);
-    assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["32"]]))));
+    assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["32\n!"]]))));
     assert!(a.current().draft.is_empty());
     assert!(a.current().followups.queue.rows().is_empty());
     // The same digit without the keyboard in the box.
@@ -178,6 +190,11 @@ fn digits_and_enter_answer_from_an_empty_box() {
     assert!(a.current().draft.is_empty());
 }
 
+/// What stands in the field for the own answer to the question in view.
+fn own(a: &App) -> String {
+    let reply = &a.current().reply;
+    reply.fields[reply.at].text()
+}
 #[test]
 fn the_last_thing_done_counts_and_no_words_are_lost() {
     let (mut a, given) = app(vec![asking(vec![question("Dil", &["Rust", "Go"])])]);
@@ -186,14 +203,40 @@ fn the_last_thing_done_counts_and_no_words_are_lost() {
     write(&mut a, "Zig");
     assert!(a.current().reply.rows[0].picked.is_empty());
     act(&mut a, 4, Act::Pick(1));
-    assert_eq!(a.current().draft.text(), "Zig");
+    assert_eq!(own(&a), "Zig");
     act(&mut a, 4, Act::Own);
     assert!(a.current().reply.rows[0].picked.is_empty() && a.settled());
     act(&mut a, 4, Act::Pick(1));
     let _ = a.update(Msg::Send);
     assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["Go"]]))));
-    // Written, but not what was sent.
-    assert_eq!(a.current().draft.text(), "Zig");
+}
+
+#[test]
+fn the_arrows_walk_over_the_choices_into_the_field() {
+    let (mut a, _) = app(vec![asking(vec![question("Dil", &["Rust", "Go"])])]);
+    let picked = |a: &App| a.current().reply.rows[0].picked.clone();
+    for (down, at) in [(true, vec![0]), (true, vec![1]), (true, vec![])] {
+        act(&mut a, 4, Act::Step(down));
+        assert_eq!(picked(&a), at);
+    }
+    assert!(a.current().reply.rows[0].mine);
+    act(&mut a, 4, Act::Step(false));
+    assert_eq!(picked(&a), [1]);
+    // Of several the arrows only show one, and the space bar takes it.
+    let many = Question {
+        many: true,
+        ..question("Hedef", &["Windows", "Linux"])
+    };
+    let (mut a, given) = app(vec![asking(vec![many])]);
+    a.tab().reply.rest();
+    for one in [Act::Step(true), Act::Step(true), Act::Mark, Act::Step(true)] {
+        act(&mut a, 4, one);
+    }
+    assert_eq!(picked(&a), [1]);
+    // The own words go along with what was picked.
+    write(&mut a, "ve BSD");
+    act(&mut a, 4, Act::Go);
+    assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["Linux", "ve BSD"]]))));
 }
 
 #[test]
@@ -210,11 +253,13 @@ fn a_message_that_was_begun_before_the_question_is_not_its_answer() {
     let _ = a.update(Msg::Send);
     assert!(given.try_recv().is_err());
     assert_eq!(a.current().followups.queue.rows().len(), 1);
-    // The box is free now, so it takes the answer.
+    // The box is free now, so what is typed is the answer. The queue waits behind it.
     write(&mut a, "Zig");
     let _ = a.update(Msg::Send);
     assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["Zig"]]))));
-    assert_eq!(a.current().followups.queue.rows().len(), 1);
+    let queue = &a.current().followups.queue;
+    assert_eq!(queue.rows().len(), 1);
+    assert_eq!(queue.rows()[0].text, "Testleri de çalıştır");
 
     // Or the user says that the message is the answer.
     let (mut a, given) = app(vec![]);
@@ -223,10 +268,26 @@ fn a_message_that_was_begun_before_the_question_is_not_its_answer() {
     a.tab().pending = vec![Request::of(1, 1, 4, ask, None)];
     let _ = a.update(Msg::Window(true));
     a.tab().reply.rest();
-    act(&mut a, 4, Act::Own);
+    let mut w = Window::new();
+    w.click(&mut a, "Kutudaki metni yanıt say");
+    assert_eq!((&*a.current().draft.text(), &*own(&a)), ("", "Zig"));
     act(&mut a, 4, Act::Go);
     assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["Zig"]]))));
+}
+
+#[test]
+fn enter_in_the_box_answers_before_anything_that_waits() {
+    let (mut a, given) = app(vec![asking(vec![question("Dil", &["Rust", "Go"])])]);
+    a.tab().followups.admit("Sonra özetle".into(), 1).unwrap();
+    a.tab().reply.rest();
+    // A name of a file begins in the box, where the list of files is.
+    write(&mut a, "@Cargo.toml ne diyorsa");
+    assert!(a.boxed().is_some());
+    let _ = a.update(Msg::Send);
+    let answer = rows(&[&["@Cargo.toml ne diyorsa"]]);
+    assert_eq!(given.try_recv(), Ok((1, 4, answer)));
     assert!(a.current().draft.is_empty());
+    assert_eq!(a.current().followups.queue.rows().len(), 1);
 }
 
 #[test]
@@ -236,14 +297,13 @@ fn every_question_keeps_its_own_words() {
     a.tab().reply.rest();
     write(&mut a, "Zig");
     act(&mut a, 4, Act::Go);
-    assert!(a.current().draft.is_empty());
     write(&mut a, "BSD");
     act(&mut a, 4, Act::Turn(0));
-    assert_eq!(a.current().draft.text(), "Zig");
+    assert_eq!(own(&a), "Zig");
     write(&mut a, "!");
     act(&mut a, 4, Act::Turn(2));
     act(&mut a, 4, Act::Turn(1));
-    assert_eq!(a.current().draft.text(), "BSD");
+    assert_eq!(own(&a), "BSD");
     act(&mut a, 4, Act::Turn(2));
     assert_eq!(a.current().reply.answered(&a.current().pending[0].ask), 2);
     // The last one stays open.
@@ -351,7 +411,7 @@ fn an_answer_that_is_too_long_stays_where_it_is() {
     // The user reads why, not only that it did not go.
     let said = format!("{:?}", a.toast);
     assert!(said.contains("4 KiB"), "{said}");
-    assert_eq!(a.current().draft.text(), *text);
+    assert_eq!(own(&a), *text);
 }
 
 #[test]
@@ -362,6 +422,31 @@ fn a_question_taken_back_leaves_the_words_in_the_box() {
     let _ = a.update(Msg::Window(true));
     assert_eq!(a.current().draft.text(), "Zig");
     assert!(a.asked().is_none() && !a.current().reply.begun());
+}
+
+#[test]
+fn a_question_taken_back_keeps_its_answer_beside_a_begun_message() {
+    let (mut a, _) = app(vec![asking(vec![question("Dil", &["Rust"])])]);
+    write(&mut a, "Zig");
+    a.tab().draft = Content::with_text("Yarım mesaj");
+    a.tab().pending.clear();
+    let _ = a.update(Msg::Window(true));
+    assert_eq!(a.current().draft.text().trim(), "Zig\n\nYarım mesaj");
+}
+
+#[test]
+fn the_words_for_one_question_are_no_answer_to_the_next_one() {
+    let (mut a, given) = app(vec![asking(vec![question("Dil", &["Rust"])])]);
+    write(&mut a, "Zig");
+    let next = asking(vec![question("Hedef", &["Linux"])]);
+    a.tab().pending = vec![Request::of(1, 1, 5, next, None)];
+    let _ = a.update(Msg::Window(true));
+    a.tab().reply.rest();
+    assert_eq!(a.current().draft.text().trim(), "Zig");
+    assert!(a.boxed().is_none() && !a.current().answering());
+    a.tab().response = Some(0);
+    let _ = a.update(Msg::Send);
+    assert!(given.try_recv().is_err());
 }
 
 #[test]
@@ -404,7 +489,38 @@ fn a_card_offers_exactly_what_its_request_allows() {
     list[0].free = false;
     list[0].many = true;
     let (a, _) = app(vec![asking(list)]);
-    assert!(!shows(&a, "Kendi yanıtın") && shows(&a, "Birden fazlasını"));
+    assert!(shows(&a, "Kendi yanıtın") && shows(&a, "Birden fazlasını"));
+    assert!(shows(&a, "Kendi yanıtın mesaj olarak gider."));
+}
+
+#[test]
+fn a_form_that_takes_only_its_choices_is_closed_and_the_words_go_out() {
+    let only = Question {
+        free: false,
+        ..question("Dil", &["Rust", "Go"])
+    };
+    let (mut a, given) = app(vec![asking(vec![only.clone()])]);
+    a.tab().begin_attempt("Kur".into(), None);
+    a.tab().followups.can_steer = true;
+    a.tab().reply.rest();
+    act(&mut a, 4, Act::Pick(0));
+    write(&mut a, "Hiçbiri, önce sor");
+    act(&mut a, 4, Act::Go);
+    assert_eq!(given.try_recv(), Ok((1, 4, Answer::Deny)));
+    let direction = a.current().followups.direction.as_deref();
+    // This worker takes no direction, so the words are where they can be sent again.
+    let kept = a.current().draft.text();
+    let words = "Dil ne olsun?\nHiçbiri, önce sor";
+    assert!(
+        direction == Some(words) || kept.trim_end() == words,
+        "{kept}"
+    );
+    // One of its choices is an ordinary answer.
+    let (mut a, given) = app(vec![asking(vec![only])]);
+    a.tab().reply.rest();
+    act(&mut a, 4, Act::Pick(1));
+    act(&mut a, 4, Act::Go);
+    assert_eq!(given.try_recv(), Ok((1, 4, rows(&[&["Go"]]))));
 }
 
 #[test]
@@ -494,6 +610,10 @@ fn a_title_names_what_is_asked_for() {
         (
             tool("Create issue"),
             "Codex, github sunucusunun create_issue aracını kullanmak istiyor",
+        ),
+        (
+            Ask::new("mcp__claude-in-chrome__navigate", "{}"),
+            "Codex Chrome’u kullanmak istiyor: navigate",
         ),
         (
             Ask::new("Ağ erişimi", host),
@@ -600,11 +720,12 @@ fn a_secret_question_has_the_keyboard_and_the_message_box_keeps_out() {
         typed(&mut w, &a, "x").is_empty(),
         "the message box takes none"
     );
-    // The next question is answered in the box again.
+    // The next question can be read while it is answered, in a field on the card as well.
     let task = a.update(Msg::Permit(key, Act::Go));
     w.carry(&a, task);
-    assert!(a.hidden_answer().is_none() && w.focused(&a));
-    assert!(matches!(typed(&mut w, &a, "R")[..], [Msg::Edit(_)]));
+    assert!(a.hidden_answer().is_none() && !w.focused(&a));
+    let typed = typed(&mut w, &a, "R");
+    assert!(matches!(typed[..], [Msg::Permit(at, Act::Write(_))] if at == key));
 }
 #[test]
 fn a_request_behind_a_window_is_answered_by_nobody() {

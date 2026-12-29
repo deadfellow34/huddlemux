@@ -21,17 +21,21 @@ use std::{
 mod aide;
 #[cfg(test)]
 mod bench;
-mod crew;
-mod deed;
+pub(crate) mod crew;
+pub(crate) mod deed;
 mod fold;
 pub(crate) mod hint;
+pub(crate) mod home;
 pub(crate) mod menu;
 pub(crate) mod past;
 pub(crate) mod plan;
 pub(crate) mod proposal;
 pub(crate) mod recap;
 mod repetition;
+mod sent;
 mod step;
+mod thought;
+pub(crate) use step::pressed;
 mod view;
 
 pub(crate) use fold::head;
@@ -67,6 +71,8 @@ pub struct Piece {
     start: usize,
     /// Its text, unless it is a part of the answer.
     pub text: String,
+    /// A thought that is over lies open because the user wants to read it.
+    open: bool,
     /// A receipt can include images sent while the answer was running.
     pictures: Box<[crate::pictures::Shot]>,
     /// Exclusive end in Doc::raw for an answer. All other kinds own their text.
@@ -199,6 +205,7 @@ impl Piece {
             after,
             start,
             text: String::new(),
+            open: false,
             pictures: Box::default(),
             end: start,
             boundary: None,
@@ -234,6 +241,7 @@ impl Doc {
     /// Materialize the public conversation before detaching a provider's actions.
     /// An untyped piece would otherwise render as assistant prose, even a thought.
     pub(crate) fn into_transcript(mut self, rows: &mut Vec<Doc>) {
+        self.sent = self.sent_here();
         self.input = None;
         self.attempt = None;
         self.mark = None;
@@ -476,8 +484,7 @@ impl Doc {
         if self.user {
             return self.asked().then(|| own(&self.raw)).into_iter().collect();
         }
-        let words = self.pieces.iter().filter(|p| p.kind == Kind::Word);
-        words.map(|p| own(&p.text)).collect()
+        self.words().map(|(_, words)| words).collect()
     }
     /// What the user answered, and to what.
     pub fn replied(&mut self, asked: &str, said: &str) {

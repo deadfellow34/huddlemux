@@ -25,14 +25,17 @@ pub(crate) mod paste;
 mod read;
 #[cfg(feature = "visual-test")]
 mod scenes;
+pub(crate) mod snip;
+mod swap;
 #[cfg(test)]
 mod tests;
 mod view;
 
-pub(crate) use paste::sweep;
-pub(crate) use read::sized;
+pub(crate) use paste::{store, sweep};
+pub(crate) use read::{sized, sized_in, whole};
 #[cfg(feature = "visual-test")]
-pub(crate) use scenes::{SCENES, live};
+pub(crate) use scenes::{SCENES, boxed, live};
+pub(crate) use swap::again;
 pub(crate) use view::{band, edit_attachment_row, height, line};
 
 /// What stands in the box when only pictures are sent.
@@ -111,6 +114,9 @@ impl Shot {
     fn seen(&self) -> Option<Option<&read::Small>> {
         self.look.get().map(Option::as_ref)
     }
+    pub(crate) fn key(&self) -> u64 {
+        self.key
+    }
     /// A file of another kind, as a chat on another computer takes it.
     pub(crate) fn plain(&self) -> bool {
         !named(&self.file.path) && self.seen().flatten().is_none()
@@ -149,6 +155,13 @@ impl Opening {
     }
     pub(crate) fn pending(&self) -> bool {
         !self.batches.is_empty() || self.send.is_some()
+    }
+    /// For the box in another chat. An Enter does not go along with it.
+    pub(crate) fn moved(&mut self) -> Self {
+        Self {
+            batches: std::mem::take(&mut self.batches),
+            send: None,
+        }
     }
 }
 struct Submission {
@@ -196,6 +209,10 @@ pub enum Act {
     Picked(u64, Vec<PathBuf>),
     /// Chosen files, each with its place among them.
     Opened(u64, Vec<(u64, Result<Picture, String>)>),
+    /// Another file for a picture of this chat: the read it belongs to, the picture, the file.
+    Swapped(u64, u64, u64, Result<Picture, String>),
+    /// A part of the screen for a chat, once it was chosen.
+    Snapped(u64, PathBuf),
     /// Something can be drawn now.
     Seen,
     CancelSend(u64),
@@ -521,6 +538,8 @@ impl App {
                 }
             }
             Act::Opened(tab, found) => return self.opened(tab, found),
+            Act::Swapped(tab, read, key, file) => return self.swapped(tab, read, key, file),
+            Act::Snapped(tab, path) => return self.snapped(tab, path),
             Act::Seen => {}
             Act::CancelSend(id) => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -649,16 +668,13 @@ impl App {
         true
     }
     fn opened(&mut self, tab: u64, found: Vec<(u64, Result<Picture, String>)>) -> Task<Msg> {
-        // A delayed Enter must never select a menu item or answer another dialog.
-        let front = self.current().id == tab
-            && self.takes_files()
-            && self.menu.is_none()
-            && self.popup.is_none()
-            && !self.projects;
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+        let Some((key, _)) = found.first() else {
             return Task::none();
         };
-        let Some((key, _)) = found.first() else {
+        // The box may have moved to another folder, and has another chat there.
+        let tab = self.waiting_for(*key).unwrap_or(tab);
+        let front = self.takes_enter(tab);
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
             return Task::none();
         };
         let batches = &mut t.opening.batches;
@@ -680,16 +696,7 @@ impl App {
         if front && t.followups.editing.is_none() {
             looks.push(focus());
         }
-        if batches.is_empty()
-            && let Some(send) = t.opening.send.take()
-        {
-            if front && send.turn == t.turn && send.text == t.draft.text() {
-                looks.push(self.apply(send.msg));
-            } else {
-                t.error = "Mesajın gönderilmedi. Yazdıkların duruyor.".into();
-            }
-        }
-        Task::batch(looks)
+        self.sends_after(tab, front, looks)
     }
     /// Reads the clipboard for the chat in view. A second paste waits for the first.
     fn paste(&mut self, plain: bool) -> Task<Msg> {

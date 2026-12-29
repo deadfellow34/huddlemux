@@ -35,10 +35,15 @@ fn a_lost_connection_still_comes_back_after_a_visit_to_the_computers() {
         a
     };
     let profile = |a: &App| a.ssh_link().unwrap().profile.clone();
-    // The button above the message box was pressed before the network was there again.
+    // The button above the message box leaves the chat in view.
+    let mut pressed = lost();
+    send(&mut pressed, Ui::Reconnect);
+    assert!(pressed.page == Page::Chat && pressed.ssh.testing && pressed.ssh.automatic);
+    // It was connected to in the list before the network was there again.
     let mut early = lost();
     early.ssh.profiles = vec![profile(&early)];
-    send(&mut early, Ui::Reconnect);
+    let known = profile(&early);
+    send(&mut early, Ui::Test(Some(known)));
     let turn = early.ssh.generation;
     send(&mut early, Ui::Tested(turn, Err("Zaman aşımı".into())));
     // The computer was only looked at.
@@ -695,7 +700,7 @@ fn a_far_chat_tells_how_it_stands_and_what_helps() {
     let mut a = App::new().0;
     a.far("Ofis", "/srv/proje".into());
     let writes = all(&mut a, |_, _| ());
-    assert!(has(&writes, "Ofis · SSH") && !has(&writes, "Yazmayı kapat"));
+    assert!(has(&writes, "Bağlı") && !has(&writes, "Yazmayı kapat"));
     let reads = all(&mut a, |_, l| l.write = false);
     assert!(has(&reads, "asistan magaza klasöründe") && has(&reads, "Yazmayı aç"));
     let missing = all(&mut a, |_, l| {
@@ -745,20 +750,17 @@ fn the_other_computer_is_named_and_the_way_back_stands_there_in_words() {
     link.profile.host = "192.168.1.20".into();
     let texts = w.texts(&a);
     let is = |what: &str| texts.iter().any(|t| t == what);
-    assert!(is("192.168.1.20") && is("SSH") && is("Uzak sunucu · Ofis"));
-    assert!(is("192.168.1.20 · SSH"), "over the chat: {texts:?}");
-    assert_eq!(a.window_title(), "192.168.1.20 · SSH - Huddlemux Desktop");
-    // The menu of the projects says which of them are here.
+    assert!(is("Ofis") && is("SSH") && is("Uzak bilgisayar"));
+    // One name everywhere. The address stands in the hints only.
+    assert!(!has(&texts, "192.168.1.20"), "{texts:?}");
+    assert_eq!(a.window_title(), "Ofis - Huddlemux Desktop");
+    // The menu of the projects has the way back as well.
     let _ = a.update(Msg::Projects);
     let texts = w.texts(&a);
-    assert!(has(&texts, "Bu bilgisayardaki projeler") && !has(&texts, "Klasör aç…"));
+    assert!(texts.iter().any(|t| t == "Bu bilgisayar") && !has(&texts, "Klasör aç…"));
     let _ = a.update(Msg::Projects);
-    // Another port belongs to the address, and a lost connection is seen.
-    let link = a.ssh.links.values_mut().next().unwrap();
-    link.profile.port = "2222".into();
-    link.pipe.close();
-    let texts = w.texts(&a);
-    assert!(has(&texts, "192.168.1.20:2222") && has(&texts, "Bağlantı kesildi"));
+    a.ssh.links.values().next().unwrap().pipe.close();
+    assert!(has(&w.texts(&a), "Bağlantı kesildi"));
     w.settle_on(&mut a, title);
     assert_eq!(a.current().id, here);
     assert_eq!(a.window_title(), "Huddlemux Desktop");
@@ -784,10 +786,7 @@ fn a_saved_computer_opens_in_a_window_of_its_own() {
         (Ui::Projects(home.clone()), true),
     ] {
         send(&mut a, ui);
-        assert!(has(
-            &w.texts(&a),
-            "192.168.1.20:2222 yeni pencerede açılıyor."
-        ));
+        assert!(has(&w.texts(&a), "yeni pencerede açılıyor."));
         assert_eq!((a.tabs.len(), a.current().id), (tabs, here));
         assert!(!a.ssh.testing && a.page == Page::Remote, "{projects}");
         send(&mut a, Ui::Opened(home.clone(), projects, Ok(true)));
@@ -804,10 +803,7 @@ fn a_saved_computer_opens_in_a_window_of_its_own() {
     // Without a new window it goes on in this one, and says so.
     send(&mut a, Ui::Opened(home.clone(), false, Err("Yok.".into())));
     assert!(a.ssh.testing && a.ssh.direct);
-    assert!(has(
-        &w.texts(&a),
-        "Yeni pencere açılamadı, 192.168.1.20:2222"
-    ));
+    assert!(has(&w.texts(&a), "Yeni pencere açılamadı, "));
     a.ssh.abort();
     send(&mut a, Ui::Test(Some(home)));
     assert!(a.ssh.testing, "it stays here from now on");
@@ -853,9 +849,9 @@ fn the_window_of_a_computer_shows_how_it_goes_and_nothing_of_this_one() {
     let mut a = window();
     let mut w = Window::new();
     let title = a.window_title();
-    assert_eq!(title, "ofis · SSH - Huddlemux Desktop");
+    assert_eq!(title, "Ofis - Huddlemux Desktop");
     let texts = w.texts(&a);
-    assert!(has(&texts, "Bağlanıyor…") && has(&texts, "SSH") && has(&texts, "ofis"));
+    assert!(has(&texts, "Bağlanıyor…") && has(&texts, "SSH") && has(&texts, "Ofis"));
     for foreign in [
         "Yeni sohbet",
         "Tüm projeler",
@@ -876,7 +872,7 @@ fn the_window_of_a_computer_shows_how_it_goes_and_nothing_of_this_one() {
     a.ssh_failed(Trouble::Unknown);
     assert_eq!(a.ssh.place(), 2);
     let texts = w.texts(&a);
-    assert!(has(&texts, "Uzak bilgisayarın kimliği") && has(&texts, "ofis"));
+    assert!(has(&texts, "Uzak bilgisayarın kimliği") && has(&texts, "Ofis"));
 }
 #[test]
 fn the_window_of_a_computer_has_only_chats_of_that_one() {
@@ -888,10 +884,10 @@ fn the_window_of_a_computer_has_only_chats_of_that_one() {
     a.page = Page::Chat;
     assert_eq!(a.tabs.len(), 1, "the empty chat of the start is gone");
     let texts = w.texts(&a);
-    assert!(has(&texts, "ofis") && !has(&texts, "Bu bilgisayara dön"));
+    assert!(has(&texts, "Ofis") && !has(&texts, "Bu bilgisayara dön"));
     let _ = a.update(Msg::Projects);
     let texts = w.texts(&a);
-    assert!(has(&texts, "Uzak proje seç") && !has(&texts, "Bu bilgisayar"));
+    assert!(has(&texts, "Yolunu yazarak klasör aç…") && !has(&texts, "Bu bilgisayar"));
     assert!(!has(&texts, "Ev sunucusu") && !has(&texts, "Tüm projeler"));
     let _ = a.update(Msg::Projects);
     // No way leads to a chat of this computer.

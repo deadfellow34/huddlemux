@@ -363,6 +363,7 @@ impl App {
             for row in &mut rows {
                 row.sign = Some(Sign::Mark(conn.provider()))
             }
+            rows.extend(self.account_rows());
             let others = Connection::ALL.iter().filter(|&&v| v != conn);
             let head = if t.docs.is_empty() {
                 "Diğer asistanlar"
@@ -638,8 +639,8 @@ impl App {
         let wide = match self.menu {
             Some(Menu::Model | Menu::Providers) => 400.,
             Some(Menu::Mode) if t.governed() => MODES,
-            Some(Menu::Place) => MODES,
-            Some(Menu::Detail | Menu::Add) => 360.,
+            Some(Menu::Place | Menu::Detail) => MODES,
+            Some(Menu::Add) => 360.,
             Some(Menu::Effort | Menu::Mode | Menu::AgentLimit | Menu::CustomLimit) => 300.,
             _ => 480.,
         };
@@ -647,10 +648,11 @@ impl App {
         let left = b.x.clamp(EDGE, (self.width - width - EDGE).max(EDGE));
         let place = Padding::ZERO.left(left);
         let from = match side {
-            Side::Above(_) => 6.,
-            Side::Below(_) => -6.,
+            Side::Above(_) => 10.,
+            Side::Below(_) => -10.,
         };
-        let card = container(self.arrives(card(body, width, c), from));
+        let card =
+            container(self.arrives(card(body, width, c), from, crate::motion::Veil::card(c)));
         Some(match side {
             Side::Above(bottom) => card.align_bottom(Fill).padding(place.bottom(bottom)).into(),
             Side::Below(top) => card.align_top(Fill).padding(place.top(top)).into(),

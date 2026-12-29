@@ -9,10 +9,17 @@ use crate::{
     navigation::tool,
     theme::Ink,
     view::{El, PRICE, glyph, small},
+    work::{Action, Approval},
 };
 use huddlemux_core::{
-    chat::Chat, connection::Connection, foreign::sealed, fork, git::opinion::Question, jobs::KNOWS,
-    model::Provider, remote::bridge::branch::FEATURE,
+    chat::Chat,
+    connection::Connection,
+    foreign::sealed,
+    fork,
+    git::opinion::Question,
+    jobs::KNOWS,
+    model::{Provider, safe},
+    remote::bridge::branch::FEATURE,
 };
 use iced::{
     Alignment::Center,
@@ -20,11 +27,19 @@ use iced::{
     Task,
     widget::{
         column, container, row,
-        text_editor::{Action, Content},
+        text_editor::{Action as Typed, Content},
     },
 };
+use std::time::{Duration, Instant};
 
 const FIELD: &str = "side-question";
+/// What the core writes behind the name of the assistant when the subscription pays.
+const PLAIN: [&str; 2] = [
+    " · Abonelik · Sınırlı araçlar",
+    " · Bu sohbetin tamamı gider, abonelik kotandan harcanır · Yalnızca okur",
+];
+/// After this the yes of the form no longer counts.
+const LATE: Duration = Duration::from_secs(30);
 const ASKS: &str = "Soru:";
 /// Most bytes of a question with its quote for an assistant that reads files too.
 const WIDE: usize = 64 * 1024;
@@ -91,8 +106,8 @@ pub enum Act {
     Know,
     /// About some words of it.
     About(String),
-    Text(Action),
-    Quote(Action),
+    Text(Typed),
+    Quote(Typed),
     Unquote,
     To(Provider),
     Api(bool),
@@ -152,6 +167,41 @@ impl Side {
     }
 }
 
+/// A question that was sent from the form, and paid by the subscription.
+pub(crate) struct Sure {
+    tab: u64,
+    who: String,
+    words: String,
+    at: Instant,
+}
+impl Sure {
+    fn new(tab: u64, line: &str) -> Option<Self> {
+        let (who, words) = line.strip_prefix("/agent ")?.split_once(' ')?;
+        let words = words.strip_prefix(KNOWS).unwrap_or(words);
+        Some(Self {
+            tab,
+            who: Provider::parse(who).ok()?.to_string(),
+            words: safe(words.trim()),
+            at: Instant::now(),
+        })
+    }
+    /// Another computer only tells the words of its card. They have to be these, and those of
+    /// a task that costs nothing beyond the subscription.
+    fn meant(&self, tab: u64, ask: &Approval) -> bool {
+        let action = match &ask.action {
+            Action::Agent(_, api, _) => !api,
+            Action::Aside(..) | Action::Remote(_) => true,
+            _ => false,
+        };
+        let Some((head, words)) = ask.detail.split_once('\n') else {
+            return false;
+        };
+        let rest = head.strip_prefix(&self.who);
+        let paid = rest.is_some_and(|rest| PLAIN.contains(&rest));
+        let fresh = self.at.elapsed() < LATE;
+        action && paid && fresh && self.tab == tab && safe(words.trim()) == self.words
+    }
+}
 /// The assistant a question goes to first.
 fn first(chat: &Chat) -> Provider {
     match chat.connection.provider() {
@@ -249,8 +299,11 @@ impl App {
                         return Task::none();
                     }
                 }
-                let line = side.line();
+                let (line, api) = (side.line(), side.api);
                 self.tab().side = None;
+                self.sure = (!api)
+                    .then(|| Sure::new(self.current().id, &line))
+                    .flatten();
                 return Task::batch([crate::app::focus(), self.work(line)]);
             }
         }
@@ -263,7 +316,15 @@ impl App {
             Some(side) => side.question = Content::with_text(&say(how.question())),
             None => return open,
         }
-        Task::batch([open, self.side_act(Act::Ask)])
+        let sent = self.side_act(Act::Ask);
+        // Nobody has seen the form, so the card in front of it is the only question.
+        self.sure = None;
+        Task::batch([open, sent])
+    }
+    /// The form was the question. The card that would ask for the same thing once more is
+    /// answered with the yes of the form.
+    pub(crate) fn side_sure(&mut self, tab: u64, ask: &Approval) -> bool {
+        self.sure.take().is_some_and(|sure| sure.meant(tab, ask))
     }
     fn open_side(&mut self, quote: Option<String>) -> Task<Msg> {
         self.close_popup();

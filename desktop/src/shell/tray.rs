@@ -3,11 +3,12 @@
 use super::{Event, HERE, Order, startup};
 use crate::{
     alert::raise,
-    app::{App, Msg, Tab, blocking},
+    app::{App, Msg, blocking},
     arrive::Errand,
     kit::{group, setting, switch},
     lang::say,
     preferences::Set,
+    stand::Stand,
     theme::Ink,
     toast::Toast,
     view::{El, cut, small},
@@ -169,6 +170,7 @@ impl App {
             Event::Open => self.come_forward(),
             Event::New => self.called(Errand::New),
             Event::Quit => self.update(Msg::Quit),
+            Event::Leave => self.setup_asks(),
             Event::Away => self.put_away(),
             Event::Start(on) => blocking(move || startup::set(on), |r| Event::Starts(r).into()),
             Event::Starts(now) => {
@@ -197,11 +199,14 @@ impl App {
         }
     }
     fn icon(&self) -> Icon {
-        let count = |is: fn(&Tab) -> bool| self.tabs.iter().filter(|t| is(t)).count();
-        let waits = count(|t| t.wants().is_some());
-        let runs = count(|t| t.wants().is_none() && t.works());
-        let failed = count(|t| t.unread && t.wants().is_none());
-        let ready = count(|t| t.fresh && !t.unread && t.wants().is_none() && !t.works());
+        let said = self.in_window();
+        let count = |stand| said.iter().filter(|said| said.row.stand == stand).count();
+        let waits = count(Stand::Waits);
+        let (runs, failed, ready) = (
+            count(Stand::Runs),
+            count(Stand::Failed),
+            count(Stand::Ready),
+        );
         let words = [
             (waits, "sohbet seni bekliyor"),
             (runs, "sohbet çalışıyor"),
@@ -211,7 +216,7 @@ impl App {
         let words = words.iter().filter(|(n, _)| *n > 0);
         let words: Vec<_> = words.map(|(n, words)| format!("{n} {words}")).collect();
         let name = match self.there().filter(|_| self.is_far()) {
-            Some(profile) => format!("Huddlemux · {}", cut(&profile.place(), 32)),
+            Some(profile) => format!("Huddlemux · {}", cut(&profile.name, 32)),
             None => "Huddlemux".into(),
         };
         let words = say(&words.join(", ")).into_owned();

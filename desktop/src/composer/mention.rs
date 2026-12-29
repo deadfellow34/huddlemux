@@ -7,6 +7,7 @@ use crate::{
     app::{App, Msg, Page, Tab, blocking, focus},
     palette::{Item, Level, Move},
     pictures,
+    shortcuts::{Do, spelled},
 };
 use huddlemux_core::files::{self, Files};
 use iced::{
@@ -37,6 +38,40 @@ pub struct Listing {
     /// The folder that is being read now.
     reading: Option<PathBuf>,
     error: String,
+    /// What another computer calls this list, when it is one of there.
+    stamp: String,
+    /// The lists of the projects before, the last one first.
+    kept: Vec<Kept>,
+}
+/// The files of a project that was in view before.
+struct Kept {
+    dir: PathBuf,
+    files: Arc<Files>,
+    read: Option<Instant>,
+    stamp: String,
+}
+/// So many of them stay at hand.
+const KEPT: usize = 5;
+impl Listing {
+    /// Turns to another project, with what was read of it before.
+    fn turn_to(&mut self, dir: PathBuf) {
+        let mut last = std::mem::take(self);
+        if last.read.is_some() && !last.files.paths.is_empty() {
+            let kept = Kept {
+                dir: last.dir,
+                files: last.files,
+                read: last.read,
+                stamp: last.stamp,
+            };
+            last.kept.insert(0, kept)
+        }
+        let known = last.kept.iter().position(|kept| kept.dir == dir);
+        if let Some(known) = known.map(|at| last.kept.remove(at)) {
+            (self.files, self.read, self.stamp) = (known.files, known.read, known.stamp)
+        }
+        last.kept.truncate(KEPT);
+        (self.dir, self.kept) = (dir, last.kept)
+    }
 }
 #[cfg(any(test, feature = "visual-test"))]
 impl Listing {
@@ -129,9 +164,13 @@ impl App {
     pub(crate) fn follow_mention(&mut self, edited: bool) -> Task<Msg> {
         let t = self.current();
         let far = t.ssh.is_some();
-        let here = !far && !t.chat.cwd.as_os_str().is_empty();
+        // The files of the project can be offered. A chat over there may have others only.
+        let names = match far {
+            true => self.names_files(),
+            false => !t.chat.cwd.as_os_str().is_empty(),
+        };
         let can_talk_far = far && self.no_talk().is_none();
-        let now = t.mention().filter(|_| here || can_talk_far);
+        let now = t.mention().filter(|_| names || can_talk_far);
         let was = self.mention.take();
         let Some((line, at, query)) = now else {
             return Task::none();
@@ -141,7 +180,7 @@ impl App {
             return Task::none();
         }
         let talks = self.talks_called(&query);
-        if far && talks.is_empty() {
+        if !names && talks.is_empty() {
             return Task::none();
         }
         self.mention = Some(Mention {
@@ -151,7 +190,7 @@ impl App {
             query,
             hits: Vec::new(),
         });
-        if far {
+        if !names {
             return Task::none();
         }
         let read = self.read_files(false);
@@ -161,21 +200,23 @@ impl App {
     /// Reads the files of the project unless that has just been done, or although it has:
     /// `now` says that somebody waits for new ones.
     pub(crate) fn read_files(&mut self, now: bool) -> Task<Msg> {
-        let Some(dir) = self.folder() else {
+        let Some(dir) = self.ground() else {
             return Task::none();
         };
+        let far = self.current().ssh.is_some();
         let list = &mut self.files;
-        let fresh = list.read.is_some_and(|at| at.elapsed() < AGE) && list.dir == dir && !now;
+        if list.dir != dir {
+            list.turn_to(dir.clone())
+        }
+        let fresh = list.read.is_some_and(|at| at.elapsed() < AGE) && !now;
         if fresh || list.reading.as_ref() == Some(&dir) {
             return Task::none();
         }
-        if list.dir != dir {
-            *list = Listing {
-                dir: dir.clone(),
-                ..Default::default()
-            }
-        }
         list.reading = Some(dir.clone());
+        if far {
+            let known = (list.stamp.clone(), list.files.clone());
+            return self.far_list(dir, Some(known).filter(|(stamp, _)| !stamp.is_empty()));
+        }
         blocking(
             move || (files::list(&dir).map(Arc::new), dir),
             |(found, dir)| Msg::Files(dir, found),
@@ -197,11 +238,36 @@ impl App {
         self.find_files();
         self.reader_listed()
     }
+    /// The list of an earlier run, until the other computer has answered.
+    pub(crate) fn files_kept(&mut self, dir: PathBuf, found: Option<(String, Arc<Files>)>) {
+        let list = &mut self.files;
+        let Some((stamp, files)) = found.filter(|_| list.dir == dir && list.read.is_none()) else {
+            return;
+        };
+        let old = Instant::now().checked_sub(AGE);
+        (list.files, list.stamp) = (files, stamp);
+        list.read = old.or_else(|| Some(Instant::now()));
+        self.find_files();
+        self.reader_listed()
+    }
+    /// The files on another computer were read, or not.
+    pub(crate) fn files_listed(
+        &mut self,
+        dir: PathBuf,
+        found: Result<(String, Arc<Files>), String>,
+    ) {
+        if let Ok((stamp, _)) = &found
+            && self.files.dir == dir
+        {
+            self.files.stamp.clone_from(stamp)
+        }
+        self.files_read(dir, found.map(|(_, files)| files))
+    }
     /// The files of the project in view, once they were read.
     pub(crate) fn project_files(&self) -> Option<&Files> {
         let list = &self.files;
         let known = list.read.is_some() && (list.error.is_empty() || !list.files.paths.is_empty());
-        let here = self.folder().is_some_and(|dir| dir == list.dir);
+        let here = self.ground().is_some_and(|dir| dir == list.dir);
         (known && here).then_some(&*list.files)
     }
     /// Why there are none.
@@ -286,7 +352,12 @@ impl App {
         let any = Choice::new("Fotoğraf veya dosya ekle…", Msg::Attach(false))
             .about("Yapıştırabilir ya da pencereye bırakabilirsin.")
             .sign(Sign::Icon("image"));
-        let own = self.reads_files().then(|| {
+        let snip = self.no_pictures().is_none().then(|| {
+            Choice::new(pictures::snip::TITLE, Msg::Do(Do::Snip))
+                .hint(spelled(Do::Snip.combo()))
+                .sign(Sign::Icon("camera"))
+        });
+        let own = self.names_files().then(|| {
             Choice::new("Projeden dosya seç…", Msg::Attach(true))
                 .hint("@")
                 .sign(Sign::Icon("file"))
@@ -306,6 +377,7 @@ impl App {
             .sign(Sign::Icon("eye"))
         });
         std::iter::once(any)
+            .chain(snip.filter(|_| cfg!(windows)))
             .chain(own)
             .chain(talk)
             .chain([Choice::new(
@@ -563,11 +635,16 @@ mod tests {
         let _ = a.update(Msg::Menu(Menu::Add));
         assert_eq!(
             rows(&a),
-            [ANY, "Projeden dosya seç…", talk::TITLE, "Bağlam seç"]
+            [
+                ANY,
+                "Projeden dosya seç…",
+                talk::TITLE,
+                "Bağlam boyutu ve alıntılar"
+            ]
         );
         a.tab().chat.cwd = PathBuf::new();
         // A picture is read here, wherever it lies.
-        assert_eq!(rows(&a), [ANY, talk::TITLE, "Bağlam seç"]);
+        assert_eq!(rows(&a), [ANY, talk::TITLE, "Bağlam boyutu ve alıntılar"]);
         let _ = a.update(Msg::Dropped(vec!["/proje/b.rs".into()]));
         assert!(a.current().draft.is_empty() && !a.current().error.is_empty());
     }

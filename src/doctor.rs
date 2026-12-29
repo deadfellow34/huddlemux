@@ -13,7 +13,7 @@ use std::{
 };
 mod rules;
 mod shown;
-mod toml;
+pub(crate) mod toml;
 pub mod tools;
 
 fn settings(path: &Path, lines: &mut Vec<String>) {

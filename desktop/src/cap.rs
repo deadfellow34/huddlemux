@@ -59,6 +59,14 @@ pub struct Told {
     /// What the projects over SSH have used on a day, and when they were asked.
     far: HashMap<String, Far>,
 }
+impl Told {
+    /// The chat goes on in another tab with another assistant. What was said of it counts there.
+    pub(crate) fn goes_on(&mut self, from: u64, to: u64) {
+        if let Some(limit) = self.chats.get(&from).copied() {
+            self.chats.insert(to, limit);
+        }
+    }
+}
 #[derive(Default)]
 struct Far {
     asked: Option<Instant>,
@@ -121,12 +129,13 @@ impl App {
         }
         Task::batch(tasks)
     }
-    /// What a chat has used up to now, as far as it is known.
+    /// What a chat has used up to now with all of its assistants, as far as it is known.
     fn chat_spent(&self, t: &Tab) -> f64 {
         let told = t.book.told.as_ref().map_or(0., |told| told.stats.usd);
         let key = notes::key(&t.chat).filter(|_| t.ssh.is_none());
         let logged = key.and_then(|key| self.library.spent.get(&key).copied());
-        told.max(logged.unwrap_or(0.)).max(t.state.stats.usd)
+        let now = told.max(logged.unwrap_or(0.)).max(t.state.stats.usd);
+        now + self.earlier_usd(t)
     }
     /// Over a limit that stops the work. What goes on by itself asks this first.
     pub(crate) fn spent_out(&self, id: u64) -> bool {

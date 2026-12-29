@@ -24,9 +24,12 @@ use iced::{
     font::Weight,
     widget::{Column, button, column, container, row, tooltip},
 };
+mod accounts;
 mod detail;
 mod keys;
+mod versions;
 mod words;
+pub(crate) use versions::{Act as VersionsAct, Versions};
 use words::{guide, number, title};
 
 /// Side of the mark of a provider, and the space between it and the words.
@@ -64,27 +67,31 @@ impl App {
         .align_y(Center);
         // Where a program is missed, or below the others when none is.
         let last = missing.is_empty();
-        let list = |title: &'static str, all: Vec<Connection>, last: bool| {
+        let list = |title: &'static str, all: Vec<Connection>, last: bool, add: Option<_>| {
             let rows = all.into_iter().map(|conn| self.program(conn, c));
             let rows: Vec<_> = rows.collect();
             let again = last.then(|| {
                 let msg = (!looking).then_some(Msg::Repair);
                 bleed(press("Programları yeniden ara", Look::Plain, msg), 8.)
             });
-            let head = row![container(heading(title, c)).width(Fill), again].align_y(Center);
+            let head = row![container(heading(title, c)).width(Fill), add, again];
+            let head = head.spacing(8).align_y(Center);
             (!rows.is_empty()).then(|| column![head, sheet(rows, Padding::ZERO, c)].spacing(8))
         };
+        let add = self.add_account().filter(|_| !self.has_accounts());
         column![
             top,
-            list("Kurulu programlar", here, last),
-            list("Kurulu olmayanlar", missing, true),
+            list("Kurulu programlar", here, last, add),
+            self.account_list(c),
+            list("Kurulu olmayanlar", missing, true, None),
+            self.versions_view(c),
             self.keys(c)
         ]
         .spacing(22)
         .into()
     }
     /// One provider: who it is, how it stands and the next step.
-    fn program(&self, conn: Connection, c: Ink) -> El<'_> {
+    pub(crate) fn program(&self, conn: Connection, c: Ink) -> El<'_> {
         let dir = &self.current().chat.cwd;
         let state = self.diagnostics.state(conn, dir);
         let open = self.diagnostics.detail == Some(conn);
@@ -99,6 +106,7 @@ impl App {
                 Look::Outline,
                 Some(Msg::OpenLink(guide(conn).page.into())),
             )),
+            State::Works if self.welcome_open() => None,
             State::Works => Some(press("Sohbet aç", Look::Outline, Some(Msg::New(conn)))),
             State::Looking | State::Trying => None,
         };

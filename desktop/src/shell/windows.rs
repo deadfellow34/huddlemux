@@ -129,7 +129,7 @@ fn run(orders: &Receiver<Order>, place: &OnceLock<isize>, tells: &dyn Fn(Event))
         match message.message {
             WAKE => desk.work(orders),
             ANEW => desk.anew(),
-            LEAVE => tells(Event::Quit),
+            LEAVE => tells(Event::Leave),
             WM_TIMER if message.wParam.0 == AGAIN => desk.again(),
             WM_TIMER if message.wParam.0 == RETRY => desk.retry(),
             WM_HOTKEY => desk.summon(),

@@ -400,10 +400,9 @@ fn chores(app: &mut App) -> Task<Msg> {
     let t = app.tab();
     t.worker = Some(crate::worker::Handle::still());
     let row = |id: &str, title: &str, minutes: u64| huddlemux_core::chores::Chore {
-        id: id.into(),
-        title: title.into(),
         since: Instant::now() - Duration::from_secs(60 * minutes),
         ends: true,
+        ..huddlemux_core::chores::Chore::new(id, title)
     };
     t.left_running(vec![row("b1", "npm run dev -- --port 5173", 14)]);
     app.right = true;
@@ -416,10 +415,12 @@ fn own(app: &mut App) -> Task<Msg> {
     let t = app.tab();
     let mut rows = t.chores().to_vec();
     rows.push(huddlemux_core::chores::Chore {
-        id: "b2".into(),
-        title: "cargo watch -x \"test --workspace -- --nocapture\"".into(),
         since: Instant::now(),
         ends: true,
+        ..huddlemux_core::chores::Chore::new(
+            "b2",
+            "cargo watch -x \"test --workspace -- --nocapture\"",
+        )
     });
     t.left_running(rows);
     let catalog = Default::default();

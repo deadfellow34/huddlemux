@@ -6,7 +6,7 @@ use crate::turn::Attempt;
 use huddlemux_core::{
     chores::{Chore, MAX},
     mode::Mode,
-    remote::bridge::{END_AGENT, OWN_TURNS},
+    remote::bridge::{CHORE_LOG, END_AGENT, OWN_TURNS},
 };
 use std::time::{Duration, Instant};
 
@@ -60,16 +60,27 @@ impl Target {
         let unknown = self.uncertain && self.delivery.live_ticket().is_some();
         unknown || !self.lost && self.beside != Beside::Nothing
     }
+    /// It goes on without the connection.
+    pub(crate) fn runs_on(&self) -> bool {
+        !self.terminal.is_empty() || self.delivery.live_ticket().is_some()
+    }
+    /// It goes on when this window closes. A message that is still on its way may not arrive.
+    pub(crate) fn outlives(&self) -> bool {
+        self.runs_on() && !self.delivery.pending_send()
+    }
     /// An answer that runs there ends with the connection. A persistent one and a terminal
     /// do not need it.
     pub(crate) fn needs_connection(&self) -> bool {
-        !self.lost && self.terminal.is_empty() && self.delivery.live_ticket().is_none()
+        !self.lost && !self.runs_on()
     }
     #[cfg(test)]
     pub(crate) fn runs_alone(&mut self) {
-        self.delivery.enabled = true;
         let mut ask = json!({"op":"send"});
         self.delivery.issue(&mut ask, true).unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn arrived(&mut self) {
+        self.delivery.acknowledged(true)
     }
     /// The host is asked again and again, so what it told of its commands still counts.
     pub(crate) fn tells_of_commands(&self, busy: bool) -> bool {
@@ -83,10 +94,10 @@ fn chore(v: &Value, known: &[Chore]) -> Option<Chore> {
     let old = known.iter().find(|c| c.id == id);
     let began = Instant::now().checked_sub(Duration::from_secs(number(v, "age")));
     sound.then(|| Chore {
-        title: get(v, "title").chars().take(300).collect(),
         since: old.map_or(began.unwrap_or_else(Instant::now), |c| c.since),
         ends: v["ends"] == true,
-        id,
+        workflow: v["workflow"] == true,
+        ..Chore::new(id, get(v, "title").chars().take(300).collect::<String>())
     })
 }
 
@@ -126,7 +137,7 @@ impl Tab {
     }
     /// A sub-agent of the last answer, or of those that the assistant gave by itself after
     /// it, still works.
-    pub(super) fn crew_goes_on(&self) -> bool {
+    pub(crate) fn crew_goes_on(&self) -> bool {
         let last = self.docs.last().and_then(|d| d.attempt.as_deref());
         let live = |a: &Attempt| a.agents.iter().any(|row| row.status.live());
         last.is_some_and(|a| a.id == self.turn) && self.own_chain().any(live)
@@ -145,7 +156,12 @@ impl Tab {
     pub(super) fn left_there(&mut self, v: &Value) {
         let rows = items(&v["chores"]).iter().take(MAX);
         let rows = rows.filter_map(|v| chore(v, self.chores())).collect();
-        self.left_running(rows)
+        self.left_running(rows);
+        for v in items(&v["chores"]).iter().take(MAX) {
+            if let Some(url) = v["page"].as_str() {
+                self.shows_page(get(v, "id").to_owned(), url.to_owned())
+            }
+        }
     }
     /// The assistant there has begun to answer without a message. That is shown as a turn,
     /// and what is to be asked of the host is given back. None when it has to wait.
@@ -194,6 +210,21 @@ impl App {
     /// Ends one sub-agent on the other computer.
     pub(crate) fn far_ends_agent(&self, id: u64, number: u64) -> Task<Msg> {
         self.ssh_request(id, Op::EndAgent, json!({"op":END_AGENT,"agent":number}))
+    }
+    /// The next question for the command in view there. It waits while anything else is asked
+    /// of that computer.
+    pub(super) fn far_chore_due(&mut self) -> Option<(u64, Op, Value)> {
+        let t = self.current();
+        let s = t.ssh.as_ref().filter(|_| t.looks_at_chore())?;
+        let link = self.ssh.links.get(&s.space)?;
+        let idle = Arc::strong_count(&link.pipe) == 1 && !link.pipe.closed();
+        if !idle || s.key == 0 || s.starting || t.loading {
+            return None;
+        }
+        let (id, knows) = (t.id, link.knows(CHORE_LOG));
+        let (serial, name) = self.chore_due(knows)?;
+        let ask = crate::chores::look::question(&name);
+        Some((id, Op::ChoreLog(serial), ask))
     }
     /// Ends one command there, by the name that the host has told.
     pub(crate) fn far_ends_chore(&self, id: u64, name: &str) -> Task<Msg> {

@@ -1,61 +1,47 @@
 //! The provider owns row order. A filter takes a snapshot of matching numbers
 //! so a status transition cannot move the row being clicked.
 use super::{Agent, Status};
+use crate::story::crew::{short::folded, state};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Filter {
-    Permission,
-    Waiting,
-    Stalled,
-    Running,
-    Done,
-}
-
-impl Filter {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Permission,
-        Self::Waiting,
-        Self::Stalled,
-        Self::Running,
-        Self::Done,
-    ];
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Permission => "İzin bekliyor",
-            Self::Waiting => "Bekliyor",
-            Self::Stalled => "Takıldı",
-            Self::Running => "Çalışıyor",
-            Self::Done => "Bitti",
+/// The states that occur, in the words of the rows, and how many there are of each. What
+/// waits for the user comes first.
+pub(crate) fn chips(rows: &[Agent]) -> Vec<(&'static str, usize)> {
+    let order = |a: &Agent| match a.status {
+        Status::Waiting if a.permission_wait => 0,
+        Status::Waiting => 1,
+        Status::Running => 2,
+        Status::Failed => 3,
+        Status::Lost => 4,
+        Status::Stopped => 5,
+        Status::Idle => 6,
+        Status::Complete => 7,
+    };
+    let mut told: Vec<(u8, &str, usize)> = Vec::new();
+    for a in rows {
+        match told.iter_mut().find(|(_, word, _)| *word == state(a)) {
+            Some((.., count)) => *count += 1,
+            None => told.push((order(a), state(a), 1)),
         }
     }
-    fn matches(self, row: &Agent) -> bool {
-        match self {
-            Self::Permission => row.status == Status::Waiting && row.permission_wait,
-            Self::Waiting => row.status == Status::Waiting,
-            Self::Stalled => {
-                matches!(row.status, Status::Failed | Status::Lost)
-                    || row.status == Status::Running && row.updated.elapsed().as_secs() >= 120
-            }
-            Self::Running => row.status == Status::Running,
-            Self::Done => !row.status.live(),
-        }
-    }
+    told.sort_by_key(|(order, ..)| *order);
+    told.into_iter().map(|(_, word, n)| (word, n)).collect()
 }
 
 #[derive(Default)]
 pub(crate) struct RosterView {
     pub query: String,
-    pub filter: Option<Filter>,
+    /// The word of a state.
+    pub filter: Option<&'static str>,
     selected: Vec<u64>,
     pub collapsed: Vec<u64>,
 }
 
 impl RosterView {
-    pub fn select(&mut self, rows: &[Agent], filter: Filter) {
+    pub fn select(&mut self, rows: &[Agent], filter: &'static str) {
         self.filter = (self.filter != Some(filter)).then_some(filter);
         self.selected = rows
             .iter()
-            .filter(|r| filter.matches(r))
+            .filter(|r| state(r) == filter)
             .map(|r| r.number)
             .collect();
     }
@@ -66,6 +52,21 @@ impl RosterView {
             self.collapsed.push(number);
         }
     }
+    /// The rows that are shown while the one at `current` is open, and how many more stand in
+    /// the line of those that are done. Whoever looks for one sees all that fit.
+    pub fn list(&self, rows: &[Agent], current: usize, open: bool) -> (Vec<(usize, usize)>, usize) {
+        let mut tree = self.tree(rows);
+        if self.filter.is_some() || !self.query.trim().is_empty() {
+            return (tree, 0);
+        }
+        let quiet = folded(rows, rows.get(current).map(|a| a.number));
+        let count = quiet.iter().filter(|q| **q).count();
+        let (mut shown, done): (Vec<_>, Vec<_>) = tree.drain(..).partition(|(i, _)| !quiet[*i]);
+        if open {
+            shown.extend(done)
+        }
+        (shown, count)
+    }
     pub fn tree(&self, rows: &[Agent]) -> Vec<(usize, usize)> {
         let query = self.query.trim().to_lowercase();
         if self.filter.is_some() || !query.is_empty() {
@@ -73,7 +74,10 @@ impl RosterView {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| self.filter.is_none() || self.selected.contains(&r.number))
-                .filter(|(_, r)| r.title.to_lowercase().contains(&query))
+                .filter(|(_, r)| {
+                    let has = |name: &str| name.to_lowercase().contains(&query);
+                    has(&r.name()) || has(&r.title)
+                })
                 .map(|(i, _)| (i, 0))
                 .collect();
         }

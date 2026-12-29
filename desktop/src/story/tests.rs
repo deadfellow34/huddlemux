@@ -599,6 +599,64 @@ fn what_is_being_read_does_not_fold_away() {
 }
 
 #[test]
+fn only_the_thought_that_goes_on_lies_open() {
+    let mut a = app(Connection::Codex);
+    thought(&mut a, "**Sırayı incelemek**\n\nSıra nerede?", Some(0));
+    let mut w = Window::new();
+    let mut line = |a: &App| has(&w.texts(a), "Düşündü");
+    let folded = |a: &App| {
+        let d = doc(a);
+        !d.pieces[0].open && !d.thinks(d.attempt.as_ref().unwrap(), 0)
+    };
+    assert!(!folded(&a) && !line(&a));
+    step(&mut a, "1", "read", "src/a.rs");
+    assert!(folded(&a) && line(&a));
+    let mut w = Window::new();
+    assert!(has(&w.texts(&a), "Sırayı incelemek"));
+    // A press opens it, and it stays open for the reader.
+    w.click(&mut a, "Düşündü");
+    assert!(!folded(&a) && !has(&w.texts(&a), "Sırayı incelemek"));
+    text(&mut a, "Buldum.");
+    done(&mut a);
+    let _ = a.update(Msg::Expand(1, true));
+    assert!(!folded(&a));
+    w.click(&mut a, "Düşündü");
+    assert!(folded(&a));
+    // Words that are looked for there open it.
+    a.uncover(1, 0);
+    assert!(!folded(&a));
+}
+
+#[test]
+fn thoughts_and_steps_are_hidden_by_two_switches() {
+    let mut a = app(Connection::Codex);
+    thought(&mut a, "Sıra nerede?", Some(0));
+    step(&mut a, "1", "read", "src/a.rs");
+    remark(&mut a, "Dosyaya bakıyorum.");
+    let mut w = Window::new();
+    let mut shown = |a: &App| {
+        let texts = w.texts(a);
+        let words = ["Düşündü", "a.rs"].map(|words| has(&texts, words));
+        let d = doc(a);
+        let said = view::Part::Piece(1);
+        (
+            words,
+            a.parts(d, d.attempt.as_ref().unwrap()).contains(&said),
+        )
+    };
+    assert_eq!(shown(&a), ([true, true], true));
+    a.prefs.reading.thoughts = false;
+    assert_eq!(shown(&a), ([false, true], true));
+    let kept = crate::platform::Prefs::parse(a.prefs.encode().as_bytes());
+    assert!(!kept.reading.thoughts && kept.steps);
+    a.prefs.reading.thoughts = true;
+    a.prefs.steps = false;
+    assert_eq!(shown(&a), ([true, false], true));
+    let kept = crate::platform::Prefs::parse(a.prefs.encode().as_bytes());
+    assert!(kept.reading.thoughts && !kept.steps);
+}
+
+#[test]
 fn a_long_group_shows_its_newest_steps() {
     let mut a = app(Connection::Codex);
     for n in 0..9 {

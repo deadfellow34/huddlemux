@@ -1,7 +1,7 @@
 //! What Claude Code may do without asking until its process ends, and the same
 //! in words. A rule here is only ever one of the session: with any other place
 //! the CLI would write it into the user's settings.
-use super::plain;
+use super::{browser, plain};
 use crate::json::{Value, quote};
 
 pub(super) struct Offer {
@@ -17,13 +17,15 @@ const TEXT: usize = 2000;
 const EDITS: &str = "proje klasöründeki dosya değişiklikleri ile mkdir, touch, mv, cp, rm, rmdir ve sed gibi dosya komutları";
 
 /// The CLI proposes what fits the request. That is taken when all of it can be
-/// put into words, else the rule is for the whole tool.
+/// put into words, else the rule is for the whole tool. For the browser that would be every
+/// site, also those that only the page wants, so there it is not offered.
 pub(super) fn offer(req: &Value<'_>) -> Option<Offer> {
     if req["suppress_always_allow_rule"].yes() || req["managed_rules_only"].yes() {
         return None;
     }
     proposed(req).or_else(|| {
         let tool = req["tool_name"].text();
+        (!browser(tool)).then_some(())?;
         Some(Offer {
             text: sentence(&[scope(req, tool, &Value::Null)?]),
             updates: add(&[format!(r#"{{"toolName":{}}}"#, quote(tool))]),
@@ -107,6 +109,9 @@ fn scope(req: &Value<'_>, tool: &str, content: &Value<'_>) -> Option<String> {
     let all = |rule: &str| rule.contains('*') && rule.trim_matches([' ', ':', '*']).is_empty();
     let rule = match content {
         Value::Null if shell => return Some(format!("bütün {tool} komutları")),
+        Value::Null if browser(tool) => {
+            return Some(format!("“{tool}” aracının bütün sitelerdeki çağrıları"));
+        }
         Value::Null => return Some(format!("“{tool}” aracının bütün çağrıları")),
         Value::String(rule) if shell && all(rule) => return scope(req, tool, &Value::Null),
         Value::String(rule) => rule.as_ref(),
@@ -210,6 +215,26 @@ mod tests {
         for all in ["*", ":*", " :*", "**"] {
             assert_eq!(text("ls -la", all), "bütün Bash komutları", "{all}");
         }
+    }
+
+    #[test]
+    fn a_yes_for_the_browser_never_reaches_further_than_claude_code_proposed() {
+        let tool = "mcp__claude-in-chrome__computer";
+        let asked = |rule: &str| {
+            let list = format!(r#","permission_suggestions":[{rule}]"#);
+            asked(tool, "ls", &list)
+        };
+        // Nothing that can be said is no yes for all sites.
+        assert!(asked("").is_none());
+        assert!(asked(r#"{"type":"setMode","mode":"auto","destination":"session"}"#).is_none());
+        let whole = format!(
+            r#"{{"type":"addRules","behavior":"allow","rules":[{{"toolName":"{tool}"}}]}}"#
+        );
+        let text = asked(&whole).unwrap().text;
+        assert!(text.contains("bütün sitelerdeki çağrıları"), "{text}");
+        let site = whole.replace(r#"computer""#, r#"computer","ruleContent":"domain:a.dev""#);
+        let text = asked(&site).unwrap().text;
+        assert!(text.contains("computer(domain:a.dev)"), "{text}");
     }
 
     #[test]

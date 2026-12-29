@@ -5,7 +5,7 @@
 use crate::{connection::Connection, stream::Sink, system};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -28,7 +28,10 @@ pub fn key(c: Connection, id: &str) -> u64 {
     crate::cache::hash((c, id))
 }
 fn place(key: u64, kind: &str) -> Result<PathBuf, String> {
-    let dir = system::own()?.join("asks");
+    place_in(&system::own()?, key, kind)
+}
+fn place_in(own: &Path, key: u64, kind: &str) -> Result<PathBuf, String> {
+    let dir = own.join("asks");
     system::private(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join(format!("{key:016x}.{kind}")))
 }
@@ -56,9 +59,13 @@ pub fn busy(key: u64) -> Option<system::Lock> {
 fn works(key: u64) -> bool {
     place(key, "busy").is_ok_and(|p| p.exists() && system::lock(&p, false).is_err())
 }
-struct Request(PathBuf);
+pub(crate) struct Request(PathBuf);
 impl Request {
-    fn renew(&self) -> Result<(), String> {
+    /// For whoever needs the chat for a moment without a message.
+    pub(crate) fn of(own: &Path, key: u64) -> Result<Self, String> {
+        Ok(Self(place_in(own, key, "ask")?))
+    }
+    pub(crate) fn renew(&self) -> Result<(), String> {
         fs::write(&self.0, "").map_err(|e| e.to_string())
     }
 }

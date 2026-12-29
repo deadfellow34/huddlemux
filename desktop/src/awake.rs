@@ -71,7 +71,7 @@ impl App {
     /// long as this one is connected to it.
     fn works_here(&self) -> bool {
         use crate::{app::Tab, ssh::Target};
-        let works = |t: &Tab| t.busy || t.helpers() > 0;
+        let works = |t: &Tab| t.busy || t.helpers() > 0 || t.goes_on_after();
         let ours = |t: &Tab| t.ssh.as_ref().is_none_or(Target::needs_connection);
         let answers = |t: &Tab| ours(t) && works(t) && !t.waiting();
         self.list.active > 0 || self.tabs.iter().any(answers)
@@ -85,7 +85,7 @@ impl App {
         let on = self.prefs.awake;
         setting(
             "Çalışırken bilgisayar uyumasın",
-            "Burada bir yanıt veya görev ya da SSH ile bağlı bir yanıt çalışırken. Kalıcı oturumlar bağlantısız da sürer, onlar sayılmaz. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.",
+            "Burada bir yanıt veya görev sürerken. SSH ile açtığın bilgisayardaki yanıtlar bağlantısız da sürüyorsa sayılmaz. Ekran kararabilir, kapağı kapatınca bilgisayar yine uyur.",
             switch(on, Set::Awake(!on).into(), c),
             c,
         )
@@ -177,7 +177,7 @@ mod tests {
             .clear()));
         assert!(!look(&mut |a| a.tab().ssh.as_mut().unwrap().lost = true));
         assert!(look(&mut |a| a.tab().ssh.as_mut().unwrap().lost = false));
-        // With "Kalıcı oturumlar" it goes on without this computer.
+        // Such an answer goes on without this computer.
         assert!(!look(&mut |a| a.tab().ssh.as_mut().unwrap().runs_alone()));
         assert!(look(&mut |a| {
             let s = a.tab().ssh.as_mut().unwrap();

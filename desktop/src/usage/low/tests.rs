@@ -211,10 +211,10 @@ fn ssh_prefers_measured_quota_and_skips_exhausted_and_stale_readings() {
     assert_eq!(a.stand_in_choice(), Some((Connection::Codex, true)));
     a.usage.report.cards.push(quota(other, 35));
     assert_eq!(a.stand_in_choice(), Some((other, false)));
-    let choices = a.alternative_details();
-    assert_eq!(choices.len(), 2);
-    assert!(choices[0].contains(other.label()));
-    assert!(choices[1].contains("Codex"));
+    assert_eq!(
+        a.alternative_line().as_deref(),
+        Some("Antigravity’de 5 saatlik %65 kaldı")
+    );
     a.usage.report.cards.push(quota(Connection::Codex, 100));
     assert_eq!(a.stand_in(), Some(other));
     a.usage.report.cards[0] = quota(other, 100);
@@ -300,11 +300,13 @@ fn local_fallback_checks_live_units_before_recommending_a_provider() {
     };
     a.asked.cards = cards(0, time::now());
     assert_eq!(a.stand_in_choice(), None);
-    let details = a.alternative_details();
-    assert!(details.iter().any(|s| s.contains("Kalan 0")));
-    assert!(!details.iter().any(|s| s.contains("Öneri · kota var")));
+    assert_eq!(a.alternative_line(), None);
     a.asked.cards = cards(1, time::now());
     assert_eq!(a.stand_in_choice(), Some((agy, false)));
+    assert_eq!(
+        a.alternative_line().as_deref(),
+        Some("Antigravity’de 1 istek kaldı")
+    );
     a.asked.cards.pop();
     assert_eq!(
         a.stand_in_choice(),
@@ -313,6 +315,7 @@ fn local_fallback_checks_live_units_before_recommending_a_provider() {
     );
     a.asked.cards = cards(0, time::now() - 2 * HOUR);
     assert_eq!(a.stand_in_choice(), Some((agy, true)), "stale is unknown");
+    assert_eq!(a.alternative_line(), None, "nobody has measured it");
 }
 
 #[test]
@@ -399,4 +402,23 @@ fn a_used_up_group_of_agy_warns_only_the_chats_with_its_models() {
     a.tab().state.model = "gemini-4-neon-high".into();
     let _ = a.tell_low();
     assert!(a.toast.is_some());
+}
+
+#[test]
+fn the_card_of_a_used_up_quota_has_one_plain_line_and_no_message_over_it() {
+    let mut a = used_up("");
+    let mut cards = vec![quota(Connection::Codex, 26)];
+    let mut week = cards[0].windows[0].clone();
+    (week.minutes, week.period, week.remaining) = (10080, "Haftalık".into(), Some(42.));
+    cards[0].windows.insert(0, week);
+    a.asked.cards = cards;
+    let line = "Codex’te haftalık %42, 5 saatlik %74 kaldı";
+    assert_eq!(a.alternative_line().as_deref(), Some(line));
+    let texts = Window::new().texts(&a);
+    assert!(texts.iter().any(|t| t == line), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Ölçülmedi")));
+    // The card of the open answer says it, so nothing lies over the words.
+    a.prefs.warn_low = true;
+    a.tab().limits = reading(100, time::now() + HOUR);
+    assert_eq!(said(&mut a), None);
 }

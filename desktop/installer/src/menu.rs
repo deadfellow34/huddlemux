@@ -29,8 +29,7 @@ pub fn offer(user: &RegKey, gui: &Path) -> io::Result<()> {
     Ok(())
 }
 /// Whether the menu has it for this program.
-#[cfg(test)]
-fn offers(user: &RegKey, gui: &Path) -> bool {
+pub fn offers(user: &RegKey, gui: &Path) -> bool {
     KEYS.iter().all(|key| {
         let run = user.open_subkey(format!(r"{key}\command"));
         let line = run.and_then(|run| run.get_value::<String, _>(""));

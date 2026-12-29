@@ -51,7 +51,7 @@ pub struct Quote {
     pub at: Range<usize>,
 }
 impl Quote {
-    fn cut(text: &str, at: Range<usize>, mine: bool) -> Self {
+    pub(super) fn cut(text: &str, at: Range<usize>, mine: bool) -> Self {
         let before = &text[..at.start];
         let start = before.char_indices().rev().nth(BEFORE);
         let start = start.map(|(i, _)| {
@@ -228,12 +228,18 @@ fn quote(message: Message, words: &Words) -> Option<Quote> {
 impl App {
     /// Whether words like these can be looked for in messages.
     pub(super) fn can_hunt(&self, typed: &str) -> bool {
+        if self.current().ssh.is_some() {
+            return self.can_hunt_there(typed);
+        }
         let long = typed.trim().chars().nth(LETTERS - 1).is_some();
         let kept = || self.library.rows.iter().any(|r| r.chat.source.is_some());
-        long && self.current().ssh.is_none() && kept()
+        long && kept()
     }
     /// Starts to look for what is in the field, unless that is already done.
     pub(super) fn hunt(&mut self) -> Task<Msg> {
+        if self.current().ssh.is_some() {
+            return self.far_hunt();
+        }
         let typed = self.palette.typed.clone();
         if self.palette.level != Level::Chats || !self.can_hunt(&typed) {
             self.palette.hunt = None;
@@ -293,6 +299,9 @@ impl App {
         next.map_or_else(Task::none, |next| go_on(job, next, Duration::ZERO))
     }
     pub(super) fn more_hits(&mut self) -> Task<Msg> {
+        if self.palette.far.is_some() {
+            return self.more_far_hits();
+        }
         let Some(hunt) = &mut self.palette.hunt else {
             return Task::none();
         };
@@ -318,7 +327,9 @@ impl App {
         Task::batch([task, self.palette_reveal()])
     }
     pub(super) fn hunt_scope(&self) -> Option<String> {
-        let h = self.palette.hunt.as_ref()?;
+        let Some(h) = &self.palette.hunt else {
+            return self.far_scope();
+        };
         let done = h.hits.len() + h.without.len();
         let all = h.job.order.len();
         Some(format!(

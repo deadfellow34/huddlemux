@@ -19,7 +19,7 @@ use huddlemux_core::{
     connection::Connection,
     handoff::{self, Transfer},
     json::{Value, quote},
-    model,
+    model, naming,
     secrets::mask,
 };
 use iced::{
@@ -139,7 +139,10 @@ impl Source {
 /// hold what is hidden there.
 fn told<'a>(title: &'a str, said: &[(bool, String)]) -> &'a str {
     let first = said.iter().find(|(user, _)| *user);
-    let named = |text: &str| model::title(text).starts_with(title.trim_end_matches('…'));
+    let named = |text: &str| {
+        let title = title.trim_end_matches('…');
+        naming::of(text).starts_with(title) || model::title(text).starts_with(title)
+    };
     let hidden = first.is_some_and(|(_, text)| {
         named(text) && !handoff::shared(text).is_some_and(|safe| named(&safe))
     });

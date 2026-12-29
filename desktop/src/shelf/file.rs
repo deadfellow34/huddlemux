@@ -144,7 +144,7 @@ impl Kept {
 pub fn text(home: &Path) -> io::Result<Option<Vec<u8>>> {
     shared::text(&home.join(NAME))
 }
-fn read_in(home: &Path) -> Result<Kept, String> {
+pub(crate) fn read_in(home: &Path) -> Result<Kept, String> {
     match text(home).map_err(|e| format!("{NAME} okunamadı. {e}"))? {
         Some(text) => Kept::parse(&text).ok_or_else(|| {
             format!("{NAME} bozuk. Huddlemux bu dosyaya dokunmaz, düzelt ya da taşı.")
@@ -163,9 +163,14 @@ pub fn store(edit: &Edit) -> Result<Option<Kept>, String> {
     store_in(&system::own()?, edit).map(Some)
 }
 pub fn store_in(home: &Path, edit: &Edit) -> Result<Kept, String> {
+    change_in(home, |kept| kept.apply(edit))
+}
+/// Changes what the file says at this moment.
+pub fn change_in(home: &Path, does: impl FnOnce(&mut Kept)) -> Result<Kept, String> {
+    system::private(home).map_err(|e| e.to_string())?;
     let _lock = hold(home, "desktop-shelf")?;
     let mut kept = read_in(home)?;
-    kept.apply(edit);
+    does(&mut kept);
     system::atomic(&home.join(NAME), kept.encode().as_bytes()).map_err(|e| e.to_string())?;
     Ok(kept)
 }

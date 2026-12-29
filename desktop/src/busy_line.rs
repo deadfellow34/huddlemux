@@ -249,12 +249,32 @@ impl Line {
     }
 }
 
+impl Tab {
+    /// The slot over the message box has a line.
+    pub(crate) fn lined(&self) -> bool {
+        self.live().is_some() || self.goes_on_after()
+    }
+    /// The answer is there, and its sub-agents or a workflow still work.
+    fn after_line(&self) -> Option<Line> {
+        let label = self.after_words()?;
+        Some(Line {
+            tone: Tone::Live,
+            label,
+            original: None,
+            detail: String::new(),
+            meta: String::new(),
+            quiet: None,
+        })
+    }
+}
 impl App {
-    /// The busy line of the current tab: Some exactly while `Tab::live` is,
+    /// The busy line of the current tab: Some exactly while `Tab::lined` is true,
     /// which also decides the message list padding.
     pub(crate) fn busy_line(&self) -> Option<Line> {
         let t = self.current();
-        let a = t.live()?;
+        let Some(a) = t.live() else {
+            return t.after_line();
+        };
         let p = &self.prefs;
         let summary = p.show_summary(a.connection);
         let quiet_answer = t
@@ -268,10 +288,10 @@ impl App {
         };
         // The same words as in the row of the step. They stay in this window.
         let step = a.running().filter(|_| summary && p.steps);
-        let about = step.map(|step| about(step, &t.chat.cwd));
+        let about = step.map(|step| about(step, &self.chat_dir()));
         let facts = Facts {
             cancelled: t.cancelled,
-            waiting: t.pending.first().map(|r| Want::of(&r.ask)),
+            waiting: t.wants(),
             // Queued or Starting, or the local "Bağlanıyor" phase, until the
             // provider sends anything (SSH stays Queued until the first delta).
             starting: quiet_answer
@@ -315,7 +335,9 @@ pub(crate) fn silence(t: &Tab, a: &Attempt) -> Option<u64> {
     (!blind).then(|| a.last_event.unwrap_or(a.start).elapsed().as_secs())
 }
 
-pub fn view<'a>(l: Line, provider: Provider, c: Ink) -> El<'a> {
+/// `lit`: the window may move, see `App::gleams`.
+pub fn view<'a>(l: Line, provider: Provider, lit: bool, c: Ink) -> El<'a> {
+    let lit = lit && l.tone == Tone::Live;
     let sign = match l.tone {
         Tone::Live => crate::kit::mark(provider, ICON_SIZE, c),
         Tone::Approval => glyph("shield", c.gold, ICON_SIZE),
@@ -345,11 +367,11 @@ pub fn view<'a>(l: Line, provider: Provider, c: Ink) -> El<'a> {
         )
         .into(),
     };
+    let head = row![sign, label].spacing(ROW_SPACING).align_y(Center);
     let body = row![
-        sign,
-        label,
+        crate::motion::gleam(head, lit, c.bg),
         (!l.detail.is_empty()).then(|| word(l.detail, c.muted)),
-        word(format!("({})", l.meta), c.muted),
+        (!l.meta.is_empty()).then(|| word(format!("({})", l.meta), c.muted)),
         l.quiet.map(|q| word(format!("· {q}"), c.gold)),
     ]
     .spacing(ROW_SPACING)

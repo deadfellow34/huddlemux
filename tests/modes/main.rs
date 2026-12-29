@@ -26,6 +26,7 @@ mod chores;
 mod claude;
 mod codex;
 mod live;
+mod next;
 mod orders;
 mod persona;
 mod quota;

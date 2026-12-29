@@ -8,6 +8,9 @@ use std::{
     sync::Arc,
 };
 
+mod extent;
+pub(crate) use extent::extent;
+
 /// The most pictures one message can hold.
 pub const MOST: usize = 10;
 /// The largest file, and the most that those of one message hold together. Most
@@ -48,7 +51,7 @@ impl From<&fs::Metadata> for FileVersion {
     }
 }
 /// What the first bytes say a file is. Its name does not count.
-fn mime(head: &[u8]) -> Option<&'static str> {
+pub(crate) fn mime(head: &[u8]) -> Option<&'static str> {
     match head {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),

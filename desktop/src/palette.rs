@@ -1,5 +1,6 @@
 //! One field that finds everything: commands, chats, projects and settings.
 //! A command can open a list of its own in place of the first one.
+mod far_hunt;
 #[cfg(not(feature = "visual-test"))]
 mod hunt;
 #[cfg(feature = "visual-test")]
@@ -128,6 +129,8 @@ pub enum Move {
     Scrolled(f32),
     /// Messages with the words were found, or a part of the chats has none.
     Hunted(Trail, Round),
+    /// The same from another computer.
+    FarHunted(far_hunt::Trail, Result<(far_hunt::Round, usize), String>),
     MoreHits,
     SearchHost,
     HostResults(remote_hunt::RemoteResults),
@@ -248,6 +251,7 @@ pub struct Palette {
     offset: f32,
     /// The words are looked for in messages too.
     hunt: Option<Hunt>,
+    far: Option<far_hunt::FarHunt>,
     remote_hunt: Option<remote_hunt::RemoteHunt>,
     chats: Vec<Entry>,
     projects: Vec<Entry>,
@@ -257,9 +261,14 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The messages are looked through as well.
+    fn hunts(&self) -> bool {
+        self.hunt.is_some() || self.far.is_some()
+    }
     /// Messages are still being looked through.
     fn hunting(&self) -> bool {
         self.hunt.as_ref().is_some_and(|hunt| hunt.on)
+            || self.far.as_ref().is_some_and(|far| far.on)
     }
 }
 
@@ -334,6 +343,7 @@ impl App {
                     self.fetch_level(),
                 ]);
             }
+            Move::FarHunted(trail, told) => return self.far_hunted(trail, told),
             _ if !self.palette_open() => {}
             // The field tells of a Backspace in an empty field this way.
             Move::Typed(s) if s.is_empty() && self.palette.typed.is_empty() => {
@@ -358,7 +368,7 @@ impl App {
             Move::HostResults(result) => self.host_results(result),
             Move::MoreHits => return self.more_hits(),
             Move::RetryHunt => {
-                self.palette.hunt = None;
+                (self.palette.hunt, self.palette.far) = (None, None);
                 let task = self.hunt();
                 self.refill();
                 return task;
@@ -640,9 +650,10 @@ impl App {
                 }
                 (items, rest)
             }
-            Level::Chats if self.palette.hunt.is_some() => {
-                let hits = self.hits();
-                let over = self.palette.hunt.as_ref().is_some_and(|h| !h.on);
+            Level::Chats if self.palette.hunts() => {
+                let mut hits = self.hits();
+                hits.extend(self.far_hits());
+                let over = !self.palette.hunting();
                 let most = if hits.is_empty() && over { MOST } else { NAMES };
                 let chats = &self.palette.chats;
                 let (mut items, rest) = one_kind(chats, &query, "Sohbetler", most);
@@ -675,6 +686,7 @@ impl App {
         };
         if !orders_only {
             self.host_rows(&mut items);
+            items.extend(self.hunt_behind());
         }
         self.palette.items = items;
         self.palette.rest = rest;

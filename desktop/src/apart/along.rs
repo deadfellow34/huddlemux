@@ -9,6 +9,7 @@ use crate::{
     fit::fit,
     git::view::switch,
     kit::scroll,
+    reader::space_of,
     theme::{Ink, surface, weight},
     view::{El, glyph, small},
 };
@@ -43,7 +44,8 @@ pub(crate) fn read(v: &Value<'_>) -> Vec<(PathBuf, Vec<String>)> {
         let mut all = v.items().iter().map(|v| v.text().to_owned());
         let dir = PathBuf::from(all.next()?);
         let names: Vec<_> = all.filter(|name| !name.is_empty()).take(MOST).collect();
-        (dir.is_absolute() && !names.is_empty()).then_some((dir, names))
+        let known = dir.is_absolute() || space_of(&dir).is_some();
+        (known && !names.is_empty()).then_some((dir, names))
     };
     v.items().iter().filter_map(one).take(KEPT).collect()
 }

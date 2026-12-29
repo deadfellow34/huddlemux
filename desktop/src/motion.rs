@@ -1,12 +1,13 @@
-//! What appears slides the last bit of its way, so the eye sees where it comes
-//! from. Only the drawing moves: a press hits the right place at once. Whoever
+//! What appears slides the last bit of its way and gets clear on it, so the eye sees where
+//! it comes from. Only the drawing moves: a press hits the right place at once. Whoever
 //! has asked the system for less motion sees everything in its place.
 use crate::{
     app::{App, Msg, blocking},
+    theme::Ink,
     view::El,
 };
 use iced::{
-    Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector,
+    Border, Color, Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
         widget::{Operation, Tree, tree},
@@ -15,22 +16,40 @@ use iced::{
 };
 use std::time::{Duration, Instant};
 
-const TIME: Duration = Duration::from_millis(220);
+mod gleam;
+mod turned;
+pub(crate) use gleam::gleam;
+pub(crate) use turned::Turned;
+
+const TIME: Duration = Duration::from_millis(280);
 
 /// When it was drawn first, and how much of the way is left.
 struct Way {
     since: Option<Instant>,
     left: f32,
 }
+/// What lies over something that is not all there yet: the colour behind its words, and how
+/// round its corners are.
+#[derive(Clone, Copy)]
+pub(crate) struct Veil(pub Color, pub f32);
+impl Veil {
+    /// For a card over the page, see `navigation::card`.
+    pub fn card(c: Ink) -> Self {
+        Self(c.layer, 16.)
+    }
+}
 struct Arrives<'a> {
     content: El<'a>,
     from: f32,
+    veil: Veil,
     since: Option<Instant>,
+    /// Without a time it stands in its place.
+    rests: bool,
 }
-/// Silky quartic ease-out: snappy start, feather-soft settle.
+/// Silky cubic ease-out: snappy start, feather-soft settle.
 fn left(passed: Duration) -> f32 {
     let gone = (passed.as_secs_f32() / TIME.as_secs_f32()).min(1.);
-    (1. - gone).powi(4)
+    (1. - gone).powi(3)
 }
 
 impl App {
@@ -39,14 +58,15 @@ impl App {
         self.prefs.motion && !self.calm && !cfg!(feature = "visual-test")
     }
     /// It comes from so far below its place, or from above with a negative number.
-    pub(crate) fn arrives<'a>(&self, content: impl Into<El<'a>>, from: f32) -> El<'a> {
-        self.arrives_at(content, from, None)
+    pub(crate) fn arrives<'a>(&self, content: impl Into<El<'a>>, from: f32, veil: Veil) -> El<'a> {
+        self.arrives_at(content, from, veil, None)
     }
     /// The same for something that is drawn anew whenever it scrolls into view.
     pub(crate) fn arrives_at<'a>(
         &self,
         content: impl Into<El<'a>>,
         from: f32,
+        veil: Veil,
         since: Option<Instant>,
     ) -> El<'a> {
         let content = content.into();
@@ -56,7 +76,26 @@ impl App {
         El::new(Arrives {
             content,
             from,
+            veil,
             since,
+            rests: false,
+        })
+    }
+    /// The same for something that is there also without a time. It is wrapped in any case, so
+    /// that nothing in it loses its state when it has come or when the motion is switched.
+    pub(crate) fn settles<'a>(
+        &self,
+        content: impl Into<El<'a>>,
+        from: f32,
+        veil: Veil,
+        since: Option<Instant>,
+    ) -> El<'a> {
+        El::new(Arrives {
+            content: content.into(),
+            from,
+            veil,
+            since: since.filter(|_| self.moves()),
+            rests: true,
         })
     }
 }
@@ -116,7 +155,7 @@ impl Widget<Msg, Theme, Renderer> for Arrives<'_> {
         tree::Tag::of::<Way>()
     }
     fn state(&self) -> tree::State {
-        let there = self.since.is_some_and(|at| at.elapsed() >= TIME);
+        let there = self.since.map_or(self.rests, |at| at.elapsed() >= TIME);
         tree::State::new(Way {
             since: self.since,
             left: if there { 0. } else { 1. },
@@ -150,13 +189,26 @@ impl Widget<Msg, Theme, Renderer> for Arrives<'_> {
     ) {
         let content = self.content.as_widget();
         let tree_ = &tree.children[0];
-        // Sub-pixel 0.25px quantization avoids harsh 1px stepping on HiDPI/120Hz displays.
-        let way = (self.from * tree.state.downcast_ref::<Way>().left * 4.).round() / 4.;
-        if way == 0. {
+        let left = tree.state.downcast_ref::<Way>().left;
+        if left == 0. {
             return content.draw(tree_, r, theme, style, layout, cursor, viewport);
         }
+        // Sub-pixel 0.25px quantization avoids harsh 1px stepping on HiDPI/120Hz displays.
+        let way = (self.from * left * 4.).round() / 4.;
+        let (Veil(color, round), bounds) = (self.veil, layout.bounds());
         r.with_translation(Vector::new(0., way), |r| {
-            content.draw(tree_, r, theme, style, layout, cursor, viewport)
+            content.draw(tree_, r, theme, style, layout, cursor, viewport);
+            // The frame around it does not move along.
+            let frame = *viewport + Vector::new(0., -way);
+            let Some(seen) = bounds.intersection(&frame) else {
+                return;
+            };
+            let veil = renderer::Quad {
+                bounds,
+                border: Border::default().rounded(round),
+                ..Default::default()
+            };
+            r.with_layer(seen, |r| r.fill_quad(veil, color.scale_alpha(left)))
         })
     }
     fn operate(
@@ -237,7 +289,7 @@ mod tests {
     fn whoever_wants_less_motion_gets_none() {
         let mut a = App::new().0;
         let wraps = |a: &App| {
-            let card = a.arrives(iced::widget::space(), 8.);
+            let card = a.arrives(iced::widget::space(), 8., Veil(Color::BLACK, 0.));
             card.as_widget().tag() == tree::Tag::of::<Way>()
         };
         assert_eq!(wraps(&a), !cfg!(feature = "visual-test"));

@@ -9,8 +9,11 @@ use crate::{
     navigation::{toggle, tool},
     shortcuts::Do,
     sidebar::act::{Act, FIELD},
+    ssh::places::{self, Anchor},
+    stand::Stand,
     theme::{Ink, RADIUS, control, surface, weight},
     view::{El, cut, glyph, line, small},
+    waiting::Said,
 };
 use iced::{
     Alignment::Center,
@@ -107,6 +110,9 @@ impl App {
         if self.has_git() {
             bar = bar.push(self.changes_button(c))
         }
+        if !self.extra.bar.on && !narrow {
+            bar = bar.push(self.bell(34., c))
+        }
         if show_tasks {
             let hint = Do::Tasks.hint("Görevler");
             bar = bar.push(toggle("tasks", hint, Msg::Tasks, self.tasks, c))
@@ -186,8 +192,11 @@ impl App {
         }
         let project = self.project_name(t);
         let project = (!narrow && !project.is_empty()).then(|| {
-            let msg = Msg::from(Act::Folder(t.chat.cwd.clone()));
-            let apart = t.ssh.is_none() && self.is_copy(&t.chat.cwd);
+            let msg = match t.ssh.is_some() {
+                true => places::Act::Open(Anchor::Head).into(),
+                false => Msg::from(Act::Folder(t.chat.cwd.clone())),
+            };
+            let apart = self.is_copy(&self.chat_ground(t));
             let sign = apart.then(|| glyph(crate::apart::SIGN, c.muted, 14.));
             let label = if t.free() {
                 fit::own(project)
@@ -201,9 +210,10 @@ impl App {
             let face = button(name.spacing(5).align_y(Center))
                 .padding([6, 7])
                 .style(|t, s| control(t, s, false))
-                .on_press_maybe(t.ssh.is_none().then(|| msg.clone()));
+                .on_press(msg.clone());
             let hint = if t.ssh.is_some() {
-                self.ssh_link().map_or(String::new(), |l| l.place())
+                let place = self.ssh_link().map_or(String::new(), |l| l.place());
+                format!("{place}\nBaşka bir proje seç")
             } else {
                 let own = if apart {
                     "Projenin kendi dalı olan bir kopyasında çalışıyor\n"
@@ -212,11 +222,7 @@ impl App {
                 };
                 format!("{own}{}\nKlasörü göster", t.chat.cwd.display())
             };
-            let face = if t.ssh.is_none() {
-                focusable(face.into(), msg)
-            } else {
-                face.into()
-            };
+            let face = container(focusable(face.into(), msg)).id(Anchor::Head.name());
             row![
                 tip(face, hint, tooltip::Position::Bottom),
                 small("/", c.strong)
@@ -239,63 +245,77 @@ impl App {
         };
         row![project, title].spacing(1).align_y(Center).into()
     }
+    /// Other chats that stand still until the user says something.
+    fn waiting_flag(&self, others: &[Said], c: Ink) -> Option<El<'_>> {
+        let mut waiting = others.iter().filter(|s| s.row.stand == Stand::Waits);
+        let first = waiting.next()?;
+        let more = waiting.count();
+        // The title of the open chat comes before that of another one.
+        // Without its name it must not read as the state of the open chat.
+        let words = match (more, first.row.want, self.pane_width() < ROOMY) {
+            (0, Some(want), false) => format!("{} {}", cut(&first.row.title, 24), want.of_chat()),
+            (n, _, true) => format!("{} sohbet bekliyor", n + 1),
+            (n, _, false) => format!("{} sohbet seni bekliyor", n + 1),
+        };
+        let sign = match (more, first.row.want) {
+            (0, Some(want)) => want.sign(),
+            _ => "chat",
+        };
+        let (hint, msg) = Self::leads(first, more);
+        Some(flag(sign, words, c.gold, hint, msg))
+    }
+    /// Answers and failures of other chats that nobody has seen. One that waits says more,
+    /// and there is no room for both.
+    fn news_flag(&self, others: &[Said], narrow: bool, c: Ink) -> Option<El<'_>> {
+        let count = |stand| others.iter().filter(|s| s.row.stand == stand).count();
+        if narrow && count(Stand::Waits) > 0 {
+            return None;
+        }
+        let news = |s: &&Said| s.row.stand != Stand::Waits;
+        let first = others.iter().find(news)?;
+        let (failed, ready) = (count(Stand::Failed), count(Stand::Ready));
+        let words = match (failed, ready) {
+            (0, n) => format!("{n} yanıt hazır"),
+            (n, 0) => format!("{n} hata"),
+            (failed, ready) => format!("{failed} hata, {ready} yanıt"),
+        };
+        let (sign, tone) = match failed {
+            0 => ("check", c.muted),
+            _ => ("warn", c.red),
+        };
+        let (hint, msg) = Self::leads(first, failed + ready - 1);
+        Some(flag(sign, words, tone, hint, msg))
+    }
+    /// The way to one chat, or to the next of several.
+    fn leads(first: &Said, more: usize) -> (String, Msg) {
+        match more {
+            0 => (
+                format!("{} sohbetini aç", first.row.title),
+                first.open.clone(),
+            ),
+            _ => (Do::Waiting.hint("Sıradakine geç"), Msg::Do(Do::Waiting)),
+        }
+    }
     fn flags(&self, narrow: bool, c: Ink) -> Vec<El<'_>> {
-        let t = self.current();
         let mut flags = Vec::new();
         // The sidebar says so itself while it is open.
-        let others = self.tabs.iter().filter(|u| u.id != t.id);
-        let mut waiting = others.filter_map(|u| u.wants().map(|want| (u, want)));
-        if self.left_width() == 0.
-            && let Some((first, want)) = waiting.next()
-        {
-            let more = waiting.count();
-            // The title of the open chat comes before that of another one.
-            // Without its name it must not read as the state of the open chat.
-            let words = match (more, self.pane_width() < ROOMY) {
-                (0, false) => format!("{} {}", cut(&first.title, 24), want.of_chat()),
-                (n, true) => format!("{} sohbet bekliyor", n + 1),
-                (n, false) => format!("{} sohbet seni bekliyor", n + 1),
-            };
-            let sign = if more == 0 { want.sign() } else { "chat" };
-            let (hint, msg) = match more {
-                0 => {
-                    let hint = format!("{} sohbetini aç", first.title);
-                    (hint, Msg::Focus(first.id))
-                }
-                _ => (Do::Waiting.hint("Sıradakine geç"), Msg::Do(Do::Waiting)),
-            };
-            flags.push(flag(sign, words, c.gold, hint, msg))
+        if self.left_width() == 0. {
+            let here = format!("tab:{}", self.current().id);
+            let mut others = self.in_window();
+            others.retain(|said| said.row.key != here && said.row.calls());
+            flags.extend(self.waiting_flag(&others, c));
+            flags.extend(self.news_flag(&others, narrow, c))
         }
-        if let Some(there) = self.there() {
-            let (name, place) = (&there.name, there.place());
+        // The name stands over the list and in the title bar. Without both it stands here.
+        let hidden = self.left_width() == 0. && !self.extra.bar.on;
+        if let Some(there) = self.there().filter(|_| hidden) {
             let offline = self.current().ssh.as_ref().is_some_and(|s| s.lost)
                 || self.ssh_link().is_some_and(|l| l.pipe.closed());
-            let (rtt, health_hint) = if offline {
-                (
-                    String::new(),
-                    format!("\n{}", crate::lang::say("Çevrimdışı")),
-                )
-            } else {
-                (
-                    self.ssh_latency_ms()
-                        .map_or(String::new(), |ms| format!(" · {ms} ms")),
-                    self.current_health_summary()
-                        .map_or(String::new(), |h| format!("\n{h}")),
-                )
-            };
-            let hint = format!("{name}, {place}{health_hint}\nBilgisayarı veya projeyi değiştir");
-            let words = match narrow {
-                _ if offline => "Çevrimdışı".to_owned(),
-                true => "SSH".to_owned(),
-                false => format!("{} · SSH{rtt}", cut(&place, 28)),
-            };
-            flags.push(flag(
-                "server",
-                words,
-                if offline { c.red } else { c.fg },
-                hint,
-                Msg::Projects,
-            ))
+            let change = "Bilgisayarı veya projeyi değiştir";
+            let hint = format!("{}\n{change}", there.hint());
+            let words = cut(&there.name, if narrow { 12 } else { 28 });
+            let tone = if offline { c.red } else { c.fg };
+            flags.push(flag("server", words, tone, hint, Msg::Projects))
         }
         if self.remote.hosted() {
             let (words, tone, hint) = match (self.remote.live.asked(), narrow) {

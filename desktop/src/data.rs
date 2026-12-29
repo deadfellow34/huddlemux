@@ -24,6 +24,8 @@ pub struct Row {
 #[derive(Clone, Debug, Default)]
 pub struct Library {
     pub cards: Vec<huddlemux_core::allowance::Card>,
+    /// The further accounts, when somebody looked for them.
+    pub accounts: Option<Arc<crate::accounts::Known>>,
     pub rows: Vec<Row>,
     /// Chats that were only opened. No list shows them, but a tab that has one goes on.
     pub silent: Vec<Row>,
@@ -78,8 +80,9 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
                 clean(s.label)
             };
             let query = fold(&format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 title,
+                clean(&s.log.first),
                 key,
                 s.log.model,
                 chat.cwd.display()
@@ -95,6 +98,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         sessions.into_iter().filter_map(row).collect()
     });
     Ok(Arc::new(Library {
+        accounts: Some(Arc::new(crate::accounts::Known::read())),
         cards: huddlemux_core::allowance::cached(index),
         rows,
         silent,

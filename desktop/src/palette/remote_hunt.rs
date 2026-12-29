@@ -1,4 +1,5 @@
-//! SSH searches only run after an explicit choice. Each request reads one
+//! For a host that cannot look through all its chats itself (far_hunt.rs). Its searches
+//! only run after an explicit choice. Each request reads one
 //! authorized page on the host and brings back a match or the next cursor.
 use super::{App, Go, Item, Level, Move, Msg, Quote, Sign};
 use crate::{app::blocking, find::words::Words, remote::Channel, ssh};
@@ -123,6 +124,7 @@ impl App {
         let query = self.palette.typed.trim();
         if !matches!(self.palette.level, Level::Chats | Level::All)
             || self.current().ssh.is_none()
+            || self.hunts_there()
             || !self.can_search_host()
             || !(2..=80).contains(&query.chars().count())
             || query.chars().any(char::is_control)
@@ -191,7 +193,7 @@ impl App {
         items.push(action);
     }
     pub(super) fn chat_search_hint(&self) -> &'static str {
-        if self.current().ssh.is_none() {
+        if self.current().ssh.is_none() || self.hunts_there() {
             return self.palette.level.ask();
         }
         if self.can_search_host() {

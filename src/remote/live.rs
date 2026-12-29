@@ -212,6 +212,8 @@ pub(super) struct Terminal {
     pub session: String,
     pub bin: String,
     pub title: String,
+    /// Sub-agents that work.
+    pub agents: usize,
 }
 impl Terminal {
     pub fn matches(&self, c: &Chat) -> bool {
@@ -287,6 +289,14 @@ pub(super) fn list(root: &Path) -> Vec<Terminal> {
 pub(super) fn works_in(folder: &Path) -> bool {
     dir().is_ok_and(|live| at_work(&live, folder))
 }
+/// An assistant is at work in a terminal of this computer, in whatever folder.
+pub(crate) fn uses(bin: &str) -> bool {
+    let live = dir().ok();
+    let mut all = live
+        .iter()
+        .flat_map(|live| tags(live).filter_map(|tag| any(live, &tag)));
+    all.any(|c| c.works() && c.bin == bin)
+}
 fn at_work(live: &Path, folder: &Path) -> bool {
     let near = near(folder);
     let mut all = tags(live).filter_map(|tag| any(live, &tag));
@@ -317,6 +327,7 @@ fn open(live: &Path) -> Vec<(PathBuf, Terminal)> {
                 session: v.id,
                 bin: v.bin,
                 title: crate::model::title(&v.prompt),
+                agents: v.agents.iter().filter(|a| a.status.live()).count(),
             };
             Some((v.dir.into(), terminal))
         })

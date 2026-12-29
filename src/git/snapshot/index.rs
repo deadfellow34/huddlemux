@@ -119,6 +119,28 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// An index in the second version with only what [`parse`] reads. Git never sees it, so nothing
+/// stands in the place of its checksum.
+pub(super) fn write(rows: &std::collections::BTreeMap<Vec<u8>, Entry>, sha256: bool) -> Vec<u8> {
+    let mut data = b"DIRC\0\0\0\x02".to_vec();
+    data.extend((rows.len() as u32).to_be_bytes());
+    for (path, e) in rows {
+        let start = data.len();
+        let numbers = [
+            e.ctime.0, e.ctime.1, e.mtime.0, e.mtime.1, 0, e.node, e.mode, 0, 0, e.size,
+        ];
+        data.extend(numbers.iter().flat_map(|n| n.to_be_bytes()));
+        data.extend(&e.id.bytes[..if sha256 { 32 } else { 20 }]);
+        data.extend((path.len().min(0xfff) as u16).to_be_bytes());
+        data.extend(path);
+        data.push(0);
+        let used = data.len() - start;
+        data.resize(start + used.next_multiple_of(8), 0)
+    }
+    data.resize(data.len() + if sha256 { 32 } else { 20 }, 0);
+    data
+}
+
 /// None if this is not an index that we understand.
 pub(super) fn parse(data: &[u8], sha256: bool) -> Option<Index> {
     let hash = if sha256 { 32 } else { 20 };

@@ -5,7 +5,7 @@ use super::{Chore, Chores, TITLE};
 use crate::{json::Value, model::clean, time};
 use std::{
     collections::HashMap,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const WAKES: &str = "ScheduleWakeup";
@@ -75,12 +75,7 @@ impl Planned {
     }
     fn keeps(&mut self, id: String, title: String, once: Option<i64>) {
         if self.rows.len() < MOST {
-            let chore = Chore {
-                id,
-                title: title.chars().take(TITLE).collect(),
-                since: Instant::now(),
-                ends: false,
-            };
+            let chore = Chore::new(id, title.chars().take(TITLE).collect::<String>());
             self.rows.push(Plan { chore, once })
         }
     }

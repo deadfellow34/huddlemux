@@ -1,11 +1,11 @@
 //! What a chat has used: under each answer in a few words, and for the whole chat beside it.
 use super::{fact, many, words};
 use crate::{
-    app::{App, Msg},
+    app::App,
     kit::tip,
     lang::text,
     ledger::Spent,
-    theme::{Ink, control, surface, weight},
+    theme::{Ink, surface, weight},
     view::{El, line, small},
 };
 use huddlemux_core::{archive::ledger::Turn, index::Stats, remote::bridge::ledger::FEATURE, time};
@@ -14,14 +14,14 @@ use iced::{
     Color,
     Length::Fill,
     font::Weight,
-    widget::{Row, button, column, container, row, space, tooltip},
+    widget::{Row, column, container, row, space, tooltip},
 };
 
 /// Kinds of tools that are listed. The others are added up.
 const TOOLS: usize = 24;
 
 /// "0,42 $". None when no model has a known price.
-fn price(stats: &Stats) -> Option<String> {
+pub(super) fn price(stats: &Stats) -> Option<String> {
     let known = stats.usd.is_finite() && stats.usd > 0.;
     known.then(|| {
         let cents = format!("{:.2}", stats.usd.max(0.01));
@@ -101,35 +101,34 @@ fn chip<'a>(name: String, count: u64, c: Ink) -> El<'a> {
         .style(move |_| surface(c.edge.scale_alpha(0.45), Color::TRANSPARENT, 7.))
         .into()
 }
-/// Keep only the most expensive five turns, in the original order for ties.
-fn heaviest(turns: &[Turn]) -> Vec<(usize, &Turn)> {
-    const LIMIT: usize = 5;
-    let mut top: Vec<(usize, &Turn)> = Vec::with_capacity(LIMIT);
-    for (i, turn) in turns.iter().enumerate() {
-        let total = turn.stats.tokens.total;
-        if total == 0 || (top.len() == LIMIT && top[LIMIT - 1].1.stats.tokens.total >= total) {
-            continue;
-        }
-        if top.len() == LIMIT {
-            top.pop();
-        }
-        let pos = top.partition_point(|(_, t)| t.stats.tokens.total >= total);
-        top.insert(pos, (i, turn));
+/// What one question used, for a hint.
+pub(super) fn about_turn(turn: &Turn) -> Vec<String> {
+    let split = split(&turn.stats).map(|(name, n)| format!("{name}: {}", many(n)));
+    let mut lines = split.to_vec();
+    if turn.stats.sub > 0 {
+        lines.push(format!("Alt ajanların payı: {}", many(turn.stats.sub)))
     }
-    top
+    if turn.tools > 0 {
+        lines.push(format!("Araç: {} kez", turn.tools))
+    }
+    if let Some(price) = price(&turn.stats) {
+        lines.push(format!("API fiyatı: {price}"))
+    }
+    lines
 }
 
 impl App {
     pub(super) fn spent_part(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
-        let told = t.book.told.as_deref();
-        let stats = told.map_or(&t.state.stats, |told| &told.stats);
-        let partial = told.is_some_and(|ledger| ledger.partial_coverage);
+        let shares = t.spending();
+        let picked = t.spender();
+        let sum = crate::app::Tab::spent_by(&shares, picked);
+        let (stats, partial) = (&sum.stats, sum.partial);
         let warning = || {
             small(
                 crate::lang::pick(
-                    "Bazı alt ajan kayıtları taranamadı. Kullanım eksik olabilir.",
-                    "Some subagent logs could not be scanned. Usage may be incomplete.",
+                    "Bazı kayıtlar okunamadı. Kullanım eksik olabilir.",
+                    "Some logs could not be read. Usage may be incomplete.",
                 ),
                 c.gold,
             )
@@ -138,10 +137,9 @@ impl App {
             return self.spent_behind(c);
         }
         let folded = self.detail_folded("spent");
-        let reads = told.is_some_and(|told| !told.whole);
         let beside = if partial {
             Some(small(crate::lang::pick("Kısmi", "Partial"), c.gold))
-        } else if reads {
+        } else if sum.reads {
             Some(small("Hesaplanıyor…", c.muted))
         } else if folded {
             Some(small(
@@ -179,7 +177,13 @@ impl App {
             .color(c.fg);
         let total = tip(total, exact(stats.tokens.total), tooltip::Position::Left);
         // Wrap the badge as a unit when the total or its translation is long.
-        let headline = row![total, cache_pill]
+        let who = picked.map(|conn| {
+            let name = text(crate::view::short_name(conn)).size(13).color(c.muted);
+            row![crate::kit::mark(conn.provider(), 15., c), name]
+                .spacing(6)
+                .align_y(Center)
+        });
+        let headline = row![who, total, cache_pill]
             .align_y(Center)
             .spacing(10)
             .wrap()
@@ -213,32 +217,34 @@ impl App {
             let price = tip(words(price, c), hint, tooltip::Position::Left);
             extra_facts.push(fact("API fiyatı", price, c))
         }
-        if let Some(told) = told {
-            if told.agents > 0 {
-                let main = stats.tokens.total.saturating_sub(stats.sub);
-                extra_facts.push(fact(
-                    "Ana ajan",
-                    words(format!("{} token", many(main)), c),
-                    c,
-                ));
-                let share = format!("{} ajan, {} token", told.agents, many(stats.sub));
-                extra_facts.push(fact("Alt ajanlar", words(share, c), c))
-            }
-            if told.seconds > 0 {
-                let hint =
-                    "Asistanın çalıştığı sürelerin toplamı. Senin yazmanı beklediği süre sayılmaz.";
-                let time = words(time::elapsed(told.seconds), c);
-                let time = tip(time, hint, tooltip::Position::Left);
-                extra_facts.push(fact("Çalışma", time, c))
-            }
+        if sum.agents > 0 {
+            let main = stats.tokens.total.saturating_sub(stats.sub);
+            extra_facts.push(fact(
+                "Ana ajan",
+                words(format!("{} token", many(main)), c),
+                c,
+            ));
+            let share = format!("{} ajan, {} token", sum.agents, many(stats.sub));
+            extra_facts.push(fact("Alt ajanlar", words(share, c), c))
         }
-        let chart = t.open_attempt().and_then(|turn| turn.rates.chart(None, c));
-        let mut body = column![headline, strip, partial.then(warning), chart].spacing(8);
+        if sum.seconds > 0 {
+            let hint =
+                "Asistanın çalıştığı sürelerin toplamı. Senin yazmanı beklediği süre sayılmaz.";
+            let time = words(time::elapsed(sum.seconds), c);
+            let time = tip(time, hint, tooltip::Position::Left);
+            extra_facts.push(fact("Çalışma", time, c))
+        }
+        let mut body = column![headline, strip, self.assistants(&shares, c)].spacing(8);
+        body = body.push(partial.then(warning));
         if !extra_facts.is_empty() {
             body = body
                 .push(line(c))
                 .push(iced::widget::Column::with_children(extra_facts).spacing(8));
         }
+        // It stands last and has its room for as long as the answer runs, so that nothing
+        // moves when the first numbers come or the last ones are too old.
+        let rates = t.open_attempt().filter(|_| t.live().is_some());
+        body = body.push(rates.map(|turn| turn.rates.standing_chart(c)));
         self.details_section("spent", "Bu sohbette harcanan", beside, body, c)
     }
     /// An older Ortak on the other computer cannot add it up. That is said, with the way out.
@@ -254,11 +260,12 @@ impl App {
         self.details_section("spent", "Bu sohbette harcanan", None, body, c)
     }
     pub(super) fn tools_part(&self, c: Ink) -> Option<El<'_>> {
-        let told = self.current().book.told.as_deref()?;
-        if told.tools.is_empty() {
+        let all = self.current().tools_used();
+        if all.is_empty() {
             return None;
         }
-        let count = format!("{} kez", huddlemux_core::hud::amount(told.calls()));
+        let calls: u64 = all.iter().map(|(_, count)| count).sum();
+        let count = format!("{} kez", huddlemux_core::hud::amount(calls));
         if self.detail_folded("tools") {
             return self.details_section(
                 "tools",
@@ -268,9 +275,9 @@ impl App {
                 c,
             );
         }
-        let shown = told.tools.iter().take(TOOLS);
+        let shown = all.iter().take(TOOLS);
         let mut chips: Vec<_> = shown.map(|(n, count)| chip(n.clone(), *count, c)).collect();
-        let more: u64 = told.tools.iter().skip(TOOLS).map(|(_, n)| n).sum();
+        let more: u64 = all.iter().skip(TOOLS).map(|(_, n)| n).sum();
         if more > 0 {
             chips.push(chip("Diğer".into(), more, c))
         }
@@ -280,144 +287,6 @@ impl App {
             "Araçlar",
             Some(small(count, c.muted)),
             chips.vertical_spacing(6),
-            c,
-        )
-    }
-    /// #12 Token & tool hotspot breakdown inside the details panel.
-    pub(super) fn hotspots_part(&self, c: Ink) -> Option<El<'_>> {
-        let t = self.current();
-        let told = t.book.told.as_deref()?;
-        if told.turns.len() < 2 {
-            return None;
-        }
-        let tab_id = t.id;
-        let folded = self.detail_folded("hotspots");
-        if folded
-            && told
-                .turns
-                .iter()
-                .filter(|t| t.stats.tokens.total > 0)
-                .nth(1)
-                .is_none()
-        {
-            return None;
-        }
-        let right = tip(
-            row![
-                small(
-                    if told.skipped_turns == 0 {
-                        format!("{} tur", told.turns.len())
-                    } else {
-                        format!(
-                            "Son {} / {} tur",
-                            told.turns.len(),
-                            told.skipped_turns.saturating_add(told.turns.len())
-                        )
-                    },
-                    c.muted
-                ),
-                crate::view::glyph("info", c.muted, 12.),
-            ]
-            .spacing(4)
-            .align_y(Center),
-            "Sıcak noktalar: Bu sohbette en çok token tüketen mesaj turları (en ağırdan hafife sıralı).\nBir turun üstüne gelerek ayrıntısını görebilir, tıklayarak doğrudan o tura zıplayabilirsin.",
-            tooltip::Position::Left,
-        );
-        if folded {
-            return self.details_section("hotspots", "Sıcak noktalar", Some(right), space(), c);
-        }
-        let ranked = heaviest(&told.turns);
-        if ranked.len() < 2 {
-            return None;
-        }
-        let total_tok = told.stats.tokens.total.max(1) as f64;
-        let rows = ranked.into_iter().map(|(i, turn)| {
-            let idx = told.skipped_turns.saturating_add(i + 1);
-            let tok = turn.stats.tokens.total;
-            let tools = turn.tools;
-            let pct = (tok as f64 * 100. / total_tok).round();
-            let bar_pct = (tok as f64 * 100. / total_tok).clamp(0., 100.);
-            let meta = if tools > 0 {
-                format!("{} · %{pct:.0} · {tools} araç", many(tok))
-            } else {
-                format!("{} · %{pct:.0}", many(tok))
-            };
-            let head = row![
-                small(format!("Tur #{idx}"), c.fg),
-                space().width(Fill),
-                small(meta, c.muted)
-            ]
-            .align_y(Center);
-            let bar = super::gauge(bar_pct, c.copper, c.edge);
-            let mut lines = vec![format!(
-                "Tur #{idx} — sohbetin %{pct:.0}’i ({} token)",
-                many(tok)
-            )];
-            let matched =
-                crate::ledger::hotspot_doc(&t.docs, turn.at).map(|d| (d.key, d.raw.as_str()));
-            if let Some((_, raw)) = matched {
-                let first = raw
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim();
-                if !first.is_empty() {
-                    let preview: String = first.chars().take(72).collect();
-                    let dots = if first.len() > preview.len() {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    lines.push(format!("Soru: “{preview}{dots}”"));
-                }
-            }
-            for (name, n) in split(&turn.stats) {
-                lines.push(format!("{name}: {}", many(n)));
-            }
-            if turn.stats.sub > 0 {
-                lines.push(format!("Alt ajanların payı: {}", many(turn.stats.sub)));
-            }
-            if tools > 0 {
-                lines.push(format!("Araç çağrısı: {tools} kez"));
-            }
-            if let Some(cost) = price(&turn.stats) {
-                lines.push(format!("Tahmini API tutarı: {cost}"));
-            }
-            let content = column![head, bar].spacing(4);
-            let jump = if let Some((doc_key, _)) = matched {
-                Some(Msg::Walk(crate::walk::Act::To(tab_id, doc_key)))
-            } else if t.end.is_some() && !t.busy {
-                Some(crate::ledger::Act::Seek(tab_id, turn.at).into())
-            } else {
-                None
-            };
-            let row_el: El<'_> = if let Some(jump) = jump {
-                lines.push("Tıklayarak bu tura git".into());
-                let face = button(content)
-                    .width(Fill)
-                    .padding([4, 6])
-                    .style(|t, s| control(t, s, false))
-                    .on_press(jump.clone());
-                crate::bleed::bleed(crate::layer::focusable(face.into(), jump), 6.)
-            } else {
-                content.into()
-            };
-            tip(row_el, lines.join("\n"), tooltip::Position::Left)
-        });
-        let prune = tip(
-            crate::kit::press_small(
-                "Ağır turları buda",
-                crate::kit::Look::Outline,
-                Some(crate::suite::Act::Open(crate::suite::DialogKind::Prune).into()),
-            ),
-            "En çok token yiyen gereksiz turları ayıklayıp daha hafif yeni bir sohbet açar.",
-            tooltip::Position::Left,
-        );
-        self.details_section(
-            "hotspots",
-            "Sıcak noktalar",
-            Some(right),
-            column![iced::widget::Column::with_children(rows).spacing(4), prune].spacing(10),
             c,
         )
     }
@@ -462,23 +331,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hotspot_ranking_ignores_empty_turns_and_preserves_ties() {
-        let turns = [0, 3, 3, 1, 9, 5, 0, 5, 3, 8].map(|n| {
-            let mut turn = Turn::default();
-            turn.stats.tokens.total = n;
-            turn
-        });
-        let ranked = |slice: &[Turn]| {
-            heaviest(slice)
-                .into_iter()
-                .map(|(i, _)| i)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ranked(&turns), [4, 9, 5, 7, 1]);
-        assert_eq!(ranked(&turns[..3]), [1, 2]);
-        assert!(ranked(&turns[..1]).is_empty());
-    }
     fn stats(usd: f64, unpriced: bool) -> Stats {
         Stats {
             tokens: Tokens {

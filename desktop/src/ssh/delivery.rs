@@ -17,7 +17,6 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub enum Action {
-    Toggle,
     Check,
     Open,
     Close,
@@ -29,11 +28,16 @@ pub enum Action {
 
 #[derive(Default)]
 pub(crate) struct Delivery {
-    pub(super) enabled: bool,
     run: String,
+    /// The run was not sent from here. It was found when the window was opened again.
+    found: bool,
+    /// Known only from the message in the queue that it answers.
+    claim: bool,
+    /// The queue went on by itself when the connection to the answer broke.
+    pub(super) queue_went: bool,
     prior: Vec<(String, crate::worker::Message, Instant)>,
-    // Remember what was actually requested, independently of the switch
-    // for the next message and any later steering receipt.
+    // Remember what was actually requested, independently of the setting
+    // and any later steering receipt.
     persistent_run: bool,
     /// The host has turned the last message down.
     pub(crate) refused: bool,
@@ -62,10 +66,12 @@ pub(crate) struct Delivery {
     pub(super) review_ready: Option<(chats::Want, String)>,
     pending: Option<String>,
 }
-const SENDING: &str = "↑ Gönderiliyor";
+const SENDING: &str = "Gönderiliyor…";
 const UNKNOWN: &str = "! Teslim doğrulanamadı";
-const WAIT: &str = "✓ Sunucu aldı · ajan bekleniyor";
-const OK: &str = "✓✓ Ajan kabul etti";
+const WAIT: &str = "Mesajın ulaştı, asistan bekleniyor";
+const THERE: &str = "Mesajın ulaştı";
+/// The assistant has it. Nobody has to be told: the chat shows how it works on it.
+const OK: &str = "accepted";
 
 // The host keeps delivery="accepted" after the first output, even if the
 // worker later dies. A receipt describes both delivery and execution.
@@ -175,7 +181,7 @@ impl Delivery {
             return;
         }
         if self.run != id {
-            self.persistent_run = false;
+            (self.persistent_run, self.claim) = (false, true);
             self.run = id.into();
             self.outcome = None;
             self.recover = None;
@@ -206,7 +212,8 @@ impl Delivery {
             }
             self.run.clone_from(&id);
             self.recover = None;
-            self.persistent_run = persistent && self.enabled;
+            self.persistent_run = persistent;
+            (self.found, self.queue_went) = (false, false);
             req["persistent"] = json!(self.persistent_run);
         }
         req["delivery_id"] = json!(id);
@@ -258,7 +265,6 @@ impl Delivery {
         self.stage == SENDING && self.latest == self.run
     }
     pub(super) fn revoke(&mut self) {
-        self.enabled = false;
         self.pending = None;
         self.runs = None;
     }
@@ -273,6 +279,33 @@ impl Delivery {
     }
     pub(super) fn live_ticket(&self) -> Option<&str> {
         (self.persistent_run && valid(&self.run)).then_some(self.run.as_str())
+    }
+    /// Goes on with a run that this window did not send. False when it is no run, or when it
+    /// was tried before.
+    pub(super) fn takes_up(&mut self, id: &str) -> bool {
+        let claim = std::mem::take(&mut self.claim);
+        if !valid(id) || self.run == id && !claim {
+            return false;
+        }
+        (self.run, self.latest) = (id.into(), id.into());
+        (self.persistent_run, self.found) = (true, true);
+        (self.recover, self.outcome) = (None, None);
+        self.retries = 0;
+        self.acknowledged(true);
+        true
+    }
+    /// The host has to know that closing writing here does not stop what others have begun.
+    pub(super) fn attaches(&self, id: &str) -> Value {
+        json!({"op":"attach","delivery_id":id,"found":self.found})
+    }
+    /// Such a run cannot be followed. True when it was one.
+    pub(super) fn gives_up(&mut self) -> bool {
+        if !std::mem::take(&mut self.found) {
+            return false;
+        }
+        self.persistent_run = false;
+        (self.stage, self.next) = ("", None);
+        true
     }
     pub(super) fn tracked(&self) -> bool {
         !self.run.is_empty()
@@ -374,7 +407,7 @@ impl Delivery {
         self.stage = match v["delivery"].as_str() {
             Some("accepted") => OK,
             Some("received") if busy || active => WAIT,
-            Some("received") => "✓ Sunucu aldı",
+            Some("received") => THERE,
             Some("failed") => "! Teslim başarısız",
             _ => UNKNOWN,
         };
@@ -417,6 +450,7 @@ impl Delivery {
             Some(Outcome::Failed) => "! Yanıt başarısız",
             Some(Outcome::Interrupted) => "! Yanıt kesildi",
             Some(Outcome::Cancelled) => "Yanıt durduruldu",
+            _ if self.stage == OK => "",
             _ => self.stage,
         }
     }
@@ -537,12 +571,12 @@ impl App {
             .ssh
             .links
             .get(&space)
-            .filter(|l| l.knows("persistent-v1") && !l.pipe.closed())
+            .filter(|l| l.knows(lasting::RUNS) && !l.pipe.closed())
         else {
             return Task::none();
         };
         let write = link.write;
-        if !write && matches!(action, Action::Attach(_) | Action::Toggle) {
+        if !write && matches!(action, Action::Attach(_)) {
             return self.toast(Toast::error(READS));
         }
         if let Action::History(id) = &action {
@@ -578,7 +612,6 @@ impl App {
         let gen_id = link.generation;
         let root = link.root.clone();
         let pipe = link.pipe.clone();
-        let busy = tab.busy;
         if let Action::Result(g, id, request, result) = action {
             if g != gen_id {
                 return Task::none();
@@ -673,10 +706,6 @@ impl App {
         }
         let d = &mut self.tab().ssh.as_mut().unwrap().delivery;
         let req = match action {
-            Action::Toggle if !busy => {
-                d.enabled = !d.enabled;
-                return Task::none();
-            }
             Action::Open if d.pending.is_none() => {
                 if opening {
                     d.runs = None;
@@ -803,15 +832,16 @@ impl App {
             );
         }
         let close = event(Action::Close);
-        let help = if write {
-            "Açıkken bu sekmedeki yeni görevler bağlantı kesilse de sürer. Yazma iznini kapatmak bağlı işleri durdurur."
-        } else {
-            "Görevleri inceleyebilirsin. Çalışan bir göreve bağlanmak için sohbette yazmayı aç."
-        };
-        let toggle = if d.enabled {
-            "Kalıcı oturumları kapat"
-        } else {
-            "Kalıcı oturumları aç"
+        let help = match (write, self.prefs.far.lasting) {
+            (true, true) => {
+                "Yanıtlar bağlantı kesilse de orada sürer. Yazma iznini kapatmak bağlı işleri durdurur."
+            }
+            (true, false) => {
+                "Bağlantı kesilince yanıtlar durur. Sürmeleri için Ayarlar → Uzak erişim’deki “Bağlantı kesilse de yanıt sürsün” seçeneğini aç."
+            }
+            _ => {
+                "Görevleri inceleyebilirsin. Çalışan bir göreve bağlanmak için sohbette yazmayı aç."
+            }
         };
         self.dialog(
             Dialog {
@@ -819,11 +849,6 @@ impl App {
                 title: "Uzak görevler".into(),
                 body: column![small(help, c.muted), list],
                 bar: row![
-                    press_small(
-                        toggle,
-                        Look::Outline,
-                        (write && !t.busy).then(|| event(Action::Toggle))
-                    ),
                     press_small(
                         "Yenile",
                         Look::Outline,
@@ -1342,7 +1367,7 @@ mod tests {
             ("failed", "! Yanıt başarısız"),
             ("interrupted", "! Yanıt kesildi"),
             ("cancelled", "Yanıt durduruldu"),
-            ("done", OK),
+            ("done", ""),
         ] {
             let t = a.tab();
             t.chat.id = Some("s1".into());
@@ -1491,7 +1516,7 @@ mod tests {
             assert!(f.direction.is_none());
             assert_eq!(
                 t.ssh.as_ref().unwrap().delivery.label(),
-                if own { OK } else { UNKNOWN }
+                if own { "" } else { UNKNOWN }
             );
             if own {
                 assert!(f.queue.rows().is_empty());
@@ -1508,7 +1533,7 @@ mod tests {
         let mut d = Delivery::default();
         let mut send = json!({"op":"send"});
         d.issue(&mut send, true).unwrap();
-        assert_eq!(send["persistent"], false);
+        assert_eq!(send["persistent"], true);
         assert!(valid(&get(&send, "delivery_id")));
         let mut steer = json!({"op":"steer"});
         d.issue(&mut steer, true).unwrap();
@@ -1522,29 +1547,8 @@ mod tests {
         assert_eq!(d.due().unwrap()["delivery_id"], steer["delivery_id"]);
         steer["delivery"] = json!("accepted");
         d.received(&steer, false);
-        assert_eq!(d.label(), OK);
+        assert_eq!(d.label(), "", "the chat itself shows the rest");
         assert!(d.due().is_none());
-    }
-    #[test]
-    fn persistent_opt_in_requires_a_writable_host_with_the_capability() {
-        let mut a = App::new().0;
-        a.far("Ofis", "/srv/site".into());
-        let _ = a.delivery_event(Action::Toggle);
-        assert!(!a.current().ssh.as_ref().unwrap().delivery.enabled);
-        let link = a.ssh.links.values_mut().next().unwrap();
-        link.features.push("persistent-v1".into());
-        link.write = false;
-        let _ = a.delivery_event(Action::Toggle);
-        assert!(!a.current().ssh.as_ref().unwrap().delivery.enabled);
-        a.ssh.links.values_mut().next().unwrap().write = true;
-        let _ = a.delivery_event(Action::Toggle);
-        let d = &mut a.tab().ssh.as_mut().unwrap().delivery;
-        assert!(d.enabled);
-        let mut req = json!({"op":"send"});
-        d.issue(&mut req, true).unwrap();
-        assert_eq!(req["persistent"], true);
-        d.issue(&mut req, false).unwrap();
-        assert_eq!(req["persistent"], false);
     }
     #[test]
     fn attach_uses_host_key_and_revision_and_leaves_existing_draft_alone() {

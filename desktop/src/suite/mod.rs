@@ -3,9 +3,12 @@
 #[cfg(test)]
 mod acceptance;
 pub mod automation;
+mod blocks;
 pub mod conflicts;
 pub(crate) mod context;
 pub mod continuity;
+pub(crate) mod frame;
+mod gh;
 pub mod ghost;
 pub mod guide;
 pub mod history;
@@ -14,6 +17,7 @@ pub mod inbox;
 pub mod intel_ui;
 pub mod launcher;
 pub mod map;
+pub(crate) mod pages;
 pub(crate) mod place;
 pub mod pro_ui;
 pub mod release;
@@ -25,19 +29,18 @@ pub mod xray;
 
 use crate::{
     app::{App, Msg, Tab, blocking},
-    dialog::Dialog,
     extra::{self, Card},
-    kit::{Look, field, press, press_small, searching},
+    kit::{Look, press_small},
     theme::Ink,
     toast::Toast,
-    view::{El, glyph, small},
+    view::{El, small},
 };
 use huddlemux_core::{
     checkpoint::{Checkpoint, Coming},
     github::Overview as GithubOverview,
     mcp_manage::Inventory as McpInventory,
     notify_hook::NotifyHook,
-    ops::{CiRun, DiffHunk, FsEntry, PrComment, Services},
+    ops::{CiRun, PrComment, Services},
     profile::{DecisionLog, ProjectProfile},
     sysinfo::HostHealth,
     tunnel::Tunnel,
@@ -92,8 +95,6 @@ tool_kinds! {
     Verify,
     Sprint,
     Github,
-    Split,
-    Terminal,
     Tunnels,
     Checkpoints,
     Profile,
@@ -101,10 +102,8 @@ tool_kinds! {
     Webhook,
     Decisions,
     Logs,
-    Hunks,
     Secrets,
     Context,
-    Files,
     Fleet,
     Services,
     Db,
@@ -112,6 +111,12 @@ tool_kinds! {
     Tags,
     Backup,
     Intel,
+    Rules,
+    Fixes,
+    Packages,
+    Bench,
+    Standup,
+    Clipboard,
 }
 
 struct PanelRequest {
@@ -150,7 +155,7 @@ pub struct Suite {
     mcp_request: Option<PanelRequest>,
     sym_request: Option<PanelRequest>,
     staged_request: Option<PanelRequest>,
-    fs_request: Option<PanelRequest>,
+    frame: frame::State,
     pub guide: guide::State,
     pub(crate) active_layout: guide::Active,
     pub resources: resources::State,
@@ -173,10 +178,8 @@ pub struct Suite {
     pub sprint: automation::SprintState,
     /// Cached GitHub issues, PRs, Actions CI, PR comments (#4, #7, #8).
     pub github: workspace::GithubState,
-    /// Multi-pane split view configuration (#5 & #8).
-    pub split: workspace::SplitState,
-    /// Embedded PTY + VT100 + tmux terminal sessions (#6, #13, #14, #15).
-    pub term: workspace::TermState,
+    /// What the servers of the project answer (#15).
+    pub preview: workspace::preview::Preview,
     /// Managed SSH `-L` port-forward tunnels (#7).
     pub tunnels: Arc<Mutex<Vec<Tunnel>>>,
     pub tunnel_port: String,
@@ -210,7 +213,7 @@ pub struct Suite {
     pub(super) decision_project: Option<automation::Project>,
     pub decision_input: String,
     pub auto_decisions: bool,
-    /// Pro suite tools state (Council, Custom Builder, Logs, Hunks, Secrets, Symbols, FS, Fleet, Services, DB, Prune, Tags, TTS, Backup).
+    /// Pro suite tools state (Council, Custom Builder, Logs, Secrets, Symbols, Fleet, Services, DB, Prune, Tags, TTS, Backup).
     pub pro: pro_ui::ProState,
     /// Zero-token intelligence, Sandbox, A/B Arena, Clipboard Beam & Standup state.
     pub intel: intel_ui::IntelState,
@@ -238,6 +241,10 @@ pub enum Act {
     For(automation::Project, Box<Act>),
     Open(DialogKind),
     FilterTools(String),
+    /// A family of the column opens or closes.
+    Fold(&'static str),
+    /// A tool that is another place of the app.
+    Go(hub::Place),
     Launcher(launcher::Change),
     Intel(intel_ui::IntelAct),
     // #1 Pipeline + Council + #2 Custom Builder
@@ -247,13 +254,9 @@ pub enum Act {
     PipeStop,
     PipeTab(u8),
     CustomName(String),
-    CustomRole(String),
-    CustomConn(u8),
-    CustomInstr(String),
-    CustomAddStep,
     CustomSave,
     CustomDelete(usize),
-    CustomRun(usize),
+    CustomOpen(usize),
     CouncilPrompt(String),
     CouncilStart,
     CouncilSynthesize(u64, bool),
@@ -296,22 +299,6 @@ pub enum Act {
     PrCommentsLoad(u64),
     PrCommentsLoaded(u64, Result<Vec<PrComment>, String>),
     PrCommentFix(usize),
-    // #5 Split-Pane
-    SplitMode(u8),
-    SplitPick(usize, u64),
-    SplitSend(usize),
-    SplitDraft(usize, String),
-    // #6 + #13 + #14 Embedded VT100/tmux Terminal
-    TermInput(String),
-    TermRun,
-    TermDone(automation::Project, usize, Result<String, String>),
-    TermClear,
-    TermStop,
-    TermNew,
-    TermSelect(usize),
-    TermTmux(bool),
-    TermSendKey(String),
-    TermCapture,
     // #7 SSH Port Tunnels + #15 Web Preview Probe
     TunnelRemote(String),
     TunnelLocal(String),
@@ -375,14 +362,10 @@ pub enum Act {
     DecLoaded(automation::Project, Result<DecisionLog, String>),
     // #4 Log Watcher
     LogSource(String),
+    LogDocker(bool),
     LogScan,
     LogLoaded(Result<String, String>),
     LogSendToChat,
-    // #5 Single-Hunk Revert
-    HunksRefresh,
-    HunksLoaded(u64, bool, Result<(String, Vec<DiffHunk>), String>),
-    HunkRevert(u64, usize),
-
     // #6 Secret Guard
     SecretRedactAndSend,
     SecretSendAnyway,
@@ -401,17 +384,6 @@ pub enum Act {
     WebFetch,
     WebLoaded(Result<String, String>),
     WebInject,
-    // #10 SSH File Browser
-    FsList(String),
-    FsListed(u64, Result<Vec<FsEntry>, String>),
-    FsMore,
-    FsRead(String),
-    FsReadDone(u64, String, Result<String, String>),
-    FsWritePath(String),
-    FsWriteBody(String),
-    FsWrite,
-    FsWritten(String, Result<place::Wrote, String>),
-    FsInject(u64),
     // #11 Fleet
     FleetCmd(String),
     FleetRun,
@@ -423,6 +395,7 @@ pub enum Act {
     ServiceLogs(String),
     ServiceLogLoaded(Result<String, String>),
     ServiceLogSend,
+    ServiceLogShut,
     // #16 Read-Only DB Inspector
     DbTarget(String),
     DbSql(String),
@@ -458,15 +431,6 @@ impl From<Act> for Msg {
     fn from(act: Act) -> Self {
         extra::Act::Suite(act).into()
     }
-}
-
-/// Returns a button that navigates back to the unified Tools Hub.
-pub(super) fn back_to_hub<'a>() -> El<'a> {
-    press(
-        "Araçlar",
-        Look::Plain,
-        Some(Act::Open(DialogKind::Hub).into()),
-    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -718,6 +682,17 @@ impl App {
             Act::Conflicts(event) => self.conflicts_act(event),
             Act::Inbox(event) => self.inbox_act(event),
             Act::History(event) => self.history_act(event),
+            // What is shown and hidden stands on the first page.
+            Act::Launcher(launcher::Change::Manage) => {
+                let on = !self.extra.suite.launcher.manage;
+                let hub = matches!(self.extra.card, Some(Card::Suite(DialogKind::Hub)));
+                let open = match on && !hub {
+                    true => self.suite_act(Act::Open(DialogKind::Hub)),
+                    false => Task::none(),
+                };
+                self.extra.suite.launcher.manage = on;
+                open
+            }
             Act::Launcher(change) => {
                 let key = self.profile_key();
                 if let Err(e) = self.extra.suite.launcher.apply(&key, change) {
@@ -729,6 +704,11 @@ impl App {
                 self.extra.suite.hub_filter = filter;
                 self.hub_top()
             }
+            Act::Fold(family) => {
+                self.tool_fold(family);
+                Task::none()
+            }
+            Act::Go(place) => self.hub_goes(place),
             Act::Open(kind) => {
                 if self.extra.suite.pro.pending_send.take().is_some() {
                     self.extra.suite.pro.secret_findings.clear();
@@ -737,81 +717,12 @@ impl App {
                 self.close_popup();
                 let project = self.automation_project(self.current());
                 self.extra.suite.pro.opens_in(project);
-                self.extra.card = Some(Card::Suite(kind));
-                match kind {
-                    DialogKind::Backup => {
-                        let p = &mut self.extra.suite.pro;
-                        p.backup_preview = None;
-                        p.backup_pass.clear();
-                        p.backup_revision = p.backup_revision.wrapping_add(1);
-                        Task::none()
-                    }
-                    DialogKind::Guide => self.guide_home(),
-                    DialogKind::Resources => self.resources_act(resources::Action::Open),
-                    DialogKind::Timeline => self.timeline_act(timeline::Action::Open),
-                    DialogKind::Ghost => self.ghost_act(ghost::Action::Open),
-                    DialogKind::Continuity => self.continuity_act(continuity::Action::Open),
-                    DialogKind::Xray => self.xray_act(xray::Action::Open),
-                    DialogKind::Release => self.release_act(release::Action::Open),
-                    DialogKind::Map => self.map_act(map::Action::Open),
-                    DialogKind::Sprint => self.refresh_sprint(false),
-                    DialogKind::Pipeline if self.current().ssh.is_none() => {
-                        self.scan_programs(false)
-                    }
-                    DialogKind::Conflicts => self.conflicts_act(conflicts::Action::Open),
-                    DialogKind::Inbox => self.inbox_act(inbox::Action::Open),
-                    DialogKind::History => self.history_act(history::Action::Open),
-                    DialogKind::Github => self.suite_act(Act::GithubRefresh),
-                    DialogKind::Checkpoints => self.suite_act(Act::CpRefresh),
-                    DialogKind::Profile => self.suite_act(Act::ProfileLoad),
-                    DialogKind::Mcp => self.suite_act(Act::McpRefresh),
-                    DialogKind::Decisions => self.suite_act(Act::DecRefresh),
-                    DialogKind::Prune => {
-                        self.extra.suite.pro.prune_drop.clear();
-                        Task::none()
-                    }
-                    DialogKind::Hunks => self.pro_act(Act::HunksRefresh),
-                    DialogKind::Services => self.pro_act(Act::ServicesRefresh),
-                    DialogKind::Files => self.pro_act(Act::FsList(String::new())),
-                    DialogKind::Context => {
-                        self.extra.suite.sym_request = None;
-                        self.extra.suite.pro.sym_hits.clear();
-                        self.extra.suite.pro.sym_status = Default::default();
-                        self.extra.suite.pro.ctx_tab = 2;
-                        self.tab().context_pick = Default::default();
-                        Task::none()
-                    }
-                    DialogKind::Tags => {
-                        self.ensure_tags_loaded();
-                        Task::none()
-                    }
-                    DialogKind::Tunnels => {
-                        if let Ok(mut list) = self.extra.suite.tunnels.lock() {
-                            list.retain_mut(|t| t.alive());
-                        }
-                        Task::none()
-                    }
-                    DialogKind::Webhook => {
-                        if !self.extra.suite.hook_loaded {
-                            self.extra.suite.hook = NotifyHook::load();
-                            self.extra.suite.hook_loaded = true;
-                        }
-                        Task::none()
-                    }
-                    DialogKind::Split => {
-                        self.ensure_split_slots();
-                        Task::none()
-                    }
-                    DialogKind::Terminal => {
-                        self.prepare_terminal();
-                        Task::none()
-                    }
-                    DialogKind::Intel => {
-                        let tab = self.extra.suite.intel.tab;
-                        self.intel_act(intel_ui::IntelAct::Tab(tab))
-                    }
-                    _ => Task::none(),
-                }
+                self.extra.suite.pro.wrong.clear();
+                self.extra.suite.hub_filter.clear();
+                self.extra.suite.launcher.manage = false;
+                let shown = self.tool_shown(kind);
+                let opens = self.tool_opens(kind);
+                Task::batch([shown, opens])
             }
             Act::PipePrompt(_) | Act::PipePreset(_) | Act::PipeStart | Act::PipeStop => {
                 self.pipeline_act(act)
@@ -840,19 +751,6 @@ impl App {
             | Act::PrCommentsLoaded(..)
             | Act::GithubFor(..)
             | Act::PrCommentFix(_) => self.github_act(act),
-            Act::SplitMode(_) | Act::SplitPick(..) | Act::SplitSend(_) | Act::SplitDraft(..) => {
-                self.split_act(act)
-            }
-            Act::TermInput(_)
-            | Act::TermRun
-            | Act::TermDone(..)
-            | Act::TermClear
-            | Act::TermStop
-            | Act::TermNew
-            | Act::TermSelect(_)
-            | Act::TermTmux(_)
-            | Act::TermSendKey(_)
-            | Act::TermCapture => self.term_act(act),
             Act::TunnelRemote(_)
             | Act::TunnelLocal(_)
             | Act::TunnelOpen(..)
@@ -908,44 +806,131 @@ impl App {
         }
     }
 
-    pub(crate) fn suite_card<'a>(&'a self, kind: DialogKind, c: Ink) -> El<'a> {
+    /// What a tool asks for when it comes into view.
+    fn tool_opens(&mut self, kind: DialogKind) -> Task<Msg> {
         match kind {
-            DialogKind::Hub => self.hub_card(c),
-            DialogKind::Resources => self.resources_card(c),
-            DialogKind::Guide => self.guide_card(c),
-            DialogKind::Timeline => self.timeline_card(c),
-            DialogKind::Ghost => self.ghost_card(c),
-            DialogKind::Continuity => self.continuity_card(c),
-            DialogKind::Xray => self.xray_card(c),
-            DialogKind::Release => self.release_card(c),
-            DialogKind::Map => self.map_card(c),
-            DialogKind::Conflicts => self.conflicts_card(c),
+            DialogKind::Backup => {
+                let p = &mut self.extra.suite.pro;
+                p.backup_preview = None;
+                p.backup_pass.clear();
+                p.backup_revision = p.backup_revision.wrapping_add(1);
+                Task::none()
+            }
+            DialogKind::Guide => self.guide_home(),
+            DialogKind::Resources => self.resources_act(resources::Action::Open),
+            DialogKind::Timeline => self.timeline_act(timeline::Action::Open),
+            DialogKind::Ghost => self.ghost_act(ghost::Action::Open),
+            DialogKind::Continuity => self.continuity_act(continuity::Action::Open),
+            DialogKind::Xray => self.xray_act(xray::Action::Open),
+            DialogKind::Release => self.release_act(release::Action::Open),
+            DialogKind::Map => self.map_act(map::Action::Open),
+            DialogKind::Sprint => self.refresh_sprint(false),
+            DialogKind::Pipeline if self.current().ssh.is_none() => self.scan_programs(false),
+            DialogKind::Conflicts => self.conflicts_act(conflicts::Action::Open),
+            DialogKind::Inbox => self.inbox_act(inbox::Action::Open),
+            DialogKind::History => self.history_act(history::Action::Open),
+            DialogKind::Github => self.suite_act(Act::GithubRefresh),
+            DialogKind::Checkpoints => self.suite_act(Act::CpRefresh),
+            DialogKind::Profile => self.suite_act(Act::ProfileLoad),
+            DialogKind::Mcp => self.suite_act(Act::McpRefresh),
+            DialogKind::Decisions => self.suite_act(Act::DecRefresh),
+            DialogKind::Prune => {
+                self.extra.suite.pro.prune_drop.clear();
+                Task::none()
+            }
+            DialogKind::Services => self.pro_act(Act::ServicesRefresh),
+            DialogKind::Context => {
+                self.extra.suite.sym_request = None;
+                self.extra.suite.pro.sym_hits.clear();
+                self.extra.suite.pro.sym_status = Default::default();
+                self.extra.suite.pro.ctx_tab = pages::CONTEXT_SIZE;
+                self.tab().context_pick = Default::default();
+                self.tab().size.opens();
+                Task::none()
+            }
+            DialogKind::Tags => {
+                self.ensure_tags_loaded();
+                Task::none()
+            }
+            DialogKind::Tunnels => {
+                if let Ok(mut list) = self.extra.suite.tunnels.lock() {
+                    list.retain_mut(|t| t.alive());
+                }
+                Task::none()
+            }
+            DialogKind::Webhook => {
+                if !self.extra.suite.hook_loaded {
+                    self.extra.suite.hook = NotifyHook::load();
+                    self.extra.suite.hook_loaded = true;
+                }
+                let kind = &mut self.extra.suite.hook.kind;
+                if kind.is_empty() {
+                    *kind = "telegram".into()
+                }
+                Task::none()
+            }
+            DialogKind::Intel
+            | DialogKind::Rules
+            | DialogKind::Fixes
+            | DialogKind::Packages
+            | DialogKind::Bench
+            | DialogKind::Standup => self.intel_act(intel_ui::IntelAct::Show(kind)),
+            _ => Task::none(),
+        }
+    }
+
+    /// The window of the tools, with the page of the one that is open. While the user
+    /// searches, the page shows what was found.
+    pub(crate) fn suite_card<'a>(&'a self, kind: DialogKind, c: Ink) -> El<'a> {
+        if kind == DialogKind::Secrets && self.extra.suite.pro.pending_send.is_some() {
+            return self.held_back(c);
+        }
+        let page = match self.extra.suite.hub_filter.trim() {
+            "" => self.tool_page(kind, c),
+            _ => self.hub_results(c),
+        };
+        self.tool_window(kind, page, c)
+    }
+    fn tool_page(&self, kind: DialogKind, c: Ink) -> frame::Page<'_> {
+        match kind {
+            DialogKind::Hub => self.hub_page(c),
+            DialogKind::Resources => self.resources_page(c),
+            DialogKind::Guide => self.guide_page_view(c),
+            DialogKind::Timeline => self.timeline_page(c),
+            DialogKind::Ghost => self.ghost_page(c),
+            DialogKind::Continuity => self.continuity_page(c),
+            DialogKind::Xray => self.xray_page(c),
+            DialogKind::Release => self.release_page(c),
+            DialogKind::Map => self.map_page(c),
+            DialogKind::Conflicts => self.conflicts_page(c),
             DialogKind::Inbox => self.inbox_card(c),
-            DialogKind::History => self.history_card(c),
-            DialogKind::Pipeline => self.pipeline_card(c),
-            DialogKind::Verify => self.verify_card(c),
-            DialogKind::Sprint => self.sprint_card(c),
-            DialogKind::Github => self.github_card(c),
-            DialogKind::Split => self.split_card(c),
-            DialogKind::Terminal => self.term_card(c),
-            DialogKind::Tunnels => self.tunnel_card(c),
-            DialogKind::Checkpoints => self.checkpoint_card(c),
-            DialogKind::Profile => self.profile_card(c),
-            DialogKind::Mcp => self.mcp_card(c),
-            DialogKind::Webhook => self.webhook_card(c),
-            DialogKind::Decisions => self.decisions_card(c),
-            DialogKind::Logs => self.logs_card(c),
-            DialogKind::Hunks => self.hunks_card(c),
-            DialogKind::Secrets => self.secrets_card(c),
-            DialogKind::Context => self.context_card(c),
-            DialogKind::Files => self.fs_card(c),
-            DialogKind::Fleet => self.fleet_card(c),
-            DialogKind::Services => self.services_card(c),
-            DialogKind::Db => self.db_card(c),
-            DialogKind::Prune => self.prune_card(c),
-            DialogKind::Tags => self.tags_card(c),
-            DialogKind::Backup => self.backup_card(c),
-            DialogKind::Intel => self.intel_dialog(c),
+            DialogKind::History => self.history_page(c),
+            DialogKind::Pipeline => self.pipeline_page(c),
+            DialogKind::Verify => self.verify_page(c),
+            DialogKind::Sprint => self.sprint_page(c),
+            DialogKind::Github => self.github_page(c),
+            DialogKind::Tunnels => self.tunnels_page(c),
+            DialogKind::Checkpoints => self.checkpoint_page(c),
+            DialogKind::Profile => self.profile_page(c),
+            DialogKind::Mcp => self.mcp_page(c),
+            DialogKind::Webhook => self.notify_page(c),
+            DialogKind::Decisions => self.decisions_page(c),
+            DialogKind::Logs => self.logs_page(c),
+            DialogKind::Secrets => self.secrets_page(c),
+            DialogKind::Context => self.context_page(c),
+            DialogKind::Fleet => self.fleet_page(c),
+            DialogKind::Services => self.services_page(c),
+            DialogKind::Db => self.db_page(c),
+            DialogKind::Prune => self.prune_page(c),
+            DialogKind::Tags => self.tags_page(c),
+            DialogKind::Backup => self.backup_page(c),
+            DialogKind::Intel => self.sandbox_page(c),
+            DialogKind::Rules => self.rules_page(c),
+            DialogKind::Fixes => self.fixes_page(c),
+            DialogKind::Packages => self.packages_page(c),
+            DialogKind::Bench => self.bench_page(c),
+            DialogKind::Standup => self.standup_page(c),
+            DialogKind::Clipboard => self.clipboard_page(c),
         }
     }
 
@@ -1072,25 +1057,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_and_out_of_order_file_reads_leave_no_preview_to_inject() {
-        let mut a = App::new().0;
-        a.extra.card = Some(Card::Suite(DialogKind::Files));
-        let _ = a.pro_act(Act::FsRead("a".into()));
-        let first = a.extra.suite.fs_request.as_ref().unwrap().key;
-        let loaded = Act::FsReadDone(first, "a".into(), Ok("a text".into()));
-        let _ = a.pro_act(loaded.clone());
-        assert_eq!(a.extra.suite.pro.fs_content, "a text");
-        let _ = a.pro_act(Act::FsRead("b".into()));
-        let next = a.extra.suite.fs_request.as_ref().unwrap().key;
-        let _ = a.pro_act(loaded);
-        let _ = a.pro_act(Act::FsReadDone(next, "b".into(), Err("failed".into())));
-        let _ = a.pro_act(Act::FsInject(next));
-        assert!(a.current().draft.is_empty());
-        assert!(a.extra.suite.pro.fs_open_path.is_empty());
-        assert!(a.extra.suite.pro.fs_content.is_empty());
-    }
-
-    #[test]
     fn all_suite_slash_commands_open_and_render_cleanly() {
         let (mut a, _) = App::new();
         let _ = a.update(Msg::Size(Size::new(1280., 800.)));
@@ -1120,8 +1086,6 @@ mod tests {
             ("/issues", DialogKind::Github),
             ("/prs", DialogKind::Github),
             ("/ci", DialogKind::Github),
-            ("/split", DialogKind::Split),
-            ("/term", DialogKind::Terminal),
             ("/ports", DialogKind::Tunnels),
             ("/checkpoints", DialogKind::Checkpoints),
             ("/profile", DialogKind::Profile),
@@ -1129,16 +1093,21 @@ mod tests {
             ("/notify", DialogKind::Webhook),
             ("/decisions", DialogKind::Decisions),
             ("/logs", DialogKind::Logs),
-            ("/hunks", DialogKind::Hunks),
             ("/secrets", DialogKind::Secrets),
             ("/context", DialogKind::Context),
-            ("/files", DialogKind::Files),
             ("/fleet", DialogKind::Fleet),
             ("/services", DialogKind::Services),
             ("/db", DialogKind::Db),
             ("/prune", DialogKind::Prune),
             ("/tags", DialogKind::Tags),
             ("/backup", DialogKind::Backup),
+            ("/sandbox", DialogKind::Intel),
+            ("/rules", DialogKind::Rules),
+            ("/fixes", DialogKind::Fixes),
+            ("/packages", DialogKind::Packages),
+            ("/bench", DialogKind::Bench),
+            ("/standup", DialogKind::Standup),
+            ("/clipboard", DialogKind::Clipboard),
         ];
         for (cmd, expected) in cmds {
             let _ = a.slash(cmd);
@@ -1155,24 +1124,18 @@ mod tests {
             let _ = a.suite_act(Act::PipeTab(t));
             assert!(!Window::new().texts(&a).is_empty());
         }
-        // Render all 3 tabs of GitHub (Issue & PR / Actions CI / PR Comments)
+        // Render all tabs of GitHub
         let _ = a.slash("/issues");
-        for t in 0..=2 {
+        for t in 0..=3 {
             let _ = a.suite_act(Act::GithubTab(t));
             assert!(!Window::new().texts(&a).is_empty());
         }
-        // Render both tabs of Context (Symbols / Web URL)
+        // Render all tabs of Context
         let _ = a.slash("/context");
-        for t in 0..=1 {
+        for t in 0..=3 {
             let _ = a.suite_act(Act::CtxTab(t));
             assert!(!Window::new().texts(&a).is_empty());
         }
-        // Verify /term tmux toggle + VT100 + ANSI spans
-        let _ = a.slash("/term");
-        let _ = a.suite_act(Act::TermTmux(true));
-        assert!(!Window::new().texts(&a).is_empty());
-        let spans = workspace::ansi_spans("\x1b[32mOK\x1b[0m plain \x1b[1;31mERR\x1b[0m", a.ink());
-        assert_eq!(spans.len(), 3);
     }
 
     #[test]
@@ -1210,15 +1173,19 @@ mod tests {
                 ..Stats::default()
             },
             turns: vec![make_turn(30_000, 2), make_turn(120_000, 9)],
+            words: vec![(100, "Testleri düzelt".into())],
             whole: true,
             ..Ledger::default()
         };
         let _ = a.update(crate::details::Act::Open.into());
+        let _ = a.update(crate::details::Act::Toggle("hotspots").into());
         a.tab().book.told = Some(Box::new(ledger));
         let texts = Window::new().texts(&a);
         assert!(texts.iter().any(|t| t.contains("RAM %92")), "{texts:?}");
-        assert!(texts.iter().any(|t| t == "Sıcak noktalar"), "{texts:?}");
-        assert!(texts.iter().any(|t| t == "Tur #2"), "{texts:?}");
+        // A message is named by its words, also when it is not loaded.
+        for words in ["En çok harcayan mesajlar", "Testleri düzelt", "120K · %80"] {
+            assert!(texts.iter().any(|t| t == words), "{words}: {texts:?}");
+        }
         // Nothing runs out, so nothing is said.
         let calm = HostHealth {
             load: "1.4".into(),
@@ -1259,7 +1226,7 @@ mod tests {
             found.iter().any(|t| t == "Work through the tasks"),
             "{found:?}"
         );
-        assert!(found.iter().any(|t| t == "Agent call"));
+        assert!(found.iter().any(|t| t == "Calls an assistant"));
         let _ = a.suite_act(Act::FilterTools("/sandbox".into()));
         assert!(window.texts(&a).iter().any(|t| t.contains("/sandbox")));
     }

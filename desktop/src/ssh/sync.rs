@@ -9,6 +9,9 @@ use crate::{
 };
 use iced::widget::{column, row};
 
+/// A turn that runs is asked for far more often.
+const SILENT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Default)]
 pub(crate) struct SyncStatus {
     pub(super) chat: Option<Instant>,
@@ -17,13 +20,14 @@ pub(crate) struct SyncStatus {
     pub(super) queue: Option<Instant>,
 }
 impl SyncStatus {
-    // A fresh transcript alone cannot vouch for a pending send or an older queue.
-    pub(super) fn fresh(&self) -> bool {
-        self.chat.is_some()
-            && [self.chat, self.agents, self.permissions, self.queue]
-                .into_iter()
-                .flatten()
-                .all(|at| at.elapsed().as_secs() < 30)
+    /// What is in view may be older than what is there: it comes from the disk of this
+    /// computer, from the connection before, or something runs and nothing was heard of it.
+    /// A chat that rests is told of by the host, so its age says nothing.
+    pub(super) fn stale(&self, t: &Tab) -> bool {
+        let Some(s) = &t.ssh else { return false };
+        let runs = t.busy || !s.terminal.is_empty() && !s.released;
+        let quiet = self.chat.is_some_and(|at| at.elapsed() >= SILENT);
+        s.key != 0 && (s.cache_pending || !s.previous_agents.is_empty() || runs && quiet)
     }
 
     fn available(t: &Tab, link: &Link, history: bool) -> bool {

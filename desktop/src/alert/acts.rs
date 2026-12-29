@@ -272,7 +272,7 @@ impl App {
     }
 }
 fn question(t: &Tab) -> Option<String> {
-    let asked = &t.pending.first()?.ask.questions;
+    let asked = &t.front()?.ask.questions;
     let who = short_name(t.chat.connection);
     let text = asked.iter().map(|q| q.text.trim()).find(|q| !q.is_empty());
     text.map(|text| format!("{who} soruyor: {text}"))

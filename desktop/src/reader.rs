@@ -1,5 +1,7 @@
 //! The files of the project beside its chat: the tree of them, and one file to read. Nothing
-//! is written here, an editor of the user does that.
+//! is written here, an editor of the user does that. The project of an SSH chat is on another
+//! computer (far.rs), and all but the reading is the same.
+mod far;
 mod load;
 #[cfg(feature = "visual-test")]
 pub(crate) mod scenes;
@@ -16,17 +18,18 @@ use crate::{
     panel::{self, Tab},
     toast::Toast,
 };
+pub(crate) use far::{ground, space_of};
 use huddlemux_core::{files, model::clean};
 use iced::{
     Task,
     widget::{operation, scrollable},
 };
 pub(crate) use load::text;
-use load::{Body, Page};
+use load::{Body, Page, Why};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 use tree::Row;
@@ -46,7 +49,11 @@ pub enum Act {
     /// Back to the tree.
     Close,
     /// None: it is as it was.
-    Read(PathBuf, String, Option<Result<Arc<Page>, &'static str>>),
+    Read(PathBuf, String, Option<Result<Arc<Page>, Why>>),
+    /// The files of a project on another computer as they were the last time.
+    Kept(PathBuf, Option<far::Listed>),
+    /// The same as they are now.
+    Listed(PathBuf, Result<far::Listed, String>),
     /// Opens or closes a folder of the tree.
     Fold(String),
     Scrolled(f32),
@@ -76,7 +83,7 @@ struct Open {
     path: String,
     reading: bool,
     /// None until it was read for the first time.
-    page: Option<Result<Arc<Page>, &'static str>>,
+    page: Option<Result<Arc<Page>, Why>>,
     /// Its text as a page to read.
     prose: Option<Doc>,
 }
@@ -95,6 +102,8 @@ pub struct Reader {
     offset: f32,
     /// Markdown is shown as it is written.
     source: bool,
+    /// Stops a file that is on its way from another computer.
+    wanted: Arc<AtomicBool>,
 }
 fn to(list: &'static str, y: f32) -> Task<Msg> {
     operation::scroll_to(list, scrollable::AbsoluteOffset { x: 0., y })
@@ -113,21 +122,20 @@ fn quoted(path: &str, lines: &Chosen) -> String {
 
 impl App {
     fn unfolded_here(&self) -> Option<&HashSet<String>> {
-        let room = self.reader.rooms.get(&self.folder()?)?;
+        let room = self.reader.rooms.get(&self.ground()?)?;
         Some(&room.unfolded)
     }
     fn reads(&self) -> Option<&Open> {
-        self.reader.rooms.get(&self.folder()?)?.open.as_ref()
+        self.reader.rooms.get(&self.ground()?)?.open.as_ref()
     }
     fn reads_mut(&mut self) -> Option<&mut Open> {
-        let dir = self.folder()?;
+        let dir = self.ground()?;
         self.reader.rooms.get_mut(&dir)?.open.as_mut()
     }
     /// How often the open file has to be looked at by itself.
     pub(crate) fn reader_pulse(&self) -> Option<Duration> {
         let shown = self.panel_shows(Tab::Files) && !self.away();
-        let dir = self.folder().filter(|_| shown)?;
-        (self.reads().is_some() && self.at_work(&dir)).then_some(LIVE)
+        (shown && self.reads().is_some() && self.ground_at_work()).then_some(LIVE)
     }
     /// The files of a project have come into view.
     pub(crate) fn reader_arrive(&mut self) -> Task<Msg> {
@@ -138,7 +146,7 @@ impl App {
     }
     /// Something outside may have changed them.
     pub(crate) fn reader_glance(&mut self) -> Task<Msg> {
-        if !self.panel_shows(Tab::Files) || self.folder().is_none() {
+        if !self.panel_shows(Tab::Files) || self.ground().is_none() {
             return Task::none();
         }
         Task::batch([self.read_files(true), self.read_open()])
@@ -146,7 +154,7 @@ impl App {
     /// The tree is built once and not in every frame.
     fn plant(&mut self) {
         let none = HashSet::new();
-        self.reader.rows = match (self.folder(), self.project_files()) {
+        self.reader.rows = match (self.ground(), self.project_files()) {
             (Some(dir), Some(files)) => {
                 let room = self.reader.rooms.get(&dir);
                 tree::rows(&files.paths, room.map_or(&none, |room| &room.unfolded))
@@ -166,7 +174,7 @@ impl App {
     /// Why no file can be opened here.
     pub(crate) fn no_reader(&self) -> Option<&'static str> {
         match (&self.current().ssh, self.folder()) {
-            (Some(_), _) => Some("Dosyalar yalnızca bu bilgisayardaki projelerde açılır"),
+            (Some(_), _) => self.no_far_files(),
             (None, None) => Some("Önce klasör aç"),
             _ => None,
         }
@@ -176,7 +184,7 @@ impl App {
         match act {
             Act::Open(path) => self.read_file(path),
             Act::Close => {
-                let Some(dir) = self.folder() else {
+                let Some(dir) = self.ground() else {
                     return Task::none();
                 };
                 let room = self.reader.rooms.get_mut(&dir);
@@ -185,12 +193,17 @@ impl App {
                 };
                 self.reveal_file(&left.path)
             }
-            Act::Read(dir, path, page) => {
-                self.file_read(&dir, &path, page);
+            Act::Read(dir, path, page) => self.file_read(&dir, &path, page),
+            Act::Kept(at, found) => {
+                self.files_kept(at, found);
+                Task::none()
+            }
+            Act::Listed(at, found) => {
+                self.files_listed(at, found);
                 Task::none()
             }
             Act::Fold(path) => {
-                if let Some(dir) = self.folder() {
+                if let Some(dir) = self.ground() {
                     let unfolded = &mut self.reader.rooms.entry(dir).or_default().unfolded;
                     if !unfolded.remove(&path) {
                         unfolded.insert(path);
@@ -214,13 +227,11 @@ impl App {
                     .map(move |lines| crate::author::Act::At(path.clone(), lines).into()),
                 None => Task::none(),
             },
-            Act::Copy => match (self.folder(), self.reads()) {
-                (Some(dir), Some(open)) => {
-                    let path: PathBuf = dir.join(&open.path).components().collect();
-                    let path = path.display().to_string();
+            Act::Copy => match self.reads().map(|open| self.whole_path(&open.path)) {
+                Some(path) => {
                     self.update(crate::sidebar::act::Act::Copy("Dosya yolu", path).into())
                 }
-                _ => Task::none(),
+                None => Task::none(),
             },
             Act::Code(block) => {
                 let doc = self.reads().and_then(|open| open.prose.as_ref());
@@ -234,7 +245,7 @@ impl App {
         }
     }
     fn read_file(&mut self, path: String) -> Task<Msg> {
-        let Some(dir) = self.folder() else {
+        let Some(dir) = self.ground() else {
             return self.update(panel::Act::Show(Tab::Files).into());
         };
         let room = self.reader.rooms.entry(dir).or_default();
@@ -271,9 +282,10 @@ impl App {
         to(TREE, self.reader.offset)
     }
     fn read_open(&mut self) -> Task<Msg> {
-        let Some(dir) = self.folder() else {
+        let Some(dir) = self.ground() else {
             return Task::none();
         };
+        let far = self.current().ssh.is_some();
         let Some(open) = self.reads_mut().filter(|open| !open.reading) else {
             return Task::none();
         };
@@ -283,21 +295,34 @@ impl App {
             _ => None,
         };
         let path = open.path.clone();
+        if far {
+            return self.read_there(dir, path, known);
+        }
         let (at, name) = (dir.clone(), path.clone());
         blocking(
             move || load::page(&dir, &path, known.as_ref()).map(|page| page.map(Arc::new)),
             move |page| Act::Read(at.clone(), name.clone(), page).into(),
         )
     }
-    fn file_read(&mut self, dir: &Path, path: &str, page: Option<Result<Arc<Page>, &'static str>>) {
+    fn file_read(
+        &mut self,
+        dir: &Path,
+        path: &str,
+        page: Option<Result<Arc<Page>, Why>>,
+    ) -> Task<Msg> {
+        let shown = self.ground().is_some_and(|ground| ground == dir);
         let room = self.reader.rooms.get_mut(dir);
         let open = room.and_then(|room| room.open.as_mut());
         let Some(open) = open.filter(|open| open.path == path) else {
-            return;
+            return Task::none();
         };
         open.reading = false;
         let Some(page) = page else {
-            return;
+            // Another file has stopped it, and this one is in view again.
+            return match shown && open.page.is_none() {
+                true => self.read_open(),
+                false => Task::none(),
+            };
         };
         open.prose = match &page {
             Ok(page) => match &page.body {
@@ -306,7 +331,8 @@ impl App {
             },
             Err(_) => None,
         };
-        open.page = Some(page)
+        open.page = Some(page);
+        Task::none()
     }
     /// The chosen lines go into the message. Without any the name of the file does, where
     /// the assistant can read it.
@@ -316,7 +342,7 @@ impl App {
         };
         match lines {
             Some(lines) => self.add_to_message(&quoted(&path, &lines)),
-            None if self.reads_files() => {
+            None if self.names_files() => {
                 self.write_mention(&path);
                 self.activate()
             }
@@ -329,7 +355,7 @@ impl App {
         let Some(files) = self.project_files() else {
             return (Vec::new(), 0);
         };
-        let room = self.folder().and_then(|dir| self.reader.rooms.get(&dir));
+        let room = self.ground().and_then(|dir| self.reader.rooms.get(&dir));
         let row = |path: &str, head: &'static str| {
             let over = path.strip_suffix(tree::name(path)).unwrap_or_default();
             let go = Go::Say(Box::new(Act::Open(path.to_owned()).into()));

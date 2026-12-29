@@ -3,8 +3,10 @@
 use super::{Profile, follow};
 use crate::remote::Channel;
 use huddlemux_core::{
-    remote::bridge::{MAX_FRAME, MAX_REQUEST, VERSION, frame, roads, silence, slow},
-    system,
+    remote::bridge::{
+        MAX_FRAME, MAX_REQUEST, VERSION, copies, frame, roads, silence, slow, tree, turns,
+    },
+    system, tidy,
 };
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +41,7 @@ pub(crate) fn crowded(why: &str) -> bool {
 }
 /// What the program over there answers from its memory and from the logs, and how long it
 /// may take for that. The line itself is watched by ssh, so only a program that hangs is late.
-const QUICK: [&str; 19] = [
+const QUICK: [&str; 21] = [
     silence::ALIVE,
     "hello",
     "select",
@@ -52,6 +54,8 @@ const QUICK: [&str; 19] = [
     "follow",
     "listen",
     "aide",
+    huddlemux_core::remote::bridge::CHORE_LOG,
+    huddlemux_core::remote::bridge::MCP,
     "ledger",
     "queue",
     "receipt",
@@ -237,6 +241,8 @@ pub(super) fn executable() -> Result<PathBuf, String> {
     };
     #[cfg(not(windows))]
     let path = PathBuf::from("/usr/bin/ssh");
+    #[cfg(all(feature = "visual-test", not(windows)))]
+    let path = crate::visual::ssh_program().unwrap_or(path);
     if !system::valid(&path) {
         return Err("Sistem OpenSSH istemcisi bulunamadı. Windows İsteğe Bağlı Özellikler’den OpenSSH İstemcisi’ni kur.".into());
     }
@@ -402,8 +408,13 @@ pub(super) fn command(p: &Profile, line: &str) -> Result<Command, String> {
 }
 impl Profile {
     /// OpenSSH with a port of this computer that leads to one over there, on the same way as
-    /// the connection itself.
-    pub(crate) fn tunnel(&self, local: u16, remote: u16) -> Result<Command, String> {
+    /// the connection itself. `there` is one of the addresses that computer has for itself.
+    pub(crate) fn tunnel(
+        &self,
+        local: u16,
+        there: &'static str,
+        remote: u16,
+    ) -> Result<Command, String> {
         let mut args = arguments(self, "")?;
         // There is no line for the shell over there, and this forwarding is meant.
         args.pop();
@@ -411,7 +422,7 @@ impl Profile {
             .iter_mut()
             .find(|arg| *arg == "ClearAllForwardings=yes");
         *none.ok_or("Geçersiz tünel bağlantısı veya port.")? = "ExitOnForwardFailure=yes".into();
-        let way = format!("127.0.0.1:{local}:127.0.0.1:{remote}");
+        let way = format!("127.0.0.1:{local}:{there}:{remote}");
         args.splice(0..0, ["-N".into(), "-L".into(), way]);
         let mut cmd = Command::new(executable()?);
         cmd.args(args)
@@ -569,6 +580,10 @@ pub(super) fn diagnose(bytes: &[u8]) -> &'static str {
     } else {
         "SSH bağlantısı kurulamadı. Uzak bilgisayardaki SSH sunucusunu kontrol edip yeniden dene."
     }
+}
+#[cfg(any(test, feature = "visual-test"))]
+pub(crate) fn asleep() -> &'static str {
+    QUIET
 }
 /// Only the network was in the way, and nobody was asked to let the user in. That passes.
 pub(super) fn passes(reason: &str) -> bool {
@@ -784,7 +799,11 @@ impl Pipe {
             Some("usage") => req["refresh"] == true,
             // Git reads the whole project.
             Some("checkpoint") => req["action"] == "capture",
+            Some(tree::FEATURE) => req["action"] == "list",
+            Some(turns::FEATURE) => true,
+            Some(copies::FEATURE) => req["action"] != "place" && req["action"] != "keep",
             Some(op) if slow::knows(op) => true,
+            Some(tidy::FEATURE) => true,
             // They run the hooks of the project.
             Some(roads::FEATURE) => {
                 let action = req["action"].as_str().unwrap_or_default();
@@ -884,9 +903,9 @@ mod tests {
             port: "2222".into(),
             ..Profile::default()
         };
-        let cmd = p.tunnel(5173, 3000).unwrap();
+        let cmd = p.tunnel(5173, "localhost", 3000).unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(args[..3], ["-N", "-L", "127.0.0.1:5173:127.0.0.1:3000"]);
+        assert_eq!(args[..3], ["-N", "-L", "127.0.0.1:5173:localhost:3000"]);
         assert!(args.contains(&"ExitOnForwardFailure=yes") && args.contains(&"BatchMode=yes"));
         assert!(!args.iter().any(|a| a.contains("ClearAllForwardings")));
         assert_eq!(

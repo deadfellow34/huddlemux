@@ -97,6 +97,10 @@ impl Checkpoint {
             Err(why) => why == system::HELD,
         }
     }
+    /// Somebody takes a snapshot of this folder now. It would hold a part of what changes.
+    pub fn is_taken(base: &Path, dir: &Path) -> bool {
+        Self::all_marks(base, dir).any(|mark| Self::is_coming(&mark))
+    }
     /// Waits for the snapshots that were asked for up to now, as long as `goes_on` says so.
     pub fn wait(dir: &Path, goes_on: impl Fn() -> bool) {
         if let Ok(base) = system::own() {
@@ -195,7 +199,7 @@ impl Checkpoint {
         if !safe_id(id) {
             return Err("Geçersiz anlık görüntü kimliği.".into());
         }
-        if Self::all_marks(base, dir).any(|mark| Self::is_coming(&mark)) {
+        if Self::is_taken(base, dir) {
             return Err(COMING.into());
         }
         let all = Self::list_in(base, dir);

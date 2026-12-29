@@ -318,9 +318,9 @@ fn format_bytes(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GB {
-        format!("{:.1} GB", b / GB)
+        format!("{:.1} GB", b / GB).replace('.', ",")
     } else if b >= MB {
-        format!("{:.1} MB", b / MB)
+        format!("{:.1} MB", b / MB).replace('.', ",")
     } else if b >= KB {
         format!("{:.0} KB", b / KB)
     } else {

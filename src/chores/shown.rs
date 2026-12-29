@@ -49,10 +49,9 @@ mod tests {
     fn chores(ids: &[&str]) -> Vec<Chore> {
         let since = Instant::now();
         let chore = |id: &&str| Chore {
-            id: (*id).into(),
-            title: format!("komut {id}"),
             since,
             ends: true,
+            ..Chore::new(*id, format!("komut {id}"))
         };
         ids.iter().map(chore).collect()
     }

@@ -528,6 +528,41 @@ fn a_setting_that_needs_another_process_waits_for_the_sub_agents() {
 }
 
 #[test]
+fn another_context_size_waits_for_the_sub_agents_and_holds_no_message_back() {
+    let name = "chores::another_context_size_waits_for_the_sub_agents_and_holds_no_message_back";
+    let first = [&*begun(), &told("a1", "task_started", ""), &asked()];
+    let second = [
+        &*text("Aynı süreç"),
+        &asked(),
+        r#"{"until":"go"}"#,
+        &told("a1", "task_notification", r#","status":"completed""#),
+    ];
+    let next = [&*begun(), &text("Yeni"), &asked()];
+    let scenes = scenes(&[&first, &second, &next]);
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes) else {
+        return;
+    };
+    stage.send("dene").unwrap();
+    let crew = |stage: &mut Stage| {
+        stage.crew = stage.window.hud.take().unwrap().progress.agents;
+        stage.crew.move_on()
+    };
+    stage.chat.requested_window = Some(600_000);
+    crew(&mut stage);
+    stage.send("devam").unwrap();
+    assert_eq!((&*stage.window.text, stage.starts()), ("Aynı süreç", 1));
+    fs::write(stage.home.join("go"), "").unwrap();
+    let start = Instant::now();
+    while stage.crew() != [("a1", Status::Complete)] {
+        assert!(start.elapsed() < LIMIT, "too long");
+        stage.engine.idle(stage.window.hud.as_mut().unwrap());
+    }
+    crew(&mut stage);
+    stage.send("devam").unwrap();
+    assert_eq!((&*stage.window.text, stage.starts()), ("Yeni", 2));
+}
+
+#[test]
 fn an_agent_that_never_began_does_not_work_for_ever() {
     let name = "chores::an_agent_that_never_began_does_not_work_for_ever";
     let launched = r#"{"isAsync":true,"status":"async_launched"}"#;

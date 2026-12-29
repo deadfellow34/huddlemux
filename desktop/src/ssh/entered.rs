@@ -20,7 +20,7 @@ pub(crate) struct Entered {
 
 impl Tab {
     /// Whether the host takes the next message in a moment.
-    fn enters_soon(&self) -> bool {
+    pub(crate) fn enters_soon(&self) -> bool {
         let f = &self.followups;
         let begins = self.ssh.as_ref().is_some_and(|s| s.starting) || self.chat.id.is_none();
         let answers = self.busy && !self.cancelled && self.response.is_some();

@@ -23,6 +23,7 @@ fn full() -> Persona {
         rules: "Önce sonucu söyle.".into(),
         claude: Some(false),
         codex: Some(true),
+        chrome: Some(true),
         ..Persona::default()
     };
     p.choose(0, "candid");
@@ -41,11 +42,11 @@ fn what_was_chosen_comes_back_from_the_file_and_nothing_foreign_does() {
         assert_eq!(kept.unwrap(), full());
         assert_eq!(load(), full());
         let file = own().unwrap().join(FILE);
-        fs::write(&file, r#"{"tone":"evil","language":"tr","notes":["a","a",""," b\n"],"memory":{"claude":"belki"},"new":1}"#).unwrap();
+        fs::write(&file, r#"{"tone":"evil","language":"tr","notes":["a","a",""," b\n"],"memory":{"claude":"belki"},"chrome":true,"new":1}"#).unwrap();
         let read = load();
         assert_eq!((read.pick(0), read.pick(6)), ("", "tr"));
         assert_eq!(read.notes, ["a", "b"]);
-        assert_eq!(read.claude, None);
+        assert_eq!((read.claude, read.chrome), (None, None));
         // A change of one thing keeps the others.
         change(|p| p.remember("c")).unwrap();
         assert_eq!(load().notes, ["a", "b", "c"]);
@@ -145,12 +146,37 @@ fn a_window_leaves_its_choices_on_the_host() {
         let ask = |line: String| answer(&json::parse(line.as_bytes()).unwrap());
         assert_eq!(ask(r#"{"op":"persona"}"#.into()).unwrap(), "{}");
         let set = format!(r#"{{"op":"persona","set":{}}}"#, full().encode());
+        // Everything but the browser, which is for this computer alone to say.
+        assert_eq!(ask(set.clone()).unwrap(), full().shared().encode());
+        assert_eq!(load(), full().shared());
+        change(Persona::turn_chrome).unwrap();
         assert_eq!(ask(set).unwrap(), full().encode());
-        assert_eq!(load(), full());
         // Only an object is a choice.
         assert_eq!(
             ask(r#"{"op":"persona","set":"x"}"#.into()).unwrap(),
             full().encode()
         )
+    })
+}
+#[test]
+fn the_browser_is_for_claude_code_and_never_for_work_in_the_background() {
+    at("chrome", || {
+        let mut chat = Chat::at(Connection::Claude, "/".into(), None).unwrap();
+        assert_eq!(chrome(&chat), None);
+        let turn = || change(Persona::turn_chrome).unwrap().chrome;
+        // What Claude Code does by itself is not known here, so the first press says yes.
+        assert_eq!((turn(), chrome(&chat)), (Some(true), Some(true)));
+        assert_eq!((turn(), chrome(&chat)), (Some(false), Some(false)));
+        assert_eq!(turn(), Some(true));
+        chat.background = true;
+        assert_eq!(chrome(&chat), None);
+        let codex = Chat::at(Connection::Codex, "/".into(), None).unwrap();
+        assert_eq!(chrome(&codex), None);
+        // What nobody watches, like a timed message, goes without it. A no counts there too.
+        assert_eq!(unwatched().chrome, None);
+        turn();
+        assert_eq!(unwatched().chrome, Some(false));
+        // It is a right and no wish for the answers, so nobody is told about it.
+        assert_eq!(load().words(), None)
     })
 }

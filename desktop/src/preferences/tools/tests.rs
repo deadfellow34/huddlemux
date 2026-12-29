@@ -179,7 +179,7 @@ fn tools_tabs_presets_templates_cleanup_and_sidebar_ssh_dock() {
 
     // 4. Dialogs stand above Settings.
     let _ = a.update(crate::suite::Act::Open(crate::suite::DialogKind::Pipeline).into());
-    assert!(has(&w.texts(&a), "Ajan Konseyi"));
+    assert!(has(&w.texts(&a), "Hepsine sor"));
     let _ = a.update(crate::board::Act::Open.into());
     assert!(has(&w.texts(&a), crate::board::TITLE));
     a.extra.card = None;

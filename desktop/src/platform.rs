@@ -1,6 +1,11 @@
 pub(crate) mod limits;
 pub(crate) mod many;
-use crate::{alert::Level, composer::usual::Usual, preferences::ZOOMS};
+pub(crate) mod sizes;
+use crate::{
+    alert::Level,
+    composer::{begin::Begin, usual::Usual},
+    preferences::ZOOMS,
+};
 use huddlemux_core::{
     connection::Connection,
     http::Transport,
@@ -34,6 +39,7 @@ pub struct Prefs {
     pub setup: Vec<(PathBuf, String)>,
     pub subagents: bool,
     pub agent_limits: limits::AgentLimits,
+    pub context_sizes: sizes::Sizes,
     pub warn_low: bool,
     /// How much may be spent before somebody hears of it.
     pub cap: crate::cap::Cap,
@@ -46,6 +52,7 @@ pub struct Prefs {
     /// Message clocks, day headings and turn lengths in the chat.
     pub clock: bool,
     pub waiting_words: crate::lang::waiting::Style,
+    pub reading: crate::preferences::Reading,
     pub detail: Detail,
     pub dir: PathBuf,
     pub theme: u8,
@@ -82,8 +89,10 @@ pub struct Prefs {
     pub right: f32,
     /// Width of the panel when it shows lines; 0 until somebody draws it.
     pub beside: f32,
-    /// Old and new lines of a file stand beside each other.
-    pub split: bool,
+    /// Old and new lines of a file stand beside each other. None: where there is much room.
+    pub split: Option<bool>,
+    /// Width of the list on the Git page; 0 until somebody draws it.
+    pub git_list: f32,
     /// What the panel shows.
     pub tab: crate::panel::Tab,
     pub bottom: f32,
@@ -106,6 +115,8 @@ pub struct Prefs {
     pub closed: Vec<String>,
     /// Collapsed sections in the right details sidebar (e.g. "hotspots", "tools").
     pub details_folded: Vec<String>,
+    /// Computers for which it was told that Claude Code deletes old chats. Empty is this one.
+    pub old_chats: Vec<String>,
     /// The id of the editor that opens projects; empty for the first one.
     pub editor: String,
     /// What reaches the notifications of the system.
@@ -114,12 +125,18 @@ pub struct Prefs {
     pub resume: bool,
     /// What a new chat starts with.
     pub usual: Usual,
+    /// What the user has fixed for new chats.
+    pub begin: Begin,
+    /// How far the welcome page got.
+    pub welcome: crate::welcome::Mark,
     /// A new chat begins in a copy of its project.
     pub apart: bool,
     /// Menus and dialogs slide into their place.
     pub motion: bool,
     /// The computer does not go to sleep while something runs.
     pub awake: bool,
+    /// What goes on on other computers without this one.
+    pub far: crate::ssh::lasting::Far,
     /// Enter sends a message. Otherwise it begins a new line, and Ctrl+Enter sends.
     pub enter: bool,
     /// The language of the window.
@@ -157,6 +174,7 @@ impl Default for Prefs {
             summary: true,
             subagents: true,
             agent_limits: Default::default(),
+            context_sizes: Default::default(),
             warn_low: true,
             cap: Default::default(),
             gauges: 0,
@@ -166,8 +184,10 @@ impl Default for Prefs {
             steps: true,
             clock: true,
             waiting_words: Default::default(),
+            reading: Default::default(),
             motion: true,
             awake: true,
+            far: Default::default(),
             enter: true,
             language: Default::default(),
             checks: false,
@@ -197,7 +217,8 @@ impl Default for Prefs {
             left: 256.,
             right: 340.,
             beside: 0.,
-            split: false,
+            split: None,
+            git_list: 0.,
             tab: Default::default(),
             bottom: 248.,
             pinned: vec![],
@@ -211,10 +232,13 @@ impl Default for Prefs {
             folded: Vec::new(),
             closed: Vec::new(),
             details_folded: Vec::new(),
+            old_chats: vec![],
             editor: String::new(),
             alerts: Level::default(),
             resume: true,
             usual: Usual::default(),
+            begin: Begin::default(),
+            welcome: Default::default(),
             apart: false,
             outside: Default::default(),
             keys: Default::default(),
@@ -251,6 +275,15 @@ pub fn keeps() -> bool {
     !cfg!(test)
         || std::env::var_os("HUDDLEMUX_HOME").is_some()
         || std::env::var_os("ORTAK_HOME").is_some()
+}
+/// Where the sizes that were picked for chats are kept.
+pub(crate) fn size_shelf() -> huddlemux_core::context_size::Shelf {
+    use huddlemux_core::context_size::Shelf;
+    if keeps() {
+        Shelf::home()
+    } else {
+        Shelf::default()
+    }
 }
 impl Prefs {
     pub fn leading(&self) -> f32 {
@@ -320,6 +353,7 @@ impl Prefs {
             p.cap = crate::cap::Cap::read(&v["cap"]);
             p.subagents = !v["subagents"].exists() || v["subagents"].yes();
             p.agent_limits = limits::AgentLimits::parse(&v["agent_limits"]);
+            p.context_sizes = sizes::Sizes::parse(&v["context_sizes"]);
             p.summary = !v["summary"].exists() || v["summary"].yes();
             p.hidden_summaries = Connection::providers()
                 .filter(|p| {
@@ -334,8 +368,10 @@ impl Prefs {
             p.steps = !v["steps"].exists() || v["steps"].yes();
             p.clock = !v["clock"].exists() || v["clock"].yes();
             p.waiting_words = crate::lang::waiting::Style::read(v["waiting_words"].text());
+            p.reading = crate::preferences::Reading::read(&v["reading"]);
             p.motion = !v["motion"].exists() || v["motion"].yes();
             p.awake = !v["awake"].exists() || v["awake"].yes();
+            p.far = crate::ssh::lasting::Far::read(&v["far"]);
             p.language = crate::lang::Language::read(v["language"].text());
             p.enter = !v["enter"].exists() || v["enter"].yes();
             p.checks = v["checks"].yes();
@@ -373,7 +409,10 @@ impl Prefs {
                         pair.get(1)?.text().into(),
                     ))
                 })
-                .filter(|(dir, line): &(PathBuf, String)| dir.is_absolute() && !line.is_empty())
+                .filter(|(dir, line): &(PathBuf, String)| {
+                    let far = crate::reader::space_of(dir).is_some();
+                    (far || dir.is_absolute()) && !line.is_empty()
+                })
                 .take(crate::apart::setup::KEPT)
                 .collect();
             p.along = crate::apart::along::read(&v["along"]);
@@ -412,7 +451,7 @@ impl Prefs {
             p.left = v["left"]
                 .number::<f32>()
                 .unwrap_or(p.left)
-                .clamp(216., 380.);
+                .clamp(216., 480.);
             p.right = v["right"]
                 .number::<f32>()
                 .unwrap_or(p.right)
@@ -422,7 +461,17 @@ impl Prefs {
                 .unwrap_or(p.beside)
                 .clamp(0., 4000.);
             p.tab = crate::panel::Tab::named(v["panel"].text());
-            p.split = v["split"].yes();
+            // Versions before this one always wrote whether it is on.
+            p.split = match v["split"].text() {
+                "off" => Some(false),
+                _ => v["split"].yes().then_some(true),
+            };
+            let list = v["git_list"].number::<f32>().unwrap_or(p.git_list);
+            p.git_list = if list.is_finite() {
+                list.clamp(0., 4000.)
+            } else {
+                0.
+            };
             p.bottom = v["bottom"]
                 .number::<f32>()
                 .unwrap_or(p.bottom)
@@ -443,19 +492,24 @@ impl Prefs {
                 .items()
                 .iter()
                 .map(|v| PathBuf::from(v.text()))
-                .filter(|dir| dir.is_absolute())
+                // A project of another computer stands under a name of its own.
+                .filter(|dir| dir.is_absolute() || crate::ssh::folds(dir))
                 .take(FOLDED)
                 .collect();
             let closed = v["closed"].items().iter().take(FOLDED);
             p.closed = closed.map(|v| v.text().into()).collect();
             let details_folded = v["details_folded"].items().iter().take(32);
             p.details_folded = details_folded.map(|v| v.text().into()).collect();
+            let old_chats = v["old_chats"].items().iter().take(256);
+            p.old_chats = old_chats.map(|v| v.text().into()).collect();
             p.editor = v["editor"].text().into();
             p.alerts = v["alerts"]
                 .number::<u8>()
                 .map_or(Level::default(), Level::read);
             p.resume = !v["resume"].exists() || v["resume"].yes();
             p.usual = Usual::read(&v["usual"]);
+            p.begin = Begin::read(&v["begin"]);
+            p.welcome = crate::welcome::Mark::read(v["welcome"].text());
             p.apart = v["apart"].yes();
             p.outside = crate::shell::Outside::read(&v["outside"]);
             p.keys = crate::shortcuts::Own::read(&v["keys"]);
@@ -489,7 +543,7 @@ impl Prefs {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"simple":{},"layout":{},"read_news":{},"guide":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_checkpoint":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"day_accent":{},"bold_scrollbars":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
+            r#"{{"project":{},"theme":{},"night":{},"day":{},"paint":[{},{}],"zoom":{},"font":{},"line_spacing":{},"compact":{},"simple":{},"layout":{},"read_news":{},"guide":{},"chat_width":{},"bypass_policy":{},"quota_warn_at":{},"auto_update":{},"auto_checkpoint":{},"auto_quota":{},"background_quota":{},"release_idle":{},"idle_minutes":{},"left":{},"right":{},"beside":{},"split":{},"git_list":{},"panel":{},"bottom":{},"pins":[{}],"summary":{},"subagents":{},"agent_limits":{},"context_sizes":{},"low":{},"cap":{},"gauges":{},"hidden_summaries":[{}],"aside":{},"expand":{},"collapse":{},"steps":{},"clock":{},"waiting_words":{},"reading":{},"motion":{},"awake":{},"enter":{},"language":{},"checks":{},"cheaper":{},"direct":{},"detail":{},"scope":{},"grouped":{},"face":{},"code_face":{},"accent":{},"day_accent":{},"bold_scrollbars":{},"folded":[{}],"closed":[{}],"details_folded":[{}],"old_chats":[{}],"editor":{},"alerts":{},"resume":{},"usual":{},"begin":{},"welcome":{},"apart":{},"outside":{},"keys":{},"recent":[{}],"commands":[{}],"setup":[{}],"copies":[{}],"along":{},"nested":[{}]}}"#,
             quote(&self.dir.to_string_lossy()),
             self.theme,
             self.night,
@@ -516,13 +570,19 @@ impl Prefs {
             self.left,
             self.right,
             self.beside,
-            self.split,
+            match self.split {
+                Some(false) => r#""off""#,
+                Some(true) => "true",
+                None => "false",
+            },
+            self.git_list,
             quote(self.tab.name()),
             self.bottom,
             pins,
             self.summary,
             self.subagents,
             self.agent_limits.encode(),
+            self.context_sizes.encode(),
             self.warn_low,
             self.cap.write(),
             self.gauges,
@@ -537,8 +597,9 @@ impl Prefs {
             self.steps,
             self.clock,
             quote(self.waiting_words.key()),
+            self.reading.write(),
             self.motion,
-            self.awake,
+            format_args!(r#"{},"far":{}"#, self.awake, self.far.write()),
             self.enter,
             quote(self.language.code()),
             self.checks,
@@ -573,10 +634,17 @@ impl Prefs {
                 .map(|name| quote(name))
                 .collect::<Vec<_>>()
                 .join(","),
+            self.old_chats
+                .iter()
+                .map(|place| quote(place))
+                .collect::<Vec<_>>()
+                .join(","),
             quote(&self.editor),
             self.alerts as u8,
             self.resume,
             self.usual.write(),
+            self.begin.write(),
+            quote(&self.welcome.write()),
             self.apart,
             self.outside.write(),
             self.keys.write(),
@@ -1052,7 +1120,15 @@ mod tests {
     fn waiting_word_preferences_round_trip() {
         use crate::lang::waiting::Style;
         let mut p = Prefs::parse(b"{}");
-        assert_eq!(p.waiting_words, Style::Mixed);
+        assert_eq!(p.waiting_words, Style::Window);
+        // An older Huddlemux wrote its first choice for everybody. The other ones were made.
+        let kept = |old: &str| {
+            let file = format!(r#"{{"waiting_words":"{old}"}}"#);
+            Prefs::parse(file.as_bytes()).waiting_words
+        };
+        let old = ["mix", "tr", "en", "whimsy", "classic"].map(kept);
+        use Style::*;
+        assert_eq!(old, [Window, Turkish, English, Whimsy, Classic]);
         for style in Style::ALL {
             p.waiting_words = style;
             assert_eq!(Prefs::parse(p.encode().as_bytes()).waiting_words, style);

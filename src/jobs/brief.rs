@@ -55,6 +55,10 @@ impl Job {
     }
 }
 impl Brief {
+    /// It runs with the program of this assistant, and not with a key of its own.
+    pub fn works_with(&self, provider: crate::model::Provider) -> bool {
+        self.state == State::Running && self.who == provider.to_string()
+    }
     /// From the line another computer sends: `Job::summary` and the folder.
     /// What cannot be read stays as the title.
     pub fn read(id: usize, text: &str, running: bool) -> Self {
@@ -137,6 +141,11 @@ mod tests {
         );
         assert_eq!((b.state, b.told.as_str()), (State::Failed, "Hata 101"));
         assert_eq!(b.title, "a · b  ·  c");
+        // With a key of its own it needs no program.
+        let codex = crate::model::Provider::Codex;
+        assert!(!read("#1  Çalışıyor  ·  4 sn  ·  Codex API  ·  a", true).works_with(codex));
+        assert!(read("#1  Çalışıyor  ·  4 sn  ·  Codex  ·  a", true).works_with(codex));
+        assert!(!read("#1  Bitti  ·  4 sn  ·  Codex  ·  a", false).works_with(codex));
         assert_eq!((b.dir.as_str(), b.agent()), ("C:\\iş", true));
         let b = read("#1  Durduruldu  ·  0 sn  ·  Claude  ·  bak · /a", false);
         assert_eq!((b.state, b.who.as_str()), (State::Stopped, "Claude"));

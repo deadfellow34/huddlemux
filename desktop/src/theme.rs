@@ -67,7 +67,27 @@ pub const ACCENTS: [(&str, u32, u32); 6] = [
 fn rgb(i: u32) -> Color {
     Color::from_rgb8((i >> 16) as u8, (i >> 8) as u8, i as u8)
 }
+/// How much of a card of the details covers the panel.
+pub const DETAILS: f32 = 0.62;
 impl Ink {
+    /// The same for a story that stands on a card.
+    pub fn on_card(self) -> Self {
+        Self {
+            bg: self.layer,
+            ..self
+        }
+    }
+    /// The same for a card of the details, which lets the panel below it through.
+    pub fn on_details(self) -> Self {
+        let part = |under: f32, over: f32| under + (over - under) * DETAILS;
+        let (under, over) = (self.panel, self.layer);
+        let bg = Color::from_rgb(
+            part(under.r, over.r),
+            part(under.g, over.g),
+            part(under.b, over.b),
+        );
+        Self { bg, ..self }
+    }
     /// The line around what lies over the page. Without a shadow it has to tell alone
     /// where that ends.
     pub fn rim(self) -> Color {

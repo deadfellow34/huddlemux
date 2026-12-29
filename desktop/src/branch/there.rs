@@ -1,13 +1,11 @@
 //! The same for a chat on another computer: its Ortak copies the session there. An older
 //! one is not asked, and quotes go along instead.
-use super::{Act, Point};
 use crate::{
-    app::{App, Msg, Tab, blocking},
+    app::{App, Tab},
     remote::Channel,
     worker::Output,
 };
 use huddlemux_core::{fork::Fork, remote::bridge::branch::FEATURE, stream::Event};
-use iced::Task;
 use serde_json::{Value, json};
 
 const OLDER: &str = "Uzak bilgisayardaki Huddlemux bir sohbeti ortasından ayıramıyor. Orada Huddlemux’u güncelle ya da eski sohbette aynı mesajdan yeniden başla, o zaman alıntılar gider. Taslağın duruyor.";
@@ -16,7 +14,11 @@ impl Tab {
     /// The request for a new chat says where it begins.
     pub(crate) fn names_origin(&self, new: &mut Value) {
         if let Some(from) = &self.chat.fork {
-            (new["from"], new["at"]) = (json!(from.id), json!(from.at))
+            (new["from"], new["at"]) = (json!(from.id), json!(from.at));
+            // Into a copy of the project all of the chat goes along.
+            if from.at.is_none() {
+                new["whole"] = json!(true)
+            }
         }
     }
     /// Where the turn over there can be cut.
@@ -43,14 +45,15 @@ impl App {
         (copy && !known).then_some(OLDER)
     }
     /// None when it need not be asked.
-    pub(super) fn ask_there(&self, point: Point, from: &Fork) -> Option<Task<Msg>> {
+    pub(super) fn asks_there(&self, from: &Fork) -> Option<Box<dyn FnOnce() -> bool + Send>> {
         let link = self.ssh_link().filter(|_| self.copies_there())?;
         let pipe = link.pipe.clone();
         let bin = self.current().chat.connection.provider().bin();
         let ask = json!({
             "op": FEATURE, "project": link.root, "provider": bin, "from": from.id, "at": from.at
         });
-        let can = move || pipe.exchange(ask).is_ok_and(|(_, v)| v["can"] == true);
-        Some(blocking(can, move |can| Act::Checked(point, can).into()))
+        Some(Box::new(move || {
+            pipe.exchange(ask).is_ok_and(|(_, v)| v["can"] == true)
+        }))
     }
 }

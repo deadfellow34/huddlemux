@@ -189,6 +189,25 @@ pub fn system_mono() -> Font {
         Err(_) => Font::MONOSPACE,
     })
 }
+/// Whether the face for code has this style too. Asked for one that it lacks, the text library
+/// would take another face.
+pub fn code_has(bold: bool, slanted: bool) -> bool {
+    static HAVE: OnceLock<Vec<(bool, bool)>> = OnceLock::new();
+    let have = HAVE.get_or_init(|| {
+        // Asked first, since it may need the same lock.
+        let face = mono();
+        let (iced::font::Family::Name(name), Ok(mut fs)) = (face.family, font_system().write())
+        else {
+            return Vec::new();
+        };
+        let faces = fs.raw().db().faces().filter(|face| has_family(face, name));
+        let faces = faces.filter(|face| matches!(face.weight.0, REGULAR | 700));
+        faces
+            .map(|face| (face.weight.0 == 700, face.style != fontdb::Style::Normal))
+            .collect()
+    });
+    have.contains(&(bold, slanted))
+}
 fn installed(db: &fontdb::Database, wanted: &[&'static str]) -> Option<&'static str> {
     wanted
         .iter()

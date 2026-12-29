@@ -4,6 +4,7 @@
 use crate::{diff, pictures};
 use iced::widget::image::Handle;
 use std::{
+    borrow::Cow,
     ffi::OsString,
     fs::{File, Metadata},
     io::Read,
@@ -25,12 +26,18 @@ const LINKS: usize = 20;
 pub const GONE: &str = "Dosya artık yok. Taşınmış ya da silinmiş olabilir.";
 const OUTSIDE: &str = "Bu dosya, proje klasörünün dışına çıkan bir bağlantı. Burada açılmıyor.";
 
+/// Why a file is not shown: words of ours, or of the computer that it is on.
+pub type Why = Cow<'static, str>;
 /// Tells whether a file was written since it was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stamp(u64, Option<SystemTime>);
+pub enum Stamp {
+    Here(u64, Option<SystemTime>),
+    /// As the other computer writes it.
+    There(String),
+}
 impl Stamp {
     fn of(meta: &Metadata) -> Self {
-        Self(meta.len(), meta.modified().ok())
+        Self::Here(meta.len(), meta.modified().ok())
     }
 }
 #[derive(Debug)]
@@ -159,20 +166,58 @@ fn markdown(name: &str) -> bool {
     ending.is_some_and(|e| ["md", "markdown", "mdx"].contains(&&*e.to_ascii_lowercase()))
 }
 /// Runs on a worker. None when the file is as `known` tells.
-pub fn page(root: &Path, name: &str, known: Option<&Stamp>) -> Option<Result<Page, &'static str>> {
+pub fn page(root: &Path, name: &str, known: Option<&Stamp>) -> Option<Result<Page, Why>> {
     let found = inside(root, name).and_then(|path| {
         let meta = path.symlink_metadata().map_err(|_| GONE)?;
         Ok((path, meta))
     });
     let (path, meta) = match found {
         Ok(found) => found,
-        Err(why) => return Some(Err(why)),
+        Err(why) => return Some(Err(why.into())),
     };
     let stamp = Stamp::of(&meta);
     if known == Some(&stamp) {
         return None;
     }
-    Some(body(&path, &meta, name).map(|body| Page { stamp, body }))
+    let body = body(&path, &meta, name).map_err(Why::from);
+    Some(body.map(|body| Page { stamp, body }))
+}
+/// Bytes of a file with this name that can be shown.
+pub fn most(name: &str) -> u64 {
+    match pictures::named(name.as_ref()) {
+        true => PICTURE,
+        false => TEXT,
+    }
+}
+/// A file that came from another computer. None for the bytes: it is larger than `most`.
+pub fn brought(name: &str, stamp: String, size: u64, bytes: Option<Vec<u8>>) -> Page {
+    let picture = pictures::named(name.as_ref());
+    let body = match bytes {
+        None => large(picture, size),
+        Some(bytes) if picture => drawn(pictures::sized_in(&bytes)),
+        Some(bytes) => lettered(name, size, decoded(bytes)),
+    };
+    Page {
+        stamp: Stamp::There(stamp),
+        body,
+    }
+}
+fn large(picture: bool, bytes: u64) -> Body {
+    let of = match picture {
+        true => "Görsel burada göstermek için çok büyük.",
+        false => "Dosya burada göstermek için çok büyük.",
+    };
+    let more = format!("{} büyüklüğünde. Düzenleyicide açabilirsin.", size(bytes));
+    Body::Not(of, more)
+}
+fn drawn(seen: Option<(Handle, (u32, u32))>) -> Body {
+    match seen {
+        Some((handle, size)) => Body::Picture(handle, size),
+        None => Body::Not(
+            "Bu görsel burada gösterilemiyor.",
+            "Bozulmuş ya da çok büyük olabilir.".into(),
+        ),
+    }
 }
 fn body(path: &Path, meta: &Metadata, name: &str) -> Result<Body, &'static str> {
     if meta.is_dir() {
@@ -181,47 +226,36 @@ fn body(path: &Path, meta: &Metadata, name: &str) -> Result<Body, &'static str> 
     if !meta.is_file() {
         return Err("Bu tür bir dosya burada açılmıyor.");
     }
-    let large = |of: &'static str| {
-        let more = format!(
-            "{} büyüklüğünde. Düzenleyicide açabilirsin.",
-            size(meta.len())
-        );
-        Ok(Body::Not(of, more))
-    };
-    if pictures::named(path) {
-        if meta.len() > PICTURE {
-            return large("Görsel burada göstermek için çok büyük.");
-        }
-        return Ok(match pictures::sized(path) {
-            Some((handle, size)) => Body::Picture(handle, size),
-            None => Body::Not(
-                "Bu görsel burada gösterilemiyor.",
-                "Bozulmuş ya da çok büyük olabilir.".into(),
-            ),
-        });
+    let picture = pictures::named(path);
+    if meta.len() > if picture { PICTURE } else { TEXT } {
+        return Ok(large(picture, meta.len()));
     }
-    if meta.len() > TEXT {
-        return large("Dosya burada göstermek için çok büyük.");
-    }
-    let Some((text, strange)) = written(path)? else {
-        let more = format!("{} büyüklüğünde, metin dosyası değil.", size(meta.len()));
-        return Ok(Body::Not("Bu dosyanın içi burada gösterilemiyor.", more));
+    Ok(match picture {
+        true => drawn(pictures::sized(path)),
+        false => lettered(name, meta.len(), written(path)?),
+    })
+}
+/// A text with its lines. `None` when the file is something else.
+fn lettered(name: &str, bytes: u64, text: Option<(String, bool)>) -> Body {
+    let Some((text, strange)) = text else {
+        let more = format!("{} büyüklüğünde, metin dosyası değil.", size(bytes));
+        return Body::Not("Bu dosyanın içi burada gösterilemiyor.", more);
     };
     let text = match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_owned(),
         None => text,
     };
     if text.is_empty() {
-        return Ok(Body::Not("Dosya boş.", String::new()));
+        return Body::Not("Dosya boş.", String::new());
     }
     let lines = diff::File::plain(name, &text);
     lines.prepare(u32::MAX);
-    Ok(Body::Text(Text {
+    Body::Text(Text {
         lines,
         strange,
         long: text.lines().any(|line| line.len() > LONG),
-        prose: (markdown(name) && meta.len() <= PROSE).then(|| crate::markup::page(&text).into()),
-    }))
+        prose: (markdown(name) && bytes <= PROSE).then(|| crate::markup::page(&text).into()),
+    })
 }
 
 #[cfg(test)]
@@ -253,7 +287,7 @@ mod tests {
         fn write(&self, name: &str, bytes: &[u8]) {
             fs::write(self.root().join(name), bytes).unwrap()
         }
-        fn page(&self, name: &str) -> Result<Page, &'static str> {
+        fn page(&self, name: &str) -> Result<Page, Why> {
             page(&self.root(), name, None).unwrap()
         }
         fn text(&self, name: &str) -> Text {

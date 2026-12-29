@@ -352,7 +352,7 @@ Bu deponun uzak adresi GitHub’da değil.	The remote address of this repository
 Önce bir başlık yaz.	First write a title.
 Başlık ya da metin GitHub için çok uzun. Kısalt, sonra tekrar dene.	The title or the text is too long for GitHub. Shorten it, then try again.
 Hedef dalın adını yaz.	Type the name of the target branch.
-Pull request #{number} için “{}” denetimi başarısız oldu.	The check “{}” failed for pull request #{number}.
+Pull request #{number} için “{}” kontrolü başarısız oldu.	The check “{}” failed for pull request #{number}.
 \nSayfası: {}	\nIts page: {}
 \n\nGünlüğünün sonu:\n{fence}text\n{log}\n{fence}	\n\nThe end of its log:\n{fence}text\n{log}\n{fence}
 gh beklenmedik bir yanıt verdi. Güncelle, sonra tekrar dene.	gh gave an unexpected answer. Update it, then try again.
@@ -1214,3 +1214,133 @@ SSH tüneli açılamadı: karşı bilgisayar yanıt vermedi.	The SSH tunnel coul
 SSH tüneli açılamadı: {why}	The SSH tunnel could not be opened: {why}
 Proje dışındaki dosyalar için yazma izni gerekir.	Files outside the project need the right to write.
 PostgreSQL sorgusunda noktalı virgül yalnızca sonda durabilir.	In a PostgreSQL query a semicolon can only stand at the end.
+Claude in Chrome açık. Sonraki mesajda bağlanır.	Claude in Chrome is on. It connects with the next message.
+Claude in Chrome kapalı. Süren yanıt ve alt ajanları bitene kadar kullanabilir.	Claude in Chrome is off. A running answer and its subagents can use it until they end.
+Claude in Chrome yalnızca Claude Code sohbetlerinde çalışır.	Claude in Chrome only works in Claude Code chats.
+“{tool}” aracının bütün sitelerdeki çağrıları	all calls of the tool “{tool}” on all sites
+Eski sohbetler için gelen istek geçersiz.	The request about old chats is not valid.
+Sohbetler hâlâ sayılıyor. Birazdan yeniden dene.	The chats are still being counted. Try again in a moment.
+Bu seçim sohbet siler, önce onaylaman gerekiyor.	This choice deletes chats, you have to agree first.
+Boyut sınırı en az 1 GB olmalı.	The size limit must be at least 1 GB.
+Gün sayısı 1 ile 3650 arasında olmalı.	The number of days must be between 1 and 3650.
+Claude’un ayar dosyası bozuk, bu yüzden dokunulmadı. Claude bu durumda sohbet de silmiyor. Dosyayı düzeltip yeniden dene.	Claude’s settings file is broken, so it was not touched. Claude deletes no chats in that case. Repair the file and try again.
+Bu bilgisayarda süreyi kuruluşun yönetim ayarı belirliyor, buradan değiştirilemez.	On this computer the time is set by your organization and cannot be changed here.
+Claude Code bu bilgisayarda henüz kullanılmamış.	Claude Code was not used on this computer yet.
+Claude’un ayar dosyası okunamadı, bu yüzden dokunulmadı.	Claude’s settings file could not be read, so it was not touched.
+Claude’un ayarları bu sırada değişti. Yeniden dene.	Claude’s settings changed meanwhile. Try again.
+Claude’un ayar dosyasına yazılamadı. Dosyanın izinlerini denetle.	Claude’s settings file could not be written. Check the permissions of the file.
+Ayar kaydedilemedi. {}	The setting could not be saved. {}
+{} sohbet sıkıştırılamadı. Hiçbiri kaybolmasın diye gün sınırı değiştirilmedi.	{} chats could not be compressed. The time was not changed, so that none is lost.
+Sıkıştırılmış sohbet yerine konamadı, sıkıştırılmış hali duruyor. {}	The compressed chat could not be put back to its place, its compressed copy is still there. {}
+Diskte yer kalmamış.	The disk is full.
+Klasöre yazma izni yok.	There is no permission to write to the folder.
+Sıkıştırılmış dosya bozuk.	The compressed file is damaged.
+Dosya bulunamadı.	The file was not found.
+Hangi sohbetlerin açık veya sabitlenmiş olduğu okunamadı, bu yüzden hiçbiri silinmedi.	It could not be read which chats are open or pinned, so none was deleted.
+Hangi sohbetlerin açık veya sabitlenmiş olduğu okunamadı. Birazdan yeniden dene.	It could not be read which chats are open or pinned. Try again in a moment.
+Doğrudan bir adresten kuruluyor, içeriği sonradan değişebilir	Installed straight from an address, its content can change later
+Sürümü sabit değil, her kurulumda değişebilir	The version is not fixed and can change with every install
+Adı {like} paketine çok benziyor, yanlış veya sahte olabilir	Its name is very close to {like}, it may be wrong or fake
+Yeni eklendi	Newly added
+Boş dosya	Empty file
+Geçici dosya	Temporary file
+Son test öncekilerden %{pct} daha yavaştı ({:.1} sn → {:.1} sn).	The last test was {pct}% slower than the ones before ({:.1} s → {:.1} s).
+{files} dosyada değişiklik var ({lines})	{files} files have changes ({lines})
+Bu aralıkta commit yok.	No commits in this time.
+Commit’lenmemiş	Uncommitted
+Özel anahtar (PEM)	Private key (PEM)
+Ortam sırrı (.env)	Secret of the environment (.env)
+Anthropic API anahtarı	Anthropic API key
+OpenAI/Stripe API anahtarı	OpenAI/Stripe API key
+Google API anahtarı	Google API key
+JWT belirteci	JWT token
+Tailscale adresi	Tailscale address
+Bu bağlantıda çok fazla Git işlemi sürüyor. Biri bitince tekrar dene.	Too many Git actions are running on this connection. Try again when one has ended.
+Kontroller {TRIES} denemeden sonra yine kırıldı. Kendiliğinden düzeltme durdu.	The checks failed again after {TRIES} tries. Automatic fixing stopped.
+Pull request #{number} kapatıldı, bekçi durdu.	Pull request #{number} was closed, the watch stopped.
+Yeni commit geldi, birleştirme onayın eskisi içindi. İstersen yeniden aç.	A new commit arrived, your approval to merge was for the old one. Turn it on again if you like.
+“{}” aynı nedenle yine kırıldı. Kendiliğinden düzeltme durdu.	“{}” failed again for the same reason. Automatic fixing stopped.
+Bu adda bir dal yok.	There is no branch with this name.
+Depo sunucusu, uzak bilgisayarın SSH anahtarını kabul etmedi. O bilgisayarın terminalinde ssh-add -l ile anahtarına bak, yoksa ssh-add ile ekle.	The repository server did not accept the SSH key of the remote computer. In its terminal look at the key with ssh-add -l, and add it with ssh-add if it is missing.
+Uzak bilgisayar bu depoya giriş yapamadı. O bilgisayarın terminalinde bir kez git fetch çalıştırıp giriş yap, sonra tekrar dene.	The remote computer could not sign in to this repository. Run git fetch once in its terminal and sign in, then try again.
+Uzak bilgisayar, depo sunucusunun SSH kimliğini tanımıyor. O bilgisayarın terminalinde sunucuya bir kez ssh ile bağlan, kimliğini kontrol edip onayla.	The remote computer does not know the SSH identity of the repository server. Connect to it once with ssh in its terminal, check the identity and accept it.
+Bağlantı kapanana kadar geri getirebilirsin.	You can bring it back until the connection closes.
+Uzak bilgisayarda gh ile GitHub’a giriş yapılmamış. O bilgisayarın terminalinde gh auth login çalıştır, sonra tekrar dene.	gh is not signed in to GitHub on the remote computer. Run gh auth login in its terminal, then try again.
+Uzak bilgisayarda gh yok. Kur, sonra gh auth login ile giriş yap.	There is no gh on the remote computer. Install it, then sign in with gh auth login.
+Tam yolu yaz, örneğin ~/projeler/site.	Type the full path, for example ~/projects/site.
+Bu klasör orada bulunamadı. Yolu denetle.	This folder was not found there. Check the path.
+Huddlemux’un kendi klasörü proje olarak açılamaz.	The folder of Huddlemux itself cannot be opened as a project.
+Bu asistan şu anda bir sohbette çalışıyor. Yanıtı bitince güncelle.	This assistant is working in a chat right now. Update it when its answer is done.
+Bu asistanın güncellemesi zaten sürüyor.	This assistant is already being updated.
+Bu asistan buradan güncellenemez.	This assistant cannot be updated from here.
+Güncelleme tamamlanamadı, program neden söylemedi.	The update did not finish, and the program did not say why.
+Güncelleme tamamlanamadı. Program şunu yazdı:	The update did not finish. The program wrote:
+Güncelleme çok uzun sürdü ve durduruldu.	The update took too long and was stopped.
+Sürüm okunamadı.	The version could not be read.
+Orada çok iş sürüyor. Biri bitince yeniden dene.	Too much is running there. Try again when something is done.
+Anahtar dosyası olduğu için satırları gösterilmiyor.	Its lines are not shown because it is a key file.
+Aynı anda çok fazla kopya hazırlanıyor. Biraz bekle.	Too many copies are being made at once. Wait a little.
+Bu dosyanın değişikliği zaten öyle.	The change of this file is already like that.
+Bu dosyanın farkı çok uzun, burada gösterilemiyor.	The diff of this file is too long to be shown here.
+Bu kayıt başka bir klasöre ait.	This record belongs to another folder.
+Bu klasör projenin bir kopyası değil.	This folder is not a copy of the project.
+Bu soru eskidi. Yeniden dene.	This question is out of date. Try again.
+Bu turda değişen dosyalar kaydedilemedi.	The files that changed in this turn could not be recorded.
+Bu turda değişenler çok büyük olduğu için saklanmadı.	What changed in this turn was too large to be kept.
+Bu turun değişiklik kaydı artık yok. Eski kayıtlar bir süre sonra silinir.	The record of the changes of this turn is gone. Old records are deleted after a while.
+Bu turun değişiklik kaydı okunamadı.	The record of the changes of this turn could not be read.
+Bu yanıtların değişiklik kaydı yok, dosyalar geri alınamıyor.	There is no record of what these answers changed, so the files cannot be put back.
+Dosya uzak bilgisayarda okunamadı. İzinlerini denetle.	The file could not be read on the other computer. Check its permissions.
+Geri alma kaydı başlatılamadı.	The record for taking this back could not be started.
+Önce anlık görüntü alınamadı, bu yüzden hiçbir dosyaya dokunulmadı. {why}	A snapshot could not be taken first, so no file was touched. {why}
+Sohbette geri dönmeden önceki hal	State before going back in the chat
+Yanıtın dosyalarını geri almadan önceki hal	State before the files of the answer were put back
+Bu kopyada projenin klasörü yok.	The folder of the project is not in this copy.
+Otomatik · {}	Automatic · {}
+En büyük · {}	Largest · {}
+Bunu anlayamadım. Örneğin /context 800k, /context en büyük ya da /context otomatik yaz.	I could not read that. Write /context 800k, /context largest or /context auto, for example.
+Bu modelin en büyük boyutu henüz bilinmiyor. İstediğin sayıyı yaz, örneğin 400K.	The largest size of this model is not known yet. Write the number you want, 400K for example.
+Bağlam büyüdükçe her mesaj kotandan daha çok harcar, çünkü bütün konuşma yeniden okunur.	The larger the context, the more of your quota every message uses, because the whole conversation is read again.
+Alt ajanlar da bu boyutla çalışır.	Sub-agents work with this size too.
+Sıradaki mesajla geçerli olur.	It counts from the next message.
+Bu modelin en büyüğü {}, o seçildi.	The largest of this model is {}, so that was chosen.
+En küçüğü {}, o seçildi.	The smallest is {}, so that was chosen.
+{name} bağlam boyutunu kendisi belirler. Huddlemux bunu değiştiremez.	{name} sets the context size itself. Huddlemux cannot change it.
+Bu sohbette şu an {} var. {} seçersen sıradaki mesajdan önce konuşma özetlenir.	This chat holds {} now. If you choose {}, the conversation is summarised before the next message.
+Bağlam boyutu saklanamadı, yalnızca bu oturumda geçerli.	The context size could not be saved, it only counts until the app is closed.
+Ayarlar için gelen istek geçersiz.	The request for the settings is not valid.
+Eşitlenen ayarlar için ayrılan yer doldu.	There is no room left for the shared settings.
+Eşitlenen ayarların dosyası kullanılamıyor.	The file of the shared settings cannot be used.
+Eşitlenen ayarlar daha yeni bir Huddlemux’a ait. Önce Huddlemux’u güncelle.	The shared settings belong to a newer Huddlemux. Update Huddlemux first.
+Eşitlenen ayarlar oraya yazılamadı.	The shared settings could not be written there.
+Ayarları şu an başka bir bilgisayar yazıyor. Birazdan yeniden denenecek.	Another computer is writing the settings right now. It will be tried again in a moment.
+Kişiselleştirme şu an başka bir yerde kaydediliyor, yeniden dene.	Personalisation is being saved somewhere else right now, try again.
+Hesabın bilgileri okunamıyor.	The details of the account cannot be read.
+Hesabın klasörü güvenli değil: başka birine ait ya da başka yere gösteriyor.	The folder of the account is not safe: it belongs to somebody else or points somewhere else.
+Bu hesap kaldırıldı, sohbetleri okunabilir.	This account was removed, its chats can be read.
+Bu asistan için ikinci hesap eklenemiyor.	A second account cannot be added for this assistant.
+Bu hesap uzak bilgisayarda kullanılamıyor.	This account cannot be used on the remote computer.
+Hesaplar okunamadı. {e}	The accounts could not be read. {e}
+{p} için “{}” adında bir hesap yok.	There is no {p} account called “{}”.
+Hesabın klasörü oluşturulamadı. {e}	The folder of the account could not be made. {e}
+Hesap eklenemedi, yeniden dene.	The account could not be added, try again.
+Hesabın adı kaydedilemedi. {e}	The name of the account could not be saved. {e}
+Bir asistana en çok {MOST} hesap eklenebilir.	An assistant can have at most {MOST} further accounts.
+Bu adda bir hesap zaten var.	There is already an account with this name.
+Hesaba bir ad ver, örneğin İş ya da Kişisel.	Give the account a name, for example Work or Personal.
+Hesabın adı en çok {LONGEST} harf olabilir.	The name of the account can have at most {LONGEST} letters.
+Bu sohbet başka hesaba geçemiyor.	This chat cannot move to another account.
+Sohbet öbür hesaba geçemedi, yerinde duruyor. {e}	The chat could not move to the other account and stays where it is. {e}
+Bu sohbet şu an başka bir yerde açık ya da yanıtlanıyor. Bitince yeniden dene.	This chat is open somewhere else or being answered. Try again when that is done.
+Bu sohbet yanıtlanıyor. Bitince yeniden dene.	This chat is being answered. Try again when that is done.
+{p} bu hesaptan çıkamadı. Bağlantıyı ve programı kontrol et.	{p} could not sign out of this account. Check the connection and the program.
+Hesap kaldırılamadı. {e}	The account could not be removed. {e}
+Bu hesabın açık bir sohbeti var. Önce onu kapat.	A chat of this account is open. Close it first.
+Talimatların, kuralların, becerilerin ve ayarların {} hesaptan gelir.	Your instructions, rules, skills and settings come from the {} account.
+Talimatların, kuralların, becerilerin ve ayarların {} hesaptan gelir. Gizli bilgi içerebileceği için alınmayan: {rest}.	Your instructions, rules, skills and settings come from the {} account. Left out because they may hold secrets: {rest}.
+Talimatların, kuralların, becerilerin ve ayarların {} hesaptan gelir. Bağlanamayan klasör: {names}.	Your instructions, rules, skills and settings come from the {} account. Folders that could not be linked: {names}.
+Talimatların, kuralların, becerilerin ve ayarların {} hesaptan gelir. Gizli bilgi içerebileceği için alınmayan: {rest}. Bağlanamayan klasör: {names}.	Your instructions, rules, skills and settings come from the {} account. Left out because they may hold secrets: {rest}. Folders that could not be linked: {names}.
+{} sunucusu	the {} server
+{n} MCP sunucusu	{n} MCP servers
+{} ayarı	the setting {}
+{p} çıkış yapamadı. Hesabın dosyaları silindi, ama giriş bilgisi bilgisayarın anahtar deposunda kalmış olabilir.	{p} could not sign out. The files of the account were deleted, but the sign-in may still be in the key store of this computer.

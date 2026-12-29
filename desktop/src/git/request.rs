@@ -1,7 +1,7 @@
 //! The pull request of the branch, through GitHub's own program. It is asked only after a
 //! press, and nothing goes out that the card did not show. Without the program, or with a
 //! remote elsewhere, the web page opens instead.
-use super::{Call, Repo};
+use super::{Call, Repo, there::is_far};
 use crate::{
     app::{App, Msg, blocking, focus},
     layer,
@@ -10,13 +10,13 @@ use crate::{
 use huddlemux_core::{
     git::{
         message::{self, Failure, Request as Wish, Suggestion},
-        request::{self, Brought, Draft, Gh, Known, Outcome, Spot, State, Trouble},
+        request::{self, Agreed, Brought, Draft, Gh, Known, Outcome, State, Trouble},
         status::Status,
-        write::pull_request_page,
     },
     time,
 };
 use iced::{Task, widget::text_editor};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -26,7 +26,13 @@ use std::{
 };
 use text_editor::Content;
 
+mod eye;
+mod reach;
 mod view;
+
+pub use eye::Eye;
+use eye::Watch;
+use reach::Reach;
 
 pub(crate) const OPEN: &str = "Pull request aç…";
 pub(crate) const STATE: &str = "Pull request’in durumunu oku";
@@ -40,6 +46,8 @@ pub struct Forge {
     pub(super) find: Arc<Finder>,
     /// Blocks until the assistant has written.
     pub(super) write: Arc<Writer>,
+    eyes: Vec<Watch>,
+    pub(super) clock: fn() -> i64,
 }
 impl Default for Forge {
     fn default() -> Self {
@@ -48,11 +56,15 @@ impl Default for Forge {
         return Self {
             find: Arc::new(|_| None),
             write: Arc::new(|_, _, _| Err(String::new().into())),
+            eyes: vec![],
+            clock: time::now,
         };
         #[cfg(not(any(test, feature = "visual-test")))]
         Self {
             find: Arc::new(Gh::find),
             write: Arc::new(message::introduce),
+            eyes: vec![],
+            clock: time::now,
         }
     }
 }
@@ -83,6 +95,8 @@ pub enum Ask {
     /// A failed check goes into the message.
     Report(usize),
     Reported(PathBuf, u64, String),
+    /// The watch over it.
+    Eye(Eye),
 }
 impl From<Ask> for Msg {
     fn from(ask: Ask) -> Self {
@@ -95,15 +109,6 @@ pub enum Found {
     Web(Option<String>),
     Known(Box<Known>, Result<Brought, String>),
 }
-fn look(gh: Option<Gh>, dir: &Path, cancel: &AtomicBool) -> Result<Found, Trouble> {
-    let gh = gh.filter(|_| !matches!(Spot::find(dir), Ok(None)));
-    let Some(gh) = gh else {
-        return Ok(Found::Web(pull_request_page(dir)));
-    };
-    let known = request::look(&gh, dir, cancel)?;
-    Ok(Found::Known(known.into(), request::brought(dir)))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Doing {
     Look,
@@ -128,6 +133,10 @@ pub struct Hub {
     wanted: bool,
     /// The card covers the page. What was typed stays when it goes.
     shown: bool,
+    /// The comments and the switches of the watch are listed.
+    watched: bool,
+    /// The question about a merge covers the page.
+    merging: Option<Agreed>,
 }
 struct Card {
     title: String,
@@ -178,7 +187,7 @@ impl Hub {
         self.work.as_ref().map(|(doing, _)| *doing)
     }
     pub(super) fn asks(&self) -> bool {
-        self.shown && self.card.is_some()
+        self.shown && self.card.is_some() || self.merging.is_some()
     }
     /// What is known, if it is about the open branch.
     fn here(&self, status: &Status) -> Option<&Known> {
@@ -208,7 +217,7 @@ impl App {
         match ask {
             Ask::Looked(dir, n, found) => return self.request_found(&dir, n, found),
             Ask::Wrote(dir, n, words) => {
-                if let Some(repo) = self.repos.get_mut(&dir)
+                if let Some(repo) = self.at(&dir)
                     && repo.hub.ends(n)
                 {
                     repo.hub.wrote(words)
@@ -217,22 +226,25 @@ impl App {
             }
             Ask::Opened(dir, n, known) => return self.request_opened(&dir, n, known),
             Ask::Reported(dir, n, words) => {
-                let here = self.git_folder().as_ref() == Some(&dir);
-                let awaited = self.repos.get_mut(&dir).is_some_and(|r| r.hub.ends(n));
+                let here = self.git_place().as_ref() == Some(&dir);
+                let awaited = self.at(&dir).is_some_and(|r| r.hub.ends(n));
                 return match (awaited, here) {
                     (true, true) => self.add_to_message(&self.placed(&words)),
                     (true, false) => self.toast(Toast::error(
-                        "Başka bir sohbet açıldığı için denetim mesaja eklenmedi.",
+                        "Başka bir sohbet açıldığı için kontrol mesaja eklenmedi.",
                     )),
                     _ => Task::none(),
                 };
             }
+            Ask::Eye(act) => return self.eye(act),
             _ => {}
         }
-        let Some(dir) = self.git_folder() else {
+        let Some(dir) = self.git_place() else {
             return Task::none();
         };
-        let hub = &mut self.repos.entry(dir.clone()).or_default().hub;
+        let Some(hub) = self.at_hand(&dir).map(|repo| &mut repo.hub) else {
+            return Task::none();
+        };
         match ask {
             // An answer that nobody would hear of is not left alone.
             Ask::Look(_) if hub.does() == Some(Doing::Open) => {}
@@ -246,6 +258,9 @@ impl App {
             Ask::Write => return self.write_request(dir),
             Ask::Answer(true) => return self.open_request(dir),
             Ask::Answer(false) => {
+                if hub.merging.take().is_some() {
+                    return focus();
+                }
                 hub.shown = false;
                 if hub.does() == Some(Doing::Write) {
                     hub.stop()
@@ -257,20 +272,34 @@ impl App {
         }
         Task::none()
     }
+    /// The way to GitHub from there. `writes`: something goes out.
+    fn github_from(&self, dir: &Path, writes: bool) -> Result<Reach, String> {
+        Ok(match is_far(dir) {
+            true => Reach::There(self.wire(dir, writes)?),
+            false => Reach::Here(self.forge.find.clone(), dir.to_owned()),
+        })
+    }
     fn ask_github(&mut self, dir: PathBuf) -> Task<Msg> {
-        let find = self.forge.find.clone();
-        let Some(repo) = self.repos.get_mut(&dir) else {
+        let reach = self.github_from(&dir, false);
+        let Some(repo) = self.at(&dir) else {
             return Task::none();
+        };
+        let reach = match reach {
+            Ok(reach) => reach,
+            Err(why) => {
+                repo.hub.trouble = Some(why);
+                return Task::none();
+            }
         };
         let (n, cancel) = repo.hub.begin(Doing::Look);
         let at = dir.clone();
         blocking(
-            move || look(find(&dir), &dir, &cancel),
+            move || reach.look(&cancel),
             move |found| Ask::Looked(at.clone(), n, found).into(),
         )
     }
     fn request_found(&mut self, dir: &Path, n: u64, found: Result<Found, Trouble>) -> Task<Msg> {
-        let hub = self.repos.get_mut(dir).map(|r| &mut r.hub);
+        let hub = self.at(dir).map(|r| &mut r.hub);
         let Some(hub) = hub.and_then(|h| h.ends(n).then_some(h)) else {
             return Task::none();
         };
@@ -288,7 +317,7 @@ impl App {
         hub.learn(known);
         // One that is open already is what the press was for.
         if !(wanted && fresh && sent) {
-            return Task::none();
+            return self.eye_meets(dir);
         }
         match brought {
             Ok(brought) => {
@@ -312,7 +341,12 @@ impl App {
         let (chat, provider) = (&self.current().chat, by.provider());
         let model = message::model(&self.library.catalog, chat, provider);
         let write = self.forge.write.clone();
-        let hub = self.repos.get_mut(&dir).map(|r| &mut r.hub);
+        let wire = is_far(&dir).then(|| self.wire(&dir, true));
+        let account = match is_far(&dir) {
+            true => self.account_there(super::there::chat(&dir), by),
+            false => self.account_for(by),
+        };
+        let hub = self.at(&dir).map(|r| &mut r.hub);
         let Some(hub) = hub.filter(|h| h.does().is_none()) else {
             return Task::none();
         };
@@ -321,23 +355,36 @@ impl App {
         };
         card.wrong = None;
         let since = card.brought.since.clone();
+        let wire = match wire.transpose() {
+            Ok(wire) => wire,
+            Err(why) => {
+                card.wrong = Some(why);
+                return Task::none();
+            }
+        };
         let (n, cancel) = hub.begin(Doing::Write);
         let at = dir.clone();
+        let told = move |words| Ask::Wrote(at.clone(), n, words).into();
+        if let Some(wire) = wire {
+            // The commits are there, and so is the assistant that reads them.
+            let ask = json!({
+                "what":"introduce","provider":by.provider().bin(),"since":since,"account":account.to_string()
+            });
+            return blocking(move || wire.words(ask, &cancel), told);
+        }
         let wish = Wish {
             dir,
             paths: vec![],
             parts: vec![],
             provider,
+            account,
             model,
         };
-        blocking(
-            move || write(&wish, &since, &cancel),
-            move |words| Ask::Wrote(at.clone(), n, words).into(),
-        )
+        blocking(move || write(&wish, &since, &cancel), told)
     }
     fn open_request(&mut self, dir: PathBuf) -> Task<Msg> {
-        let find = self.forge.find.clone();
-        let hub = self.repos.get_mut(&dir).map(|r| &mut r.hub);
+        let reach = self.github_from(&dir, true);
+        let hub = self.at(&dir).map(|r| &mut r.hub);
         let Some(hub) = hub.filter(|h| h.does().is_none() && h.asks()) else {
             return Task::none();
         };
@@ -345,6 +392,13 @@ impl App {
             return Task::none();
         };
         card.wrong = None;
+        let reach = match reach {
+            Ok(reach) => reach,
+            Err(why) => {
+                card.wrong = Some(why);
+                return Task::none();
+            }
+        };
         let draft = Draft {
             title: card.title.clone(),
             text: card.text.text(),
@@ -353,13 +407,10 @@ impl App {
         };
         let (n, cancel) = hub.begin(Doing::Open);
         let at = dir.clone();
-        let create = move || {
-            let gh = find(&dir).ok_or("gh artık yerinde değil. Yeniden kur, sonra tekrar dene.")?;
-            request::create(&gh, &dir, &known, &draft, &cancel).map(Box::new)
-        };
-        blocking(create, move |known| {
-            Ask::Opened(at.clone(), n, known).into()
-        })
+        blocking(
+            move || reach.create(&known, &draft, &cancel),
+            move |known| Ask::Opened(at.clone(), n, known).into(),
+        )
     }
     fn request_opened(
         &mut self,
@@ -367,7 +418,7 @@ impl App {
         n: u64,
         known: Result<Box<Known>, Trouble>,
     ) -> Task<Msg> {
-        let hub = self.repos.get_mut(dir).map(|r| &mut r.hub);
+        let hub = self.at(dir).map(|r| &mut r.hub);
         let Some(hub) = hub.and_then(|h| h.ends(n).then_some(h)) else {
             return Task::none();
         };
@@ -378,7 +429,7 @@ impl App {
                 }
                 hub.learn(*known);
                 (hub.card, hub.shown) = (None, false);
-                focus()
+                Task::batch([focus(), self.eye_meets(dir)])
             }
             Err(why) => {
                 match &mut hub.card {
@@ -390,10 +441,14 @@ impl App {
         }
     }
     fn report_check(&mut self, dir: PathBuf, check: usize) -> Task<Msg> {
-        let find = self.forge.find.clone();
-        let hub = self.repos.get_mut(&dir).map(|r| &mut r.hub);
+        let reach = self.github_from(&dir, true);
+        let hub = self.at(&dir).map(|r| &mut r.hub);
         let Some(hub) = hub.filter(|h| h.does().is_none()) else {
             return Task::none();
+        };
+        let reach = match reach {
+            Ok(reach) => reach,
+            Err(why) => return self.toast(Toast::error(why)),
         };
         let Some(known) = hub.known.clone() else {
             return Task::none();
@@ -405,7 +460,7 @@ impl App {
         let (n, cancel) = hub.begin(Doing::Report(check));
         let at = dir.clone();
         blocking(
-            move || request::report(find(&dir).as_ref(), &known, &one, &cancel),
+            move || reach.report(&known, &one, &cancel),
             move |words| Ask::Reported(at.clone(), n, words).into(),
         )
     }
