@@ -4,6 +4,8 @@ One desktop window and terminal client for **Claude Code**, **Codex**, **Antigra
 
 Written in Rust with zero cloud relay: your assistants, keys, sessions, and git repositories stay on your machines.
 
+> **A personal project.** I build Huddlemux for myself, so its features and direction follow my own needs and wishes. You are welcome to use it.
+
 ![Huddlemux chat view](assets/chat.png)
 
 Open `/guide` in Desktop for interactive examples in English or Turkish. Read the [Turkish user guide](GUIDE.md) or browse the [keyboard shortcuts](SHORTCUTS.md).
