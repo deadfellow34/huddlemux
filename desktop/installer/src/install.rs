@@ -2,12 +2,11 @@ use crate::menu;
 use std::{
     fs,
     io::{self, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -16,7 +15,7 @@ use windows::{
         System::Com::*,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{GUID, HSTRING, Interface},
+    core::{GUID, HSTRING},
 };
 use winreg::{RegKey, RegValue, enums::*};
 
@@ -24,107 +23,20 @@ const CLI: &[u8] = include_bytes!(env!("HUDDLEMUX_CLI"));
 const GUI: &[u8] = include_bytes!(env!("HUDDLEMUX_DESKTOP"));
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+mod change;
 mod closing;
+mod plan;
 mod processes;
+mod progress;
 mod selection;
+use change::Change;
+pub use plan::{Deed, EnvInfo, Found, Piece, TARGET, format_mb};
+use progress::Reporter;
+pub use progress::{
+    Failure, InstallSummary, Left, LogEntry, LogLevel, ProgressState, Stage, StageStatus,
+};
 pub use selection::Mode;
 use selection::Selection;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageStatus {
-    Pending,
-    Active,
-    Done,
-    Skipped,
-    Failed,
-}
-
-#[derive(Clone, Debug)]
-pub struct Stage {
-    pub title: &'static str,
-    pub detail: String,
-    pub status: StageStatus,
-    pub elapsed_ms: Option<u128>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLevel {
-    Info,
-    Ok,
-    Warn,
-    Err,
-}
-
-#[derive(Clone, Debug)]
-pub struct LogEntry {
-    pub elapsed: String,
-    pub level: LogLevel,
-    pub text: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct InstallSummary {
-    pub headline: String,
-    pub detail: String,
-    pub log_path: String,
-    pub elapsed: Duration,
-    pub can_launch: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct EnvInfo {
-    pub root: String,
-    pub free_bytes: Option<u64>,
-    pub has_gui: bool,
-    pub has_cli: bool,
-    pub has_legacy: bool,
-    has_legacy_alias: bool,
-    cli_version: Option<String>,
-    gui_version: Option<String>,
-    running_procs: Vec<PathBuf>,
-}
-
-impl Default for EnvInfo {
-    fn default() -> Self {
-        Self {
-            root: root().map_or("Kullanıcı klasörü bulunamadı".into(), |p| {
-                p.display().to_string()
-            }),
-            free_bytes: None,
-            has_gui: false,
-            has_cli: false,
-            has_legacy: false,
-            has_legacy_alias: false,
-            cli_version: None,
-            gui_version: None,
-            running_procs: Vec::new(),
-        }
-    }
-}
-
-impl EnvInfo {
-    fn selected(&self, mode: Mode) -> Selection {
-        Selection::new(mode, self.has_cli, self.has_gui).with_legacy_alias(self.has_legacy_alias)
-    }
-    pub fn cli_install_bytes(&self) -> usize {
-        self.selected(Mode::Cli).cli_names().len() * CLI.len()
-    }
-    pub fn includes_gui(&self, mode: Mode) -> bool {
-        self.selected(mode).gui && mode != Mode::Remove
-    }
-    pub fn needed(&self, mode: Mode) -> u64 {
-        self.selected(mode).needed(CLI.len(), GUI.len())
-    }
-    pub fn running_for(&self, mode: Mode) -> Vec<String> {
-        let targets = self.selected(mode).targets(Path::new(&self.root));
-        self.running_procs
-            .iter()
-            .filter(|image| selection::matches_image(&targets, image))
-            .filter_map(|image| image.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .collect()
-    }
-}
 
 pub fn cli_bytes() -> usize {
     CLI.len()
@@ -132,192 +44,6 @@ pub fn cli_bytes() -> usize {
 
 pub fn gui_bytes() -> usize {
     GUI.len()
-}
-
-pub fn format_mb(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
-pub struct ProgressState {
-    pub percent: f32,
-    pub current_label: String,
-    pub stages: Vec<Stage>,
-    pub logs: Vec<LogEntry>,
-    pub finished: Option<Result<InstallSummary, String>>,
-}
-
-impl ProgressState {
-    pub fn new(mode: Mode) -> Self {
-        let remove = mode == Mode::Remove;
-        let stages = vec![
-            Stage {
-                title: "Disk ve klasör izni",
-                detail: "Hedef konum ve boş alan doğrulanıyor".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: "Çalışan süreçler",
-                detail: "Açık Huddlemux uygulamaları kontrol ediliyor".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: if remove {
-                    "Kaldırılacak dosyalar"
-                } else {
-                    "Dosya hazırlama & doğrulama"
-                },
-                detail: if remove {
-                    "Kurulu bileşenler işaretleniyor".into()
-                } else {
-                    "İkili dosyalar geçici alana yazılıyor".into()
-                },
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: if remove {
-                    "Dosyaları kaldırma"
-                } else {
-                    "Atomik yerleştirme"
-                },
-                detail: "Yedekli ve geri alınabilir geçiş".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: "CLI sürüm kontrolü",
-                detail: "huddlemux --version doğrulaması".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: "PATH ve kısayollar",
-                detail: "Kullanıcı PATH ve klasör menüsü".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-            Stage {
-                title: "Temizlik ve günlük",
-                detail: "Eski sürümlerin temizliği ve setup.log".into(),
-                status: StageStatus::Pending,
-                elapsed_ms: None,
-            },
-        ];
-        Self {
-            percent: 0.02,
-            current_label: "Kurulum hazırlanıyor…".into(),
-            stages,
-            logs: Vec::new(),
-            finished: None,
-        }
-    }
-
-    pub fn full_log_text(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!(
-            "Huddlemux Kurulum Günlüğü (v{})\r\n",
-            env!("CARGO_PKG_VERSION")
-        ));
-        for entry in &self.logs {
-            let tag = match entry.level {
-                LogLevel::Info => "INFO",
-                LogLevel::Ok => " OK ",
-                LogLevel::Warn => "WARN",
-                LogLevel::Err => "ERR ",
-            };
-            out.push_str(&format!("[{}] [{}] {}\r\n", entry.elapsed, tag, entry.text));
-        }
-        out
-    }
-}
-
-struct Reporter {
-    shared: Option<Arc<Mutex<ProgressState>>>,
-    started: Instant,
-    stage_started: Instant,
-}
-
-impl Reporter {
-    fn new(shared: Option<Arc<Mutex<ProgressState>>>) -> Self {
-        let now = Instant::now();
-        Self {
-            shared,
-            started: now,
-            stage_started: now,
-        }
-    }
-
-    fn log(&self, level: LogLevel, msg: impl Into<String>) {
-        let Some(shared) = &self.shared else { return };
-        let ms = self.started.elapsed().as_millis();
-        let elapsed = format!("{:02}.{:03}s", ms / 1000, ms % 1000);
-        if let Ok(mut st) = shared.lock() {
-            st.logs.push(LogEntry {
-                elapsed,
-                level,
-                text: msg.into(),
-            });
-        }
-    }
-
-    fn start_stage(&mut self, idx: usize, pct: f32, detail: impl Into<String>) {
-        self.stage_started = Instant::now();
-        let Some(shared) = &self.shared else { return };
-        let detail = detail.into();
-        if let Ok(mut st) = shared.lock() {
-            st.percent = pct;
-            if let Some(stage) = st.stages.get_mut(idx) {
-                stage.status = StageStatus::Active;
-                stage.detail = detail.clone();
-                st.current_label = format!("{} — {}", stage.title, detail);
-            }
-        }
-    }
-
-    fn bump(&self, pct: f32, label: Option<String>) {
-        let Some(shared) = &self.shared else { return };
-        if let Ok(mut st) = shared.lock() {
-            st.percent = st.percent.max(pct);
-            if let Some(l) = label {
-                st.current_label = l;
-            }
-        }
-    }
-
-    fn finish_stage(&self, idx: usize, status: StageStatus, detail: impl Into<String>, pct: f32) {
-        let elapsed_ms = self.stage_started.elapsed().as_millis();
-        let Some(shared) = &self.shared else { return };
-        if let Ok(mut st) = shared.lock() {
-            st.percent = st.percent.max(pct);
-            if let Some(stage) = st.stages.get_mut(idx) {
-                stage.status = status;
-                stage.detail = detail.into();
-                stage.elapsed_ms = Some(elapsed_ms);
-            }
-        }
-    }
-
-    fn fail_active(&self, detail: impl Into<String>) {
-        let elapsed_ms = self.stage_started.elapsed().as_millis();
-        let Some(shared) = &self.shared else { return };
-        let detail = detail.into();
-        if let Ok(mut st) = shared.lock() {
-            st.current_label = format!("Kurulum durdu: {detail}");
-            for stage in &mut st.stages {
-                if stage.status == StageStatus::Active {
-                    stage.status = StageStatus::Failed;
-                    stage.detail = detail.clone();
-                    stage.elapsed_ms = Some(elapsed_ms);
-                }
-            }
-        }
-    }
 }
 
 fn folder(id: &GUID) -> io::Result<PathBuf> {
@@ -369,100 +95,6 @@ fn product_version(path: &Path) -> Option<String> {
     }
 }
 
-const TARGET: &str = env!("CARGO_PKG_VERSION");
-const DOWNGRADE: &str = "Eski sürüme dön";
-
-impl EnvInfo {
-    fn components(&self, mode: Mode) -> [(&'static str, bool, bool, Option<&str>); 2] {
-        let selected = self.selected(mode);
-        [
-            (
-                "Masaüstü",
-                selected.gui,
-                self.has_gui,
-                self.gui_version.as_deref(),
-            ),
-            (
-                "CLI",
-                selected.cli,
-                self.has_cli,
-                self.cli_version.as_deref(),
-            ),
-        ]
-    }
-
-    pub fn plan(&self, mode: Mode) -> [String; 2] {
-        self.components(mode)
-            .map(|(name, active, installed, version)| {
-                let old = if installed {
-                    version.unwrap_or("sürüm bilinmiyor")
-                } else {
-                    "yok"
-                };
-                let target = if !active {
-                    old
-                } else if mode == Mode::Remove {
-                    "yok"
-                } else {
-                    TARGET
-                };
-                let action = component_action(mode, active, installed, version);
-                format!("{name} · {old} → {target} · {action}")
-            })
-    }
-
-    /// What an update that Huddlemux itself has started renews: all that is installed. None
-    /// when there is nothing, or something newer: then the user looks at the page and decides.
-    pub fn renewal(&self) -> Option<Mode> {
-        let mode = match (self.has_gui, self.has_cli) {
-            (true, true) => Mode::Both,
-            (true, false) => Mode::Gui,
-            _ => return None,
-        };
-        (self.action(mode) != DOWNGRADE).then_some(mode)
-    }
-    pub fn action(&self, mode: Mode) -> &'static str {
-        let parts = self.components(mode);
-        if mode == Mode::Remove {
-            "Kaldır"
-        } else if parts.iter().any(|&(_, active, exists, ver)| {
-            component_action(mode, active, exists, ver) == DOWNGRADE
-        }) {
-            DOWNGRADE
-        } else if mode == Mode::Repair && (self.has_gui || self.has_cli) {
-            "Onar"
-        } else if parts.iter().any(|&(_, active, exists, _)| active && exists) {
-            "Güncelle"
-        } else {
-            "Kur"
-        }
-    }
-}
-
-fn component_action(
-    mode: Mode,
-    active: bool,
-    installed: bool,
-    version: Option<&str>,
-) -> &'static str {
-    if !active || (!installed && mode == Mode::Remove) {
-        "Değişmez"
-    } else if mode == Mode::Remove {
-        "Kaldır"
-    } else if !installed {
-        "Kur"
-    } else if version
-        .and_then(|v| semver::Version::parse(v).ok())
-        .is_some_and(|v| v > semver::Version::parse(TARGET).unwrap())
-    {
-        DOWNGRADE
-    } else if mode == Mode::Repair {
-        "Onar"
-    } else {
-        "Güncelle"
-    }
-}
-
 /// Whether the menu of a folder offers the installed program. An update leaves it as it is.
 pub fn in_menu() -> bool {
     root().is_ok_and(|root| menu::offers(&RegKey::predef(HKEY_CURRENT_USER), &gui(&root)))
@@ -497,6 +129,8 @@ pub fn probe_env() -> EnvInfo {
         info.cli_version = product_version(&cli);
         info.gui_version = product_version(&desktop);
         info.running_procs = processes::images(&info.selected(Mode::Both).targets(&root_dir));
+    } else {
+        info.root = "Kullanıcı klasörü bulunamadı".into();
     }
     info
 }
@@ -518,23 +152,6 @@ fn check_folder(target: &Path, remove: bool) -> io::Result<()> {
     let probe = dir.join(format!(".huddlemux-write-check-{}", std::process::id()));
     drop(fs::File::create_new(&probe)?);
     fs::remove_file(probe)
-}
-
-fn shortcut(tmp: &Path, target: &Path) -> io::Result<()> {
-    // SAFETY: this worker initializes an STA and releases the COM objects before uninitializing.
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let result = (|| {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(target))?;
-            link.SetWorkingDirectory(&HSTRING::from(target.parent().unwrap()))?;
-            link.cast::<IPersistFile>()?
-                .Save(&HSTRING::from(tmp), true)?;
-            Ok(())
-        })();
-        CoUninitialize();
-        result
-    }
 }
 
 fn user_path(bin: &Path, remove: bool, drop_also: Option<&Path>) -> io::Result<bool> {
@@ -754,135 +371,6 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
     }
 }
 
-struct Change {
-    dest: PathBuf,
-    stage: PathBuf,
-    backup: PathBuf,
-    prev: Option<Vec<u8>>,
-    bytes: Option<Vec<u8>>,
-    moved: bool,
-    placed: bool,
-}
-
-impl Change {
-    fn prepare(
-        dest: PathBuf,
-        remove: bool,
-        payload: Option<&[u8]>,
-        gui: &Path,
-        retry_locks: bool,
-    ) -> io::Result<Self> {
-        let dir = dest.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        if dest.is_symlink() || dir.is_symlink() {
-            return Err(io::Error::other("link"));
-        }
-        let prev = if dest.try_exists()? {
-            let mut attempts = if retry_locks { 10 } else { 1 };
-            loop {
-                match fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&dest)
-                {
-                    Ok(guard) => {
-                        drop(guard);
-                        break;
-                    }
-                    Err(e) if attempts > 1 => {
-                        attempts -= 1;
-                        thread::sleep(Duration::from_millis(150));
-                        let _ = e;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Some(fs::read(&dest)?)
-        } else {
-            None
-        };
-        let tag = format!(
-            ".huddlemux-{}-{}",
-            std::process::id(),
-            dest.file_name().unwrap().to_string_lossy()
-        );
-        let stage = dir.join(format!("{tag}.tmp.lnk"));
-        let backup = dir.join(format!("{tag}.previous"));
-        if backup.try_exists()? || stage.try_exists()? {
-            return Err(io::Error::other("staging"));
-        }
-        let mut change = Self {
-            dest,
-            stage,
-            backup,
-            prev,
-            bytes: None,
-            moved: false,
-            placed: false,
-        };
-        if !remove {
-            match payload {
-                Some(bytes) => {
-                    let mut f = fs::File::create_new(&change.stage)?;
-                    f.write_all(bytes)?;
-                    f.sync_all()?;
-                    drop(f);
-                    if fs::read(&change.stage)? != bytes {
-                        return Err(io::Error::other("verify"));
-                    }
-                }
-                None => shortcut(&change.stage, gui)?,
-            }
-            change.bytes = Some(fs::read(&change.stage)?);
-        }
-        Ok(change)
-    }
-
-    fn apply(&mut self) -> io::Result<()> {
-        if let Some(before) = &self.prev {
-            if fs::read(&self.dest)? != *before {
-                return Err(io::Error::other("changed"));
-            }
-            fs::rename(&self.dest, &self.backup)?;
-            self.moved = true;
-        }
-        if self.bytes.is_some() {
-            fs::hard_link(&self.stage, &self.dest)?;
-            self.placed = true;
-        }
-        Ok(())
-    }
-
-    fn rollback(&self) -> io::Result<()> {
-        if self.placed && self.dest.try_exists()? {
-            if fs::read(&self.dest)? != *self.bytes.as_ref().unwrap() {
-                return Err(io::Error::other("Hedef değişti"));
-            }
-            fs::remove_file(&self.dest)?;
-        }
-        if self.moved {
-            if self.dest.try_exists()? {
-                return Err(io::Error::other("Hedef dolu"));
-            }
-            fs::rename(&self.backup, &self.dest)?;
-        }
-        match &self.prev {
-            Some(old) if fs::read(&self.dest)? != *old => {
-                Err(io::Error::other("İçerik doğrulanamadı"))
-            }
-            None if self.dest.try_exists()? => Err(io::Error::other("Yeni dosya kaldı")),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl Drop for Change {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.stage);
-    }
-}
-
 /// `folders`: the menu of a folder offers Huddlemux.
 fn transaction(
     mode: Mode,
@@ -923,7 +411,7 @@ fn transaction(
 
     // Check required space and directory writes before asking any application to close.
     *phase = "Boş alan ve yazma izni";
-    rep.start_stage(0, 0.08, "Disk alanı ve yazma izinleri denetleniyor…");
+    rep.start_stage(0, 0.08, "Boş yer ve yazma izni denetleniyor");
     let mut free = 0;
     // SAFETY: a live UTF-16 path and one valid output pointer.
     unsafe {
@@ -950,28 +438,14 @@ fn transaction(
     if use_gui {
         check_folder(&link, remove)?;
     }
-    rep.finish_stage(
-        0,
-        StageStatus::Done,
-        format!("{} boş alan hazır", format_mb(free)),
-        0.16,
-    );
+    rep.finish_stage(0, StageStatus::Done, 0.16);
     *phase = "Çalışan süreçler";
     if auto_close {
-        rep.start_stage(
-            1,
-            0.20,
-            "Seçili uygulamaların kaydedip kapanması bekleniyor…",
-        );
+        rep.start_stage(1, 0.20, "Açık pencerelerin kapanması bekleniyor");
         processes::close(&targets, rep)?;
-        rep.finish_stage(
-            1,
-            StageStatus::Done,
-            "Seçili dosyalar kullanıma hazır",
-            0.26,
-        );
+        rep.finish_stage(1, StageStatus::Done, 0.26);
     } else {
-        rep.finish_stage(1, StageStatus::Skipped, "Sessiz kipte atlandı", 0.26);
+        rep.finish_stage(1, StageStatus::Skipped, 0.26);
     }
 
     // Stage 2: Stage & byte-verify all target files.
@@ -980,9 +454,9 @@ fn transaction(
         2,
         0.30,
         if remove {
-            "Kaldırılacak dosyalar hazırlanıyor…"
+            "Kaldırılacak dosyalara bakılıyor"
         } else {
-            "Dosyalar yazılıyor ve byte-byte doğrulanıyor…"
+            "Dosyalar hazırlanıyor"
         },
     );
     *phase = "CLI dosyası";
@@ -1009,7 +483,14 @@ fn transaction(
                 auto_close,
             )?);
         }
-        rep.bump(0.42, Some("CLI dosyaları doğrulandı".into()));
+        rep.bump(
+            0.42,
+            if remove {
+                "Kaldırılacak dosyalara bakılıyor"
+            } else {
+                "Terminal komutları hazır"
+            },
+        );
     }
     if use_gui {
         *phase = "Huddlemux Desktop dosyası";
@@ -1032,7 +513,14 @@ fn transaction(
             &desktop,
             auto_close,
         )?);
-        rep.bump(0.56, Some("Huddlemux Desktop doğrulandı".into()));
+        rep.bump(
+            0.56,
+            if remove {
+                "Kaldırılacak dosyalara bakılıyor"
+            } else {
+                "Masaüstü uygulaması hazır"
+            },
+        );
         *phase = "Başlat menüsü kısayolu";
         rep.log(
             LogLevel::Info,
@@ -1044,12 +532,7 @@ fn transaction(
         );
         changes.push(Change::prepare(link, remove, None, &desktop, auto_close)?);
     }
-    rep.finish_stage(
-        2,
-        StageStatus::Done,
-        format!("{} dosya hazırlandı ve doğrulandı", changes.len()),
-        0.62,
-    );
+    rep.finish_stage(2, StageStatus::Done, 0.62);
 
     // Stage 3..5: Transactional swap + CLI verification + PATH & Explorer menu.
     let result = (|| {
@@ -1058,9 +541,9 @@ fn transaction(
             3,
             0.66,
             if remove {
-                "Dosyalar kaldırılıyor…"
+                "Dosyalar kaldırılıyor"
             } else {
-                "Dosyalar atomik olarak yerleştiriliyor…"
+                "Dosyalar yerleştiriliyor"
             },
         );
         for file in &mut changes {
@@ -1074,21 +557,12 @@ fn transaction(
                 },
             );
         }
-        rep.finish_stage(
-            3,
-            StageStatus::Done,
-            if remove {
-                "Bileşenler kaldırıldı"
-            } else {
-                "Tüm dosyalar yerleştirildi"
-            },
-            0.76,
-        );
+        rep.finish_stage(3, StageStatus::Done, 0.76);
 
         if use_cli {
             if !remove {
                 *phase = "CLI sürüm kontrolü";
-                rep.start_stage(4, 0.78, "huddlemux --version çalıştırılıyor…");
+                rep.start_stage(4, 0.78, "Terminal komutu deneniyor");
                 let output = Command::new(&cli)
                     .arg("--version")
                     .creation_flags(CREATE_NO_WINDOW)
@@ -1103,16 +577,15 @@ fn transaction(
                     return Err(io::Error::other("version"));
                 }
                 rep.log(LogLevel::Ok, format!("CLI doğrulandı: {told_trim}"));
-                rep.finish_stage(4, StageStatus::Done, told_trim.to_owned(), 0.84);
+                rep.finish_stage(4, StageStatus::Done, 0.84);
             } else {
-                rep.finish_stage(4, StageStatus::Skipped, "Kaldırma kipinde atlandı", 0.84);
+                rep.finish_stage(4, StageStatus::Skipped, 0.84);
             }
         } else {
-            rep.finish_stage(4, StageStatus::Skipped, "CLI seçili değil", 0.84);
+            rep.finish_stage(4, StageStatus::Skipped, 0.84);
         }
 
-        rep.start_stage(5, 0.86, "PATH ve kısayollar güncelleniyor…");
-        let mut path_notes = Vec::new();
+        rep.start_stage(5, 0.86, "Kısayollar ve terminal yolu ayarlanıyor");
         if use_gui && !remove {
             *phase = "Klasör menüsü";
             let user = RegKey::predef(HKEY_CURRENT_USER);
@@ -1123,10 +596,8 @@ fn transaction(
                     LogLevel::Ok,
                     "Klasör sağ tık menüsü kaydedildi (“Huddlemux’ta aç”).",
                 );
-                path_notes.push("Sağ tık menüsü açık");
             } else {
                 rep.log(LogLevel::Info, "Klasör sağ tık menüsü kapalı bırakıldı.");
-                path_notes.push("Sağ tık menüsü kapalı");
             }
         }
         if use_cli {
@@ -1141,25 +612,14 @@ fn transaction(
                         format!("Kullanıcı PATH’ine eklendi: {}", bin.display())
                     },
                 );
-                path_notes.push("PATH güncellendi");
             } else {
                 rep.log(
                     LogLevel::Info,
                     format!("Kullanıcı PATH zaten güncel: {}", bin.display()),
                 );
-                path_notes.push("PATH güncel");
             }
         }
-        rep.finish_stage(
-            5,
-            StageStatus::Done,
-            if path_notes.is_empty() {
-                "Tamamlandı".into()
-            } else {
-                path_notes.join(" · ")
-            },
-            0.93,
-        );
+        rep.finish_stage(5, StageStatus::Done, 0.93);
         Ok(())
     })();
 
@@ -1169,7 +629,8 @@ fn transaction(
             "Hata oluştu — önceki dosyalar geri yükleniyor (rollback)…",
         );
         let mut failures = Vec::new();
-        if matches!(*phase, "Klasör menüsü" | "Kullanıcı PATH kaydı") {
+        let entries = matches!(*phase, "Klasör menüsü" | "Kullanıcı PATH kaydı");
+        if entries {
             failures.push("Windows PATH ve klasör menüsü kayıtları kısmen değişmiş olabilir. Onarımdan sonra bu iki ayarı kontrol et.".into());
         }
         for f in changes.iter().rev() {
@@ -1185,10 +646,11 @@ fn transaction(
                 ));
             }
         }
+        rep.left = Left::of(entries, failures.len() - usize::from(entries));
         if !failures.is_empty() {
             *phase = ROLLBACK;
             let message = format!(
-                "{}\nUygulamaları kapat, yedekleri koru ve “Kurulu bileşenleri onar” seçeneğini çalıştır.",
+                "{}\nUygulamaları kapat, yedekleri koru ve Seçenekler’den “Onar”ı çalıştır.",
                 failures.join("\n")
             );
             rep.log(LogLevel::Err, message.clone());
@@ -1196,7 +658,7 @@ fn transaction(
         }
         rep.log(LogLevel::Info, "Önceki dosyalar doğrulandı.");
     } else {
-        rep.start_stage(6, 0.95, "Yedekler ve eski kayıtlar temizleniyor…");
+        rep.start_stage(6, 0.95, "Eski dosyalar temizleniyor");
         for f in changes {
             if f.moved {
                 let _ = fs::remove_file(&f.backup);
@@ -1212,7 +674,7 @@ fn transaction(
                 "Bildirim, başlangıç ve klasör menüsü kayıtları temizlendi.",
             );
         }
-        rep.finish_stage(6, StageStatus::Done, "Kurulum tamamlandı", 1.0);
+        rep.finish_stage(6, StageStatus::Done, 1.0);
     }
     result
 }
@@ -1264,7 +726,7 @@ pub fn run_live(
     folders: bool,
     auto_close: bool,
     shared: Arc<Mutex<ProgressState>>,
-) -> Result<InstallSummary, String> {
+) -> Result<InstallSummary, Failure> {
     let started = Instant::now();
     let mut rep = Reporter::new(Some(shared.clone()));
     let mut phase = "Hedef klasör";
@@ -1282,23 +744,14 @@ pub fn run_live(
         Ok(()) => {
             let can_launch =
                 !matches!(mode, Mode::Cli | Mode::Remove) && root().is_ok_and(|p| gui(&p).exists());
-            let (headline, detail): (String, String) = if mode == Mode::Remove {
-                (
-                    "Huddlemux kaldırıldı".into(),
-                    "Program dosyaları kaldırıldı. Sohbetlerin ve proje ayarların korundu.".into(),
-                )
+            let headline = if mode == Mode::Remove {
+                "Huddlemux kaldırıldı"
             } else {
-                (
-                    concat!("Huddlemux ", env!("CARGO_PKG_VERSION"), " hazır").into(),
-                    "Kurulum tamamlandı. Terminal komutları için yeni bir terminal penceresi açabilirsin."
-                        .into(),
-                )
+                concat!("Huddlemux ", env!("CARGO_PKG_VERSION"), " hazır")
             };
-            rep.log(LogLevel::Ok, headline.clone());
+            rep.log(LogLevel::Ok, headline);
             Ok(InstallSummary {
                 headline,
-                detail,
-                log_path,
                 elapsed: started.elapsed(),
                 can_launch,
             })
@@ -1306,8 +759,13 @@ pub fn run_live(
         Err(_) => {
             let msg = error_message(&detail, code, &log_path);
             rep.log(LogLevel::Err, msg.clone());
-            rep.fail_active(format!("{phase} (kod {code})"));
-            Err(msg)
+            rep.fail_active();
+            Err(Failure {
+                code,
+                phase,
+                left: rep.left,
+                text: msg,
+            })
         }
     }
 }
@@ -1337,67 +795,4 @@ pub fn run(mode: Mode, folders: bool, auto_close: bool) -> Result<String, String
         .into());
     }
     Err(error_message(&detail, code, &log))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_alone_drives_the_plan_and_downgrade_label() {
-        let env = EnvInfo {
-            has_gui: true,
-            gui_version: Some("999.0.0".into()),
-            ..Default::default()
-        };
-        assert_eq!(env.action(Mode::Both), DOWNGRADE);
-        assert!(env.plan(Mode::Gui)[0].contains(DOWNGRADE));
-        assert!(env.plan(Mode::Gui)[1].contains("Değişmez"));
-        assert_eq!(env.action(Mode::Cli), "Kur");
-    }
-
-    #[test]
-    fn an_update_renews_what_is_there_and_never_goes_back() {
-        let env = |gui: Option<&str>, cli: Option<&str>| EnvInfo {
-            has_gui: gui.is_some(),
-            has_cli: cli.is_some(),
-            gui_version: gui.map(Into::into),
-            cli_version: cli.map(Into::into),
-            ..Default::default()
-        };
-        let old = Some("0.1.0");
-        assert_eq!(env(old, old).renewal(), Some(Mode::Both));
-        assert_eq!(env(old, None).renewal(), Some(Mode::Gui));
-        for other in [
-            env(None, None),
-            env(None, old),
-            env(Some("999.0.0"), None),
-            env(old, Some("999.0.0")),
-        ] {
-            assert_eq!(other.renewal(), None);
-        }
-    }
-
-    #[test]
-    fn rollback_reports_locked_destination_and_keeps_backup() {
-        let dir = std::env::temp_dir().join(format!("hm-rollback-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("app.exe");
-        fs::write(&dest, b"before").unwrap();
-        let mut change =
-            Change::prepare(dest.clone(), false, Some(b"after"), &dest, false).unwrap();
-        change.apply().unwrap();
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&dest)
-            .unwrap();
-        assert!(change.rollback().is_err());
-        assert_eq!(fs::read(&change.backup).unwrap(), b"before");
-        drop(lock);
-        change.rollback().unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), b"before");
-        drop(change);
-        fs::remove_dir_all(dir).unwrap();
-    }
 }

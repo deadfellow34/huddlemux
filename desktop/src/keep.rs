@@ -448,6 +448,7 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         || chat.model.is_some()
         || chat.effort.is_some()
         || t.agent_limit.is_some()
+        || t.hands.is_some()
         || t.size.picked().is_some()
         || !chat.account.usual()
         || t.place.is_some()
@@ -455,7 +456,9 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         || active && chat.connection != Connection::Codex;
     let space = t.ssh.as_ref().map(|s| s.space.clone());
     let kept = match (&space, &chat.id) {
-        (Some(_), id) => !words.is_empty() || id.is_some() && t.agent_limit.is_some(),
+        (Some(_), id) => {
+            !words.is_empty() || id.is_some() && (t.agent_limit.is_some() || t.hands.is_some())
+        }
         (None, id) => id.is_some() || begun,
     };
     kept.then(|| Entry {
@@ -466,6 +469,7 @@ fn entry(t: &Tab, words: Words, at: i64, active: bool) -> Option<Entry> {
         model: chat.model.clone(),
         effort: chat.effort.clone(),
         agent_limit: t.agent_limit,
+        hands: t.hands,
         context_size: t.size.picked(),
         // The title came with what was taken from another chat, which stays behind.
         title: if carried { TITLE } else { &t.title }.to_owned(),
@@ -491,6 +495,7 @@ fn unchanged(t: &Tab, chat: &Chat, words: Words, at: i64, active: bool) -> Entry
         model: chat.model.clone(),
         effort: chat.effort.clone(),
         agent_limit: t.agent_limit,
+        hands: t.hands,
         context_size: t.size.picked(),
         title: t.title.clone(),
         named: false,

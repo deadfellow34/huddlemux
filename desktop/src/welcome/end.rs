@@ -1,10 +1,11 @@
 //! The last step: what was picked, with a way back to each, and where the first chat works.
 use super::{
     Act, STEPS,
-    frame::{aside, rows},
+    frame::{aside, rows, spaced},
 };
 use crate::{
     app::{App, Msg},
+    bleed::bleed,
     fit::fit,
     free,
     kit::{Look, press, press_small},
@@ -15,7 +16,6 @@ use crate::{
 use iced::{
     Alignment::Center,
     Length::Fill,
-    Padding,
     widget::{column, container, row},
 };
 
@@ -27,6 +27,7 @@ pub(super) fn view(a: &App, c: Ink) -> El<'_> {
     let steps = steps.map(|(i, step)| {
         let said = fit((step.said)(a)).size(13.5).color(c.fg).width(Fill);
         let back = press_small("Düzenle", Look::Plain, Some(Act::Go(i).into()));
+        let back = bleed(back, 10.);
         row![
             container(small(step.name, c.muted)).width(NAMES),
             said,
@@ -36,7 +37,7 @@ pub(super) fn view(a: &App, c: Ink) -> El<'_> {
         .align_y(Center)
         .into()
     });
-    let list = crate::kit::sheet(steps, Padding::from([5, 16]), c);
+    let list = spaced(steps, 6, c);
     column![list, rows([Some(place(a, c))], c)]
         .spacing(14)
         .into()

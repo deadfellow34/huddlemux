@@ -185,7 +185,7 @@ impl App {
             || panel && !wide;
         let probe = self.graphics.backend.is_none();
         let mut layers = stack![crate::layer::background(base.into(), modal, probe)];
-        let greets = self.welcome_page(c).map(|page| {
+        let greets = self.welcome_page().map(|page| {
             let covered = self.settings_open() || self.extra.card.is_some();
             crate::layer::background(page, covered, false)
         });

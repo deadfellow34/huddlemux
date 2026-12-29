@@ -452,3 +452,43 @@ const SAME: [&str; 8] = [
     "OpenCode",
     "Copilot",
 ];
+/// The answer that counts lies on a tint of the accent, and its badge on one of the text.
+#[test]
+fn the_answer_that_counts_can_be_read_in_every_theme() {
+    use crate::theme::{
+        Ink, Paint,
+        tests::{contrast, themes},
+    };
+    let mix = |under: iced::Color, over: iced::Color, share: f32| {
+        let part = |a: f32, b: f32| a + (b - a) * share;
+        iced::Color::from_rgb(
+            part(under.r, over.r),
+            part(under.g, over.g),
+            part(under.b, over.b),
+        )
+    };
+    // Grounds of the user, with an accent and without one.
+    let grounds = [0x000000, 0x2e3440, 0x3a3030, 0xf4f1ea, 0x00ffff];
+    let accents = [None, Some(0xbf0000), Some(0xff8a35)];
+    let own = grounds.into_iter().flat_map(|ground| {
+        accents.map(|accent| {
+            let paint = Paint {
+                ground: Some(ground),
+                accent,
+                ..Paint::default()
+            };
+            let c = Ink::new(true).painted(paint).greeting();
+            (format!("{ground:06x} {accent:x?}"), c)
+        })
+    });
+    for (name, c) in themes().chain(own) {
+        let ground = mix(c.bg, c.mint, frame::PICKED);
+        for (role, tone) in [("fg", c.fg), ("muted", c.muted), ("gold", c.gold)] {
+            let ratio = contrast(tone, ground);
+            assert!(ratio >= 4.5, "{name}: {role} is {ratio:.2}");
+        }
+        let ratio = contrast(c.fg, mix(ground, c.fg, crate::kit::TINT));
+        assert!(ratio >= 4.5, "{name}: the badge is {ratio:.2}");
+        assert!(contrast(c.mint, ground) >= 3., "{name}: the sign");
+    }
+}

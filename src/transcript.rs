@@ -812,7 +812,12 @@ impl huddlemux_core::stream::Sink for Reply<'_> {
         if ask.permission() || ask.plan {
             let yes = match ask.plan {
                 true => self.pause_for_approval() && crate::approval::plan(&ask.detail),
-                false => self.approve_while(&ask.action, &ask.detail, alive),
+                false if ask.by.is_empty() => self.approve_while(&ask.action, &ask.detail, alive),
+                false => {
+                    // What it wants comes first, for a narrow window cuts the end off.
+                    let action = format!("{} · {}", ask.action, ask.by);
+                    self.approve_while(&action, &ask.detail, alive)
+                }
             };
             return if yes { Answer::Allow } else { Answer::Deny };
         }

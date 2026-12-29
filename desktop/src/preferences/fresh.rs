@@ -15,6 +15,7 @@ use crate::{
 use huddlemux_core::{
     chat::Chat,
     connection::Connection,
+    hands::{By, Choice},
     mode::{Mode, offered},
 };
 use iced::widget::{Column, column, row};
@@ -30,6 +31,8 @@ pub(crate) const ALL: [Mode; 5] = [
 const NOTE: &str =
     "Bu bilgisayarda ve SSH ile açtığın yeni sohbetlerde geçerlidir. Açık sohbetler değişmez.";
 const DECIDES: &str = "Asistan seçer";
+const COSTLY: &str = "Bu çaba kotanı hızlı tüketir.";
+pub(crate) const HANDS: &str = "Claude’un alt ajanları";
 
 /// A choice in a menu. None is what the assistant would take by itself.
 #[derive(Clone, PartialEq)]
@@ -112,43 +115,82 @@ impl App {
         std::iter::once(who).chain(models).collect()
     }
     fn begin_model(&self, conn: Connection, c: Ink) -> El<'_> {
-        let begin = &self.prefs.begin;
-        let (model, effort) = begin.choice(conn);
-        let (model, effort) = (model.map(str::to_owned), effort.map(str::to_owned));
-        let hint = match costly(effort.as_deref()) {
-            true => "Bu çaba kotanı hızlı tüketir.",
+        let now = self.prefs.begin.choice(conn);
+        let hint = match costly(now.1) {
+            true => COSTLY,
             false => "Model ve çaba",
         };
+        let begin = self.prefs.begin.clone();
+        let set = move |model, effort| begin.clone().with_choice(conn, model, effort).into();
+        setting(
+            title(conn),
+            hint,
+            self.model_and_effort(conn, now, set, c),
+            c,
+        )
+    }
+    /// Two menus. None is what the assistant would take by itself.
+    fn model_and_effort(
+        &self,
+        conn: Connection,
+        (model, effort): (Option<&str>, Option<&str>),
+        set: impl Fn(Option<String>, Option<String>) -> Msg + Clone + 'static,
+        c: Ink,
+    ) -> El<'_> {
+        let (model, effort) = (model.map(str::to_owned), effort.map(str::to_owned));
         let first = || One(None, DECIDES.into());
-        let models = self.begin_models(conn);
-        let one = |id: &String| One(Some(id.clone()), crate::titles::model(id));
-        let mut names: Vec<_> = std::iter::once(first())
-            .chain(models.iter().map(one))
-            .collect();
-        let now = model.as_ref().map_or_else(first, one);
-        if !names.contains(&now) {
-            names.push(now.clone())
-        }
-        let choose = move |one: One| -> Msg {
-            // Another model has other levels.
-            begin.clone().with_choice(conn, one.0, None).into()
+        let menu = |all: Vec<One>, now: One| {
+            let mut all: Vec<_> = std::iter::once(first()).chain(all).collect();
+            if !all.contains(&now) {
+                all.push(now.clone())
+            }
+            (all, now)
         };
-        let models = pick(names, Some(now), choose, c);
+        let one = |id: &String| One(Some(id.clone()), crate::titles::model(id));
+        let models = self.begin_models(conn).iter().map(one).collect();
+        let (all, now) = menu(models, model.as_ref().map_or_else(first, one));
+        let choose = set.clone();
+        // Another model has other levels.
+        let models = pick(all, Some(now), move |one| choose(one.0, None), c);
         let one = |level: &String| One(Some(level.clone()), effort_name(level));
         let levels = self.begin_levels(conn, model.as_deref());
-        let mut names: Vec<_> = std::iter::once(first())
-            .chain(levels.iter().map(one))
-            .collect();
-        let now = effort.as_ref().map_or_else(first, one);
-        if !names.contains(&now) {
-            names.push(now.clone())
-        }
-        let choose = move |one: One| -> Msg {
-            let begin = begin.clone();
-            begin.with_choice(conn, model.clone(), one.0).into()
+        let levels = levels.iter().map(one).collect();
+        let (all, now) = menu(levels, effort.as_ref().map_or_else(first, one));
+        let levels = pick(all, Some(now), move |one| set(model.clone(), one.0), c);
+        row![models, levels].spacing(8).into()
+    }
+    /// Who does the work that Claude Code hands out.
+    pub(crate) fn hands_row(&self, c: Ink) -> El<'_> {
+        let now = &self.prefs.agent_limits.hands;
+        let hint = match now.by {
+            By::Own => "Claude işi kendi alt ajanlarına verir.",
+            By::Codex => "Claude yönetir, işi Codex yapar. Claude’un kendi alt ajanları kapanır.",
+            By::Both => "Claude her iş için kendi alt ajanını ya da Codex’i seçer.",
         };
-        let levels = pick(names, Some(now), choose, c);
-        setting(title(conn), hint, row![models, levels].spacing(8), c)
+        let all = By::ALL.map(|by| {
+            let choice = Choice { by, ..now.clone() };
+            (by.label(), now.by == by, Set::Hands(choice).into())
+        });
+        setting(HANDS, hint, segmented(all, c), c)
+    }
+    pub(super) fn hands_settings(&self, c: Ink) -> Vec<El<'_>> {
+        let mut rows = vec![self.hands_row(c)];
+        let choice = &self.prefs.agent_limits.hands;
+        if choice.by != By::Own {
+            let now = (choice.model.as_deref(), choice.effort.as_deref());
+            let hint = match () {
+                _ if costly(now.1) => COSTLY,
+                _ if !self.diagnostics.installed(Connection::Codex) => {
+                    "Codex bu bilgisayarda bulunamadı. Kurup oturum açman gerekir."
+                }
+                _ => "Boş bırakırsan Codex’in kendi ayarı geçerli olur.",
+            };
+            let by = choice.by;
+            let set = move |model, effort| Set::Hands(Choice { by, model, effort }).into();
+            let menus = self.model_and_effort(Connection::Codex, now, set, c);
+            rows.push(setting("Codex alt ajanlarının modeli", hint, menus, c))
+        }
+        rows
     }
     /// Whoever is on this computer or on one that is connected, and the one that is chosen.
     fn begin_partners(&self) -> Vec<Connection> {

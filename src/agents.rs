@@ -2,7 +2,7 @@
 //! authenticated provider connection and root turn. Never a process handle.
 use crate::{
     json::{Value, quote},
-    model::{Tokens, clean, safe, safe_id},
+    model::{Provider, Tokens, clean, safe, safe_id},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,8 +12,12 @@ use std::{
 };
 mod codex;
 mod flow;
+mod hired;
 mod lead;
 mod name;
+pub(crate) use hired::Hired;
+/// Their names in the list begin like this.
+pub(crate) const HIRED: &str = "hands-";
 pub const MAX: usize = 64;
 pub(crate) const MAX_ASSIGNMENT: usize = 32 * 1024;
 
@@ -114,6 +118,8 @@ impl Status {
 #[derive(Clone, Debug)]
 pub struct Agent {
     pub number: u64,
+    /// Another assistant than the one of the chat does the work (`hands`).
+    pub by: Option<Provider>,
     pub parent: Option<u64>,
     pub role: String,
     pub title: String,
@@ -215,6 +221,15 @@ impl Agent {
     pub fn id(&self) -> &str {
         &self.id
     }
+    /// How it is named to whoever ends it. One that `hands` runs has no thread at first.
+    pub fn handle(&self) -> &str {
+        let hired = |name: &&String| self.by.is_some() && name.starts_with(HIRED);
+        let name = self.aliases.iter().find(hired);
+        match name.filter(|_| self.id.is_empty()) {
+            Some(name) => name,
+            None => &self.id,
+        }
+    }
     pub(crate) fn named(&mut self, id: &str) {
         if safe_id(id) {
             self.id = id.to_owned()
@@ -276,6 +291,7 @@ impl Agent {
         let now = Instant::now();
         Self {
             number: n,
+            by: None,
             parent: None,
             role: "Ajan".into(),
             title: format!("Alt ajan {n}"),
@@ -335,8 +351,12 @@ impl Agent {
             true => String::new(),
             false => format!(r#""flow":"{}","#, crate::chores::alias(&self.flow)),
         };
+        let by = match self.by {
+            Some(by) => format!(r#""by":"{}","#, by.bin()),
+            None => String::new(),
+        };
         format!(
-            r#"{{{quiet}{flow}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
+            r#"{{{by}{quiet}{flow}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
             self.number,
             opt(self.parent),
             quote(&self.role),
@@ -366,6 +386,7 @@ impl Agent {
             .find(|x| x.label() == v["status"].text())?;
         a.permission_wait = a.status == Waiting && v["permission_wait"].yes();
         a.background = v["background"].yes();
+        a.by = Provider::parse(v["by"].text()).ok();
         let flow = v["flow"].text();
         if crate::chores::is_alias(flow) {
             a.flow = flow.into()

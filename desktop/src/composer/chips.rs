@@ -47,7 +47,8 @@ pub(super) struct Words {
     pub mode: bool,
     pub effort: bool,
     pub agents: bool,
-    pub agent_count: Option<std::num::NonZeroU8>,
+    /// Without the words before it: "Codex · 5".
+    pub agents_short: bool,
     pub plan: bool,
     pub full: bool,
     /// The arrows of all chips that open a menu.
@@ -69,7 +70,7 @@ fn share(mut free: f32, needs: [f32; 5]) -> Words {
         mode,
         effort,
         agents: false,
-        agent_count: None,
+        agents_short: false,
         plan,
         full,
         arrows,
@@ -268,7 +269,10 @@ impl App {
             free -= bare
         }
         let name = APART + wide(super::tidy::NAME);
-        let named = own && left >= bare + name;
+        // Who does the work and how many say more than the name of a button.
+        let brief = self.limit_short().filter(|_| agents);
+        let short = brief.map_or(0., |words| APART + wide(&words));
+        let named = own && left >= bare + name + short;
         if named {
             free -= name
         }
@@ -279,8 +283,6 @@ impl App {
         };
         let room = free - needs[0] - needs[1];
         let show = agents && room >= label;
-        let count = self.agent_limit().filter(|_| !show);
-        let short = count.map_or(0., |n| APART + wide(&n.to_string()));
         let used = if show {
             label
         } else if room >= short {
@@ -292,7 +294,7 @@ impl App {
         words.tidy = named;
         words.agents = show;
         words.plan |= kept;
-        words.agent_count = count.filter(|_| room >= short);
+        words.agents_short = !show && short > 0. && room >= short;
         words
     }
     /// Who answers and how hard it thinks.
@@ -347,7 +349,7 @@ impl App {
             let title = if words.agents {
                 Some(name.clone())
             } else {
-                words.agent_count.map(|n| n.to_string())
+                self.limit_short().filter(|_| words.agents_short)
             };
             chips.push(chip(
                 row![

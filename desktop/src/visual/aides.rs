@@ -6,14 +6,18 @@ use super::{
 };
 use crate::{
     aide::{Act, Seen},
-    app::{App, Msg},
+    app::{App, Menu, Msg, SettingsTab},
+    preferences::Set,
     worker::Handle,
 };
 use huddlemux_core::{
     agents::Roster,
     archive::story::{Entry, Part},
     connection::Connection,
-    json, time,
+    hands::{By, Choice},
+    json,
+    model::Provider,
+    time,
 };
 use iced::Task;
 use std::sync::Arc;
@@ -71,6 +75,21 @@ fn open(app: &mut App, connection: Connection, status: &str, seen: Seen) -> Task
     let serial = t.aides.open.as_ref().unwrap().serial();
     let _ = app.update(Act::Told(t.id, serial, Arc::new(seen)).into());
     opened
+}
+/// Claude Code leads and Codex does the work.
+fn hired(app: &mut App) -> Task<Msg> {
+    let _ = app.update(Msg::Escape);
+    app.toast = None;
+    desk::home(app);
+    app.left = app.width >= 990.;
+    crew(app, Connection::Claude, "running");
+    app.tab().hands = Some(By::Codex);
+    for row in &mut app.tab().attempt().unwrap().agents {
+        row.by = Some(Provider::Codex);
+        (row.model, row.effort) = ("gpt-6-luna".into(), "high".into());
+    }
+    app.filter();
+    app.update(Msg::Latest)
 }
 fn entry(user: bool, ago: i64, part: Part) -> Entry {
     Entry {
@@ -138,6 +157,25 @@ fn story(done: bool, task: bool) -> Seen {
 }
 
 pub(super) const SCENES: &[Scene] = &[
+    scene("show-hired", hired),
+    scene("show-hired-menu", |app| {
+        app.update(Msg::Menu(Menu::AgentLimit))
+    }),
+    scene("show-hired-settings", |app| {
+        let _ = app.update(Msg::Escape);
+        let choice = Choice {
+            by: By::Codex,
+            model: Some("gpt-6-luna".into()),
+            effort: Some("high".into()),
+        };
+        let _ = app.update(Set::Hands(choice).into());
+        let page = app.update(Msg::Preferences(SettingsTab::Chat));
+        let end = iced::widget::scrollable::RelativeOffset { x: 0., y: 0.72 };
+        page.chain(iced::widget::operation::snap_to(
+            crate::preferences::PREFERENCES,
+            end,
+        ))
+    }),
     scene("show-aide", |app| {
         open(app, Connection::Claude, "running", story(false, true))
     }),

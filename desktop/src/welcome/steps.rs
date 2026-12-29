@@ -64,7 +64,7 @@ pub(super) const STEPS: &[Step] = &[
     Step {
         key: "agents",
         name: "Alt ajanlar",
-        title: "Aynı anda kaç alt ajan çalışsın?",
+        title: "Alt ajanlar nasıl çalışsın?",
         words: "Asistan büyük işleri alt ajanlara böler. İş hızlanır, ama her biri ayrı bellek ve kota kullanır.",
         view: helpers::view_agents,
         said: helpers::said_agents,

@@ -43,6 +43,7 @@ fn entry(connection: Connection, id: &str, title: &str, project: &str, words: Wo
         model: None,
         effort: None,
         agent_limit: None,
+        hands: None,
         context_size: None,
         title: title.into(),
         named: false,

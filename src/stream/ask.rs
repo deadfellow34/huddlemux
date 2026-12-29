@@ -26,6 +26,8 @@ pub struct Ask {
     pub lasting: bool,
     /// `detail` is a plan in Markdown that waits for a go-ahead.
     pub plan: bool,
+    /// Which sub-agent asks, when it is one that Huddlemux itself runs. Only for the eyes.
+    pub by: String,
     pub questions: Vec<Question>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

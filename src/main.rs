@@ -3,7 +3,7 @@ mod cli;
 mod hud_view;
 mod progress_view;
 pub(crate) use huddlemux_core::{
-    cache, catalog, chat, doctor, git, hud, index, json, model, persona, progress, quota,
+    cache, catalog, chat, doctor, git, hands, hud, index, json, model, persona, progress, quota,
     subscription, time,
 };
 mod approval;

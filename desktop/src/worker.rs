@@ -720,7 +720,7 @@ struct Gui<'a> {
     directions: &'a mpsc::Receiver<Direction>,
     decisions: &'a mpsc::Receiver<(u64, u64, Answer)>,
     cancel: &'a AtomicBool,
-    picked: &'a Mutex<Option<(u64, Mode)>>,
+    picked: &'a Picked,
     ends: &'a Ends,
     orders: &'a Orders,
     hud: Hud,
@@ -836,6 +836,13 @@ impl Sink for Gui<'_> {
     }
     fn take_mode(&mut self) -> Option<Mode> {
         next_mode(self.picked, self.turn)
+    }
+    fn picks(&self) -> Option<huddlemux_core::stream::Picks> {
+        let (picked, turn) = (self.picked.clone(), self.turn);
+        Some(Box::new(move || {
+            let picked = *picked.lock().ok()?;
+            picked.filter(|(of, _)| *of == turn).map(|p| p.1)
+        }))
     }
     fn take_end(&mut self) -> Option<String> {
         next_end(self.ends)

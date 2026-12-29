@@ -443,7 +443,7 @@ impl Tab {
                 let told = self.busy && turn == self.turn;
                 s.hears && !s.lost && (told || s.keeps_crew())
             }
-            None => self.worker.is_some() && !row.id().is_empty(),
+            None => self.worker.is_some() && !row.handle().is_empty(),
         };
         let ours = ours && !self.shows_crew(turn);
         // One of a workflow ends with the whole of it.
@@ -454,7 +454,7 @@ impl Tab {
     fn name_of(&self, row: &Agent) -> String {
         match self.ssh {
             Some(_) => format!("#{}", row.number),
-            None => row.id().to_owned(),
+            None => row.handle().to_owned(),
         }
     }
     pub(crate) fn stopping(&self, row: &Agent) -> bool {
@@ -476,7 +476,7 @@ impl Tab {
         let waits = !matches!(sheet.source, Source::None(_)) && !sheet.row.id().is_empty();
         waits.then(|| Asked {
             store: store.clone(),
-            chat: self.named_chat(),
+            chat: aide::kept_by(&self.named_chat(), sheet.row.by),
             id: sheet.row.id().to_owned(),
             tab: self.id,
             serial: sheet.serial,

@@ -324,3 +324,28 @@ fn of_a_very_long_log_the_task_and_the_end_are_read() {
     assert!(aide.cut());
     assert!(all.iter().map(String::len).sum::<usize>() < 2 * END as usize);
 }
+
+#[test]
+fn a_thread_that_huddlemux_runs_for_another_assistant_is_one_as_well() {
+    let dir = Dir::new("hired");
+    let head = |more: &str| {
+        format!(r#"{{"type":"session_meta","payload":{{"id":"t-1","source":"vscode"{more}}}}}"#)
+            + "\n"
+    };
+    let own = dir.write(
+        "2026/12/29/rollout-a-t-1.jsonl",
+        &head(r#","thread_source":"subagent""#),
+    );
+    assert_eq!(thread(&dir.0, "t-1", 0), Some(own.clone()));
+    // A chat that the user has begun is none.
+    fs::write(&own, head(r#","thread_source":"user""#)).unwrap();
+    assert_eq!(thread(&dir.0, "t-1", 0), None);
+    let mut chat = Chat::at(crate::connection::Connection::Claude, "/".into(), None).unwrap();
+    chat.id = Some("lead".into());
+    assert_eq!(kept_by(&chat, None).id.as_deref(), Some("lead"));
+    let kept = kept_by(&chat, Some(Provider::Codex));
+    assert_eq!(
+        (kept.connection.provider(), kept.id),
+        (Provider::Codex, None)
+    );
+}

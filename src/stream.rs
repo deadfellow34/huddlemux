@@ -1,6 +1,9 @@
 //! UI-independent event contract. A sink belongs to one session and one turn.
 use crate::{connection::Capabilities, hud::Hud, mode::Mode};
 use std::time::Duration;
+
+/// Tells which mode waits to be taken (`Sink::picks`).
+pub type Picks = Box<dyn Fn() -> Option<Mode> + Send>;
 pub(crate) mod ask;
 pub(crate) mod change;
 mod commands;
@@ -186,6 +189,11 @@ pub trait Sink {
     /// A mode the user picked, handed over once. Claude Code can change it while a
     /// turn runs. For everybody else it counts from the next message, with the chat.
     fn take_mode(&mut self) -> Option<Mode> {
+        None
+    }
+    /// Looks at the mode that waits to be taken. While a card is open nobody takes it, and it
+    /// can count for others already.
+    fn picks(&self) -> Option<Picks> {
         None
     }
     /// A chore that the user ends, by its name.

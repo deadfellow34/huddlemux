@@ -158,7 +158,7 @@ impl Entry {
             self.title
         };
         let mut tab = Tab::new(id, chat, title);
-        tab.agent_limit = self.agent_limit;
+        (tab.agent_limit, tab.hands) = (self.agent_limit, self.hands);
         // One with a name finds its size under that.
         let unsent = tab.chat.id.is_none();
         tab.size = crate::size::State::of(self.context_size.filter(|_| unsent));
@@ -521,6 +521,9 @@ impl App {
         if t.chat.connection == e.connection && t.agent_limit.is_none() {
             t.agent_limit = e.agent_limit.take();
         }
+        if t.chat.connection == e.connection && t.hands.is_none() {
+            t.hands = e.hands.take()
+        }
         if t.chat.connection == e.connection && t.chat.id.is_none() && t.size.picked().is_none() {
             t.size = crate::size::State::of(e.context_size.take());
         }
@@ -651,7 +654,8 @@ impl App {
         let t = &self.tabs[place];
         let answer = self.keep.marks.get(&id).and_then(|m| m.answer);
         let words = words(t, answer);
-        if words.is_empty() && (t.chat.id.is_none() || t.agent_limit.is_none()) {
+        if words.is_empty() && (t.chat.id.is_none() || t.agent_limit.is_none() && t.hands.is_none())
+        {
             return;
         }
         if t.chat.id.is_some() {

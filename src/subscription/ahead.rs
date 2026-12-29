@@ -242,11 +242,31 @@ impl Pipe {
     /// Shows the request and gives the answer that counts. One that does not fit
     /// it, or comes when nobody waits any more, is a no.
     pub(super) fn ask(&mut self, out: &mut dyn Sink, ask: &Ask, gone: Gone<'_>) -> Answer {
+        self.ask_until(out, ask, gone, &|| true)
+    }
+    /// The same for a request that no line brought. `waits` tells how long it counts.
+    pub(super) fn ask_while(
+        &mut self,
+        out: &mut dyn Sink,
+        ask: &Ask,
+        waits: &dyn Fn() -> bool,
+    ) -> Answer {
+        self.ask_until(out, ask, &|_| false, waits)
+    }
+    fn ask_until(
+        &mut self,
+        out: &mut dyn Sink,
+        ask: &Ask,
+        gone: Gone<'_>,
+        waits: &dyn Fn() -> bool,
+    ) -> Answer {
         self.ahead.join();
         // The end can already lie among the lines an earlier request read.
         let mut open = !self.ahead.lines.rows.iter().any(|line| ends(line, gone));
+        let guard = self.hands.as_ref().map(|hands| hands.guard(out.picks()));
         let mut alive = || {
-            open = open && self.waits(gone);
+            guard.iter().for_each(|look| look());
+            open = open && self.waits(gone) && waits();
             open
         };
         let answer = out.ask(ask, &mut alive);

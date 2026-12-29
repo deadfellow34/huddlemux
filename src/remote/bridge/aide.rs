@@ -76,7 +76,8 @@ impl Slot {
             return Ok(r#"{"anew":true}"#.into());
         }
         if v["first"].yes() || !known {
-            self.aide = Opened::new(&self.named(), agent.id())
+            let chat = aide::kept_by(&self.named(), agent.by);
+            self.aide = Opened::new(&chat, agent.id())
         }
         let row = agent.encode();
         // Keep the assignment on the private, on-demand detail channel.

@@ -3,6 +3,7 @@
 use super::{
     LogLevel, Reporter,
     closing::{Asked, Window},
+    progress::QUESTION,
     selection::matches_image,
 };
 use std::{
@@ -244,10 +245,8 @@ pub(super) fn close(targets: &[PathBuf], rep: &Reporter) -> io::Result<()> {
                 asked.due(&windows).into_iter().for_each(cross);
                 if !told && started.elapsed() >= Duration::from_secs(3) && asked.waits(&windows) {
                     told = true;
-                    rep.log(
-                        LogLevel::Info,
-                        "Huddlemux bir soru soruyor olabilir. Penceresine bak.",
-                    )
+                    rep.log(LogLevel::Info, QUESTION);
+                    rep.bump(0.20, QUESTION)
                 }
             }
         }

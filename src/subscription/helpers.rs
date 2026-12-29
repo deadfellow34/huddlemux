@@ -11,7 +11,9 @@ const TOLD: usize = 32;
 
 pub(super) struct Helpers {
     /// Since when a request waits. Its line is the next one of the pipe.
-    since: Instant,
+    pub since: Instant,
+    /// It is one of those that Huddlemux runs (`hired`), and there is no line.
+    pub hired: bool,
     /// What was refused because nobody listened. Whoever listens next is told.
     refused: Vec<Tool>,
     /// The steps of the sub-agents of Codex, for what their requests refer to.
@@ -21,6 +23,7 @@ impl Default for Helpers {
     fn default() -> Self {
         Self {
             since: Instant::now(),
+            hired: false,
             refused: Vec::new(),
             crew: Default::default(),
         }
@@ -28,6 +31,11 @@ impl Default for Helpers {
 }
 
 impl Helpers {
+    pub(super) fn refuse(&mut self, step: Tool) {
+        if self.refused.len() < TOLD {
+            self.refused.push(step)
+        }
+    }
     /// What a line of Codex says about the sub-agents while no turn of the chat reads it.
     /// True when that is new.
     pub(super) fn codex(&mut self, id: &str, v: &Value<'_>, crew: &mut Roster) -> bool {
@@ -99,15 +107,17 @@ impl Backend {
             Provider::Claude => request["request"]["subtype"].text() == "can_use_tool",
             _ => true,
         };
-        if asked && !self.background && self.helpers.refused.len() < TOLD {
+        if asked && !self.background {
             let step = step(self.provider, request, refusal::UNHEARD);
-            self.helpers.refused.push(step)
+            self.helpers.refuse(step)
         }
     }
     /// Nobody has come to answer.
     pub(super) fn unanswered(&mut self) {
         self.own = Own::None;
-        if let Ok(Ok(line)) = self.pipe.fresh(Duration::ZERO)
+        if std::mem::take(&mut self.helpers.hired) {
+            self.turn_down_hands()
+        } else if let Ok(Ok(line)) = self.pipe.fresh(Duration::ZERO)
             && let Some(request) = json::parse(&line)
         {
             self.turn_down(&request)
@@ -127,11 +137,12 @@ impl Backend {
     pub(super) fn hear_requests(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
         while self.own == Own::Asks {
             self.own = Own::None;
-            let Ok(Ok(line)) = self.pipe.fresh(Duration::ZERO) else {
-                return Err(ENDED.into());
-            };
-            let request = json::parse(&line).ok_or("İstek okunamadı.")?;
-            self.hear_request(&request, reply)?;
+            if std::mem::take(&mut self.helpers.hired) {
+                let rights = &self.rights;
+                self.pipe.between(|pipe| pipe.hear_hands(rights, reply))
+            } else {
+                self.hear_line(reply)?
+            }
             if reply.cancelled() {
                 return Err(STOPPED.into());
             }
@@ -144,6 +155,13 @@ impl Backend {
             }
         }
         Ok(())
+    }
+    fn hear_line(&mut self, reply: &mut (dyn Sink + '_)) -> Result<(), String> {
+        let Ok(Ok(line)) = self.pipe.fresh(Duration::ZERO) else {
+            return Err(ENDED.into());
+        };
+        let request = json::parse(&line).ok_or("İstek okunamadı.")?;
+        self.hear_request(&request, reply)
     }
     pub(super) fn hear_request(
         &mut self,

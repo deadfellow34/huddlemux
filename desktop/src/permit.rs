@@ -110,6 +110,11 @@ fn fits(server: &str, tool: &str) -> bool {
 /// The title of a card.
 fn headline(who: &str, r: &Request) -> String {
     let action = r.ask.action.as_str();
+    // One of the sub-agents that Huddlemux itself runs for the assistant.
+    let who = match r.ask.by.as_str() {
+        "" => who,
+        by => by,
+    };
     match Want::of(&r.ask) {
         Want::Answer => return format!("{who} sana soruyor"),
         Want::Plan => return format!("{who} bir plan hazırladı"),

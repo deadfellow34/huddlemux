@@ -6,6 +6,7 @@ use huddlemux_core::{
     chat::validate,
     connection::Connection,
     context_size::Size,
+    hands::By,
     json::{self, Value, quote},
     model::title,
     picture,
@@ -136,6 +137,8 @@ pub(crate) struct Entry {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub agent_limit: Option<std::num::NonZeroU8>,
+    /// Who does its sub-agents, where that is not what the settings say.
+    pub hands: Option<By>,
     /// Only for a chat that was never sent. The others have a file of their own for it.
     pub context_size: Option<Size>,
     pub title: String,
@@ -356,7 +359,11 @@ fn head(mut text: String) -> String {
 
 impl Entry {
     pub(super) fn has_saved_content(&self) -> bool {
-        !self.words.is_empty() || self.id.is_some() && self.agent_limit.is_some()
+        !self.words.is_empty() || self.id.is_some() && self.chooses_agents()
+    }
+    /// It has its own say about its sub-agents.
+    pub(super) fn chooses_agents(&self) -> bool {
+        self.agent_limit.is_some() || self.hands.is_some()
     }
     /// Two names for one chat. A chat that was never sent is only itself.
     pub fn same_chat(&self, other: &Self) -> bool {
@@ -409,6 +416,9 @@ impl Entry {
         let limit = self
             .agent_limit
             .map_or_else(String::new, |n| format!(r#","agent_limit":{n}"#));
+        let hands = self
+            .hands
+            .map_or_else(String::new, |by| format!(r#","hands":"{}""#, by.name()));
         let size = self.context_size.filter(|_| self.id.is_none());
         let size = size.map_or_else(String::new, |size| {
             format!(r#","context_size":{}"#, quote(&size.word()))
@@ -418,7 +428,7 @@ impl Entry {
             false => format!(r#","account":"{}""#, self.account),
         };
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit}{size}{account},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit}{hands}{size}{account},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -494,6 +504,7 @@ impl Entry {
             model: choice("model"),
             effort: choice("effort"),
             agent_limit: v["agent_limit"].number(),
+            hands: By::parse(v["hands"].text()),
             context_size: Size::parse(v["context_size"].text()),
             title: title(v["title"].text()),
             named: v["named"].yes(),
@@ -519,7 +530,7 @@ fn fitting(chats: &[Entry]) -> Vec<Option<Row>> {
     ranks.sort_by_key(|&i| {
         let e = &chats[i];
         // A limit alone must never displace a draft.
-        let limit_only = !e.open && e.agent_limit.is_some() && e.words.is_empty();
+        let limit_only = !e.open && e.chooses_agents() && e.words.is_empty();
         Reverse((e.open, !limit_only, e.active, e.at))
     });
     ranks.truncate(CHATS);
@@ -655,6 +666,7 @@ mod tests {
             model: None,
             effort: None,
             agent_limit: None,
+            hands: None,
             context_size: None,
             title: "Kargo takibi".into(),
             named: false,

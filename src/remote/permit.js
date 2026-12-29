@@ -167,7 +167,8 @@ function wishParts({ detail, known }) {
   const same = JSON.stringify(value) === detail
   return same ? parts : [...parts, labelled("İsteğin tam metni", exact(detail))]
 }
-function wishTitle(name, { action, plan, questions }) {
+function wishTitle(chat, { action, plan, questions, by }) {
+  const name = by || chat
   if (questions?.length) return `${name} sana soruyor`
   if (plan) return `${name} bir plan hazırladı`
   const [, server, does] = action.match(/^mcp__(.+?)__(.+)$/) ?? []

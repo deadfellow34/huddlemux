@@ -195,6 +195,22 @@ impl Modes {
             change.at = Instant::now()
         }
     }
+    /// How freely its sub-agents of another assistant may work (`hands`): as the user has
+    /// picked, and never beyond what is in force here. While nobody can tell that, it is no
+    /// more than `before`.
+    pub(super) fn reach(&self, before: Mode) -> Mode {
+        let real = match self.real.as_deref() {
+            _ if self.plan => return Mode::Ask,
+            None => before,
+            // It plans, or has a mode that is unknown here.
+            Some(real) => mode(real).unwrap_or(Mode::Ask),
+        };
+        match self.wish {
+            Mode::Provider if self.real.is_none() => Mode::Ask,
+            Mode::Provider => real,
+            wish => wish.within(real),
+        }
+    }
     /// A change that Claude Code has not answered yet.
     pub(super) fn changing(&self) -> bool {
         self.change.is_some()
@@ -556,6 +572,40 @@ mod tests {
             ..full
         };
         assert!(flags(&codex, &none).is_empty());
+    }
+
+    #[test]
+    fn its_hired_sub_agents_get_what_is_picked_and_no_more_than_is_in_force() {
+        let reach = |mode, plan, real: Option<&str>, before| {
+            let mut modes = Modes::new(&chat(mode, plan), past(None, None));
+            modes.pick(mode, plan);
+            modes.real = real.map(str::to_owned);
+            modes.reach(before)
+        };
+        use Mode::*;
+        for (picked, real, given) in [
+            (Full, "bypassPermissions", Full),
+            // An administrator has ruled it out, or Claude Code has not agreed yet.
+            (Full, "default", Ask),
+            (Auto, "acceptEdits", Edits),
+            (Ask, "bypassPermissions", Ask),
+            // It has begun to plan by itself.
+            (Full, "plan", Ask),
+            (Edits, "dontAsk", Ask),
+            // The user's own settings: what Claude Code says about them.
+            (Provider, "default", Ask),
+            (Provider, "acceptEdits", Edits),
+            (Provider, "auto", Auto),
+            (Provider, "bypassPermissions", Full),
+            (Provider, "something new", Ask),
+        ] {
+            assert_eq!(reach(picked, false, Some(real), Full), given, "{real}");
+            assert_eq!(reach(picked, true, Some(real), Full), Ask);
+        }
+        // Nobody knows it for a moment: it stays as it was, but the user can narrow it.
+        assert_eq!(reach(Provider, false, None, Auto), Ask);
+        assert_eq!(reach(Full, false, None, Edits), Edits);
+        assert_eq!(reach(Ask, false, None, Full), Ask);
     }
 
     #[test]

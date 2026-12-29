@@ -10,6 +10,7 @@ use super::{
 use crate::{
     agents::{MAX_ASSIGNMENT, assignment_text, placeholder},
     chat::{self, Chat},
+    connection::Connection,
     index::Index,
     json::{self, Value},
     model::{Provider, safe_id},
@@ -58,6 +59,16 @@ pub struct Aide {
     whole: Option<Whole>,
 }
 
+/// The chat as the assistant sees it that keeps the log. Another one than that of the chat
+/// does it when Huddlemux runs the sub-agent (`hands`).
+pub fn kept_by(chat: &Chat, by: Option<Provider>) -> Chat {
+    let mut chat = chat.clone();
+    if by == Some(Provider::Codex) && chat.connection != Connection::Codex {
+        (chat.connection, chat.account) = (Connection::Codex, Default::default());
+        (chat.id, chat.source) = (None, None)
+    }
+    chat
+}
 /// The log of a sub-agent of this chat, by the name that the assistant gave it.
 pub fn find(index: &Index, chat: &Chat, id: &str) -> Option<PathBuf> {
     if !safe_id(id) {
@@ -122,7 +133,8 @@ fn owned(path: &Path, id: &str) -> bool {
     let line = line.unwrap_or_default();
     json::parse(&line).is_some_and(|v| {
         let p = &v["payload"];
-        p["id"].text() == id && p["source"]["subagent"].exists()
+        let hired = p["thread_source"].text() == "subagent";
+        p["id"].text() == id && (hired || p["source"]["subagent"].exists())
     })
 }
 

@@ -51,6 +51,11 @@ pub struct Chat {
     pub subagent_limit: Option<std::num::NonZeroU8>,
     /// The user wants no sub-agents at all, see `subagents`.
     pub no_agents: bool,
+    /// Who does the work that its assistant hands out.
+    pub hands: crate::hands::Choice,
+    /// It is itself such a sub-agent, and no chat that the user has begun. This is the folder
+    /// of the chat for which it works.
+    pub(crate) hired: Option<PathBuf>,
     pub background: bool,
     /// A window shows what the user could write next, if the assistant offers that by itself.
     pub suggests: bool,
@@ -130,6 +135,8 @@ impl Chat {
             requested_window: None,
             subagent_limit: None,
             no_agents: false,
+            hands: Default::default(),
+            hired: None,
             background: false,
             suggests: false,
             mode: Mode::Provider,
@@ -231,6 +238,8 @@ impl Chat {
             requested_window: None,
             subagent_limit: None,
             no_agents: false,
+            hands: Default::default(),
+            hired: None,
             background: false,
             suggests: false,
             mode: Mode::Provider,
@@ -721,7 +730,17 @@ pub(crate) fn injected(row: &json::Value<'_>) -> bool {
         row["message"]["model"].text() == "<synthetic>"
             && parts.any(|part| part["text"].text() == "No response requested.")
     };
-    row["isCompactSummary"].yes() || row["origin"]["kind"].text() == "task-notification" || filler()
+    // Claude Code keeps no origin of what Huddlemux itself says in the place of the user.
+    let news = || {
+        let content = content(row);
+        let first = content.items().first();
+        let text = first.map_or(content.text(), |part| part["text"].text());
+        text.starts_with(crate::hands::NEWS)
+    };
+    row["isCompactSummary"].yes()
+        || row["origin"]["kind"].text() == "task-notification"
+        || filler()
+        || news()
 }
 /// Claude Code writes this in the place of the user where a turn was stopped.
 pub(crate) fn stopped(text: &str) -> bool {
@@ -861,6 +880,8 @@ mod tests {
         let news = "<task-notification>\n<task-id>b1</task-id>\n</task-notification>";
         let origin = r#","origin":{"kind":"task-notification"}"#;
         assert!(row(news, origin).is_empty());
+        let own = format!("{} Tell the user", crate::hands::NEWS);
+        assert!(row(&own, "").is_empty());
         for text in [
             "[Request interrupted by user]",
             "[Request interrupted by user for tool use]",

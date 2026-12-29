@@ -242,6 +242,7 @@ fn features() -> Vec<String> {
         huddlemux_core::persona::CHROME.into(),
         huddlemux_core::remote::bridge::SUBAGENT_LIMIT.into(),
         huddlemux_core::subagents::FEATURE.into(),
+        huddlemux_core::hands::FEATURE.into(),
         huddlemux_core::takeover::FEATURE.into(),
         huddlemux_core::remote::bridge::roads::FEATURE.into(),
         huddlemux_core::remote::bridge::commands::FEATURE.into(),

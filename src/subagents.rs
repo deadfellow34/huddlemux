@@ -16,7 +16,8 @@ const CLAUDE: [&str; 3] = ["Agent", "Task", "Workflow"];
 
 /// Deny rules that take the tools away.
 pub(crate) fn claude_off(chat: &Chat) -> Vec<String> {
-    match chat.no_agents && chat.connection == Connection::Claude {
+    let off = chat.no_agents || crate::hands::instead(chat);
+    match off && chat.connection == Connection::Claude {
         true => CLAUDE.map(String::from).to_vec(),
         false => Vec::new(),
     }

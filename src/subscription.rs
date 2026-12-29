@@ -6,6 +6,7 @@ use crate::{
     chores::{self, Chores},
     failure::{Failure, Kind},
     foreign, fork,
+    hands::{self, Hands},
     json::{self, Value, quote},
     mode::Mode,
     model::{Provider, Tokens, clean, safe, safe_id},
@@ -18,7 +19,7 @@ use crate::{
     stream::{Event, Sink, Steering, Tool},
 };
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     process::Stdio,
     sync::mpsc::{self, Receiver},
     thread,
@@ -58,6 +59,7 @@ mod codex_waits;
 mod codex_work;
 mod edits;
 mod helpers;
+mod hired;
 mod in_force;
 mod questions;
 mod servers;
@@ -161,7 +163,9 @@ pub(crate) struct Pipe {
     leads: bool,
     #[cfg(windows)]
     _tree: Option<crate::process_tree::Tree>,
-    input: Option<Box<dyn Write + Send>>,
+    input: hired::Mouth,
+    /// The sub-agents that Huddlemux runs for this chat.
+    hands: Option<Hands>,
     pub(crate) lines: Receiver<Result<Vec<u8>, String>>,
     ahead: ahead::Ahead,
     serial: u32,
@@ -216,6 +220,7 @@ impl Pipe {
         let memory = (!check).then(|| persona::memory(&persona::of(chat), provider));
         let memory = memory.flatten();
         let chrome = persona::chrome(chat).filter(|_| !check);
+        let lends = !check && hands::wanted(chat);
         match provider {
             Provider::Acp(_) => return Err("ACP bağlantısı gerekli.".into()),
             Provider::Codex => {
@@ -247,6 +252,9 @@ impl Pipe {
                 let deny = denied(chat);
                 if let Some(settings) = claude::settings(chat, memory, &deny, check) {
                     cmd.args(["--settings", &settings]);
+                }
+                if lends {
+                    cmd.args(hands::flags());
                 }
                 // A check needs no browser, and starting with one takes longer.
                 match chrome {
@@ -316,8 +324,9 @@ impl Pipe {
                 chat.connection.provider()
             )
         })?;
-        let mut pipe = Self::from_child(child)?;
-        pipe.dir = chat.cwd.clone();
+        let mut pipe = Self::joined(child, lends.then_some(chat))?;
+        // A sub-agent can work in another folder, and the rules of the chat count there too.
+        pipe.dir = chat.hired.as_ref().unwrap_or(&chat.cwd).clone();
         pipe.chrome = chrome;
         pipe.told = (!check && !chat.background).then(|| chat.told.clone());
         #[cfg(unix)]
@@ -330,9 +339,13 @@ impl Pipe {
         Ok(pipe)
     }
     pub(crate) fn from_child(child: impl Into<Child>) -> Result<Self, String> {
-        let mut child = child.into();
-        let input = child.input();
+        Self::joined(child.into(), None)
+    }
+    /// `lead`: the chat for which Huddlemux runs sub-agents of another assistant.
+    fn joined(mut child: Child, lead: Option<&Chat>) -> Result<Self, String> {
+        let input = hired::Mouth::new(child.input());
         let output = child.output().ok_or("Arka plan çıkışı alınamadı.")?;
+        let (hands, ear) = hired::open(lead, &input)?;
         let (tx, lines) = mpsc::sync_channel(4);
         thread::spawn(move || {
             let mut reader = BufReader::new(output);
@@ -340,6 +353,7 @@ impl Pipe {
                 let mut line = Vec::new();
                 match reader.by_ref().take(LINE + 1).read_until(b'\n', &mut line) {
                     Ok(0) => break,
+                    Ok(_) if ear.as_ref().is_some_and(|ear| ear.takes(&line)) => (),
                     Ok(n) if n as u64 <= LINE => {
                         if tx.send(Ok(line)).is_err() {
                             break;
@@ -366,6 +380,7 @@ impl Pipe {
             account: None,
             child,
             input,
+            hands,
             lines,
             ahead: Default::default(),
             serial: 0,
@@ -375,10 +390,7 @@ impl Pipe {
         })
     }
     pub(crate) fn send(&mut self, line: &str) -> Result<(), String> {
-        let input = self.input.as_mut().ok_or("Abonelik süreci kapandı.")?;
-        writeln!(input, "{line}")
-            .and_then(|_| input.flush())
-            .map_err(|_| CLOSED.into())
+        self.input.say(line)
     }
     fn read(
         &mut self,
@@ -436,8 +448,9 @@ impl Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
-        drop(self.input.take());
+        drop(self.hands.take());
         for _ in 0..25 {
+            self.input.close();
             if self.child.try_wait().ok().flatten().is_some() {
                 return;
             }
@@ -619,11 +632,15 @@ fn codex_start(
         fields.push(format!(r#""developerInstructions":{}"#, quote(&words)));
     }
     let mut settings: Vec<_> = waits.iter().map(|wish| wish.switch.to_owned()).collect();
-    if codex_crew::takes(pipe.version) && !chat.background {
+    if codex_crew::takes(pipe.version) && !chat.background && chat.hired.is_none() {
         settings.extend(codex_crew::wish(pipe, &chat.cwd, reply)?)
     }
     if !settings.is_empty() {
         fields.push(format!(r#""config":{{{}}}"#, settings.join(",")))
+    }
+    if chat.hired.is_some() && chat.id.is_none() {
+        // So no list of chats shows it.
+        fields.push(r#""threadSource":"subagent""#.into())
     }
     let method = if let Some(id) = &chat.id {
         fields.push(format!(r#""threadId":{},"excludeTurns":true"#, quote(id)));
@@ -691,8 +708,9 @@ fn claude_start(
         ""
     };
     pipe.send(&format!(
-        r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}{next}}}}}"#,
-        words.unwrap_or_default()
+        r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}{next}{}}}}}"#,
+        words.unwrap_or_default(),
+        pipe.hands.as_ref().map_or("", |_| hands::HELLO)
     ))?;
     loop {
         let wait = if reply.is_none() { 6 } else { 90 };
@@ -837,6 +855,9 @@ fn end(way: Option<chores::End>, pipe: &mut Pipe) -> Result<(), String> {
 /// The same for what the user ends while a turn runs.
 fn end_asked(from: Running<'_>, pipe: &mut Pipe, out: &mut dyn Sink) -> Result<(), String> {
     while let Some(id) = out.take_end() {
+        if pipe.hands.as_ref().is_some_and(|hands| hands.end(&id)) {
+            continue;
+        }
         end(way(from, &out.state().progress.agents, &id), pipe)?
     }
     Ok(())
@@ -939,6 +960,7 @@ impl Backend {
         if self.provider == Provider::Claude && !self.background {
             self.rights.rule(mode)
         }
+        self.rule_hands()
     }
     /// Between two turns: tells Claude Code of such a mode, and hears its answer. A pipe that
     /// is broken is noticed by the next look.
@@ -991,6 +1013,9 @@ impl Backend {
                 if !self.claude_adapts(chat, out)? {
                     return Ok(Ready::Restart);
                 }
+                if let Some(hands) = &self.pipe.hands {
+                    hands.lead(chat)
+                }
                 self.claude_ready(chat.rights(), out)
             }
             Provider::Acp(_) => Ok(Ready::Yes),
@@ -1009,6 +1034,7 @@ impl Backend {
             || self.requested_window != chat.requested_window && !crew
             || self.deny != denied(chat)
             || self.pipe.chrome != persona::chrome(chat)
+            || self.pipe.hands.is_some() != hands::wanted(chat)
         {
             return false;
         }
@@ -1079,6 +1105,9 @@ impl Backend {
     }
     /// Ends a command that runs on by itself, or one of these sub-agents.
     pub(crate) fn end(&mut self, id: &str, crew: &Roster) -> Result<(), String> {
+        if self.pipe.hands.as_ref().is_some_and(|hands| hands.end(id)) {
+            return Ok(());
+        }
         let way = way((self.provider, &self.chores, &self.turns), crew, id);
         end(way, &mut self.pipe)
     }
@@ -1154,6 +1183,7 @@ impl Backend {
         if self.lonely() {
             self.unheard()
         }
+        changed |= self.look_at_hands(r);
         let begun = Instant::now();
         let mut wait = Duration::ZERO;
         while begun.elapsed() < DRAIN {
@@ -1171,6 +1201,9 @@ impl Backend {
                 Err(TryRecvError::Empty) => break,
                 _ => {
                     let ran = r.running();
+                    if let Some(hands) = self.pipe.hands.take() {
+                        hands.over(r)
+                    }
                     r.disconnected();
                     self.gone = true;
                     self.own = Own::None;
@@ -1659,6 +1692,7 @@ impl Backend {
                 pipe.servers_asked(Provider::Claude, "", sink)?;
                 let id = self.id.as_deref();
                 self.rights.poll(pipe, &mut self.lock, id, sink)?;
+                pipe.hear_hands(&self.rights, sink);
                 self.mail.poll(pipe, id.unwrap_or_default(), sink)
             });
             if self.mail.over() {

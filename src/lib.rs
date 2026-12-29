@@ -29,6 +29,7 @@ pub mod fork;
 pub mod git;
 pub mod github;
 pub mod handoff;
+pub mod hands;
 pub mod http;
 pub mod hud;
 pub mod index;

@@ -1,6 +1,7 @@
 //! Desktop overrides for foreground chats. Missing entries keep the CLI defaults.
 use huddlemux_core::{
     connection::{Connection, Profile},
+    hands::Choice,
     json::Value,
 };
 use std::{collections::BTreeMap, num::NonZeroU8};
@@ -16,6 +17,8 @@ pub struct AgentLimits {
     most: BTreeMap<(Connection, bool), NonZeroU8>,
     /// No sub-agents at all: here, and over SSH.
     off: [bool; 2],
+    /// Who does the sub-agents of Claude Code, here and over SSH.
+    pub hands: Choice,
 }
 
 impl AgentLimits {
@@ -50,6 +53,7 @@ impl AgentLimits {
             limits.set(conn, true, v["ssh"][key].number());
         }
         limits.off = [v["off"]["local"].yes(), v["off"]["ssh"].yes()];
+        limits.hands = Choice::decode(&v["hands"]);
         limits
     }
 
@@ -60,6 +64,9 @@ impl AgentLimits {
         }
         for ssh in [false, true].into_iter().filter(|ssh| self.off(*ssh)) {
             out["off"][if ssh { "ssh" } else { "local" }] = serde_json::json!(true);
+        }
+        if self.hands != Choice::default() {
+            out["hands"] = serde_json::from_str(&self.hands.encode()).unwrap_or_default()
         }
         out
     }

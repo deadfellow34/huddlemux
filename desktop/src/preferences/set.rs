@@ -65,6 +65,8 @@ pub enum Set {
     ContextSize(Connection, huddlemux_core::context_size::Size),
     /// No sub-agents at all: whether that is over SSH, and whether it is so.
     AgentsOff(bool, bool),
+    /// Who does the sub-agents of Claude Code.
+    Hands(huddlemux_core::hands::Choice),
     /// Whether the summaries of this provider show.
     Thoughts(Provider, bool),
     LowQuota(bool),
@@ -185,6 +187,7 @@ fn values(tab: SettingsTab, p: &Prefs) -> Vec<Set> {
     .collect();
     if tab == SettingsTab::Chat {
         all.extend([false, true].map(|ssh| Set::AgentsOff(ssh, p.agent_limits.off(ssh))));
+        all.push(Set::Hands(p.agent_limits.hands.clone()));
         for conn in crate::platform::limits::SUPPORTED {
             for ssh in [false, true] {
                 all.push(Set::AgentLimit(conn, ssh, p.agent_limits.get(conn, ssh)));
@@ -281,6 +284,7 @@ impl Prefs {
             Set::AgentLimit(conn, ssh, limit) => self.agent_limits.set(conn, ssh, limit),
             Set::ContextSize(conn, size) => self.context_sizes.set(conn, size),
             Set::AgentsOff(ssh, off) => self.agent_limits.set_off(ssh, off),
+            Set::Hands(choice) => self.agent_limits.hands = choice,
             Set::Thoughts(provider, on) => self.set_provider(provider, on),
             Set::LowQuota(on) => {
                 self.warn_low = on;

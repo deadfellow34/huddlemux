@@ -1,7 +1,7 @@
 use crate::{
     catalog::Catalog,
     chat::{Chat, excerpt, validate},
-    doctor,
+    doctor, hands,
     hud::Hud,
     hud_view::HudView,
     index::{Filter, Index},
@@ -71,6 +71,7 @@ const HELP: &str = r#"
   /ask codex|claude @output:N:ilk-son SORU   Görevden alıntı
   /agent codex|claude [--api] GÖREV    Bağımsız ajan başlat
   /subagents              Alt ajanları izle · Ctrl+B   İşlem ayrıntısı · Ctrl+T
+  /subagents codex        Claude yönetsin, alt ajanlar Codex olsun · claude | ikisi [model] [seviye]
   /shells [N | stop N]    Asistanın arkada çalıştırdığı komutlar · Panelde Ctrl+X durdurur
   /agents                 Canlı görevler · Enter büyüt · x durdur
   /run [--writes DOSYA] PROGRAM [ARG...]   Onayla ve arka planda çalıştır
@@ -331,6 +332,29 @@ fn turn_chrome(chat: &Chat) -> String {
         Err(why) => why,
     }
 }
+/// `/subagents codex`: who does the work that the assistant of this chat hands out. New chats
+/// begin with the same.
+fn hand_out(line: &str, chat: &mut Chat) -> Result<String, &'static str> {
+    if chat.connection != huddlemux_core::connection::Connection::Claude {
+        return Err(hands::WHERE);
+    }
+    let words = line.trim().strip_prefix("/subagents").unwrap_or_default();
+    chat.hands = hands::Choice::read(words)?;
+    crate::usual::keep_hands(&chat.hands);
+    Ok(format!(
+        "Alt ajanlar: {} · Sıradaki mesajla geçerli olur",
+        chat.hands.label()
+    ))
+}
+fn hands_row(chat: &Chat) -> String {
+    match chat.connection {
+        huddlemux_core::connection::Connection::Claude => format!(
+            "  Alt ajanları yapan: {} · /subagents codex | claude | ikisi [model] [seviye]",
+            chat.hands.label()
+        ),
+        _ => format!("  {}", hands::WHERE),
+    }
+}
 fn tell_waiting(queue: &huddlemux_core::queue::Queue, changed: bool, hud: &mut Hud) {
     let waiting = queue.rows().len();
     if queue.paused && waiting > 0 && hud.notice.is_empty() {
@@ -436,7 +460,8 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
             }
         }
         if std::mem::take(&mut new) {
-            size.opened(&chat)
+            size.opened(&chat);
+            chat.hands = crate::usual::hands()
         }
         size.follow(&mut chat, &cat, &mut hud);
         // An answer to the assistant goes before anything that waits.
@@ -624,6 +649,16 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                 }
                 continue;
             }
+            if verb == "/subagents" && line.trim() != verb {
+                hud.notice = match hand_out(line, &mut chat) {
+                    Ok(notice) => notice,
+                    Err(why) => why.into(),
+                };
+                if !rich {
+                    crate::output(&hud.notice)?
+                }
+                continue;
+            }
             if matches!(verb, "/agents" | "/subagents") {
                 let agents = &hud.progress.agents.rows;
                 let w = if rich { paint::cols() } else { 78 };
@@ -638,6 +673,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
                     crate::output("  Asistan bu turda alt ajan bildirmedi.")?
                 }
                 if verb == "/subagents" {
+                    crate::output(&hands_row(&chat))?;
                     continue;
                 }
                 if !agents.is_empty() {

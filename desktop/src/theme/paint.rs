@@ -146,6 +146,11 @@ impl Ink {
             one(self.mint)
         )
     }
+    /// The nearest colour that can be read on every surface of this theme.
+    pub(super) fn seen_on_all(&self, c: Color) -> Color {
+        let on = [self.bg, self.panel, self.layer, self.sunken, self.active];
+        reach(c, &on, 4.6, self.dark)
+    }
     /// The same theme with the colours of the user.
     pub fn painted(self, paint: Paint) -> Self {
         if paint.plain() {

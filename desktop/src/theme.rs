@@ -43,6 +43,8 @@ pub struct Ink {
     own: Color,
     dark: bool,
 }
+/// The orange of the mark, as it glows in the setup.
+const GLOW: u32 = 0xff8a35;
 /// How much of the accent goes into the ground of a selection.
 const CHOSEN: f32 = 0.22;
 pub const THEMES: [&str; 7] = [
@@ -141,6 +143,19 @@ impl Ink {
         Self {
             mint: own,
             send: own,
+            ..self
+        }
+    }
+    /// The same theme for the welcome page, which comes right after the setup and has its
+    /// orange. Only a dark theme without an accent takes it: one that the user chose stays.
+    pub fn greeting(self) -> Self {
+        if !self.dark || self.mint != self.fg {
+            return self;
+        }
+        let warm = self.seen_on_all(rgb(GLOW));
+        Self {
+            mint: warm,
+            send: warm,
             ..self
         }
     }
@@ -311,7 +326,8 @@ impl crate::platform::Prefs {
         base.painted(self.paint(dark))
     }
 }
-/// The themes with colours of the user that were in use, the newest first. Styles look for
+/// The themes that are not ready ones and were in use, the newest first: with colours of the
+/// user, and the one of the welcome page. Styles look for
 /// them by what iced hands them.
 static OWN: RwLock<Vec<(Ink, Theme)>> = RwLock::new(Vec::new());
 fn same(c: &Ink, palette: Palette) -> bool {
@@ -351,23 +367,35 @@ impl App {
             let place = id * ACCENTS.len() + accent;
             return Some(MADE.get(place)?.get_or_init(make).clone());
         }
-        let c = self.ink();
-        let own = |all: &[(Ink, Theme)]| {
-            let found = all.iter().find(|(ink, _)| {
-                (ink.bg, ink.mint, ink.fg, ink.panel) == (c.bg, c.mint, c.fg, c.panel)
-            });
-            found.map(|(_, theme)| theme.clone())
-        };
-        if let Some(theme) = OWN.read().ok().and_then(|all| own(&all)) {
-            return Some(theme);
-        }
-        let theme = made("Özel", c);
-        if let Ok(mut all) = OWN.write() {
-            all.insert(0, (c, theme.clone()));
-            all.truncate(24)
-        }
-        Some(theme)
+        Some(kept(self.ink()))
     }
+    /// The colours of the welcome page, and the theme that has them.
+    pub(crate) fn greeting(&self) -> (Ink, Option<Theme>) {
+        let (usual, c) = (self.ink(), self.ink().greeting());
+        let theme = match c.mint == usual.mint {
+            true => self.theme(),
+            false => Some(kept(c)),
+        };
+        (c, theme)
+    }
+}
+/// The theme with these colours, which are not those of a ready one.
+fn kept(c: Ink) -> Theme {
+    let own = |all: &[(Ink, Theme)]| {
+        let found = all.iter().find(|(ink, _)| {
+            (ink.bg, ink.mint, ink.fg, ink.panel, ink.own) == (c.bg, c.mint, c.fg, c.panel, c.own)
+        });
+        found.map(|(_, theme)| theme.clone())
+    };
+    if let Some(theme) = OWN.read().ok().and_then(|all| own(&all)) {
+        return theme;
+    }
+    let theme = made("Özel", c);
+    if let Ok(mut all) = OWN.write() {
+        all.insert(0, (c, theme.clone()));
+        all.truncate(24)
+    }
+    theme
 }
 /// The colours behind a theme of iced. Its ground, text and accent tell which one it is.
 pub fn colors(theme: &Theme) -> Ink {
@@ -483,13 +511,15 @@ pub(crate) mod tests {
     /// Every theme, by day and by night, with every accent.
     pub(crate) fn themes() -> impl Iterator<Item = (String, Ink)> {
         let all = |id: u8| (0..ACCENTS.len() as u8).map(move |n| (id, n));
-        (0..THEMES.len() as u8).flat_map(all).flat_map(|(id, n)| {
+        let ready = (0..THEMES.len() as u8).flat_map(all).flat_map(|(id, n)| {
             [false, true].map(|dark| {
                 let (theme, accent) = (THEMES[id as usize], ACCENTS[n as usize].0);
                 let name = format!("{theme} {dark} {accent}");
                 (name, Ink::palette(id, dark).accent(n))
             })
-        })
+        });
+        let greeting = ("welcome page".to_owned(), Ink::new(true).greeting());
+        ready.chain([greeting])
     }
 
     #[test]
@@ -506,6 +536,58 @@ pub(crate) mod tests {
                 );
                 // What stands on a full button.
                 assert!(contrast(c.send, c.bg) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn the_welcome_page_is_orange_only_where_the_dark_theme_has_no_accent() {
+        let mut a = App::new().0;
+        a.prefs = Default::default();
+        let mut orange = 0;
+        for id in 0..THEMES.len() as u8 {
+            for (n, dark) in (0..ACCENTS.len() as u8).flat_map(|n| [(n, false), (n, true)]) {
+                a.prefs.put(crate::preferences::Set::Theme(id));
+                (a.prefs.accent, a.system_dark) = (n, dark);
+                let usual = a.ink();
+                let (c, theme) = a.greeting();
+                let changes = usual.dark && usual.mint == usual.fg;
+                assert_eq!(c.mint == rgb(GLOW), changes, "{id} {n} {dark}");
+                assert_eq!((c.send == usual.send, c.bg), (!changes, usual.bg));
+                // Controls ask the theme for their colours.
+                let found = colors(&theme.unwrap());
+                assert_eq!((c.mint, c.send), (found.mint, found.send), "{id} {n}");
+                orange += u8::from(changes);
+            }
+        }
+        assert!(orange > 0);
+    }
+    /// The accent of the user can be the same orange. What lies behind selected words
+    /// differs then, so the two are not one theme.
+    #[test]
+    fn the_orange_of_the_user_is_not_the_one_of_the_welcome_page() {
+        let greeting = Ink::new(true).greeting();
+        let twin = Ink {
+            own: greeting.mint,
+            ..greeting
+        };
+        let ground = |c: Ink| kept(c).extended_palette().primary.weak.color;
+        assert_eq!(ground(greeting), greeting.chosen());
+        assert_eq!(ground(twin), twin.chosen());
+        assert_ne!(greeting.chosen(), twin.chosen());
+    }
+    /// The user gave the dark theme a ground and no accent.
+    #[test]
+    fn the_orange_can_be_read_on_a_ground_of_the_user() {
+        for ground in [0x000000, 0x2e3440, 0x3a3030, 0x0f3a5f] {
+            let paint = Paint {
+                ground: Some(ground),
+                ..Paint::default()
+            };
+            let c = Ink::new(true).painted(paint).greeting();
+            assert!(c.mint != c.fg && contrast(c.send, c.bg) >= 4.5);
+            for on in [c.bg, c.panel, c.layer, c.sunken, c.active] {
+                assert!(contrast(c.mint, on) >= 4.5, "{ground:06x}");
             }
         }
     }

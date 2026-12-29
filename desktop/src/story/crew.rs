@@ -59,9 +59,15 @@ pub(super) fn settings(agent: &Agent) -> Option<String> {
         "" => String::new(),
         level => say(&crate::composer::effort_name(level)).into_owned(),
     };
+    // The chat is with one assistant and this one with another.
+    let by = agent.by.map(|by| by.to_string());
+    let with = |words: Option<String>| {
+        let all: Vec<_> = by.clone().into_iter().chain(words).collect();
+        (!all.is_empty()).then(|| all.join(" · "))
+    };
     // What nobody has told is left out.
     let (model, effort) = match (model.is_empty(), effort.is_empty()) {
-        (true, true) => return None,
+        (true, true) => return with(None),
         (true, false) => (say("Çaba").into_owned(), effort),
         (false, _) => (model, effort),
     };
@@ -73,17 +79,19 @@ pub(super) fn settings(agent: &Agent) -> Option<String> {
             String::new()
         }
     };
-    Some(match (agent.model_requested, agent.effort_requested) {
-        _ if effort.is_empty() => format!("{model}{}", wished(agent.model_requested)),
-        (true, true) => format!("{} {model} · {effort}", say("İstenen")),
-        (of_model, of_effort) => {
-            format!(
-                "{model}{} · {effort}{}",
-                wished(of_model),
-                wished(of_effort)
-            )
-        }
-    })
+    with(Some(
+        match (agent.model_requested, agent.effort_requested) {
+            _ if effort.is_empty() => format!("{model}{}", wished(agent.model_requested)),
+            (true, true) => format!("{} {model} · {effort}", say("İstenen")),
+            (of_model, of_effort) => {
+                format!(
+                    "{model}{} · {effort}{}",
+                    wished(of_model),
+                    wished(of_effort)
+                )
+            }
+        },
+    ))
 }
 
 pub(crate) fn settings_line(agent: &Agent, c: Ink) -> Option<El<'static>> {
@@ -179,6 +187,7 @@ impl App {
                 list = list.push(short::fold_line(a.id, count, open, c))
             }
             let chosen = !sheet && a.selected == Some(agent.number);
+            let own = agent.by.map_or(own, |by| c.provider(by));
             let tone = tone(agent.status, own, c);
             let seconds = agent.millis() / 1000;
             let icon = container(glyph(icon(agent.status), tone, 14.)).center_x(LANE);
@@ -250,7 +259,9 @@ pub(super) fn tone(status: Status, own: Color, c: Ink) -> Color {
 }
 /// What is known of one: its role, its model, and how much it did.
 pub(super) fn facts(agent: &Agent) -> Vec<String> {
-    let mut facts = vec![agent.role.clone()];
+    // Beside its model stands who it is.
+    let role = agent.by.is_none().then(|| agent.role.clone());
+    let mut facts = Vec::from_iter(role);
     if let Some(parent) = agent.parent {
         facts.push(format!("üst ajan {parent}"))
     }

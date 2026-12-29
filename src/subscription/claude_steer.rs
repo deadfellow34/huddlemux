@@ -103,6 +103,12 @@ impl Mail {
         };
         line(session, text, content, &more.unwrap_or_default())
     }
+    /// A line that the user has not written. What Claude Code says to it is a turn of its own.
+    pub(super) fn aside(session: &str, text: &str) -> String {
+        let id = fresh().map(|id| format!(r#","uuid":"{id}""#));
+        let more = id.unwrap_or_default() + r#","origin":{"kind":"task-notification"}"#;
+        line(session, text, &quote(text), &more)
+    }
     /// The next result ends the turn, whoever began it.
     pub(super) fn listen(&mut self) {
         *self = Self {

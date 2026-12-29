@@ -99,6 +99,22 @@ mod tests {
         assert_eq!(folded(&rows(&round), None), [false, false]);
     }
     #[test]
+    fn one_of_another_assistant_says_whose_it_is() {
+        let mut agent = rows(&[(Status::Running, None)]).remove(0);
+        assert_eq!(super::super::settings(&agent), None);
+        agent.by = Some(huddlemux_core::model::Provider::Codex);
+        let settings = |agent: &Agent| super::super::settings(agent).unwrap();
+        assert_eq!(settings(&agent), "Codex");
+        agent.model = "gpt-6-luna".into();
+        agent.effort = "high".into();
+        let line = settings(&agent);
+        assert!(line.starts_with("Codex · "), "{line}");
+        assert_eq!(line.matches(" · ").count(), 2, "{line}");
+        // Its role would only say the same again.
+        agent.role = "Codex".into();
+        assert!(!super::super::facts(&agent).contains(&agent.role));
+    }
+    #[test]
     fn what_one_does_has_a_line_only_beside_few_others() {
         let few = rows(&[(Status::Running, None); 4]);
         assert_eq!(doing(&few[0], &few), Some(("cargo test", true)));

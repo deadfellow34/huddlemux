@@ -1105,6 +1105,7 @@ impl Project {
         slot.chat.subagent_limit = limit;
         slot.sized(size, &self.catalog, window);
         slot.chat.no_agents = v[crate::subagents::FEATURE].yes();
+        slot.chat.hands = crate::hands::Choice::decode(&v[crate::hands::FEATURE]);
         slot.chat.suggests = v["suggests"].yes();
         // How the user of the window wants to be answered. Without a word of theirs
         // counts what this computer keeps.
@@ -1201,6 +1202,7 @@ pub fn features() -> Vec<&'static str> {
         SUBAGENT_LIMIT,
         NEXT,
         crate::subagents::FEATURE,
+        crate::hands::FEATURE,
         "delivery-v1",
         "queue-claims-v1",
         QUEUE_STEER,

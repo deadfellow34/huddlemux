@@ -783,6 +783,10 @@ impl Sink for Output {
     fn take_mode(&mut self) -> Option<Mode> {
         self.progress.lock().ok()?.picked.take()
     }
+    fn picks(&self) -> Option<crate::stream::Picks> {
+        let progress = self.progress.clone();
+        Some(Box::new(move || progress.lock().ok()?.picked))
+    }
     fn take_end(&mut self) -> Option<String> {
         self.progress.lock().ok()?.ends.pop_front()
     }
@@ -1628,6 +1632,8 @@ mod tests {
             // What the assistant says by itself later keeps to it as well.
             let kept = if picks { Mode::Ask } else { Mode::Provider };
             assert_eq!(slot.rights(), (kept, false));
+            let look = out.picks().unwrap();
+            assert_eq!((look(), look()), (picks.then_some(Mode::Ask), look()));
             assert_eq!(out.take_mode(), picks.then_some(Mode::Ask));
             assert_eq!(out.take_mode(), None);
             assert!(!slot.poll(0, None).unwrap().contains(r#""mode":""#));

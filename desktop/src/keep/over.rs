@@ -127,6 +127,7 @@ impl Entry {
             model: chat.model.clone(),
             effort: chat.effort.clone(),
             agent_limit: None,
+            hands: None,
             context_size: None,
             title: row.title.clone(),
             named: false,

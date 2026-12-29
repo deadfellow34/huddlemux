@@ -517,7 +517,9 @@ impl App {
         let search = matches!(self.menu, Some(Menu::Model | Menu::Providers));
         let custom = self.menu == Some(Menu::CustomLimit);
         let title = match self.menu {
-            Some(Menu::AgentLimit | Menu::CustomLimit) => "Eş zamanlı alt ajan sınırı",
+            // Two questions, and each row that begins one says it.
+            Some(Menu::AgentLimit) if self.can_lend() => "",
+            Some(Menu::AgentLimit | Menu::CustomLimit) => super::limits::MOST,
             Some(Menu::Effort) => "Çaba düzeyi",
             Some(Menu::Mode) => t.mode_name(),
             Some(Menu::Detail) => DEPTH,

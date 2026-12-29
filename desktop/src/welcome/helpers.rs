@@ -11,6 +11,7 @@ use crate::{
     theme::Ink,
     view::{El, short_name, small},
 };
+use huddlemux_core::hands::By;
 use iced::{
     Alignment::Center,
     Length::Fill,
@@ -135,11 +136,21 @@ pub(super) fn view_agents(a: &App, c: Ink) -> El<'_> {
         Some(setting(title, hint, segmented(all, c), c))
     };
     let note = "Belleğin az veya kotan darsa 3 ya da 5 iyi gelir. Claude Code, Codex ve Antigravity’de geçerlidir, Antigravity sayıyı aşabilir.";
-    column![rows([one(false), one(true)], c), small(note, c.muted)]
-        .spacing(12)
-        .into()
+    column![
+        rows([Some(a.hands_row(c)), one(false), one(true)], c),
+        small(note, c.muted)
+    ]
+    .spacing(12)
+    .into()
 }
 pub(super) fn said_agents(a: &App) -> String {
+    let by = a.prefs.agent_limits.hands.by;
+    match by {
+        By::Own => said_limits(a),
+        by => format!("{} · {}", crate::lang::say(by.label()), said_limits(a)),
+    }
+}
+fn said_limits(a: &App) -> String {
     let one = |ssh: bool| match (a.prefs.agent_limits.off(ssh), limit(a, ssh)) {
         (true, _) => "kapalı".to_owned(),
         (_, None) => "asistana göre".into(),

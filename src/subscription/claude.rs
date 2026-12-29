@@ -1,5 +1,5 @@
 //! Claude Code launch arguments that follow the picked effort.
-use crate::{catalog::parts, chat::Chat, json::quote};
+use crate::{catalog::parts, chat::Chat, hands, json::quote};
 
 /// Process-local `--settings` for a Claude Code turn: the display preference,
 /// plus ultracode when it was picked, and whether it may use its own memory if the user
@@ -20,12 +20,20 @@ pub(super) fn settings(
     if let Some(on) = memory {
         all.push_str(&format!(r#","autoMemoryEnabled":{on}"#))
     }
-    if !deny.is_empty() {
-        let deny: Vec<_> = deny.iter().map(|rule| quote(rule)).collect();
-        all.push_str(&format!(
-            r#","permissions":{{"deny":[{}]}}"#,
-            deny.join(",")
-        ))
+    // A sub-agent asks by itself about what it does, so starting one needs no question.
+    let allow = hands::wanted(chat).then(hands::tool_names);
+    let rules = [
+        ("allow", allow.unwrap_or_default()),
+        ("deny", deny.to_vec()),
+    ];
+    let rules = rules.iter().filter(|(_, rules)| !rules.is_empty());
+    let rules = rules.map(|(kind, rules)| {
+        let rules: Vec<_> = rules.iter().map(|rule| quote(rule)).collect();
+        format!(r#""{kind}":[{}]"#, rules.join(","))
+    });
+    let rules: Vec<_> = rules.collect();
+    if !rules.is_empty() {
+        all.push_str(&format!(r#","permissions":{{{}}}"#, rules.join(",")))
     }
     Some(all + "}")
 }
@@ -86,6 +94,20 @@ mod tests {
             None
         );
         assert_eq!(effort(&background), Some("low"));
+    }
+    #[test]
+    fn the_tools_for_other_sub_agents_need_no_permission() {
+        let mut chat = chat(None);
+        chat.hands.by = hands::By::Codex;
+        let text = settings(&chat, None, &["Agent".into()], false).unwrap();
+        let v = json::parse(text.as_bytes()).unwrap();
+        let rules = &v["permissions"];
+        assert_eq!(rules["allow"].items().len(), 4);
+        assert_eq!(
+            rules["allow"].items()[0].text(),
+            "mcp__huddlemux__start_agent"
+        );
+        assert_eq!(rules["deny"].items()[0].text(), "Agent");
     }
     #[test]
     fn blocked_commands_go_along_as_rules_of_claude_code() {

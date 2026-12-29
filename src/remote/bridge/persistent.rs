@@ -79,7 +79,7 @@ fn wire(chat: &Chat) -> String {
         format!(r#"{{"id":{},"at":{}}}"#, quote(&f.id), opt(&f.at))
     });
     format!(
-        r#"{{"session":{},"account":"{}","model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"no_agents":{},"suggests":{},{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork},"stats":{},"context":{}}}"#,
+        r#"{{"session":{},"account":"{}","model":{},"effort":{},"remote":{},"native":{},"subagent_limit":{},"no_agents":{},"hands":{},"suggests":{},{},"source":{},"acp_model":{},"acp_effort":{},"acp_mode":{},"fork":{fork},"stats":{},"context":{}}}"#,
         opt(&chat.id),
         chat.account,
         opt(&chat.model),
@@ -89,6 +89,7 @@ fn wire(chat: &Chat) -> String {
         chat.subagent_limit
             .map_or_else(|| "null".into(), |n| n.to_string()),
         chat.no_agents,
+        chat.hands.encode(),
         chat.suggests,
         super::size::wire(chat),
         quote(
@@ -115,6 +116,7 @@ fn restore(chat: &mut Chat, v: &Value<'_>) -> Result<(), String> {
     chat.subagent_limit = super::subagent_limit(v)?;
     chat.requested_window = super::size::restore(v, chat.connection)?;
     chat.no_agents = v["no_agents"].yes();
+    chat.hands = crate::hands::Choice::decode(&v["hands"]);
     chat.suggests = v["suggests"].yes();
     chat.source = optional(&v["source"]).map(PathBuf::from);
     chat.acp_choice.model = optional(&v["acp_model"]);
@@ -178,6 +180,12 @@ fn subagent_limit_survives_the_persistent_handoff() {
         restore(&mut chat, &json::parse(data.as_bytes()).unwrap()).unwrap();
         assert_eq!(chat.subagent_limit, limit);
     }
+    let choice = crate::hands::Choice::read("codex gpt-6 high").unwrap();
+    chat.hands = choice.clone();
+    let data = wire(&chat);
+    chat.hands = Default::default();
+    restore(&mut chat, &json::parse(data.as_bytes()).unwrap()).unwrap();
+    assert_eq!(chat.hands, choice);
     // Switched off stays switched off, and an older owner says nothing about it.
     chat.no_agents = true;
     let data = wire(&chat);

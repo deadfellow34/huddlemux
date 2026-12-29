@@ -262,10 +262,14 @@ fn a_mode_picked_during_a_turn_is_handed_over_once_and_only_the_latest() {
     assert_eq!(gui.take_mode(), None);
     handle.pick(TURN, Mode::Auto);
     handle.pick(TURN, Mode::Ask);
+    // Whoever only looks takes nothing away.
+    let look = gui.picks().unwrap();
+    assert_eq!((look(), look()), (Some(Mode::Ask), Some(Mode::Ask)));
     assert_eq!(gui.take_mode(), Some(Mode::Ask));
+    assert_eq!(look(), None);
     assert_eq!(gui.take_mode(), None);
     // Nobody took it before that turn ended. The next message has its own mode.
     handle.pick(TURN - 1, Mode::Full);
-    assert_eq!(gui.take_mode(), None);
+    assert_eq!((look(), gui.take_mode()), (None, None));
     assert!(room.picked.lock().unwrap().is_none());
 }

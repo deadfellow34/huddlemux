@@ -1219,6 +1219,11 @@ impl App {
         if matches!(cmd, Command::Send(_)) && self.agents_off() {
             req[huddlemux_core::subagents::FEATURE] = json!(true)
         }
+        let hands = self.hands();
+        if matches!(cmd, Command::Send(_)) && hands != Default::default() {
+            req[huddlemux_core::hands::FEATURE] =
+                serde_json::from_str(&hands.encode()).unwrap_or_default()
+        }
         if self.files_first(&cmd) {
             return self.bring_files(cmd, retry);
         }

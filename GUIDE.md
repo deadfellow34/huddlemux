@@ -197,7 +197,7 @@ CLI’da `/ara METİN` ile filtrele ve satır numarasını gir. `/önceki` eski 
 
 ## Windows x64 kurulumu
 
-İndirdiğin sürümün **`Huddlemux-Setup-<sürüm>-x64.exe`** dosyasına çift tıkla. Hedef dizini ve bileşenleri kontrol et. Masaüstü + CLI, yalnızca masaüstü veya yalnızca CLI seçip **Kur / Güncelle**’ye bas. Yönetici izni ve PowerShell gerekmez. Bu paket Authenticode imzası taşımaz. Yalnızca kaynağını doğruladığın dosyayı kullan. SHA-256 özeti aynı dosyayı kontrol etmeye yarar.
+İndirdiğin sürümün **`Huddlemux-Setup-<sürüm>-x64.exe`** dosyasına çift tıkla. **Kur**’a ya da **Güncelle**’ye bas. Yalnız masaüstünü veya yalnız terminal komutlarını kurmak, onarmak, kaldırmak ve hedef klasörü görmek için **Seçenekler**’i aç. Yönetici izni ve PowerShell gerekmez. Bu paket Authenticode imzası taşımaz. Yalnızca kaynağını doğruladığın dosyayı kullan. SHA-256 özeti aynı dosyayı kontrol etmeye yarar.
 
 - Başlat menüsünde **Huddlemux Desktop**’ı aç. Uygulama `%LOCALAPPDATA%\Programs\Huddlemux Desktop` altındadır. CLI `%LOCALAPPDATA%\Programs\Huddlemux CLI\bin` dizinine kurulur ve kullanıcı PATH’ine eklenir. Yeni bir terminalde `huddlemux --version` çalıştır.
 - Güncellemeden önce açık çalışmalarını kaydet. Kurucu, Huddlemux pencerelerini otomatik kapatmayı dener. Çalışan işleri zorla sonlandırmaz. Hata olursa işlem adını, kodu ve günlük konumunu incele. **Günlüğü kopyala**, **Klasörü aç** ve **Yeniden dene** seçenekleri bulunur. Günlük `%LOCALAPPDATA%\Huddlemux\Logs\setup.log` altına, yazılamazsa geçici dizindeki `Huddlemux\Logs` altına yazılır.
@@ -584,6 +584,25 @@ Mesaj yazarken `Ctrl+O` ile son kayıtlı mesajı aç. `←` daha eski, `→` da
 
 Okuyucu dosyayı sondan başlayarak yaklaşık 1 MiB’lık bölümlerle tarar. Üstteki sayaç o bölümdeki mesajları gösterir. Uzun araç kayıtlarının arasından geçmek için gerektiğinde yeniden `←` tuşuna bas. 96 KiB’ı aşan mesajlar parçalara bölünür. Parça sınırını aşan ifadeler aramada bulunamayabilir. 16 MiB’ı aşan JSONL kayıtları atlanır.
 
+### Claude yönetsin, Codex yapsın
+
+Claude Code sohbetinde alt ajan işlerini Codex’e yaptırabilirsin. Claude planı kurar, işi böler, Codex’in getirdiği sonucu okur ve sana tek yanıt verir. Codex’in bu bilgisayarda kurulu ve oturumunun açık olması gerekir. SSH sohbetinde uzak bilgisayardaki Codex çalışır.
+
+| Seçim | Ne olur |
+| --- | --- |
+| **Claude** | Claude Code kendi alt ajanlarını kullanır. Baştan bu seçilidir. |
+| **Codex** | Bütün alt ajanlar Codex olur, Claude Code’un kendi alt ajanları ve iş akışları kapanır. |
+| **İkisi de** | Claude her iş için kendi alt ajanını ya da Codex’i seçer. |
+
+- **Pencerede:** mesaj kutusunun altındaki **Alt ajanlar** menüsünden bu sohbet için seç. Bütün sohbetler için **Ayarlar → Sohbet → Alt ajanlar** bölümüne git, orada Codex’in modelini ve çabasını da seçersin. Seçim sonraki mesajda uygulanır.
+- **Terminalde:** `/subagents codex` yaz. Model ve çaba eklenebilir: `/subagents codex gpt-6-luna high`. `/subagents ikisi` ikisini de açar, `/subagents claude` geri döner. Seçimin yeni sohbetlerde de geçerlidir.
+
+Codex alt ajanları öbürleriyle aynı listede durur. Her satırda modeli ve çabası yazar, tıklayınca görevi, adımları ve yanıtı açılır, **Durdur** ile tek tek kapatılır. İzin isterse kart **Codex · görevin adı** diye başlar. Eş zamanlı alt ajan sınırı onlar için de geçerlidir.
+
+Bir alt ajan hiçbir zaman sohbetin kendisinden fazla yetki almaz. **Kendi ayarların** seçiliyse Claude Code o an neye izinliyse Codex de ona izinlidir. Plan modunda ve **Önce sor** seçiliyken yalnızca okur, gerisini sana sorar. Sohbetin yetkisini daraltırsan çalışan alt ajanın turu hemen kesilir ve iş yeni sınırlarla sürer. Yalnızca sohbetin klasöründe, onun alt klasörlerinde ve aynı deponun sonradan açılan çalışma kopyalarında (worktree) çalışır. Projende onayladığın yasak kurallar onlar için de geçerlidir.
+
+Codex alt ajanları kendi Codex kotandan harcar. Claude cevabını erken bitirirse biten işlerin haberini Huddlemux ona iletir, Claude kendiliğinden devam eder. Sohbet kapanınca çalışanlar da durur. Kapatıp açtığın sohbette eski Codex alt ajanları listede görünmez, yaptıkları işlem adımlarında kalır. Şimdilik yöneten yalnızca Claude Code olabilir, telefondan başlatılan sohbetler Claude’un kendi alt ajanlarını kullanır.
+
 ### Asistanın alt ajanlarını izleme
 
 Mesaj kutusundaki **Alt ajanlar** menüsünden bu sohbet için 1, 3, 5, 10 veya 20 ajan seçebilir, **Özel sayı** ile 1–255 arasında bir sınır girebilirsin. **Varsayılan** seçeneği genel ayara döner. Değişiklik sonraki mesajda uygulanır. Sohbet geri yüklendiğinde ona özel sınır da geri gelir.
@@ -614,7 +633,7 @@ Codex’te yalnızca oturum kaydındaki üst sohbet kimliğiyle eşleşen alt aj
 
 **Ayarlar → Sohbet** altında ajanlar ve işlem özeti ayrı ayrı kapatılabilir. `/agents` ve **Görevler** üzerinden bağımsız Huddlemux işlerine de ulaşılır. `/stop N` sadece Huddlemux’un verdiği görev numaraları içindir.
 
-[Claude Code görev bildirimleri](https://code.claude.com/docs/en/agent-sdk/subagents), Codex’in doğrulanmış alt oturumları veya destekleyen [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) asistanının bildirimleri gerekir. Uygulama ajan başlatmaz ve çocuk metnini ana yanıta katmaz. Asistan ana yanıtı bitirdiğinde açık ajanların durumu bir süre daha değişebilir. Gözlem kesilince son durum bilinmiyor olarak işaretlenir.
+[Claude Code görev bildirimleri](https://code.claude.com/docs/en/agent-sdk/subagents), Codex’in doğrulanmış alt oturumları veya destekleyen [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) asistanının bildirimleri gerekir. Uygulama, Claude’un verdiği [Codex işleri](#claude-yönetsin-codex-yapsın) dışında ajan başlatmaz ve çocuk metnini ana yanıta katmaz. Asistan ana yanıtı bitirdiğinde açık ajanların durumu bir süre daha değişebilir. Gözlem kesilince son durum bilinmiyor olarak işaretlenir.
 
 ### İşlem ayrıntıları
 
@@ -696,6 +715,7 @@ Fiyatlar 20 Aralık 2026 tarihinde [OpenAI](https://developers.openai.com/api/do
 | `/usage --all --api` | Tüm klasörlerdeki Huddlemux API kullanımını göster |
 | `/agent codex GÖREV`, `/agent claude GÖREV` | Bağımsız arka plan ajanı başlat |
 | `/agents` | Canlı görev panelini aç |
+| `/subagents codex`, `ikisi`, `claude` | Claude’un alt ajan işlerini kimin yapacağını seç |
 | `/shells`, `/shells N`, `/shells stop N` | Asistanın arkada çalıştırdığı komutları göster, birinin çıktısına bak veya birini durdur |
 | `/run cargo test` | Komutu incele, onaylarsan arka planda çalıştır |
 | `/wait`, `/stop N`, `/output N` | Bekle, numaralı görevi durdur veya çıktısını aç |

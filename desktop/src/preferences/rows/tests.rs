@@ -139,6 +139,7 @@ fn nothing_but_headings_stands_outside_the_rows() {
         "Yeni sohbetlerde bağlam boyutu",
         "Bir sohbetin boyutunu /context ile değiştirirsin, orada başka bir sayı da yazabilirsin. Büyük boyutta her mesaj daha çok kota harcar.",
         "Antigravity bağlam boyutunu kendisi belirler. Huddlemux bunu değiştiremez.",
+        "Alt ajanlar",
         "Eş zamanlı alt ajan sınırı",
         "1–255 arası bir sayı gir. Sağlayıcının varsayılanı için alanı boşalt. Sohbette ayrı bir sınır seçersen o değer geçerli olur.",
         "İzin politikası",

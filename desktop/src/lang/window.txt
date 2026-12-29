@@ -6172,7 +6172,7 @@ Yeni sohbetler neyle başlasın?	What should new chats start with?
 Asistan, model ve çaba düzeyi. Her sohbette mesaj kutusunun altından değiştirebilirsin.	Assistant, model and effort. You can change them in every chat below the message box.
 Asistan sana sormadan ne yapabilsin?	What may the assistant do without asking you?
 Yeni sohbetler bu yetkiyle başlar, SSH ile açtıkların da. Açık sohbetler değişmez.	New chats start with this permission, also those you open over SSH. Open chats do not change.
-Aynı anda kaç alt ajan çalışsın?	How many subagents may work at once?
+Alt ajanlar nasıl çalışsın?	How should subagents work?
 Asistan büyük işleri alt ajanlara böler. İş hızlanır, ama her biri ayrı bellek ve kota kullanır.	The assistant splits large work among subagents. It gets faster, but each of them uses memory and quota of its own.
 Eski sohbetler ne kadar kalsın?	How long should old chats stay?
 Claude Code 30 gün dokunulmayan sohbetleri kendiliğinden siler. Bunu burada değiştirebilirsin.	Claude Code by itself deletes chats that were not touched for 30 days. You can change that here.
@@ -6324,3 +6324,23 @@ Girişi denetle	Check the sign-in
 Adını değiştir	Rename
 Bu hesabın programı kurulu değil.	The program of this account is not installed.
 {}, “{}” hesabı	{}, “{}” account
+Claude’un alt ajanları	Claude’s subagents
+Claude işi kendi alt ajanlarına verir.	Claude hands work to its own subagents.
+Claude yönetir, işi Codex yapar. Claude’un kendi alt ajanları kapanır.	Claude leads and Codex does the work. Claude’s own subagents are switched off.
+Claude her iş için kendi alt ajanını ya da Codex’i seçer.	For each task Claude picks its own subagent or Codex.
+İkisi de	Both
+Codex alt ajanlarının modeli	Model of the Codex subagents
+Codex bu bilgisayarda bulunamadı. Kurup oturum açman gerekir.	Codex was not found on this computer. Install it and sign in first.
+Boş bırakırsan Codex’in kendi ayarı geçerli olur.	Left empty, Codex uses its own settings.
+Alt ajanları kim yapsın?	Who does the subagent work?
+Kendi alt ajanları	Its own subagents
+Claude yönetir, Codex yapar	Claude leads, Codex does the work
+Claude her işte seçer	Claude picks for each task
+Uzaktaki Huddlemux’u güncelle	Update the Huddlemux over there
+Alt ajanlar · İkisi de	Subagents · Both
+Alt ajanlar · İkisi de · {}	Subagents · Both · {}
+Codex alt ajanı	Codex subagent
+Alt ajan takibi	Watching subagents
+Alt ajana mesaj	Message to a subagent
+Alt ajanı durdurma	Stopping a subagent
+Codex ajanı {n}	Codex agent {n}

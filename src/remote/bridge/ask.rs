@@ -16,6 +16,9 @@ pub const FEATURE: &str = "asks";
 /// bytes. An older one shows nothing but an error for a long one.
 pub const LONG: &str = "long-asks";
 
+/// Characters of the name of a sub-agent.
+const BY: usize = 160;
+
 /// What a client without the feature gets: a yes or no to what it knows, and
 /// nothing that was not asked before. Its card could hide a part of the rest.
 pub(super) fn before(ask: &Ask) -> Option<Ask> {
@@ -45,6 +48,10 @@ pub fn write(ask: &Ask) -> String {
     }
     if ask.plan {
         text.push_str(r#","plan":true"#)
+    }
+    // Only for the title of the card. An older window names the assistant of the chat.
+    if !ask.by.is_empty() {
+        text.push_str(&format!(r#","by":{}"#, quote(&ask.by)))
     }
     if !ask.questions.is_empty() {
         let list = ask.questions.iter().map(question);
@@ -83,6 +90,10 @@ pub fn read(v: &Value<'_>) -> Option<Ask> {
             text => Some(crate::stream::visible(text.text())),
         },
         lasting: v["lasting"].yes(),
+        by: crate::stream::visible(v["by"].text())
+            .chars()
+            .take(BY)
+            .collect(),
         questions: match &v["questions"] {
             Value::Null => vec![],
             Value::Array(list) => list.iter().map(asked).collect(),
@@ -179,6 +190,7 @@ mod tests {
         let session = Ask {
             session: Some("Aynı komut için izin istenmez.".into()),
             lasting: true,
+            by: "Codex · Testleri yaz".into(),
             ..plain.clone()
         };
         let plan = Ask::with_plan("Plan", "# Başlık\n\n1. İlk iş");

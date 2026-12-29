@@ -80,7 +80,7 @@ impl Steps {
             detail: match kind {
                 "Bash" | "PowerShell" => safe_command(args["command"].text()),
                 "Read" | "Write" | "Edit" => file_hint(args["file_path"].text(), cwd),
-                _ => String::new(),
+                _ => crate::hands::asked(&name, args).map_or_else(String::new, |(short, _)| short),
             },
             input: asked(&name, args),
             duration: part["duration_ms"].number(),
@@ -157,6 +157,9 @@ pub(super) fn turned_down(request: &Value<'_>, why: &str) -> Tool {
 }
 
 fn asked(name: &str, args: &Value<'_>) -> String {
+    if let Some((_, long)) = crate::hands::asked(name, args) {
+        return detail::input(&long);
+    }
     let keys: &[&str] = match name {
         "Bash" | "PowerShell" => &["command"],
         "Read" | "Write" | "Edit" | "MultiEdit" => &["file_path"],

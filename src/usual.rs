@@ -2,11 +2,12 @@
 //! that was used last, or else one that is installed, and the level of detail that was
 //! chosen last.
 use crate::{model::Provider, progress::Detail};
-use huddlemux_core::{connection::Connection, discovery, system};
+use huddlemux_core::{connection::Connection, discovery, hands, json, system};
 use std::{fs, path::Path};
 
 const FILE: &str = "assistant";
 const LEVEL: &str = "thinking";
+const HANDS: &str = "hands.json";
 
 fn pick(kept: Option<&str>, installed: impl Fn(Provider) -> bool) -> Provider {
     let kept = kept.and_then(|name| Provider::parse(name.trim()).ok());
@@ -42,6 +43,17 @@ pub fn detail() -> Detail {
 pub fn keep_detail(detail: Detail) {
     write(LEVEL, detail.name())
 }
+/// Who does the work that the assistant of a chat hands out.
+pub fn hands() -> hands::Choice {
+    read_hands(kept(HANDS).as_deref())
+}
+fn read_hands(kept: Option<&str>) -> hands::Choice {
+    let kept = kept.and_then(|text| json::parse(text.as_bytes()));
+    kept.map_or_else(Default::default, |v| hands::Choice::decode(&v))
+}
+pub fn keep_hands(choice: &hands::Choice) {
+    write(HANDS, &choice.encode())
+}
 /// Remembers who was chosen. Only a subscription: nothing that costs extra is
 /// opened without being named.
 pub fn keep(c: Connection) {
@@ -65,6 +77,14 @@ mod tests {
         assert_eq!(pick(None, |p| p == Claude), Claude);
         assert_eq!(pick(Some("codex"), |p| p == Claude), Claude);
         assert_eq!(pick(Some("claude"), |_| false), Codex);
+    }
+    #[test]
+    fn who_does_the_sub_agents_comes_back() {
+        let choice = hands::Choice::read("codex gpt-6 high").unwrap();
+        assert_eq!(read_hands(Some(&choice.encode())), choice);
+        for odd in [None, Some(""), Some("codex"), Some("[]")] {
+            assert_eq!(read_hands(odd), hands::Choice::default(), "{odd:?}");
+        }
     }
     #[test]
     fn a_level_that_nobody_knows_is_the_usual_one() {

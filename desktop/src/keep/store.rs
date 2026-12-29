@@ -464,6 +464,7 @@ pub(super) mod tests {
                 model: None,
                 effort: None,
                 agent_limit: None,
+                hands: None,
                 context_size: None,
                 title: "Yeni sohbet".into(),
                 named: false,

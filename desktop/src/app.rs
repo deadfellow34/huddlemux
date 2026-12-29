@@ -251,6 +251,7 @@ pub enum Msg {
     QueryModel(String),
     LimitInput(String),
     AgentLimit(Option<std::num::NonZeroU8>),
+    AgentsBy(huddlemux_core::hands::By),
     /// What is done to the size of a chat, and which one.
     ContextSize(u64, crate::size::Act),
     FullCode(Option<(u64, usize)>),
@@ -584,6 +585,8 @@ pub struct Tab {
     pub cancelled: bool,
     pub model_query: String,
     pub agent_limit: Option<std::num::NonZeroU8>,
+    /// Who does the sub-agents of this chat. None: what the settings say.
+    pub hands: Option<huddlemux_core::hands::By>,
     pub limit_input: String,
     pub(crate) next: crate::composer::next::Next,
     pub full_code: Option<(u64, usize)>,
@@ -740,6 +743,7 @@ impl Tab {
             cancelled: false,
             model_query: String::new(),
             agent_limit: None,
+            hands: None,
             limit_input: String::new(),
             next: Default::default(),
             full_code: None,
@@ -1894,6 +1898,7 @@ impl App {
         let records = self.records.clone();
         let cat = self.library.catalog.clone();
         let (subagent_limit, no_agents) = (self.agent_limit(), self.agents_off());
+        let hands = self.hands();
         let suggests = self.wants_next(self.current());
         let alone = self.goes_alone(&cmd);
         let t = self.tab();
@@ -1954,7 +1959,7 @@ impl App {
             .worker
             .get_or_insert_with(|| Handle::start(&bus, t.id, base, records));
         (t.chat.subagent_limit, t.chat.no_agents) = (subagent_limit, no_agents);
-        t.chat.suggests = suggests;
+        (t.chat.suggests, t.chat.hands) = (suggests, hands);
         let result = worker.run(Input {
             chat: t.chat.clone(),
             turn: t.turn,
@@ -3492,6 +3497,12 @@ impl App {
                 if self.can_limit_agents() {
                     self.tab().agent_limit = limit;
                 }
+                self.menu = None;
+                self.cursor = None;
+                return focus();
+            }
+            Msg::AgentsBy(by) => {
+                self.lend(by);
                 self.menu = None;
                 self.cursor = None;
                 return focus();

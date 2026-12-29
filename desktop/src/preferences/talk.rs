@@ -151,10 +151,14 @@ impl App {
                 c,
             ))
         });
-        column![
+        let hands = self.hands_settings(c).into_iter().map(Some);
+        let limits = column![
             group("Eş zamanlı alt ajan sınırı", std::iter::once(Some(self.agents_switch(c))).chain(rows), c),
             small("1–255 arası bir sayı gir. Sağlayıcının varsayılanı için alanı boşalt. Sohbette ayrı bir sınır seçersen o değer geçerli olur.", c.muted)
-        ].spacing(10).into()
+        ].spacing(10);
+        column![group("Alt ajanlar", hands, c), limits]
+            .spacing(22)
+            .into()
     }
     /// Whose summaries show.
     fn thoughts(&self, shown: bool, c: Ink) -> El<'_> {

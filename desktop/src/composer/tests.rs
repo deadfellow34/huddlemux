@@ -160,6 +160,9 @@ fn the_subagent_menu_overrides_only_this_chat_and_applies_on_the_next_send() {
         let asked = running(&mut a);
         let _ = a.update(Msg::Menu(Menu::AgentLimit));
         let rows = a.picker().unwrap();
+        // In a chat with Claude Code the menu begins with who does the work.
+        let first = rows.iter().position(|row| row.title == "Varsayılan");
+        let rows = &rows[first.unwrap()..];
         assert_eq!(rows.len(), 7);
         assert!(rows[0].on && rows[0].hint.contains('3'));
         let _ = a.update(rows[5].msg.clone());

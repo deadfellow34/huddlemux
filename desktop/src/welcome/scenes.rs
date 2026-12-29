@@ -50,6 +50,7 @@ fn office(app: &mut App) {
         link.features.extend([
             huddlemux_core::storage::FEATURE.into(),
             huddlemux_core::subagents::FEATURE.into(),
+            huddlemux_core::hands::FEATURE.into(),
         ])
     }
 }

@@ -429,6 +429,20 @@ mod tests {
     }
 
     #[test]
+    fn the_card_of_a_sub_agent_says_who_asks() {
+        let mut ask = huddlemux_core::stream::Ask::new("Komut", r#"{"command":"ls"}"#);
+        let title = |ask: &huddlemux_core::stream::Ask| {
+            let request = crate::worker::Request::of(1, 1, 1, ask.clone(), None);
+            super::super::headline("Claude", &request)
+        };
+        let own = title(&ask);
+        assert!(own.starts_with("Claude "), "{own}");
+        ask.by = "Codex · Testleri yaz".into();
+        let hired = title(&ask);
+        assert_eq!(hired, own.replacen("Claude", "Codex · Testleri yaz", 1));
+    }
+
+    #[test]
     fn empty_working_directory_uses_the_project_location() {
         let w = Wish::read(r#"{"command":"ls","cwd":""}"#);
         assert!(w.folder().is_none());

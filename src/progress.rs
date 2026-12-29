@@ -91,6 +91,9 @@ fn name(text: &str) -> String {
         .collect()
 }
 pub fn tool_name(s: &str) -> &'static str {
+    if let Some(title) = crate::hands::tool_title(s) {
+        return title;
+    }
     match s {
         "Agent" | "Task" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" => "",
         "Bash" => "Bash",

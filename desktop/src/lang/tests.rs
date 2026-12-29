@@ -42,6 +42,10 @@ fn whole_texts_and_patterns_are_found() {
     told("1 sohbet seni bekliyor", "1 chat waits for you");
     told("“Ekle” silinsin mi?", "Delete “Ekle”?");
     told("Kapat (Esc)", "Close (Esc)");
+    told("Alt ajanlar · kapalı", "Subagents · off");
+    told("Alt ajanlar · İkisi de", "Subagents · Both");
+    told("Alt ajanlar · İkisi de · 5", "Subagents · Both · 5");
+    told("İkisi de · 5", "Both · 5");
 }
 #[test]
 fn texts_that_stand_one_behind_the_other_are_told_apart() {

@@ -65,8 +65,8 @@ impl State {
         }
         let number = v["agent"].number()?;
         let row = self.agents.iter().find(|a| a.number == number)?;
-        let live = row.status.live() && !row.id().is_empty() && row.flow().is_empty();
-        live.then(|| row.id().to_owned())
+        let live = row.status.live() && !row.handle().is_empty() && row.flow().is_empty();
+        live.then(|| row.handle().to_owned())
     }
 }
 impl Slot {
