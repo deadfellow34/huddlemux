@@ -167,6 +167,26 @@ fn a_thought_that_is_written_anew_is_told_as_a_whole() {
     assert_eq!(full(&kept, seen).0, ["0 thought Son hali budur"]);
 }
 
+/// What Claude says in front of a call looks like a thought until all of it is there.
+#[test]
+fn a_thought_that_was_none_is_taken_back() {
+    let mut kept = Kept::default();
+    let (plan, both) = ("Önce bak.\n\n", "Önce bak.\n\nÜç uç daha var.\n\n");
+    for summary in [plan, both, plan] {
+        thinks(&mut kept, summary, 0)
+    }
+    assert_eq!(full(&kept, 0).0, ["0 thought Önce bak.\n\n"]);
+    // Behind a step it had a row of its own.
+    kept.step(&tool("a", "ls", ""));
+    for summary in [both, plan] {
+        thinks(&mut kept, summary, 0)
+    }
+    let rows = ["0 thought Önce bak.\n\n", "1 adım a|", "2 thought "];
+    assert_eq!(full(&kept, 0).0, rows);
+    thinks(&mut kept, "Önce bak.\n\nSonra yaz.", 0);
+    assert_eq!(full(&kept, 0).0.last().unwrap(), "2 thought Sonra yaz.");
+}
+
 #[test]
 fn the_plan_is_whole_for_a_window_that_shows_the_steps() {
     let mut kept = Kept::default();

@@ -309,3 +309,46 @@ fn a_number_of_ones_own_is_taken_when_claude_takes_it() {
     run(&mut a, Act::Days(HERE.into(), None));
     assert!(!has(&texts(&mut a), "Uygula"));
 }
+
+#[test]
+fn audit_confirm_compress_pins_choice() {
+    let mut a = App::new().0;
+    far(&mut a);
+    let heard = a.far_tells_back(|v| {
+        if v["action"] == "plan" {
+            value(
+                Plan {
+                    chats: 3,
+                    bytes: GB,
+                    over: 0,
+                }
+                .encode(),
+            )
+        } else {
+            value(state().encode())
+        }
+    });
+    let p = office(&a);
+    run(
+        &mut a,
+        Act::Told(
+            p.clone(),
+            Ok(State {
+                archive: true,
+                ..state()
+            }),
+        ),
+    );
+    run(&mut a, Act::Pick(p.clone(), limit(5 * GB)));
+    run(&mut a, Act::Told(p, Ok(state())));
+    let mut w = Window::new();
+    for m in w.clicked(&a, "Sıkıştır") {
+        let task = a.update(m);
+        after(&mut a, task)
+    }
+    let calls = heard.lock().unwrap();
+    let set = calls.last().unwrap();
+    assert_eq!(set["action"], "set");
+    assert_eq!(set["sure"], true);
+    assert_eq!(set["change"]["archive"], true, "payload {set}");
+}

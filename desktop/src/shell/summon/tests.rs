@@ -1,4 +1,7 @@
-use super::{super::Event, *};
+use super::{
+    super::{Event, tests::icon_request},
+    *,
+};
 use crate::{app::SettingsTab, arrive, shared::tests::Home, testing::Window};
 use iced::widget::text_editor::Content;
 use std::sync::mpsc::{Receiver, channel};
@@ -91,16 +94,16 @@ fn the_key_brings_an_empty_message_and_sends_it_back() {
 #[test]
 fn it_goes_back_beside_the_clock_when_the_cross_does_that() {
     let home = Home::new("key-tray");
-    let (mut a, _orders) = app(&home);
+    let (mut a, orders) = app(&home);
     a.prefs.outside.stays = true;
     press(&mut a, true);
-    let _ = a.update(Event::Icon(true).into());
+    let _ = a.update(Event::Icon(icon_request(&orders), true).into());
     assert!(a.away());
     press(&mut a, false);
     assert!(!a.away() && a.current().welcome());
     // Windows has no icon for it: the window stays, and Ortak goes on.
     press(&mut a, true);
-    let _ = a.update(Event::Icon(false).into());
+    let _ = a.update(Event::Icon(icon_request(&orders), false).into());
     assert!(!a.away() && a.shell.line.is_some());
     assert!(sees(&a, "bu yüzden pencere açık kaldı"));
 }

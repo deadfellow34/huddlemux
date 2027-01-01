@@ -1,11 +1,26 @@
 //! The rules for commands: read from and written to the computer of the chat in view.
-use super::*;
+use super::{line::Done, *};
 use huddlemux_core::rules::{FEATURE, Rules};
 use iced::widget::column;
 
 pub(super) const RULES_UNREAD: &str = "Kurallar henüz okunmadı. Birazdan yeniden dene.";
 const RULES_UNKNOWN: &str =
     "Uzak bilgisayardaki Huddlemux komut kurallarını desteklemiyor. Önce orayı güncelle.";
+
+/// The rules as another computer tells them.
+pub(super) fn told(answer: &serde_json::Value) -> Result<Rules, String> {
+    let unread =
+        "Uzak bilgisayarın kuralları okunamadı. Orada Huddlemux’u güncelleyip yeniden dene.";
+    Rules::parse(answer.to_string().as_bytes()).ok_or_else(|| unread.into())
+}
+/// Asks another computer for a change. An older Huddlemux there takes the whole list, a newer
+/// one only what is different from the list as it was.
+pub(super) fn asked(project: &str, was: &Rules, now: &Rules) -> serde_json::Value {
+    let list = |r: &Rules| serde_json::json!({"allow": r.allow, "deny": r.deny});
+    serde_json::json!({
+        "op": FEATURE, "project": project, "set": true, "was": list(was), "rules": list(now)
+    })
+}
 
 impl App {
     /// The computer whose rules count for the chat in view. The list is kept once
@@ -22,7 +37,7 @@ impl App {
         }
         toast
     }
-    /// Writing replaces the whole list, so it has to be the list of that computer.
+    /// What is changed has to be the list of that computer, and one that could be read.
     pub(super) fn rules_write_blocked(&self) -> Option<&'static str> {
         let unread = self.tools.rules_of.as_ref() != Some(&self.rules_place());
         self.rules_far_blocked()
@@ -41,71 +56,75 @@ impl App {
         }
         None
     }
-    pub(super) fn load_rules(&self) -> Task<Msg> {
+    pub(super) fn load_rules(&mut self) -> Task<Msg> {
         let of = self.rules_place();
-        if self.current().ssh.is_some() {
-            let link = self.ssh_link().filter(|l| !l.pipe.closed());
-            let Some(link) = link else {
-                let why = "SSH bağlantısı kapalı. Önce yeniden bağlan.".to_owned();
-                return Task::done(Finds::RulesLoaded(of, Err(why)).into());
-            };
-            if !link.knows(FEATURE) {
-                let why = RULES_UNKNOWN.to_owned();
-                return Task::done(Finds::RulesLoaded(of, Err(why)).into());
-            }
-            let pipe = link.pipe.clone();
-            let project = link.root.clone();
-            return blocking(
-                move || {
-                    use crate::remote::Channel;
-                    let req = serde_json::json!({"op": FEATURE, "project": project});
-                    let (_, val) = pipe.exchange(req)?;
-                    let raw = val.to_string();
-                    Ok(Rules::parse(raw.as_bytes()))
-                },
-                move |res| Finds::RulesLoaded(of.clone(), res).into(),
-            );
+        if self.current().ssh.is_none() {
+            return self.rules_ask(false, Rules::read);
         }
-        blocking(Rules::read, move |r| {
-            Finds::RulesLoaded(of.clone(), Ok(r)).into()
+        let link = self.ssh_link().filter(|l| !l.pipe.closed());
+        let Some(link) = link else {
+            let why = "SSH bağlantısı kapalı. Önce yeniden bağlan.".to_owned();
+            return Task::done(Finds::RulesLoaded(of, Err(why)).into());
+        };
+        if !link.knows(FEATURE) {
+            let why = RULES_UNKNOWN.to_owned();
+            return Task::done(Finds::RulesLoaded(of, Err(why)).into());
+        }
+        let (pipe, project) = (link.pipe.clone(), link.root.clone());
+        self.rules_ask(false, move || {
+            use crate::remote::Channel;
+            let req = serde_json::json!({"op": FEATURE, "project": project});
+            let (_, val) = pipe.exchange(req)?;
+            told(&val)
         })
     }
-    pub(super) fn save_rules(&self) -> Task<Msg> {
+    /// Writes what is different from the list as it `was`, and shows what stands there then:
+    /// another window may have changed it too.
+    pub(super) fn save_rules(&mut self, was: Rules) -> Task<Msg> {
         let rules = self.tools.rules.clone();
         if self.current().ssh.is_some() {
-            let Some(link) = self
-                .ssh_link()
-                .filter(|l| !l.pipe.closed() && l.write && l.knows(FEATURE))
-            else {
+            let link = self.ssh_link();
+            let link = link.filter(|l| !l.pipe.closed() && l.write && l.knows(FEATURE));
+            let Some(link) = link else {
                 return Task::none();
             };
-            let pipe = link.pipe.clone();
-            let project = link.root.clone();
-            return blocking(
-                move || {
-                    use crate::remote::Channel;
-                    let req = serde_json::json!({
-                        "op": FEATURE,
-                        "project": project,
-                        "set": true,
-                        "rules": {"allow": rules.allow, "deny": rules.deny}
-                    });
-                    pipe.exchange(req).map(|_| ())
-                },
-                |res| match res {
-                    Ok(()) => Msg::Seen,
-                    Err(e) => Finds::RulesUnsaved(e).into(),
-                },
-            );
+            let (pipe, project) = (link.pipe.clone(), link.root.clone());
+            return self.rules_ask(true, move || {
+                use crate::remote::Channel;
+                let (_, val) = pipe.exchange(asked(&project, &was, &rules))?;
+                told(&val)
+            });
         }
         if !crate::platform::keeps() {
             return Task::none();
         }
+        self.rules_ask(true, move || Rules::change(&was, &rules))
+    }
+    /// Asks the computer in view after all that it was asked before. Each has a line of its own,
+    /// so that a slow connection holds up nobody else.
+    fn rules_ask(
+        &mut self,
+        saves: bool,
+        work: impl FnOnce() -> Result<Rules, String> + Send + 'static,
+    ) -> Task<Msg> {
+        let of = self.rules_place();
+        let line = self.tools.rules_lines.entry(of.clone()).or_default();
+        let line = line.clone();
+        line.add(saves, work);
+        let next = line.clone();
         blocking(
-            move || rules.save(),
-            |res| match res {
-                Ok(()) => Msg::Seen,
-                Err(e) => Finds::RulesUnsaved(e).into(),
+            move || next.next(),
+            move |done| match done {
+                Some(Done {
+                    saves: true,
+                    rules: Err(why),
+                    ..
+                }) => Finds::RulesUnsaved(why).into(),
+                // The answer to a later one follows.
+                Some(done) if line.is_last(&done) => {
+                    Finds::RulesLoaded(of.clone(), done.rules).into()
+                }
+                _ => Msg::Seen,
             },
         )
     }

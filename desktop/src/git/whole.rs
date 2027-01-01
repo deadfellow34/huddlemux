@@ -401,6 +401,9 @@ mod tests {
 
     #[test]
     fn the_sum_says_as_much_as_there_is_room_for() {
+        // This test measures text before constructing a headless window.
+        #[cfg(windows)]
+        crate::testing::prepare_fonts();
         let told = |room| sums("main", 12, 34, room);
         assert_eq!(told(300.), "main dalından beri 12 commit, 34 dosya");
         assert_eq!(told(200.), "main dalından beri 34 dosya");

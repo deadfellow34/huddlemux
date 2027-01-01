@@ -1,27 +1,21 @@
 //! User-defined command allowlist and denylist rules stored in `~/.huddlemux/command-rules.json`.
 //! Denylist rules always take precedence over allowlist rules.
-use crate::{
-    json::{self, Value, quote},
-    system,
-};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use crate::json::{self, Value, quote};
 
 mod agy;
 mod braces;
 #[cfg(test)]
 mod everyday;
+mod file;
 mod folder;
 mod forms;
 mod options;
 mod room;
 mod shell;
 mod words;
+pub(crate) use file::serve;
 
 pub const FEATURE: &str = "rules";
-const FILE: &str = "command-rules.json";
 const MAX_RULES: usize = 128;
 const MAX_LEN: usize = 200;
 /// All of the forms of the rules go along with the start of Claude Code, where Windows takes
@@ -52,96 +46,55 @@ pub struct Rules {
 }
 
 impl Rules {
-    pub fn read() -> Self {
-        system::own()
-            .ok()
-            .map_or_else(Self::default, |home| Self::read_in(&home))
-    }
-
-    fn grant(dir: &Path) -> Result<(PathBuf, String), String> {
-        let root = dir.canonicalize().map_err(|e| e.to_string())?;
-        let project = root.to_str().ok_or("Invalid project path")?.to_owned();
-        let grant = system::own()?
-            .join("profile-rules")
-            .join(format!("{:016x}.json", crate::cache::hash(&project)));
-        Ok((grant, project))
-    }
-
-    pub fn approve_project(dir: &Path, expected: &str, approve: bool) -> Result<(), String> {
-        let (grant, project) = Self::grant(dir)?;
-        let profile = crate::profile::ProjectProfile::load(dir);
-        if approve && (!profile.present || profile.encode() != expected) {
-            return Err("Profil değişti. Yenileyip tekrar onayla.".into());
-        }
-        system::private(grant.parent().unwrap()).map_err(|e| e.to_string())?;
-        let value = if approve {
-            format!("[{},{}]", quote(&project), expected)
-        } else {
-            "[]".into()
+    /// None: it is damaged. A permission that cannot be kept is left out, because then the user
+    /// is only asked.
+    fn from_value(v: &Value<'_>) -> Option<Self> {
+        let Value::Object(fields) = v else {
+            return None;
         };
-        system::atomic(&grant, value.as_bytes()).map_err(|e| e.to_string())
+        let list = |name: &str| {
+            let mut all = fields.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
+            let list = all.next();
+            // Of two nobody can say which one counts.
+            all.next().is_none().then_some(list)
+        };
+        let allow = match list("allow")? {
+            None => &[],
+            Some(Value::Array(all)) => &all[..],
+            Some(_) => return None,
+        };
+        let allow = allow.iter().map(|rule| rule.text().trim());
+        let allow = allow.filter(|rule| Self::fits(rule)).take(MAX_RULES);
+        Some(Self {
+            allow: allow.map(str::to_owned).collect(),
+            deny: list("deny")?.map_or_else(|| Some(Vec::new()), Self::denied)?,
+        })
     }
 
-    /// Never infer command privileges just from a repository-controlled file.
-    pub fn for_project(dir: &Path) -> Self {
-        let mut rules = Self::read();
-        if let Ok((grant, project)) = Self::grant(dir)
-            && let Ok(raw) = fs::read_to_string(grant)
-            && raw != "[]"
-        {
-            let profile = crate::profile::ProjectProfile::load(dir);
-            if profile.present && raw == format!("[{},{}]", quote(&project), profile.encode()) {
-                rules.allow.extend(profile.allow);
-                rules.deny.extend(profile.deny);
-            } else {
-                rules.deny.extend(Self::approved_deny(&raw, &project))
+    /// The blocked commands of a list. None when one of them cannot be kept as it is written:
+    /// it would not be in force, and nobody would hear of that. One that is longer than what can
+    /// be added today is, because 0.23.1 still took it.
+    pub(crate) fn denied(list: &Value<'_>) -> Option<Vec<String>> {
+        let Value::Array(list) = list else {
+            return None;
+        };
+        let (mut all, mut room) = (Vec::new(), MAX_RULES * MAX_LEN);
+        for rule in list {
+            let Value::String(rule) = rule else {
+                return None;
+            };
+            let rule = rule.trim();
+            if rule.is_empty() {
+                continue;
             }
+            let whole = !rule.chars().any(char::is_control) && all.len() < MAX_RULES;
+            room = room.checked_sub(rule.len()).filter(|_| whole)?;
+            all.push(rule.to_owned())
         }
-        rules
+        Some(all)
     }
 
-    /// A file that has changed since it was approved allows nothing. What it forbade stays
-    /// forbidden: otherwise an assistant would only have to change the file.
-    fn approved_deny(grant: &str, project: &str) -> Vec<String> {
-        let Some(grant) = json::parse(grant.as_bytes()) else {
-            return Vec::new();
-        };
-        match grant.items() {
-            [of, profile] if of.text() == project => {
-                crate::profile::ProjectProfile::decode(profile).deny
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn read_in(home: &Path) -> Self {
-        fs::read(home.join(FILE)).map_or_else(|_| Self::default(), |data| Self::parse(&data))
-    }
-
-    pub fn parse(data: &[u8]) -> Self {
-        let Some(v) = json::parse(data) else {
-            return Self::default();
-        };
-        Self::from_value(&v)
-    }
-
-    pub fn from_value(v: &Value<'_>) -> Self {
-        let clean = |arr: &Value<'_>| -> Vec<String> {
-            arr.items()
-                .iter()
-                .map(|x| x.text().trim())
-                .filter(|s| Self::fits(s))
-                .take(MAX_RULES)
-                .map(str::to_owned)
-                .collect()
-        };
-        Self {
-            allow: clean(&v["allow"]),
-            deny: clean(&v["deny"]),
-        }
-    }
-
-    /// Whether a rule is kept as it is written. Any other is left out when it is read.
+    /// Whether a rule can be kept as it is written.
     pub fn fits(rule: &str) -> bool {
         !rule.is_empty() && rule.len() <= MAX_LEN && !rule.chars().any(char::is_control)
     }
@@ -159,16 +112,6 @@ impl Rules {
             enc(&self.allow),
             enc(&self.deny)
         )
-    }
-
-    pub fn save(&self) -> Result<(), String> {
-        self.save_in(&system::own()?)
-    }
-
-    pub fn save_in(&self, home: &Path) -> Result<(), String> {
-        system::private(home).map_err(|e| e.to_string())?;
-        let file: PathBuf = home.join(FILE);
-        system::atomic(&file, self.encode().as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Only ordinary, single-command permissions are eligible. Never treat
@@ -438,6 +381,7 @@ fn has_shell_metachars(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn only_plain_provider_commands_take_rules() {
@@ -632,23 +576,6 @@ mod tests {
         assert_eq!(open.check(&long), Verdict::Allow);
     }
     #[test]
-    fn a_changed_project_file_keeps_what_was_forbidden() {
-        let approved = |project: &str| {
-            let profile = crate::profile::ProjectProfile {
-                present: true,
-                allow: vec!["cargo test".into()],
-                deny: vec!["rm -rf".into()],
-                ..Default::default()
-            };
-            format!("[{},{}]", quote(project), profile.encode())
-        };
-        assert_eq!(Rules::approved_deny(&approved("/p"), "/p"), ["rm -rf"]);
-        assert!(Rules::approved_deny(&approved("/other"), "/p").is_empty());
-        for none in ["", "[]", "{}", "[1,2,3]"] {
-            assert!(Rules::approved_deny(none, "/p").is_empty(), "{none}")
-        }
-    }
-    #[test]
     fn deny_overrides_allow_and_roundtrips() {
         let dir = std::env::temp_dir().join(format!("huddlemux-rules-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -657,7 +584,7 @@ mod tests {
             deny: vec!["rm -rf".into(), "git push --force".into()],
         };
         rules.save_in(&dir).unwrap();
-        let loaded = Rules::read_in(&dir);
+        let loaded = Rules::read_in(&dir).unwrap();
         assert_eq!(loaded, rules);
         assert_eq!(loaded.check("git status -s"), Verdict::Allow);
         assert_eq!(loaded.check("cargo test --lib"), Verdict::Allow);

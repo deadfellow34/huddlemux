@@ -68,7 +68,11 @@ fn link(target: &Path, at: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn link(target: &Path, at: &Path) -> io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
-    if std::os::windows::fs::symlink_dir(target, at).is_ok() {
+    // A filesystem can accept the request without providing a usable
+    // directory. Only report success for the requested account folder.
+    let expected = target.canonicalize()?;
+    let connected = || at.canonicalize().is_ok_and(|path| path == expected);
+    if std::os::windows::fs::symlink_dir(target, at).is_ok() && connected() {
         return Ok(());
     }
     let (dir, name) = at
@@ -90,7 +94,7 @@ fn link(target: &Path, at: &Path) -> io::Result<()> {
         .creation_flags(0x0800_0000)
         .args(["/d", "/c", "mklink", "/J", name, &way])
         .output()?;
-    match done.status.success() {
+    match done.status.success() && connected() {
         true => Ok(()),
         false => Err(io::ErrorKind::PermissionDenied.into()),
     }
@@ -119,6 +123,26 @@ fn way(from: &Path, to: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_reported_as_connected_only_if_it_can_be_read() {
+        let place = crate::accounts::tests::Place::new("check-link");
+        let usual = place.dir.join("usual");
+        let home = place.dir.join("second");
+        fs::create_dir_all(usual.join("agents")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(usual.join("agents/ready"), b"test").unwrap();
+        let mut left = Left::default();
+        whole(&usual, &home, &["agents"], &mut left);
+        let actual = fs::read(home.join("agents/ready")).is_ok_and(|data| data == b"test");
+        assert_eq!(left.folders.is_empty(), actual);
+        if !actual {
+            assert_eq!(left.folders, ["agents"]);
+        }
+        assert_eq!(fs::read(usual.join("agents/ready")).unwrap(), b"test");
+    }
+
     #[test]
     fn only_a_plain_way_goes_into_the_line_of_a_program() {
         let own = PathBuf::from("/u/Ayşe Nur & co/.huddlemux/accounts/claude-1/home");

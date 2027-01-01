@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::tests::icon_request, *};
 use crate::{
     arrive, keep,
     shared::tests::Home,
@@ -24,7 +24,7 @@ fn look(a: &mut App) {
 }
 fn icons(orders: &Receiver<Order>) -> Vec<Option<Icon>> {
     let icon = |order| match order {
-        Order::Icon(icon) => Some(icon),
+        Order::Icon { icon, .. } => Some(icon),
         _ => None,
     };
     orders.try_iter().filter_map(icon).collect()
@@ -69,8 +69,8 @@ fn the_window_goes_beside_the_clock_and_comes_back() {
     assert_eq!(icons(&orders).len(), 1);
     cross(&mut a);
     // Not before Windows has it.
-    assert!(!a.away() && icons(&orders).iter().all(Option::is_some));
-    tell(&mut a, Event::Icon(true));
+    assert!(!a.away());
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     assert!(a.away() && !a.focused && !ends(&a));
     let said = |order| matches!(order, Order::Say(..));
     assert!(orders.try_iter().any(said));
@@ -81,7 +81,7 @@ fn the_window_goes_beside_the_clock_and_comes_back() {
     assert!(!a.away() && arrive::tests::room_for_another(&home));
     // It is only told once where the window goes.
     cross(&mut a);
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     assert!(a.away() && !orders.try_iter().any(said));
     tell(&mut a, Event::New);
     assert!(!a.away() && a.current().welcome());
@@ -93,14 +93,14 @@ fn without_an_icon_no_window_is_lost() {
     let home = Home::new("tray-none");
     let (mut a, orders) = app(&home, true);
     cross(&mut a);
-    tell(&mut a, Event::Icon(false));
+    tell(&mut a, Event::Icon(icon_request(&orders), false));
     assert!(ends(&a) && !a.away());
     drop((a, orders));
     // With something at work it asks, as it always did.
     let (mut a, orders) = app(&home, true);
     work(&mut a);
     cross(&mut a);
-    tell(&mut a, Event::Icon(false));
+    tell(&mut a, Event::Icon(icon_request(&orders), false));
     assert!(a.asks_stop() && !ends(&a));
     drop((a, orders));
     // Windows does not answer at all: the second cross is the usual one.
@@ -110,11 +110,67 @@ fn without_an_icon_no_window_is_lost() {
     assert!(ends(&a));
     drop((a, orders));
     // The icon is gone for good.
-    let (mut a, _orders) = app(&home, true);
+    let (mut a, orders) = app(&home, true);
     cross(&mut a);
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     tell(&mut a, Event::Lost);
     assert!(!a.away() && !ends(&a));
+}
+#[test]
+fn a_cancelled_cross_cannot_answer_a_new_trip_to_the_tray() {
+    for (finished, there) in [(false, false), (true, false), (false, true)] {
+        let home = Home::new("tray-new-trip");
+        let (mut a, orders) = app(&home, true);
+        work(&mut a);
+        cross(&mut a);
+        let cancelled = icon_request(&orders);
+        cross(&mut a);
+        assert!(a.asks_stop());
+        a.ask_answer(false);
+        cross(&mut a);
+        let current = icon_request(&orders);
+        assert_ne!(cancelled, current);
+        if finished {
+            a.tabs.retain(|t| !t.busy);
+            look(&mut a);
+        }
+        // Windows answers the cancelled request first.
+        tell(&mut a, Event::Icon(cancelled, there));
+        assert!(!a.away() && !a.asks_stop() && !ends(&a));
+        tell(&mut a, Event::Icon(current, true));
+        assert!(a.away() && !a.asks_stop() && !ends(&a));
+    }
+}
+#[test]
+fn a_late_refusal_cannot_bring_back_a_window_hidden_by_a_new_request() {
+    let home = Home::new("tray-late-refusal");
+    let (mut a, orders) = app(&home, true);
+    cross(&mut a);
+    let cancelled = icon_request(&orders);
+    tell(&mut a, Event::Open);
+    tell(&mut a, Event::Away);
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
+    assert!(a.away());
+    tell(&mut a, Event::Icon(cancelled, false));
+    assert!(a.away() && !ends(&a));
+}
+#[test]
+fn a_late_tray_failure_cannot_confirm_the_question_from_a_second_cross() {
+    for (there, cancelled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let home = Home::new("tray-late");
+        let (mut a, orders) = app(&home, true);
+        work(&mut a);
+        cross(&mut a);
+        assert!(!a.away() && !a.asks_stop());
+        cross(&mut a);
+        assert!(a.asks_stop() && !ends(&a));
+        if cancelled {
+            a.ask_answer(false);
+        }
+        tell(&mut a, Event::Icon(icon_request(&orders), there));
+        assert_eq!(a.asks_stop(), !cancelled);
+        assert!(!a.away() && !ends(&a) && a.tabs.iter().any(|t| t.busy));
+    }
 }
 #[test]
 fn the_question_offers_it_for_once() {
@@ -138,9 +194,9 @@ fn the_question_offers_it_for_once() {
     assert!(a.asks_stop());
     a.stay_answer();
     assert!(!a.asks_stop());
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     assert!(a.away() && a.tabs.iter().any(|t| t.busy));
-    assert_eq!(icons(&orders).len(), 1);
+    assert!(icons(&orders).is_empty(), "the icon was only sent once");
     // The setting is as it was, so the icon goes when the window is back.
     tell(&mut a, Event::Open);
     assert!(!a.prefs.outside.stays);
@@ -152,7 +208,7 @@ fn the_question_offers_it_for_once() {
 #[test]
 fn the_cross_on_the_question_only_puts_the_window_away() {
     let home = Home::new("tray-cross");
-    let (mut a, _orders) = app(&home, true);
+    let (mut a, orders) = app(&home, true);
     work(&mut a);
     let asked = |a: &mut App| {
         tell(a, Event::Quit);
@@ -161,19 +217,19 @@ fn the_cross_on_the_question_only_puts_the_window_away() {
     };
     asked(&mut a);
     cross(&mut a);
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     assert!(a.away() && !a.asks_stop() && !ends(&a));
     assert!(a.tabs.iter().any(|t| t.busy));
     // Without an icon it asks again, and nothing has stopped.
     tell(&mut a, Event::Open);
     asked(&mut a);
     cross(&mut a);
-    tell(&mut a, Event::Icon(false));
+    tell(&mut a, Event::Icon(icon_request(&orders), false));
     assert!(a.asks_stop() && !a.away() && !ends(&a));
     // The key puts the question away as well: when the chat is done nobody wants to quit.
     a.look_long();
     tell(&mut a, Event::Summoned(true));
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     a.tabs.retain(|t| !t.busy);
     look(&mut a);
     assert!(a.away() && !ends(&a));
@@ -181,10 +237,10 @@ fn the_cross_on_the_question_only_puts_the_window_away() {
 #[test]
 fn to_leave_from_the_icon_asks_in_the_window() {
     let home = Home::new("tray-quit");
-    let (mut a, _orders) = app(&home, true);
+    let (mut a, orders) = app(&home, true);
     work(&mut a);
     cross(&mut a);
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     tell(&mut a, Event::Quit);
     assert!(a.asks_stop() && !a.away() && !ends(&a));
 }
@@ -202,7 +258,7 @@ fn a_window_that_comes_back_shows_the_state_anew() {
     tell(&mut a, Event::Open);
     assert_eq!(shown(), 0, "it was there");
     cross(&mut a);
-    tell(&mut a, Event::Icon(true));
+    tell(&mut a, Event::Icon(icon_request(&orders), true));
     tell(&mut a, Event::Open);
     assert_eq!(shown(), 1);
 }
@@ -245,6 +301,42 @@ fn a_session_can_begin_with_ortak_out_of_sight() {
         let _ = a.update(crate::veil::Event::Opened(true).into());
         assert!(!a.unopened());
     }
+}
+#[test]
+fn a_quiet_startup_without_a_shell_can_recover_before_settings_arrive() {
+    let home = Home::new("tray-start-no-shell");
+    let mut a = App::new().0;
+    a.place = arrive::tests::with_the_session(arrive::tests::first(&home));
+    a.prefs.outside.stays = true;
+    let _ = a.first_look(false);
+    assert!(a.shell.line.is_none() && a.away() && a.unseen());
+    // open_shell reports failure even when there is no thread to answer orders.
+    tell(&mut a, Event::Lost);
+    assert!(!a.away() && !a.unseen() && !a.ready);
+    let read = Box::new((a.prefs.clone(), Default::default()));
+    let _ = a.update(Msg::Init(read));
+    assert!(a.ready && !a.away() && arrive::tests::room_for_another(&home));
+}
+#[test]
+fn a_quiet_startup_that_cannot_get_a_tray_icon_shows_the_window() {
+    let home = Home::new("tray-start-refused");
+    let (mut a, orders) = app(&home, false);
+    a.place = arrive::tests::with_the_session(std::mem::take(&mut a.place));
+    a.prefs.outside.stays = true;
+    let _ = a.first_look(true);
+    look(&mut a);
+    assert!(a.away() && a.unseen());
+    // When the task bar is still starting, leave time for retries.
+    assert!(orders.try_iter().any(|order| matches!(
+        order,
+        Order::Icon {
+            icon: Some(_),
+            reply: None
+        }
+    )));
+    tell(&mut a, Event::Lost);
+    assert!(!a.away() && !a.unseen() && !ends(&a));
+    assert!(arrive::tests::room_for_another(&home));
 }
 #[test]
 fn the_settings_have_both_switches() {

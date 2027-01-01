@@ -39,6 +39,8 @@ enum Leaves {
 pub(crate) struct Tray {
     /// The window is out of sight.
     away: bool,
+    /// Keep counting even when a request to hide the window is cancelled.
+    request: u64,
     leaves: Option<Leaves>,
     /// What the thread knows.
     icon: Option<Icon>,
@@ -51,6 +53,7 @@ impl Default for Tray {
     fn default() -> Self {
         Self {
             away: false,
+            request: 0,
             leaves: None,
             icon: None,
             unseen: None,
@@ -106,9 +109,15 @@ impl App {
             return Task::batch([stay, self.toast(Toast::error(NO_ICON))]);
         }
         let icon = self.icon();
-        self.shell.tray.leaves = Some(why);
-        self.shell.tray.icon = Some(icon.clone());
-        self.shell.order(Order::Icon(Some(icon)));
+        let tray = &mut self.shell.tray;
+        let request = tray.request.wrapping_add(1);
+        tray.request = request;
+        tray.leaves = Some(why);
+        tray.icon = Some(icon.clone());
+        self.shell.order(Order::Icon {
+            icon: Some(icon),
+            reply: Some(request),
+        });
         stay
     }
     /// Windows has taken the icon, or not.
@@ -130,8 +139,6 @@ impl App {
     fn go_away(&mut self) -> Task<Msg> {
         self.vanish();
         let hide = window::oldest().and_then(|id| window::set_mode(id, window::Mode::Hidden));
-        // One that was asked while Windows made the icon.
-        let hide = Task::batch([self.answered(false), hide]);
         if self.prefs.outside.told {
             return hide;
         }
@@ -164,9 +171,11 @@ impl App {
     }
     pub(super) fn tray_event(&mut self, event: Event) -> Task<Msg> {
         match event {
-            Event::Icon(there) => self.icon_told(there),
             // Nobody could find the window any more.
             Event::Lost if self.away() => self.come_forward(),
+            Event::Icon(request, there) if request == self.shell.tray.request => {
+                self.icon_told(there)
+            }
             Event::Open => self.come_forward(),
             Event::New => self.called(Errand::New),
             Event::Quit => self.update(Msg::Quit),
@@ -189,13 +198,18 @@ impl App {
     }
     /// The icon that belongs there now.
     pub(super) fn tell_tray(&mut self) {
+        // A newer close question supersedes a pending trip to the tray.
+        // A late failure must never act as a second Quit and answer it.
+        if self.asks_stop() {
+            self.shell.tray.leaves = None;
+        }
         let tray = &self.shell.tray;
         let always = self.prefs.outside.stays && self.place.first();
         let there = tray.away || tray.leaves.is_some() || always;
         let icon = there.then(|| self.icon());
         if icon != self.shell.tray.icon {
             self.shell.tray.icon = icon.clone();
-            self.shell.order(Order::Icon(icon))
+            self.shell.order(Order::Icon { icon, reply: None })
         }
     }
     fn icon(&self) -> Icon {

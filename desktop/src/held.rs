@@ -7,7 +7,7 @@ use crate::{
     branch,
     composer::queue::{drawer, small_main, small_press},
     fit::fit,
-    follow::before,
+    follow::{Action, before},
     pictures::Shot,
     theme::Ink,
     view::{El, glyph, small},
@@ -23,6 +23,7 @@ use iced::{
 use std::time::{Duration, Instant};
 
 const COPY: &str = "Kopyada hemen gönder";
+const FULL: &str = "Önce taslağını gönder veya temizle. Bekleyen mesajın ve ekleri duruyor.";
 /// So long an assistant may take to say whether it can copy the chat.
 const COPYING: Duration = Duration::from_secs(10);
 
@@ -46,6 +47,8 @@ impl From<Act> for Msg {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Waits,
+    /// From an earlier run. Only the user may put this message back in the box.
+    Recovered,
     /// It goes along with the copy that is being made of the chat.
     Copied(Instant),
     /// Its files are on their way to the other computer.
@@ -56,7 +59,22 @@ enum Stage {
 #[derive(Clone, Debug)]
 pub struct Held {
     pub message: Message,
+    /// Only recovered messages can wait behind this card. Each needs a click.
+    pub(crate) more: std::collections::VecDeque<Message>,
+    /// Send turns for this card and those behind it. Zero is an earlier run
+    /// or a local hold, both of which precede this run's SSH receipts.
+    turns: std::collections::VecDeque<u64>,
+    /// Earlier cards already inserted ahead of the user's current draft.
+    pub(crate) restored: Option<Message>,
     stage: Stage,
+}
+impl Held {
+    pub(crate) fn cards(&self) -> impl Iterator<Item = (u64, &Message)> {
+        self.turns
+            .iter()
+            .copied()
+            .zip(std::iter::once(&self.message).chain(&self.more))
+    }
 }
 /// What stands in the box while another message goes out.
 struct Beside {
@@ -69,20 +87,90 @@ struct Beside {
 }
 
 impl Tab {
-    /// Keeps what stands in the box until the terminal is done. More goes to the same
-    /// message, as the terminal does it.
-    pub(crate) fn hold(&mut self) {
-        let mut message = self.written();
-        self.unload();
-        self.draft = Default::default();
-        if let Some(old) = self.held.take() {
-            message.text = before(&old.message.text, &message.text);
-            message.pictures.splice(0..0, old.message.pictures);
+    pub(crate) fn held_recovered(&self) -> bool {
+        self.held_at() == Some(Stage::Recovered)
+    }
+    /// An answer never enters draft storage. A send or queue acknowledgement
+    /// can still clear the box or remove the submitted text from its start.
+    pub(crate) fn can_restore_to_box(&self) -> bool {
+        !self.answering()
+            && !self.makes()
+            && !matches!(self.followups.pending, Some(Action::Add | Action::AddLive))
+    }
+    pub(crate) fn recover_held(&mut self, message: Message) {
+        self.recover_sent(0, message);
+    }
+    pub(crate) fn recover_sent(&mut self, turn: u64, message: Message) {
+        if let Some(held) = &mut self.held {
+            let at = held.turns.partition_point(|&n| n <= turn);
+            held.turns.insert(at, turn);
+            if at == 0 {
+                held.more
+                    .push_front(std::mem::replace(&mut held.message, message));
+            } else {
+                held.more.insert(at - 1, message);
+            }
+            return;
         }
         self.held = Some(Held {
             message,
-            stage: Stage::Waits,
+            more: Default::default(),
+            turns: [turn].into(),
+            restored: None,
+            stage: Stage::Recovered,
         });
+    }
+    /// A recovery added while another message was in flight must never
+    /// inherit that message's permission to send.
+    fn take_held(&mut self) -> Option<Message> {
+        let mut held = self.held.take()?;
+        if let Some(message) = held.more.pop_front() {
+            held.turns.pop_front();
+            self.held = Some(Held {
+                message,
+                more: held.more,
+                turns: held.turns,
+                restored: None,
+                stage: Stage::Recovered,
+            });
+        }
+        Some(held.message)
+    }
+    /// Keeps what stands in the box until the terminal is done. More goes to the same
+    /// message, as the terminal does it.
+    pub(crate) fn hold(&mut self) {
+        if self.held_recovered() {
+            self.error = FULL.into();
+            return;
+        }
+        let mut message = self.written();
+        if let Some(old) = &self.held {
+            message.text = before(&old.message.text, &message.text);
+            message
+                .pictures
+                .splice(0..0, old.message.pictures.iter().cloned());
+        }
+        // Validate the actual combined message, including the paragraph break,
+        // before taking anything from either the held message or the draft.
+        if message.text.len() > crate::composer::MOST {
+            self.error = "Mesaj sınırı 96 KiB.".into();
+            return;
+        }
+        let files: Vec<_> = message.pictures.iter().map(|s| s.file.clone()).collect();
+        if let Err(reason) = huddlemux_core::picture::fit(&files) {
+            self.error = reason;
+            return;
+        }
+        self.unload();
+        self.draft = Default::default();
+        if let Some(held) = &mut self.held {
+            held.message = message;
+            held.stage = Stage::Waits;
+            held.restored = None;
+        } else {
+            self.recover_held(message);
+            self.hold_at(Stage::Waits);
+        }
         self.error.clear();
         self.notice.clear()
     }
@@ -120,8 +208,11 @@ impl Tab {
     }
     /// The message for the copy that has just been made of this chat.
     pub(crate) fn goes_along(&mut self) -> Option<Message> {
-        let along = |held: &mut Held| matches!(held.stage, Stage::Copied(_));
-        self.held.take_if(along).map(|held| held.message)
+        if matches!(self.held_at(), Some(Stage::Copied(_))) {
+            self.take_held()
+        } else {
+            None
+        }
     }
     pub(crate) fn stays_behind(&mut self) {
         if matches!(self.held_at(), Some(Stage::Copied(_))) {
@@ -133,9 +224,54 @@ impl Tab {
         let late = |stage| matches!(stage, Stage::Copied(at) if at.elapsed() > COPYING);
         self.transfer.is_none() && self.held_at().is_some_and(late)
     }
+    /// A drawing replaces the file but keeps its shot key. Removing and
+    /// reselecting the same file does the opposite. Both count as edits.
+    pub(crate) fn still_has_prefix_files(&self, prefix: &Message) -> bool {
+        self.pictures.starts_with(&prefix.pictures)
+            && self
+                .pictures
+                .iter()
+                .zip(&prefix.pictures)
+                .all(|(now, old)| now.file == old.file)
+    }
+    /// Rebuild a recovered group only while its exact words and files still
+    /// start the draft. Edits and removals must never be undone.
+    pub(crate) fn take_recovered_prefix(&mut self, old: &Message) -> bool {
+        let draft = self.draft.text();
+        if self.still_has_prefix_files(old)
+            && let Some(rest) = draft.strip_prefix(old.text.trim_end())
+            && (rest.is_empty() || rest.starts_with("\n\n"))
+        {
+            self.draft = Content::with_text(rest.strip_prefix("\n\n").unwrap_or_default());
+            self.pictures.drain(..old.pictures.len());
+            return true;
+        }
+        false
+    }
     fn takes_back(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.comes_back(held.message)
+        if let Some(held) = &self.held
+            && !self.fits_recovered_draft(&held.message.text, held.message.pictures.len())
+        {
+            // Cancelling delivery is final even if the draft is full.
+            self.hold_at(Stage::Recovered);
+            self.error = FULL.into();
+            return;
+        }
+        let restored = self.held.as_mut().and_then(|h| h.restored.take());
+        if let Some(mut message) = self.take_held() {
+            if self.error == FULL {
+                self.error.clear();
+            }
+            if let Some(old) = restored
+                && self.take_recovered_prefix(&old)
+            {
+                message.text = before(&old.text, &message.text);
+                message.pictures.splice(0..0, old.pictures);
+            }
+            if let Some(next) = &mut self.held {
+                next.restored = Some(message.clone());
+            }
+            self.comes_back(message);
         }
     }
     fn box_aside(&mut self) -> Beside {
@@ -153,8 +289,11 @@ impl Tab {
     fn box_again(&mut self, old: Beside) {
         (self.draft, self.pictures, self.along) = (old.draft, old.pictures, old.along);
         (self.noting, self.pasted) = old.fields;
+        if self.held_recovered() {
+            return;
+        }
         if self.turn != old.turn {
-            self.held = None
+            let _ = self.take_held();
         } else {
             let brings = self.brings();
             self.hold_at(if brings { Stage::Goes } else { Stage::Asks })
@@ -176,11 +315,10 @@ impl Tab {
 impl App {
     /// Enter, while a terminal is at work on the chat.
     pub(crate) fn hold(&mut self) -> Task<Msg> {
-        let t = self.current();
-        let held = t.held.as_ref().map_or(0, |held| held.message.text.len());
-        if held + t.written().text.len() > crate::composer::MOST {
-            self.tab().error = "Mesaj sınırı 96 KiB.".into();
-            return Task::none();
+        // A second Enter cannot merge a new draft into a message already
+        // reserved for a copy and redirect both back to the original chat.
+        if matches!(self.current().held_at(), Some(Stage::Copied(_))) {
+            return self.toast(crate::toast::Toast::error("Kopya hazırlanıyor"));
         }
         self.tab().hold();
         focus()
@@ -191,15 +329,26 @@ impl App {
         if self.current().id != id || self.current().held.is_none() != copy {
             return Task::none();
         }
+        if self.current().held_recovered() && !matches!(act, Act::Back(_)) {
+            return Task::none();
+        }
         match act {
             Act::Copy(_) => {
                 self.tab().hold_at(Stage::Copied(Instant::now()));
                 self.branch_act(branch::Act::Last(true))
             }
             Act::Now(_) => self.send_held_now(),
+            Act::Back(_) if !self.current().can_restore_to_box() => {
+                // A stale click must not take the answer's focus. Cancelling
+                // a live hold still revokes its permission to send.
+                if matches!(self.current().held_at(), Some(Stage::Waits | Stage::Asks)) {
+                    self.tab().hold_at(Stage::Recovered);
+                }
+                Task::none()
+            }
             Act::Back(_) => {
                 self.tab().takes_back();
-                focus()
+                Task::batch([self.current().read_pictures(), focus()])
             }
             Act::Go(_) => self.update(Msg::Send),
         }
@@ -266,9 +415,13 @@ impl App {
     pub(crate) fn held_line(&self, c: Ink) -> Option<El<'_>> {
         let t = self.current();
         let (held, stage) = (t.held.as_ref()?, t.held_at()?);
-        let asks = stage == Stage::Asks;
+        let asks = matches!(stage, Stage::Asks | Stage::Recovered);
         let shut = t.ssh.is_some() && self.ssh_link().is_some_and(|l| !l.write);
         let words = match stage {
+            // A transport failure can hide a successful send. Ask the user
+            // to check the conversation before putting it back in the box.
+            Stage::Recovered if t.ssh.is_some() => "Teslimi denetle",
+            Stage::Recovered => "Henüz gönderilmedi",
             _ if shut => "Yazmayı açınca gönderilecek",
             Stage::Asks => "Henüz gönderilmedi",
             Stage::Waits if t.runs_there() => "Terminaldeki yanıt bitince gönderilecek",
@@ -277,6 +430,8 @@ impl App {
         };
         let id = t.id;
         let now = match stage {
+            Stage::Recovered if !t.can_restore_to_box() => None,
+            Stage::Recovered => Some(("Kutuya yaz", Act::Back(id))),
             _ if shut => None,
             Stage::Asks => Some(("Gönder", Act::Now(id))),
             Stage::Waits if !t.runs_there() => None,
@@ -294,6 +449,7 @@ impl App {
                 .color(c.fg)
                 .width(Fill),
             small(words, c.muted),
+            (!held.more.is_empty()).then(|| small(format!("+{}", held.more.len()), c.muted)),
             now.map(|(words, act)| small_main(words, act.into())),
             back.then(|| small_press("Vazgeç", Act::Back(id).into()))
         ];

@@ -51,8 +51,8 @@ pub(crate) struct Continuation {
     pub(crate) shared: Vec<huddlemux_core::handoff::Excerpt>,
     sessions: Vec<Resume>,
     delta: Option<Delta>,
-    /// The messages in view that were put forward for this assistant. What was left out for an
-    /// earlier one is not among them.
+    /// Messages offered in full from this tab. An excerpt inherited from another handoff
+    /// never grants access to the rest of its source message.
     offered: Keys,
     /// See `Tab::changed_files`.
     files: Vec<String>,
@@ -539,7 +539,7 @@ impl App {
     /// How many messages an assistant knows that can go on with its own session.
     fn known_there(&mut self, aim: Aim) -> Option<usize> {
         let mut previous = self.tab().continuation.take()?;
-        let mut sessions = previous.sessions.iter_mut();
+        let mut sessions = previous.sessions.iter_mut().rev();
         let known = sessions.find_map(|r| r.available(self, aim).then_some(r.through));
         self.tab().continuation = Some(previous);
         known
@@ -648,13 +648,13 @@ impl App {
         let t = self.tab();
         let most = start.as_ref().map_or(t.docs.len(), |s| s.count);
         let mut texts = Vec::new();
-        let previous = t
-            .continuation
-            .as_ref()
-            .filter(|_| start.is_none() && !aim.has(&t.chat));
+        // A new worktree or branch also starts an independent session. The previous
+        // assistant's full transcript is still visible but only reviewed quotes may go.
+        let previous = t.continuation.as_ref();
+        let changing = previous.filter(|_| start.is_none() && !aim.has(&t.chat));
         // The second one was never asked, so a third one takes its place: it gets what has room
         // with it, and not just what had room with the other. What the user left out stays out.
-        let unasked = previous
+        let unasked = changing
             .filter(|p| known.is_none() && p.shared.is_empty() && p.through == t.docs.len())
             .and(t.carry.as_ref());
         let again: Option<Keys> = previous.zip(unasked).map(|(previous, plan)| {
@@ -668,7 +668,9 @@ impl App {
             let others = others.filter(|e| e.source.is_none());
             texts.extend(others.map(|e| (e.user, Cow::Borrowed(e.text.as_str()), None)));
         } else if let Some(previous) = previous {
-            let missing = known.map(|n| t.docs.iter().skip(n).map(|d| d.key).collect());
+            // An earlier branch must also leave out quotes beyond its cut.
+            let from = known.or_else(|| (most < previous.through).then_some(0));
+            let missing = from.map(|n| t.docs.iter().take(most).skip(n).map(|d| d.key).collect());
             let misses = |e: &&huddlemux_core::handoff::Excerpt| {
                 let keys: Option<&std::collections::HashSet<_>> = missing.as_ref();
                 keys.is_none_or(|keys| e.source.is_some_and(|key| keys.contains(&key)))
@@ -697,22 +699,34 @@ impl App {
         // The first request, when only the end of a long chat is open.
         let goal = t.began().filter(|_| previous.is_none());
         texts.splice(0..0, goal.map(|text| (true, Cow::Borrowed(text), None)));
-        let mut delta = previous.map(|_| Delta::default());
+        let mut delta = changing.map(|_| Delta::default());
         let carried = texts.len();
+        let mut offered = Keys::new();
         for (i, d) in t.docs.iter().take(most).enumerate().skip(skip) {
             texts.extend(told(Some(d.key)));
-            if left != Some(i)
-                && !(own && d.lent)
-                && again.as_ref().is_none_or(|keys| keys.contains(&d.key))
-            {
-                if let Some(summary) = delta.as_mut().filter(|_| i >= through) {
-                    summary.record_files(d);
-                    if !d.raw.trim().is_empty() {
-                        summary.fresh += 1;
-                    }
-                }
-                texts.push((d.user, d.handed(), Some(d.key)));
+            if left == Some(i) || own && d.lent {
+                continue;
             }
+            if let Some(plan) = unasked
+                && again.as_ref().is_some_and(|keys| !keys.contains(&d.key))
+            {
+                // Several summary parts share one key. A partial selection can travel
+                // again, but rebuilding it from the original would revive omitted parts.
+                let parts = plan
+                    .excerpts
+                    .iter()
+                    .filter(|e| e.selected && e.source == Some(d.key));
+                texts.extend(parts.map(|e| (e.user, Cow::Borrowed(e.text.as_str()), e.source)));
+                continue;
+            }
+            if let Some(summary) = delta.as_mut().filter(|_| i >= through) {
+                summary.record_files(d);
+                if !d.raw.trim().is_empty() {
+                    summary.fresh += 1;
+                }
+            }
+            offered.insert(d.key);
+            texts.push((d.user, d.handed(), Some(d.key)));
         }
         let next = t.docs.get(most).into_iter();
         texts.extend(next.flat_map(|d| told(Some(d.key))));
@@ -748,7 +762,6 @@ impl App {
         for excerpt in &mut plan.excerpts {
             excerpt.source = texts[excerpt.index].2;
         }
-        let offered = texts.iter().filter_map(|(_, _, key)| *key).collect();
         // What an earlier assistant was not told stays out as well.
         let all = t.docs.iter().take(most).enumerate();
         let all = all.filter(|(i, _)| left != Some(*i)).map(|(_, d)| d);
@@ -933,10 +946,11 @@ impl App {
             .as_mut()
             .map(|p| std::mem::take(&mut p.sessions))
             .unwrap_or_default();
+        // Keep the recency order used by known_there, including after a return.
         let returning = sessions
             .iter_mut()
-            .position(|r| r.available(self, aim))
-            .map(|i| sessions.swap_remove(i));
+            .rposition(|r| r.available(self, aim))
+            .map(|i| sessions.remove(i));
         let resumed = returning.is_some();
         let back = resumed && source.is_none() && prior.as_ref().is_some_and(|p| p.is_from(aim));
         // A message that the other one never answered has reached nobody.

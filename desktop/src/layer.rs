@@ -18,13 +18,25 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Escape has ended the preview of a picker, and means nothing else then.
-static TAKEN: AtomicBool = AtomicBool::new(false);
+/// Escape has ended the preview of a picker, and means nothing else then. The one who notes it
+/// and the one who asks are not the same thread, but each test has a mark of its own.
+fn taken<T>(look: impl FnOnce(&AtomicBool) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        look(&TAKEN)
+    }
+    #[cfg(test)]
+    {
+        thread_local!(static TAKEN: AtomicBool = const { AtomicBool::new(false) });
+        TAKEN.with(look)
+    }
+}
 pub(crate) fn take_escape() {
-    TAKEN.store(true, Ordering::Release)
+    taken(|mark| mark.store(true, Ordering::Release))
 }
 pub(crate) fn took_escape() -> bool {
-    TAKEN.swap(false, Ordering::AcqRel)
+    taken(|mark| mark.swap(false, Ordering::AcqRel))
 }
 
 #[derive(Default)]

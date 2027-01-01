@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     agents::{Agent, MAX, Status, replace},
-    chat::{self, Chat},
+    chat::{self, Chat, narration},
     connection::Connection,
     json::{self, Value},
     model::{Provider, Tokens},
@@ -16,7 +16,7 @@ use crate::{
 };
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -64,6 +64,13 @@ impl Folder {
     }
 }
 
+#[derive(Default)]
+struct Workflow {
+    /// Position of the first start in this workflow's journal.
+    started: Option<u64>,
+    done: bool,
+}
+
 pub(super) struct Crew {
     cwd: PathBuf,
     codex: Option<codex::Rollouts>,
@@ -72,6 +79,8 @@ pub(super) struct Crew {
     members: Vec<Member>,
     /// Where a member stands, by its provider id.
     places: HashMap<String, usize>,
+    /// A journal entry can arrive before the corresponding log is listed.
+    pending: HashMap<(usize, String), Workflow>,
     looks: u64,
     since: Option<i64>,
 }
@@ -94,6 +103,7 @@ impl Crew {
             folders,
             members: Vec::new(),
             places: HashMap::new(),
+            pending: HashMap::new(),
             looks: 0,
             since: None,
         };
@@ -141,15 +151,19 @@ impl Crew {
             if m.shown {
                 m.fresh = false;
                 let list = if m.works() { &mut rows } else { &mut over };
-                list.push((m.begun, m.heard(), m.agent.clone()))
+                // The log clock has second precision. A workflow records the
+                // order of starts even when its logs arrive out of order.
+                let start = m.workflow.started.unwrap_or(u64::MAX);
+                let order = (m.begun, m.folder, start, m.agent.number);
+                list.push((order, m.heard(), m.agent.clone()))
             }
         }
-        rows.sort_by_key(|(begun, _, a)| (*begun, a.number));
+        rows.sort_by_key(|(order, ..)| *order);
         rows.truncate(MAX);
         // Those that ended first give way.
         over.sort_by_key(|(_, heard, _)| Reverse(*heard));
         over.truncate(MAX - rows.len());
-        over.sort_by_key(|(begun, _, a)| (*begun, a.number));
+        over.sort_by_key(|(order, ..)| *order);
         rows.extend(over);
         rows.into_iter().map(|(.., a)| a).collect()
     }
@@ -194,6 +208,19 @@ impl Crew {
         let Ok(entries) = fs::read_dir(&self.folders[n].path) else {
             return;
         };
+        let runs = self.folders[n].runs;
+        let room = KNOWN
+            - if runs {
+                self.folders.len()
+            } else {
+                self.members.len()
+            };
+        if room == 0 {
+            return;
+        }
+        // Directory order differs across filesystems. Sort only new entries,
+        // keeping at most the remaining slots and never renumbering a member.
+        let mut new = BTreeMap::new();
         for entry in entries.flatten() {
             // A link is neither a file nor a folder here.
             let (name, Ok(kind)) = (entry.file_name(), entry.file_type()) else {
@@ -202,26 +229,46 @@ impl Crew {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if self.folders[n].runs {
-                let known = |f: &Folder| f.path == entry.path();
-                let run = kind.is_dir() && name.starts_with("wf_");
-                if run && self.folders.len() < KNOWN && !self.folders.iter().any(known) {
-                    self.folders.push(Folder::new(entry.path(), false))
+            let id = if runs {
+                if !kind.is_dir() || !name.starts_with("wf_") {
+                    continue;
                 }
+                let path = entry.path();
+                if self.folders.iter().any(|f| f.path == path) {
+                    continue;
+                }
+                name
+            } else {
+                let id = name
+                    .strip_prefix("agent-")
+                    .and_then(|id| id.strip_suffix(".jsonl"));
+                let Some(id) = id.filter(|id| kind.is_file() && !self.places.contains_key(*id))
+                else {
+                    continue;
+                };
+                id
+            };
+            new.insert(id.to_owned(), entry);
+            if new.len() > room {
+                new.pop_last();
+            }
+        }
+        for (id, entry) in new {
+            if runs {
+                self.folders.push(Folder::new(entry.path(), false));
                 continue;
             }
-            let id = name.strip_prefix("agent-");
-            let id = id.and_then(|id| id.strip_suffix(".jsonl"));
-            if let Some(id) = id.filter(|id| kind.is_file() && !self.places.contains_key(*id))
-                && self.members.len() < KNOWN
+            let number = self.members.len() as u64 + 1;
+            let mut member = Member::new(entry.path(), n, number);
+            member.agent.named(&id);
+            member.measure(entry.metadata().ok());
+            if !self.pending.is_empty()
+                && let Some(event) = self.pending.remove(&(n, id.clone()))
             {
-                self.places.insert(id.to_owned(), self.members.len());
-                let number = self.members.len() as u64 + 1;
-                let mut member = Member::new(entry.path(), n, number);
-                member.agent.named(id);
-                member.measure(entry.metadata().ok());
-                self.members.push(member)
+                member.workflow = event;
             }
+            self.places.insert(id, self.members.len());
+            self.members.push(member)
         }
     }
     /// Asks some of the logs how long they are, each in its turn.
@@ -278,15 +325,44 @@ impl Crew {
             let Ok(Some((bytes, next))) = grown(&mut file, self.folders[n].journal, len) else {
                 break;
             };
-            for row in bytes.split(|&b| b == b'\n').filter_map(json::parse) {
-                let place = self.places.get(row["agentId"].text());
-                if row["type"].text() == "result"
-                    && let Some(&i) = place
-                {
-                    self.members[i].done = true
+            let mut at = self.folders[n].journal;
+            for line in bytes.split_inclusive(|&b| b == b'\n') {
+                if let Some(row) = json::parse(line) {
+                    self.record(n, at, &row)
                 }
+                at += line.len() as u64;
             }
             self.folders[n].journal = next
+        }
+    }
+    fn record(&mut self, n: usize, at: u64, row: &Value<'_>) {
+        let started = match row["type"].text() {
+            "started" => true,
+            "result" => false,
+            _ => return,
+        };
+        let id = row["agentId"].text();
+        let workflow = if let Some(&i) = self.places.get(id) {
+            let member = &mut self.members[i];
+            if member.folder != n {
+                return;
+            }
+            member.fresh |= started && member.workflow.started.is_none();
+            &mut member.workflow
+        } else {
+            if !crate::model::safe_id(id) {
+                return;
+            }
+            let key = (n, id.to_owned());
+            if self.pending.len() >= KNOWN && !self.pending.contains_key(&key) {
+                return;
+            }
+            self.pending.entry(key).or_default()
+        };
+        if started {
+            workflow.started.get_or_insert(at);
+        } else {
+            workflow.done = true
         }
     }
     /// Says of each how it stands. Who waits for others is as quiet as they are.
@@ -329,8 +405,7 @@ struct Member {
     last: Option<i64>,
     state: State,
     failed: bool,
-    /// Its workflow has the result.
-    done: bool,
+    workflow: Workflow,
     seen: u64,
     /// Something is known that nobody was told yet.
     fresh: bool,
@@ -357,7 +432,7 @@ impl Member {
             last: None,
             state: State::Runs,
             failed: false,
-            done: false,
+            workflow: Workflow::default(),
             seen: 0,
             fresh: false,
             shown: false,
@@ -449,7 +524,7 @@ impl Member {
         self.failed = row["isApiErrorMessage"].yes();
         if !user && !self.failed {
             self.usage(row);
-            self.tell(cwd, &row["message"])
+            self.tell(cwd, row)
         }
     }
     /// An assistant message can span several records. As in the ledger,
@@ -505,7 +580,8 @@ impl Member {
         .then_some(self.parts);
         self.agent.tokens = Some(sum);
     }
-    fn tell(&mut self, cwd: &Path, message: &Value<'_>) {
+    fn tell(&mut self, cwd: &Path, row: &Value<'_>) {
+        let message = &row["message"];
         // Claude Code names what it says itself in angle brackets.
         let model = message["model"].text();
         if !model.starts_with('<') {
@@ -517,14 +593,14 @@ impl Member {
                     self.agent.tools = Some(self.agent.tools.unwrap_or(0) + 1);
                     self.uses(cwd, part)
                 }
-                "text" => {
-                    let mut lines = part["text"].text().lines().map(str::trim);
-                    let line = lines.find(|line| !line.is_empty());
-                    self.agent.note(line.unwrap_or_default())
-                }
-                _ => {}
+                "text" => self.says(part["text"].text()),
+                _ => self.says(narration::logged(row, part).unwrap_or_default()),
             }
         }
+    }
+    fn says(&mut self, text: &str) {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+        self.agent.note(line.unwrap_or_default())
     }
     fn uses(&mut self, cwd: &Path, part: &Value<'_>) {
         let args = &part["input"];
@@ -554,7 +630,7 @@ impl Member {
     fn settle(&mut self, heard: i64) {
         let now = time::now();
         let status = match self.state {
-            _ if self.done => Status::Complete,
+            _ if self.workflow.done => Status::Complete,
             State::Runs if now - heard > SILENCE => Status::Lost,
             State::Runs => Status::Running,
             State::Done if self.failed => Status::Failed,

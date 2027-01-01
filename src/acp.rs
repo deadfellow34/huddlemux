@@ -14,6 +14,7 @@ mod tests;
 use crate::{
     chat::Chat,
     connection::{Capabilities, Profile},
+    failure::{self, Failure},
     json::{self, Value, quote},
     mode::Mode,
     model::{Provider, Tokens, clean, title},
@@ -529,7 +530,8 @@ impl Client {
             }
             self.cancel_permissions(out)?;
             if v["error"].exists() {
-                out.event(Event::Failure(crate::failure::Failure::agent(&v["error"])));
+                let error = &v["error"];
+                failure::tell(Failure::agent(error), &failure::words(error), out);
                 return Err(self.error(&v["error"]));
             }
             if !v["result"].exists() && method != "session/close" {

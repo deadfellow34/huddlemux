@@ -413,6 +413,115 @@ fn links_are_shown_and_never_followed() {
 }
 
 #[test]
+fn git_target_a_named_branch_diff_excludes_untracked_files() {
+    let r = Repo::new();
+    r.git(&["switch", "-q", "-c", "topic"]);
+    r.write("a.txt", "committed\n");
+    r.commit("change");
+    r.write("local.txt", "only on disk\n");
+    assert_eq!(crate::git::diff(&r.dir, "--branch local.txt").unwrap(), "");
+    assert!(
+        crate::git::diff(&r.dir, "--all local.txt")
+            .unwrap()
+            .contains("+only on disk")
+    );
+}
+
+#[test]
+fn git_target_an_explicit_name_keeps_its_initial_space_during_undo() {
+    let r = Repo::new();
+    r.write(" a.txt", "first\n");
+    r.commit("space");
+    r.write(" a.txt", "intended\n");
+    r.write("a.txt", "neighbour\n");
+    let mut history = crate::git::History::default();
+    history
+        .execute(&r.dir, "-h 1  a.txt", false, |_, _| Ok(true))
+        .unwrap();
+    assert_eq!(r.read("a.txt"), "neighbour\n");
+    assert_eq!(r.read(" a.txt"), "first\n");
+    history.execute(&r.dir, "", true, |_, _| Ok(true)).unwrap();
+    assert_eq!(r.read(" a.txt"), "intended\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_target_commands_keep_the_exact_file_during_preview_and_undo() {
+    use crate::{
+        actions::{ResultView, Supervisor},
+        chat::Chat,
+        connection::Connection,
+    };
+    let r = Repo::new();
+    r.write("file ", "start\n");
+    r.write("file", "other\n");
+    r.commit("two names");
+    r.write("file ", "selected\n");
+    r.write("file", "unchanged by undo\n");
+    let chat = Chat::at(Connection::Codex, r.dir.clone(), None).unwrap();
+    let mut work = Supervisor::default();
+    let ResultView::Git(view) = work.command(&chat, "/diff -- file ").unwrap() else {
+        panic!("missing diff");
+    };
+    assert_eq!(view.file, "file ");
+    assert!(view.patch.contains("+selected"));
+    let ResultView::Confirm(proposal) = work.command(&chat, "/undo -h 1 file ").unwrap() else {
+        panic!("missing approval");
+    };
+    work.execute(&chat, proposal.action).unwrap();
+    assert_eq!(r.read("file "), "start\n");
+    assert_eq!(r.read("file"), "unchanged by undo\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_target_an_explicit_diff_keeps_both_ends_of_the_name() {
+    let r = Repo::new();
+    r.write(" a.txt ", "original\n");
+    r.commit("space");
+    r.write(" a.txt ", "staged\n");
+    r.write("a.txt", "neighbour\n");
+    r.git(&["add", "-A"]);
+    r.write(" a.txt ", "new\n");
+    r.write("a.txt", "other\n");
+    for (scope, line) in [("--", "+new"), ("--all", "+new"), ("--staged", "+staged")] {
+        let patch = crate::git::diff(&r.dir, &format!("{scope}  a.txt ")).unwrap();
+        assert!(patch.contains(line), "{patch}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_target_a_root_keeps_spaces_and_does_not_end_at_a_carriage_return() {
+    let r = Repo::new();
+    let spaced = r.beside("repo ");
+    fs::rename(&r.dir, &spaced).unwrap();
+    assert!(crate::git::opinion::Snapshot::capture(&spaced, "--all").is_ok());
+    let odd = r.beside("repo\r");
+    fs::rename(&spaced, &odd).unwrap();
+    if let Ok(root) = crate::git::top(&odd) {
+        assert_eq!(root, odd);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_target_a_literal_backslash_never_becomes_a_directory_separator() {
+    let r = Repo::new();
+    r.write("a/b/test", "neighbour\n");
+    r.write(r"a\b/test", "original\n");
+    r.commit("two paths");
+    r.write("a/b/test", "unchanged here\n");
+    r.write(r"a\b/test", "undo this\n");
+    let mut history = crate::git::History::default();
+    history
+        .execute(&r.path(r"a\b"), "test", false, |_, _| Ok(true))
+        .unwrap();
+    assert_eq!(r.read("a/b/test"), "unchanged here\n");
+    assert_eq!(r.read(r"a\b/test"), "original\n");
+}
+
+#[test]
 fn the_older_diff_shows_a_named_untracked_file() {
     let r = Repo::new();
     r.write(ODD, "bir\niki\n");

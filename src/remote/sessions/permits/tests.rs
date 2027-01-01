@@ -29,6 +29,7 @@ impl Desk {
             at: 0,
             since: Instant::now(),
             question: Some("Testleri çalıştır".into()),
+            pictures: 0,
             title: "Testler".into(),
             asks: board.approve && page,
         });
@@ -237,6 +238,22 @@ fn the_note_says_that_there_was_more_and_hides_a_password() {
 }
 
 #[test]
+fn a_failure_is_told_without_the_keys_in_its_words() {
+    let desk = Desk::new("faults", true, true);
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(9));
+    let mut p = desk.turn.output.lock().unwrap();
+    p.fails(&format!(
+        "401 invalid x-api-key: {key}\nhttps://u:{key}@a.example/v1?k={key}"
+    ));
+    assert!(
+        p.failed && p.notice.starts_with("401 invalid"),
+        "{}",
+        p.notice
+    );
+    assert!(!p.notice.contains("a1B2") && p.notice.contains("a.example"));
+}
+
+#[test]
 fn a_place_outside_of_the_project_is_told() {
     let project = std::env::temp_dir().join("proje");
     let at = |key: &str, place: &Path| {
@@ -254,4 +271,67 @@ fn a_place_outside_of_the_project_is_told() {
         assert_eq!(at("cwd", &out), Some(true), "{out:?}");
     }
     assert_eq!(at("command", &project), None);
+}
+
+/// How the chat was told to stand while this went on beside its answer, and for how long.
+#[cfg(unix)]
+fn stood(name: &str, helper: bool, script: &[&str]) -> Vec<(String, Duration)> {
+    let desk = Desk::new(name, true, true);
+    let mut sink = desk.sink();
+    if helper {
+        let line = r#"{"type":"system","subtype":"task_started","session_id":"d","task_id":"a1","task_type":"local_agent"}"#;
+        let v = json::parse(line.as_bytes()).unwrap();
+        sink.hud.progress.agents.claude(&v)
+    }
+    let start = Instant::now();
+    let script = crate::subscription::scripted(crate::model::Provider::Claude, &script.join("; "));
+    let mut engine = Engine::with(script);
+    let (_next, rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let looks = scope.spawn(|| {
+            // The answer ends with the first look, as `worker` tells it.
+            let mut seen: Vec<(String, Duration)> = Vec::new();
+            while start.elapsed() < Duration::from_secs(4) {
+                let now = desk.op(PHONE, "stands", "").unwrap_or_else(|e| e);
+                let kind = if now.contains("Yanıt hazır") {
+                    "ready"
+                } else {
+                    ""
+                };
+                if seen.last().is_none_or(|(last, _)| last != kind) {
+                    seen.push((kind.into(), start.elapsed()))
+                }
+                thread::sleep(Duration::from_millis(20))
+            }
+            desk.board.stop.store(true, Ordering::Release);
+            seen
+        });
+        desk.turn.ends(&engine, &sink.hud);
+        assert!(between(&rx, &mut engine, &mut sink).is_none());
+        looks.join().unwrap()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_is_ready_when_its_helpers_are_done_and_the_assistant_has_spoken_of_them() {
+    let over = r#"echo '{"type":"system","subtype":"task_notification","session_id":"d","task_id":"a1","task_type":"local_agent","status":"completed"}'"#;
+    let words = r#"echo '{"type":"assistant","session_id":"d","message":{"content":[{"type":"text","text":"Hepsi geçti"}]}}'"#;
+    let ends = r#"echo '{"type":"result","subtype":"success","session_id":"d"}'"#;
+    let pause = "sleep 0.5";
+    let script = [pause, over, pause, words, pause, ends, "exec sleep 60"];
+    let seen = stood("permits-helper", true, &script);
+    let kinds: Vec<_> = seen.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["", "ready"], "{seen:?}");
+    assert!(seen[1].1 >= Duration::from_millis(1500), "{seen:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_was_left_running_does_not_hold_the_answer_back() {
+    let lives = r#"echo '{"type":"system","subtype":"background_tasks_changed","session_id":"d","tasks":[{"task_id":"b1","task_type":"local_bash","description":"npm run dev"}]}'"#;
+    let seen = stood("permits-server", false, &[lives, "exec sleep 60"]);
+    let last = seen.last().map(|(kind, _)| kind.as_str());
+    assert!(last == Some("ready") && seen.len() <= 2, "{seen:?}");
+    assert!(seen.last().unwrap().1 < Duration::from_secs(1), "{seen:?}");
 }

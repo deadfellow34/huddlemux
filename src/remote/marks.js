@@ -39,7 +39,7 @@ function rowFor(chat) {
   const { key, project } = chat
   const row = chatRow({ ...chat, id: key, project: folder(project) }, key === room?.key, () => enter(chat))
   row.firstChild.title = project
-  if (!writable) return row
+  if (!writable || chat.local) return row
   row.className = "line"
   const open = chosenRow === key
   const dots = tool("more", `${chat.title || "Yeni sohbet"}: sabitle ya da arşivle`, () => {
@@ -68,16 +68,18 @@ function marker(chat, what, words, name) {
   return button
 }
 async function markChat(chat, what, words) {
+  const session = pairing
   const on = !chat[what]
   const own = listed
   problem()
   try {
     await rpc("mark", { key: chat.key, what, on })
   } catch (e) {
+    if (session !== pairing) return
     if (e.why === "ended") return logout(e.message)
     return problem(e.message)
   }
-  if (!code) return
+  if (session !== pairing || !code) return
   // The list may have come anew meanwhile.
   const now = own === listed ? chat : chats.find(({ key }) => key === chat.key)
   if (now) now[what] = on

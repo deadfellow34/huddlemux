@@ -107,9 +107,7 @@ impl Worktree {
         {
             return Err("Ad yalnızca harf, rakam, - ve _ içerebilir.".into());
         }
-        let root = PathBuf::from(
-            read(dir, &["rev-parse", "--show-toplevel"])?.trim_end_matches(['\r', '\n']),
-        );
+        let root = super::top(dir)?;
         if !root.is_absolute() {
             return Err("Git kökü göreli.".into());
         }

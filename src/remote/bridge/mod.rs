@@ -458,15 +458,10 @@ impl Project {
         }
         match op {
             "rules" => {
-                if v["set"].yes() {
-                    if !self.write {
-                        return Err(READ_ONLY.into());
-                    }
-                    let rules = crate::rules::Rules::from_value(&v["rules"]);
-                    rules.save()?;
-                    return Ok(rules.encode());
+                if v["set"].yes() && !self.write {
+                    return Err(READ_ONLY.into());
                 }
-                return Ok(crate::rules::Rules::read().encode());
+                return crate::rules::serve(&crate::system::own()?, v);
             }
             "usage" => {
                 let days = v["days"]
@@ -729,12 +724,12 @@ impl Project {
                         return Err(crate::checkpoint::AT_WORK.into());
                     }
                     crate::checkpoint::Checkpoint::restore(&self.root.dir, v["item_id"].text())?;
-                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
+                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir)?;
                     return Ok(crate::checkpoint::encode_list(&all));
                 }
                 "capture" | "restore" => return Err(READ_ONLY.into()),
                 _ => {
-                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir);
+                    let all = crate::checkpoint::Checkpoint::list(&self.root.dir)?;
                     return Ok(crate::checkpoint::encode_list(&all));
                 }
             },
@@ -1256,6 +1251,7 @@ pub fn features() -> Vec<&'static str> {
         author::FEATURE,
         keeper::FEATURE,
         keeper::ONCE,
+        keeper::REVISIONS,
         week::FEATURE,
         rounds::FEATURE,
         rounds::ASKS,

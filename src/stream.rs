@@ -117,6 +117,10 @@ pub enum Event {
     Session(String),
     Stop(String),
     Failure(crate::failure::Failure),
+    /// What the assistant said about the failure before this, where Huddlemux knows no reason.
+    /// These are its own words, in one line, short and without what signs somebody in. They
+    /// are for the card alone and for no report.
+    Reason(String),
 }
 /// Codex begins its answer anew. The first half stays, as nothing can be taken back.
 pub(crate) const AGAIN: &str = "Bağlantı koptu, yanıt baştan yazılıyor.";

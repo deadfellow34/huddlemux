@@ -109,6 +109,15 @@ fn a_chat_without_a_word_is_not_listed() {
         assert_eq!(all.len(), told.len() + 2);
         assert!(all.contains(&"menus".into()) && all.contains(&"system".into()));
     }
+    // Without a name of its own it is called by the first words, as in every other assistant.
+    let named = |idx: &Index, id: &str| {
+        let of =
+            |log: &&Log| matches!(&log.source, crate::connection::Source::Remote(r) if r == id);
+        idx.local.iter().find(of).unwrap().title.clone()
+    };
+    assert_eq!(named(&idx, "asked"), "Selam");
+    assert_eq!(named(&idx, "named"), "Kargo");
+    assert!(named(&idx, "menus").is_empty() && named(&idx, "used").is_empty());
     // One that is open right now is listed, and so is one whose first question has just gone.
     let agy = crate::connection::Connection::LocalAcp(crate::connection::Profile::Antigravity);
     let open = crate::system::session_lock(agy, "menus").unwrap();

@@ -11,26 +11,27 @@ pub use stay::Stay;
     target_os = "macos",
     all(
         target_os = "linux",
-        target_env = "gnu",
+        any(target_env = "gnu", target_env = "musl"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod native {
-    use std::{
-        ffi::{c_int, c_ulong},
-        io,
-    };
+    use std::{ffi::c_int, io};
 
+    #[cfg(target_env = "musl")]
+    type Request = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type Request = std::ffi::c_ulong;
     #[cfg(target_os = "macos")]
-    type Flag = c_ulong;
+    type Flag = std::ffi::c_ulong;
     #[cfg(target_os = "linux")]
     type Flag = u32;
     #[cfg(target_os = "macos")]
-    const SPEC: (usize, usize, usize, c_ulong) = (20, 16, 17, 0x40087468);
+    const SPEC: (usize, usize, usize, Request) = (20, 16, 17, 0x40087468);
     #[cfg(target_os = "linux")]
-    const SPEC: (usize, usize, usize, c_ulong) = (32, 6, 5, 0x5413);
+    const SPEC: (usize, usize, usize, Request) = (32, 6, 5, 0x5413);
 
-    // sys/termios.h (Darwin) and bits/termios-struct.h (glibc).
+    // Darwin termios, and the glibc/musl layout for Linux x86-64 and arm64.
     #[derive(Default, Clone, Copy)]
     #[repr(C)]
     struct Termios {
@@ -40,11 +41,14 @@ mod native {
         cc: [u8; SPEC.0],
         speeds: [Flag; 2],
     }
+    #[cfg(target_os = "linux")]
+    const _: () = assert!(size_of::<Termios>() == 60 && std::mem::offset_of!(Termios, cc) == 17);
+
     unsafe extern "C" {
         fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int;
         fn tcsetattr(fd: c_int, when: c_int, mode: *const Termios) -> c_int;
         fn cfmakeraw(mode: *mut Termios);
-        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn ioctl(fd: c_int, request: Request, ...) -> c_int;
     }
     pub struct Guard(Termios);
     impl Guard {
@@ -119,7 +123,7 @@ pub fn row() -> Option<usize> {
     target_os = "macos",
     all(
         target_os = "linux",
-        target_env = "gnu",
+        any(target_env = "gnu", target_env = "musl"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]

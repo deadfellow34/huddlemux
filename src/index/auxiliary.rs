@@ -145,6 +145,14 @@ impl Index {
                 && log.title.is_empty()
                 && log.calls.is_empty()
                 && crate::chat::antigravity_unasked(transcript(&log).as_deref());
+            // Until agy has given it a name it is called by what the user said first.
+            if log.title.is_empty()
+                && !log.silent
+                && let Some(text) =
+                    transcript(&log).and_then(|p| crate::chat::antigravity_first(&p))
+            {
+                (log.title, log.first) = crate::naming::both(&text)
+            }
             if let Some(path) = transcript(&log)
                 && let Some(revision) = revision(&path)
             {

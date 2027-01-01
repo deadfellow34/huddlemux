@@ -67,7 +67,7 @@ const UNSAVED: &str =
 pub enum Event {
     /// The pause after a change is over.
     Due,
-    Written(Result<(), String>),
+    Written(u64, Result<(), String>),
     /// The files of someone who wants nothing kept are gone.
     Cleared(Result<(), String>),
     Window(frame::Sight),
@@ -139,7 +139,7 @@ pub(crate) struct Keep {
     store: Option<Arc<Mutex<Store>>>,
     /// Why nothing can be saved.
     pub trouble: String,
-    /// What the file says, as far as it is known.
+    /// The last snapshot read or scheduled. Only its own save result can invalidate it.
     written: Option<Arc<Kept>>,
     ticket: u64,
     pause: Pause,
@@ -272,7 +272,10 @@ fn quiet(msg: &Msg) -> bool {
         Msg::Wire(w) => !matches!(w.value, Output::Done(..) | Output::Steering(_)),
         Msg::Ssh(event) => match event.as_ref() {
             Ui::Pulse => true,
-            Ui::Result(_, _, _, _, op, _) => !matches!(op, Op::Run | Op::Queue | Op::Steer(_)),
+            Ui::Result(_, _, _, _, op, _) => !matches!(
+                op,
+                Op::Run | Op::Queue | Op::Steer(_) | Op::Receipt | Op::PriorReceipt
+            ),
             _ => false,
         },
         Msg::Elsewhere(event) => event.quiet(),
@@ -315,8 +318,12 @@ fn connecting(phase: &str) -> bool {
 fn unheard(t: &Tab) -> Option<&Doc> {
     let a = t.docs.last()?.attempt.as_deref()?;
     let logged = match &t.ssh {
-        // The other computer has the message when it answers.
-        Some(far) => far.delivery.claimed_row().is_some() || !(far.starting || far.unsure),
+        // Tracked sends use their own receipt-bound copies below.
+        Some(far) => {
+            far.delivery.tracked()
+                || far.delivery.claimed_row().is_some()
+                || !(far.starting || far.unsure)
+        }
         None => t.chat.id.is_some() && !t.chat.connection.api() && !connecting(&a.phase),
     };
     // It would have gone out by itself later. The next run asks.
@@ -339,7 +346,9 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         // Recover a valid edit as a whole. An empty edit would be rejected,
         // so keep the original attachment list together with its wording.
         let (text, files) = match &editing {
-            Some((id, edit)) if *id == e.id => (edit, f.pictures_during_edit(e.id)),
+            Some((id, edit)) if *id == e.id && edit.len() <= file::TEXT && !edit.contains('\0') => {
+                (edit, f.pictures_during_edit(e.id))
+            }
             _ => (&e.text, f.pictures(e.id)),
         };
         Waiting {
@@ -348,6 +357,10 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         }
     });
     let mut words = Words {
+        cut: t.ssh.is_none()
+            && editing
+                .as_ref()
+                .is_some_and(|(_, edit)| edit.len() > file::TEXT),
         pictures: pictures::selections(&t.pictures),
         along: t.along.clone(),
         queue: queue.collect(),
@@ -392,11 +405,20 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
     if !t.answering() && answer != Some(number(text.trim_end())) {
         words.text = text
     }
-    // It has not gone out yet.
+    // A live hold can share the draft. Recovered cards always need a click.
+    let mut cards = Vec::new();
     if let Some(held) = &t.held {
-        words.text = crate::follow::before(&held.message.text, &words.text);
-        let pictures = pictures::selections(&held.message.pictures);
-        words.pictures.splice(0..0, pictures);
+        let combined = crate::follow::before(&held.message.text, &words.text);
+        let inline = !t.held_recovered()
+            && combined.len() <= file::TEXT
+            && held.message.pictures.len() + words.pictures.len() <= huddlemux_core::picture::MOST;
+        if inline {
+            words.text = combined;
+            words
+                .pictures
+                .splice(0..0, pictures::selections(&held.message.pictures));
+        }
+        cards.extend(held.cards().skip(usize::from(inline)));
     }
     // If no named queue owns this edit, recover what fits as an unsent
     // draft. A normal SSH edit is kept separately above.
@@ -414,22 +436,53 @@ fn words(t: &Tab, answer: Option<u64>) -> Words {
         words.text = crate::follow::before(sent, &words.text);
         words.along = along.join(std::mem::take(&mut words.along))
     }
+    // These deliveries may still succeed on the host. Keep them available
+    // for manual review, never as rows that can be sent automatically.
+    if let Some(s) = &t.ssh {
+        for pending in s.delivery.outstanding() {
+            words.sent = true;
+            cards.push(pending);
+        }
+        // A newer receipt may have failed before an older one arrived.
+        // Preserve equal entries, including cards from previous runs.
+        cards.sort_by_key(|&(turn, _)| turn);
+    }
+    let returned = cards.first().and_then(|&(turn, _)| t.returned_before(turn));
+    let clicked = t.held.as_ref().and_then(|held| held.restored.as_ref());
+    if let Some(prefix) = clicked.or(returned.as_ref())
+        && t.still_has_prefix_files(prefix)
+    {
+        words.restored = Some(file::Prefix::new(
+            prefix.text.trim_end(),
+            &pictures::selections(&prefix.pictures),
+        ));
+    }
+    words
+        .held
+        .extend(cards.into_iter().map(|(_, message)| Waiting {
+            text: message.text.clone(),
+            pictures: pictures::selections(&message.pictures),
+        }));
     // An earlier chat of a message that came back stands beside the box again.
     let boxed = words.along.spoken(words.text.clone());
-    if let Some(last) = unheard(t).filter(|last| last.raw.trim() != boxed.trim()) {
-        words.sent = true;
+    if let Some(last) = unheard(t) {
         let last = Waiting {
             text: last.raw.clone(),
             pictures: pictures::selections(&last.pictures),
         };
+        if last.text.trim() == boxed.trim() && last.pictures == words.pictures {
+            return words.bounded();
+        }
+        words.sent = true;
         let free = words.pictures.is_empty() && words.along.is_empty();
         if words.text.trim().is_empty() && free {
             (words.text, words.pictures) = (last.text, last.pictures)
-        } else if words.queue.len() < file::WAITING {
+        } else if t.ssh.is_none() && words.queue.len() < file::WAITING {
             words.queue.insert(0, last)
         } else {
-            words.text = format!("{}\n\n{}", last.text, words.text);
-            words.pictures.splice(0..0, last.pictures);
+            // A host refresh replaces the SSH queue. An unanswered message
+            // has no host row, and must not displace a full local queue either.
+            words.held.push(last)
         }
     }
     words.bounded()
@@ -514,11 +567,16 @@ fn write(store: &Mutex<Store>, kept: &Kept, ticket: u64) -> Result<(), String> {
     let mut store = store.lock().map_err(|_| "Taslaklar kaydedilemedi.")?;
     store.write(kept, ticket)
 }
-/// Writes while Huddlemux ends, but does not keep it from ending.
-fn write_last(store: Arc<Mutex<Store>>, kept: Arc<Kept>, ticket: u64) {
+/// Finishes a save or an explicit clear without holding up shutdown indefinitely.
+fn write_last(store: Arc<Mutex<Store>>, kept: Option<Arc<Kept>>, ticket: u64) {
     let (done, over) = mpsc::channel();
     let work = move || {
-        let _ = write(&store, &kept, ticket);
+        if let Ok(mut store) = store.lock() {
+            let _ = match kept {
+                Some(kept) => store.write(&kept, ticket),
+                None => store.clear(ticket),
+            };
+        }
         let _ = done.send(());
     };
     if thread::Builder::new().spawn(work).is_ok() {
@@ -603,13 +661,17 @@ impl App {
                 }
                 Err(_) => true,
             };
-            return changed
-                && self.tabs.iter().any(|t| {
-                    t.id == *id
-                        && t.turn == *turn
-                        && t.followups.direction.is_some()
-                        && t.ssh.as_ref().is_some_and(|s| s.space == *space)
-                });
+            return self.tabs.iter().any(|t| {
+                t.id == *id
+                    && t.turn == *turn
+                    && t.ssh.as_ref().is_some_and(|s| {
+                        s.space == *space
+                            && (changed && t.followups.direction.is_some()
+                                || result
+                                    .as_ref()
+                                    .is_ok_and(|(_, v)| s.delivery.poll_changes_draft(v)))
+                    })
+            });
         }
         let Msg::Wire(w) = msg else {
             return false;
@@ -652,8 +714,10 @@ impl App {
     pub(crate) fn keep_event(&mut self, event: Event) -> Task<Msg> {
         match event {
             Event::Due => return self.due(Instant::now()),
-            Event::Written(Ok(())) => self.keep.trouble.clear(),
-            Event::Written(Err(e)) => return self.not_written(e),
+            // A late result says nothing about a more recent save or clear.
+            Event::Written(ticket, _) if ticket != self.keep.ticket => {}
+            Event::Written(_, Ok(())) => self.keep.trouble.clear(),
+            Event::Written(_, Err(e)) => return self.not_written(e),
             Event::Cleared(Ok(())) => {}
             Event::Cleared(Err(_)) => {
                 let words = "Saklanan yazıların silinemedi. Huddlemux klasörünün iznini denetle ve ayarı yeniden kapat.";
@@ -758,11 +822,11 @@ impl App {
         };
         let save = blocking(
             move || write(&store, &kept, ticket),
-            |done| Event::Written(done).into(),
+            move |done| Event::Written(ticket, done).into(),
         );
         Task::batch([look, save])
     }
-    /// The state to write. None when the file says it already.
+    /// The state to write. None when an identical save was already scheduled.
     fn next_write(&mut self) -> Option<(Arc<Mutex<Store>>, Arc<Kept>, u64)> {
         let store = self.keep.store.clone().filter(|_| self.prefs.resume)?;
         let kept = Arc::new(self.kept());
@@ -861,7 +925,21 @@ impl App {
     /// Huddlemux ends: the last saving, which waits a bounded time.
     pub(crate) fn keep_last(&mut self) -> impl FnOnce() + Send + 'static {
         self.keep.over = true;
-        let last = self.next_write();
+        // A task scheduled just before exit may never run. Reuse its ticket
+        // so a completed operation is skipped under the same store lock.
+        let last = self
+            .next_write()
+            .map(|(store, kept, ticket)| (store, Some(kept), ticket))
+            .or_else(|| {
+                let ticket = self.keep.ticket;
+                let store = self.keep.store.clone().filter(|_| ticket > 0)?;
+                let kept = if self.prefs.resume {
+                    Some(self.keep.written.clone()?)
+                } else {
+                    None
+                };
+                Some((store, kept, ticket))
+            });
         move || {
             if let Some((store, kept, ticket)) = last {
                 write_last(store, kept, ticket)
@@ -888,7 +966,7 @@ impl App {
             // Only once, whatever comes in the meantime.
             Msg::Closed if !std::mem::replace(&mut self.keep.said, true) => {
                 let (store, kept, ticket) = self.next_write()?;
-                let last = move || write_last(store, kept, ticket);
+                let last = move || write_last(store, Some(kept), ticket);
                 Some(blocking(last, |()| Msg::Closed))
             }
             _ => None,

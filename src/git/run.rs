@@ -120,7 +120,7 @@ impl Running {
             .spawn()
             .map_err(unstarted)?;
         #[cfg(windows)]
-        let tree = crate::process_tree::Tree::attach(&child);
+        let tree = crate::process_tree::Tree::attach_lasting(&child);
         let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -492,10 +492,11 @@ impl Place {
         // With a line break in a folder name the two cannot be told apart. Guessing could end
         // in another repository.
         let (root, git) = both
-            .split_once(['\r', '\n'])
-            .map(|(root, git)| (root, git.trim_start_matches('\n')))
-            .filter(|(root, git)| !root.is_empty() && !git.contains('\n'))
+            .split_once('\n')
+            .filter(|(root, git)| !root.is_empty() && !git.is_empty() && !git.contains('\n'))
             .ok_or("Git deposunun yeri okunamadı. Başka bir klasör seç.")?;
+        #[cfg(windows)]
+        let root = root.strip_suffix('\r').unwrap_or(root);
         Ok(Self {
             root: root.into(),
             git: git.into(),
@@ -507,7 +508,7 @@ impl Place {
     }
 }
 
-const SEALED: &str = "Git deposuna yazılamıyor. .git klasörünün izinlerini kontrol et.";
+pub(super) const SEALED: &str = "Git deposuna yazılamıyor. .git klasörünün izinlerini kontrol et.";
 /// Git's complaint in English, turned into something the user can act on.
 pub(super) fn explain(err: &str) -> String {
     let other = || format!("Git işlemi başarısız. {}", gist(err));

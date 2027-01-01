@@ -37,6 +37,9 @@ fn run_both(
     env: &[(&str, &str)],
 ) -> Result<(String, String), String> {
     let mut cmd = Command::new(crate::discovery::tool(bin, dir));
+    if bin == "git" {
+        crate::git::remove_repository_env(&mut cmd);
+    }
     cmd.envs(env.iter().copied());
     system::background(&mut cmd)
         .current_dir(dir)
@@ -378,6 +381,10 @@ pub fn decode_services(v: &Value<'_>) -> Services {
 
 // --- #5 Git Hunk Parser & Single-Hunk Reverter ---
 
+mod hunk_file;
+#[cfg(test)]
+mod hunk_tests;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffHunk {
     pub file: String,
@@ -401,10 +408,16 @@ pub fn list_hunks(dir: &Path) -> Result<Vec<DiffHunk>, String> {
         dir,
         "git",
         &[
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--full-index",
             "--unified=3",
         ],
@@ -454,13 +467,16 @@ pub fn parse_hunks(diff: &str) -> Vec<DiffHunk> {
             flush(&mut out, &cur_file, &file_header, &cur_head, &mut cur_hunk);
             file_header.clear();
             file_header.push(line.to_owned());
-            cur_file = line.split(" b/").nth(1).unwrap_or("").trim().to_owned();
+            cur_file.clear();
         } else if line.starts_with("@@ ") {
             flush(&mut out, &cur_file, &file_header, &cur_head, &mut cur_hunk);
             cur_head = line.to_owned();
             cur_hunk.push(line.to_owned());
         } else if cur_hunk.is_empty() {
             if !file_header.is_empty() {
+                if let Some(name) = hunk_file::name(line) {
+                    cur_file = name;
+                }
                 file_header.push(line.to_owned());
             }
         } else {
@@ -477,24 +493,25 @@ pub fn revert_hunk(dir: &Path, patch: &str) -> Result<(), String> {
         return Err("Geçersiz yama bloğu.".into());
     }
     let root = crate::git::top(dir)?;
-    if !list_hunks(&root)?.iter().any(|h| h.patch == patch) {
-        return Err("Dosya değişti. Blokları yenile.".into());
-    }
-    let mut cmd = Command::new("git");
-    system::background(&mut cmd)
-        .current_dir(root)
-        .args(["apply", "-R", "-"])
+    let block = list_hunks(&root)?
+        .into_iter()
+        .find(|h| h.patch == patch)
+        .ok_or("Dosya değişti. Blokları yenile.")?;
+    let mut git = crate::git::command(&root);
+    #[cfg(unix)]
+    let access = hunk_file::Access::before(&mut git, &root, &block.file)?;
+    let patch = hunk_file::content(&block.patch);
+    let mut child = git
+        .args(["apply", "--whitespace=nowarn", "-R", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd
         .spawn()
         .map_err(|e| format!("git apply başlatılamadı: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(patch.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
+    let sent = child
+        .stdin
+        .take()
+        .map(|mut input| input.write_all(patch.as_bytes()))
+        .transpose();
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!(
@@ -502,6 +519,9 @@ pub fn revert_hunk(dir: &Path, patch: &str) -> Result<(), String> {
             clean(&String::from_utf8_lossy(&out.stderr))
         ));
     }
+    sent.map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    access.restore()?;
     Ok(())
 }
 
@@ -528,7 +548,7 @@ pub fn decode_hunks(v: &Value<'_>) -> Vec<DiffHunk> {
         .iter()
         .take(60)
         .map(|x| DiffHunk {
-            file: clean(x["file"].text()),
+            file: hunk_file::literal(x["file"].text()).unwrap_or_default(),
             header: clean(x["header"].text()),
             preview: x["preview"].text().to_owned(),
             patch: x["patch"].text().to_owned(),
@@ -629,6 +649,34 @@ fn tail_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_git_environment_cannot_redirect_a_hunk() {
+        const TARGET: &str = "HMUX_HUNK_TARGET_TEST";
+        if let Some(root) = std::env::var_os(TARGET) {
+            let root = PathBuf::from(root);
+            let blocks = list_hunks(&root).unwrap();
+            assert_eq!(blocks.len(), 1);
+            revert_hunk(&root, &blocks[0].patch).unwrap();
+            return;
+        }
+        let chosen = crate::git::fixture::Repo::new();
+        let other = crate::git::fixture::Repo::new();
+        for repo in [&chosen, &other] {
+            repo.write("a.txt", "edit\n");
+        }
+        other.write("alt/b.txt", "another edit\n");
+        let outcome = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(TARGET, &chosen.dir)
+            .env("GIT_DIR", other.path(".git"))
+            .env("GIT_WORK_TREE", &other.dir)
+            .output()
+            .unwrap();
+        assert!(outcome.status.success(), "{outcome:?}");
+        assert_eq!(other.read("a.txt"), "edit\n");
+        assert_eq!(chosen.read("a.txt"), "bir\niki\nüç\n");
+    }
 
     #[test]
     fn a_block_of_a_file_with_crlf_is_reverted() {

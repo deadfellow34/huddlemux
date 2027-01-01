@@ -1,8 +1,11 @@
 //! The questions of a window about old chats. For this computer and for one over SSH they
 //! are the same, and so are the answers.
 use super::{
-    Change, Places, Plan, Policy, apply, begin, due, look, place::chat_id, safe::remember,
-    settings::USUAL, state,
+    Change, Places, Plan, Policy, begin, due,
+    place::{self, chat_id},
+    safe::remember,
+    settings::USUAL,
+    state,
 };
 use crate::{
     accounts::Account,
@@ -16,7 +19,6 @@ const WAIT: Duration = Duration::from_millis(1500);
 const KEPT: usize = 5000;
 const BAD: &str = "Eski sohbetler için gelen istek geçersiz.";
 const NO_ACCOUNT: &str = "Bu hesap artık yok.";
-const COUNTING: &str = "Sohbetler hâlâ sayılıyor. Birazdan yeniden dene.";
 
 /// A request as it goes over the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +30,11 @@ pub enum Ask {
     Set {
         change: Change,
         sure: bool,
+    },
+    /// A window confirms only the impact it actually displayed.
+    Confirmed {
+        change: Change,
+        plan: Plan,
     },
     /// Clears up if that is due.
     Sweep,
@@ -51,6 +58,11 @@ impl Ask {
                     change.encode()
                 )
             }
+            Self::Confirmed { change, plan } => format!(
+                r#""action":"set","change":{},"sure":true,"preview":{},"keep":[{keep}]"#,
+                change.encode(),
+                plan.encode()
+            ),
             Self::Sweep => format!(r#""action":"sweep","keep":[{keep}]"#),
         };
         format!(r#""op":"{}",{about}"#, super::FEATURE)
@@ -84,11 +96,14 @@ pub(super) fn answer_in(places: &Places, v: &Value<'_>) -> Result<String, String
         "plan" => return Ok(plan(places, change()?, &keep()?)?.encode()),
         "set" => {
             let (change, keep) = (change()?, keep()?);
-            // Whoever has not seen the number has not agreed to it.
-            if !v["sure"].yes() && plan(places, change, &keep)?.chats > 0 {
-                return Err("Bu seçim sohbet siler, önce onaylaman gerekiyor.".into());
-            }
-            apply(places, change, keep)?
+            let preview = if !v["sure"].yes() {
+                Some(Plan::default())
+            } else if v["preview"].exists() {
+                Some(Plan::parse(&v["preview"]).ok_or(BAD)?)
+            } else {
+                None // Older clients send only an explicit yes.
+            };
+            super::policy::apply_checked(places, change, keep, preview)?
         }
         "sweep" => {
             let keep = keep()?;
@@ -128,13 +143,16 @@ pub fn plan(places: &Places, change: Change, keep: &HashSet<String>) -> Result<P
     if days.is_none() && limit.is_none() {
         return Ok(Plan::default());
     }
-    let look = look(places, WAIT).ok_or(COUNTING)?;
-    let days = days.map(|days| Plan::days(&look, days)).unwrap_or_default();
-    let limit = limit.map(|limit| Plan::limit(places, &look, limit, keep));
-    let limit = limit.transpose()?;
-    Ok(match limit {
-        // Both take the oldest, so one is a part of the other.
-        Some(limit) if limit.chats >= days.chats => limit,
-        _ => days,
-    })
+    // Previews and decisions must include imports and restorations since
+    // the last status refresh. Only the settings display may reuse that scan.
+    let look = place::look(&places.projects());
+    if let Err(why) = look.complete() {
+        // The next attempt must recheck the folders, even if it comes right away.
+        super::run::forget(places);
+        return Err(why.into());
+    }
+    match limit {
+        Some(limit) => Plan::combined(places, &look, limit, keep, days),
+        None => Ok(days.map(|days| Plan::days(&look, days)).unwrap_or_default()),
+    }
 }

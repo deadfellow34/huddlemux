@@ -55,8 +55,7 @@ impl Work {
         }
     }
     pub fn command(&mut self, line: &str, chat: &Chat) -> Option<Result<(), String>> {
-        let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let arg = rest.trim();
+        let (verb, arg) = huddlemux_core::actions::command_parts(line);
         Some(match verb {
             "/agents" | "/agent" | "/run" | "/stop" | "/wait" | "/output" => {
                 self.jobs.command(verb, arg, chat)

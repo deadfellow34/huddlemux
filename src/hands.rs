@@ -17,6 +17,7 @@ use crate::{
 use std::sync::{Arc, mpsc};
 
 mod desk;
+mod native;
 mod place;
 mod seat;
 #[cfg(test)]
@@ -160,7 +161,11 @@ fn at_first(chat: &Chat) -> Mode {
     }
 }
 /// The same in the first line that it gets.
-pub(crate) const HELLO: &str = r#","sdkMcpServers":["huddlemux"]"#;
+const HELLO: &str = r#","sdkMcpServers":["huddlemux"]"#;
+const MIXED: &str = r#","sdkMcpServers":["huddlemux"],"hooks":{"PreToolUse":[{"matcher":"^(Agent|Task)$","hookCallbackIds":["huddlemux-room"]}]}"#;
+fn mixed(chat: &Chat) -> bool {
+    chat.hands.by == By::Both && chat.subagent_limit.is_some()
+}
 /// The program with which Claude Code is started learns of the tools like this.
 pub(crate) fn flags() -> [String; 2] {
     let server = format!(r#"{{"mcpServers":{{"{SERVER}":{{"type":"sdk","name":"{SERVER}"}}}}}}"#);
@@ -169,22 +174,39 @@ pub(crate) fn flags() -> [String; 2] {
 
 /// Takes the lines for the tools out of what Claude Code says. They are answered at once,
 /// also while a card is open or nobody reads the chat.
-pub(crate) struct Ear(mpsc::Sender<Word>);
+pub(crate) struct Ear(mpsc::Sender<Word>, bool);
 impl Ear {
     pub(crate) fn takes(&self, line: &[u8]) -> bool {
         let head = &line[..line.len().min(512)];
         let near = |word: &[u8]| head.windows(word.len()).any(|part| part == word);
-        if line.len() > LINE || !near(b"control_request") || !near(b"mcp_message") {
+        let control =
+            near(b"control_request") && (near(b"mcp_message") || self.1 && near(b"hook_callback"));
+        // A tool result can precede the type field, even on a very long line.
+        let watch = self.1
+            && (line.len() > head.len()
+                || near(b"\"system\"")
+                || near(b"control_cancel_request")
+                || near(b"\"user\""));
+        if !(control || watch) {
             return false;
         }
         let Some(v) = crate::json::parse(line) else {
             return false;
         };
+        if v["type"].text() != "control_request" {
+            // Keep native launches and completions in pipe order with the MCP calls.
+            if watch && let Some(event) = native::event(&v) {
+                let _ = self.0.send(Word::Native(event));
+            }
+            return false;
+        }
         let request = &v["request"];
-        v["type"].text() == "control_request"
-            && request["subtype"].text() == "mcp_message"
-            && request["server_name"].text() == SERVER
-            && self.0.send(Word::Line(line.to_vec())).is_ok()
+        let ours = match request["subtype"].text() {
+            "mcp_message" => line.len() <= LINE && request["server_name"].text() == SERVER,
+            "hook_callback" => self.1 && request["callback_id"].text() == "huddlemux-room",
+            _ => false,
+        };
+        ours && self.0.send(Word::Line(line.to_vec())).is_ok()
     }
 }
 /// A permission that a sub-agent waits for.
@@ -210,7 +232,10 @@ impl Hands {
         let (tx, rx) = mpsc::channel();
         let desk = Arc::new(Desk::new(chat, tx.clone(), run));
         desk::attend(desk.clone(), rx, say)?;
-        Ok((Self(desk), Ear(tx)))
+        Ok((Self(desk), Ear(tx, mixed(chat))))
+    }
+    pub(crate) fn hello(&self) -> &'static str {
+        if self.0.mixed() { MIXED } else { HELLO }
     }
     /// What counts for those that begin from now on.
     pub(crate) fn lead(&self, chat: &Chat) {

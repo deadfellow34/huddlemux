@@ -287,6 +287,47 @@ fn a_choice_is_there_after_a_restart_and_only_for_its_chat() {
     assert!(shelf.keep(CODEX, &"a".repeat(300), "", size).is_err());
 }
 #[test]
+fn a_file_we_cannot_read_is_not_replaced_by_one_new_choice() {
+    let home = dir("unreadable");
+    let file = home.0.join("context-sizes.json");
+    let shelf = Shelf::at(&home.0);
+    shelf.keep(CODEX, "one", "", Some(Size::Largest)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read(&file).is_err();
+        let result = shelf.keep(CLAUDE, "two", "", Some(Size::Largest));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!unreadable || result.is_err());
+        assert_eq!(shelf.of(CODEX, "one", ""), Some(Size::Largest));
+    }
+    for data in [
+        vec![b' '; 1024 * 1024 + 1],
+        br#"{"version":2,"chats":[]}"#.to_vec(),
+    ] {
+        fs::write(&file, &data).unwrap();
+        assert!(shelf.keep_usual(CODEX, Size::Largest).is_err());
+        assert_eq!(fs::read(&file).unwrap(), data);
+    }
+}
+#[test]
+fn a_damaged_context_row_cannot_target_the_local_chat_or_discard_other_choices() {
+    let home = dir("damaged-row");
+    let file = home.0.join("context-sizes.json");
+    let shelf = Shelf::at(&home.0);
+    for data in [
+        r#"{"version":1,"usual":[],"chats":[["codex","one",null,"largest",1]]}"#,
+        r#"{"version":1,"usual":[],"chats":{"other":"choices"}}"#,
+        r#"{"version":1,"usual":[["unknown","largest"]],"chats":[]}"#,
+    ] {
+        fs::write(&file, data).unwrap();
+        assert_eq!(shelf.of(CODEX, "one", ""), None);
+        assert!(shelf.keep_usual(CLAUDE, Size::Largest).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+    }
+}
+#[test]
 fn a_damaged_file_is_kept_beside_the_new_one() {
     let home = dir("damaged");
     let file = home.0.join("context-sizes.json");
@@ -304,6 +345,22 @@ fn a_damaged_file_is_kept_beside_the_new_one() {
     assert_eq!(shelf.usual(CODEX), Size::Auto);
     assert_eq!(shelf.of(CODEX, "a", ""), None);
     assert_eq!(shelf.of(CLAUDE, "c", ""), Some(Size::Largest));
+}
+#[test]
+fn another_program_that_hangs_does_not_hold_up_the_window() {
+    let home = dir("held");
+    let shelf = Shelf::at(&home.0);
+    let size = Some(Size::Largest);
+    shelf.keep(CODEX, "bir", "", size).unwrap();
+    let held = crate::system::lock(&home.0.join("context-sizes.lock"), true).unwrap();
+    let start = std::time::Instant::now();
+    assert!(shelf.keep(CODEX, "iki", "", size).is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    // What stands there can be read all the same.
+    assert_eq!(shelf.of(CODEX, "bir", ""), size);
+    drop(held);
+    shelf.keep(CODEX, "iki", "", size).unwrap();
+    assert_eq!(shelf.of(CODEX, "iki", ""), size);
 }
 #[test]
 fn the_oldest_choices_make_room() {

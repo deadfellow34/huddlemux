@@ -13,11 +13,13 @@ fn app() -> App {
     a
 }
 fn tells(a: &mut App, words: &str) {
-    let turn = a.current().turn;
+    hears(a, a.current().turn, Event::Next(words.into()))
+}
+fn hears(a: &mut App, turn: u64, event: Event) {
     let _ = a.update(Msg::Wire(crate::worker::Wire {
         id: a.current().id,
         turn,
-        value: Output::Notice(Event::Next(words.into())),
+        value: Output::Notice(event),
         #[cfg(feature = "visual-test")]
         arrived: Instant::now(),
     }));
@@ -91,4 +93,15 @@ fn long_words_end_before_the_edge_and_are_taken_whole() {
     assert_eq!(a.current().draft.text(), long.trim());
     tells(&mut a, &"a ".repeat(MOST));
     assert!(a.next_words().is_none());
+}
+/// Codex can give up a goal after its answer has ended.
+#[test]
+fn a_notice_between_two_turns_is_shown() {
+    let mut a = app();
+    let says = "Codex hedefte durdu, hedefin token bütçesi bitti.";
+    let turn = a.current().turn;
+    hears(&mut a, turn + 1, Event::Notice(says.into()));
+    assert_eq!(a.current().notice, "", "it is of another turn");
+    hears(&mut a, turn, Event::Notice(says.into()));
+    assert_eq!(a.current().notice, says);
 }

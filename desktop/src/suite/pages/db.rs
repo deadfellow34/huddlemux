@@ -37,7 +37,7 @@ impl App {
             column![title, answer].spacing(8).into()
         };
         let ready = !p.db_busy;
-        let add = Some(Act::DbInject.into()).filter(|_| !p.db_output.trim().is_empty());
+        let add = (!p.db_output.trim().is_empty()).then_some(Act::DbInject.into());
         let schema = ready.then(|| Act::DbSchema.into());
         let run = (ready && !p.db_sql.trim().is_empty()).then(|| Act::DbRun.into());
         Page::new(column![form(fields, c), answer])

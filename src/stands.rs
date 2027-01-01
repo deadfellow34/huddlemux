@@ -72,6 +72,8 @@ pub struct Stand {
     pub agents: usize,
     /// Commands that were left running.
     pub tasks: usize,
+    /// Those of them that show no page. The others are servers and never end.
+    pub jobs: usize,
     /// Since when it stands so, in Unix seconds.
     pub since: i64,
     /// The assistant is gone. What it has asked waits for the next message.
@@ -98,12 +100,13 @@ impl Stand {
     }
     fn write(&self) -> String {
         format!(
-            r#"{{"bin":{},"session":{},"mood":"{}","agents":{},"tasks":{},"since":{},"rests":{}}}"#,
+            r#"{{"bin":{},"session":{},"mood":"{}","agents":{},"tasks":{},"jobs":{},"since":{},"rests":{}}}"#,
             quote(&self.bin),
             quote(&self.session),
             self.mood.name(),
             self.agents,
             self.tasks,
+            self.jobs,
             self.since,
             self.rests
         )
@@ -116,6 +119,8 @@ impl Stand {
             mood: Mood::parse(v["mood"].text())?,
             agents: v["agents"].number::<usize>()?.min(999),
             tasks: v["tasks"].number::<usize>()?.min(999),
+            // An older program does not tell them apart.
+            jobs: v["jobs"].number::<usize>().unwrap_or(0).min(999),
             since: v["since"].number()?,
             rests: v["rests"].yes(),
         };

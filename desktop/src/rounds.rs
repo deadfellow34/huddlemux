@@ -283,10 +283,15 @@ impl App {
         if self.is_there(id) {
             return self.far_stop(id, job);
         }
-        if let Ok(mut work) = self.work.lock() {
-            work.stop(job)
-        }
-        Task::none()
+        // Somebody who has Git at work can hold the jobs for a while, and the window does not
+        // wait for that.
+        let work = self.work.clone();
+        let stops = move || {
+            if let Ok(mut work) = work.lock() {
+                work.stop(job)
+            }
+        };
+        Task::future(async move { tokio::task::spawn_blocking(stops).await }).discard()
     }
     /// Begins to look at what the last answer has done.
     fn round_looks(&mut self, id: u64) -> Task<Msg> {

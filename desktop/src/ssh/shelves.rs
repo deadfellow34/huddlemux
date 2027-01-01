@@ -11,7 +11,7 @@ use crate::{
         live::{Who, same},
         order,
     },
-    stand::{Crew, Stand},
+    stand::{Crew, Stand, job_words},
     theme::Ink,
     waiting::{Row as Waiting, Said},
 };
@@ -30,6 +30,8 @@ pub(super) struct There {
     /// An assistant works on it over there.
     pub runs: bool,
     pub agents: usize,
+    /// Commands go on beside an answer that can be read already.
+    pub jobs: usize,
     /// Since when it runs, by the clock of that computer.
     pub since: Option<i64>,
     /// It broke off, or an answer has come to it, and nobody has seen that yet.
@@ -42,6 +44,7 @@ impl There {
             waits: r.waits.and_then(crate::stand::want),
             runs: r.runs,
             agents: r.agents,
+            jobs: r.jobs,
             since: r.since,
             failed: others.failed(r),
             news: others.news(r),
@@ -56,7 +59,7 @@ impl There {
         }
     }
     pub fn works(self) -> bool {
-        self.waits.is_some() || self.runs || self.agents > 0
+        self.waits.is_some() || self.runs || self.agents > 0 || self.jobs > 0
     }
     /// It has something for the user.
     pub fn calls(self) -> bool {
@@ -74,8 +77,14 @@ impl There {
             _ if tab.is_some() => None,
             _ if self.failed => Some(Stand::Failed),
             _ if self.news => Some(Stand::Ready),
+            _ if self.jobs > 0 => Some(Stand::Runs),
             _ => None,
         })
+    }
+    /// What the list says of them, when nothing else goes on.
+    fn job_words(self) -> Option<String> {
+        let more = self.waits.is_some() || self.runs || self.agents > 0 || self.failed;
+        job_words(if more { 0 } else { self.jobs }, self.news)
     }
     pub fn standing(self, tab: bool, provider: Provider, c: Ink) -> Option<Standing> {
         let tone = c.provider(provider);
@@ -95,6 +104,12 @@ impl There {
                 seconds: self.seconds() as u64,
             };
             return Some(crew.standing(provider, c));
+        }
+        if let Some(words) = self.job_words().filter(|_| !tab) {
+            return Some(match self.news {
+                true => Standing::new("check", words, c.success),
+                false => Standing::new(LAMP, words, tone),
+            });
         }
         match (tab, self.failed, self.news) {
             (false, true, _) => Some(Standing::new("warn", "Hata", c.red)),
@@ -375,7 +390,7 @@ impl App {
                 chat: note_key(&own, far.conn, &far.session).unwrap_or_default(),
                 stand,
                 want: far.there.waits,
-                state: String::new(),
+                state: far.there.job_words().unwrap_or_default(),
                 agents: if far.there.runs { 0 } else { far.there.agents },
                 since: far.there.since,
                 title: far.title.clone(),

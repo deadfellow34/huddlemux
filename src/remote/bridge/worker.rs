@@ -125,10 +125,9 @@ struct Job {
 pub(super) type Rights = (Mode, bool);
 /// The word in the answer to hello, and that of a mode for the running answer.
 pub const MODES: &str = "modes";
-/// How long a permission waits while no window looks at the chat, so that whoever comes back
-/// after a night still finds it. With a window it waits as long as one of this computer. A
-/// question has no end: only the user can answer it.
-const PATIENCE: Duration = Duration::from_secs(12 * 60 * 60);
+/// A poll proves that a client is connected, not that a person saw the card.
+/// Only permissions expire. Questions and plans still wait for an explicit answer.
+const PATIENCE: Duration = Duration::from_secs(30 * 60);
 struct Permit {
     key: u64,
     token: String,
@@ -196,6 +195,8 @@ pub(super) struct State {
     bytes: usize,
     replay: VecDeque<Message>,
     failure: Option<Failure>,
+    /// What the assistant said about it, where nothing better is known.
+    reason: String,
     locked: bool,
     permits: Vec<Permit>,
     /// Questions that nobody waits for. The next message of the user answers them.
@@ -618,9 +619,14 @@ impl Slot {
             ..Default::default()
         };
         let mut permits = Vec::new();
-        for p in s.permits.iter_mut().filter(|p| p.open()) {
-            p.until = Instant::now() + PATIENCE;
+        let mut deadlines = Vec::new();
+        for p in s.permits.iter().filter(|p| p.open()) {
             let (token, ask) = (quote(&p.token), ask::write(&p.ask));
+            if p.ask.permission() {
+                let left = p.until.saturating_duration_since(Instant::now());
+                let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+                deadlines.push(format!("{token}:{seconds}"));
+            }
             permits.push(format!(r#"{{"token":{token},{ask}}}"#))
         }
         // An older host gave the user two minutes, and the window counted them down.
@@ -629,6 +635,8 @@ impl Slot {
         } else {
             r#""patient":true,"#
         };
+        // Keep each permission identical for earlier clients.
+        let deadlines = deadlines.join(",");
         let permits = permits.join(",");
         let steering = match (std::mem::take(&mut s.report_unknown), s.steering) {
             (true, _) | (_, Some(Steering::Unconfirmed)) => "unknown",
@@ -675,6 +683,10 @@ impl Slot {
             String::new()
         } else {
             let refused = if s.refused { r#""refused":true,"# } else { "" };
+            let reason = match s.reason.as_str() {
+                "" => String::new(),
+                reason => format!(r#""failure_reason":{},"#, quote(reason)),
+            };
             let beside = s.beside.word();
             let beside = beside.map(|word| format!(r#""beside":"{word}","#));
             let plan = match s.proposal.as_str() {
@@ -689,12 +701,17 @@ impl Slot {
                 "" => String::new(),
                 turn => format!(r#""turn":{},"#, quote(turn)),
             };
-            let told =
-                s.mark.fields() + refused + &beside.unwrap_or_default() + &plan + &next + &turn;
+            let told = s.mark.fields()
+                + refused
+                + &reason
+                + &beside.unwrap_or_default()
+                + &plan
+                + &next
+                + &turn;
             told + &commands::field(&s.commands)
         };
         Ok(format!(
-            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{left}{standing}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],{patient}"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
+            r#"{{"changed":{changed},"steering":"{steering}","steer_serial":{serial},{position}{metrics}{commands}{left}{standing}"reply":{},"session":{},"failure":{},"retry":{},"failure_number":{},"locked":{},"agents":[{agents}],{patient}"permit_seconds":{{{deadlines}}},"permits":[{permits}],"options":{{"model":{},"effort":{},"mode":{}}}}}"#,
             reply.encode(),
             quote(self.chat.id.as_deref().unwrap_or("")),
             quote(s.failure.as_ref().map_or("", |f| f.code)),
@@ -838,6 +855,13 @@ impl Sink for Output {
     }
     fn refresh(&mut self) {
         let mut p = self.progress.lock().expect("SSH turn");
+        // Who thinks about a message has read it. With a long chat the first word can come a
+        // minute later, and until it is read the queue takes no direction for the answer.
+        if self.hud.progress.thinking
+            && let Some(receipt) = &mut p.delivery
+        {
+            receipt.accepted();
+        }
         p.metrics.refresh(&self.hud);
         p.steps.refresh(&self.hud.progress);
     }
@@ -849,10 +873,20 @@ impl Sink for Output {
             Event::Servers(rows) => p.servers = rows,
             Event::Limits(cards) => p.metrics.limits = Some(cards),
             Event::Failure(f) => p.failure = Some(f),
+            Event::Reason(words) if self.asks => p.reason = words,
             Event::Options(opts, _) => p.settings = *opts,
             Event::Commands(list) => p.commands = list,
             Event::Proposal(plan) => p.proposal = plan,
-            Event::Mark(mark) => p.mark.hear(mark),
+            Event::Mark(mark) => {
+                // Codex can acknowledge the turn before any text, thought or tool.
+                // A later cancellation does not undo that acknowledgement.
+                if mark.as_ref().is_some_and(|point| point.at.is_some())
+                    && let Some(receipt) = &mut p.delivery
+                {
+                    receipt.accepted();
+                }
+                p.mark.hear(mark);
+            }
             Event::Mode(real) => p.in_force = Some(real),
             Event::Session(id) => {
                 if p.session.as_deref() != Some(id.as_str())
@@ -910,8 +944,7 @@ impl Sink for Output {
     }
     fn request(&mut self, key: u64, ask: &Ask) -> Option<Answer> {
         if ask.permission() && !ask.detail.is_empty() {
-            let rules = crate::rules::Rules::for_project(&self.dir);
-            match rules.check_in(&self.dir, self.hud.connection, ask) {
+            match crate::rules::Rules::verdict(&self.dir, self.hud.connection, ask) {
                 crate::rules::Verdict::Deny => return Some(Answer::Deny),
                 crate::rules::Verdict::Allow => return Some(Answer::Allow),
                 crate::rules::Verdict::Ask => {}
@@ -952,7 +985,11 @@ impl Sink for Output {
         let mut s = self.progress.lock().ok()?;
         let i = s.permits.iter().position(|p| !p.open())?;
         let p = s.permits.remove(i);
-        let late = s.cancelled || p.late();
+        let expired = p.late();
+        if expired && !s.cancelled {
+            s.notice = "SSH izin isteği 30 dakikalık süresi dolduğu için reddedildi.".into();
+        }
+        let late = s.cancelled || expired;
         let answer = p.answer.filter(|_| !late).unwrap_or_default();
         Some((p.key, answer))
     }

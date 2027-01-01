@@ -132,6 +132,11 @@
           <time id="clock"></time>
         </div>
         <form id="compose" class="compose" hidden>
+          <div id="attachments" role="group" aria-label="Mesaj ekleri" hidden></div>
+          <input id="photos" type="file" autocomplete="off" accept="image/*" aria-label="Fotoğraf seç" multiple hidden />
+          <input id="camera" type="file" autocomplete="off" accept="image/*" capture="environment" aria-label="Fotoğraf çek" hidden />
+          <input id="documents" type="file" autocomplete="off" accept=".txt,.md,.log,.csv,.json,.tsv,.yaml,.yml" aria-label="Metin dosyası seç" multiple hidden />
+          <button id="attach" class="tool" type="button" title="Ek ekle" aria-label="Ek ekle" aria-haspopup="dialog"><i data-sign="plus"></i></button>
           <textarea
             id="draft"
             rows="1"

@@ -84,6 +84,10 @@ fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 impl Shot {
+    /// Keep the validated phone source and the exact file version sent for this turn.
+    pub(crate) fn from_upload(file: Picture) -> Self {
+        Self::new(next(), file)
+    }
     fn new(key: u64, file: Picture) -> Self {
         Self {
             key,
@@ -153,6 +157,9 @@ impl Opening {
     pub(crate) fn delayed(&self) -> bool {
         self.send.is_some()
     }
+    pub(crate) fn cancel_send(&mut self) {
+        self.send = None;
+    }
     pub(crate) fn pending(&self) -> bool {
         !self.batches.is_empty() || self.send.is_some()
     }
@@ -172,8 +179,8 @@ struct Submission {
 /// The clipboard is being read for this chat.
 pub struct Pasting {
     tab: u64,
-    /// The chat in which Enter was pressed before the end.
-    send: Option<u64>,
+    /// A late answer must not finish a newer read of the same chat.
+    key: u64,
     since: Instant,
     /// Pasted meanwhile: the chat, and whether the text goes into the box as it is.
     next: VecDeque<(u64, bool)>,
@@ -185,7 +192,10 @@ impl Pasting {
         self.since.elapsed() < Duration::from_secs(4)
     }
     fn serves(&self, tab: u64) -> bool {
-        self.lasts() && (self.tab == tab || self.next.iter().any(|next| next.0 == tab))
+        self.lasts() && self.includes(tab)
+    }
+    fn includes(&self, tab: u64) -> bool {
+        self.tab == tab || self.next.iter().any(|next| next.0 == tab)
     }
 }
 /// Where the pictures of a viewer come from.
@@ -200,6 +210,7 @@ pub enum Source {
 pub enum Act {
     /// Looks at the clipboard, which can hold text, files or a picture.
     Paste,
+    Clipboard(u64, Box<Act>),
     Pasted(u64, Result<paste::Found, String>),
     Text(u64, Option<String>),
     /// The text of the clipboard goes into the box, however long it is.
@@ -505,7 +516,18 @@ impl App {
         task
     }
     pub(crate) fn picture_act(&mut self, act: Act) -> Task<Msg> {
+        if let Act::Pasted(tab, _) | Act::Text(tab, _) | Act::Typed(tab, _) = &act {
+            if self.expire_paste() {
+                return Task::none();
+            }
+            self.check_paste(*tab);
+        }
         match act {
+            Act::Clipboard(key, result) => {
+                if self.pasting.as_ref().is_some_and(|p| p.key == key) {
+                    return self.picture_act(*result);
+                }
+            }
             Act::Paste => return self.paste(false),
             Act::Pasted(tab, found) => return self.pasted(tab, found),
             Act::Plain => return self.paste(true),
@@ -516,19 +538,16 @@ impl App {
                     return Task::batch([self.not_pasted(why), self.paste_failed()]);
                 }
             },
-            Act::Text(tab, None) => return self.picture_act(Act::Typed(tab, None)),
-            Act::Typed(tab, text) => {
-                let edit = text.map(|text| Action::Edit(Edit::Paste(Arc::new(text))));
-                let front = self.current().id == tab;
-                let typed = match edit {
-                    Some(edit) if front => self.apply(Msg::Edit(edit)),
-                    Some(edit) => {
-                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                            t.draft.perform(edit)
-                        }
-                        Task::none()
+            Act::Text(_, None) | Act::Typed(_, None) => return self.paste_failed(),
+            Act::Typed(tab, Some(text)) => {
+                let edit = Action::Edit(Edit::Paste(Arc::new(text)));
+                let typed = if self.current().id == tab {
+                    self.apply(Msg::Edit(edit))
+                } else {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.draft.perform(edit)
                     }
-                    None => Task::none(),
+                    Task::none()
                 };
                 return Task::batch([typed, self.paste_done()]);
             }
@@ -547,7 +566,11 @@ impl App {
                 }
             }
             Act::Remove(key) => {
-                self.tab().pictures.retain(|s| s.key != key);
+                let t = self.tab();
+                if let Some(at) = t.pictures.iter().position(|s| s.key == key) {
+                    t.pictures.remove(at);
+                    t.opening.cancel_send();
+                }
                 return focus();
             }
             Act::Show(source, at) => {
@@ -614,14 +637,21 @@ impl App {
         };
         blocking(read, |()| Act::Seen.into())
     }
-    /// Takes these files into the message when they are pictures. A chat on another
-    /// computer takes all files.
+    /// A new selection changes the draft even when the typed text stays the same.
     pub(crate) fn add_pictures(&mut self, paths: Vec<PathBuf>) -> Task<Msg> {
+        if !paths.is_empty() {
+            self.tab().opening.cancel_send();
+        }
+        self.read_for_box(paths)
+    }
+    /// Continue an existing drop or paste. Enter may already be waiting for it.
+    pub(crate) fn read_for_box(&mut self, paths: Vec<PathBuf>) -> Task<Msg> {
         if paths.is_empty() {
             return Task::none();
         }
         if let Some(why) = self.no_pictures() {
             self.tab().error = why;
+            self.tab().opening.send = None;
             return Task::none();
         }
         let tab = self.current().id;
@@ -640,24 +670,28 @@ impl App {
         };
         Task::perform(read, move |found| Act::Opened(tab, found).into())
     }
-    /// Enter and the other send shortcut wait for every file selected for this draft.
+    /// Both send shortcuts wait for the same draft, including all clipboard and file reads.
     pub(crate) fn waits_for_files(&mut self, msg: &Msg) -> bool {
         use crate::follow::Action as Queue;
+        if !matches!(
+            msg,
+            Msg::Send
+                | Msg::Queue(
+                    Queue::Now
+                        | Queue::Add
+                        | Queue::AddLive
+                        | Queue::Interrupt(_, _, None)
+                        | Queue::Steer
+                        | Queue::SteerHere(..)
+                )
+        ) {
+            return false;
+        }
+        self.expire_paste();
+        let paste = self.pastes();
         let t = self.tab();
-        if t.opening.batches.is_empty()
-            || !matches!(
-                msg,
-                Msg::Send
-                    | Msg::Queue(
-                        Queue::Now
-                            | Queue::Add
-                            | Queue::AddLive
-                            | Queue::Interrupt(_, _, None)
-                            | Queue::Steer
-                            | Queue::SteerHere(..)
-                    )
-            )
-        {
+        if !paste && t.opening.batches.is_empty() {
+            t.opening.send = None;
             return false;
         }
         t.opening.send = Some(Box::new(Submission {
@@ -700,40 +734,59 @@ impl App {
     }
     /// Reads the clipboard for the chat in view. A second paste waits for the first.
     fn paste(&mut self, plain: bool) -> Task<Msg> {
+        self.expire_paste();
         let new = (self.current().id, plain);
-        let next = match &mut self.pasting {
-            Some(p) => {
-                p.next.push_back(new);
-                if p.lasts() {
-                    return Task::none();
-                }
-                std::mem::take(&mut p.next)
-            }
-            None => [new].into(),
-        };
-        self.paste_next(next, None)
+        // A paste after Enter belongs to a new edit of the draft.
+        self.tab().opening.send = None;
+        if let Some(p) = &mut self.pasting {
+            p.next.push_back(new);
+            return Task::none();
+        }
+        self.paste_next([new].into())
     }
-    fn paste_next(&mut self, mut next: VecDeque<(u64, bool)>, send: Option<u64>) -> Task<Msg> {
+    /// The clipboard may have changed. Retire the read key and any queued reads
+    /// before accepting a new send, so a late reply cannot change that draft.
+    fn expire_paste(&mut self) -> bool {
+        let Some(p) = self.pasting.take_if(|p| !p.lasts()) else {
+            return false;
+        };
+        for t in self.tabs.iter_mut().filter(|t| p.includes(t.id)) {
+            if t.opening.delayed() {
+                t.opening.cancel_send();
+                t.error = "Mesajın gönderilmedi. Yazdıkların duruyor.".into();
+            }
+        }
+        true
+    }
+    fn paste_next(&mut self, mut next: VecDeque<(u64, bool)>) -> Task<Msg> {
         let Some((tab, plain)) = next.pop_front() else {
             return Task::none();
         };
+        let key = self::next();
         self.pasting = Some(Pasting {
             tab,
-            send,
+            key,
             since: Instant::now(),
             next,
         });
         if plain {
-            return iced::clipboard::read().map(move |text| Act::Typed(tab, text).into());
+            return iced::clipboard::read()
+                .map(move |text| Act::Clipboard(key, Box::new(Act::Typed(tab, text))).into());
         }
-        blocking(paste::find, move |found| Act::Pasted(tab, found).into())
+        blocking(paste::find, move |found| {
+            Act::Clipboard(key, Box::new(Act::Pasted(tab, found))).into()
+        })
     }
     fn pasted(&mut self, tab: u64, found: Result<paste::Found, String>) -> Task<Msg> {
         let at = self.tabs.iter().position(|t| t.id == tab);
         let added = match (found, at) {
             // The window reads text itself, as in every other field.
             (Ok(paste::Found::Text), _) => {
-                return iced::clipboard::read().map(move |text| Act::Text(tab, text).into());
+                let Some(key) = self.pasting.as_ref().map(|p| p.key) else {
+                    return Task::none();
+                };
+                return iced::clipboard::read()
+                    .map(move |text| Act::Clipboard(key, Box::new(Act::Text(tab, text))).into());
             }
             (Err(why), at) => {
                 if let Some(at) = at {
@@ -746,7 +799,7 @@ impl App {
                 let open = std::mem::replace(&mut self.active, at);
                 let added = match found {
                     paste::Found::Files(paths) => self.take_files(&paths),
-                    paste::Found::Picture(path) => self.add_pictures(vec![path]),
+                    paste::Found::Picture(path) => self.read_for_box(vec![path]),
                     paste::Found::Text => Task::none(),
                 };
                 self.active = open;
@@ -757,15 +810,20 @@ impl App {
         // A deferred Send now waits for the file reads in this tab.
         Task::batch([added, self.paste_done()])
     }
-    /// Enter waits for the end of a paste, so that what was pasted goes along.
-    pub(crate) fn waits_for_paste(&mut self) -> bool {
-        let tab = self.current().id;
-        match &mut self.pasting {
-            Some(p) if p.serves(tab) => {
-                p.send = Some(tab);
-                true
-            }
-            _ => false,
+    /// Compare before inserting the clipboard contents, so only that insertion can
+    /// become part of a send requested earlier.
+    fn check_paste(&mut self, tab: u64) {
+        if self.pasting.as_ref().is_none_or(|p| p.tab != tab) {
+            return;
+        }
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+            return;
+        };
+        if let Some(send) = &t.opening.send
+            && (send.turn != t.turn || send.text != t.draft.text())
+        {
+            t.opening.send = None;
+            t.error = "Mesajın gönderilmedi. Yazdıkların duruyor.".into();
         }
     }
     pub(crate) fn pastes(&self) -> bool {
@@ -773,8 +831,10 @@ impl App {
         self.pasting.as_ref().is_some_and(|p| p.serves(tab))
     }
     fn paste_failed(&mut self) -> Task<Msg> {
-        if let Some(p) = &mut self.pasting {
-            p.send = None
+        if let Some(p) = &self.pasting
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == p.tab)
+        {
+            t.opening.send = None
         }
         self.paste_done()
     }
@@ -783,12 +843,13 @@ impl App {
         let Some(p) = self.pasting.take() else {
             return Task::none();
         };
-        let more = p.next.iter().any(|next| Some(next.0) == p.send);
-        let sent = match p.send {
-            Some(tab) if !more && tab == self.current().id => self.apply(Msg::Send),
-            _ => Task::none(),
-        };
-        Task::batch([sent, self.paste_next(p.next, p.send.filter(|_| more))])
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == p.tab)
+            && let Some(send) = &mut t.opening.send
+        {
+            send.text = t.draft.text();
+        }
+        let next = self.paste_next(p.next);
+        self.sends_after(p.tab, self.takes_enter(p.tab), vec![next])
     }
     /// The arrows go through the pictures in view.
     pub(crate) fn walks_pictures(&self) -> bool {

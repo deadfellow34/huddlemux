@@ -131,6 +131,14 @@ pub struct Find {
     turn: Arc<AtomicUsize>,
 }
 impl Find {
+    /// A new bar in the same tab can be reading the very same archive offset.
+    /// Its first request must still differ from the closed bar's last request.
+    fn advance(&self) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.turn.store(next, Ordering::Relaxed);
+        next
+    }
     #[cfg(test)]
     pub(crate) fn waits(&self) -> bool {
         self.looking || self.coming
@@ -520,7 +528,7 @@ impl App {
                 let Some(mut find) = self.tab().find.take() else {
                     return Task::none();
                 };
-                find.turn.fetch_add(1, Ordering::Relaxed);
+                find.advance();
                 find.inspected.clear();
                 find.words = Words::new(&text);
                 (find.text, find.looking, find.done) = (text, false, false);
@@ -540,17 +548,23 @@ impl App {
             Ask::In(key, text) => self.find_in(&key, text),
             Ask::Step(older) => self.go_to_next(older),
             Ask::Older(id, turn, end, older) => {
-                self.leave_menu(id);
                 let shown = self.current().id == id;
-                let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
                     return Task::none();
                 };
+                let t = &self.tabs[index];
+                if t.end != Some(end)
+                    || t.find
+                        .as_ref()
+                        .is_none_or(|f| f.turn.load(Ordering::Relaxed) != turn)
+                {
+                    return Task::none();
+                }
+                self.leave_menu(id);
+                let t = &mut self.tabs[index];
                 let Some(find) = &mut t.find else {
                     return Task::none();
                 };
-                if find.turn.load(Ordering::Relaxed) != turn || t.end != Some(end) {
-                    return Task::none();
-                }
                 match older {
                     Err(e) => {
                         find.looking = false;
@@ -658,7 +672,7 @@ impl App {
     pub(crate) fn leave_find(&mut self) -> bool {
         let find = self.tab().find.take();
         if let Some(find) = &find {
-            find.turn.fetch_add(1, Ordering::Relaxed);
+            find.advance();
         }
         find.is_some()
     }
@@ -714,7 +728,7 @@ impl App {
                 return Task::none();
             };
             find.looking = true;
-            let turn = find.turn.fetch_add(1, Ordering::Relaxed) + 1;
+            let turn = find.advance();
             generation = Some(turn);
             wanted = Some((find.turn.clone(), turn, find.words.clone()));
         } else {
@@ -781,7 +795,7 @@ impl App {
             return Task::none();
         };
         find.looking = true;
-        let now = find.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = find.advance();
         let (turn, words) = (find.turn.clone(), find.words.clone());
         let (id, chat) = (t.id, t.chat.clone());
         blocking(

@@ -64,6 +64,7 @@ impl App {
             (grouped || !self.prefs.closed.is_empty() && folded(&r.key))
                 && self.in_scope(&r.chat.cwd, false)
                 && self.notes.later(&r.key)
+                && !self.automatic(&r.key)
         });
         let closed = closed.filter(|(i, r)| {
             let is = |row: &ArchiveRow| matches!(row, ArchiveRow::Session(n) if n == i);

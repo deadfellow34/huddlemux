@@ -268,9 +268,14 @@ impl Live {
     pub fn start(
         id: u64,
         wake: UnboundedSender<u64>,
-        make: impl FnOnce() -> Result<(Program, Option<Typed>), String> + Send + 'static,
+        typed: Option<Typed>,
+        make: impl FnOnce() -> Result<Program, String> + Send + 'static,
     ) -> Arc<Self> {
         let (live, orders) = Self::new(id, wake);
+        // Reserve the terminal before another button or keystroke can reach it.
+        if let Some(typed) = typed {
+            live.line(typed);
+        }
         let own = live.clone();
         let runs = move || {
             if let Err(why) = own.runs(make, orders) {
@@ -315,14 +320,11 @@ impl Live {
     /// Until the program has ended. Runs on a thread of its own, which writes to it.
     fn runs(
         self: &Arc<Self>,
-        make: impl FnOnce() -> Result<(Program, Option<Typed>), String>,
+        make: impl FnOnce() -> Result<Program, String>,
         orders: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), String> {
-        let (program, typed) = make()?;
+        let program = make()?;
         self.blind.store(program.blind, SeqCst);
-        if typed.is_some() {
-            *lock(&self.typed) = typed
-        }
         let size = self.first_size();
         let pty = Arc::new(pty::open(&program, size.columns, size.rows).map_err(failed)?);
         *lock(&self.pty) = Some(pty.clone());
@@ -340,11 +342,17 @@ impl Live {
         let own = self.clone();
         let waits = pty.clone();
         thread::spawn(move || {
-            let code = waits.wait();
+            let end = match waits.wait_checked() {
+                Ok(code) => End::Code(code),
+                Err(error) => {
+                    log::warn!("terminal exit status: {error}");
+                    End::Failed("Terminalin çıkış kodu alınamadı.".into())
+                }
+            };
             // The last words may still be on their way. Somebody else may hold the terminal
             // open, so this has an end.
             let _ = done.recv_timeout(LAST);
-            own.ends(End::Code(code))
+            own.ends(end)
         });
         while let Ok(bytes) = orders.recv() {
             // The end sends an empty one.
@@ -409,7 +417,14 @@ impl Live {
                     }
                     self.types(first)
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // EOF may arrive before a synchronized update's closing marker.
+                    if flow.until().is_some() {
+                        flow.lets_go(&mut self.term());
+                        self.wire.changed()
+                    }
+                    return;
+                }
             }
         }
     }
@@ -454,6 +469,8 @@ impl Live {
             return;
         }
         self.used.store(true, SeqCst);
+        // A delayed command with Enter must never execute the user's own input.
+        *lock(&self.typed) = None;
         let mut term = self.term();
         term.selection = None;
         term.scroll_display(Scroll::Bottom);

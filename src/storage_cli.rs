@@ -62,18 +62,24 @@ fn parse(args: &[String]) -> Result<Wish, String> {
     Ok(wish)
 }
 pub fn run(args: Vec<String>) -> Result<u8, String> {
-    let wish = parse(&args)?;
+    let mut wish = parse(&args)?;
     let mut places = Places::here()?;
     if let Some(name) = &wish.account {
         let account = Shelf::here()?.find(Provider::Claude, name)?;
         places = places.of(account).ok_or("Bu hesap artık yok.")?
     }
     if wish.change != Change::default() {
-        if !agreed(&places, &wish)? {
+        let plan = storage::plan(&places, wish.change, &HashSet::new())?;
+        if !agreed(&places, &mut wish, plan)? {
             crate::output("Hiçbir şey değişmedi.")?;
             return Ok(1);
         }
-        storage::apply(&places, wish.change, HashSet::new())?;
+        storage::apply_checked(
+            &places,
+            wish.change,
+            HashSet::new(),
+            (!wish.yes).then_some(plan),
+        )?;
         // The program ends with this command, so it waits for what it has begun.
         wait(&places)?
     }
@@ -85,9 +91,7 @@ pub fn run(args: Vec<String>) -> Result<u8, String> {
     crate::output(&lines(&state).join("\n"))?;
     Ok(u8::from(!state.failure.is_empty()))
 }
-fn agreed(places: &Places, wish: &Wish) -> Result<bool, String> {
-    storage::look(places, Duration::from_secs(600));
-    let plan = storage::plan(places, wish.change, &HashSet::new())?;
+fn agreed(places: &Places, wish: &mut Wish, plan: storage::Plan) -> Result<bool, String> {
     if plan.chats == 0 || wish.yes {
         return Ok(true);
     }
@@ -96,6 +100,7 @@ fn agreed(places: &Places, wish: &Wish) -> Result<bool, String> {
         .archive
         .unwrap_or_else(|| storage::Policy::read(places).archive);
     let end = if archive {
+        wish.change.archive = Some(true);
         "sıkıştırılacak"
     } else {
         "silinecek"

@@ -51,12 +51,26 @@ const PAUSES: [u64; 6] = [50, 150, 300, 600, 1200, 0];
 /// takes them back out of the history, without noticing.
 ///
 /// The lock belongs to a Git that waits for its input, so it cannot outlive this program.
-struct Lock {
+pub(super) struct Lock {
     git: Child,
     input: Option<ChildStdin>,
     turn: Turn,
 }
 impl Lock {
+    /// Hold the real index while a discard or its undo checks the selected versions.
+    pub(super) fn checked(place: &Place) -> Result<Self> {
+        let lock = Self::new(place)?;
+        if !lock.holds() {
+            return Err(run::explain("index.lock"));
+        }
+        Ok(lock)
+    }
+    pub(super) fn apply(self, lines: &str) -> Result<()> {
+        if !lines.is_empty() && (!self.holds() || !self.write(lines)) {
+            return Err(run::SEALED.into());
+        }
+        Ok(())
+    }
     fn new(place: &Place) -> Result<Self> {
         let index = place.git.join("index");
         // When the index is a link, Git locks the file it leads to.

@@ -103,6 +103,12 @@ fn slot(content: Option<El<'_>>) -> El<'_> {
     }
 }
 impl App {
+    /// Keyboard shortcuts must respect the same layout as the visible draft.
+    pub(crate) fn request_hides_composer(&self) -> bool {
+        let t = self.current();
+        t.front().is_some() && (self.height < 600. || t.reply.reviewing && !t.pending.is_empty())
+    }
+
     /// Height the message list is windowed for.
     pub(crate) fn list_viewport(&self) -> f32 {
         let t = self.current();
@@ -146,7 +152,8 @@ impl App {
         };
         // What comes and goes above the composer has a slot of its own: iced
         // keeps widget state by position, and the editor must keep its focus.
-        let error = (!t.error.is_empty()).then(|| {
+        let expanded = t.reply.reviewing && !t.pending.is_empty();
+        let error = (!expanded && !t.error.is_empty()).then(|| {
             let strip = container(self.trouble(c));
             strip.padding(Padding::ZERO.top(ABOVE)).into()
         });
@@ -162,7 +169,7 @@ impl App {
         let permit = self.permit(c);
         // Keep the request readable even with a queue and an SSH status bar.
         // The draft and pending messages stay on the tab.
-        let reviewing = permit.is_some() && self.height < 600.;
+        let reviewing = self.request_hides_composer();
         let permit = permit.map(|card| container(card).padding(Padding::ZERO.top(8)).into());
         let below = match empty {
             true => 0.,

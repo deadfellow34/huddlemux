@@ -142,6 +142,8 @@ fn stand(turn: &Turn) -> Option<(String, &'static str)> {
         None if p.failed => ("end".into(), "Yanıt tamamlanamadı"),
         // Whoever has stopped it knows that.
         None if turn.cancel.load(Ordering::Acquire) => (String::new(), ""),
+        // It is ready when the assistant has spoken of what it waits for.
+        None if p.later => ("later".into(), ""),
         None => ("end".into(), "Yanıt hazır"),
     })
 }
@@ -247,8 +249,7 @@ impl RemoteSink<'_> {
             return Some(self.refused());
         }
         if ask.permission() && !ask.detail.is_empty() {
-            let rules = Rules::for_project(&self.dir);
-            match rules.check_in(&self.dir, self.hud.connection, ask) {
+            match Rules::verdict(&self.dir, self.hud.connection, ask) {
                 Verdict::Deny => return Some(Answer::Deny),
                 Verdict::Allow => return Some(Answer::Allow),
                 Verdict::Ask => {}

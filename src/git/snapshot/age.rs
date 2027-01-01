@@ -3,6 +3,9 @@
 //! must not delete what can be the only copy.
 use std::{path::Path, time::SystemTime};
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+mod musl;
+
 /// A moment in the life of a file system.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Moment {
@@ -74,7 +77,10 @@ impl Moment {
                 return Some(meta.ino() < last);
             }
         }
-        Some(meta.created().ok()? < self.time)
+        let created = meta.created().ok();
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        let created = created.or_else(|| musl::birth(path, &meta));
+        Some(created? < self.time)
     }
 
     /// Whether nobody wrote to a file since. Windows gives a new file the age of one with the

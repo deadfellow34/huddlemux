@@ -1,6 +1,6 @@
 //! What an assistant says about its own settings and the servers of its tools. Nobody has
 //! asked for that, but whoever misses a tool has to learn why.
-use super::Pipe;
+use super::{Pipe, claude_compact, claude_stead, codex_own, hooks};
 use crate::{
     json::Value,
     model::clean,
@@ -10,19 +10,25 @@ use crate::{
 use std::sync::{Arc, Mutex};
 
 const CONFIG: &str = "Codex ayarlarıyla ilgili uyardı: ";
+const REVIEW: &str = "Codex’in otomatik denetimi uyardı: ";
 const MANY: &str = "MCP sunucuları açılamadı, araçları bu sohbette yok: ";
 const ONE: &str = "” adlı MCP sunucusu açılamadı, araçları bu sohbette yok";
 /// What Codex puts in front of the reason, after the name of the server.
 const STARTS: &str = "MCP startup failed: ";
 /// So many letters of the words of a program are shown, and of the name of a server.
-const WORDS: usize = 240;
+pub(crate) const WORDS: usize = 240;
 const NAME: usize = 60;
 /// More than that is not worth a line of its own.
 const MOST: usize = 32;
 
 /// Whether a notice is one of these, which an SSH host passes on.
 pub(crate) fn told(notice: &str) -> bool {
-    notice.starts_with(CONFIG) || told_of_servers(notice)
+    [CONFIG, REVIEW].iter().any(|says| notice.starts_with(says))
+        || told_of_servers(notice)
+        || claude_compact::told(notice)
+        || claude_stead::told(notice)
+        || codex_own::told(notice)
+        || hooks::told(notice)
 }
 /// Whether a notice is about servers that are not there. `servers` tells the same as a list.
 pub(crate) fn told_of_servers(notice: &str) -> bool {
@@ -78,7 +84,7 @@ pub(super) fn reason(why: &str) -> &str {
     why.split_once(STARTS).map_or(why, |(_, why)| why)
 }
 /// Words of a program in one line, without what signs somebody in.
-pub(super) fn shown(words: &str, most: usize) -> String {
+pub(crate) fn shown(words: &str, most: usize) -> String {
     let words = bare(&secrets::mask(&clean(words)));
     match words.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", words[..end].trim_end()),
@@ -103,11 +109,12 @@ fn bare(words: &str) -> String {
     }
     out + rest
 }
-/// Whether this line of Codex is about its settings or a server that did not start.
+/// Whether this line of Codex is about its settings, a server that did not start or a step
+/// that its own review has turned down.
 /// `warning` is left out: it comes with each new chat of somebody who has many skills.
 pub(super) fn about(v: &Value<'_>) -> bool {
     match v["method"].text() {
-        "configWarning" => true,
+        "configWarning" | "guardianWarning" => true,
         "mcpServer/startupStatus/updated" => v["params"]["status"].text() == "failed",
         _ => false,
     }
@@ -120,12 +127,20 @@ impl Pipe {
         }
         let p = &v["params"];
         if let Some(told) = &self.told {
-            if v["method"].text() == "configWarning" {
-                let words = format!("{} {}", p["summary"].text(), p["details"].text());
-                told.hear(|heard| heard.warning(&words), out)
-            } else {
-                let why = reason(p["error"].text());
-                told.hear(|heard| heard.failed(p["name"].text(), why), out)
+            match v["method"].text() {
+                "configWarning" => {
+                    let words = format!("{} {}", p["summary"].text(), p["details"].text());
+                    told.hear(|heard| heard.warning(&words), out)
+                }
+                // Each one is about another step.
+                "guardianWarning" => {
+                    let words = shown(p["message"].text(), WORDS);
+                    out.event(Event::Notice(format!("{REVIEW}{words}")))
+                }
+                _ => {
+                    let why = reason(p["error"].text());
+                    told.hear(|heard| heard.failed(p["name"].text(), why), out)
+                }
             }
         }
         true
@@ -191,6 +206,22 @@ mod tests {
         let both = "MCP sunucuları açılamadı, araçları bu sohbette yok: depo, posta";
         assert_eq!(window.take(), [both]);
         assert!(super::told(both));
+    }
+
+    #[test]
+    fn what_the_review_of_codex_says_is_told_each_time() {
+        let warns = r#"{"method":"guardianWarning","params":{"threadId":"d","message":"Automatic approval review rejected too many requests; interrupting the turn."}}"#;
+        let turn = r#"{"id":5,"result":{"turn":{"id":"t2"}}}
+{"method":"turn/completed","params":{"threadId":"d","turn":{"id":"t2","status":"interrupted","error":{"message":"x","codexErrorInfo":"tooManyDenials"}}}}"#;
+        let (mut window, told) = (Window::new(), Told::default());
+        for _ in 0..2 {
+            let mut codex = conn(&format!("read ask; echo '{warns}\n{turn}'; read end"));
+            codex.pipe.told = Some(told.clone());
+            assert!(codex.codex_turn(Some("[]"), &mut window).is_err());
+            let line = "Codex’in otomatik denetimi uyardı: Automatic approval review rejected too many requests; interrupting the turn.";
+            assert_eq!(window.take(), [line]);
+            assert!(super::told(line));
+        }
     }
 
     #[test]

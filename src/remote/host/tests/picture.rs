@@ -131,14 +131,36 @@ fn a_page_may_show_only_the_pictures_that_its_script_made() {
     for loose in ["data:", "*", "unsafe", "http"] {
         assert!(!policy.contains(loose), "{loose}: {policy}")
     }
-    // One place gives a picture its address, and it is one of this page.
+    // Only the two picture modules may create local browser image URLs.
     let shots = include_str!("../../shots.js");
-    assert!(SCRIPT.contains(shots));
-    assert_eq!(SCRIPT.matches(".src").count(), 1);
-    assert_eq!(shots.matches(".src = url").count(), 1);
-    assert_eq!(SCRIPT.matches("createObjectURL(").count(), 1);
-    assert_eq!(SCRIPT.matches("revokeObjectURL(").count(), 1);
-    for forbidden in ["innerHTML", ".href", "://", "eval(", "localStorage"] {
-        assert!(!shots.contains(forbidden), "{forbidden}")
+    let uploads = include_str!("../../attachments.js");
+    assert!(uploads.contains(r#"url.startsWith("blob:")"#));
+    for (module, count) in [(shots, 1), (uploads, 2)] {
+        assert!(SCRIPT.contains(module));
+        assert_eq!(module.matches(".src").count(), 1);
+        assert_eq!(module.matches(".src = url").count(), 1);
+        assert_eq!(module.matches("createObjectURL(").count(), count);
+        assert_eq!(module.matches("revokeObjectURL(").count(), count);
+        for forbidden in ["innerHTML", ".href", "://", "eval(", "localStorage"] {
+            assert!(!module.contains(forbidden), "{forbidden}")
+        }
     }
+    let rest = SCRIPT.replace(shots, "").replace(uploads, "");
+    for forbidden in [".src", "createObjectURL(", "revokeObjectURL("] {
+        assert!(!rest.contains(forbidden));
+    }
+}
+
+#[test]
+fn large_messages_have_a_separate_bounded_budget_for_images_only() {
+    let data = "a".repeat(MAX_BODY);
+    let body = format!(r#"{{"page":true,"op":"send","text":"ok","images":["{data}"]}}"#);
+    assert!(large_message(body.as_bytes(), false));
+    let poll = body.replace("send", "poll");
+    assert!(!large_message(poll.as_bytes(), false));
+    let text = format!(r#"{{"text":"{data}","images":["xxxx"]}}"#);
+    assert!(!large_message(text.as_bytes(), true));
+    let (_, service, _) = shared("host-uploads");
+    assert!(!service.can_upload("POST /rpc HTTP/1.1", &HashMap::new()));
+    assert!(!service.can_upload(shots::ASKED, &HashMap::new()));
 }

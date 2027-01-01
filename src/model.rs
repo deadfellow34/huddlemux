@@ -155,6 +155,8 @@ pub struct Log {
     pub skipped: usize,
     /// It was opened, and nothing was ever said in it.
     pub silent: bool,
+    /// A program began it over the SDK: a script, or a window such as that of Huddlemux.
+    pub program: bool,
     pub positions: [u64; 4],
 }
 impl Log {
@@ -180,6 +182,7 @@ impl Log {
             quota: None,
             skipped: 0,
             silent: false,
+            program: false,
             positions: [0; 4],
         }
     }

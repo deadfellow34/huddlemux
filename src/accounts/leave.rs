@@ -51,6 +51,15 @@ pub struct Holds {
     pub bytes: u64,
 }
 impl Shelf {
+    /// The folder for an account operation. A retained history may still
+    /// be read, but a stale dialog must not sign in or remove it again.
+    fn active_home(&self, p: Provider, id: Account) -> Result<PathBuf, String> {
+        let home = self.checked(p, id)?;
+        if self.entry(p, id).ok_or(GONE)?.closed() {
+            return Err(super::CLOSED.into());
+        }
+        Ok(home)
+    }
     /// The program of the assistant, ready to sign in to this account or out of it.
     pub fn signing(&self, p: Provider, id: Account, way: Way) -> Result<Command, String> {
         self.program(p, id, &self.dir(p, id), words(p, way))
@@ -63,7 +72,7 @@ impl Shelf {
         dir: &Path,
         words: &[&str],
     ) -> Result<Command, String> {
-        let home = self.checked(p, id)?;
+        let home = self.active_home(p, id)?;
         let mut cmd = program(p, dir)?.command(dir)?;
         self.tell(&mut cmd, p, id, home, std::env::vars_os());
         cmd.args(words);
@@ -118,13 +127,15 @@ impl Shelf {
     /// Takes the account away. The chats stay to be read if `keep`. Gives a sentence when
     /// something of it may be left over.
     pub fn remove(&self, p: Provider, id: Account, keep: bool) -> Result<Option<String>, String> {
-        let home = self.checked(p, id)?;
-        let holds = self.holds(p, id);
+        let _account = self.hold_account(p, id)?;
+        let home = self.active_home(p, id)?;
         let _held = self.quiet(p, &home)?;
         // Afterwards nothing could sign out here any more.
         let out = self.sign_out(p, id).err();
         let failed = |e: std::io::Error| format!("Hesap kaldırılamadı. {e}");
-        match keep && holds.chats > 0 {
+        // The displayed count can miss unreadable projects or newer log formats.
+        // Only an explicit request to remove history permits erasing its files.
+        match keep {
             true => self.close(p, id, &home).map_err(failed)?,
             false => self.erase(p, id).map_err(failed)?,
         }
@@ -157,13 +168,15 @@ impl Shelf {
     /// comes last: whatever ends this early, it can be done again.
     fn close(&self, p: Provider, id: Account, home: &Path) -> std::io::Result<()> {
         let dir = self.dir(p, id);
-        for item in fs::read_dir(home)?.flatten() {
+        for item in fs::read_dir(home)? {
+            let item = item?;
             let name = item.file_name();
             if !chats(p).iter().any(|kept| name == *kept) {
                 gone(&item.path())?
             }
         }
-        for item in fs::read_dir(&dir)?.flatten() {
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
             let name = item.file_name();
             if name != super::HOME && name != CARD {
                 gone(&item.path())?

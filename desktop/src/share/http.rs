@@ -12,7 +12,9 @@ const STYLE: &str = concat!(
     "\n",
     include_str!("../../../src/remote/permit.css"),
     "\n",
-    include_str!("style.css")
+    include_str!("style.css"),
+    "\n",
+    include_str!("../../../src/remote/attachments.css")
 );
 const SCRIPT: &str = concat!(
     include_str!("../../../src/remote/render.js"),
@@ -29,6 +31,8 @@ const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../../src/remote/herald.js"),
     "\n",
+    include_str!("../../../src/remote/attachments.js"),
+    "\n",
     include_str!("gates.js"),
     "\n",
     include_str!("stand.js"),
@@ -41,15 +45,48 @@ fn reply(v: Value) -> Page {
 fn key(s: &str) -> bool {
     (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+fn credentials<'a>(headers: &HashMap<String, &'a str>) -> Option<(&'a str, &'a str)> {
+    let header = |k: &str| headers.get(k).copied().unwrap_or_default();
+    let own = cookie(header("host"));
+    let token = header("cookie")
+        .split(';')
+        .filter_map(|v| v.trim().split_once('='))
+        .find_map(|(name, token)| (name == own).then_some(token))
+        .unwrap_or_default();
+    // Older pages use the legacy spelling. Never accept both.
+    let csrf = match (headers.get("x-huddlemux-csrf"), headers.get("x-ortak-csrf")) {
+        (Some(value), None) | (None, Some(value)) => *value,
+        (None, None) => "",
+        _ => return None,
+    };
+    Some((token, csrf))
+}
+impl State {
+    fn may_upload(&self, token: &str, csrf: &str) -> bool {
+        !self.closed
+            && self.deadline.is_none_or(|end| end > Instant::now())
+            && self
+                .devices
+                .get(token)
+                .is_some_and(|d| d.rights.write && d.csrf == csrf && !d.over())
+    }
+}
 impl Web for Hub {
+    fn allows_upload(&self, headers: &HashMap<String, &str>) -> bool {
+        credentials(headers)
+            .is_some_and(|(token, csrf)| self.0.lock().unwrap().may_upload(token, csrf))
+    }
     fn deadline(&self, end: Instant) {
         self.0.lock().unwrap().deadline = Some(end);
     }
     fn revoke(&self) {
-        *self.0.lock().unwrap() = State {
+        // Dropping a pending order can delete its upload directory.
+        let empty = State {
             closed: true,
             ..Default::default()
         };
+        let old = std::mem::replace(&mut *self.0.lock().unwrap(), empty);
+        drop(old);
     }
     fn request(&self, path: &str, headers: &HashMap<String, &str>, body: &[u8]) -> Page {
         match path {
@@ -69,6 +106,14 @@ impl Web for Hub {
             return Page::Denied;
         };
         let post = method == "POST";
+        let parts = url.split('/').collect::<Vec<_>>();
+        let message = post && matches!(parts.as_slice(), ["sessions", _, "messages"]);
+        let ordinary = 104 * 1024;
+        if body.len() > huddlemux_core::remote::attachments::MAX_BODY
+            || body.len() > ordinary && !message
+        {
+            return Page::Denied;
+        }
         let data: Value = if post {
             let Ok(Value::Object(obj)) = serde_json::from_slice(body) else {
                 return Page::Denied;
@@ -80,19 +125,26 @@ impl Web for Hub {
             return Page::Denied;
         };
         let header = |k: &str| headers.get(k).copied().unwrap_or_default();
-        let own = cookie(header("host"));
-        let token = header("cookie")
-            .split(';')
-            .filter_map(|v| v.trim().split_once('='))
-            .find_map(|(name, token)| (name == own).then_some(token))
-            .unwrap_or_default();
-        // Already open pages may still use the legacy spelling. Reject
-        // ambiguous requests instead of giving one header precedence.
-        let csrf = match (headers.get("x-huddlemux-csrf"), headers.get("x-ortak-csrf")) {
-            (Some(value), None) | (None, Some(value)) => *value,
-            (None, None) => "",
+        let Some((token, csrf)) = credentials(headers) else {
+            return Page::Denied;
+        };
+        let images = match data.get("images") {
+            None if body.len() <= ordinary => None,
+            Some(Value::Array(values))
+                if message
+                    && !values.is_empty()
+                    && values.len() <= huddlemux_core::remote::attachments::MAX_IMAGES =>
+            {
+                Some(values)
+            }
             _ => return Page::Denied,
         };
+        // A retry must identify the exact same message, including its images.
+        // Store only its digest, and do the potentially large hash outside the lock.
+        let normalized = data
+            .get("op")
+            .map(|_| huddlemux_core::digest::sha256(format!("{url}\n{data}").as_bytes()));
+        let prepared;
         let mut s = self.0.lock().unwrap();
         s.expire();
         let remaining = s
@@ -187,7 +239,6 @@ impl Web for Hub {
                 json!({"sessions":s.slots.iter().filter(|p|p.visible_to(&device)).map(|p|json!({"id":p.id,"title":p.title,"project":p.project,"provider":p.connection.label()})).collect::<Vec<_>>()}),
             );
         }
-        let parts = url.split('/').collect::<Vec<_>>();
         match parts.as_slice() {
             ["news", "now"] if !post => {
                 d.news = Some(Instant::now());
@@ -205,7 +256,7 @@ impl Web for Hub {
             if post && key(op) && s.remembers() {
                 let given = || Receipt {
                     slot: String::new(),
-                    request: String::new(),
+                    request: None,
                     result: json!({"op":op,"state":"void"}),
                     at: Instant::now(),
                 };
@@ -281,23 +332,28 @@ impl Web for Hub {
         let Some(op) = data["op"].as_str().filter(|v| key(v)) else {
             return Page::Denied;
         };
-        if body.len() > 104 * 1024 {
-            return Page::Denied;
+        let reserve = |s: &mut State, at: usize| -> Result<(), Page> {
+            if let Some(old) = s.receipts.get(&(device.clone(), op.to_owned())) {
+                return Err(if old.slot == id && old.request == normalized {
+                    reply(old.result.clone())
+                } else {
+                    Page::Conflict
+                });
+            }
+            let p = &s.slots[at];
+            if p.held
+                || data["rev"].as_u64() != Some(p.revision)
+                || s.queue.len() >= 12
+                || !s.remembers()
+            {
+                return Err(Page::Conflict);
+            }
+            Ok(())
+        };
+        if let Err(page) = reserve(&mut s, at) {
+            return page;
         }
-        let normalized = format!("{url}\n{data}");
-        if let Some(old) = s.receipts.get(&(device.clone(), op.to_owned())) {
-            return if old.slot == id && old.request == normalized {
-                reply(old.result.clone())
-            } else {
-                Page::Conflict
-            };
-        }
-        if p.held || data["rev"].as_u64() != Some(p.revision) || s.queue.len() >= 12 {
-            return Page::Conflict;
-        }
-        if !s.remembers() {
-            return Page::Conflict;
-        }
+        let mut at = at;
         let p = &s.slots[at];
         let mut result = json!({"op":op,"state":"queued","turn":p.turn});
         let act = match parts.as_slice() {
@@ -308,7 +364,7 @@ impl Web for Hub {
                 let Some(text) = data["text"].as_str() else {
                     return Page::Denied;
                 };
-                if text.trim().is_empty()
+                if text.trim().is_empty() && images.is_none()
                     || text.trim_start().starts_with('/')
                     || text.len() > 96 * 1024
                     || text.contains('\0')
@@ -316,7 +372,53 @@ impl Web for Hub {
                     return Page::Denied;
                 }
                 result["turn"] = json!(p.turn + 1);
-                Act::Send(text.into())
+                let mut text = text.to_owned();
+                if let Some(values) = images {
+                    #[cfg(test)]
+                    let home = s
+                        .uploads
+                        .get_or_insert_with(|| Arc::new(tempfile::tempdir().unwrap()))
+                        .clone();
+                    drop(s);
+                    let Some(values) = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                    else {
+                        return Page::Denied;
+                    };
+                    #[cfg(test)]
+                    let upload = Upload::decode_in(home.path(), &values);
+                    #[cfg(not(test))]
+                    let upload = Upload::decode(&values);
+                    let Ok(upload) = upload else {
+                        return reply(json!({"state":"upload_failed"}));
+                    };
+                    if text.trim().is_empty() {
+                        text = huddlemux_core::remote::attachments::caption(values.len()).into();
+                    }
+                    prepared = Some(upload);
+                    s = self.0.lock().unwrap();
+                    s.expire();
+                    if !s.may_upload(token, csrf) || s.devices[token].id != device {
+                        return Page::Denied;
+                    }
+                    let Some(current) = s
+                        .slots
+                        .iter()
+                        .position(|p| p.id == id && p.visible_to(&device) && p.writable())
+                    else {
+                        return Page::Denied;
+                    };
+                    at = current;
+                    if let Err(page) = reserve(&mut s, at) {
+                        return page;
+                    }
+                    let p = &s.slots[at];
+                    if p.busy || data["model"].as_str() != Some(p.model.as_str()) {
+                        return Page::Conflict;
+                    }
+                } else {
+                    prepared = None;
+                }
+                Act::Send(text, prepared)
             }
             ["projects", _, "sessions"]
                 if rights.write && p.writable() && s.slots.len() + s.queue.len() < SLOTS =>
@@ -345,7 +447,7 @@ impl Web for Hub {
             }
             _ => return Page::Denied,
         };
-        let rev = p.revision;
+        let rev = s.slots[at].revision;
         s.slots[at].held = true;
         s.receipts.insert(
             (device.clone(), op.into()),

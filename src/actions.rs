@@ -17,6 +17,29 @@ mod rounds;
 pub use rounds::{Outcome, Round};
 
 pub type Shared = Arc<Mutex<Supervisor>>;
+
+/// Newlines delimit a command. Spaces after the separator can be part of
+/// the filename, including the last character of a Unix path.
+pub fn submitted(line: &str) -> &str {
+    let line = line.trim_start();
+    if matches!(
+        line.split_once(char::is_whitespace),
+        Some(("/undo" | "/diff", _))
+    ) {
+        line.trim_end_matches(['\r', '\n'])
+    } else {
+        line.trim_end()
+    }
+}
+
+pub fn command_parts(line: &str) -> (&str, &str) {
+    let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    match word {
+        "/undo" | "/diff" => (word, rest),
+        _ => (word, rest.trim()),
+    }
+}
+
 #[derive(Default)]
 pub struct Supervisor {
     jobs: Jobs,
@@ -173,8 +196,7 @@ impl Supervisor {
     }
     pub fn command(&mut self, chat: &Chat, line: &str) -> Result<ResultView, String> {
         let dir = &chat.cwd;
-        let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
-        let arg = arg.trim();
+        let (cmd, arg) = command_parts(line);
         let ask = |title: &str, detail: String, action| {
             Ok(ResultView::Confirm(Approval {
                 title: title.into(),

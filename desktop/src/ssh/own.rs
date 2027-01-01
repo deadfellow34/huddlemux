@@ -42,7 +42,28 @@ pub(crate) struct Resting {
     counts: Option<Mode>,
     sent: Mode,
 }
+/// How far an answer was known when the connection broke, while only commands still ran for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Left {
+    offset: usize,
+    changed: usize,
+    seen: (u64, bool),
+    /// What was said since the last message, and whether the chat was read since the break.
+    said: u64,
+    read: bool,
+    /// When its log had more to say than that.
+    grew: Option<Instant>,
+}
+/// Longer than an assistant there waits for a window that listens to it.
+const UNHEARD: Duration = Duration::from_secs(30);
 
+impl Left {
+    /// The connection is another one, and the chat has to be read on that first.
+    pub(super) fn anew(mut self) -> Self {
+        self.read = false;
+        self
+    }
+}
 impl Link {
     /// The program there does not end what still works when the next message comes.
     pub(super) fn keeps_crews(&self) -> bool {
@@ -97,6 +118,7 @@ fn chore(v: &Value, known: &[Chore]) -> Option<Chore> {
         since: old.map_or(began.unwrap_or_else(Instant::now), |c| c.since),
         ends: v["ends"] == true,
         workflow: v["workflow"] == true,
+        planned: v["planned"] == true,
         ..Chore::new(id, get(v, "title").chars().take(300).collect::<String>())
     })
 }
@@ -134,6 +156,89 @@ impl Tab {
                 a.agents.clone_from(rows)
             }
         }
+    }
+    /// The answer is there and is no longer in doubt, and only commands run on in a process that
+    /// needs no connection. With a sub-agent among them the whole answer is told again.
+    pub(super) fn left_alone(&self) -> Option<Left> {
+        let s = self.ssh.as_ref()?;
+        let alone = s.beside != Beside::Nothing && s.delivery.live_ticket().is_some();
+        let rests = !self.busy && !s.uncertain && !self.crew_goes_on();
+        (alone && rests).then(|| Left {
+            offset: s.offset,
+            changed: s.changed,
+            seen: s.steps.so_far(),
+            said: self.said(),
+            read: false,
+            grew: None,
+        })
+    }
+    /// The chat stands here as its log has it.
+    pub(super) fn read_again(&mut self) {
+        if let Some(left) = self.ssh.as_mut().and_then(|s| s.left.as_mut()) {
+            left.read = true
+        }
+    }
+    /// The words of the assistant since the last message. Its log has other spaces between them.
+    fn said(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let from = self.docs.iter().rposition(|d| d.user).map_or(0, |i| i + 1);
+        let words = self.docs[from..].iter().flat_map(|d| d.raw.chars());
+        let mut h = DefaultHasher::new();
+        words
+            .filter(|c| !c.is_whitespace())
+            .for_each(|c| c.hash(&mut h));
+        h.finish()
+    }
+    /// The chat was read after the break, so what still runs there can be asked for again. An
+    /// answer that nobody heard stands only in the log. It is followed until that is whole, and
+    /// until the assistant does not wait any more for somebody who listens to it: the process
+    /// would tell the same once more.
+    pub(super) fn left_due(&mut self, link: Option<&Link>) -> Option<Value> {
+        link.filter(|l| l.write && l.knows(lasting::RUNS) && !l.pipe.closed())?;
+        self.ssh.as_ref()?.left.filter(|left| left.read)?;
+        let said = self.said();
+        let free = !self.busy && !self.loading && !self.runs_there();
+        let s = self.ssh.as_mut()?;
+        let idle = !s.lost && !s.reattach && !s.uncertain && !s.polling && s.key != 0;
+        // The log has to say first whether something is written there now.
+        let left = s
+            .left
+            .as_mut()
+            .filter(|_| free && idle && s.follow.told())?;
+        if left.said != said {
+            (left.said, left.grew) = (said, Some(Instant::now()))
+        }
+        if left.grew.is_some_and(|at| at.elapsed() < UNHEARD) {
+            return None;
+        }
+        let ticket = s.delivery.live_ticket().filter(|_| s.terminal.is_empty());
+        let Some(ask) = ticket.map(|id| s.delivery.attaches(id)) else {
+            s.left = None;
+            return None;
+        };
+        (s.reattach, self.loading) = (true, true);
+        Some(ask)
+    }
+    /// The connection is back, and `v` names the process of the last answer. Nothing of that is
+    /// told again: only what still runs is asked for. False when it is another case.
+    pub(super) fn left_again(&mut self, v: &Value) -> bool {
+        let bin = self.chat.connection.provider().bin();
+        let session = get(v, "session");
+        let same = self.chat.id.as_ref().is_some_and(|id| *id == session);
+        let (key, revision) = (number(v, "key"), number(v, "revision"));
+        let Some(s) = self.ssh.as_mut().filter(|s| !s.uncertain) else {
+            return false;
+        };
+        let sound = same && v["provider"] == bin && key != 0 && revision != 0;
+        let Some(left) = s.left.take().filter(|_| sound && !self.busy) else {
+            return false;
+        };
+        (s.key, s.revision) = (key, revision);
+        (s.offset, s.changed) = (left.offset, left.changed);
+        s.steps.go_back(left.seen);
+        s.terminal.clear();
+        s.beside = Beside::Works;
+        true
     }
     /// A sub-agent of the last answer, or of those that the assistant gave by itself after
     /// it, still works.
@@ -182,6 +287,7 @@ impl Tab {
         (s.offset, s.changed, s.steer_serial) = (0, 0, 0);
         s.accepted_entry = None;
         s.tokens.clear();
+        s.deciding.clear();
         s.polling = true;
         s.beside = Beside::Nothing;
         Some(json!({"op":"listen","mode":mode}))

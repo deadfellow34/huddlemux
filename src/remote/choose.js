@@ -78,7 +78,7 @@ function looks() {
   again.setAttribute("aria-disabled", String(asks))
   const all = facts ? factParts(standing(), facts.asks ? again : null) : [make("p", "quiet", "Yükleniyor…")]
   const words = writable
-    ? "Ücret doğabilir. Önceden izinli araçlar ve proje hook’ları çalışır, yeni izinler reddedilir."
+    ? `Ücret doğabilir. Önceden izinli araçlar ve proje hook’ları çalışır. ${permissionNotice()}`
     : "Bu paylaşım yalnızca izlemek için."
   const place = [fact("Bilgisayar", location.hostname.split(".")[0]), make("p", "quiet", words)]
   const active = document.activeElement?.title
@@ -252,7 +252,12 @@ async function create() {
       const { sessions } = await rpc("new", { connection: who, ...(place.value && { key: Number(place.value) }) })
       if (own !== visit) return
       box.close()
-      enter(sessions[0])
+      const chat = { ...sessions[0], local: true }
+      localChats.set(chat.key, chat)
+      chats = [chat, ...chats.filter(row => row.key !== chat.key)]
+      drawChats()
+      $("none").hidden = false
+      enter(chat)
     } catch (e) {
       if (own !== visit) return
       box.close()

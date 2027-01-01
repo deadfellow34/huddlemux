@@ -97,7 +97,7 @@ impl Status {
     pub fn live(self) -> bool {
         matches!(self, Self::Waiting | Self::Running)
     }
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "running" | "started" | "interacted" => Self::Running,
             "pendingInit"
@@ -109,7 +109,9 @@ impl Status {
             "idle" => Self::Idle,
             "failed" | "errored" => Self::Failed,
             "completed" => Self::Complete,
-            "interrupted" | "killed" | "shutdown" | "stopped" => Self::Stopped,
+            "interrupted" | "killed" | "shutdown" | "stopped" | "cancelled" | "canceled" => {
+                Self::Stopped
+            }
             "lost" | "notFound" | "unknown" => Self::Lost,
             _ => return None,
         })
@@ -120,6 +122,9 @@ pub struct Agent {
     pub number: u64,
     /// Another assistant than the one of the chat does the work (`hands`).
     pub by: Option<Provider>,
+    /// Where it works, if that is another folder than the one of the chat. Only this computer
+    /// is told.
+    pub place: Option<std::path::PathBuf>,
     pub parent: Option<u64>,
     pub role: String,
     pub title: String,
@@ -292,6 +297,7 @@ impl Agent {
         Self {
             number: n,
             by: None,
+            place: None,
             parent: None,
             role: "Ajan".into(),
             title: format!("Alt ajan {n}"),
@@ -550,15 +556,11 @@ impl Roster {
         if v["type"].text() != "user" {
             return false;
         }
-        let whole = v["tool_use_result"]["status"].text() == "completed";
         let mut new = false;
         for part in v["message"]["content"].items() {
             let result = part["type"].text() == "tool_result";
-            let to = match part["is_error"].yes() {
-                true => Status::Failed,
-                false if whole => Status::Complete,
-                // Those in the background have only been launched by it.
-                false => continue,
+            let Some(to) = result_status(v, part) else {
+                continue;
             };
             let row = self.find(part["tool_use_id"].text()).filter(|_| result);
             let row = row.map(|i| &mut self.rows[i]);
@@ -910,6 +912,24 @@ impl Roster {
             }
         }
     }
+}
+
+/// A background launch itself is not completion. Non-execution metadata
+/// belongs to one tool call, even in a message carrying several results.
+pub(crate) fn result_status(v: &Value<'_>, part: &Value<'_>) -> Option<Status> {
+    let id = part["tool_use_id"].text();
+    if part["is_error"].yes() {
+        return Some(Status::Failed);
+    }
+    if !id.is_empty()
+        && v["tool_result_meta"]
+            .items()
+            .iter()
+            .any(|m| m["id"].text() == id && m["non_execution_kind"].exists())
+    {
+        return Some(Status::Stopped);
+    }
+    Status::parse(v["tool_use_result"]["status"].text()).filter(|s| !s.live())
 }
 /// Do not present absent or inconsistent fields as zeroes. Reasoning is
 /// already included in output, just as cached input is included in input.

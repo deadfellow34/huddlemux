@@ -103,13 +103,15 @@ fn counts_logical_calls_once() {
     let h = Home::new();
     h.seed();
     let u = h.ok(&["usage", "--all-time"]);
+    // The project path includes this process's PID, which can itself contain "777".
+    let table = u.split_once("ARAÇ / MODEL").expect("usage table").1;
     assert!(
-        u.contains("mini")
-            && u.contains("sonnet")
-            && u.contains("112")
-            && u.contains("25")
-            && u.contains("137")
-            && !u.contains("777"),
+        table.contains("mini")
+            && table.contains("sonnet")
+            && table.contains("112")
+            && table.contains("25")
+            && table.contains("137")
+            && !table.contains("777"),
         "{u}"
     );
 }
@@ -301,7 +303,7 @@ fn doctor_reports_sources_in_the_recorded_project_without_running_hooks() {
     h.put("AGENTS.md", "private-instructions");
     h.put("CLAUDE.md", "private-instructions");
     h.put(".agents/skills/basic/SKILL.md", "private-instructions");
-    let all = h.ok(&["doctor"]);
+    let all = h.ok(&["doctor"]).replace('\\', "/");
     assert_eq!(all.matches(".agents/skills/").count(), 1);
     assert_eq!(all.matches("SessionStart").count(), 1);
     for expected in [

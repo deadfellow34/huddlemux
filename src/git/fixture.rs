@@ -8,6 +8,14 @@ use std::{
 };
 
 const NOTHING: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// MinGit's shell can lose the Unicode working directory before it calls
+/// Git's native submodule helper. Set up the same fixture directly there.
+pub(crate) const ADD_MODULE: [&str; 3] = if cfg!(windows) {
+    ["submodule--helper", "add", "--quiet"]
+} else {
+    ["submodule", "--quiet", "add"]
+};
+
 /// A name with a space, Turkish letters, a quote and a leading dash. Windows forbids `"`.
 pub(super) const ODD: &str = if cfg!(windows) {
     "-tır'nak ışığı.txt"
@@ -46,9 +54,26 @@ pub(crate) struct Repo {
     base: PathBuf,
     pub dir: PathBuf,
 }
+
+/// A Windows Git child can keep its working directory open briefly after
+/// its parent has returned. Retry only sharing violations on our own fixtures.
+pub(crate) fn remove_project(dir: &Path) -> std::io::Result<()> {
+    for delay in [10, 25, 50, 100, 200, 400] {
+        match fs::remove_dir_all(dir) {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                if !dir.try_exists()? || fs::remove_dir(dir).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    fs::remove_dir_all(dir)
+}
 impl Drop for Repo {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
+        let _ = remove_project(&self.base);
     }
 }
 impl Repo {
@@ -59,8 +84,15 @@ impl Repo {
         let temp = env::temp_dir().canonicalize().unwrap();
         #[cfg(windows)]
         let temp = PathBuf::from(crate::editors::plain(temp.to_str().unwrap()));
+        // MinGit with BusyBox misquotes ASCII apostrophes when spawning
+        // git-receive-pack for a local remote. ODD still covers those in files.
+        let owner = if cfg!(windows) {
+            "ortak’ın"
+        } else {
+            "ortak'ın"
+        };
         let base = temp.join(format!(
-            "ortak'ın git ışığı-{}-{}-{:x}",
+            "{owner} git ışığı-{}-{}-{:x}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
             crate::cache::hash(std::time::SystemTime::now())

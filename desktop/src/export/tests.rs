@@ -5,7 +5,10 @@ use crate::{
     turn::Attempt,
 };
 use huddlemux_core::{connection::Connection, stream::Tool};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::{
+    fs,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 /// 20 December 2026, 10:40 in Turkey.
 const MORNING: i64 = 1_797_752_400;
@@ -207,6 +210,41 @@ fn messages_that_were_not_loaded_come_from_the_log() {
 }
 
 #[test]
+fn exporting_after_search_includes_skipped_pages_in_place() {
+    let place = Folder::new();
+    let path = place.0.join("log.jsonl");
+    let row = r#"{"timestamp":"2026-12-20T07:00:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"middle message"}}"#;
+    fs::write(&path, row).unwrap();
+    let mut a = app(vec![
+        said(true, "first message", MORNING),
+        said(true, "last message", MORNING),
+    ]);
+    let t = a.tab();
+    t.chat = Chat::at(Connection::Codex, place.0.clone(), None).unwrap();
+    t.chat.source = Some(path);
+    t.skipped_pages
+        .insert(t.docs[1].key, vec![row.len() as u64]);
+    let all = a.to_file().all().unwrap();
+    assert_eq!(
+        all.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+        ["first message", "middle message", "last message"]
+    );
+}
+
+#[test]
+fn exporting_a_handoff_credits_each_assistant() {
+    let mut former = said(false, "Codex reply", MORNING);
+    former.attempt = turn(Phase::Complete);
+    former.attempt.as_mut().unwrap().connection = Connection::Codex;
+    let text = app(vec![former, said(false, "Claude reply", MORNING)])
+        .to_file()
+        .text()
+        .unwrap();
+    assert!(text.contains("**Codex**"), "{text}");
+    assert!(text.contains("**Claude**"), "{text}");
+}
+
+#[test]
 fn a_chat_of_another_computer_tells_that_its_beginning_is_missing() {
     let mut a = app(Vec::new());
     a.far("Ofis", "/srv/kargo-takip".into());
@@ -258,4 +296,33 @@ fn a_file_is_called_like_its_chat() {
     ] {
         assert_eq!(file_name(title, "sohbet"), name);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_export_when_storage_runs_out() {
+    if std::env::var_os("HMUX_AUDIT_FILE_LIMIT").is_none() {
+        // Limit the child alone. The harness writes its report to a pipe.
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"trap '' XFSZ && ulimit -f 2 && exec "$1" --exact export::tests::audit_export_when_storage_runs_out"#, "export-test"])
+            .arg(std::env::current_exe().unwrap())
+            .env("HMUX_AUDIT_FILE_LIMIT","1")
+            .output().unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
+    let folder = Folder::new();
+    let file = folder.0.join("existing.md");
+    fs::write(&file, "earlier text").unwrap();
+    let a = app(vec![said(true, &"a".repeat(8192), MORNING)]);
+    assert!(a.to_file().write(file.clone()).is_err());
+    let left = fs::read(file).unwrap();
+    assert!(
+        left == b"earlier text",
+        "old bytes=12; remaining bytes={}",
+        left.len()
+    );
 }

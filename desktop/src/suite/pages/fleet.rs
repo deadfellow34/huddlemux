@@ -21,8 +21,9 @@ impl App {
             let of = |space: &str| space.split_once('#').map_or("", |(id, _)| id) == id;
             let health = self.extra.suite.health.iter();
             let health = health.filter(|(space, (_, at))| of(space) && at.elapsed() < FRESH);
-            let health = health.map(|(_, (health, _))| health.summary());
-            let health = health.filter(|words| !words.is_empty()).next();
+            let health = health
+                .map(|(_, (health, _))| health.summary())
+                .find(|words| !words.is_empty());
             let place = format!("{}@{}", one.user, one.host);
             let note = health.map_or(place.clone(), |health| format!("{place} · {health}"));
             Item::own(one.name.clone())

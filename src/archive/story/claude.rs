@@ -3,7 +3,7 @@
 //! names only its call.
 use super::{Draft, Part, RUNNING, millis};
 use crate::{
-    chat::{content, logged, recap, sent_along, speaker, stopped, told},
+    chat::{content, logged, narration, recap, sent_along, speaker, stopped, told},
     json::Value,
     progress::summarized_model,
     stream::Tool,
@@ -41,7 +41,10 @@ impl Reader {
         for part in content.items() {
             match part["type"].text() {
                 "text" => self.say(draft, row, part["text"].text()),
-                "thinking" => draft.note(Part::Thought, summary(row, part), at),
+                "thinking" => match narration::logged(row, part) {
+                    Some(text) => self.say(draft, row, text),
+                    None => draft.note(Part::Thought, summary(row, part), at),
+                },
                 _ => {
                     if let Some(tool) = self.steps.part(cwd, row, part) {
                         self.step(draft, tool, took(details(row)), at)

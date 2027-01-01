@@ -101,7 +101,7 @@ impl App {
             blind: false,
         };
         let wake = self.extra.consoles.bell.to.clone();
-        let live = Live::start(1, wake, move || Ok((vim, None)));
+        let live = Live::start(1, wake, None, move || Ok(vim));
         live.resize(Size::new(90, 30, (8, 18)));
         // The picture must not come before the program.
         let until = Instant::now() + Duration::from_secs(3);

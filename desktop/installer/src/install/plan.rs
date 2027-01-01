@@ -107,6 +107,16 @@ impl EnvInfo {
             _ => Found::Unclear,
         }
     }
+    /// A decision covers just the components and versions the window showed.
+    pub fn same_install(&self, now: &Self, mode: Mode) -> bool {
+        self.parts(mode)
+            .into_iter()
+            .zip(now.parts(mode))
+            .all(|(old, new)| {
+                old.chosen == new.chosen
+                    && (!old.chosen || (old.here, old.version) == (new.here, new.version))
+            })
+    }
     /// Something newer than this package that the mode would replace.
     pub fn newer(&self, mode: Mode) -> Option<&str> {
         let parts = self.parts(mode);
@@ -175,6 +185,24 @@ impl Part<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_installation_requires_a_new_decision() {
+        let seen = EnvInfo {
+            has_cli: true,
+            cli_version: Some("0.1.0".into()),
+            ..Default::default()
+        };
+        let mut now = seen.clone();
+        now.cli_version = Some("999.0.0".into());
+        assert!(!seen.same_install(&now, Mode::Both));
+        assert!(!seen.same_install(&now, Mode::Repair));
+        assert!(seen.same_install(&now, Mode::Gui));
+        assert_eq!(now.action(Mode::Both), Deed::Downgrade);
+        assert!(now.same_install(&now, Mode::Both));
+        now.has_gui = true;
+        assert!(!seen.same_install(&now, Mode::Gui));
+    }
 
     #[test]
     fn desktop_alone_drives_what_is_found_and_the_downgrade() {

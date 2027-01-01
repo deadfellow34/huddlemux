@@ -258,6 +258,7 @@ fn features() -> Vec<String> {
         huddlemux_core::remote::bridge::rounds::ASKS.into(),
         huddlemux_core::archive::author::FEATURE.into(),
         huddlemux_core::remote::bridge::keeper::FEATURE.into(),
+        huddlemux_core::remote::bridge::keeper::REVISIONS.into(),
         huddlemux_core::archive::week::FEATURE.into(),
         huddlemux_core::ops::REPLACE.into(),
         huddlemux_core::git::leaks::FEATURE.into(),
@@ -427,7 +428,14 @@ impl App {
         let t = self.current();
         let space = t.ssh.as_ref().unwrap().space.clone();
         let lost = Err("Kalıcı göreve erişilemiyor.".into());
-        let reply = Ui::Result(0, space, t.id, t.turn, Op::Decision, lost);
+        let reply = Ui::Result(
+            0,
+            space,
+            t.id,
+            t.turn,
+            Op::Decision(t.ssh.as_ref().unwrap().serial),
+            lost,
+        );
         self.update(message(reply))
     }
     /// What is asked of the computer of the open chat from now on. It agrees to all.

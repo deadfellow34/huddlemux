@@ -76,50 +76,40 @@ fn normalize_fp(line: &str) -> String {
     out.trim().to_owned()
 }
 
-fn error_store_path() -> Option<PathBuf> {
-    Some(system::own().ok()?.join("error-fixes.json"))
-}
+const ERROR_FIXES: &str = "error-fixes";
 
-pub fn load_error_fixes() -> Vec<ErrorFix> {
-    let Some(path) = error_store_path() else {
-        return Vec::new();
+/// Only a missing file has none. One that cannot be read or is damaged is an error.
+fn load_error_fixes(home: &Path) -> Result<Vec<ErrorFix>, String> {
+    let list = |v: &Value<'_>| matches!(v["items"], Value::Array(_));
+    let bytes = system::record(&home.join(format!("{ERROR_FIXES}.json")), list)?;
+    let Some(v) = bytes.as_deref().and_then(json::parse) else {
+        return Ok(Vec::new());
     };
-    let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
-    };
-    let Some(v) = json::parse(&bytes) else {
-        return Vec::new();
-    };
-    v["items"]
-        .items()
-        .iter()
-        .filter_map(|it| {
-            let fp = it["fingerprint"].text().trim().to_owned();
-            if fp.is_empty() {
-                return None;
-            }
-            Some(ErrorFix {
-                id: it["id"].number().unwrap_or(0),
-                at: it["at"].number().unwrap_or(0),
-                repo: it["repo"].text().to_owned(),
-                fingerprint: fp,
-                fix_summary: it["fix_summary"].text().to_owned(),
-                files: it["files"].text().to_owned(),
-            })
+    let all = v["items"].items().iter().filter_map(|it| {
+        let fp = it["fingerprint"].text().trim().to_owned();
+        if fp.is_empty() {
+            return None;
+        }
+        Some(ErrorFix {
+            id: it["id"].number().unwrap_or(0),
+            at: it["at"].number().unwrap_or(0),
+            repo: it["repo"].text().to_owned(),
+            fingerprint: fp,
+            fix_summary: it["fix_summary"].text().to_owned(),
+            files: it["files"].text().to_owned(),
         })
-        .collect()
+    });
+    Ok(all.collect())
 }
 
-pub fn save_error_fixes(items: &[ErrorFix]) -> Result<(), String> {
-    let path = error_store_path().ok_or("Huddlemux veri klasörü bulunamadı.")?;
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let encoded = encode_error_fixes(items);
-    fs::write(&path, encoded).map_err(|e| format!("Hata hafızası yazılamadı: {e}"))
+fn save_error_fixes(home: &Path, items: &[ErrorFix]) -> Result<(), String> {
+    let path = home.join(format!("{ERROR_FIXES}.json"));
+    system::atomic(&path, encode_error_fixes(items).as_bytes())
+        .map_err(|e| format!("Hata hafızası yazılamadı: {e}"))
 }
 
-pub fn record_error_fix(
+fn record_error_fix(
+    home: &Path,
     repo: &Path,
     error_text: &str,
     fix_summary: &str,
@@ -130,7 +120,9 @@ pub fn record_error_fix(
     if fp.is_empty() || fix_summary.trim().is_empty() {
         return Err("Hata imzası ve çözüm özeti boş olamaz.".into());
     }
-    let mut items = load_error_fixes();
+    system::private(home).map_err(|e| format!("Hata hafızası yazılamadı: {e}"))?;
+    let _lock = system::hold(home, ERROR_FIXES)?;
+    let mut items = load_error_fixes(home)?;
     let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
     let repo_name = repo
         .file_name()
@@ -149,15 +141,15 @@ pub fn record_error_fix(
         },
     );
     items.truncate(200);
-    save_error_fixes(&items)?;
+    save_error_fixes(home, &items)?;
     Ok(items)
 }
 
-pub fn recall_error_fixes(query: &str) -> Vec<ErrorFix> {
-    let all = load_error_fixes();
+fn recall_error_fixes(home: &Path, query: &str) -> Result<Vec<ErrorFix>, String> {
+    let all = load_error_fixes(home)?;
     let q = query.trim();
     if q.is_empty() {
-        return all.into_iter().take(20).collect();
+        return Ok(all.into_iter().take(20).collect());
     }
     let fp = fingerprint_error(q).unwrap_or_else(|| normalize_fp(q));
     let tokens: Vec<&str> = fp.split_whitespace().filter(|w| w.len() >= 3).collect();
@@ -174,7 +166,7 @@ pub fn recall_error_fixes(query: &str) -> Vec<ErrorFix> {
         })
         .collect();
     scored.sort_by_key(|(s, item)| (std::cmp::Reverse(*s), std::cmp::Reverse(item.at)));
-    scored.into_iter().take(10).map(|(_, it)| it).collect()
+    Ok(scored.into_iter().take(10).map(|(_, it)| it).collect())
 }
 
 pub fn encode_error_fixes(items: &[ErrorFix]) -> String {
@@ -552,32 +544,29 @@ pub struct BuildSample {
     pub ok: bool,
 }
 
-fn metrics_path() -> Option<PathBuf> {
-    Some(system::own().ok()?.join("build-metrics.json"))
+/// How long the commands of all projects took, each with its folder, the newest first.
+fn all_build_samples(home: &Path) -> Result<Vec<(String, BuildSample)>, String> {
+    let list = |v: &Value<'_>| matches!(v["samples"], Value::Array(_));
+    let bytes = system::record(&home.join("build-metrics.json"), list)?;
+    let Some(v) = bytes.as_deref().and_then(json::parse) else {
+        return Ok(Vec::new());
+    };
+    let sample = |it: &Value<'_>| BuildSample {
+        at: it["at"].number().unwrap_or(0),
+        command: it["command"].text().to_owned(),
+        duration_ms: it["duration_ms"].number().unwrap_or(0),
+        ok: it["ok"].yes(),
+    };
+    let all = v["samples"].items().iter();
+    Ok(all
+        .map(|it| (it["dir"].text().to_owned(), sample(it)))
+        .collect())
 }
 
-pub fn load_build_samples(dir: &Path) -> Vec<BuildSample> {
-    let Some(path) = metrics_path() else {
-        return Vec::new();
-    };
-    let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
-    };
-    let Some(v) = json::parse(&bytes) else {
-        return Vec::new();
-    };
+fn load_build_samples(home: &Path, dir: &Path) -> Result<Vec<BuildSample>, String> {
     let key = dir.to_string_lossy();
-    v["samples"]
-        .items()
-        .iter()
-        .filter(|it| it["dir"].text() == key.as_ref())
-        .map(|it| BuildSample {
-            at: it["at"].number().unwrap_or(0),
-            command: it["command"].text().to_owned(),
-            duration_ms: it["duration_ms"].number().unwrap_or(0),
-            ok: it["ok"].yes(),
-        })
-        .collect()
+    let all = all_build_samples(home)?.into_iter();
+    Ok(all.filter(|(d, _)| *d == key).map(|(_, s)| s).collect())
 }
 
 pub fn record_build_sample(
@@ -585,54 +574,27 @@ pub fn record_build_sample(
     command: &str,
     duration_ms: u64,
     ok: bool,
-) -> Vec<BuildSample> {
-    let Some(path) = metrics_path() else {
-        return Vec::new();
+) -> Result<(), String> {
+    record_build_sample_in(&system::own()?, dir, command, duration_ms, ok)
+}
+
+fn record_build_sample_in(
+    home: &Path,
+    dir: &Path,
+    command: &str,
+    duration_ms: u64,
+    ok: bool,
+) -> Result<(), String> {
+    system::private(home).map_err(|e| e.to_string())?;
+    let _guard = system::lock(&home.join("build-metrics.lock"), true)?;
+    let mut rows = all_build_samples(home)?;
+    let sample = BuildSample {
+        at: time::now(),
+        command: command.chars().take(120).collect(),
+        duration_ms,
+        ok,
     };
-    if let Some(parent) = path.parent()
-        && system::private(parent).is_err()
-    {
-        return Vec::new();
-    }
-    let Ok(_guard) = system::lock(&path.with_extension("lock"), true) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(String, BuildSample)> = fs::read(&path)
-        .ok()
-        .and_then(|b| {
-            let v = json::parse(&b)?;
-            Some(
-                v["samples"]
-                    .items()
-                    .iter()
-                    .map(|it| {
-                        (
-                            it["dir"].text().to_owned(),
-                            BuildSample {
-                                at: it["at"].number().unwrap_or(0),
-                                command: it["command"].text().to_owned(),
-                                duration_ms: it["duration_ms"].number().unwrap_or(0),
-                                ok: it["ok"].yes(),
-                            },
-                        )
-                    })
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
-    let key = dir.to_string_lossy().into_owned();
-    rows.insert(
-        0,
-        (
-            key.clone(),
-            BuildSample {
-                at: time::now(),
-                command: command.chars().take(120).collect(),
-                duration_ms,
-                ok,
-            },
-        ),
-    );
+    rows.insert(0, (dir.to_string_lossy().into_owned(), sample));
     rows.truncate(200);
     let encoded: Vec<String> = rows
         .iter()
@@ -648,11 +610,7 @@ pub fn record_build_sample(
         })
         .collect();
     let data = format!(r#"{{"samples":[{}]}}"#, encoded.join(","));
-    let _ = system::atomic(&path, data.as_bytes());
-    rows.into_iter()
-        .filter(|(d, _)| *d == key)
-        .map(|(_, s)| s)
-        .collect()
+    system::atomic(&home.join("build-metrics.json"), data.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn build_regression_note(samples: &[BuildSample]) -> Option<String> {
@@ -906,12 +864,12 @@ pub fn clipboard_write(text: &str) -> Result<(), String> {
 pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<String, String> {
     match v["action"].text() {
         "error_recall" => {
-            let items = recall_error_fixes(v["query"].text());
+            let items = recall_error_fixes(&system::own()?, v["query"].text())?;
             Ok(encode_error_fixes(&items))
         }
         "error_record" if writable => {
-            let items =
-                record_error_fix(dir, v["error"].text(), v["fix"].text(), v["files"].text())?;
+            let (error, fix) = (v["error"].text(), v["fix"].text());
+            let items = record_error_fix(&system::own()?, dir, error, fix, v["files"].text())?;
             Ok(encode_error_fixes(&items))
         }
         "rule_compare" => rules::compare(dir),
@@ -936,7 +894,7 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
             let msg = remove_reviewed_orphan(dir, v["path"].text(), v["revision"].text())?;
             Ok(format!(r#"{{"ok":true,"message":{}}}"#, quote(&msg)))
         }
-        "metrics" => Ok(encode_build_samples(&load_build_samples(dir))),
+        "metrics" => load_build_samples(&system::own()?, dir).map(|all| encode_build_samples(&all)),
         "bench" if writable => {
             let rounds = v["runs"].number().unwrap_or(bench::ROUNDS);
             bench::run(dir, [v["a"].text(), v["b"].text()], rounds, None)
@@ -988,6 +946,35 @@ pub fn bridge_dispatch(dir: &Path, v: &Value<'_>, writable: bool) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+
+    #[test]
+    fn notes_of_two_windows_both_stay_and_a_damaged_file_is_left_alone() {
+        let home = std::env::temp_dir().join(format!("huddlemux-notes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let fix = |error: &str| record_error_fix(&home, &home, error, "çözüm", "");
+        thread::scope(|all| {
+            for error in ["error: bir", "error: iki", "error: üç", "error: dört"] {
+                all.spawn(move || fix(error).unwrap());
+            }
+        });
+        assert_eq!(recall_error_fixes(&home, "").unwrap().len(), 4);
+        let took = |ms| record_build_sample_in(&home, &home, "cargo test", ms, true);
+        took(5).unwrap();
+        took(7).unwrap();
+        assert_eq!(load_build_samples(&home, &home).unwrap()[0].duration_ms, 7);
+        let files = ["error-fixes.json", "build-metrics.json"].map(|name| home.join(name));
+        for text in ["", "{", r#"{"items":1,"samples":1}"#] {
+            files.iter().for_each(|file| fs::write(file, text).unwrap());
+            assert!(fix("error: beş").is_err() && took(9).is_err(), "{text}");
+            assert!(recall_error_fixes(&home, "").is_err());
+            assert!(load_build_samples(&home, &home).is_err());
+            for file in &files {
+                assert_eq!(fs::read_to_string(file).unwrap(), text);
+            }
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

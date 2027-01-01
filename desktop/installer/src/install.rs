@@ -371,15 +371,23 @@ fn retire_legacy(root: &Path, desktop: &Path, use_cli: bool, use_gui: bool, rep:
     }
 }
 
+pub const CHANGED: &str = "Kurulu sürüm değişti";
+
 /// `folders`: the menu of a folder offers Huddlemux.
 fn transaction(
     mode: Mode,
     folders: bool,
     auto_close: bool,
+    shown: Option<&EnvInfo>,
     phase: &mut &'static str,
     rep: &mut Reporter,
 ) -> io::Result<()> {
     let root = root()?;
+    let changed = || shown.is_some_and(|old| !old.same_install(&probe_env(), mode));
+    if changed() {
+        *phase = CHANGED;
+        return Err(io::Error::other(CHANGED));
+    }
     fs::create_dir_all(&root)?;
     let bin = root.join(r"Huddlemux CLI\bin");
     let legacy_bin = root.join(r"Ortak CLI\bin");
@@ -533,6 +541,12 @@ fn transaction(
         changes.push(Change::prepare(link, remove, None, &desktop, auto_close)?);
     }
     rep.finish_stage(2, StageStatus::Done, 0.62);
+    // Another setup may have finished while we waited for running programs.
+    // From here on Change::apply also compares each file with its staged original.
+    if changed() {
+        *phase = CHANGED;
+        return Err(io::Error::other(CHANGED));
+    }
 
     // Stage 3..5: Transactional swap + CLI verification + PATH & Explorer menu.
     let result = (|| {
@@ -725,12 +739,13 @@ pub fn run_live(
     mode: Mode,
     folders: bool,
     auto_close: bool,
+    shown: &EnvInfo,
     shared: Arc<Mutex<ProgressState>>,
 ) -> Result<InstallSummary, Failure> {
     let started = Instant::now();
     let mut rep = Reporter::new(Some(shared.clone()));
     let mut phase = "Hedef klasör";
-    let result = transaction(mode, folders, auto_close, &mut phase, &mut rep);
+    let result = transaction(mode, folders, auto_close, Some(shown), &mut phase, &mut rep);
     let code = result
         .as_ref()
         .err()
@@ -774,7 +789,7 @@ pub fn run_live(
 pub fn run(mode: Mode, folders: bool, auto_close: bool) -> Result<String, String> {
     let mut rep = Reporter::new(None);
     let mut phase = "Hedef klasör";
-    let result = transaction(mode, folders, auto_close, &mut phase, &mut rep);
+    let result = transaction(mode, folders, auto_close, None, &mut phase, &mut rep);
     let code = result
         .as_ref()
         .err()

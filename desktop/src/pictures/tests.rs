@@ -475,6 +475,40 @@ fn enter_waits_for_all_picker_and_drop_reads_then_sends_only_once() {
 }
 
 #[test]
+fn a_later_drop_cannot_ride_on_a_delayed_enter() {
+    let f = Folder::new("wait-later-drop");
+    let (mut a, asked) = app();
+    write(&mut a, "İlkine bak");
+    let first = a.update(Msg::Dropped(vec![f.picture("first.png")]));
+    let _ = a.update(Msg::Send);
+    assert!(a.current().opening.delayed());
+    let other = a.update(Msg::Dropped(vec![f.picture("private.png")]));
+    done(&mut a, other);
+    done(&mut a, first);
+    assert!(asked.try_recv().is_err());
+    assert_eq!(names(&a.current().pictures), ["first.png", "private.png"]);
+    let _ = a.update(Msg::Send);
+    assert_eq!(sent(&asked).pictures.len(), 2);
+}
+
+#[test]
+fn removing_a_picture_cancels_a_delayed_enter() {
+    let f = Folder::new("wait-remove");
+    let (mut a, asked) = app();
+    write(&mut a, "İkisini karşılaştır");
+    drop(&mut a, &[f.picture("old.png")]);
+    let old = a.current().pictures[0].key;
+    let read = a.update(Msg::Dropped(vec![f.picture("other.png")]));
+    let _ = a.update(Msg::Send);
+    assert!(a.current().opening.delayed());
+    let _ = a.update(Act::Remove(old).into());
+    done(&mut a, read);
+    assert!(asked.try_recv().is_err());
+    assert_eq!(names(&a.current().pictures), ["other.png"]);
+    assert_eq!(a.current().draft.text(), "İkisini karşılaştır");
+}
+
+#[test]
 fn a_failed_read_or_changed_draft_cancels_an_early_send() {
     let f = Folder::new("wait-failed");
     let (mut a, asked) = app();
@@ -545,7 +579,7 @@ fn enter_waits_for_the_end_of_a_paste() {
     let paste = |a: &mut App, ago: u64| {
         a.pasting = Some(Pasting {
             tab,
-            send: None,
+            key: next(),
             since: Instant::now() - Duration::from_secs(ago),
             next: Default::default(),
         })
@@ -568,6 +602,115 @@ fn enter_waits_for_the_end_of_a_paste() {
     paste(&mut a, 60);
     let _ = a.update(Msg::Send);
     assert_eq!(sent(&asked).text, "Devam");
+}
+
+#[test]
+fn editing_while_enter_waits_for_a_paste_keeps_the_new_draft() {
+    let f = Folder::new("paste-edit");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "Bak");
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Msg::Send);
+    let _ = a.update(Msg::Edit(Action::Edit(Edit::Insert('Z'))));
+    let found = paste::Found::Picture(f.picture("one.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    assert!(asked.try_recv().is_err());
+    assert!(a.current().draft.text().contains('Z'));
+    assert_eq!(names(&a.current().pictures), ["one.png"]);
+    assert!(!a.current().opening.delayed());
+}
+
+#[test]
+fn the_other_send_shortcut_waits_for_the_text_and_picture_once() {
+    let f = Folder::new("paste-queue");
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    write(&mut a, "İlk");
+    let _ = a.update(Msg::Send);
+    sent(&asked);
+    a.tab().followups.can_steer = true;
+    a.prefs.direct = true;
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Msg::Queue(Queue::Now));
+    let _ = a.update(Msg::Queue(Queue::Now));
+    let _ = a.update(Act::Text(tab, Some("Sonra".into())).into());
+    assert!(a.current().followups.queue.rows().is_empty());
+    let found = paste::Found::Picture(f.picture("next.png"));
+    let task = a.update(Act::Pasted(tab, Ok(found)).into());
+    done(&mut a, task);
+    let waiting = &a.current().followups;
+    assert!(waiting.direction.is_none());
+    assert_eq!(waiting.queue.rows().len(), 1);
+    let row = &waiting.queue.rows()[0];
+    assert_eq!(row.text, "Sonra");
+    assert_eq!(names(waiting.pictures(row.id)), ["next.png"]);
+    assert!(a.current().draft.is_empty() && asked.try_recv().is_err());
+}
+
+#[test]
+fn a_late_clipboard_reply_cannot_send_the_next_paste() {
+    let (mut a, asked) = app();
+    let tab = a.current().id;
+    let _ = a.update(Act::Plain.into());
+    let old = a.pasting.as_mut().unwrap();
+    old.since = Instant::now() - Duration::from_secs(60);
+    let key = old.key;
+    let _ = a.update(Act::Plain.into());
+    let _ = a.update(Msg::Send);
+    let stale = Act::Typed(tab, Some("old".into()));
+    let _ = a.update(Act::Clipboard(key, Box::new(stale)).into());
+    assert!(a.current().draft.is_empty() && asked.try_recv().is_err());
+    let _ = a.update(Act::Typed(tab, Some("new".into())).into());
+    assert_eq!(sent(&asked).text, "new");
+}
+
+#[test]
+fn a_timed_out_clipboard_cannot_hold_a_later_drop_or_change_its_message() {
+    let f = Folder::new("paste-expired");
+    for early in [false, true] {
+        let (mut a, asked) = app();
+        let tab = a.current().id;
+        let _ = a.update(Act::Paste.into());
+        let old = a.pasting.as_mut().unwrap();
+        old.since = Instant::now() - Duration::from_secs(60);
+        let key = old.key;
+        write(&mut a, "Sonra");
+        let read = a.update(Msg::Dropped(vec![f.picture("later.png")]));
+        let _ = a.update(Msg::Send);
+        let stale = || Act::Clipboard(key, Box::new(Act::Typed(tab, Some("stale".into()))));
+        if early {
+            let _ = a.update(stale().into());
+        }
+        done(&mut a, read);
+        let message = sent(&asked);
+        assert_eq!(message.text, "Sonra");
+        assert_eq!(names(&message.pictures), ["later.png"]);
+        if !early {
+            let _ = a.update(stale().into());
+        }
+        assert!(a.current().draft.is_empty() && !a.current().opening.pending());
+        assert!(asked.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_document_refused_by_the_chat_cancels_the_waiting_shortcut() {
+    let (mut a, asked) = app();
+    a.tab().chat.connection = Connection::Anthropic;
+    let tab = a.current().id;
+    write(&mut a, "Belgeye bak");
+    let _ = a.update(Act::Paste.into());
+    let _ = a.update(Msg::Queue(Queue::Now));
+    assert!(a.current().opening.delayed());
+    let files = paste::Found::Files(vec!["notes.txt".into()]);
+    let task = a.update(Act::Pasted(tab, Ok(files)).into());
+    done(&mut a, task);
+    assert!(asked.try_recv().is_err() && !a.current().opening.pending());
+    assert!(a.current().error.contains("API"));
+    assert_eq!(a.current().draft.text().trim(), "Belgeye bak");
 }
 
 #[test]

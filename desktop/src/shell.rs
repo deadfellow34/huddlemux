@@ -54,8 +54,12 @@ pub enum Order {
     Bar(Bar),
     /// The projects in the menu of the icon.
     Projects(Vec<PathBuf>),
-    /// The icon beside the clock. It is answered with `Event::Icon`.
-    Icon(Option<tray::Icon>),
+    /// Only an explicit request to hide the window needs an immediate reply.
+    /// Windows returns its number with `Event::Icon`.
+    Icon {
+        icon: Option<tray::Icon>,
+        reply: Option<u64>,
+    },
     /// Says something beside that icon: a title and a few words.
     Say(String, String),
     /// The key that brings the window. It is answered with `Event::Key`.
@@ -68,8 +72,8 @@ pub enum Order {
 pub enum Event {
     /// The window is there, by its number.
     Window(isize),
-    /// Whether the icon beside the clock is there now.
-    Icon(bool),
+    /// Which request to hide the window, and whether Windows took its icon.
+    Icon(u64, bool),
     /// It could not be brought back.
     Lost,
     /// From the menu of that icon.
@@ -136,16 +140,24 @@ impl App {
         }
         let (tx, events) = iced::futures::channel::mpsc::unbounded();
         let tells = move |event| drop(tx.unbounded_send(event));
-        self.shell.line = Some(windows::start(tells));
+        self.shell.line = windows::start(tells);
+        let events = if self.shell.line.is_some() {
+            Task::run(events, Msg::Shell)
+        } else {
+            // The shell thread never started. Deliver this after first_look.
+            Task::done(Event::Lost.into())
+        };
         Task::batch([
             crate::veil::number().map(|n| Event::Window(n).into()),
-            Task::run(events, Msg::Shell),
+            events,
             self.look_at_start(),
         ])
     }
     pub(crate) fn shell_event(&mut self, event: Event) -> Task<Msg> {
         match event {
             Event::Window(number) => {
+                #[cfg(all(windows, not(any(test, feature = "visual-test"))))]
+                crate::pulse::watch::begins(number);
                 self.shell.order(Order::Window(number));
                 Task::none()
             }

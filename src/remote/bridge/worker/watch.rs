@@ -88,13 +88,18 @@ impl Look {
             true => now - longest.unwrap_or(0) as i64 / 1000,
             false => now,
         };
-        let tasks = s.left.iter().filter(|c| !c.workflow).count();
+        let tasks = s.left.iter().filter(|c| !c.workflow);
+        // What is only planned for later does not run yet.
+        let runs = |c: &&crate::chores::Chore| !c.planned && s.pages.of(&c.id).is_none();
+        let jobs = tasks.clone().filter(runs);
+        let (tasks, jobs) = (tasks.count(), jobs.count());
         // A plan that only waits for the user is still there after a sleep.
         let busy = s.active || agents > 0 || s.unfinished || tasks > 0;
         let stand = Stand {
             mood,
             agents,
             tasks,
+            jobs,
             since,
             ..named
         };
@@ -117,6 +122,7 @@ fn left(stand: Stand) -> Stand {
         mood,
         agents: 0,
         tasks: 0,
+        jobs: 0,
         rests: asks,
         ..stand
     }

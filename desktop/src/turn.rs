@@ -53,6 +53,9 @@ pub struct Attempt {
     pub roster_open: bool,
     pub steps: Vec<Step>,
     pub failure: Option<Failure>,
+    /// What the assistant said about it, where nothing better is known. Never a part of what
+    /// the user copies for a report.
+    pub reason: String,
     /// Why Ortak itself did not send the message.
     pub refusal: Option<String>,
     /// The work is folded or unfolded by the user; None follows the settings.
@@ -174,6 +177,7 @@ impl Attempt {
             selected: None,
             roster_open: false,
             failure: None,
+            reason: String::new(),
             refusal: None,
             expanded: None,
             held: false,

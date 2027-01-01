@@ -18,6 +18,7 @@ use std::{
 };
 
 mod context;
+pub(crate) mod narration;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AcpChoice {
@@ -502,6 +503,21 @@ pub(crate) fn antigravity_unasked(log: Option<&Path>) -> bool {
     let mut lines = std::io::BufRead::split(std::io::BufReader::new(file), b'\n');
     !lines.any(|line| line.map_or(true, |line| line.windows(mark.len()).any(|w| w == mark)))
 }
+/// The first thing that the user said in an Antigravity chat, by its log.
+pub(crate) fn antigravity_first(log: &Path) -> Option<String> {
+    let lines = std::io::BufRead::split(
+        std::io::BufReader::new(std::fs::File::open(log).ok()?),
+        b'\n',
+    );
+    lines.map_while(Result::ok).find_map(|line| {
+        let row = json::parse(&line)?;
+        if row["type"].text() != "USER_INPUT" {
+            return None;
+        }
+        let (_, text) = told(true, antigravity_user_text(row["content"].text()))?;
+        (!text.is_empty()).then(|| text.into_owned())
+    })
+}
 /// On-disk transcript file written by Antigravity CLI for a conversation ID, if present.
 pub fn antigravity_transcript(remote: &str) -> Option<PathBuf> {
     if remote.is_empty()
@@ -708,8 +724,10 @@ pub fn message(
     } else if let Some(user) = speaker(v) {
         let content = content(v);
         let texts = content.items().iter();
-        let texts = texts.filter(|part| part["type"].text() == "text");
-        let texts = texts.map(|part| part["text"].text());
+        let texts = texts.filter_map(|part| match part["type"].text() {
+            "text" => Some(part["text"].text()),
+            _ => narration::logged(v, part),
+        });
         for text in [content.text()].into_iter().chain(texts) {
             // Of what the program wrote in the place of the user only the summary is shown.
             if injected(v) && !recap(text) {

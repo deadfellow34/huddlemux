@@ -139,7 +139,7 @@ fn safe_read(t: &Tab, r: &Request) -> Option<String> {
 /// Whether a device may still do this. Its right may have been taken since it asked.
 pub(super) fn may(rights: Rights, act: &Act) -> bool {
     match act {
-        Act::Send(_) | Act::New(_) => rights.write,
+        Act::Send(..) | Act::New(_) => rights.write,
         Act::Stop => rights.cancel,
         Act::Answer(..) => rights.decide,
         Act::Approve(_) => rights.approve,

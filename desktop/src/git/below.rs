@@ -202,10 +202,13 @@ impl App {
         let pick = t.below.pick;
         due.then(|| self.far_seek(pick))
     }
-    /// A host could not answer about a repository that the page has left since.
+    /// A host could not answer about a repository or selection the page has left since.
     pub(crate) fn far_left(&self, id: u64) -> bool {
         let t = self.tabs.iter().find(|t| t.id == id);
-        let sent = |t: &Tab| Some(t.ssh.as_ref()?.sent["repo"].as_str() != t.nested());
+        let sent = |t: &Tab| {
+            let sent = &t.ssh.as_ref()?.sent;
+            Some(sent["superseded"] == true || sent["repo"].as_str() != t.nested())
+        };
         t.and_then(sent).unwrap_or_default()
     }
     /// It matters only when something was to be done there.

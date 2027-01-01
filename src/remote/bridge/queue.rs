@@ -9,13 +9,7 @@ use crate::{
     queue::Queue,
     system,
 };
-use std::{
-    fs,
-    io::Read,
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, io::Read, path::Path, time::Duration};
 const IO: &str = "Uzak mesaj sırası kaydedilemedi. Geçmişi yeniden aç.";
 const CONFLICT: &str = "Uzak sıra değişti. Yeniden bağlanıp mesajları denetle.";
 const MAX: usize = 400 * 1024;
@@ -175,15 +169,7 @@ pub(super) fn awaits(ticket: &Path) -> bool {
 /// Another connection reads or changes the same queue for a moment. That is no conflict: only
 /// the version tells whether anything has changed.
 fn own_turn(lock: &Path) -> Result<system::Lock, String> {
-    let start = Instant::now();
-    loop {
-        match system::lock(lock, false) {
-            Err(e) if e == system::HELD && start.elapsed() < PATIENCE => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            other => return other.map_err(|_| CONFLICT.into()),
-        }
-    }
+    system::lock_within(lock, PATIENCE).map_err(|_| CONFLICT.into())
 }
 
 pub(super) fn transact(
@@ -293,12 +279,13 @@ pub(super) fn transact(
         let head = q.rows().first().map(|row| row.id);
         let change = v["change"].text();
         // A reserved head cannot change position or owner. Other rows may
-        // still be added, edited and reordered while the worker is running.
+        // still be added, edited and reordered while the worker is running,
+        // and the queue behind it can be paused and go on.
         let touches_head = match change {
             "handoff" | "import" => held,
             "up" => held && q.rows().get(1).is_some_and(|row| row.id == key),
             "down" | "end" => held && head == Some(key),
-            "resume" => held,
+            "resume" => receipts.uncertain != 0,
             "edit" | "remove" => held && head == Some(key),
             _ => false,
         };

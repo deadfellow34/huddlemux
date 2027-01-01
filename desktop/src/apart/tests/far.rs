@@ -119,7 +119,11 @@ fn a_copy_over_ssh_goes_after_a_yes_and_closes_its_chats() {
     assert!(!a.sheet() && copy.exists());
     go(&mut a, Do::Ask(by.clone(), copy.clone()));
     go(&mut a, Do::Answer(true));
-    assert!(!copy.exists() && !a.ssh.links.contains_key(&by));
+    assert!(!copy.exists(), "the host still has the checkout");
+    assert!(
+        !a.ssh.links.contains_key(&by),
+        "the closed checkout still has a connection"
+    );
     assert_eq!(space(&a), home);
 }
 #[test]

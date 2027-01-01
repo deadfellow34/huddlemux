@@ -1,8 +1,9 @@
 //! A program with a terminal of its own, which goes on while others read what it writes and
 //! type into it. When it ends, or is ended, nothing that it has started stays behind.
 use super::unix::open_pair;
+mod capture;
 use std::{
-    ffi::{c_int, c_ulong, c_void},
+    ffi::{c_int, c_void},
     fs::{File, OpenOptions},
     io::{self, Write},
     os::{
@@ -15,10 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_env = "musl")]
+type Request = c_int;
+#[cfg(not(target_env = "musl"))]
+type Request = std::ffi::c_ulong;
+
 unsafe extern "C" {
     fn setsid() -> c_int;
     fn getsid(pid: c_int) -> c_int;
-    fn ioctl(fd: c_int, what: c_ulong, ...) -> c_int;
+    fn ioctl(fd: c_int, what: Request, ...) -> c_int;
     fn tcgetpgrp(fd: c_int) -> c_int;
     fn kill(pid: c_int, signal: c_int) -> c_int;
     fn signal(which: c_int, does: Option<extern "C" fn(c_int)>) -> usize;
@@ -28,16 +34,18 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 mod os {
     pub const O_NOCTTY: i32 = 0x20000;
-    pub const TIOCSCTTY: std::ffi::c_ulong = 0x2000_7461;
-    pub const TIOCSWINSZ: std::ffi::c_ulong = 0x8008_7467;
+    pub const FIONBIO: super::Request = 0x8004_667e;
+    pub const TIOCSCTTY: super::Request = 0x2000_7461;
+    pub const TIOCSWINSZ: super::Request = 0x8008_7467;
     pub const WNOWAIT: i32 = 0x20;
     pub const SIGCONT: i32 = 19;
 }
 #[cfg(not(target_os = "macos"))]
 mod os {
     pub const O_NOCTTY: i32 = 0x100;
-    pub const TIOCSCTTY: std::ffi::c_ulong = 0x540e;
-    pub const TIOCSWINSZ: std::ffi::c_ulong = 0x5414;
+    pub const FIONBIO: super::Request = 0x5421;
+    pub const TIOCSCTTY: super::Request = 0x540e;
+    pub const TIOCSWINSZ: super::Request = 0x5414;
     pub const WNOWAIT: i32 = 0x0100_0000;
     pub const SIGCONT: i32 = 18;
 }
@@ -61,6 +69,12 @@ struct Size {
 }
 pub struct Session {
     master: File,
+    process: Process,
+}
+
+/// Kept separate from the descriptor so a timed-out capture can close
+/// its end of the PTY before waiting for the child to exit.
+struct Process {
     /// The first program. It leads the session, so its number is that of the session.
     leader: i32,
     /// Its number may belong to another program from then on.
@@ -95,7 +109,11 @@ fn everybody() -> Vec<i32> {
 
 impl Session {
     /// Starts the program. Its input and output are the terminal.
-    pub fn start(mut cmd: Command, columns: u16, rows: u16) -> Result<Self, String> {
+    pub fn start(cmd: Command, columns: u16, rows: u16) -> Result<Self, String> {
+        Self::spawn(cmd, columns, rows, false)
+    }
+
+    fn spawn(mut cmd: Command, columns: u16, rows: u16, capture: bool) -> Result<Self, String> {
         let (master, path) = open_pair()?;
         // SAFETY: the descriptor was just opened, and nobody else has it.
         let master = File::from(unsafe { OwnedFd::from_raw_fd(master) });
@@ -107,6 +125,13 @@ impl Session {
             .map_err(|e| format!("PTY açılamadı: {e}"))?;
         // macOS knows no size as long as nobody has opened the other end.
         resize(&master, columns, rows)?;
+        if capture {
+            let on: c_int = 1;
+            // SAFETY: this master is privately owned and FIONBIO reads one int.
+            if unsafe { ioctl(master.as_raw_fd(), os::FIONBIO, &raw const on) } < 0 {
+                return Err(fails("PTY açılamadı:"));
+            }
+        }
         let copy = || {
             slave
                 .try_clone()
@@ -133,8 +158,10 @@ impl Session {
         // Reaped in `wait` by its number.
         Ok(Self {
             master,
-            leader: child.id().cast_signed(),
-            gone: Mutex::new(false),
+            process: Process {
+                leader: child.id().cast_signed(),
+                gone: Mutex::new(false),
+            },
         })
     }
     /// What it writes. A read fails or gives nothing when nobody holds the terminal any more.
@@ -151,8 +178,26 @@ impl Session {
     pub fn busy(&self) -> bool {
         // SAFETY: only asks about a descriptor that is open.
         let front = unsafe { tcgetpgrp(self.master.as_raw_fd()) };
-        front > 0 && front != self.leader
+        front > 0 && front != self.process.leader
     }
+    /// Returns the exit code, 128 plus the terminating signal, or -1 if no
+    /// status is available. Read output concurrently, as for wait_checked.
+    pub fn wait(&self) -> i32 {
+        self.wait_checked().unwrap_or(-1)
+    }
+    /// Only one caller may wait. Keep reading the output while it waits:
+    /// a terminal may flush pending bytes as part of the child's exit.
+    pub fn wait_checked(&self) -> io::Result<i32> {
+        self.process.wait_checked()
+    }
+    /// Ask the session to stop, then end it by force if necessary. Another
+    /// thread must continue reading its output and waiting for its exit.
+    pub fn end(&self) {
+        self.process.end()
+    }
+}
+
+impl Process {
     /// The programs that it has started and that are still there.
     fn left(&self) -> Vec<i32> {
         // SAFETY: only asks about numbers.
@@ -167,16 +212,22 @@ impl Session {
             unsafe { kill(pid, signal) };
         }
     }
-    /// Waits for the end of the program and for that of everything it has started. Gives its
-    /// code, or 128 and the signal that ended it. Only one may wait.
-    pub fn wait(&self) -> i32 {
+    fn wait_checked(&self) -> io::Result<i32> {
         let mut about = [0u64; 32];
         let how = WEXITED | os::WNOWAIT;
-        // Its number stays its own until it is reaped below.
-        // SAFETY: the buffer is larger than a `siginfo_t` of any system.
-        while unsafe { waitid(P_PID, self.leader, about.as_mut_ptr().cast(), how) } != 0
-            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-        {}
+        loop {
+            // SAFETY: the aligned buffer is large enough for siginfo_t.
+            if unsafe { waitid(P_PID, self.leader, about.as_mut_ptr().cast(), how) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                // No confirmation that this PID is still ours. Do not
+                // send signals to a possibly unrelated session.
+                *self.gone.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                return Err(error);
+            }
+        }
         self.tell(SIGHUP);
         self.tell(os::SIGCONT);
         let until = Instant::now() + GRACE;
@@ -189,19 +240,25 @@ impl Session {
             .lock()
             .unwrap_or_else(|broken| broken.into_inner());
         let mut status = 0;
-        // SAFETY: it has ended and was not reaped yet.
-        while unsafe { waitpid(self.leader, &mut status, 0) } < 0
-            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-        {}
         *gone = true;
-        match status & 0x7f {
+        loop {
+            // SAFETY: waitid observed this child, and status is writable.
+            if unsafe { waitpid(self.leader, &mut status, 0) } == self.leader {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(match status & 0x7f {
             0 => status >> 8 & 0xff,
             signal => 128 + signal,
-        }
+        })
     }
     /// Ends it: first as a terminal does that is closed, and by force when that is not
     /// enough. Somebody has to wait for it meanwhile.
-    pub fn end(&self) {
+    fn end(&self) {
         let until = Instant::now() + GRACE;
         for signal in [SIGHUP, os::SIGCONT, SIGKILL] {
             loop {
@@ -247,6 +304,20 @@ mod tests {
 
     const SIGINT: i32 = 2;
 
+    #[test]
+    fn missing_exit_status_is_not_a_success() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 17"]);
+        let session = Session::start(command, 80, 24).unwrap();
+        let mut status = 0;
+        // SAFETY: this test owns the child and simulates a host that has
+        // already collected the exit status before Session::wait starts.
+        let reaped = unsafe { waitpid(session.process.leader, &mut status, 0) };
+        assert_eq!(reaped, session.process.leader);
+        assert_ne!(session.wait(), 0);
+        assert!(*session.process.gone.lock().unwrap());
+    }
+
     /// A shell, what it has written so far, and the code of its end.
     struct Shell {
         own: Arc<Session>,
@@ -276,9 +347,15 @@ mod tests {
     }
     impl Shell {
         fn says(&self, words: &str) -> String {
+            self.says_after("", words)
+        }
+        fn says_after(&self, earlier: &str, words: &str) -> String {
             for _ in 0..500 {
                 let told = self.told.lock().unwrap().clone();
-                if told.contains(words) {
+                if told
+                    .split_once(earlier)
+                    .is_some_and(|(_, rest)| rest.contains(words))
+                {
                     return told;
                 }
                 thread::sleep(LOOK)
@@ -324,15 +401,21 @@ mod tests {
         s.says("/dev/");
         s.own.resize(120, 31).unwrap();
         s.own.write(b"stty size\r").unwrap();
-        s.says("31 120");
+        // stty writes its output before the shell can reclaim the foreground.
+        s.says_after("31 120", "hazır> ");
         assert!(!s.own.busy());
-        // Its own word says that it is there. Before that the shell still holds back Ctrl+C.
-        let line = b"/bin/sh -c 'echo ba\"\"kar; sleep 30'\r";
+        // Both commands are shell builtins. A child forked after the
+        // readiness line could miss Ctrl+C and keep the foreground.
+        let line = b"/bin/sh -c 'echo ba\"\"kar; IFS= read -r line'\r";
         s.own.write(line).unwrap();
         s.says("bakar");
         assert!(s.own.busy());
         // Ctrl+C reaches the program in front and not the shell.
         s.own.write(b"\x03").unwrap();
+        // Input sent before the interrupt is processed can be flushed by
+        // the terminal. Wait for this shell's next prompt before writing.
+        s.says_after("bakar", "hazır> ");
+        assert!(!s.own.busy());
         s.own.write(b"exit 3\r").unwrap();
         assert_eq!(s.ends(), 3);
     }

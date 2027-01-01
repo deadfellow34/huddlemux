@@ -2,6 +2,234 @@ use super::*;
 use crate::{remote::bridge::chats::tests::Place, stream::Tool};
 use std::fs;
 
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
+#[test]
+fn an_accepted_photo_survives_a_later_cancellation_or_error() {
+    let place = Place::new("phone-photo-accepted", &["project"]);
+    let dir = place.0.join("project");
+    let chat = Chat::at(Connection::Codex, dir.clone(), None).unwrap();
+    for accepted in [false, true] {
+        for (completed, cancelled) in [(false, false), (true, true), (true, false)] {
+            let upload = Upload::decode_in(&place.0, &[PNG]).unwrap();
+            let path = upload.pictures()[0].path.clone();
+            let mut task = Task::Send("photo".into(), Some(upload));
+            let turn = turn(false);
+            let mut sink = RemoteSink {
+                turn: &turn,
+                dir: dir.clone(),
+                stop: &AtomicBool::new(false),
+                hud: Hud::new(&chat, &Default::default()),
+            };
+            sink.event(Event::Session("chat".into()));
+            if accepted {
+                sink.event(Event::Mark(crate::fork::Fork::new("chat", Some("turn"))));
+            }
+            sink.event(Event::Mark(None));
+            turn.cancel.store(cancelled, Ordering::Release);
+            // An interrupted send can return Ok without delivering the message.
+            sink.finish_upload(&mut task, completed);
+            assert_eq!(path.is_file(), accepted || (completed && !cancelled));
+        }
+    }
+}
+
+#[test]
+fn images_require_write_permission_a_current_turn_and_an_array_of_strings() {
+    let (_left, watch) = board("phone-watch-images", false);
+    let (_right, write) = board("phone-write-images", true);
+    let send = |board: &Board, revision: u64, images: &str| {
+        ask(
+            board,
+            &format!(
+                "{{'page':true,'op':'send','key':1,'revision':{revision},'text':'test','images':{images}}}"
+            ),
+        )
+    };
+    let valid = format!("['{PNG}']");
+    assert_eq!(send(&watch, 0, &valid).unwrap_err(), WATCH);
+    assert_eq!(
+        ask(&watch, "{'page':true,'op':'send','images':null}").unwrap_err(),
+        WATCH
+    );
+    assert_eq!(send(&write, 7, &valid).unwrap_err(), STALE);
+    for invalid in [
+        "null",
+        "0",
+        "{}",
+        "'a'",
+        "[]",
+        "[null]",
+        "['']",
+        "[{}]",
+        "['a','b','c','d','e']",
+        "['x'],'images':['y']",
+    ] {
+        assert_eq!(send(&write, 0, invalid).unwrap_err(), BAD, "{invalid}");
+    }
+    let state = write.state.lock().unwrap();
+    assert_eq!(state.slots[&1].revision, 0);
+    assert!(state.slots[&1].worker.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn photos_reach_a_new_worker_and_its_next_turn() {
+    use std::os::unix::fs::PermissionsExt;
+    // The worker reads process-wide paths. Only the child sees the fake CLI and its own HOME.
+    let Ok(home) = std::env::var("HUDDLEMUX_TEST_PHONE_PHOTOS") else {
+        let place = Place::new("phone-photos", &["bin", "project"]);
+        let fake = place.0.join("bin/claude");
+        fs::write(&fake, r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+ *'"control_request"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"huddlemux","response":{"account":{"apiProvider":"firstParty","subscriptionType":"pro"}}}}';;
+ *'"user"'*) printf '%s\n' "$line" >> "$HOME/wire"
+ echo '{"type":"system","subtype":"init","session_id":"stay","model":"claude-sonnet-5-5"}'
+ echo '{"type":"result","subtype":"success","session_id":"stay","is_error":false,"result":"ok","usage":{}}';;
+ esac
+done
+"#).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env_clear()
+            .env("PATH", place.0.join("bin"))
+            .env("HOME", &place.0)
+            .env("HUDDLEMUX_HOME", place.0.join("data"))
+            .env("HUDDLEMUX_TEST_PHONE_PHOTOS", &place.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let home = Path::new(&home);
+    let dir = home.join("project");
+    let board = Board::new(dir.clone(), false, true, None).unwrap();
+    assert_eq!(
+        crate::discovery::resolve(crate::model::Provider::Claude, &dir)
+            .unwrap()
+            .exe,
+        home.join("bin/claude")
+    );
+    board.holds(1, Chat::at(Connection::Claude, dir, None).unwrap());
+    active_photo_turn_can_be_reopened_and_cancelled(&board);
+    send_photos(&board);
+    board.close();
+    let wire = fs::read_to_string(home.join("wire")).unwrap();
+    let rows: Vec<_> = wire.lines().map(read).collect();
+    assert_eq!(rows.len(), 2);
+    for (i, message) in rows.iter().enumerate() {
+        let parts = message["message"]["content"].items();
+        assert_eq!(parts.len(), i + 2);
+        for part in &parts[..=i] {
+            assert_eq!(part["type"].text(), "image");
+            assert_eq!(part["source"]["data"].text(), PNG);
+        }
+        let text = [crate::remote::attachments::caption(1), "again"][i];
+        assert!(parts[i + 1]["text"].text().contains(text));
+    }
+}
+
+#[cfg(unix)]
+fn active_photo_turn_can_be_reopened_and_cancelled(board: &Board) {
+    let chat = board.snapshot(1).unwrap();
+    board.holds(2, chat.clone());
+    // Hold the job in the worker channel until the page has rejoined and cancelled.
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (resume, paused) = mpsc::channel();
+    let stop = board.stop.clone();
+    let handle = thread::spawn(move || {
+        if paused.recv().is_ok() {
+            worker(
+                chat,
+                system::own().unwrap(),
+                rx.recv().unwrap(),
+                rx,
+                stop,
+                None,
+            );
+        }
+    });
+    {
+        let mut state = board.state.lock().unwrap();
+        state.slots.get_mut(&2).unwrap().worker = Some((tx, handle));
+    }
+    let upload = Upload::decode(&[PNG, PNG]).unwrap();
+    let paths: Vec<_> = upload.pictures().iter().map(|p| p.path.clone()).collect();
+    let task = Task::Send("photos".into(), Some(upload));
+    board
+        .launch(2, 0, task, None, true, &mut Reply::default())
+        .unwrap();
+    let page = ask(board, "{'page':true,'op':'read','key':2}").unwrap();
+    let v = read(&page);
+    assert!(v["active"].yes());
+    assert_eq!(v["turn"]["pictures"].number::<usize>(), Some(2));
+    assert_eq!(v["turn"]["text"].text(), "photos");
+    assert!(!page.contains(PNG));
+    assert!(paths.iter().all(|path| path.is_file()));
+    board.run(Request::Cancel(2, 1)).unwrap();
+    let (tx, handle) = {
+        let mut state = board.state.lock().unwrap();
+        state.slots.get_mut(&2).unwrap().worker.take().unwrap()
+    };
+    drop(tx);
+    resume.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+}
+
+#[cfg(unix)]
+fn send_photos(board: &Board) {
+    // A second device could have advanced the conversation during the upload.
+    let upload = Upload::decode(&[PNG]).unwrap();
+    let path = upload.pictures()[0].path.clone();
+    assert!(path.is_file());
+    let task = Task::Send("late".into(), Some(upload));
+    assert_eq!(
+        board
+            .launch(1, 7, task, None, true, &mut Reply::default())
+            .unwrap_err(),
+        STALE
+    );
+    assert!(!path.exists());
+    let send = |revision, text: &str, images: &str| {
+        ask(
+            board,
+            &format!(
+                "{{'page':true,'op':'send','key':1,'revision':{revision},'text':'{text}','images':[{images}]}}"
+            ),
+        )
+    };
+    assert!(send(0, "test", "'data:image/png;base64,no'").is_err());
+    assert!(send(0, "test", "'bm90IGFuIGltYWdl'").is_err());
+    let mut first = None;
+    for (rev, text) in [(0, ""), (1, "again")] {
+        let images = vec![format!("'{PNG}'"); rev + 1].join(",");
+        let message = send(rev, text, &images).unwrap();
+        assert_eq!(read(&message)["revision"].number(), Some(rev + 1));
+        let id = board.state.lock().unwrap().slots[&1]
+            .worker
+            .as_ref()
+            .unwrap()
+            .1
+            .thread()
+            .id();
+        assert_eq!(*first.get_or_insert(id), id);
+        let start = Instant::now();
+        loop {
+            let reply = board.run(Request::Poll(1, (rev + 1) as u64, 0)).unwrap();
+            if !reply.active {
+                assert_eq!(reply.notice, "Tamamlandı");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// Whatever is called GIZLI here stays on this computer.
 fn tool() -> Tool {
     Tool {
@@ -60,6 +288,7 @@ fn turn(done: bool) -> Turn {
         at: 1_797_752_400,
         since: Instant::now(),
         question: Some("Testleri çalıştır".into()),
+        pictures: 0,
         title: String::new(),
         asks: false,
     };
@@ -73,6 +302,20 @@ fn turn(done: bool) -> Turn {
     p.steps.said(p.text.len());
     drop(output);
     turn
+}
+
+#[test]
+fn a_phone_link_identifies_its_share_even_when_chat_numbers_repeat() {
+    let (_home, first) = board("one-phone-list", false);
+    let (_other, second) = board("two-phone-list", false);
+    let scope = |board: &Board| {
+        let answer = ask(board, "{'page':true,'op':'list','query':''}").unwrap();
+        read(&answer)["share"].text().to_owned()
+    };
+    let one = scope(&first);
+    assert!(!one.is_empty());
+    assert_eq!(one, scope(&first));
+    assert_ne!(one, scope(&second));
 }
 
 #[test]
@@ -139,6 +382,7 @@ fn a_running_answer_comes_with_its_steps_and_is_joined_in_the_middle() {
     let v = read(&page);
     assert!(v["active"].yes());
     assert_eq!(v["turn"]["text"].text(), "Testleri çalıştır");
+    assert_eq!(v["turn"]["pictures"].number::<usize>(), Some(0));
     assert_eq!(v["turn"]["at"].number(), Some(1_797_752_400));
 
     let poll = |offset: usize, revision: u64| {
@@ -295,16 +539,16 @@ fn the_logs_of_codex_and_antigravity_tell_the_same_of_a_command_and_a_file() {
     use crate::connection::Profile;
     let codex = [
         r#"{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"a1","cwd":"DIR","cli_version":"0.90.0"}}"#,
-        r#"{"timestamp":"2026-12-20T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Bak","images":[],"local_images":["DIR/ekran.png"]}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Bak","images":[],"local_images":["PICTURE"]}}"#,
         r#"{"timestamp":"2026-12-20T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"t1","arguments":"{\"cmd\":\"cargo test --locked\"}"}}"#,
         r#"{"timestamp":"2026-12-20T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"geçti"}}"#,
-        r#"{"timestamp":"2026-12-20T10:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"t2","input":"*** Begin Patch\n*** Update File: DIR/src/a.rs\n@@\n-GIZLI1\n+GIZLI2\n*** End Patch"}}"#,
+        r#"{"timestamp":"2026-12-20T10:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"t2","input":"PATCH"}}"#,
     ];
     let agy = [
         r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nBak\n</USER_REQUEST>"}"#,
         r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test --locked"}}]}"#,
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\ngeçti"}"#,
-        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"DIR/src/a.rs","Target":"GIZLI1","Replacement":"GIZLI2"}}]}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"SOURCE","Target":"GIZLI1","Replacement":"GIZLI2"}}]}"#,
     ];
     let local = Connection::LocalAcp(Profile::Antigravity);
     for (connection, rows) in [(Connection::Codex, &codex[..]), (local, &agy[..])] {
@@ -317,12 +561,24 @@ fn the_logs_of_codex_and_antigravity_tell_the_same_of_a_command_and_a_file() {
         )
         .unwrap();
         // As old as the message.
-        let picture = fs::File::options().write(true).open(&picture).unwrap();
+        let image = fs::File::options().write(true).open(&picture).unwrap();
         let sent = crate::time::parse("2026-12-20T10:00:00Z").unwrap() as u64;
         let sent = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sent);
-        picture.set_modified(sent).unwrap();
+        image.set_modified(sent).unwrap();
+        drop(image);
         let log = dir.join("log.jsonl");
-        let rows = rows.join("\n").replace("DIR", &dir.to_string_lossy());
+        let relative = Path::new("src").join("a.rs");
+        let source = dir.join(&relative);
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-GIZLI1\n+GIZLI2\n*** End Patch",
+            source.display()
+        );
+        let rows = rows
+            .join("\n")
+            .replace(r#""DIR""#, &quote(&dir.to_string_lossy()))
+            .replace(r#""PICTURE""#, &quote(&picture.to_string_lossy()))
+            .replace(r#""PATCH""#, &quote(&patch))
+            .replace(r#""SOURCE""#, &quote(&source.to_string_lossy()));
         fs::write(&log, rows + "\n").unwrap();
         let board = Board::new(dir.clone(), true, false, None).unwrap();
         let mut chat = Chat::at(connection, dir, None).unwrap();
@@ -336,7 +592,11 @@ fn the_logs_of_codex_and_antigravity_tell_the_same_of_a_command_and_a_file() {
         assert_eq!(steps.len(), 2, "{page}");
         assert_eq!(steps[0]["about"].text(), "cargo test --locked", "{page}");
         assert!(steps[0]["output"].text().contains("geçti"), "{page}");
-        assert_eq!(steps[1]["about"].text(), "src/a.rs", "{page}");
+        assert_eq!(
+            steps[1]["about"].text(),
+            relative.to_string_lossy(),
+            "{page}"
+        );
         if connection == local {
             continue;
         }
@@ -348,4 +608,25 @@ fn the_logs_of_codex_and_antigravity_tell_the_same_of_a_command_and_a_file() {
         );
         assert_eq!(board.picture(question.as_bytes()).unwrap().0, "image/png");
     }
+}
+
+#[test]
+fn a_page_is_told_that_the_last_answer_is_still_to_come() {
+    let (_place, board) = board("phone-later", true);
+    let running = Arc::new(turn(true));
+    let poll =
+        "{'page':true,'op':'poll','key':1,'revision':2,'offset':0,'who':'aaaaaaaaaaaaaaaaaaaa'}";
+    let page = "{'page':true,'op':'read','key':1,'before':''}";
+    {
+        let mut state = board.state.lock().unwrap();
+        let slot = state.slots.get_mut(&1).unwrap();
+        (slot.revision, slot.turn) = (2, Some(running.clone()));
+    }
+    let told = || [poll, page].map(|q| read(&ask(&board, q).unwrap())["later"].yes());
+    assert_eq!(told(), [false, false]);
+    running.output.lock().unwrap().later = true;
+    assert_eq!(told(), [true, true]);
+    // While it is written itself, nothing else is waited for.
+    running.output.lock().unwrap().done = false;
+    assert!(!read(&ask(&board, page).unwrap())["later"].yes());
 }

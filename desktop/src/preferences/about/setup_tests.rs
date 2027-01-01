@@ -78,8 +78,39 @@ fn what_an_update_left_goes_later() {
         setup.path.exists(),
         "another window may be about to start it"
     );
+    let waiting = setup.clone();
+    drop(setup);
+    sweep_in(&at.0, Duration::ZERO);
+    assert!(
+        waiting.hold().is_ok(),
+        "another window still offers the update"
+    );
+    drop(waiting);
     sweep_in(&at.0, Duration::ZERO);
     assert!(!at.0.exists());
+}
+#[test]
+fn sweeping_old_updates_leaves_other_folders_and_their_files_alone() {
+    let at = Folder::new();
+    let setup = kept(&at, 99);
+    let old = setup.path.clone();
+    drop(setup);
+    let legacy = kept(&at, 98).path.clone();
+    fs::remove_file(legacy.parent().unwrap().with_extension("lock")).unwrap();
+    let beside = legacy.with_file_name("notes.txt");
+    fs::write(&beside, "other").unwrap();
+    let other = at.0.join("backup.2026");
+    fs::create_dir(&other).unwrap();
+    let note = other.join("notes.txt");
+    fs::write(&note, "keep").unwrap();
+    let lock = at.0.join("backup.lock");
+    fs::write(&lock, "separate").unwrap();
+    sweep_in(&at.0, Duration::ZERO);
+    assert!(!old.exists());
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(beside).as_deref().ok(), Some("other"));
+    assert_eq!(fs::read_to_string(note).as_deref().ok(), Some("keep"));
+    assert_eq!(fs::read_to_string(lock).as_deref().ok(), Some("separate"));
 }
 #[test]
 fn tests_leave_the_data_of_the_user_alone() {

@@ -971,7 +971,7 @@ pub struct Draft {
     pub codex: bool,
     can_steer: bool,
     steer_failed: bool,
-    direction: Option<String>,
+    direction: Option<Direction>,
     submitted: bool,
     /// The answer to a question that nobody waits for. It is the next message.
     pub answer: Option<String>,
@@ -992,6 +992,11 @@ pub struct Draft {
     pub first: usize,
     /// The chosen command is to be ended.
     pub ends: bool,
+}
+// A card can have exactly the same text as an unrelated, unsent draft.
+enum Direction {
+    Box(String),
+    Card(String),
 }
 fn panel_key(ch: u8) -> bool {
     matches!(ch, 2 | 7)
@@ -1021,17 +1026,20 @@ impl Draft {
         if status == Steering::Ready {
             return;
         }
-        if let Some(text) = self.direction.take() {
-            let same = self.chars.iter().copied().eq(text.chars());
-            match status {
-                Steering::Accepted if same => {
-                    self.chars.clear();
-                    self.pos = 0;
-                }
-                // An answer that was written on a card stands nowhere else.
-                Steering::Unconfirmed if !same => self.keep(&text),
-                _ => {}
+        match (self.direction.take(), status) {
+            (Some(Direction::Box(text)), Steering::Accepted)
+                if self.chars.iter().copied().eq(text.chars()) =>
+            {
+                self.chars.clear();
+                self.pos = 0;
             }
+            (Some(Direction::Card(text)), Steering::Unconfirmed) => self.keep(&text),
+            (Some(Direction::Box(text)), Steering::Unconfirmed)
+                if !self.chars.iter().copied().eq(text.chars()) =>
+            {
+                self.keep(&text)
+            }
+            _ => {}
         }
         self.submitted = false;
         if status == Steering::Unconfirmed {
@@ -1042,33 +1050,46 @@ impl Draft {
         if self.submitted {
             return None;
         }
-        let text = self.direction.clone()?;
+        let (Direction::Box(text) | Direction::Card(text)) = self.direction.as_ref()?;
         self.submitted = true;
-        Some(text)
+        Some(text.clone())
     }
     /// Words for the answer that runs, before anything that waits. False: it takes none now.
     pub fn direct(&mut self, words: &str) -> bool {
         let free = self.can_steer && self.direction.is_none();
         if free {
-            self.direction = Some(words.into())
+            self.direction = Some(Direction::Card(words.into()))
         }
         free
     }
     fn keep(&mut self, words: &str) {
-        let written = std::mem::take(&mut self.chars);
-        self.chars = words.chars().collect();
+        // During a queue edit the ordinary input is put aside.
+        let (chars, pos) = match &mut self.editing {
+            Some((_, chars, pos)) => (chars, pos),
+            None => (&mut self.chars, &mut self.pos),
+        };
+        let written = std::mem::replace(chars, words.chars().collect());
         if !written.is_empty() {
-            join(&mut self.chars, &written)
+            join(chars, &written)
         }
-        self.pos = self.chars.len()
+        *pos = chars.len()
     }
     /// The answer to a question, when the turn that it was for is over. Words that nobody has
     /// read are the next message.
     pub fn answered(&mut self, goes_on: bool) -> Option<String> {
-        let boxed = |text: &String| self.chars.iter().copied().eq(text.chars());
-        let unread = !self.submitted && self.direction.as_ref().is_some_and(|text| !boxed(text));
-        if unread {
-            self.answer = self.answer.take().or(self.direction.take())
+        if let Some(Direction::Card(mut first)) =
+            self.direction.take_if(|d| matches!(d, Direction::Card(_)))
+        {
+            if self.submitted {
+                self.steer_failed = true;
+                self.keep(&first);
+            } else {
+                if let Some(next) = self.answer.take() {
+                    first.push_str("\n\n");
+                    first.push_str(&next);
+                }
+                self.answer = Some(first);
+            }
         }
         let answer = self.answer.take()?;
         if goes_on {
@@ -1254,7 +1275,7 @@ impl Draft {
                 {
                     let text: String = self.chars.iter().collect();
                     if huddlemux_core::queue::validate(&text).is_ok() {
-                        self.direction = Some(text)
+                        self.direction = Some(Direction::Box(text))
                     }
                 }
                 25 if self.direction.is_none()
@@ -1475,6 +1496,61 @@ mod tests {
         assert!(!d.uncertain());
         d.answer = Some("Go".into());
         assert_eq!((d.answered(false), written(&d)), (None, "Go".into()));
+    }
+    #[test]
+    fn only_a_card_replies_automatically_and_only_the_box_clears_its_own_text() {
+        use huddlemux_core::stream::Steering;
+        let mut d = Draft::default();
+        d.steering(Steering::Ready);
+        d.feed(b"earlier\x12\x15new draft");
+        assert_eq!(
+            d.answered(true),
+            None,
+            "never resend the old box on the next turn"
+        );
+        assert_eq!(d.chars.iter().collect::<String>(), "new draft");
+        let mut d = Draft::default();
+        d.steering(Steering::Ready);
+        d.feed(b"same");
+        assert!(d.direct("same"));
+        assert!(d.take_direction().is_some());
+        d.steering(Steering::Accepted);
+        assert_eq!(d.chars.iter().collect::<String>(), "same");
+        assert!(d.direct("same"));
+        assert_eq!(d.answered(true).as_deref(), Some("same"));
+    }
+    #[test]
+    fn an_unconfirmed_direction_keeps_the_submitted_text_and_the_new_draft() {
+        use huddlemux_core::stream::Steering;
+        let mut d = Draft::default();
+        d.steering(Steering::Ready);
+        d.feed(b"old\x12");
+        assert_eq!(d.take_direction().as_deref(), Some("old"));
+        d.feed(b"\x15new");
+        d.steering(Steering::Unconfirmed);
+        assert_eq!(d.chars.iter().collect::<String>(), "old\nnew");
+        assert!(d.answered(true).is_none());
+    }
+    #[test]
+    fn two_card_answers_survive_when_neither_was_read() {
+        let mut d = Draft::default();
+        d.steering(huddlemux_core::stream::Steering::Ready);
+        assert!(d.direct("first"));
+        d.answer = Some("second".into());
+        assert_eq!(d.answered(true).as_deref(), Some("first\n\nsecond"));
+    }
+    #[test]
+    fn a_returned_card_does_not_modify_the_queued_message_being_edited() {
+        use huddlemux_core::stream::Steering;
+        let mut d = Draft::default();
+        d.feed(b"queued\x19draft\x10e");
+        d.steering(Steering::Ready);
+        assert!(d.direct("answer"));
+        d.take_direction();
+        d.steering(Steering::Unconfirmed);
+        d.end_queue();
+        assert_eq!(d.queue.rows()[0].text, "queued");
+        assert_eq!(d.chars.iter().collect::<String>(), "answer\ndraft");
     }
     #[test]
     fn draft_keeps_split_unicode_and_never_sends_enter() {

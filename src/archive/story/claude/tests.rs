@@ -87,6 +87,41 @@ fn a_turn_comes_back_in_the_order_of_the_log() {
     assert!(log[0].user && log[1..].iter().all(|e| !e.user));
 }
 
+/// Most of what Claude says while it works stands in the block of a thought.
+#[test]
+fn what_was_told_in_the_block_of_a_thought_is_an_answer() {
+    let log = read(&[
+        user("Diğerlerini de bul"),
+        with(
+            thinks("Plan"),
+            r#""apiBlockIndex":0,"thinkingDurationMs":1933"#,
+        ),
+        with(
+            thinks("Üç uç daha var.\n\n"),
+            r#""staysIfReplyIsCut":true,"apiBlockIndex":1,"thinkingDurationMs":1"#,
+        ),
+        call("a", "Bash", r#"{"command":"ls"}"#),
+        result("a", r#""x""#, false, "null"),
+        // An older Claude Code does not mark it.
+        with(
+            thinks("Ekledim, deniyorum."),
+            r#""apiBlockIndex":1,"thinkingDurationMs":2"#,
+        ),
+        says("Bitti."),
+    ]);
+    assert_eq!(
+        told(&log),
+        [
+            "soru Diğerlerini de bul",
+            "düşünce Plan",
+            "yanıt Üç uç daha var.",
+            "Bash Tamamlandı: ls → x",
+            "yanıt Ekledim, deniyorum.",
+            "yanıt Bitti.",
+        ]
+    );
+}
+
 #[test]
 fn a_step_is_the_one_the_running_turn_showed() {
     let edit = r#"{"filePath":"/proje/src/a.rs","oldString":"a","newString":"b","structuredPatch":[{"oldStart":3,"oldLines":2,"newStart":3,"newLines":2,"lines":[" x","-a","+\tb"]}]}"#;
@@ -349,7 +384,8 @@ fn thinking_is_shown_only_when_it_is_a_summary() {
         row.replace("claude-opus-4-6", "claude-3-7-sonnet-20250219"),
         row.replace("claude-opus-4-6", "başka-model"),
         row.replace(r#""model":"claude-opus-4-6","#, ""),
-        with(row, r#""thinkingDisplay":"full""#),
+        with(row.clone(), r#""thinkingDisplay":"full""#),
+        with(row, r#""thinkingDisplay":"full","thinkingDurationMs":100"#),
         thinks(" \n"),
         block(r#"{"type":"redacted_thinking","data":"Gizli"}"#),
     ] {

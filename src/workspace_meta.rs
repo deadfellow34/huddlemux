@@ -33,46 +33,58 @@ pub struct CustomPipeline {
     pub steps: Vec<CustomStep>,
 }
 
-pub fn load_pipelines() -> Vec<CustomPipeline> {
-    let Ok(base) = system::own() else {
-        return Vec::new();
-    };
-    load_pipelines_in(&base)
+/// Only a missing file has none. One that cannot be read or is damaged is an error.
+pub fn load_pipelines() -> Result<Vec<CustomPipeline>, String> {
+    load_pipelines_in(&system::own()?)
 }
 
-pub fn load_pipelines_in(base: &Path) -> Vec<CustomPipeline> {
-    let Ok(data) = fs::read(base.join("pipelines.json")) else {
-        return Vec::new();
+pub fn load_pipelines_in(base: &Path) -> Result<Vec<CustomPipeline>, String> {
+    let list = |v: &Value<'_>| matches!(v["items"], Value::Array(_));
+    let data = system::record(&base.join("pipelines.json"), list)?;
+    let Some(v) = data.as_deref().and_then(json::parse) else {
+        return Ok(Vec::new());
     };
-    let Some(v) = json::parse(&data) else {
-        return Vec::new();
-    };
-    v["items"]
-        .items()
-        .iter()
-        .filter_map(|x| {
-            let name = clean(x["name"].text());
-            let steps: Vec<CustomStep> = x["steps"]
-                .items()
-                .iter()
-                .map(|s| CustomStep {
-                    role: clean(s["role"].text()),
-                    assistant: clean(s["assistant"].text()),
-                    instruction: clean(s["instruction"].text()),
-                })
-                .filter(|s| !s.role.is_empty() && !s.assistant.is_empty())
-                .collect();
-            (!name.is_empty() && !steps.is_empty()).then_some(CustomPipeline { name, steps })
-        })
-        .collect()
+    let all = v["items"].items().iter().filter_map(|x| {
+        let name = clean(x["name"].text());
+        let steps: Vec<CustomStep> = x["steps"]
+            .items()
+            .iter()
+            .map(|s| CustomStep {
+                role: clean(s["role"].text()),
+                assistant: clean(s["assistant"].text()),
+                instruction: clean(s["instruction"].text()),
+            })
+            .filter(|s| !s.role.is_empty() && !s.assistant.is_empty())
+            .collect();
+        (!name.is_empty() && !steps.is_empty()).then_some(CustomPipeline { name, steps })
+    });
+    Ok(all.collect())
 }
 
-pub fn save_pipelines(items: &[CustomPipeline]) -> Result<(), String> {
-    let base = system::own()?;
-    save_pipelines_in(&base, items)
+/// Changes the list in its file, whatever another window has made of it, and says what stands
+/// there then. A damaged file is left alone.
+pub fn change_pipelines(
+    change: impl FnOnce(&mut Vec<CustomPipeline>),
+) -> Result<Vec<CustomPipeline>, String> {
+    change_pipelines_in(&system::own()?, change)
 }
 
-pub fn save_pipelines_in(base: &Path, items: &[CustomPipeline]) -> Result<(), String> {
+pub fn change_pipelines_in(
+    base: &Path,
+    change: impl FnOnce(&mut Vec<CustomPipeline>),
+) -> Result<Vec<CustomPipeline>, String> {
+    system::private(base).map_err(|e| e.to_string())?;
+    let _lock = system::hold(base, "pipelines")?;
+    let old = load_pipelines_in(base)?;
+    let mut all = old.clone();
+    change(&mut all);
+    if all != old {
+        save_pipelines_in(base, &all)?
+    }
+    Ok(all)
+}
+
+fn save_pipelines_in(base: &Path, items: &[CustomPipeline]) -> Result<(), String> {
     system::private(base).map_err(|e| e.to_string())?;
     let rows = items
         .iter()
@@ -112,21 +124,19 @@ pub struct TagStore {
 }
 
 impl TagStore {
-    pub fn load() -> Self {
-        let Ok(base) = system::own() else {
-            return Self::default();
-        };
-        Self::load_in(&base)
+    /// Only a missing file has none. One that cannot be read or is damaged is an error.
+    pub fn load() -> Result<Self, String> {
+        Self::load_in(&system::own()?)
     }
 
-    pub fn load_in(base: &Path) -> Self {
-        let Ok(data) = fs::read(base.join("tags.json")) else {
-            return Self::default();
-        };
-        let Some(v) = json::parse(&data) else {
-            return Self::default();
-        };
+    pub fn load_in(base: &Path) -> Result<Self, String> {
+        let map = |v: &Value<'_>| !v.exists() || matches!(v, Value::Object(_));
+        let whole = |v: &Value<'_>| map(&v["chat_tags"]) && map(&v["workspaces"]);
+        let data = system::record(&base.join("tags.json"), whole)?;
         let mut s = Self::default();
+        let Some(v) = data.as_deref().and_then(json::parse) else {
+            return Ok(s);
+        };
         if let Value::Object(entries) = &v["chat_tags"] {
             for (k, val) in entries {
                 let tags: Vec<String> = val
@@ -153,15 +163,28 @@ impl TagStore {
                 s.workspaces.insert(k.to_string(), members);
             }
         }
-        s
+        Ok(s)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let base = system::own()?;
-        self.save_in(&base)
+    /// Changes the tags in their file, whatever another window has made of them, and says what
+    /// stands there then. A damaged file is left alone.
+    pub fn change(change: impl FnOnce(&mut Self)) -> Result<Self, String> {
+        Self::change_in(&system::own()?, change)
     }
 
-    pub fn save_in(&self, base: &Path) -> Result<(), String> {
+    pub fn change_in(base: &Path, change: impl FnOnce(&mut Self)) -> Result<Self, String> {
+        system::private(base).map_err(|e| e.to_string())?;
+        let _lock = system::hold(base, "tags")?;
+        let old = Self::load_in(base)?;
+        let mut all = old.clone();
+        change(&mut all);
+        if all != old {
+            all.save_in(base)?
+        }
+        Ok(all)
+    }
+
+    fn save_in(&self, base: &Path) -> Result<(), String> {
         system::private(base).map_err(|e| e.to_string())?;
         let encode_map = |m: &HashMap<String, Vec<String>>| {
             m.iter()
@@ -180,7 +203,28 @@ impl TagStore {
         system::atomic(&base.join("tags.json"), body.as_bytes()).map_err(|e| e.to_string())
     }
 
-    pub fn toggle_tag(&mut self, chat_key: &str, tag: &str) {
+    /// Puts a tag on a chat or takes it off, also when another window has done so already.
+    pub fn set_tag(&mut self, chat_key: &str, tag: &str, on: bool) {
+        let name = clean(tag);
+        let same = |t: &String| t.eq_ignore_ascii_case(&name);
+        let has = self
+            .chat_tags
+            .get(chat_key)
+            .is_some_and(|all| all.iter().any(same));
+        if has != on {
+            self.toggle_tag(chat_key, tag)
+        }
+    }
+
+    /// A chat that goes on under another name keeps its tags. One that has its own keeps those.
+    pub fn along(&mut self, to: &str, from: &str) {
+        let of = |key: &str| self.chat_tags.get(key).filter(|own| !own.is_empty());
+        if let (None, Some(own)) = (of(to), of(from).cloned()) {
+            self.chat_tags.insert(to.to_owned(), own);
+        }
+    }
+
+    fn toggle_tag(&mut self, chat_key: &str, tag: &str) {
         let tag = clean(tag);
         if chat_key.is_empty() || tag.is_empty() {
             return;
@@ -317,26 +361,21 @@ pub fn is_hook_trusted(project_key: &str) -> bool {
 pub fn set_hook_trusted(project_key: &str, trusted: bool) -> Result<(), String> {
     let base = system::own()?;
     system::private(&base).map_err(|e| e.to_string())?;
+    trust_in(&base, project_key, trusted)
+}
+/// A list that cannot be read is left alone. Else the hooks of all other projects would stop.
+fn trust_in(base: &Path, project: &str, trusted: bool) -> Result<(), String> {
+    let _lock = system::hold(base, "trusted-hooks")?;
     let path = base.join("trusted-hooks.json");
-    let key = project_key.to_owned();
-    let mut keys: Vec<String> = fs::read(&path)
-        .ok()
-        .map(|d| {
-            json::parse(&d)
-                .map(|v| {
-                    v["trusted"]
-                        .items()
-                        .iter()
-                        .map(|x| x.text().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    keys.retain(|k| k != &key);
+    let old = system::record(&path, |v| matches!(v["trusted"], Value::Array(_)))?;
+    let old = old.unwrap_or_default();
+    let mut keys: Vec<String> = json::parse(&old).map_or_else(Vec::new, |v| {
+        let keys = v["trusted"].items().iter().map(|key| key.text());
+        let others = keys.filter(|key| !key.is_empty() && *key != project);
+        others.map(str::to_owned).collect()
+    });
     if trusted {
-        keys.push(key);
+        keys.push(project.to_owned());
     }
     let arr = keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(",");
     system::atomic(&path, format!(r#"{{"trusted":[{arr}]}}"#).as_bytes()).map_err(|e| e.to_string())
@@ -513,6 +552,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_projects_stay_when_their_list_cannot_be_read() {
+        let base = std::env::temp_dir().join(format!("hm-trusted-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("trusted-hooks.json");
+        trust_in(&base, "a", true).unwrap();
+        trust_in(&base, "b", true).unwrap();
+        trust_in(&base, "a", false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"trusted":["b"]}"#);
+        for damaged in [r#"{"trusted":["b""#, r#"{"trusted":"b"}"#, "[]"] {
+            fs::write(&file, damaged).unwrap();
+            let why = trust_in(&base, "a", true).unwrap_err();
+            assert!(why.contains("trusted-hooks.json"), "{why}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn backup_preserves_local_drafts_and_only_moves_portable_settings() {
         let root = std::env::temp_dir().join(format!("hm-portable-{}", std::process::id()));
         let src = root.join("from");
@@ -600,7 +656,7 @@ mod tests {
         tags.toggle_tag("c1", "Acil");
         tags.toggle_tag("c1", "Bug");
         tags.save_in(&root).unwrap();
-        let loaded = TagStore::load_in(&root);
+        let loaded = TagStore::load_in(&root).unwrap();
         assert_eq!(loaded.chat_tags["c1"], vec!["Acil", "Bug"]);
 
         let pipes = (0..31)
@@ -617,7 +673,68 @@ mod tests {
             })
             .collect::<Vec<_>>();
         save_pipelines_in(&root, &pipes).unwrap();
-        assert_eq!(load_pipelines_in(&root), pipes);
+        assert_eq!(load_pipelines_in(&root).unwrap(), pipes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn chain(name: &str) -> CustomPipeline {
+        let step = CustomStep {
+            role: "Tara".into(),
+            assistant: "claude".into(),
+            instruction: "Bak".into(),
+        };
+        CustomPipeline {
+            name: name.into(),
+            steps: vec![step],
+        }
+    }
+
+    #[test]
+    fn tags_and_chains_of_two_windows_both_stay() {
+        let root = std::env::temp_dir().join(format!("huddlemux-both-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Each window knows only what was there when it has read the file.
+        let first = TagStore::change_in(&root, |all| all.set_tag("c1", "Acil", true)).unwrap();
+        let second = TagStore::change_in(&root, |all| all.set_tag("c2", "Bug", true)).unwrap();
+        assert_eq!((first.chat_tags.len(), second.chat_tags.len()), (1, 2));
+        // Both windows put the same tag on, so it is not taken off again.
+        let same = TagStore::change_in(&root, |all| all.set_tag("c1", "acil", true)).unwrap();
+        assert_eq!(same, second);
+        let along = TagStore::change_in(&root, |all| all.along("c3", "c1")).unwrap();
+        assert_eq!(along.chat_tags["c3"], ["Acil"]);
+        assert_eq!(TagStore::load_in(&root), Ok(along));
+
+        change_pipelines_in(&root, |all| all.push(chain("bir"))).unwrap();
+        let both = change_pipelines_in(&root, |all| all.push(chain("iki"))).unwrap();
+        assert_eq!(both, [chain("bir"), chain("iki")]);
+        assert_eq!(load_pipelines_in(&root), Ok(both));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn damaged_tags_and_chains_are_never_written_over() {
+        let root = std::env::temp_dir().join(format!("huddlemux-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (tags, chains) = (root.join("tags.json"), root.join("pipelines.json"));
+        let broken = [
+            "",
+            "{",
+            "[]",
+            r#"{"items":{},"chat_tags":[]}"#,
+            r#"{"chat_tags":{"c1":["Acil"]"#,
+        ];
+        for text in broken {
+            fs::write(&tags, text).unwrap();
+            fs::write(&chains, text).unwrap();
+            assert!(TagStore::load_in(&root).is_err(), "{text}");
+            assert!(load_pipelines_in(&root).is_err(), "{text}");
+            let tagged = TagStore::change_in(&root, |all| all.set_tag("c2", "Bug", true));
+            let chained = change_pipelines_in(&root, |all| all.push(chain("bir")));
+            assert!(tagged.is_err() && chained.is_err(), "{text}");
+            assert_eq!(fs::read_to_string(&tags).unwrap(), text);
+            assert_eq!(fs::read_to_string(&chains).unwrap(), text);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

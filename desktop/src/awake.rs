@@ -71,7 +71,7 @@ impl App {
     /// long as this one is connected to it.
     fn works_here(&self) -> bool {
         use crate::{app::Tab, ssh::Target};
-        let works = |t: &Tab| t.busy || t.helpers() > 0 || t.goes_on_after();
+        let works = |t: &Tab| t.busy || t.helpers() > 0 || t.goes_on_after() || t.soon_done();
         let ours = |t: &Tab| t.ssh.as_ref().is_none_or(Target::needs_connection);
         let answers = |t: &Tab| ours(t) && works(t) && !t.waiting();
         self.list.active > 0 || self.tabs.iter().any(answers)

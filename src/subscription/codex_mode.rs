@@ -38,17 +38,43 @@ fn profile<'a>(v: &'a Value<'_>) -> &'a str {
     let id = v["activePermissionProfile"]["id"].text();
     if id.starts_with(':') { "" } else { id }
 }
+/// Some versions only echo the rules switch. A missing policy or a
+/// requirement for additional approvals must not be read as full access.
+fn policy_name<'a>(policy: &'a Value<'_>) -> &'a str {
+    if let Value::String(name) = policy {
+        return if name == GRANULAR { "" } else { name };
+    }
+    let Value::Object(outer) = policy else {
+        return "";
+    };
+    let Value::Object(fields) = &policy[GRANULAR] else {
+        return "";
+    };
+    if outer.len() != 1 || !matches!(policy[GRANULAR]["rules"], Value::Bool(false)) {
+        return "";
+    }
+    for (i, (key, value)) in fields.iter().enumerate() {
+        if fields[..i].iter().any(|(earlier, _)| earlier == key) {
+            return "";
+        }
+        match (&**key, value) {
+            ("mcp_elicitations", Value::Bool(_))
+            | (
+                "rules" | "request_permissions" | "sandbox_approval" | "skill_approval",
+                Value::Bool(false),
+            ) => {}
+            _ => return "",
+        }
+    }
+    GRANULAR
+}
 impl Outline {
     fn read(v: &Value<'_>, sandbox: &Value<'_>) -> Self {
         let policy = &v["approvalPolicy"];
         let kind = sandbox["type"].text();
         let reach = Some(profile(v)).filter(|id| !id.is_empty());
         Self {
-            policy: match policy.text() {
-                "" => GRANULAR,
-                name => name,
-            }
-            .into(),
+            policy: policy_name(policy).into(),
             // The second name is an older one for the same.
             reviewed: matches!(
                 v["approvalsReviewer"].text(),
@@ -682,6 +708,36 @@ mod tests {
             r#""approvalsReviewer":"auto_review","permissions":"iş""#
         );
         assert!(back("read-only", own).ends_with(r#""sandbox":"read-only""#));
+    }
+
+    #[test]
+    fn full_access_is_not_reported_for_an_unknown_or_stricter_policy() {
+        for policy in [
+            "null",
+            "{}",
+            r#""granular""#,
+            r#"{"granular":{"rules":true}}"#,
+            r#"{"granular":{"rules":false,"sandbox_approval":true}}"#,
+            r#"{"granular":{"rules":false,"skill_approval":true}}"#,
+            r#"{"granular":{"rules":false,"request_permissions":true}}"#,
+        ] {
+            let mut modes = opened(REPLY);
+            let mut out = Window::new();
+            modes.next(Mode::Full, false, None, None);
+            modes.begun(&mut out);
+            let settings = format!(
+                r#"{{"approvalPolicy":{policy},"sandboxPolicy":{{"type":"dangerFullAccess"}}}}"#
+            );
+            modes.report(&value(&settings), &mut out);
+            assert_eq!(
+                out.take().first().map(String::as_str),
+                Some("?"),
+                "{policy}"
+            );
+            let settings = settings.replacen(policy, NOTHING, 1);
+            modes.report(&value(&settings), &mut out);
+            assert_eq!(out.take(), ["full"]);
+        }
     }
 
     #[test]

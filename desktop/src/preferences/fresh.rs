@@ -54,7 +54,6 @@ impl fmt::Display for Who {
 pub(crate) fn about(mode: Mode) -> &'static str {
     match mode {
         Mode::Provider => "Her asistanın kendi ayarları neyse o geçerli olur.",
-        Mode::Full => "Hiç sormaz. Proje dışındaki dosyalar ve komutlar da serbesttir.",
         mode => mode.hint(Connection::Claude),
     }
 }

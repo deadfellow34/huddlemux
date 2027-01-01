@@ -22,7 +22,9 @@ fn app(p: &Project) -> App {
     p.write("src/iç/derin.rs", "// en derinde\n");
     let (mut a, _) = App::new();
     a.prefs = Default::default();
-    a.far("Ofis", p.dir.clone());
+    // The host registers a canonical root even though Git prints the
+    // shorter form of the same Windows path in the worktree list.
+    a.far("Ofis", p.dir.canonicalize().unwrap());
     let _ = a.update(Msg::Size(Size::new(1366., 768.)));
     a
 }
@@ -88,9 +90,7 @@ fn a_long_file_comes_in_pieces_and_stops_when_nobody_wants_it() {
         let stop = AtomicBool::new(stop);
         page(&link.pipe, &link.root, "uzun.txt", None, &stop)
     };
-    let Some(Ok(Page { body, .. })) = read(false) else {
-        panic!("no page")
-    };
+    let Page { body, .. } = read(false).expect("read cancelled").expect("remote file");
     let load::Body::Text(text) = body else {
         panic!("{body:?}")
     };

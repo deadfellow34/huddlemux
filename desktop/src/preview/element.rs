@@ -185,13 +185,15 @@ HTML (kısaltılmış):
 
     #[test]
     fn its_picture_is_cut_with_some_room_around() {
-        let mut own = Element::default();
-        own.mark = Mark {
-            name: "a".into(),
-            x: 20.,
-            y: 100.,
-            w: 100.,
-            h: 40.,
+        let mut own = Element {
+            mark: Mark {
+                name: "a".into(),
+                x: 20.,
+                y: 100.,
+                w: 100.,
+                h: 40.,
+            },
+            ..Element::default()
         };
         let cut = own.cut((600., 700.), (900, 1050)).unwrap();
         assert_eq!((cut.x, cut.y, cut.w, cut.h), (6, 126, 198, 108));

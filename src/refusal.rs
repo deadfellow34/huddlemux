@@ -94,6 +94,11 @@ pub(crate) const TANGLED: Why = concat!(
     "Bu komut, engelli komutlarınla karşılaştırılamayacak kadar karışık yazılmış. İstenirken ",
     "sohbeti dinleyen pencere yoktu, o yüzden çalıştırılmadı. Gerekiyorsa yeniden denemesini iste."
 );
+/// The same where nobody could look at those rules.
+pub(crate) const UNREAD: Why = concat!(
+    "Engelli komutların okunamadı. İstenirken sohbeti dinleyen pencere yoktu, o yüzden ",
+    "çalıştırılmadı. Ayarlardaki komut kurallarına bakıp yeniden denemesini iste."
+);
 /// Only Claude Code takes a note with a refusal. Elsewhere it must not vanish.
 pub const UNSENT: Why = "İstek reddedildi ama notun iletilemedi. Notunu mesaj olarak yaz.";
 /// agy ends its turn with a step that it may not do, and does not say a word about it.

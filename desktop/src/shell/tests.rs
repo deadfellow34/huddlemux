@@ -23,6 +23,20 @@ fn app() -> (App, Receiver<Order>) {
 fn look(a: &mut App) {
     let _ = a.update(Msg::Release);
 }
+/// Read the same request number that the Windows thread would answer.
+pub(super) fn icon_request(orders: &Receiver<Order>) -> u64 {
+    let request = |order| match order {
+        Order::Icon {
+            icon: Some(_),
+            reply,
+        } => reply,
+        _ => None,
+    };
+    orders
+        .try_iter()
+        .find_map(request)
+        .expect("an icon request")
+}
 fn fail(a: &mut App, i: usize) {
     let t = &mut a.tabs[i];
     let chat = Box::new(t.chat.clone());

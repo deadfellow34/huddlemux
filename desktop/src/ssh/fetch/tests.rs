@@ -73,6 +73,26 @@ fn a_file_comes_whole_into_a_folder_of_its_own() {
 }
 
 #[test]
+fn a_broken_transfer_removes_the_written_piece_and_its_folder() {
+    let f = Folder::new("broken");
+    let to = f.0.join("kopya");
+    let way = Way::default();
+    let host = Pipe::to(|v| {
+        if v["file"].is_null() {
+            Ok(json!({"file":"a".repeat(24),"name":"a.txt","size":6}))
+        } else if v["at"] == 0 {
+            Ok(json!({"data":"YWJj"}))
+        } else {
+            Ok(json!({}))
+        }
+    });
+    let got = bring(&host, ("proje", 0), "a.txt", &to, &way);
+    assert_eq!(got.unwrap_err(), ODD);
+    assert_eq!(way.done.load(Ordering::Relaxed), 3);
+    assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+}
+
+#[test]
 fn a_file_of_another_kind_than_its_name_does_not_come() {
     for (asked, name) in [
         ("rapor.md", "rapor.md"),
@@ -271,16 +291,58 @@ fn downloads_keep_both_copies_and_are_independent_of_cache_cleanup() {
     let third = save_report(&source, &folder).unwrap();
     assert_eq!(third, folder.join("Özet dosyası (2).HTML"));
     shrink(&cache, 0);
-    for p in [first, second, third] {
-        assert_eq!(fs::read(&p).unwrap(), bytes);
-        #[cfg(windows)]
-        assert!(
-            fs::read_to_string(format!("{}:Zone.Identifier", p.display()))
-                .unwrap()
-                .contains("ZoneId=3")
-        );
+    let reports = [first, second, third];
+    for p in &reports {
+        assert_eq!(fs::read(p).unwrap(), bytes);
     }
-    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    #[cfg(windows)]
+    let separate = check_zone_markers(&folder, &reports);
+    #[cfg(not(windows))]
+    let separate = 0;
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3 + separate);
+}
+
+#[cfg(windows)]
+fn check_zone_markers(folder: &Path, reports: &[PathBuf]) -> usize {
+    // Probe this volume independently. Wine can store a stream as a separate
+    // file whose name stays unchanged when the report moves into place.
+    let probe = tempfile::tempdir_in(folder).unwrap();
+    let before = probe.path().join("before");
+    let old = probe.path().join("before:Zone.Identifier");
+    let new = probe.path().join("after:Zone.Identifier");
+    fs::write(&before, []).unwrap();
+    fs::write(&old, b"probe").unwrap();
+    fs::rename(before, probe.path().join("after")).unwrap();
+    let marked = |path| {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+    };
+    if fs::read_dir(probe.path())
+        .unwrap()
+        .any(|e| e.unwrap().path() == old)
+    {
+        assert_eq!(fs::read(old).unwrap(), b"probe");
+        assert!(!new.try_exists().unwrap());
+        let mut separate = 0;
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".huddlemux-") && name.ends_with(".part:Zone.Identifier") {
+                marked(entry.path());
+                separate += 1;
+            }
+        }
+        assert_eq!(separate, reports.len());
+        return separate;
+    }
+    assert_eq!(fs::read(new).unwrap(), b"probe");
+    for p in reports {
+        marked(PathBuf::from(format!("{}:Zone.Identifier", p.display())));
+    }
+    0
 }
 
 #[test]

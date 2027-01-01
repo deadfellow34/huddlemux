@@ -236,13 +236,53 @@ fn files_are_named_with_their_size_and_never_with_their_path() {
     let out = place.0.join("a/../Rapor 2026.pdf");
     assert_eq!(super::size(&out, Some(&place.0.join("a"))), None);
 
-    let gone = row(&said("Bak: @/yok/olan/not.md, tamam mı?", Vec::new(), 0));
+    let missing = if cfg!(windows) {
+        r"Bak: @C:\yok\olan\not.md, tamam mı?"
+    } else {
+        "Bak: @/yok/olan/not.md, tamam mı?"
+    };
+    let gone = row(&said(missing, Vec::new(), 0));
     let v = parsed(&gone);
     assert_eq!(v["files"].items()[0]["name"].text(), "not.md");
     assert!(!v["files"].items()[0]["size"].exists());
     // Nobody is asked in the network for one of another computer.
     let far = row(&said("Bak: @//sunucu/pay/a.txt", Vec::new(), 0));
     assert!(!parsed(&far)["files"].exists(), "{far}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_mentions_accept_local_drives_but_not_network_or_device_paths() {
+    for path in [r"C:\iş\a b.md", r"\\?\C:\iş\a b.md"] {
+        assert_eq!(mentions(&mention(path)), [path]);
+    }
+    for path in [
+        r"\\sunucu\pay\a.md",
+        r"\\?\UNC\sunucu\pay\a.md",
+        r"\\.\pipe\dosya",
+        r"C:relative.md",
+    ] {
+        assert!(mentions(&mention(path)).is_empty(), "{path}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_mentions_match_the_same_folder_with_or_without_the_long_prefix() {
+    let place = Place::new("phone-local-prefix", &["ssh-files"]);
+    let long = place.0.join("ssh-files");
+    let plain = PathBuf::from(crate::editors::plain(long.to_str().unwrap()));
+    let name = "Rapor 2026.pdf";
+    fs::write(long.join(name), b"pdf").unwrap();
+    for (root, dir) in [(&plain, &long), (&long, &plain)] {
+        let path = dir.join(name);
+        let line = format!("Bak\n\nEkteki dosya: {}", mention(path.to_str().unwrap()));
+        assert_eq!(written(&line, Some(root)), "Bak");
+        assert_eq!(size(&path, Some(root)), Some(3));
+        let other = root.join("other");
+        assert_eq!(written(&line, Some(&other)), line);
+        assert_eq!(size(&path, Some(&other)), None);
+    }
 }
 
 #[test]

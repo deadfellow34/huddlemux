@@ -1,12 +1,7 @@
 //! The chats that stay, whatever the limit says: open, running, pinned or used lately. It is
 //! asked again right before a chat goes. What cannot be read counts as a reason to stay.
 use super::{FRESH, HOLDS, KEPT, Places, SEEN, place::chat_id};
-use crate::{
-    connection::Connection,
-    json,
-    marks::{self, Marks},
-    system,
-};
+use crate::{connection::Connection, json, marks::Marks, system};
 use std::{
     collections::HashSet,
     fs, io,
@@ -33,10 +28,11 @@ impl<'a> Safe<'a> {
         let mut ids = keep.clone();
         let running = running(&places.claude.join("sessions"), &mut ids);
         let windows = windows(&places.own, &mut ids);
+        let marks = Marks::for_cleanup();
         Self {
             ids,
-            marks: Marks::read(),
-            blind: running.is_err() || windows.is_err() || !marks::readable(),
+            blind: running.is_err() || windows.is_err() || marks.is_none(),
+            marks: marks.unwrap_or_default(),
             own: &places.own,
             since: SystemTime::now() - FRESH,
         }

@@ -16,7 +16,7 @@ use crate::{
 };
 use huddlemux_core::{
     json,
-    remote::bridge::keeper::{FEATURE, Order, Run},
+    remote::bridge::keeper::{FEATURE, Order, REVISIONS, Run, STALE_ORDER},
 };
 use iced::{
     Alignment::Center,
@@ -26,20 +26,25 @@ use iced::{
 };
 use serde_json::{Value, json};
 
+pub(super) const UPDATE: &str =
+    "Zamanlanmış işleri değiştirmek için uzak bilgisayardaki Huddlemux’u güncelle.";
+type Listed = Result<(Vec<Order>, Vec<Run>), String>;
+
 /// What the open project over there has, as it was told last.
 #[derive(Default)]
 pub struct There {
     space: String,
     orders: Vec<Order>,
-    pub(super) runs: Vec<Value>,
+    runs: Vec<Value>,
 }
 #[derive(Clone, Debug)]
 pub enum To {
     /// The messages and runs of this project.
-    Told(String, Result<(Vec<Order>, Vec<Run>), String>),
+    Told(String, Listed),
+    Saved(String, u64, Listed),
     Change(u64),
-    On(u64, bool),
-    Drop(u64),
+    On(u64, u64, bool),
+    Drop(u64, u64),
 }
 impl From<To> for Msg {
     fn from(to: To) -> Self {
@@ -48,9 +53,29 @@ impl From<To> for Msg {
 }
 fn put(order: &Order) -> Value {
     json!({
-        "id":order.id,"provider":order.provider,"text":order.text,"edits":order.edits,
+        "id":order.id,"revision":order.revision,"provider":order.provider,"text":order.text,"edits":order.edits,
         "at":order.at,"days":order.days,"once":order.once,"on":order.on
     })
+}
+
+fn read(v: Value) -> Listed {
+    const BAD: &str = "Zamanlanmış işler okunamadı.";
+    let text = v.to_string();
+    let v = json::parse(text.as_bytes()).ok_or(BAD)?;
+    let (json::Value::Array(orders), json::Value::Array(runs)) = (&v["orders"], &v["runs"]) else {
+        return Err(BAD.into());
+    };
+    let orders = orders
+        .iter()
+        .map(Order::read)
+        .collect::<Option<_>>()
+        .ok_or(BAD)?;
+    let runs = runs
+        .iter()
+        .map(Run::read)
+        .collect::<Option<_>>()
+        .ok_or(BAD)?;
+    Ok((orders, runs))
 }
 
 impl App {
@@ -62,41 +87,65 @@ impl App {
         let link = self.ssh_link().filter(|l| !l.pipe.closed());
         link.is_some_and(|l| l.knows(FEATURE))
     }
+    pub(super) fn versioned_orders(&self) -> bool {
+        self.ssh_link().is_some_and(|link| link.knows(REVISIONS))
+    }
     pub(super) fn there_ask(&self, ask: Value) -> Task<Msg> {
+        self.send_order(ask, None)
+    }
+    fn send_order(&self, ask: Value, ticket: Option<u64>) -> Task<Msg> {
         let Some(space) = self.there_space().filter(|_| self.sends_there()) else {
+            if let Some(ticket) = ticket {
+                return Task::done(
+                    To::Saved(String::new(), ticket, Err("Bağlantı kapandı.".into())).into(),
+                );
+            }
             return Task::none();
         };
         let mut ask = ask;
         ask["op"] = json!(FEATURE);
         self.far_ask(self.current().id, ask, move |told| {
-            let told = told.map(|v| {
-                let text = v.to_string();
-                let Some(v) = json::parse(text.as_bytes()) else {
-                    return Default::default();
-                };
-                let orders = v["orders"].items().iter().filter_map(Order::read);
-                let runs = v["runs"].items().iter().filter_map(Run::read);
-                (orders.collect(), runs.collect())
-            });
-            To::Told(space.clone(), told).into()
+            let told = told.and_then(read);
+            match ticket {
+                Some(ticket) => To::Saved(space.clone(), ticket, told).into(),
+                None => To::Told(space.clone(), told).into(),
+            }
         })
     }
     pub(super) fn there_look(&self) -> Task<Msg> {
         self.there_ask(json!({"action":"list"}))
     }
-    pub(super) fn there_keep(&self, order: &Order) -> Task<Msg> {
-        self.there_ask(json!({"action":"put","order":put(order)}))
+    pub(super) fn there_keep(&self, order: &Order, ticket: Option<u64>) -> Task<Msg> {
+        self.send_order(json!({"action":"put","order":put(order)}), ticket)
     }
     fn there_order(&self, id: u64) -> Option<&Order> {
         self.there_orders().find(|o| o.id == id)
     }
     /// Those of the open project only.
     pub(super) fn there_orders(&self) -> impl Iterator<Item = &Order> {
-        let own = self.there_space() == Some(self.timed.there.space.clone());
+        let own = self.there_space().as_ref() == Some(&self.timed.there.space);
         self.timed.there.orders.iter().filter(move |_| own)
+    }
+    pub(super) fn there_runs(&self) -> impl Iterator<Item = &Value> {
+        let own = self.there_space().as_ref() == Some(&self.timed.there.space);
+        self.timed.there.runs.iter().filter(move |_| own)
     }
     pub(super) fn there_act(&mut self, to: To) -> Task<Msg> {
         match to {
+            To::Saved(space, ticket, result) => {
+                if let Some(Window::Form(f)) = &mut self.timed.open
+                    && f.saving == Some(ticket)
+                {
+                    f.saving = None;
+                    if let Err(why) = result {
+                        f.wrong = Some(why);
+                        return Task::none();
+                    }
+                    self.timed.open = Some(Window::List(None));
+                }
+                return self.there_act(To::Told(space, result));
+            }
+            To::Told(space, _) if self.there_space().as_ref() != Some(&space) => {}
             To::Told(space, Ok((orders, runs))) => {
                 let name = self.far_place().map(|p| p.2).unwrap_or_default();
                 let runs = runs.into_iter().map(|run| {
@@ -129,6 +178,9 @@ impl App {
                 let conn = crate::ssh::provider(&order.provider);
                 self.timed.open = Some(Window::Form(Form {
                     old: Some(id),
+                    original: None,
+                    remote: Some((order.revision, order.on)),
+                    saving: None,
                     dir,
                     far: Some((space, name)),
                     connection: conn.unwrap_or(huddlemux_core::connection::Connection::Codex),
@@ -141,13 +193,26 @@ impl App {
                     wrong: None,
                 }))
             }
-            To::On(id, on) => {
-                if let Some(mut order) = self.there_order(id).cloned() {
-                    order.on = on;
-                    return self.there_keep(&order);
-                }
+            To::On(..) | To::Drop(..) if !self.versioned_orders() => {
+                return self.toast(crate::toast::Toast::error(UPDATE));
             }
-            To::Drop(id) => return self.there_ask(json!({"action":"drop","order":id})),
+            To::On(id, revision, on) => {
+                let Some(mut order) = self
+                    .there_order(id)
+                    .cloned()
+                    .filter(|o| o.revision == revision)
+                else {
+                    return self.toast(crate::toast::Toast::error(STALE_ORDER));
+                };
+                order.on = on;
+                return self.there_keep(&order, None);
+            }
+            To::Drop(id, revision) => {
+                if self.there_order(id).is_none_or(|o| o.revision != revision) {
+                    return self.toast(crate::toast::Toast::error(STALE_ORDER));
+                }
+                return self.there_ask(json!({"action":"drop","order":id,"revision":revision}));
+            }
         }
         Task::none()
     }
@@ -179,8 +244,8 @@ impl App {
                 .on_press(To::Change(o.id).into());
             row![
                 face,
-                switch(o.on, To::On(o.id, !o.on).into(), c),
-                tool("close", "Sil", To::Drop(o.id).into(), c)
+                switch(o.on, To::On(o.id, o.revision, !o.on).into(), c),
+                tool("close", "Sil", To::Drop(o.id, o.revision).into(), c)
             ]
             .spacing(8)
             .align_y(Center)

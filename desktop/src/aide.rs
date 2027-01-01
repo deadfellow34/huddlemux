@@ -317,7 +317,7 @@ impl Sheet {
     /// What it said last, for the clipboard.
     fn said(&self) -> String {
         let mut answers = self.docs.iter().rev().filter(|d| !d.user);
-        answers.next().map_or(String::new(), |d| d.said(false))
+        answers.next().map_or(String::new(), |d| d.ending())
     }
 }
 

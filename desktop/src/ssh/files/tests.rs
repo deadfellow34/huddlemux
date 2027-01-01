@@ -279,6 +279,110 @@ fn live_picture_ssh_draft_stays_in_queue_until_agent_receipt() {
 }
 
 #[test]
+fn a_recovery_click_during_a_queue_add_keeps_the_submitted_prefix_intact() {
+    use crate::follow::Action;
+    for action in [Action::Add, Action::AddLive] {
+        let (mut a, _asked) = active_with_pictures(u64::MAX, true);
+        a.tab().recover_held("Önceki".into());
+        write(&mut a, "Sıraya");
+        let task = a.ssh_follow(action);
+        assert!(matches!(
+            a.current().followups.pending,
+            Some(Action::Add | Action::AddLive)
+        ));
+        let id = a.current().id;
+        let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+        assert_eq!(a.current().draft.text(), "Sıraya");
+        run(
+            &mut a,
+            task,
+            |msg| matches!(msg, Msg::Ssh(ui) if matches!(**ui, Ui::Result(_, _, _, _, Op::Queue, _))),
+        );
+        let t = a.current();
+        assert!(t.draft.is_empty() && t.followups.pending.is_none());
+        assert_eq!(t.followups.queue.rows()[0].text, "Sıraya");
+        assert!(t.held_recovered());
+        let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+        assert_eq!(a.current().draft.text(), "Önceki");
+    }
+}
+
+#[test]
+fn a_recovery_click_during_upload_keeps_the_card_for_after_the_send() {
+    recover_during_upload(false);
+}
+
+#[test]
+fn a_late_ssh_failure_during_upload_keeps_the_card_for_after_the_send() {
+    recover_during_upload(true);
+}
+
+fn recover_during_upload(automatic: bool) {
+    let f = Folder::new(if automatic {
+        "recovery-late"
+    } else {
+        "recovery-send"
+    });
+    let (mut a, asked) = app(u64::MAX);
+    let old = f.picture("old.png");
+    let previous = Message {
+        text: "Önceki".into(),
+        pictures: crate::pictures::kept(vec![old.clone()]),
+    };
+    let mut request = json!({"op":"send"});
+    if automatic {
+        let d = &mut a.tab().ssh.as_mut().unwrap().delivery;
+        d.issue(&mut request, false).unwrap();
+        d.recover = Some(previous);
+    } else {
+        a.tab().recover_held(previous);
+    }
+    drop_in(&mut a, &[f.picture("new.png")]);
+    write(&mut a, "Yeni");
+    let task = a.update(Msg::Send);
+    assert!(a.current().brings());
+    let id = a.current().id;
+    if automatic {
+        let t = a.current();
+        let s = t.ssh.as_ref().unwrap();
+        let failed =
+            json!({"delivery_id":request["delivery_id"], "delivery":"unknown", "state":"failed"});
+        let receipt = Ui::Result(
+            0,
+            s.space.clone(),
+            id,
+            t.turn,
+            Op::Receipt,
+            Ok((s.seq + 1, failed)),
+        );
+        let _ = a.update(message(receipt));
+    } else {
+        let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+    }
+    assert_eq!(a.current().draft.text(), "Yeni");
+    assert_eq!(names(&a), ["new.png"]);
+    assert!(
+        !Window::new()
+            .texts(&a)
+            .iter()
+            .any(|s| s.contains("Kutuya yaz"))
+    );
+    done(&mut a, task);
+    assert!(a.current().busy && a.current().draft.is_empty() && a.current().pictures.is_empty());
+    assert!(a.current().held_recovered());
+    assert_eq!(of(&asked.lock().unwrap(), "send")[0]["text"], "Yeni");
+    assert!(
+        Window::new()
+            .texts(&a)
+            .iter()
+            .any(|s| s.contains("Kutuya yaz"))
+    );
+    let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+    assert_eq!(a.current().draft.text(), "Önceki");
+    assert_eq!(crate::pictures::paths(&a.current().pictures), [old]);
+}
+
+#[test]
 fn the_message_follows_its_files() {
     let f = Folder::new("send");
     let (mut a, asked) = app(u64::MAX);

@@ -221,7 +221,7 @@ pub fn with_folders(
     let mut new = Vec::new();
     for (name, mut chats) in folders {
         chats.sort_by_key(|(_, last)| last.saturating_neg());
-        let open = !closed.contains(&name);
+        let open = super::series::shows(&name, closed);
         new.push(ArchiveRow::Project(groups.len()));
         groups.push(Group {
             dir: name.into(),

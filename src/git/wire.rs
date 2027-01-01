@@ -68,7 +68,12 @@ pub struct View {
 /// for the root itself.
 pub fn below(root: &Path, dir: &Path) -> Option<String> {
     let (root, dir) = (root.canonicalize().ok()?, dir.canonicalize().ok()?);
-    let way = dir.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    let way = dir.strip_prefix(root).ok()?.to_str()?;
+    let way = if cfg!(windows) {
+        way.replace('\\', "/")
+    } else {
+        way.to_owned()
+    };
     Some(if way.is_empty() { way } else { way + "/" })
 }
 

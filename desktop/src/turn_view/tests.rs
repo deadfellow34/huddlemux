@@ -80,6 +80,42 @@ fn every_failure_offers_the_step_that_helps() {
 }
 
 #[test]
+fn a_reason_that_nobody_knows_is_shown_in_the_words_of_the_assistant() {
+    let mut a = failed(Kind::Unknown);
+    assert!(sees(&a, "Asistan bir neden bildirmedi."));
+    let words = "The model needs a newer version of Codex.";
+    last(&mut a).reason = words.into();
+    // The diagnosis is open too, and holds none of them.
+    last(&mut a).details = true;
+    assert!(sees(&a, &format!("Asistanın açıklaması: {words}")));
+    assert!(!sees(&a, "Asistan bir neden bildirmedi."));
+    let telling = |t: &&String| t.contains("newer");
+    assert_eq!(texts(&a).iter().filter(telling).count(), 1);
+}
+
+#[test]
+fn a_turn_that_the_review_ended_offers_to_decide_oneself() {
+    let mut a = failed(Kind::Refused);
+    last(&mut a).failure = Some(Failure::from_code("review_ended"));
+    assert!(texts(&a).iter().any(|t| t.starts_with("Otomatik denetim")));
+    assert!(texts(&a).iter().any(|t| t.contains("“Önce sor” iznini")));
+    assert!(!texts(&a).iter().any(|t| t.contains("Amacını ve yetkini")));
+}
+
+#[test]
+fn a_refusal_of_the_safety_check_says_what_it_took_the_message_for() {
+    let mut a = failed(Kind::Refused);
+    let plain = "Mesajını değiştirip yeniden gönderebilirsin.";
+    assert!(sees(&a, "Asistan isteği reddetti.") && sees(&a, plain));
+    last(&mut a).failure = Some(Failure::refused("cyber"));
+    let why = "Güvenlik denetimi isteği siber güvenlik konusu sayıp durdurdu.";
+    assert!(sees(&a, why) && !sees(&a, "Asistan isteği reddetti.") && !sees(&a, plain));
+    assert!(texts(&a).iter().any(|t| t.contains("Amacını ve yetkini")));
+    let edit = |m: &Msg| matches!(m, Msg::EditAgain(_));
+    assert!(press(&a, "Düzenle").iter().any(edit));
+}
+
+#[test]
 fn a_chat_that_was_not_summarised_says_so_and_nothing_about_a_message() {
     let mut a = failed(Kind::Unknown);
     last(&mut a).refusal = Some(UNSUMMED.into());

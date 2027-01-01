@@ -1,6 +1,6 @@
 [package]
 name = "huddlemux-desktop"
-version = "0.23.6"
+version = "0.23.7"
 edition = "2024"
 rust-version = "1.96"
 
@@ -32,6 +32,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 # The terminal app for other computers lies packed in the window (packaging/far.rs).
 flate2 = "1"
+# Its copy in vendor/ comes back after the driver of the graphics card was reset.
+iced_renderer = { version = "=0.14.0", default-features = false }
 log = "0.4"
 memchr = "2"
 # The terminal in the panel (console.rs): what programs write becomes a screen. Its own way to
@@ -58,6 +60,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 flate2 = "1"
 
 [dev-dependencies]
+huddlemux_core = { package = "huddlemux", path = "..", features = ["test-clock"] }
 # Runs the tasks an update asks for, without a window (testing.rs).
 iced_runtime = "=0.14.0"
 
@@ -146,3 +149,8 @@ web-colors = ["iced/web-colors"]
 # Embed the bundled Inter fonts for the interface and installer.
 inter = []
 visual-test = ["dep:png"]
+
+# Each copy says at its top what differs, and when it can go.
+[patch.crates-io]
+iced_renderer = { path = "vendor/iced_renderer" }
+wgpu-hal = { path = "vendor/wgpu-hal" }

@@ -1,9 +1,13 @@
 [package]
 name = "huddlemux"
-version = "0.23.6"
+version = "0.23.7"
 edition = "2024"
 rust-version = "1.89"
 description = "Abonelik ve API bağlantılı Rust sohbet istemcisi"
+
+[features]
+# The desktop tests also exercise expired offers in optimized builds.
+test-clock = []
 
 [profile.release]
 lto = "thin"

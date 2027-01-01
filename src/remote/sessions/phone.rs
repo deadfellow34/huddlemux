@@ -89,11 +89,19 @@ fn picks<'a>(v: &'a Value<'a>) -> Option<(&'a str, &'a str)> {
         .exists()
         .then(|| (v["model"].text(), v["effort"].text()))
 }
+/// Tells a page that the last answer of the chat is still to come.
+const LATER: &str = r#","later":true"#;
 impl Turn {
     /// What was asked and when, for a page that opens the chat in the middle of the answer.
     fn told(&self) -> String {
         let text = self.question.as_ref().map_or("null".into(), |q| quote(q));
-        format!(r#","turn":{{"at":{},"text":{text}}}"#, self.at)
+        format!(
+            r#","turn":{{"at":{},"text":{text},"pictures":{}}}"#,
+            self.at, self.pictures
+        )
+    }
+    fn later(&self) -> bool {
+        self.output.lock().is_ok_and(|p| p.later)
     }
     /// The answer from `offset` on and the steps after `seen`. More of the answer than the
     /// steps that were told is not told either.
@@ -112,8 +120,9 @@ impl Turn {
             reply.delta.truncate(end - offset);
             reply.offset = end
         }
+        let later = if p.later { LATER } else { "" };
         Ok(format!(
-            r#",{steps}"now":{{{}"agents":[{}],"seconds":{}}}"#,
+            r#"{later},{steps}"now":{{{}"agents":[{}],"seconds":{}}}"#,
             p.metrics.fields(),
             crate::agents::encode(&p.agents),
             self.since.elapsed().as_secs()
@@ -121,6 +130,65 @@ impl Turn {
     }
 }
 impl Board {
+    // Don't write for a stale page. Launch checks again after the disk work,
+    // since another device may have started a turn by then.
+    fn upload_allowed(&self, key: u64, revision: u64) -> Result<(), String> {
+        let state = self.state.lock().map_err(|_| GONE)?;
+        let slot = state.slots.get(&key).ok_or(GONE)?;
+        if slot.revision != revision || slot.works() {
+            return Err(STALE.into());
+        }
+        if !self.allowed(&slot.chat) {
+            return Err(GONE.into());
+        }
+        Ok(())
+    }
+
+    fn page_send(&self, v: &Value<'_>, reply: &mut Reply) -> Result<(), String> {
+        use crate::remote::attachments::{MAX_IMAGES, caption};
+
+        if !self.write {
+            return Err(WATCH.into());
+        }
+        let key = v["key"].number().ok_or(BAD)?;
+        let revision = v["revision"].number().ok_or(BAD)?;
+        let Value::Object(fields) = v else {
+            return Err(BAD.into());
+        };
+        let mut images = fields.iter().filter(|(name, _)| name == "images");
+        let mut text = match &v["text"] {
+            Value::String(s) => s.as_ref(),
+            Value::Null => "",
+            _ => return Err(BAD.into()),
+        };
+        let upload = if let Some((_, value)) = images.next() {
+            let Value::Array(items) = value else {
+                return Err(BAD.into());
+            };
+            if images.next().is_some()
+                || items.is_empty()
+                || items.len() > MAX_IMAGES
+                || items.iter().any(|item| item.text().is_empty())
+            {
+                return Err(BAD.into());
+            }
+            if text.len() > 96 * 1024 || text.contains('\0') {
+                return Err("Mesaj boş ya da çok uzun. En çok 96 KiB gönderilebilir.".into());
+            }
+            if text.trim().is_empty() {
+                text = caption(items.len());
+            }
+            self.upload_allowed(key, revision)?;
+            let data: Vec<_> = items.iter().map(Value::text).collect();
+            Some(Upload::decode(&data)?)
+        } else {
+            None
+        };
+        let picked = picks(v).map(|(model, effort)| self.picked(key, model, effort));
+        let task = Task::Send(text.to_owned(), upload);
+        self.launch(key, revision, task, picked.transpose()?, true, reply)
+    }
+
     /// The answer to one question of a device, in the form that goes over the wire.
     pub fn answer(&self, data: &[u8]) -> Result<String, String> {
         let v = json::parse(data).ok_or(BAD)?;
@@ -137,6 +205,10 @@ impl Board {
         let key = || v["key"].number::<u64>().ok_or(BAD);
         let revision = || v["revision"].number::<u64>().ok_or(BAD);
         let more = match v["op"].text() {
+            "list" => {
+                reply = self.run(Request::decode(data)?)?;
+                format!(r#","share":{}"#, quote(&self.notice_scope))
+            }
             "read" => self.pages(key()?, v["before"].text(), &mut reply)?,
             "poll" => {
                 let mut state = self.state.lock().map_err(|_| GONE)?;
@@ -156,16 +228,7 @@ impl Board {
                 more
             }
             "send" => {
-                let picked = picks(&v).map(|(model, effort)| self.picked(key()?, model, effort));
-                let task = Task::Send(v["text"].text().to_owned());
-                self.launch(
-                    key()?,
-                    revision()?,
-                    task,
-                    picked.transpose()?,
-                    true,
-                    &mut reply,
-                )?;
+                self.page_send(&v, &mut reply)?;
                 String::new()
             }
             "configure" => {
@@ -224,8 +287,12 @@ impl Board {
         rows.reverse();
         let state = self.state.lock().map_err(|_| GONE)?;
         let turn = state.slots.get(&key).and_then(|slot| slot.turn.as_ref());
-        let turn = turn.filter(|_| reply.active && before.is_empty());
-        let turn = turn.map_or(String::new(), |turn| turn.told());
+        let turn = turn.filter(|_| before.is_empty());
+        let turn = turn.map_or(String::new(), |turn| match reply.active {
+            true => turn.told(),
+            false if turn.later() => LATER.into(),
+            false => String::new(),
+        });
         let rows = rows.join(",");
         let approves = self.approve;
         Ok(format!(

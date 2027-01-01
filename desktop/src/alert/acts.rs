@@ -78,7 +78,7 @@ struct Works<'a> {
 /// The first words of an answer, without the signs of Markdown.
 fn opening(t: &Tab) -> Option<String> {
     let doc = t.docs.last().filter(|d| !d.user)?;
-    let said: String = doc.said(false).chars().take(LOOK).collect();
+    let said: String = doc.ending().chars().take(LOOK).collect();
     let rows = said
         .lines()
         .filter(|row| !row.trim_start().starts_with("```"));

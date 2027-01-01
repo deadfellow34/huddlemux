@@ -233,7 +233,7 @@ impl App {
     /// The rows of the open menu, or of the list a typed "/" opens.
     pub(crate) fn picker(&self) -> Option<Vec<Choice>> {
         let t = self.current();
-        if t.approval.is_some() || self.page != Page::Chat {
+        if t.approval.is_some() || self.page != Page::Chat || self.request_hides_composer() {
             return None;
         }
         let mut rows = match self.menu {

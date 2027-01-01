@@ -13,8 +13,8 @@ pub(super) struct Pending {
     allow: Option<Choice>,
     always: Option<Choice>,
     reject: Option<Choice>,
-    /// Only the user can say yes to it.
-    unsure: bool,
+    /// The step as the agent sent it. What the rules say to it can change while the card is open.
+    call: String,
 }
 impl Pending {
     /// Whether the front end has given up on an answer.
@@ -61,6 +61,10 @@ impl Client {
         answer: Option<Answer>,
         out: &mut dyn Sink,
     ) -> Result<()> {
+        let yes = matches!(answer, Some(Answer::Allow | Answer::Session));
+        if yes && self.bars(key, out)? {
+            return Ok(());
+        }
         let Some(req) = self.pending.remove(&key) else {
             return Ok(());
         };
@@ -92,18 +96,46 @@ impl Client {
         self.respond(&req.id, chosen.as_ref().map(|c| c.id.as_str()))
     }
     /// Full access came while cards were open: they are answered with it, but for those that only
-    /// the user can answer.
+    /// the user can answer. One that is blocked by now is refused.
     pub(super) fn let_go(&mut self, out: &mut dyn Sink) -> Result<()> {
         if !self.free {
             return Ok(());
         }
-        let able = |p: &Pending| p.allow.is_some() && !p.unsure;
-        let able = self.pending.iter().filter(|(_, p)| able(p));
-        let keys: Vec<u64> = able.map(|(key, _)| *key).collect();
-        for key in keys {
-            self.answer(key, Some(Answer::Allow), out)?
+        let open = self.pending.iter();
+        let open: Vec<_> = open.map(|(key, p)| (*key, p.call.clone())).collect();
+        for (key, call) in open {
+            let Some(call) = json::parse(call.as_bytes()) else {
+                continue;
+            };
+            let able = self.pending.get(&key).is_some_and(|p| p.allow.is_some());
+            match self.ruling(&call) {
+                Ruling::Blocked => self.block(key, &call, out)?,
+                Ruling::Free if able => self.answer(key, Some(Answer::Allow), out)?,
+                Ruling::Free | Ruling::Unsure => {}
+            }
         }
         Ok(())
+    }
+    /// Whether the user has blocked the command since its card came up. Then a yes is none.
+    fn bars(&mut self, key: u64, out: &mut dyn Sink) -> Result<bool> {
+        let call = self.pending.get(&key).map(|req| req.call.clone());
+        let call = call
+            .as_deref()
+            .and_then(|call| json::parse(call.as_bytes()));
+        let Some(call) = call.filter(|call| self.ruling(call) == Ruling::Blocked) else {
+            return Ok(false);
+        };
+        self.block(key, &call, out)?;
+        Ok(true)
+    }
+    /// Takes an open card away: a deny rule stands in it.
+    fn block(&mut self, key: u64, call: &Value<'_>, out: &mut dyn Sink) -> Result<()> {
+        let Some(req) = self.pending.remove(&key) else {
+            return Ok(());
+        };
+        out.withdraw(key);
+        self.refused(call, refusal::RULE, out);
+        self.respond(&req.id, req.reject.map(|no| no.id).as_deref())
     }
     fn respond(&mut self, id: &str, selected: Option<&str>) -> Result<()> {
         let outcome = selected.map_or_else(
@@ -159,7 +191,9 @@ impl Client {
     }
     /// What the deny rules of the user say about what the step would run.
     pub(super) fn ruling(&self, call: &Value<'_>) -> Ruling {
-        let rules = Rules::for_project(&self.dir);
+        let Ok(rules) = Rules::for_project(&self.dir) else {
+            return Ruling::Unsure;
+        };
         let known = self.tools.get(call["toolCallId"].text());
         ruling(&rules, known, call)
     }
@@ -265,7 +299,7 @@ impl Client {
                 allow,
                 always,
                 reject,
-                unsure: ruling == Ruling::Unsure,
+                call: t.encode(),
             },
         );
         if let Some(answer) = answer {

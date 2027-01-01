@@ -88,6 +88,7 @@ mod preferences;
 mod preview;
 mod probes;
 mod prose;
+mod pulse;
 mod quote;
 mod reader;
 mod remind;
@@ -125,6 +126,7 @@ mod terminal;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod threads;
 mod timed;
 mod titlebar;
 mod titles;
@@ -232,7 +234,10 @@ fn main() -> iced::Result {
     huddlemux_core::quiet::prepare();
     graphics::install();
     #[cfg(not(feature = "visual-test"))]
-    crash::watch();
+    {
+        crash::watch();
+        graphics::repair::watch()
+    }
     #[cfg(feature = "visual-test")]
     visual::fail::watch();
     let prefs = platform::Prefs::read();
@@ -264,7 +269,8 @@ fn main() -> iced::Result {
         app.extra.welcome.start = greets.clone();
         (app, task)
     };
-    iced::application(boot, app::App::update, app::App::view)
+    iced::application(boot, pulse::update, pulse::view)
+        .executor::<threads::Threads>()
         .scale_factor(|_: &app::App| graphics::app_scale())
         .theme(app::App::theme)
         .subscription(app::App::subscription)

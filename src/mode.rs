@@ -94,7 +94,7 @@ impl Mode {
             Self::Ask => "Yalnızca okur ve izinli olanları yapar, gerisini önce sorar.",
             Self::Edits => "Projede kalan değişiklik ve komutları sormayabilir, gerisini sorar.",
             Self::Auto => "Sana sormaz, riskli adımlara asistanın kendi denetimi karar verir.",
-            Self::Full => "Bypass permissions: hiç sormaz, proje dışı da serbesttir.",
+            Self::Full => "Standart araç izinlerini onaylar, proje dışı da serbesttir.",
         }
     }
 }

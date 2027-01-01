@@ -168,6 +168,50 @@ fn handoff_never_resends_removed_excerpts_after_a_failed_first_send() {
 }
 
 #[test]
+fn a_project_copy_keeps_reviewed_quotes_after_the_first_send_fails() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("original".into());
+    continue_with(&mut a, Connection::Claude);
+    act(&mut a, Act::Review);
+    act(&mut a, Act::Toggle(1));
+    act(&mut a, Act::Go(true));
+    let first = sends(&mut a, "Yeni soru");
+    assert!(!first.contains(TALK[1].1));
+    let chat = a.current().chat.clone();
+    a.tab().apply_output(crate::worker::Output::Done(
+        Box::new(chat),
+        Err("Offline".into()),
+    ));
+    assert!(a.current().carry.is_some());
+    let preview = a.quotes().unwrap().plan;
+    assert!(preview.prefix.contains(TALK[2].1));
+    assert!(!preview.prefix.contains(TALK[1].1));
+    let original = a.current().id;
+    let _ = a.branch_into("/copy".into(), None);
+    assert_ne!(a.current().id, original);
+    assert_eq!(a.current().chat.connection, Connection::Claude);
+    assert!(!a.current().docs.iter().any(|d| d.raw == TALK[1].1));
+    let sent = sends(&mut a, "Devam et.");
+    assert_eq!(sent.matches(TALK[2].1).count(), 1);
+    assert!(!sent.contains(TALK[1].1));
+}
+
+#[test]
+fn an_earlier_branch_only_includes_reviewed_quotes_before_the_cut() {
+    let mut a = app(&TALK);
+    continue_with(&mut a, Connection::Claude);
+    act(&mut a, Act::Review);
+    act(&mut a, Act::Toggle(1));
+    act(&mut a, Act::Go(true));
+    let _ = a.update(crate::branch::Act::From(2, true).into());
+    let plan = &a.current().transfer.as_ref().unwrap().plan;
+    assert_eq!(plan.count, 1);
+    assert!(plan.prefix.contains("Önbellek"));
+    assert!(!plan.prefix.contains(TALK[1].1));
+    assert!(!plan.prefix.contains(TALK[2].1));
+}
+
+#[test]
 fn third_provider_gets_one_copy_and_the_names_of_changed_files() {
     let mut a = app(&TALK);
     continue_with(&mut a, Connection::Claude);

@@ -26,6 +26,14 @@ mod tests;
 pub(crate) const MISSING_FILES: &str =
     "Sıradaki mesajın ekleri eksik. Düzenleyip yeniden ekle veya yalnızca metni kaydet.";
 
+/// Local selections that a newer version of the remote queue cannot inherit.
+#[derive(Default)]
+pub(crate) struct Displaced {
+    pub files: Vec<(Option<huddlemux_core::queue::Entry>, Message)>,
+    /// A selected direction disappeared or a waiting row was replaced.
+    pub changed: bool,
+}
+
 #[derive(Default)]
 pub struct State {
     pub show: bool,
@@ -128,6 +136,11 @@ impl State {
         self.paused_live.retain(|i| *i != id);
         self.live.retain(|i| *i != id)
     }
+    /// Nothing that waits is meant for the running answer any more.
+    pub(crate) fn unmark_all(&mut self) {
+        self.paused_live.clear();
+        self.live.clear()
+    }
     pub(crate) fn next_steer(&self) -> Option<u64> {
         // Pausing automatic follow-ups still allows explicit live requests.
         // A stop issued after the request clears these IDs in halt().
@@ -154,6 +167,19 @@ impl State {
         self.live_upload = None;
         if !self.live.is_empty() {
             self.halt();
+        }
+    }
+    /// The direction has not left the queue after all, so its message waits there as before.
+    pub(crate) fn stays(&mut self) {
+        (self.direction, self.live_upload) = (None, None);
+        (self.sent_at, self.load, self.from) = (None, None, None)
+    }
+    /// It goes into the answer before the others that were marked for it.
+    pub(crate) fn steers_first(&mut self, id: u64) {
+        self.unmark(id);
+        self.request_steer(id);
+        if self.live.last() == Some(&id) {
+            self.live.rotate_right(1)
         }
     }
     /// The queued entry id currently being steered into the running turn, if any.
@@ -298,11 +324,68 @@ impl State {
         self.unconfirmed_edit = None;
         self.removing = None;
     }
+    /// Files and requests to steer belong to the exact message that was selected.
+    /// A change confirmed for this window already has its own handling.
+    pub(crate) fn displaced(
+        &mut self,
+        remote: &huddlemux_core::queue::Queue,
+        action: Option<&Action>,
+    ) -> Displaced {
+        let removed = match action {
+            Some(Action::Remove(id) | Action::Resolve(_, id, _, false)) => Some(*id),
+            _ => None,
+        };
+        // Saving confirms the edited contents, but never a change of position.
+        let own = match action {
+            Some(Action::Save) => self.editing.as_ref().map(|(id, _)| *id),
+            _ => removed,
+        };
+        // Appending rows is safe. A replacement or reorder must not change
+        // what goes next. Account for a requested move and the host's
+        // promotion of the direction that is already on its way.
+        let moved = match action {
+            Some(Action::Earlier(id) | Action::Later(id) | Action::End(id)) => Some(*id),
+            _ => None,
+        };
+        let waiting = |e: &&huddlemux_core::queue::Entry| {
+            Some(e.id) != removed && Some(e.id) != moved && !self.goes(e.id)
+        };
+        let mut incoming = remote.rows().iter().filter(waiting);
+        let changed = self
+            .queue
+            .rows()
+            .iter()
+            .filter(waiting)
+            .any(|row| incoming.next().is_none_or(|new| new.id != row.id));
+        let mut displaced = Displaced {
+            changed,
+            ..Displaced::default()
+        };
+        for row in self.queue.rows() {
+            if Some(row.id) == own {
+                continue;
+            }
+            let current = remote.rows().iter().find(|new| new.id == row.id);
+            if current.is_some_and(|new| same_row(row, new)) {
+                continue;
+            }
+            // A successful retry can also reveal another window's edit.
+            // Plain text rows can be sent automatically just like files.
+            displaced.changed |= current.is_some() || self.wants_steer(row.id);
+            if let Some(pictures) = self.pictures.remove(&row.id) {
+                let text = row.text.clone();
+                displaced
+                    .files
+                    .push((Some(row.clone()), Message { text, pictures }));
+            }
+        }
+        displaced
+    }
     pub(crate) fn reconcile(
         &mut self,
         remote: &huddlemux_core::queue::Queue,
         recover_text: impl Fn(u64) -> bool,
-    ) -> Vec<(Option<huddlemux_core::queue::Entry>, Message)> {
+    ) -> Displaced {
         let previous = self.reconnecting.take();
         let old = previous.as_ref().unwrap_or(&self.queue);
         let pair = |id| {
@@ -310,14 +393,7 @@ impl State {
             let now = remote.rows().iter().find(|e| e.id == id);
             before.zip(now).filter(|(a, b)| a.turn == b.turn)
         };
-        let same = |id| {
-            pair(id).is_some_and(|(a, b)| {
-                a.text == b.text
-                    && a.file_revision == b.file_revision
-                    && b.expected_files
-                        .is_none_or(|n| a.expected_files.is_none_or(|old| n == old))
-            })
-        };
+        let same = |id| pair(id).is_some_and(|(a, b)| same_row(a, b));
         let confirmed = self
             .unconfirmed_edit
             .take()
@@ -331,11 +407,12 @@ impl State {
                 })
             });
         let removing = self.removing.take();
-        let mut recovered = Vec::new();
+        let mut recovered = Displaced::default();
         for row in old.rows() {
             if same(row.id) {
                 continue;
             }
+            recovered.changed |= self.wants_steer(row.id);
             // Host-only changes cannot carry our files to a different message.
             // An open edit below already has the user's latest set of files.
             let pictures = self.pictures.remove(&row.id);
@@ -344,7 +421,7 @@ impl State {
                 && confirmed.as_ref().is_none_or(|(id, _, _)| *id != row.id)
                 && (removing != Some(row.id) || remote.rows().iter().any(|e| e.id == row.id))
             {
-                recovered.push((
+                recovered.files.push((
                     Some(row.clone()),
                     Message {
                         text: row.text.clone(),
@@ -369,7 +446,7 @@ impl State {
         {
             let original = old.rows().iter().find(|row| row.id == *id).cloned();
             if let Some(edit) = self.take_edit() {
-                recovered.push((original, edit));
+                recovered.files.push((original, edit));
             }
         }
         recovered
@@ -411,6 +488,14 @@ impl State {
             self.ready = !busy
         }
     }
+}
+fn same_row(a: &huddlemux_core::queue::Entry, b: &huddlemux_core::queue::Entry) -> bool {
+    a.id == b.id
+        && a.turn == b.turn
+        && a.text == b.text
+        && a.file_revision == b.file_revision
+        && b.expected_files
+            .is_none_or(|n| a.expected_files.is_none_or(|old| n == old))
 }
 #[derive(Debug, Clone)]
 pub enum Attachment {
@@ -519,6 +604,17 @@ pub enum Action {
     /// Explicitly discard an attachment expectation on this version only.
     SaveText(u64, u64, String),
     Leave,
+}
+impl Action {
+    /// What can be done while the first message of the queue is being read there.
+    fn leaves_alone(&self, first: u64) -> bool {
+        match self {
+            Self::Add | Self::AddLive | Self::Now | Self::Steer | Self::SteerHere(..) => true,
+            Self::Toggle => true,
+            Self::Into(id) | Self::Keep(id) | Self::Remove(id) => *id != first,
+            _ => false,
+        }
+    }
 }
 impl Tab {
     pub(crate) fn has_ssh_agent_limit(&self, prefs: &crate::platform::Prefs) -> bool {
@@ -916,7 +1012,10 @@ impl App {
         }
         // During a queued upload the host still has the head. Replacing the
         // local queue before its claim completes would restore it twice.
-        if (t.uploading_head() || t.ssh.as_ref().is_some_and(|s| s.delivery.observing_claim()))
+        // The message that began the turn stays as it is until somebody has read it.
+        let first = t.watched_first();
+        let alone = |first| t.busy && action.leaves_alone(first);
+        if (t.uploading_head() || first.is_some_and(|first| !alone(first)))
             && !matches!(action, Action::Show)
         {
             return Task::none();
@@ -1112,20 +1211,25 @@ impl App {
             self.tab().followups.paused_live.clear();
         }
         let t = self.current();
-        let f = &t.followups;
+        let (tab, f) = (t.id, &t.followups);
         let waiting = f.directs();
+        // Over SSH nothing goes in either while nobody has read the message that began the
+        // turn, or while the queue there is being changed.
+        let held = waiting || t.first_unread() || t.ssh.is_some() && f.pending.is_some();
+        // After a break that message still is the first one of the queue there.
+        let queued = waiting || t.watched_first().is_some();
         let action = match action {
             Action::Steer | Action::AddLive if !t.steers_draft() => return Task::none(),
             // Stage pictures with a row ID before handing them off. Until the
             // provider acknowledges that exact row the files remain recoverable.
-            Action::Steer if waiting || !t.pictures.is_empty() => Action::AddLive,
+            Action::Steer if queued || !t.pictures.is_empty() => Action::AddLive,
             Action::Keep(id) => {
                 self.tab().followups.unmark(id);
                 return Task::none();
             }
-            Action::Into(id) if t.accepts_directions() && waiting => {
+            Action::Into(id) if t.accepts_directions() && held => {
                 self.tab().followups.request_steer(id);
-                return Task::none();
+                return self.ssh_steers(tab);
             }
             other => other,
         };
@@ -1248,8 +1352,9 @@ impl App {
         }
         // What waits is no answer to a question that is still open, so it goes after that.
         let asks = t.asks_openly() && restart.is_none();
-        if t.runs_there() || asks {
-            // `go_on` asks again until the answer in the terminal is over.
+        if t.runs_there() || asks || t.watched_first().is_some() {
+            // `go_on` asks again until the answer in the terminal is over, or until it is
+            // known that somebody has read the message before.
             t.followups.ready = true;
             return Task::none();
         }

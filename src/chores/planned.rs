@@ -75,7 +75,11 @@ impl Planned {
     }
     fn keeps(&mut self, id: String, title: String, once: Option<i64>) {
         if self.rows.len() < MOST {
-            let chore = Chore::new(id, title.chars().take(TITLE).collect::<String>());
+            let title: String = title.chars().take(TITLE).collect();
+            let chore = Chore {
+                planned: true,
+                ..Chore::new(id, title)
+            };
             self.rows.push(Plan { chore, once })
         }
     }
@@ -159,6 +163,8 @@ mod tests {
         let task = br#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"npm test"}]}"#;
         assert!(c.claude(&parse(task).unwrap()));
         assert_eq!(titles(&c), ["npm test", "12:03 · testlere bak"]);
+        let planned: Vec<_> = c.rows().iter().map(|c| c.planned).collect();
+        assert_eq!(planned, [false, true], "nothing of it runs yet");
         assert!(!c.comes_at(1798459379999));
         assert!(c.comes_at(1798459380000));
         assert_eq!(titles(&c), ["npm test"]);

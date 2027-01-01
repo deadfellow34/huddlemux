@@ -123,3 +123,61 @@ fn a_third_assistant_gets_only_the_last_of_two_summaries() {
     assert!(prefix.contains("yeni satır") && !prefix.contains("eski satır"));
     says_what_is_missing(&a, 0);
 }
+
+#[test]
+fn a_reviewed_summary_keeps_only_the_selected_parts_across_unasked_assistants() {
+    for asked in [false, true] {
+        let mut a = app(&[]);
+        a.tab().chat.connection = Connection::Claude;
+        a.tab().chat.id = Some("original".into());
+        let summary = format!(
+            "{BEGIN}.\nOmitted line\n{}\nKept line",
+            "More details\n".repeat(1000)
+        );
+        adds(&mut a, &[(true, summary)]);
+        hands_to(&mut a, Connection::Codex);
+        act(&mut a, Act::Review);
+        let excerpts = &a.current().transfer.as_ref().unwrap().plan.excerpts;
+        let part = excerpts
+            .iter()
+            .position(|e| e.text.contains("Omitted line"))
+            .unwrap();
+        act(&mut a, Act::Toggle(part));
+        act(&mut a, Act::Go(true));
+        let check = |words: &str| {
+            assert!(!words.contains("Omitted line"), "asked={asked}");
+            assert!(words.contains("Kept line"), "asked={asked}");
+        };
+        check(&a.current().carry.as_ref().unwrap().prefix);
+        if asked {
+            check(&sends(&mut a, "Devam."));
+            ends(&mut a, "second", Ok(()));
+        }
+        hands_to(&mut a, agy());
+        check(&a.current().carry.as_ref().unwrap().prefix);
+        hands_to(&mut a, Connection::LocalAcp(Profile::OpenCode));
+        check(&sends(&mut a, "Devam."));
+    }
+}
+
+#[test]
+fn returning_without_an_account_chooses_the_latest_matching_session() {
+    let mut a = app(&TALK);
+    a.tab().chat.id = Some("first".into());
+    let second = Account::parse("0000000000000002").unwrap();
+    let codex = |account| Aim {
+        to: Connection::Codex,
+        account: Some(account),
+    };
+    let _ = a.continue_with(codex(second));
+    assert_eq!(a.current().chat.account, second);
+    let _ = sends(&mut a, "Devam.");
+    ends(&mut a, "second", Ok(()));
+    hands_to(&mut a, Connection::Claude);
+    hands_to(&mut a, Connection::Codex);
+    assert_eq!(a.current().chat.id.as_deref(), Some("second"));
+    assert_eq!(a.current().chat.account, second);
+    // An explicit choice still wins, even when its session is older.
+    let _ = a.continue_with(codex(Account::USUAL));
+    assert_eq!(a.current().chat.id.as_deref(), Some("first"));
+}

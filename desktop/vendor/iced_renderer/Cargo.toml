@@ -1,0 +1,107 @@
+# iced_renderer 0.14.0 (https://github.com/iced-rs/iced, MIT, see LICENSE) with one addition:
+# src/recover.rs, and the two places that put it around the compositor of the graphics card
+# (the end of src/fallback.rs and src/lib.rs). Without it a window stays frozen after the driver of
+# the card was reset. When iced is upgraded: take the new sources, put both places back in, and
+# leave this folder out once iced does it by itself.
+
+[package]
+edition = "2024"
+name = "iced_renderer"
+version = "0.14.0"
+authors = ["Héctor Ramón Jiménez <hector@hecrj.dev>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "The official renderer for iced"
+homepage = "https://iced.rs"
+readme = false
+keywords = [
+    "gui",
+    "ui",
+    "graphics",
+    "interface",
+    "widgets",
+]
+categories = ["gui"]
+license = "MIT"
+repository = "https://github.com/iced-rs/iced"
+
+[features]
+fira-sans = ["iced_graphics/fira-sans"]
+geometry = [
+    "iced_graphics/geometry",
+    "iced_tiny_skia?/geometry",
+    "iced_wgpu?/geometry",
+]
+image = [
+    "iced_tiny_skia?/image",
+    "iced_wgpu?/image",
+]
+strict-assertions = ["iced_wgpu?/strict-assertions"]
+svg = [
+    "iced_tiny_skia?/svg",
+    "iced_wgpu?/svg",
+]
+tiny-skia = ["iced_tiny_skia"]
+wayland = ["iced_tiny_skia?/wayland"]
+web-colors = ["iced_wgpu?/web-colors"]
+webgl = ["iced_wgpu?/webgl"]
+wgpu = ["iced_wgpu/default"]
+wgpu-bare = ["iced_wgpu"]
+x11 = ["iced_tiny_skia?/x11"]
+
+[lib]
+name = "iced_renderer"
+path = "src/lib.rs"
+
+[dependencies.iced_graphics]
+version = "0.14.0"
+
+[dependencies.iced_tiny_skia]
+version = "0.14.0"
+optional = true
+default-features = false
+
+[dependencies.iced_wgpu]
+version = "0.14.0"
+optional = true
+default-features = false
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.thiserror]
+version = "2"
+
+[lints.clippy]
+default_trait_access = "deny"
+filter_map_next = "deny"
+from_over_into = "deny"
+large-enum-variant = "allow"
+manual_let_else = "deny"
+map-entry = "allow"
+match-wildcard-for-single-variants = "deny"
+needless_borrow = "deny"
+new_without_default = "deny"
+redundant-closure-for-method-calls = "deny"
+result_large_err = "allow"
+semicolon_if_nothing_returned = "deny"
+trivially-copy-pass-by-ref = "deny"
+type-complexity = "allow"
+unused_async = "deny"
+useless_conversion = "deny"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
+
+[lints.rust.rust_2018_idioms]
+level = "deny"
+priority = -1
+
+[lints.rustdoc]
+broken_intra_doc_links = "forbid"

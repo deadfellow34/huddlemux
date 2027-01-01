@@ -415,6 +415,15 @@ impl Profile {
         there: &'static str,
         remote: u16,
     ) -> Result<Command, String> {
+        let args = self.tunnel_args(local, there, remote)?;
+        let mut cmd = Command::new(executable()?);
+        cmd.args(args)
+            .env_remove("SSH_ASKPASS")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("LC_ALL", "C");
+        Ok(cmd)
+    }
+    fn tunnel_args(&self, local: u16, there: &str, remote: u16) -> Result<Vec<String>, String> {
         let mut args = arguments(self, "")?;
         // There is no line for the shell over there, and this forwarding is meant.
         args.pop();
@@ -424,12 +433,7 @@ impl Profile {
         *none.ok_or("Geçersiz tünel bağlantısı veya port.")? = "ExitOnForwardFailure=yes".into();
         let way = format!("127.0.0.1:{local}:{there}:{remote}");
         args.splice(0..0, ["-N".into(), "-L".into(), way]);
-        let mut cmd = Command::new(executable()?);
-        cmd.args(args)
-            .env_remove("SSH_ASKPASS")
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .env("LC_ALL", "C");
-        Ok(cmd)
+        Ok(args)
     }
 }
 fn arguments(p: &Profile, line: &str) -> Result<Vec<String>, String> {
@@ -903,8 +907,20 @@ mod tests {
             port: "2222".into(),
             ..Profile::default()
         };
-        let cmd = p.tunnel(5173, "localhost", 3000).unwrap();
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        // OpenSSH is an optional Windows component. Its absence must be
+        // reported without hiding a mistake in the forwarding arguments.
+        let words = p.tunnel_args(5173, "localhost", 3000).unwrap();
+        let args: Vec<_> = words.iter().map(String::as_str).collect();
+        let built = p.tunnel(5173, "localhost", 3000);
+        match executable() {
+            Ok(path) => {
+                let cmd = built.unwrap();
+                assert_eq!(cmd.get_program(), path);
+                let effective: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                assert_eq!(effective, args);
+            }
+            Err(why) => assert_eq!(built.unwrap_err(), why),
+        }
         assert_eq!(args[..3], ["-N", "-L", "127.0.0.1:5173:localhost:3000"]);
         assert!(args.contains(&"ExitOnForwardFailure=yes") && args.contains(&"BatchMode=yes"));
         assert!(!args.iter().any(|a| a.contains("ClearAllForwardings")));

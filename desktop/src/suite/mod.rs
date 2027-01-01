@@ -848,10 +848,7 @@ impl App {
                 self.tab().size.opens();
                 Task::none()
             }
-            DialogKind::Tags => {
-                self.ensure_tags_loaded();
-                Task::none()
-            }
+            DialogKind::Tags => self.load_tags(),
             DialogKind::Tunnels => {
                 if let Ok(mut list) = self.extra.suite.tunnels.lock() {
                     list.retain_mut(|t| t.alive());
@@ -996,7 +993,7 @@ impl App {
                 // Without Git there is nothing to say before every message.
                 huddlemux_core::git::top(&dir).map_err(|_| String::new())?;
                 Checkpoint::capture(&dir, &label)?;
-                Ok(Checkpoint::list(&dir))
+                Checkpoint::list(&dir)
             },
             move |res| Act::CpSilentLoaded(origin.clone(), res).into(),
         ))

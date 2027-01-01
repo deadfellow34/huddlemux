@@ -4,6 +4,7 @@ use super::{Pipe, questions};
 use crate::{
     json::{Value, quote},
     refusal::{self, Why, card},
+    rules::Ruling,
     stream::{Answer, Ask, Event, Question, Sink, visible},
 };
 use std::collections::HashSet;
@@ -310,7 +311,7 @@ pub(super) fn control(
     let mut body = refused(method).to_owned();
     let mut why = None;
     let command = method == COMMAND && active.is_some();
-    let ruled = command.then(|| pipe.refusal(params)).flatten();
+    let ruled = command.then(|| pipe.ruling(params));
     match (read(method, params, patch), active) {
         (Err(reason), _) => why = Some(reason),
         (Ok(ask), Some(out)) if !ask.permission() && !out.questions() => {
@@ -321,14 +322,24 @@ pub(super) fn control(
                 refusal::CODEX_QUESTION
             })
         }
-        (Ok(_), Some(_)) if ruled.is_some() => why = ruled,
+        (Ok(_), Some(_)) if ruled == Some(Ruling::Blocked) => why = Some(refusal::RULE),
         (Ok(ask), Some(out)) if ask.exceeds(out.room()) => why = Some(refusal::LONG),
         (Ok(ask), Some(out)) => {
-            let answer = pipe.ask(out, &ask, &|line| over(event, line));
-            let lost;
-            (body, lost) = result(method, params, &ask, &answer);
-            if let Some(lost) = lost {
-                out.event(Event::Notice(lost.into()))
+            let unsure = ruled == Some(Ruling::Unsure);
+            let mut ask = Ask { unsure, ..ask };
+            let over = |line: &Value<'_>| over(event, line);
+            let answer = match command {
+                true => pipe.judged(out, &mut ask, params, &over),
+                false => Some(pipe.ask(out, &ask, &over)),
+            };
+            if let Some(answer) = answer {
+                let lost;
+                (body, lost) = result(method, params, &ask, &answer);
+                if let Some(lost) = lost {
+                    out.event(Event::Notice(lost.into()))
+                }
+            } else {
+                why = Some(refusal::RULE)
             }
         }
         // A request of another turn or chat is turned down without a word.

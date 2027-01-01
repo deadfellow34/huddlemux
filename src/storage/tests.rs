@@ -70,7 +70,16 @@ impl Home {
             .join(format!("{id}.jsonl"))
     }
     pub fn policy(&self, change: impl FnOnce(&mut Policy)) {
-        Policy::change(&self.places, change).unwrap();
+        Policy::change(&self.places, |p| {
+            change(p);
+            // Give tiny test chats a matching quota without relaxing the
+            // persisted limit checks or allocating a GiB per fixture.
+            if (1..GB).contains(&p.limit) {
+                fs::write(self.places.claude.join("quota-padding"), []).unwrap();
+                p.limit += GB;
+            }
+        })
+        .unwrap();
     }
     pub fn sweep(&self, keep: &[&str]) -> Result<Done, String> {
         let keep = keep.iter().map(|id| (*id).to_owned()).collect();

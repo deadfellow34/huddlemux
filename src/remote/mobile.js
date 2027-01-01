@@ -8,12 +8,19 @@ const draft = $("draft")
 const who = crypto.randomUUID()
 /** What an assistant asks for in the open chat, if this share lets a page answer. */
 let permit = null
-let approves = false
+let approves = null
 const card = new PermitCard($("ask"), decide)
 const fitDraft = grows(draft)
 /** What was written in a chat and not sent. It lives as long as the page. */
 const drafts = new Map()
+// Brand-new rooms have no indexed transcript yet. Retain their metadata
+// separately from search results so their files and drafts can be reopened.
+const localChats = new Map()
+/** A chat can be reopened while the acknowledgement is still on its way. */
+const pendingSends = new Map()
+const sendWarnings = new Map()
 let code = ""
+let noticeScope = ""
 /** The share lets its devices write. */
 let writable = false
 let chats = []
@@ -25,6 +32,7 @@ let stopping = false
 let away = false
 /** Counts the screens. What comes back for an older one is dropped. */
 let visit = 0
+let pairing = 0
 let cancelDictation = () => {}
 let listed = 0
 
@@ -44,14 +52,22 @@ class Failed extends Error {
 }
 /** Every question carries the code in its head, never in an address. */
 async function ask(path, args, read) {
+  const session = pairing
   const post = {
     method: "POST",
     credentials: "omit",
     headers: { "Content-Type": "application/json", "X-Huddlemux-Code": code },
     body: JSON.stringify({ page: true, ...args }),
   }
-  const { status, data: result } = await request(path, post, 25000, read).catch(() => ({ status: 0 }))
-  if (status === 403) throw new Failed(ENDED, "ended")
+  const { status, data: result } = await request(path, post, args.images ? 50000 : 25000, read).catch(() => ({ status: 0 }))
+  if (status === 413) throw new Failed("Görseller çok büyük. Daha az görsel ekle.")
+  if (status === 403) {
+    // A refusal ends access to the whole share, even if the user left
+    // the chat while a poll was in flight. A new pairing is independent.
+    if (session === pairing && noticeScope) logout(ENDED)
+    throw new Failed(ENDED, "ended")
+  }
+  if (status === 429 && args.images) throw new Failed("Başka görseller yükleniyor. Birazdan yeniden dene.")
   if (status === 429) throw new Failed(SLOW, path === "/picture" ? "slow" : "")
   if (!result) throw new Failed(FAR, "far")
   if (result.error) throw new Failed(result.error)
@@ -68,20 +84,28 @@ async function rpc(op, args = {}) {
 
 /** Forgets the code and everything that was shown, and says why. */
 function logout(words = "") {
+  pairing++
   leave()
   const lost = [...drafts.values()].some((text) => text.trim())
+  const lostFiles = attachments.any()
+  attachments.reset()
   // A list that is still on its way must not come back.
   listed++
   code = ""
+  noticeScope = ""
+  stood = null
   chats = []
+  localChats.clear()
   drafts.clear()
+  pendingSends.clear()
+  sendWarnings.clear()
   picks.clear()
   talk.open()
   for (const id of ["code", "query", "draft"]) $(id).value = ""
   for (const id of ["rows", "more", "title", "info", "activity", "nothing"]) $(id).replaceChildren()
   peek(false)
   show("gate")
-  problem([words, lost ? "Göndermediğin metin bu cihazdan silindi." : ""].filter(Boolean).join(" "))
+  problem([words, lost ? "Göndermediğin metin bu cihazdan silindi." : "", lostFiles ? "Bekleyen ekler temizlendi." : ""].filter(Boolean).join(" "))
   if (fine()) $("code").focus()
   else $("lead").focus()
 }
@@ -100,9 +124,11 @@ async function login() {
   try {
     await take()
     if (own !== visit) return
+    allow($("refresh"), "Listeyi yenile")
     $("code").value = ""
     peek(false)
     list()
+    openNote(linkedChat())
   } catch (e) {
     code = ""
     problem(e.message)
@@ -119,7 +145,9 @@ function leave() {
   cancelDictation()
   hurry()
   if (room) drafts.set(room.key, draft.value)
+  attachments.show(null)
   room = null
+  approves = null
   busy = ""
   permit = null
   card.hide()
@@ -131,11 +159,28 @@ function leave() {
 /** Reads the list from the computer and draws it. */
 async function take() {
   const own = ++listed
-  const result = await rpc("list", { query: $("query").value.trim() })
+  const query = $("query").value.trim()
+  let result
+  try {
+    result = await rpc("list", { query })
+  } catch (error) {
+    if (own !== listed) return
+    throw error
+  }
   if (own !== listed) return
+  if (noticeScope && noticeScope !== result.share) throw new Failed(ENDED, "ended")
   writable = result.writable
+  noticeScope = result.share ?? ""
   $("create").hidden = !writable
-  chats = result.sessions
+  const indexed = new Set(result.sessions.map(chat => chat.key))
+  const waiting = []
+  for (const [key, chat] of localChats) {
+    const kept = chat.submitted || room?.key === key || drafts.get(key)?.trim() || attachments.has(key) ||
+      pendingSends.has(key) || sendWarnings.has(key)
+    if (indexed.has(key) || !kept) localChats.delete(key)
+    else if (!query || room?.key === key) waiting.unshift(chat)
+  }
+  chats = [...waiting, ...result.sessions]
   drawChats()
   if (!chats.length) $("rows").append(make("li", "", nothing()))
   $("none").hidden = !chats.length
@@ -151,16 +196,19 @@ function nothing() {
 /** Says that the list is an old one. Goes when it could be read after all. */
 let stale
 async function rows() {
+  const session = pairing
   allow($("refresh"), "Listeyi yenile", "Yenileniyor")
   try {
     await take()
+    if (session !== pairing) return
     if (stale?.isConnected) problem()
   } catch (e) {
+    if (session !== pairing) return
     // The network may only be gone for a moment. The code stays.
     if (e.why === "ended") logout(e.message)
     else if (code) stale = problem(e.message)
   } finally {
-    allow($("refresh"), "Listeyi yenile")
+    if (session === pairing) allow($("refresh"), "Listeyi yenile")
   }
 }
 const rowOf = (key) => $("rows").querySelector(`button[data-chat="${key}"]`)
@@ -183,6 +231,7 @@ async function enter(chat) {
   if (chat.key === room?.key) return
   leave()
   room = { ...chat, revision: 0, older: "" }
+  $("older").hidden = true
   draft.value = drafts.get(chat.key) ?? ""
   current()
   talk.open(chat.connection)
@@ -205,13 +254,26 @@ async function enter(chat) {
 /** Reads the newest messages. Goes on with an answer that is being written. */
 async function read(words = "") {
   const own = visit
+  // Every full reload supersedes both earlier reads and pages for the
+  // previous cursor, even while the same chat remains open.
+  const generation = (room.generation ?? 0) + 1
+  room.generation = generation
+  const current = () => own === visit && room?.generation === generation
+  allow($("older"), "Önceki mesajları yükle")
   state("read")
   try {
     const result = await rpc("read", { key: room.key })
-    if (own !== visit) return
+    if (!current()) return
+    // This read may have started before a slow upload reached the server.
+    if (room.afterSend) {
+      const late = room.afterSend
+      delete room.afterSend
+      if (result.revision === late.revision) return read(words)
+    }
     offline(false)
     room = { ...room, revision: result.revision, older: result.older }
     approves = !!result.approves
+    if (looking) looks()
     const messages = until(result.entries ? tale(result.entries) : result.messages, result.turn)
     talk.keep(() => {
       $("older").hidden = !room.older
@@ -219,11 +281,16 @@ async function read(words = "") {
       $("nothing").replaceChildren(...(messages.length || result.active ? [] : [bare()]))
     })
     if (facts) talk.spend(facts.book.turns ?? [])
+    if (!result.active && !result.later) clearAgents()
     state("")
+    const warning = sendWarnings.get(room.key)
+    if (warning && warning !== words) words = [words, warning].filter(Boolean).join(" ")
     if (words) problem(words)
+    sendWarnings.delete(room.key)
     if (result.active) watch(result.turn?.text === null ? "load" : "send")
+    else if (result.later) heed()
   } catch (e) {
-    if (own !== visit) return
+    if (!current()) return
     if (e.why || talk.list().length) return failed(e, () => read(words))
     // A chat that cannot be shown at all leads back to the others.
     list()
@@ -239,9 +306,13 @@ function until(list, turn) {
   const { at, text } = turn
   const place = list.findLastIndex((m) => m.user)
   const last = list[place]
-  // The same words can have been sent before, so they count only where the log has no time.
-  const same = last && (last.at ? last.at >= at - 2 : last.text.trim() === text.trim())
-  return [...(same ? list.slice(0, place) : list), { user: true, text, at, sent: true }]
+  // A reply already present before the turn began belongs to an earlier
+  // question, even if both prompts (or photo captions) are identical.
+  const matches = last?.text?.trim() === text.trim()
+  const answered = list.slice(place + 1).some(m => m.at && m.at < at)
+  const same = matches && !answered && (!last.at || last.at >= at - 2)
+  const saved = same ? last : {}
+  return [...(same ? list.slice(0, place) : list), { ...saved, user: true, text, at, sent: true, pictures: turn.pictures }]
 }
 /** Why there are no messages, and how to get some. */
 function bare() {
@@ -256,13 +327,15 @@ function bare() {
   return empty("chat", title, "İstersen yükle, istersen aşağıya yazıp kaldığın yerden sürdür.", button)
 }
 async function older() {
-  if (!allowed($("older"))) return
+  if (!room?.older || busy === "read" || busy === "load" || !allowed($("older"))) return
   const own = visit
+  const { generation, older: before } = room
+  const current = () => own === visit && room?.generation === generation
   const name = "Önceki mesajları yükle"
   allow($("older"), name, "Yükleniyor")
   try {
-    const result = await rpc("read", { key: room.key, before: room.older })
-    if (own !== visit) return
+    const result = await rpc("read", { key: room.key, before })
+    if (!current() || room.older !== before) return
     room = { ...room, older: result.older }
     talk.keep(() => {
       talk.before(result.entries ? tale(result.entries) : result.messages)
@@ -271,11 +344,11 @@ async function older() {
     })
     if (!room.older) $("feed").focus({ preventScroll: true })
   } catch (e) {
-    if (own !== visit) return
+    if (!current() || room.older !== before) return
     if (e.why === "ended") logout(e.message)
     else problem(e.message)
   } finally {
-    allow($("older"), name)
+    if (current()) allow($("older"), name)
   }
 }
 
@@ -321,36 +394,87 @@ function sent(key, text) {
 async function begin(op, more = {}) {
   if (!room || busy || away) return
   const own = visit
-  const text = draft.value
+  const { key, revision } = room
+  const original = draft.value
+  if (op === "send" && (!writable || pendingSends.has(key) || attachments.waiting(key))) return
+  const upload = op === "send" && attachments.pack(room.key, original)
+  const text = upload ? upload.text : original
   if (op === "send" && !text.trim()) return
-  if (op === "send" && new TextEncoder().encode(text).length > MOST)
+  if (op === "send" && (new TextEncoder().encode(text).length > MOST ||
+      new TextEncoder().encode(JSON.stringify(text)).length > MOST + 7000))
     return problem("Mesaj çok uzun, en çok 96 KiB gönderilebilir. Kısaltıp yeniden dene.")
   problem()
+  // Until the acknowledgement the revision belongs to the previous turn.
+  const starting = { pairing, stop: false }
+  room.starting = starting
   state(op)
   if (op === "load") $("nothing").replaceChildren(make("p", "empty quiet", "Geçmiş yükleniyor…"))
   // A phone shows more of the answer without its keyboard.
   if (!fine()) draft.blur()
+  let lateWords = ""
   try {
-    const { key, revision } = room
     const along = picks.get(key)
-    const result = await rpc(op, op === "send" ? { key, revision, text, ...along } : { key, revision, ...more })
-    if (op === "send") sent(key, text)
-    if (own !== visit) return
+    if (upload) pendingSends.set(key, upload)
+    const result = await rpc(op, upload ? { key, revision, text, ...along, ...upload.extra } : { key, revision, ...more })
+    if (starting.pairing !== pairing) return
+    if (upload) {
+      if (pendingSends.get(key) !== upload) return
+      const local = localChats.get(key)
+      if (local) local.submitted = true
+      upload.sent()
+      sent(key, original)
+      if (own !== visit && along && picks.get(key) === along) picks.delete(key)
+    }
+    if (own !== visit) {
+      if (starting.stop && result.revision === revision + 1) stopTurn(own, key, result.revision)
+      return
+    }
     if (op === "send") carried(key, along)
-    room = { ...room, revision: result.revision }
+    room = { ...room, revision: result.revision, starting: false }
   } catch (e) {
-    if (own !== visit) return
+    if (own !== visit) {
+      if (upload) lateWords = e.why === "far" ? UNSENT : e.message
+      if (starting.stop && starting.pairing === pairing) {
+        lateWords = [lateWords, "Durdurma isteği doğrulanamadı. İş sürüyorsa yeniden durdur."].filter(Boolean).join(" ")
+        if (!upload) sendWarnings.set(key, lateWords)
+      }
+      return
+    }
+    const cancelled = stopping
+    room.starting = stopping = false
     if (e.why === "ended") return logout(e.message)
     // Without an answer it may have arrived all the same. The newest messages tell.
     const unsure = op === "send" ? UNSENT : ""
-    return read(e.why ? unsure : e.message)
+    const warning = cancelled ? "Durdurma isteği doğrulanamadı. İş sürüyorsa yeniden durdur." : ""
+    const words = [e.why ? unsure : e.message, warning].filter(Boolean).join(" ")
+    if (upload && e.why === "far") sendWarnings.set(key, words)
+    return read(words)
+  } finally {
+    if (upload && pendingSends.get(key) === upload) {
+      pendingSends.delete(key)
+      // A reopened chat can be left again before either read finishes.
+      if (lateWords) sendWarnings.set(key, lateWords)
+      if (own !== visit && room?.key === key) {
+        if (busy === "read") room.afterSend = { revision }
+        else if (!busy && room.revision === revision) read(lateWords)
+        else {
+          controls()
+          if (lateWords) {
+            problem(lateWords)
+            sendWarnings.delete(key)
+          }
+        }
+      }
+    }
   }
   if (op === "send") {
     $("nothing").replaceChildren()
     const now = Math.floor(Date.now() / 1000)
-    talk.set([...talk.list(), { user: true, text, at: now, sent: true }, { user: false, text: "", parts: [], live: true }], true)
+    const pictures = upload.extra.images?.length ?? 0
+    talk.set([...talk.list(), { user: true, text, at: now, sent: true, pictures }, { user: false, text: "", parts: [], live: true }], true)
     talk.toEnd()
   }
+  if (stopping) stopTurn(own, room.key, room.revision)
   watch(op)
 }
 /** Asks for what is new until the answer is there. */
@@ -414,7 +538,7 @@ function grow(message) {
   if (talk.list().at(-1)?.live) return talk.stream(message)
   talk.set([...talk.list(), { ...message, live: true }], true)
 }
-function finish(op, message, { messages, notice, now }) {
+function finish(op, message, { messages, notice, now, later }) {
   const words = notice.trim()
   waits()
   const before = talk.list().filter((m) => !m.live)
@@ -440,10 +564,42 @@ function finish(op, message, { messages, notice, now }) {
     if (facts?.options) room = { ...room, acp: true }
     if (!room.title) entitle()
   }
-  const told = { load: "Geçmiş yüklendi", configure: "Ayar değişti", send: "Yanıt hazır" }
+  const told = { load: "Geçmiş yüklendi", configure: "Ayar değişti", send: later ? "" : "Yanıt hazır" }
   tell(words || told[op])
   state("")
   learnSoon()
+  if (later) heed()
+}
+let heeds = 0
+function clearAgents() {
+  if (!live?.agents) return
+  live = { ...live, agents: undefined }
+  redraw()
+}
+/** The assistant speaks once more when its sub-agents are done. Only its log has that. */
+async function heed() {
+  const own = visit
+  const turn = ++heeds
+  const { key, revision } = room
+  const here = () => own === visit && turn === heeds && !busy && room.revision === revision
+  let id = `${revision}.later`
+  while (id === `${revision}.later`) {
+    await rest(3000)
+    if (!here()) return
+    try {
+      const { stands } = await rpc("stands")
+      id = stands.find(([chat]) => chat === key)?.[1]
+    } catch (e) {
+      if (here() && e.why === "ended") return logout(e.message)
+    }
+    if (!here()) return
+  }
+  clearAgents()
+  // An ACP assistant keeps its history to itself.
+  if (!room.acp) await read()
+  if (!here()) return
+  learnSoon()
+  if (id === `${revision}.end`) tell("Yanıt hazır")
 }
 /** A chat that began here gets its title from its first question. */
 async function entitle() {
@@ -459,14 +615,26 @@ async function cancel() {
   const own = visit
   stopping = true
   controls()
+  if (room.starting) room.starting.stop = true
+  else await stopTurn(own, room.key, room.revision)
+}
+async function stopTurn(own, key, revision) {
+  const session = pairing
   try {
-    await rpc("cancel", { key: room.key, revision: room.revision })
+    await rpc("cancel", { key, revision })
   } catch (e) {
-    if (own !== visit) return
+    if (session !== pairing) return
+    const words = e.why ? "Durdurma isteği ulaşmadı. Bağlantı gelince yeniden dene." : e.message
+    if (own !== visit) {
+      if (room?.key !== key) sendWarnings.set(key, words)
+      else if (!room.starting && room.revision <= revision) problem(words)
+      return
+    }
+    if (!stopping || room.revision !== revision || room.starting) return
     if (e.why === "ended") return logout(e.message)
     stopping = false
     controls()
-    problem(e.why ? "Durdurma isteği ulaşmadı. Bağlantı gelince yeniden dene." : e.message)
+    problem(words)
   }
 }
 
@@ -494,12 +662,18 @@ function unable() {
   if (away) return "Bağlantı gelince gönderebilirsin"
   if (busy === "read") return "Sohbet yükleniyor"
   if (busy) return "Yanıt bitince gönderebilirsin"
-  return draft.value.trim() ? "" : "Önce bir mesaj yaz"
+  if (pendingSends.has(room.key)) return "Gönderim onayı bekleniyor"
+  return attachments.waiting(room.key) || (draft.value.trim() || attachments.has(room.key) ? "" : "Önce bir mesaj yaz")
+}
+function permissionNotice() {
+  if (approves === null) return "İzin ayarı yükleniyor."
+  return approves ? "İzin istekleri burada sorulur." : "Yeni izin istekleri reddedilir."
 }
 function controls() {
   const works = ["send", "load", "configure"].includes(busy)
   const active = document.activeElement
   $("composer").hidden = !writable
+  attachments.show(writable ? room.key : null)
   $("stage").hidden = !works
   $("stage").firstElementChild.replaceWith(sign(assistant(room.connection).mark, "who"))
   $("activity").textContent = stageWords(busy, talk.list().find((m) => m.live), live)
@@ -513,7 +687,7 @@ function controls() {
   $("room").classList.toggle("watches", !writable)
   wants()
   if (writable) {
-    $("note").textContent = `${approves ? "İzin istekleri burada sorulur." : "Yeni izin istekleri reddedilir."} Ücret doğabilir.`
+    $("note").textContent = `${permissionNotice()} Ücret doğabilir.`
     return
   }
   const how = make("span", "", "Bu paylaşım yalnızca izlemek için. Yazmak istersen bilgisayarında ")
@@ -521,6 +695,9 @@ function controls() {
   $("note").replaceChildren(sign("eye"), how)
 }
 
+const attachments = attachmentTray($("composer"), () => writable ? room?.key : null, () => {
+  if (room) allow($("submit"), "Gönder", unable())
+})
 drawSigns()
 fitsKeyboard()
 peek(false)
@@ -558,13 +735,15 @@ document.addEventListener("visibilitychange", () => (document.hidden ? look() : 
 let stood = null
 async function look() {
   if (!herald.on || !document.hidden || !code) return (stood = null)
+  const scope = noticeScope
   try {
     const { stands } = await rpc("stands")
+    if (!scope || scope !== noticeScope) return
     const before = stood
     stood = new Map(stands.map(([key, id]) => [key, id]))
     const news = stands.filter(([key, id, kind]) => before && kind && before.get(key) !== id)
     for (const [key, , kind] of news)
-      herald.tell({ chat: String(key), title: chats.find((chat) => chat.key === key)?.title, kind })
+      herald.tell({ chat: scope + "." + key, title: chats.find((chat) => chat.key === key)?.title, kind })
   } catch {
     // The next look tells it.
   }
@@ -580,10 +759,29 @@ $("notes").onchange = async () => {
   else herald.stop()
   notes(yes && !herald.on ? herald.lacks() || "Bildirimlere izin verilmedi." : "")
 }
-onNote((id) => {
-  const chat = code && chats.find(({ key }) => String(key) === id)
-  if (chat) enter(chat)
-})
+let noteRequest = 0
+async function openNote(id) {
+  const scope = noticeScope
+  if (!code || !scope || !id.startsWith(scope + ".")) return
+  const own = visit, request = ++noteRequest
+  const matches = ({ key }) => scope + "." + key === id
+  const chat = chats.find(matches)
+  if (chat) return enter(chat)
+  // Read beyond the current filter without throwing the search away.
+  const current = () => scope === noticeScope && own === visit && request === noteRequest
+  try {
+    const result = await rpc("list", { query: "" })
+    if (!current() || result.share !== scope) return
+    const found = result.sessions.find(matches)
+    if (found) return enter(found)
+    problem("Bu sohbet artık listede yok.")
+  } catch (e) {
+    if (!current()) return
+    if (e.why === "ended") return logout(e.message)
+    problem(e.message)
+  }
+}
+onNote(openNote)
 herald.wake().then(() => notes())
 addEventListener("popstate", () => room && list())
 // The code must not outlive the page, not even in the memory for "back".

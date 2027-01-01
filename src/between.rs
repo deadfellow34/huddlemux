@@ -66,6 +66,13 @@ pub(crate) struct Between {
     worked: bool,
     /// When something worked last that comes to an end.
     unfinished: Option<Instant>,
+    /// The same, until the assistant has spoken of it.
+    awaited: Option<Instant>,
+    /// How it was at the last look: sub-agents went on, the assistant spoke, and all that had
+    /// ended was there before its first word.
+    helped: bool,
+    talked: bool,
+    whole: bool,
     /// Since when the assistant waits for somebody who listens.
     spoke: Option<Instant>,
 }
@@ -77,6 +84,10 @@ impl Between {
             quiet: Instant::now(),
             worked: false,
             unfinished: None,
+            awaited: None,
+            helped: false,
+            talked: false,
+            whole: false,
             spoke: None,
         }
     }
@@ -96,9 +107,16 @@ impl Between {
         if engine.works(crew) {
             (self.quiet, self.worked) = (Instant::now(), true)
         }
-        if engine.unfinished(crew) {
-            self.unfinished = Some(Instant::now())
+        let (helped, talks) = (engine.helped(crew), engine.talks());
+        if helped || talks {
+            self.unfinished = Some(Instant::now());
+            self.awaited = self.unfinished
+        } else if self.talked && self.whole {
+            self.awaited = None
         }
+        let ended = self.helped && !helped;
+        self.whole = talks && (!self.talked || self.whole && !ended);
+        (self.helped, self.talked) = (helped, talks);
         self.beside = if engine.speaks() {
             Beside::Speaks
         } else if self.worked && self.quiet.elapsed() < self.limits.wakes {
@@ -111,13 +129,18 @@ impl Between {
     /// Ends all that works. The assistant ends with it, so nobody is left who could speak of it.
     pub fn stop(&mut self, engine: &mut Engine, hud: &mut Hud) {
         engine.stop(&mut hud.progress.agents);
-        (self.worked, self.unfinished) = (false, None)
+        (self.worked, self.unfinished, self.awaited) = (false, None, None)
     }
     /// Something works that comes to an end by itself, or the assistant may be about to speak
     /// of it. A server never ends.
     pub fn unfinished(&self) -> bool {
         let lately = |at: Instant| at.elapsed() < self.limits.wakes;
         self.unfinished.is_some_and(lately)
+    }
+    /// The assistant will still say something by itself, as far as anybody can know.
+    pub fn later(&self) -> bool {
+        let lately = |at: Instant| at.elapsed() < self.limits.wakes;
+        self.beside != Beside::Nothing && self.awaited.is_some_and(lately)
     }
     /// Nothing works, and nobody has written for a while.
     pub fn over(&self) -> bool {

@@ -35,7 +35,7 @@ pub(crate) mod vault;
 pub use ask::{Ask, answer, plan};
 pub(crate) use carry::carry;
 pub(crate) use policy::file as choices;
-pub use policy::{Change, GB, Policy, apply};
+pub use policy::{Change, GB, Policy, apply, apply_checked};
 pub use run::{Seen, begin, due, look, state, step};
 pub use state::{Busy, Plan, State, amount};
 pub use sweep::{Done, sweep};
@@ -276,16 +276,23 @@ fn told(e: &io::Error) -> String {
 /// Notes that a chat was opened for reading. That counts as used, and a page of a chat is
 /// read again and again, so one note in an hour is enough.
 fn note(own: &Path, id: &str) {
-    static NOTED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-    let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
-    let noted = noted.get_or_insert_default();
-    let hour = |at: &Instant| at.elapsed() < Duration::from_secs(3600);
-    if noted.get(id).is_some_and(hour) || !place::chat_id(id) {
+    static NOTED: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+    if !place::chat_id(id) {
         return;
     }
     let dir = own.join(SEEN);
+    let path = dir.join(id);
+    let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let noted = noted.get_or_insert_default();
+    let hour = |at: &Instant| at.elapsed() < Duration::from_secs(3600);
+    if noted.get(&path).is_some_and(hour) {
+        return;
+    }
+    if !noted.is_empty() && noted.len().is_multiple_of(1024) {
+        noted.retain(|_, at| hour(at));
+    }
     // Without the note the chat still counts by its last message.
-    if system::private(&dir).is_ok() && fs::write(dir.join(id), "").is_ok() {
-        noted.insert(id.to_owned(), Instant::now());
+    if system::private(&dir).is_ok() && fs::write(&path, "").is_ok() {
+        noted.insert(path, Instant::now());
     }
 }

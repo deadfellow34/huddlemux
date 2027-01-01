@@ -485,7 +485,7 @@ pub fn face() -> iced::Font {
 /// The face that Huddlemux draws with when none is chosen.
 pub fn system_face() -> iced::Font {
     if cfg!(target_os = "windows") {
-        iced::Font::with_name("Segoe UI")
+        crate::fonts::windows_face()
     } else if cfg!(target_os = "macos") {
         iced::Font::with_name("Helvetica Neue")
     } else {

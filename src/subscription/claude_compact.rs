@@ -1,12 +1,29 @@
 //! A Claude chat that makes a summary of itself: after /compact, or on its own when the
 //! context is nearly full. Claude Code works on that for a minute or two without a word, and
 //! its answer to the command is empty.
-use super::codex_compact::{DONE, PHASE};
+use super::{
+    WORDS,
+    codex_compact::{DONE, PHASE},
+    shown,
+};
 use crate::{
     json::Value,
     stream::{Event, Sink},
     time,
 };
+
+const UNSUMMED: &str = "Claude konuşmayı özetleyemedi, sohbet olduğu gibi duruyor";
+/// Whether a notice says that there is no summary.
+pub(super) fn told(notice: &str) -> bool {
+    notice.starts_with(UNSUMMED)
+}
+/// The same with the reason, if Claude Code gave one.
+fn unsummed(why: &str) -> String {
+    match &*shown(why, WORDS) {
+        "" => UNSUMMED.into(),
+        why => format!("{UNSUMMED}: {why}"),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Summary {
@@ -21,7 +38,10 @@ impl Summary {
                 out.state().progress.phase = PHASE.into()
             }
             "status" if line["compact_result"].exists() => {
-                out.state().progress.phase = "Yanıt bekleniyor".into()
+                out.state().progress.phase = "Yanıt bekleniyor".into();
+                if line["compact_result"].text() == "failed" {
+                    out.event(Event::Notice(unsummed(line["compact_error"].text())))
+                }
             }
             "compact_boundary" => self.made(&line["compact_metadata"], out),
             _ => return,
@@ -55,6 +75,31 @@ mod tests {
     use super::{super::window::Window, *};
     use crate::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_summary_that_failed_is_told() {
+        use crate::subscription::window::{DONE, claude};
+        let failed = |why: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"status","status":null,"compact_result":"failed"{why},"session_id":"d"}}"#
+            )
+        };
+        let plain = "Claude konuşmayı özetleyemedi, sohbet olduğu gibi duruyor";
+        for (why, says) in [
+            ("", plain.to_owned()),
+            (
+                r#","compact_error":"Not enough messages to compact.""#,
+                format!("{plain}: Not enough messages to compact."),
+            ),
+        ] {
+            let (result, window) = claude(&[&failed(why), DONE]);
+            assert!(result.is_ok());
+            assert_eq!(window.told, [&*says]);
+            assert!(told(&says));
+        }
+        let fine = r#"{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"d"}"#;
+        assert_eq!(claude(&[fine, DONE]).1.told, [""; 0]);
+    }
     #[test]
     fn a_summary_shows_that_it_is_made_and_what_is_left() {
         let mut window = Window::new();

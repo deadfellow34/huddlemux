@@ -4,7 +4,7 @@ use crate::{platform::keeps, shared};
 pub use huddlemux_core::timetable::{ALL_DAYS, minutes};
 use huddlemux_core::{
     connection::{Connection, Profile},
-    json::{self, quote},
+    json::{Value, quote},
     system, timetable,
 };
 use std::path::Path;
@@ -79,9 +79,13 @@ impl Timed {
         )
     }
 }
+#[cfg(test)]
 fn encode(all: &[Timed]) -> String {
+    encode_book(all, 0)
+}
+fn encode_book(all: &[Timed], issued: u64) -> String {
     let all: Vec<_> = all.iter().map(Timed::write).collect();
-    format!(r#"{{"timed":[{}]}}"#, all.join(","))
+    format!(r#"{{"timed":[{}],"issued":{issued}}}"#, all.join(","))
 }
 /// The assistants that the form offers.
 pub(super) const WHOM: [Connection; 3] = [
@@ -93,25 +97,43 @@ pub(super) const WHOM: [Connection; 3] = [
 pub(super) fn sends(c: Connection) -> bool {
     WHOM.contains(&c)
 }
+#[cfg(test)]
 fn parse(data: &[u8]) -> Vec<Timed> {
-    let Some(v) = json::parse(data) else {
-        return Vec::new();
-    };
+    huddlemux_core::json::parse(data).map_or_else(Vec::new, |v| orders(&v))
+}
+fn orders(v: &Value<'_>) -> Vec<Timed> {
     let all = v["timed"].items().iter().filter_map(|v| {
         let name = v["assistant"].text();
         let mut known = Connection::ALL.iter().copied();
+        // An invalid remote address must never fall through to local dispatch.
+        let Value::Object(fields) = v else {
+            return None;
+        };
+        let addresses = fields
+            .iter()
+            .filter(|(k, _)| k == "far" || k == "computer")
+            .count();
+        let far = match (addresses, &v["far"], &v["computer"]) {
+            (0, _, _) => None,
+            (2, Value::String(space), Value::String(name))
+                if !space.trim().is_empty() && !name.trim().is_empty() =>
+            {
+                Some((space.to_string(), name.to_string()))
+            }
+            _ => return None,
+        };
         Some(Timed {
             id: v["id"].number()?,
             dir: v["dir"].text().into(),
-            far: Some((v["far"].text().into(), v["computer"].text().into()))
-                .filter(|(space, _): &(String, String)| !space.is_empty()),
+            far,
             connection: known.find(|c| c.command() == name && sends(*c))?,
             text: v["text"].text().into(),
             at: v["at"].number().filter(|n| *n < 24 * 60)?,
             days: v["days"].number::<u8>()? & ALL_DAYS,
             once: v["once"].yes(),
             on: v["on"].yes(),
-            last: v["last"].number().unwrap_or(0),
+            // A malformed day is not an order that has never been sent.
+            last: v["last"].number()?,
         })
     });
     all.filter(|t| {
@@ -139,7 +161,9 @@ impl Reach {
 pub enum Edit {
     /// Nothing, it is only read.
     Look,
-    Put(Timed),
+    Add(Timed),
+    Put(Box<Timed>, Timed),
+    On(u64, bool, i64),
     Drop(u64),
     /// Takes what is due at this time, so that no other window sends it.
     Take(i64, Reach),
@@ -148,11 +172,25 @@ pub enum Edit {
 pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
     match edit {
         Edit::Look => {}
-        Edit::Put(new) => match all.iter().position(|t| t.id == new.id) {
-            Some(i) => all[i] = new.clone(),
-            None if all.len() < KEPT => all.push(new.clone()),
-            None => {}
-        },
+        Edit::Add(new) => {
+            // Choose the id against the list reloaded under the file lock.
+            let mut new = new.clone();
+            while all.iter().any(|t| t.id == new.id) {
+                new.id = new.id.wrapping_add(1).max(1);
+            }
+            all.push(new);
+        }
+        Edit::Put(before, new) => {
+            if let Some(old) = all.iter_mut().find(|t| **t == **before) {
+                old.clone_from(new);
+            }
+        }
+        Edit::On(id, on, now) => {
+            if let Some(order) = all.iter_mut().find(|t| t.id == *id && t.on != *on) {
+                order.on = *on;
+                order.begin(*now);
+            }
+        }
         Edit::Drop(id) => all.retain(|t| t.id != *id),
         Edit::Take(now, reach) => {
             let due = all.iter_mut().filter(|t| reach.has(t));
@@ -165,16 +203,62 @@ pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
     }
     Vec::new()
 }
+/// A single unreadable row must not be lost when another job is saved or sent.
+fn read_book(file: &Path) -> Result<(Vec<Timed>, u64), String> {
+    let mut old = Vec::new();
+    let mut issued = 0;
+    system::record(file, |v| {
+        let Value::Array(rows) = &v["timed"] else {
+            return false;
+        };
+        if !v.unique_object() || rows.len() > KEPT || !rows.iter().all(Value::unique_object) {
+            return false;
+        }
+        if v["issued"].exists() {
+            let Some(n) = v["issued"].number::<u64>() else {
+                return false;
+            };
+            issued = n;
+        }
+        old = orders(v);
+        let mut ids = std::collections::HashSet::new();
+        old.len() == rows.len() && old.iter().all(|o| ids.insert(o.id))
+    })?;
+    // Migrate older files under the lock. Retain this watermark even
+    // after the last row goes, so another window cannot reuse its ID.
+    issued = old.iter().map(|o| o.id).fold(issued, u64::max);
+    Ok((old, issued))
+}
 pub(super) fn store_in(home: &Path, edit: &Edit) -> Result<(Vec<Timed>, Vec<Timed>), String> {
     system::private(home).map_err(|e| e.to_string())?;
     let _lock = shared::hold(home, "desktop-timed")?;
     let file = home.join(FILE);
-    let text = shared::text(&file).map_err(|e| format!("Zamanlanmış işler okunamadı. {e}"))?;
-    let old = text.map_or_else(Vec::new, |text| parse(&text));
+    let (old, mut issued) = read_book(&file)?;
+    if matches!(edit, Edit::Add(_)) && old.len() >= KEPT {
+        return Err(format!("En çok {KEPT} iş tutulur."));
+    }
+    if let Edit::Put(before, _) = edit
+        && !old.contains(before)
+    {
+        return Err(
+            "Zamanlanmış iş başka bir pencerede değişti veya silindi. Listeyi yenile.".into(),
+        );
+    }
     let mut all = old.clone();
-    let taken = change(&mut all, edit);
+    let taken = if let Edit::Add(order) = edit {
+        let mut order = order.clone();
+        order.id = order.id.max(
+            issued
+                .checked_add(1)
+                .ok_or("Zamanlanmış işler okunamadı.")?,
+        );
+        issued = order.id;
+        change(&mut all, &Edit::Add(order))
+    } else {
+        change(&mut all, edit)
+    };
     if all != old {
-        system::atomic(&file, encode(&all).as_bytes()).map_err(|e| e.to_string())?
+        system::atomic(&file, encode_book(&all, issued).as_bytes()).map_err(|e| e.to_string())?
     }
     Ok((all, taken))
 }
@@ -295,16 +379,138 @@ mod tests {
         }
     }
     #[test]
+    fn a_stale_local_action_cannot_touch_a_new_order_with_the_same_clock() {
+        let home = crate::shared::tests::Home::new("timed-reused");
+        let mut first = order("10:40");
+        first.id = NOW.unsigned_abs();
+        let old = store_in(&home.0, &Edit::Add(first)).unwrap().0.remove(0);
+        store_in(&home.0, &Edit::Drop(old.id)).unwrap();
+        let mut another = order("13:45");
+        another.id = old.id;
+        another.text = "independent".into();
+        let added = store_in(&home.0, &Edit::Add(another)).unwrap().0;
+        let _ = store_in(&home.0, &Edit::On(old.id, false, NOW));
+        let _ = store_in(&home.0, &Edit::Drop(old.id));
+        assert_eq!(store_in(&home.0, &Edit::Look).unwrap().0, added);
+        assert_ne!(added[0].id, old.id);
+    }
+
+    #[test]
+    fn an_invalid_run_date_cannot_resend_a_completed_job() {
+        let _clock = time::pin(|_| time::ISTANBUL);
+        let h = crate::shared::tests::Home::new("timed-last");
+        store_in(&h.0, &Edit::Look).unwrap();
+        let file = h.0.join(FILE);
+        let mut t = order("10:40");
+        t.last = timetable::moment(NOW).0;
+        let mut saved: serde_json::Value = serde_json::from_str(&encode(&[t])).unwrap();
+        saved["timed"][0]["last"] = serde_json::json!("invalid");
+        let bad = saved.to_string();
+        std::fs::write(&file, &bad).unwrap();
+        let taken = store_in(&h.0, &Edit::Take(NOW, HERE));
+        assert!(taken.is_err(), "{taken:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+    }
+
+    #[test]
+    fn duplicate_schedule_fields_do_not_erase_or_replay_a_job() {
+        let home = crate::shared::tests::Home::new("timed-duplicate-fields");
+        store_in(&home.0, &Edit::Look).unwrap();
+        let file = home.0.join(FILE);
+        for broken in [
+            r#"{"timed":[{}],"timed":[]}"#.to_owned(),
+            encode(&[order("10:40")]).replace(r#""last":0"#, r#""last":50,"last":0"#),
+        ] {
+            std::fs::write(&file, &broken).unwrap();
+            assert!(store_in(&home.0, &Edit::Add(order("10:42"))).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn duplicate_order_ids_are_never_executed_or_deleted_together() {
+        let _clock = time::pin(|_| time::ISTANBUL);
+        let home = crate::shared::tests::Home::new("timed-dupes");
+        store_in(&home.0, &Edit::Look).unwrap();
+        let file = home.0.join(FILE);
+        let broken = encode(&[order("10:40"), order("10:40")]);
+        std::fs::write(&file, &broken).unwrap();
+        assert!(store_in(&home.0, &Edit::Take(NOW, HERE)).is_err());
+        assert!(store_in(&home.0, &Edit::Drop(1)).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), broken);
+    }
+
+    #[test]
+    fn two_windows_can_add_independent_orders_in_the_same_second() {
+        let _clock = time::pin(|_| time::ISTANBUL);
+        let home = crate::shared::tests::Home::new("timed-same-second");
+        for text in ["first", "second"] {
+            let mut new = order("10:40");
+            new.id = NOW.unsigned_abs();
+            new.text = text.into();
+            store_in(&home.0, &Edit::Add(new)).unwrap();
+        }
+        let all = store_in(&home.0, &Edit::Look).unwrap().0;
+        assert_eq!(all.len(), 2);
+        assert_ne!(all[0].id, all[1].id);
+        let take = || store_in(&home.0, &Edit::Take(NOW, HERE)).unwrap().1;
+        assert_eq!(
+            take().iter().map(|o| &*o.text).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(take().is_empty());
+    }
+    #[test]
+    fn switching_off_a_job_keeps_another_windows_edit() {
+        let home = crate::shared::tests::Home::new("timed-stale");
+        let initial = order("10:40");
+        let mut newer = initial.clone();
+        newer.text = "newer".into();
+        store_in(&home.0, &Edit::Add(initial.clone())).unwrap();
+        let edit = |job| Edit::Put(Box::new(initial.clone()), job);
+        store_in(&home.0, &edit(newer)).unwrap();
+        let all = store_in(&home.0, &Edit::On(initial.id, false, NOW))
+            .unwrap()
+            .0;
+        assert!(!all[0].on && all[0].text == "newer");
+        assert!(store_in(&home.0, &edit(order("11:00"))).is_err());
+        assert_eq!(store_in(&home.0, &Edit::Look).unwrap().0, all);
+    }
+    #[test]
     fn two_windows_share_one_file() {
         let _clock = time::pin(|_| time::ISTANBUL);
         let home = crate::shared::tests::Home::new("timed");
-        let put = Edit::Put(order("10:40"));
+        let put = Edit::Add(order("10:40"));
         assert_eq!(store_in(&home.0, &put).unwrap().0, [order("10:40")]);
         let take = || store_in(&home.0, &Edit::Take(NOW, HERE)).unwrap().1.len();
         assert_eq!((take(), take()), (1, 0));
         store_in(&home.0, &Edit::Drop(1)).unwrap();
+        assert!(
+            store_in(
+                &home.0,
+                &Edit::Put(Box::new(order("10:40")), order("11:00"))
+            )
+            .is_err()
+        );
         assert!(store_in(&home.0, &Edit::Look).unwrap().0.is_empty());
-        assert!(parse(b"bozuk").is_empty());
+    }
+    #[test]
+    fn a_damaged_file_of_orders_is_left_alone() {
+        let home = crate::shared::tests::Home::new("timed-damaged");
+        store_in(&home.0, &Edit::Look).unwrap();
+        let file = home.0.join(FILE);
+        for text in [
+            "",
+            "bozuk",
+            "[]",
+            r#"{"timed":"x"}"#,
+            r#"{"timed":[{"id":1}]}"#,
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert!(store_in(&home.0, &Edit::Add(order("10:40"))).is_err());
+            assert!(store_in(&home.0, &Edit::Look).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
     }
     #[test]
     fn a_time_is_read_as_people_write_it() {
@@ -312,6 +518,34 @@ mod tests {
         assert_eq!(minutes(" 09.30 "), Some(570));
         for wrong in ["", "9", "24:00", "9:60", "-1:00", "009:00"] {
             assert_eq!(minutes(wrong), None, "{wrong}");
+        }
+    }
+    #[test]
+    fn audit_wrong_destination_cannot_be_claimed_locally() {
+        let _clock = time::pin(|_| time::ISTANBUL);
+        let home = crate::shared::tests::Home::new("timed-bad-destination");
+        store_in(&home.0, &Edit::Look).unwrap();
+        let path = home.0.join(FILE);
+        let mut t = order("10:40");
+        t.far = Some(("remote".into(), "Ofis".into()));
+        let original = encode(&[t]);
+        std::fs::write(&path, &original).unwrap();
+        assert!(
+            store_in(&home.0, &Edit::Take(NOW, HERE))
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        for bad in [
+            original.replace("\"remote\"", "123"),
+            original.replace("\"remote\"", "null"),
+            original.replace("\"remote\"", "\"\""),
+            original.replace("\"far\":\"remote\",", ""),
+            original.replace("\"remote\"", "\"remote\",\"far\":\"other\""),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(store_in(&home.0, &Edit::Take(NOW, HERE)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
     }
 }

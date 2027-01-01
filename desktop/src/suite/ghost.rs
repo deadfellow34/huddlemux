@@ -375,6 +375,7 @@ mod tests {
             );
         };
         git(&["init", "--quiet", "--template="]);
+        git(&["config", "--local", "core.autocrlf", "false"]);
         fs::write(source.join("base"), "committed\n").unwrap();
         git(&["add", "base"]);
         git(&["commit", "-qm", "one"]);
@@ -405,7 +406,7 @@ mod tests {
             fs::read_to_string(source.join("base")).unwrap(),
             "private\n"
         );
-        fs::remove_dir_all(temp).unwrap();
+        crate::testing::remove_fixture(&temp).unwrap();
     }
 
     #[cfg(unix)]

@@ -239,7 +239,15 @@ impl App {
             }
             Action::Focus(id) if self.tabs.iter().any(|t| t.id == id) => {
                 self.extra.card = None;
-                self.update(Msg::Focus(id))
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == id && !t.pending.is_empty())
+                {
+                    self.update(Msg::ReviewRequests(id))
+                } else {
+                    self.update(Msg::Focus(id))
+                }
             }
             Action::Show(command) => {
                 self.extra.card = None;

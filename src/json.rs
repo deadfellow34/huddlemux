@@ -27,6 +27,15 @@ impl<'a> Index<&str> for Value<'a> {
 }
 
 impl Value<'_> {
+    /// For files that will be edited and written back. Looking up the last
+    /// occurrence of a repeated key would silently discard its other value.
+    pub fn unique_object(&self) -> bool {
+        let Self::Object(fields) = self else {
+            return false;
+        };
+        let mut names = std::collections::HashSet::new();
+        fields.iter().all(|(key, _)| names.insert(key))
+    }
     pub fn text(&self) -> &str {
         if let Self::String(s) = self { s } else { "" }
     }

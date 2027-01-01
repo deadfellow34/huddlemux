@@ -2,6 +2,7 @@
 //! handle. The SSH session nonce is checked inside Pipe. Here we additionally
 //! bind every response to its connection generation, tab and revision.
 mod access;
+mod ahead;
 mod aide;
 mod ask;
 mod asleep;
@@ -70,7 +71,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use transport::Cancel;
 #[cfg(test)]
@@ -278,6 +279,8 @@ pub enum Ui {
     Comes(bool, u64, Option<Vec<Profile>>),
     Tested(u64, Result<(Arc<Pipe>, Value), String>),
     Selected(u64, String, Result<Value, String>),
+    /// An open tab whose session was beyond the first page on reconnect.
+    Rediscovered(u64, u64, String, chats::Want, Result<Value, String>),
     Open(u64),
     /// The menu of a chat that is not open here, at this height.
     Menu(Arc<list::Chosen>, u32),
@@ -326,7 +329,7 @@ pub enum Op {
     Listen,
     EndAgent,
     Cancel,
-    Decision,
+    Decision(u64),
     Watch,
     Follow,
     /// What a sub-agent did, for the sheet with this number.
@@ -468,6 +471,7 @@ pub struct Target {
     pub steer_serial: u64,
     /// Acknowledged while a queue change may still be in flight.
     pub(super) accepted_entry: Option<u64>,
+    pub(super) ahead: ahead::Ahead,
     pub claim: Option<huddlemux_core::queue::Entry>,
     pub(crate) bringing: Option<files::Bringing>,
     /// The files that are there for the message that goes now.
@@ -496,6 +500,7 @@ pub struct Target {
     pub(crate) queue_changes: String,
     pub seq: u64,
     pub tokens: HashMap<u64, String>,
+    pub(super) deciding: HashSet<u64>,
     /// The last notice of the host. Every poll brings it again.
     pub told: String,
     pub serial: u64,
@@ -535,6 +540,9 @@ pub struct Target {
     /// The one of the last message. An older host goes back to it.
     pub(super) sent_mode: huddlemux_core::mode::Mode,
     pub(crate) beside: own::Beside,
+    /// The answer was there when the connection broke, and what it had left running goes on
+    /// without one.
+    pub(super) left: Option<own::Left>,
     /// The same as it was before the message that the host has not taken yet.
     pub(super) resting: Option<own::Resting>,
     /// Remote file stamp (`len:mtime`) of the page currently displayed from cache.
@@ -1148,6 +1156,7 @@ impl App {
                 let active = self.tabs[self.active].id;
                 let mut focus_id = None;
                 let mut reload = Vec::new();
+                let mut missing = Vec::new();
                 let can_resume = self.ssh.granted.contains(&space)
                     && self.ssh.links[&space].knows(lasting::RUNS);
                 for tab in &mut self.tabs {
@@ -1161,6 +1170,8 @@ impl App {
                         tab.loading = true;
                     } else if known {
                         reload.push(tab.id)
+                    } else if tab.chat.id.is_some() {
+                        missing.push(tab.id)
                     }
                     if tab.id == active || known && focus_id.is_none() {
                         focus_id = Some(tab.id)
@@ -1173,6 +1184,8 @@ impl App {
                 }
                 if quiet {
                     focus_id = Some(active)
+                } else if focus_id.is_none() {
+                    focus_id = missing.first().copied()
                 }
                 if let Some(id) = focus_id {
                     let show = match quiet {
@@ -1180,6 +1193,7 @@ impl App {
                         false => self.update(Msg::Focus(id)),
                     };
                     let mut tasks = vec![save, show];
+                    tasks.extend(missing.into_iter().map(|id| self.ssh_rediscover(id)));
                     reload.sort_by_key(|tab| *tab != id);
                     for tab in reload {
                         tasks.push(self.ssh_read(tab, false));
@@ -1211,6 +1225,9 @@ impl App {
                 };
                 return Task::batch([listen, again, quota, shown.chain(look)]);
             }
+            Ui::Rediscovered(g, id, space, want, answer) => {
+                return self.ssh_rediscovered(g, id, &space, want, answer);
+            }
             Ui::Open(key) => return self.ssh_open(key),
             Ui::Menu(chosen, y) => {
                 self.ssh.chosen = Some(chosen);
@@ -1232,6 +1249,17 @@ impl App {
             }
             Ui::Refresh => {
                 self.projects = false;
+                let t = self.current();
+                if t.chat.id.is_some()
+                    && t.ssh
+                        .as_ref()
+                        .is_some_and(|s| s.key == 0 && !s.reattach && !s.lost)
+                    && self.ssh_link().is_some_and(|link| {
+                        link.knows(huddlemux_core::remote::bridge::search::FEATURE)
+                    })
+                {
+                    return self.ssh_rediscover(t.id);
+                }
                 return self.ssh_request(self.current().id, Op::List, json!({"op":"list"}));
             }
             Ui::Revoke(id) => {
@@ -1380,7 +1408,18 @@ impl App {
             let id = t.id;
             return self.update(Msg::Focus(id));
         }
+        if let Some(t) = self.tabs.iter().find(|t| {
+            t.ssh
+                .as_ref()
+                .is_some_and(|s| s.space == space && s.key == 0)
+                && t.chat.connection == conn
+                && t.chat.id.as_ref().is_some_and(|id| row["session"] == *id)
+        }) {
+            let id = t.id;
+            return Task::batch([self.update(Msg::Focus(id)), self.ssh_bind_row(id, &row)]);
+        }
         let id = self.ssh_tab(&space, conn, Some(&row));
+        self.meets(id);
         Task::batch([self.update(Msg::Focus(id)), self.ssh_read(id, false)])
     }
     pub fn ssh_new(&mut self, c: Connection) -> Task<Msg> {

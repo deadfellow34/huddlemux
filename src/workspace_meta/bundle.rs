@@ -11,6 +11,15 @@ const FILES: &[&str] = &[
     "tags.json",
     "persona.json",
 ];
+/// What a window holds while it changes one of these files.
+const LOCKS: [&str; 6] = [
+    "command-rules",
+    "desktop-settings",
+    "desktop-shelf",
+    "pipelines",
+    "restore",
+    "tags",
+];
 const INVALID: &str = "Geçersiz veya eksik yedek.";
 const STALE: &str = "Ayarlar değişti. Geri yüklemeden önce yeniden incele.";
 
@@ -61,6 +70,8 @@ fn valid_field(file: &str, key: &str, value: &Value<'_>) -> bool {
         matches!(value,Value::Array(v) if v.iter().all(|s|matches!(s, Value::String(_))))
     }
     match (file, key) {
+        // One that is not in force after that must not get lost without a word.
+        ("command-rules.json", "deny") => crate::rules::Rules::denied(value).is_some(),
         ("command-rules.json", _) | ("persona.json", "notes") => strings(value),
         ("desktop-shelf.json", "prompts") => {
             matches!(value,Value::Array(rows) if rows.iter().all(|p| !p["name"].text().trim().is_empty() && matches!(p["text"],Value::String(_))))
@@ -225,7 +236,7 @@ impl RestorePlan {
         system::private(&self.base).map_err(|e| e.to_string())?;
         let locks = self.base.join("locks");
         system::private(&locks).map_err(|e| e.to_string())?;
-        let _guards = ["desktop-settings", "desktop-shelf", "restore"]
+        let _guards = LOCKS
             .map(|n| system::lock(&locks.join(format!("{n}.lock")), false))
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -326,12 +337,47 @@ mod tests {
         }
     }
     #[test]
+    fn a_backup_with_a_blocked_command_that_cannot_be_kept_is_refused() {
+        let come = |deny: &str| {
+            let text = format!(r#"{{"allow":[],"deny":["sudo",{deny}]}}"#);
+            portable("command-rules.json", text.as_bytes(), None)
+        };
+        assert!(come("\"rm -rf\"").is_ok() && come("\"\"").is_ok());
+        let long = format!("\"{}\"", "x".repeat(128 * 200));
+        let many = vec!["\"rm\""; 128].join(",");
+        for lost in ["1", r#""rm \u0001""#, &long, &many] {
+            assert!(come(lost).is_err(), "{lost}");
+        }
+    }
+    #[test]
     fn the_choice_about_the_browser_neither_comes_nor_goes_with_a_file() {
         let come = br#"{"tone":"plain","chrome":"on"}"#;
         let kept = |old: Option<&[u8]>| portable("persona.json", come, old).unwrap();
         assert_eq!(kept(None), r#"{"tone":"plain"}"#);
         let own = br#"{"tone":"candid","chrome":"off"}"#;
         assert_eq!(kept(Some(own)), r#"{"tone":"plain","chrome":"off"}"#);
+    }
+    #[test]
+    fn nothing_is_restored_while_a_window_changes_one_of_the_files() {
+        let base = std::env::temp_dir().join(format!("hm-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let plan = RestorePlan {
+            base: base.clone(),
+            changes: vec![Change {
+                name: "tags.json",
+                before: None,
+                after: "{}".into(),
+            }],
+        };
+        for name in ["command-rules", "pipelines", "tags"] {
+            let held = system::hold(&base, name).unwrap();
+            assert_eq!(plan.apply(), Err(STALE.into()), "{name}");
+            assert!(!base.join("tags.json").exists());
+            drop(held)
+        }
+        assert_eq!(plan.apply(), Ok(1));
+        fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn second_write_failure_rolls_back_first_and_rejects_stale_plan() {

@@ -11,7 +11,8 @@ impl Drop for Place {
 }
 impl Place {
     fn new() -> Self {
-        let base = std::env::temp_dir().canonicalize().unwrap();
+        // The bridge resolves the project, while its storage comes from the user's home.
+        let base = std::env::temp_dir();
         let base = base.join(format!("huddlemux-turn-op-{}", random_code().unwrap()));
         fs::create_dir_all(base.join("proje")).unwrap();
         let place = Self(base.clone(), Turns::at(base.join("ev")));
@@ -36,7 +37,7 @@ impl Place {
         place
     }
     fn dir(&self) -> PathBuf {
-        self.0.join("proje")
+        self.0.join("proje").canonicalize().unwrap()
     }
     fn write(&self, name: &str, text: &str) {
         fs::write(self.dir().join(name), text).unwrap()
@@ -48,7 +49,9 @@ impl Place {
         let shelf = self.1.kept.shelf().unwrap();
         let watch = Watch::with(shelf, self.1.kept.store(), &self.dir()).unwrap();
         work(self);
-        watch.end("claude", "s-1").0.id
+        let (turn, _) = watch.end("claude", "s-1");
+        assert!(turn.unknown.is_empty(), "{}", turn.unknown);
+        turn.id
     }
     fn ask(&self, request: &str) -> Result<String, String> {
         self.asks(request, true, false)
@@ -96,7 +99,12 @@ fn a_window_reads_a_turn_and_takes_a_file_of_it_back() {
         ("bir\n".into(), "a\n".into())
     );
     // The state before it can be brought back, and the word is used up.
-    assert_eq!(Checkpoint::list_in(&p.0.join("ev"), &p.dir()).len(), 1);
+    assert_eq!(
+        Checkpoint::list_in(&p.0.join("ev"), &p.dir())
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(p.ask(&run), Err(OLD.into()));
 }
 #[test]

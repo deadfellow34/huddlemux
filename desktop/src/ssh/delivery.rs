@@ -35,7 +35,12 @@ pub(crate) struct Delivery {
     claim: bool,
     /// The queue went on by itself when the connection to the answer broke.
     pub(super) queue_went: bool,
-    prior: Vec<(String, crate::worker::Message, Instant)>,
+    prior: Vec<Prior>,
+    /// Tab turn of the original send, independent of later receipt reads.
+    pub(super) sent_at: u64,
+    /// Automatic returns still at the start of the box while other sends
+    /// await receipts. These messages are already part of the saved draft.
+    pub(super) returned: Vec<(u64, crate::worker::Message)>,
     // Remember what was actually requested, independently of the setting
     // and any later steering receipt.
     persistent_run: bool,
@@ -66,6 +71,12 @@ pub(crate) struct Delivery {
     pub(super) review_ready: Option<(chats::Want, String)>,
     pending: Option<String>,
 }
+struct Prior {
+    id: String,
+    sent_at: u64,
+    draft: crate::worker::Message,
+    next: Instant,
+}
 const SENDING: &str = "Gönderiliyor…";
 const UNKNOWN: &str = "! Teslim doğrulanamadı";
 const WAIT: &str = "Mesajın ulaştı, asistan bekleniyor";
@@ -87,15 +98,49 @@ fn valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 impl Delivery {
+    /// A reconnect can replace the transcript before the receipt arrives.
+    /// Each unresolved send still owns its original words and selections.
+    pub(crate) fn outstanding(&self) -> impl Iterator<Item = (u64, &crate::worker::Message)> {
+        let current = self
+            .recover
+            .as_ref()
+            .filter(|_| self.stage != OK && self.outcome != Some(Outcome::Done));
+        self.prior
+            .iter()
+            .map(|p| (p.sent_at, &p.draft))
+            .chain(current.map(|draft| (self.sent_at, draft)))
+    }
     pub(crate) fn needs_recovery(&self) -> bool {
-        !self.prior.is_empty()
-            || self.recover.is_some() && self.stage != OK && self.outcome != Some(Outcome::Done)
+        self.outstanding().next().is_some()
+    }
+    pub(super) fn shows_steps(frame: &Value) -> bool {
+        !items(&frame["tools"]).is_empty()
+            || items(&frame["entries"])
+                .iter()
+                .any(|row| row["step"].is_object())
+    }
+    /// The first answer or the final poll can settle a send before its receipt.
+    pub(crate) fn poll_changes_draft(&self, frame: &Value) -> bool {
+        let reply = &frame["reply"];
+        self.recover.is_some()
+            && (reply["active"] == false
+                || reply["delta"].as_str().is_some_and(|s| !s.is_empty())
+                || Self::shows_steps(frame))
     }
     pub(crate) fn queue_pending(&self) -> bool {
         self.claimed.is_some() || self.active_entry.is_some() || self.queue_uncertain()
     }
-    pub(crate) fn observing_claim(&self) -> bool {
-        self.active_entry.is_some()
+    /// The host has reserved the message that began the turn, and nobody has read it yet.
+    pub(super) fn first_unread(&self) -> bool {
+        self.claimed.is_some() || self.active_entry.is_some()
+    }
+    /// Something waits for that, so it is asked about sooner.
+    pub(super) fn sooner(&mut self, wait: Duration) {
+        if self.latest == self.run
+            && let Some(next) = &mut self.next
+        {
+            *next = (*next).min(Instant::now() + wait)
+        }
     }
     pub(crate) fn queue_uncertain(&self) -> bool {
         self.uncertain_entry.is_some()
@@ -112,6 +157,39 @@ impl Delivery {
     }
     pub(super) fn steering_row(&mut self, id: u64) {
         self.steer_upload = Some((id, self.latest.clone()));
+    }
+    /// The direction with this ticket is on its way, although this window has not sent it, or
+    /// before the connection broke. False when it is no ticket.
+    pub(super) fn steers_again(&mut self, id: u64, ticket: &str) -> bool {
+        if !valid(ticket) {
+            return false;
+        }
+        ticket.clone_into(&mut self.latest);
+        self.steer_upload = Some((id, ticket.to_owned()));
+        (self.outcome, self.reading, self.retries) = (None, false, 0);
+        self.acknowledged(true);
+        true
+    }
+    /// The host has not taken the last direction, so nothing is to be heard of it any more.
+    pub(super) fn steer_refused(&mut self) {
+        self.steer_upload = None;
+        if self.latest == self.run {
+            return;
+        }
+        self.latest.clone_from(&self.run);
+        (self.outcome, self.reading, self.retries) = (None, false, 0);
+        (self.stage, self.next) = (OK, None);
+        if self.first_unread() {
+            self.acknowledged(true)
+        }
+    }
+    /// The message of the queue that began the turn was refused and goes once more.
+    pub(super) fn goes_again(&mut self, req: &mut Value, id: u64) -> Result<(), String> {
+        let queue_went = self.queue_went;
+        self.issue(req, self.persistent_run)?;
+        self.queue_went = queue_went;
+        self.submitted(id);
+        Ok(())
     }
     pub(super) fn accepted_steer(&mut self, id: u64) {
         self.remember_acceptance(id, &self.latest.clone());
@@ -204,11 +282,17 @@ impl Delivery {
         use huddlemux_core::remote::random_code;
         let id = format!("{}{}", random_code()?, &random_code()?[..8]);
         if req["op"] == "send" {
+            self.returned.clear();
             if let Some(draft) = self.recover.take()
                 && self.outcome != Some(Outcome::Done)
                 && valid(&self.run)
             {
-                self.prior.push((self.run.clone(), draft, Instant::now()));
+                self.prior.push(Prior {
+                    id: self.run.clone(),
+                    sent_at: self.sent_at,
+                    draft,
+                    next: Instant::now(),
+                });
             }
             self.run.clone_from(&id);
             self.recover = None;
@@ -227,18 +311,12 @@ impl Delivery {
         Ok(())
     }
     pub(super) fn prior_due(&mut self) -> Option<Value> {
-        let (id, _, next) = self
-            .prior
-            .iter_mut()
-            .find(|(_, _, next)| *next <= Instant::now())?;
-        *next = Instant::now() + Duration::from_secs(10);
-        Some(json!({"op":"receipt","delivery_id":id}))
+        let prior = self.prior.iter_mut().find(|p| p.next <= Instant::now())?;
+        prior.next = Instant::now() + Duration::from_secs(10);
+        Some(json!({"op":"receipt","delivery_id":prior.id}))
     }
-    pub(super) fn prior_reply(&mut self, v: &Value) -> Option<crate::worker::Message> {
-        let index = self
-            .prior
-            .iter()
-            .position(|(id, _, _)| v["delivery_id"] == *id)?;
+    pub(super) fn prior_reply(&mut self, v: &Value) -> Option<(u64, crate::worker::Message)> {
+        let index = self.prior.iter().position(|p| v["delivery_id"] == p.id)?;
         if v["delivery"] == "accepted" || v["state"] == "done" {
             self.prior.remove(index);
             return None;
@@ -246,7 +324,8 @@ impl Delivery {
         if matches!(v["state"].as_str(), Some("starting" | "running")) {
             return None;
         }
-        Some(self.prior.remove(index).1)
+        let prior = self.prior.remove(index);
+        Some((prior.sent_at, prior.draft))
     }
     pub(super) fn matches(&self, v: &Value) -> bool {
         !self.latest.is_empty() && v["delivery_id"] == self.latest
@@ -307,7 +386,7 @@ impl Delivery {
         (self.stage, self.next) = ("", None);
         true
     }
-    pub(super) fn tracked(&self) -> bool {
+    pub(crate) fn tracked(&self) -> bool {
         !self.run.is_empty()
     }
     pub(crate) fn awaiting_receipt(&self) -> bool {
@@ -400,7 +479,7 @@ impl Delivery {
         if self.stage == OK && !accepted {
             return;
         }
-        if accepted && self.for_run(v) {
+        if self.for_run(v) && (accepted || self.outcome == Some(Outcome::Done)) {
             self.recover = None;
         }
         let active = matches!(v["state"].as_str(), Some("starting" | "running"));
@@ -1225,7 +1304,7 @@ mod tests {
         );
         receipts[1]["delivery"] = json!("accepted");
         assert!(d.prior_reply(&receipts[1]).is_none());
-        assert_eq!(d.prior_reply(&receipts[0]).unwrap().text, "one");
+        assert_eq!(d.prior_reply(&receipts[0]).unwrap().1.text, "one");
         assert!(d.prior_reply(&receipts[0]).is_none());
         assert!(d.prior.is_empty());
         assert_eq!(d.recover.unwrap().text, "three");

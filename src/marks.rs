@@ -57,17 +57,6 @@ fn own() -> Result<PathBuf, String> {
     let home = tests::HOME.with(|home| home.borrow().clone());
     home.ok_or_else(|| "Bu testte liste yok.".into())
 }
-/// Whether the list says who is pinned. One that is damaged says nobody, and that is no reason
-/// to take a chat for one that nobody needs.
-pub(crate) fn readable() -> bool {
-    let Ok(home) = own() else {
-        return cfg!(test);
-    };
-    match fs::read(home.join(FILE)) {
-        Ok(data) => json::parse(&data).is_some_and(|v| v["chats"].exists()),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
-}
 fn key(connection: Connection, session: &str) -> String {
     format!("{connection}:{session}")
 }
@@ -77,6 +66,25 @@ impl Marks {
     }
     fn read_in(home: &Path) -> Self {
         fs::read(home.join(FILE)).map_or_else(|_| Self::default(), |data| Self::parse(&data))
+    }
+    /// The decision to delete must use the same snapshot that was validated.
+    pub(crate) fn for_cleanup() -> Option<Self> {
+        match own() {
+            Ok(home) => Self::checked_in(&home).ok(),
+            Err(_) if cfg!(test) => Some(Self::default()),
+            Err(_) => None,
+        }
+    }
+    fn checked_in(home: &Path) -> Result<Self, String> {
+        let data = system::record(&home.join(FILE), |v| {
+            let json::Value::Array(chats) = &v["chats"] else {
+                return false;
+            };
+            chats
+                .iter()
+                .all(|c| !c["key"].text().is_empty() && matches!(c["pin"], json::Value::Bool(_)))
+        })?;
+        Ok(data.as_deref().map_or_else(Self::default, Self::parse))
     }
     fn parse(data: &[u8]) -> Self {
         let Some(v) = json::parse(data) else {
@@ -174,14 +182,7 @@ fn set_in(
     };
     let file = home.join(FILE);
     // One that cannot be read is not written over.
-    let mut marks = match fs::read(&file) {
-        Ok(data) => {
-            system::keep_damaged(&file, &data)?;
-            Marks::parse(&data)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Marks::default(),
-        Err(e) => return Err(format!("Sohbet işaretleri okunamadı. {e}")),
-    };
+    let mut marks = Marks::checked_in(home)?;
     marks.change(key(connection, session), change);
     system::atomic(&file, marks.encode().as_bytes()).map_err(|e| e.to_string())
 }

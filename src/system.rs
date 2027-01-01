@@ -6,8 +6,12 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::{Duration, Instant},
 };
+mod shared;
 mod storage;
+pub use shared::{hold, record, text};
 pub(crate) use storage::cache as cache_dir;
 pub use storage::enable_storage_migration;
 
@@ -86,8 +90,27 @@ pub fn lock(path: &Path, wait: bool) -> Result<Lock, String> {
     }
     Ok(Lock(f, 0))
 }
+/// The same for somebody who cannot wait for ever, as the thread of a window: whoever holds it
+/// for longer than this hangs.
+pub fn lock_within(path: &Path, limit: Duration) -> Result<Lock, String> {
+    let start = Instant::now();
+    loop {
+        match lock(path, false) {
+            Err(e) if e == HELD && start.elapsed() < limit => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            other => return other,
+        }
+    }
+}
 pub fn session_lock(c: Connection, id: &str) -> Result<Lock, String> {
     session_lock_in(&own()?, c, id)
+}
+/// Whether Huddlemux has ever worked on this chat here. Its lock stays behind.
+pub fn worked_on(c: Connection, id: &str) -> bool {
+    let key = crate::takeover::key(c, id);
+    let lock = |own: PathBuf| own.join("locks").join(format!("{key:016x}.lock"));
+    own().is_ok_and(|own| lock(own).is_file())
 }
 /// The same for the data folder of a given home.
 pub(crate) fn session_lock_in(own: &Path, c: Connection, id: &str) -> Result<Lock, String> {
@@ -310,6 +333,22 @@ mod tests {
         // Closing the copy does not take the new lock away.
         assert!(lock(&path, false).is_err());
         drop(next);
+        fs::remove_file(path).unwrap()
+    }
+    #[test]
+    fn whoever_cannot_wait_for_ever_gives_up_on_a_lock_after_a_while() {
+        let path = env::temp_dir().join(format!("ortak-within-{}", std::process::id()));
+        let held = lock(&path, false).unwrap();
+        let limit = Duration::from_millis(60);
+        let start = Instant::now();
+        assert_eq!(lock_within(&path, limit).unwrap_err(), HELD);
+        assert!(start.elapsed() >= limit);
+        let later = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(held)
+        });
+        assert!(lock_within(&path, Duration::from_secs(20)).is_ok());
+        later.join().unwrap();
         fs::remove_file(path).unwrap()
     }
     #[cfg(windows)]

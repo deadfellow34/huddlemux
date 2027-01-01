@@ -410,6 +410,36 @@ fn a_file_that_changed_since_stays() {
 }
 
 #[test]
+fn a_sub_agent_in_another_worktree_is_at_work_there() {
+    let p = Project::new();
+    let mut a = app(&p);
+    turn(&mut a, || three(&p));
+    // The chat that leads it lies elsewhere, and has answered long ago.
+    let mut other = Tab::new(99, a.current().chat.clone(), "Öteki".into());
+    other.chat.cwd = p.base.join("proje 2");
+    let (worker, _inbox) = crate::worker::Handle::idle();
+    (other.worker, other.turn) = (Some(worker), 1);
+    other.begin_attempt("İncele".into(), None);
+    a.tabs.push(other);
+    for (status, place, works) in [
+        ("Çalışıyor", None, false),
+        ("Çalışıyor", Some(p.dir.clone()), true),
+        ("Tamamlandı", Some(p.dir.clone()), false),
+    ] {
+        let row = format!(
+            r#"{{"number":1,"role":"","title":"a","model":"","status":"{status}","tokens":1,"tools":1,"ms":10,"history":[]}}"#
+        );
+        let row = huddlemux_core::json::parse(row.as_bytes()).unwrap();
+        let mut row = huddlemux_core::agents::Agent::decode(&row).unwrap();
+        row.place = place;
+        let other = a.tabs.last_mut().unwrap();
+        other.docs.last_mut().unwrap().agents(vec![row]);
+        assert_eq!(a.at_work(&p.dir), works);
+        assert_eq!(press(&a, "Geri al").is_empty(), works);
+    }
+}
+
+#[test]
 fn nothing_is_written_while_a_turn_runs_in_the_folder() {
     let p = Project::new();
     let mut a = app(&p);

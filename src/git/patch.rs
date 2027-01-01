@@ -53,7 +53,12 @@ pub(super) fn whole(root: &Path, oid: &str) -> Result<Option<String>> {
 
 /// `git diff` says nothing about a named file that is not tracked yet, nor about a name from
 /// the list of changes when the project is a folder inside the repository.
-pub(super) fn listed(dir: &Path, args: &[&str], file: &str, staged: bool) -> Result<String> {
+pub(super) fn listed(
+    dir: &Path,
+    args: &[&str],
+    file: &str,
+    include_untracked: bool,
+) -> Result<String> {
     let root = Place::find(dir)?.root;
     let mut places = vec![dir];
     if dir.canonicalize().ok() != root.canonicalize().ok() {
@@ -63,7 +68,7 @@ pub(super) fn listed(dir: &Path, args: &[&str], file: &str, staged: bool) -> Res
         }
         places.push(&root);
     }
-    if !staged {
+    if include_untracked {
         for place in places {
             if let Some(path) = untracked(place, file)? {
                 return new_file(&root, &path);

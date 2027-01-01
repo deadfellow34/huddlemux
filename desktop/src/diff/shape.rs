@@ -1,7 +1,7 @@
 //! One row of code as it is drawn: its letters, shaped and in their colours.
 use super::{
     LINE, TEXT,
-    letters::{Paragraph, TAB, sized},
+    letters::{Paragraph, TAB, simple, sized, walk},
 };
 use iced::{
     Color, Font, Point,
@@ -84,11 +84,52 @@ impl Shape {
     }
     /// The place in the row that is next to this one on the screen.
     pub fn place(&self, x: f32) -> usize {
-        let hit = self.drawn.hit_test(Point::new(x.max(0.), LINE / 2.));
+        if x <= 0. {
+            return 0;
+        }
+        if let Some(at) = self.letter_at(x) {
+            return self.back(at);
+        }
+        let hit = self.drawn.hit_test(Point::new(x, LINE / 2.));
         hit.map_or(0, |Hit::CharOffset(at)| self.back(at))
+    }
+    /// A fallback face can draw several glyphs for one letter. Testing each
+    /// separately takes the pointer back to the beginning at every glyph.
+    fn letter_at(&self, x: f32) -> Option<usize> {
+        let run = self.drawn.buffer().layout_runs().next()?;
+        if simple(run.text) {
+            return None;
+        }
+        let hit = run.glyphs.iter().find(|g| g.x <= x && x <= g.x + g.w)?;
+        let at = hit.start.max(self.lead);
+        let mut found = None;
+        walk(run.text, |letter, _| {
+            if letter.contains(&at) {
+                found = Some(letter)
+            }
+        });
+        let letter = found?;
+        // Leave ligatures spanning several letters to the renderer.
+        if hit.end > letter.end {
+            return None;
+        }
+        let mut glyphs = run
+            .glyphs
+            .iter()
+            .filter(|g| g.start < letter.end && g.end > letter.start);
+        let first = glyphs.next()?;
+        let last = glyphs.next_back().unwrap_or(first);
+        let right = x >= first.x.midpoint(last.x + last.w);
+        let past = right != first.level.is_rtl();
+        Some(if past { letter.end } else { letter.start })
     }
     /// The place in what is drawn for one in the row.
     fn there(&self, at: usize) -> usize {
+        // The shaper can fold LEFT into the first visible glyph. Include it
+        // whenever that glyph is coloured or selected.
+        if at == 0 {
+            return 0;
+        }
         self.lead + at + self.tabs.partition_point(|&tab| tab < at) * (TAB - 1)
     }
     /// The other way round. A place inside a tab goes to its nearer end.
@@ -150,6 +191,7 @@ mod tests {
 
     #[test]
     fn code_is_read_from_the_left_whatever_it_says() {
+        assert_eq!(plain("שלום").place(0.), 0);
         let text = "\t\"שלום\": sayi, // son";
         for shape in [
             plain(text),
@@ -168,6 +210,29 @@ mod tests {
             let word = text.find("sayi").unwrap();
             assert_eq!(shape.place(at("sayi").0 + 1.), word);
         }
+    }
+
+    #[test]
+    fn the_first_quote_beside_a_direction_mark_can_be_selected() {
+        let text = "\"א\": 1, ";
+        for shape in [
+            plain(text),
+            Shape::new(text, &[(0..4, Color::WHITE)], f32::INFINITY),
+        ] {
+            let (from, to) = shape.reach(0..1);
+            assert!(from.abs() < 0.1 && to > from, "{from}..{to}");
+            assert_eq!(shape.place(0.3 * to), 0);
+            assert_eq!(shape.place(0.7 * to), 1);
+        }
+    }
+
+    #[test]
+    fn a_modifier_drawn_beside_its_letter_has_one_midpoint() {
+        let shape = plain("x\ta🏽y");
+        let (from, to) = shape.reach(2..7);
+        let near = 0.4 * (to - from);
+        assert_eq!(shape.place(from + near), 2);
+        assert_eq!(shape.place(to - near), 7);
     }
 
     #[test]

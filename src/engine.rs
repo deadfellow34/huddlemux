@@ -180,10 +180,15 @@ impl Engine {
     }
     /// The part of it that comes to an end by itself, unlike a server.
     pub fn unfinished(&self, crew: &Roster) -> bool {
-        let conn = self.subscription.as_ref();
-        crew.running() || self.talks() || conn.is_some_and(|conn| conn.chores.workflow())
+        self.helped(crew) || self.talks()
     }
-    fn talks(&self) -> bool {
+    /// Sub-agents or a workflow go on.
+    pub fn helped(&self, crew: &Roster) -> bool {
+        let conn = self.subscription.as_ref();
+        crew.running() || conn.is_some_and(|conn| conn.chores.workflow())
+    }
+    /// The assistant speaks without having been asked.
+    pub fn talks(&self) -> bool {
         let local = self.local.as_ref().is_some_and(acp::Client::talks);
         local || self.subscription.as_ref().is_some_and(Backend::talks)
     }
@@ -552,14 +557,11 @@ impl Engine {
         if text.is_empty() || text.len() > 96 * 1024 {
             return Err("Mesaj sınırı 96 KiB.".into());
         }
-        let api = chat.connection.api() && !pictures.is_empty();
-        let pictures = &match picture::again(pictures) {
-            Ok(_) if api => {
-                let why = "Doğrudan API sohbetleri yalnızca metin taşır, görsel eklenemez.";
-                return Err(told(why.into(), out));
-            }
-            found => found.map_err(|why| told(why, out))?,
-        };
+        let pictures = &picture::again(pictures).map_err(|why| told(why, out))?;
+        if chat.connection.api() && !pictures.iter().all(Picture::is_from_phone) {
+            let why = "Doğrudan API sohbetleri yalnızca metin taşır, görsel eklenemez.";
+            return Err(told(why.into(), out));
+        }
         if !chat.cwd.is_absolute() || !chat.cwd.is_dir() {
             return Err("Proje dizini bulunamadı.".into());
         }
@@ -610,7 +612,7 @@ impl Engine {
             let _busy = self.holds().and_then(takeover::busy);
             let api = self.api.as_mut().ok_or("API bağlantısı bulunamadı.")?;
             api.journal.effort = chat.effort.clone();
-            if let Some(t) = api.send(chat.model_name(), &chat.cwd, text, out)? {
+            if let Some(t) = api.send_with(chat.model_name(), &chat.cwd, text, pictures, out)? {
                 out.state().record(t)
             }
             chat.interrupted = false;

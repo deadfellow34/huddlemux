@@ -144,11 +144,20 @@ impl Own {
         self.rules = Content::with_text(&self.kept.rules);
     }
     fn learn(&mut self, persona: Persona) {
-        let idle = !self.changed();
-        self.kept = persona;
-        if idle {
-            self.fill()
+        // A new value from another window can update each untouched field.
+        if self.name.trim() == self.kept.name {
+            self.name.clone_from(&persona.name);
         }
+        if self.work.trim() == self.kept.work {
+            self.work.clone_from(&persona.work);
+        }
+        if typed(&self.about) == self.kept.about && self.kept.about != persona.about {
+            self.about = Content::with_text(&persona.about);
+        }
+        if typed(&self.rules) == self.kept.rules && self.kept.rules != persona.rules {
+            self.rules = Content::with_text(&persona.rules);
+        }
+        self.kept = persona;
     }
     /// What goes along with a message to another computer.
     pub(crate) fn sent(&self) -> Option<Value> {
@@ -285,10 +294,24 @@ impl App {
             Act::About(action) => own.about.perform(action),
             Act::Rules(action) => own.rules.perform(action),
             Act::Save => {
+                if own.long() || !own.changed() {
+                    return Task::none();
+                }
+                let before = own.kept.clone();
                 let all = own.whole();
                 return self.persona_keep(move |p| {
-                    (p.name, p.work) = (all.name.clone(), all.work.clone());
-                    (p.about, p.rules) = (all.about.clone(), all.rules.clone());
+                    if before.name != all.name {
+                        p.name.clone_from(&all.name);
+                    }
+                    if before.work != all.work {
+                        p.work.clone_from(&all.work);
+                    }
+                    if before.about != all.about {
+                        p.about.clone_from(&all.about);
+                    }
+                    if before.rules != all.rules {
+                        p.rules.clone_from(&all.rules);
+                    }
                     Ok(())
                 });
             }

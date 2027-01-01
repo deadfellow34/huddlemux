@@ -53,6 +53,25 @@ fn a_choice_counts_at_once_and_texts_when_they_are_saved() {
     assert_eq!(sent["tone"], "candid");
 }
 #[test]
+fn a_persona_refresh_preserves_local_edits_and_imports_changes_to_other_fields() {
+    let mut a = App::new().0;
+    run(&mut a, Act::Name("Ada".into()));
+    let newer = Persona::read(r#"{"work":"Designer"}"#);
+    run(&mut a, Act::Looked(newer));
+    run(&mut a, Act::Save);
+    assert_eq!(a.extra.persona.kept.name, "Ada");
+    assert_eq!(a.extra.persona.kept.work, "Designer");
+}
+#[test]
+fn a_persona_save_from_enter_cannot_bypass_the_length_warning() {
+    let mut a = App::new().0;
+    run(&mut a, Act::Name("Ada".into()));
+    write_in(&mut a, Act::Rules, &"x".repeat(RULES + 1));
+    run(&mut a, Act::Save);
+    assert_eq!(a.extra.persona.kept, Persona::default());
+    assert!(a.extra.persona.changed());
+}
+#[test]
 fn too_long_a_text_is_not_saved_in_part() {
     let mut a = App::new().0;
     write_in(&mut a, Act::Rules, &"x".repeat(RULES + 1));

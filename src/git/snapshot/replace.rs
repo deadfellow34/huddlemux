@@ -33,6 +33,7 @@ pub(super) struct Look {
     size: u64,
     time: Option<SystemTime>,
     link: bool,
+    pub mode: Option<u32>,
     /// None for an empty file. There is nothing to lose, and FAT gives it a new number with
     /// each move.
     #[cfg(unix)]
@@ -45,6 +46,7 @@ impl Look {
             size: meta.len(),
             time: meta.modified().ok(),
             link: meta.is_symlink(),
+            mode: super::disk::mode(&meta),
             #[cfg(unix)]
             node: (meta.len() > 0).then(|| std::os::unix::fs::MetadataExt::ino(&meta)),
         })

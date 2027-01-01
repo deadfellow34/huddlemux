@@ -13,7 +13,7 @@ fn play(test: &str, connection: Connection, lines: &str, full: bool) -> Option<W
         allow: vec!["git push origin main".into()],
         deny: vec!["git push".into()],
     };
-    rules.save().unwrap();
+    Rules::change(&Rules::default(), &rules).unwrap();
     let mut chat = Chat::at(connection, std::env::current_dir().unwrap(), None).unwrap();
     if full {
         chat.mode = Mode::Full
@@ -128,7 +128,7 @@ fn an_acp_agent_that_works_alone_runs_no_blocked_command() {
         deny: vec!["git push".into()],
         ..Rules::default()
     };
-    rules.save().unwrap();
+    Rules::change(&Rules::default(), &rules).unwrap();
     let agent = Connection::LocalAcp(Profile::OpenCode);
     let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
     chat.mode = Mode::Full;
@@ -272,7 +272,7 @@ fn full_access_does_not_answer_the_card_of_a_tangled_line() {
         deny: vec!["git push".into()],
         ..Rules::default()
     };
-    rules.save().unwrap();
+    Rules::change(&Rules::default(), &rules).unwrap();
     let agent = Connection::LocalAcp(Profile::OpenCode);
     let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
     let no = Say::After(Duration::from_secs(1), Answer::Deny);
@@ -287,6 +287,86 @@ fn full_access_does_not_answer_the_card_of_a_tangled_line() {
     };
     assert!(of(2).contains(r#""optionId":"evet""#), "{answers:?}");
     assert!(of(1).contains(r#""optionId":"hayır""#), "{answers:?}");
+}
+/// Another window blocks one of the two while their cards are open here.
+fn blocks_meanwhile(test: &str, says: fn() -> Say, pick: Mode) {
+    let lines = [&acp_asks(1, "git push"), &acp_asks(2, "ls"), "?", "?"];
+    if !inside(test, &lines.join("\n"), &[]) {
+        return;
+    }
+    let home = huddlemux_core::system::own().unwrap();
+    let agent = Connection::LocalAcp(Profile::OpenCode);
+    let mut chat = Chat::at(agent, std::env::current_dir().unwrap(), None).unwrap();
+    let mut window = Window::new(&chat, vec![says(), says()], Some(LIMIT));
+    window.pick = Some(pick);
+    window.meanwhile = || {
+        let rules = Rules {
+            deny: vec!["git push".into()],
+            ..Rules::default()
+        };
+        Rules::change(&Rules::default(), &rules).unwrap();
+    };
+    let end = Engine::default().send(&mut chat, &home, "dene", &mut window);
+    assert_eq!(end, Ok(()));
+    let answers = window.answers();
+    let of = |id: usize| {
+        let id = format!(r#""id":{id},"#);
+        answers.iter().find(|a| a.contains(&id)).unwrap()
+    };
+    assert!(of(1).contains(r#""optionId":"hayır""#), "{answers:?}");
+    assert!(of(2).contains(r#""optionId":"evet""#), "{answers:?}");
+    let steps = format!("{:?}", window.steps);
+    assert!(steps.contains("engelli komutlar listende"), "{steps}");
+}
+#[test]
+fn full_access_does_not_answer_the_card_of_a_command_that_is_blocked_by_now() {
+    let test = "rules::full_access_does_not_answer_the_card_of_a_command_that_is_blocked_by_now";
+    blocks_meanwhile(test, || Say::Late(Answer::Deny), Mode::Full);
+}
+#[test]
+fn a_yes_of_the_user_does_not_run_a_command_that_is_blocked_by_now() {
+    let test = "rules::a_yes_of_the_user_does_not_run_a_command_that_is_blocked_by_now";
+    let yes = || Say::After(Duration::from_secs(1), Answer::Allow);
+    blocks_meanwhile(test, yes, Mode::Provider);
+}
+
+/// Plays one request while the file of the rules is damaged.
+fn unread(test: &str, connection: Connection, lines: &str) -> Option<Window> {
+    if !inside(test, lines, &[]) {
+        return None;
+    }
+    let home = huddlemux_core::system::own().unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("command-rules.json"), r#"{"deny":["git pu"#).unwrap();
+    let mut chat = Chat::at(connection, std::env::current_dir().unwrap(), None).unwrap();
+    chat.mode = Mode::Full;
+    let mut window = Window::new(&chat, vec![Say::Now(Answer::Deny)], Some(LIMIT));
+    window.end = Engine::default().send(&mut chat, &home, "dene", &mut window);
+    Some(window)
+}
+#[test]
+fn full_access_asks_the_user_while_the_rules_cannot_be_read() {
+    let test = "rules::full_access_asks_the_user_while_the_rules_cannot_be_read";
+    let agent = Connection::LocalAcp(Profile::OpenCode);
+    let lines = [&acp_asks(1, "git push"), "?"].join("\n");
+    let Some(window) = unread(test, agent, &lines) else {
+        return;
+    };
+    assert_eq!(window.end, Ok(()));
+    assert_eq!(window.asked.len(), 1, "{:?}", window.asked);
+    let answers = window.answers();
+    assert!(answers[0].contains(r#""optionId":"hayır""#), "{answers:?}");
+}
+/// With full access it asks nobody, so nobody could hold a command back.
+#[test]
+fn claude_code_does_not_start_without_rules_that_cannot_be_read() {
+    let test = "rules::claude_code_does_not_start_without_rules_that_cannot_be_read";
+    let line = r#"{"type":"result","subtype":"success","session_id":"s","result":"Bitti"}"#;
+    let Some(window) = unread(test, Connection::Claude, line) else {
+        return;
+    };
+    let end = format!("{:?}", window.end);
+    assert!(end.contains("Komut kuralların okunamadı"), "{end}");
 }
 fn acp_asks(id: usize, command: &str) -> String {
     format!(

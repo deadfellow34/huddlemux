@@ -34,6 +34,7 @@ pub(crate) mod live;
 mod next;
 pub mod order;
 pub(crate) mod pick;
+pub(crate) mod series;
 
 const BRAND_H: f32 = 56.;
 const NEW_H: f32 = 36.;
@@ -314,6 +315,11 @@ impl Tab {
         } else if let Some(words) = self.after_words() {
             let tone = c.provider(self.chat.connection.provider());
             Some(Standing::new(LAMP, words, tone))
+        } else if let Some(words) = self.job_words() {
+            Some(match self.fresh {
+                true => Standing::new("check", words, c.success),
+                false => Standing::new(LAMP, words, c.provider(self.chat.connection.provider())),
+            })
         } else if self.fresh {
             Some(Standing::new("check", "Yanıt hazır", c.success))
         } else if self.docs.is_empty() && self.chat.id.is_none() {
@@ -448,14 +454,14 @@ impl App {
         // Whatever the list is narrowed to, these say something.
         let closed = self.library.rows.iter().enumerate();
         let closed = closed.filter(|(i, r)| {
-            let later = || self.notes.later(&r.key) && !self.notes.away(&r.key, r.last);
+            let news = || self.notes.later(&r.key) && !self.automatic(&r.key);
+            let later = || news() && !self.notes.away(&r.key, r.last);
             !taken[*i] && (self.live.works(&r.key) || later())
         });
         let closed = closed.map(|(i, _)| i).collect();
         self.waiting_kept(closed);
         self.groups.clear();
-        let folder = |row: &ArchiveRow| self.notes.folder(&self.row_key(*row)?).map(str::to_owned);
-        let (chats, folders) = filed(chats, folder);
+        let (chats, folders) = filed(chats, |row| self.folder_of(row));
         self.rows = if self.prefs.grouped && self.prefs.scope.is_none() {
             let home = |row: &ArchiveRow| {
                 let tab = |id: u64| self.tabs.iter().find(|t| t.id == id);
@@ -504,7 +510,7 @@ impl App {
             (t.id, t.busy, t.awaits_user(), t.unread, t.fresh).hash(&mut h);
             (t.runs_there(), t.proposed(), t.overdue()).hash(&mut h);
             (t.docs.is_empty(), t.makes(), &t.title, &t.chat.id).hash(&mut h);
-            t.how().hash(&mut h);
+            (t.how(), t.runs_jobs()).hash(&mut h);
         }
         h.finish()
     }

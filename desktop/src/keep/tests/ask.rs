@@ -541,3 +541,109 @@ fn a_setup_does_not_take_words_that_are_not_kept() {
     let _ = a.update(Msg::Quit);
     assert!(!a.asks_stop());
 }
+#[test]
+fn a_setup_waits_for_a_message_held_behind_a_terminal_answer() {
+    let log = crate::elsewhere::tests::Terminal::new();
+    let mut a = App::new().0;
+    a.prefs.resume = false;
+    open(&mut a, Connection::Claude, "terminal");
+    log.work(a.tab());
+    write_in(&mut a, "sıradaki mesaj");
+    let _ = a.update(Msg::Send);
+    assert!(a.current().draft.is_empty() && a.current().held.is_some());
+    assert!(!a.runs(), "the terminal runs independently");
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    a.ask_answer(false);
+    assert_eq!(
+        a.current().held.as_ref().unwrap().message.text,
+        "sıradaki mesaj"
+    );
+}
+#[test]
+fn a_setup_asks_when_the_last_draft_save_failed_and_retries_after_cancel() {
+    let home = Home::new("update-save");
+    let mut a = start(&home);
+    let path = home.0.join("desktop-keep.json");
+    std::fs::create_dir(&path).unwrap();
+    write_in(&mut a, "son taslak");
+    rest(&mut a);
+    assert!(!a.keep.trouble.is_empty());
+    a.toast = None; // The warning must be in the question itself.
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    let words = Window::new().texts(&a);
+    assert!(has(&words, UNSAVED));
+    assert!(!has(&words, "sonraki açılışta geri gelir"));
+    a.ask_answer(false);
+    std::fs::remove_dir(path).unwrap();
+    rest(&mut a);
+    assert!(a.keep.trouble.is_empty() && file(&home).contains("son taslak"));
+    let _ = a.setup_asks();
+    assert!(!a.asks_stop() && ends(&a));
+}
+#[test]
+fn a_setup_protects_unsaved_words_of_closed_chats_but_not_settings_alone() {
+    for (resume, draft) in [(false, false), (false, true), (true, true)] {
+        let home = Home::new("update-shelf");
+        let mut a = start_with(&home, resume);
+        let id = open(&mut a, Connection::Codex, "kargo");
+        a.tab().agent_limit = std::num::NonZeroU8::new(3);
+        if draft {
+            write_in(&mut a, "kapalı sohbette");
+        }
+        let _ = a.update(Msg::Close(id));
+        assert!(!there(&a, id) && a.current().draft.is_empty());
+        assert_eq!(a.keep.shelf.len(), 1);
+        assert_eq!(a.keep.shelf[0].words.is_empty(), !draft);
+        if resume {
+            std::fs::create_dir(home.0.join("desktop-keep.json")).unwrap();
+            rest(&mut a);
+            assert!(!a.keep.trouble.is_empty());
+        }
+        let _ = a.setup_asks();
+        assert_eq!(a.asks_stop(), draft, "resume={resume}, draft={draft}");
+        assert_eq!(ends(&a), !draft);
+        if draft {
+            a.ask_answer(false);
+            open(&mut a, Connection::Codex, "kargo");
+            assert_eq!(a.current().draft.text(), "kapalı sohbette");
+        }
+    }
+}
+#[test]
+fn a_delayed_older_save_cannot_dismiss_the_setup_question_after_a_newer_failure() {
+    let home = Home::new("update-old-save");
+    let mut a = start(&home);
+    write_in(&mut a, "ilk taslak");
+    let first = a.save_kept();
+    let older = a.keep.ticket;
+    write_in(&mut a, "son taslak");
+    let path = home.0.join("desktop-keep.json");
+    std::fs::create_dir(&path).unwrap();
+    rest(&mut a);
+    let problem = a.keep.trouble.clone();
+    assert!(!problem.is_empty());
+    let _ = a.setup_asks();
+    assert!(a.asks_stop() && !ends(&a));
+    std::fs::remove_dir(path).unwrap();
+    // Run only the old write. The question must not start a shutdown.
+    let answer = std::cell::RefCell::new(None);
+    run(&mut a, first, |msg| {
+        if matches!(msg, Msg::Keep(_)) {
+            answer.replace(Some(msg.clone()));
+        }
+        false
+    });
+    let answer = answer.into_inner().unwrap();
+    assert!(matches!(&answer, Msg::Keep(Event::Written(ticket, Ok(()))) if *ticket == older));
+    let _ = a.update(answer);
+    assert_eq!(a.keep.trouble, problem);
+    assert!(a.asks_stop() && !ends(&a));
+    a.ask_answer(false);
+    rest(&mut a);
+    assert!(a.keep.trouble.is_empty() && file(&home).contains("son taslak"));
+    // A late failure must not invalidate the new successful save, either.
+    let _ = a.update(Event::Written(older, Err(problem)).into());
+    assert!(a.keep.trouble.is_empty() && a.next_write().is_none());
+}

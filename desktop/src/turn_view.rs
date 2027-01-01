@@ -84,6 +84,12 @@ impl App {
                 "Yanıt, düşünmeyle birlikte sınırı aştı. Daha düşük bir çaba seç ya da soruyu böl."
             }
             Kind::Length => "Sohbeti özetlemek yer açar. Yeni bir sohbet de açabilirsin.",
+            Kind::Refused if f.safety().is_some() => {
+                "Denetim zararsız mesajlarda da yanılabilir. Amacını ve yetkini açıkça yaz, şifre ve hesap bilgisi ekleme, ya da başka bir model seç."
+            }
+            Kind::Refused if f.reviewed() => {
+                "Yapılanlar yerinde duruyor. Adımlara kendin karar vermek için “Önce sor” iznini seç, sonra devam etmesini iste."
+            }
             Kind::Refused => "Mesajını değiştirip yeniden gönderebilirsin.",
             Kind::Timeout => {
                 "Asistanın çalıştığı bilgisayarda bağlantıyı ve oturumu denetle. Tekrar göndermeden önce sohbet geçmişini kontrol et."
@@ -104,6 +110,9 @@ impl App {
             }
             Kind::Offline => {
                 "Asistanın çalıştığı bilgisayarın internet bağlantısını, varsa VPN’i denetle, sonra yeniden dene."
+            }
+            Kind::Unknown if !a.reason.is_empty() => {
+                return Some(format!("Asistanın açıklaması: {}", a.reason));
             }
             Kind::Unknown => match f.number {
                 Some(n) => {

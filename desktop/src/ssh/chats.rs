@@ -11,6 +11,8 @@ use iced::{
     widget::{Column, container},
 };
 
+mod reach;
+
 /// More rows and folders than any host sends.
 const ROWS: usize = 1000;
 const FOLDERS: usize = 256;
@@ -49,6 +51,8 @@ pub(super) struct Row {
     failed: Option<i64>,
     /// Sub-agents at work, and since when it runs.
     pub agents: usize,
+    /// Commands that go on after the answer and come to an end.
+    pub jobs: usize,
     pub since: Option<i64>,
     /// When its last answer was complete, if that was not long ago.
     answered: Option<i64>,
@@ -73,6 +77,8 @@ pub(super) struct Others {
     pub at: i64,
     /// The answers that were seen, or were there before anybody looked.
     seen: HashMap<Want, i64>,
+    /// The last answers of the tabs with a chat of it.
+    own: HashMap<Want, reach::Own>,
     /// Older ones were left out.
     more: bool,
     /// How often it was asked, and which of the questions was answered last.
@@ -127,8 +133,8 @@ impl Others {
         let seen = self.seen.get(&r.chat).copied().unwrap_or(i64::MIN);
         !r.runs && r.failed.is_some_and(|at| at > seen)
     }
-    /// Takes what was told. A chat with a tab says itself what is new in it.
-    fn hear(&mut self, v: &Value, open: impl Fn(&Want) -> bool) {
+    /// Takes what was told.
+    fn hear(&mut self, v: &Value) {
         let rows = read(v);
         if self.rows != rows {
             self.by_key.clear();
@@ -142,9 +148,8 @@ impl Others {
         self.more = v["more"] == true;
         let first = self.at == 0;
         self.at = time::now();
-        for r in &self.rows {
-            let last = r.answered.max(r.failed);
-            if let Some(at) = last.filter(|_| first || open(&r.chat)) {
+        for r in self.rows.iter().filter(|_| first) {
+            if let Some(at) = r.answered.max(r.failed) {
                 self.seen.insert(r.chat.clone(), at);
             }
         }
@@ -198,6 +203,7 @@ fn read(v: &Value) -> Vec<Row> {
             waits: Mood::parse(&get(r, "waits")).filter(|mood| mood.waits()),
             failed: r["failed"].as_i64(),
             agents: r["agents"].as_u64().unwrap_or(0).min(999) as usize,
+            jobs: r["jobs"].as_u64().unwrap_or(0).min(999) as usize,
             since: r["since"].as_i64(),
             answered: r["answered"].as_i64(),
         })
@@ -502,13 +508,15 @@ impl App {
                     && entry.rows.is_empty()
                     && entry.old.is_none()
                 {
-                    entry.hear(&cached, |_| false);
+                    entry.hear(&cached);
                     entry.at = 0;
                     self.ssh.shelf_cache.get_mut().take();
                 }
                 Task::none()
             }
             Event::Listed(id, n, answer) => {
+                let looks = self.focused && self.page == Page::Chat;
+                let looks = looks.then_some(self.current().id);
                 let known = self.ssh.chats.of.get_mut(&id);
                 let Some(others) = known.filter(|o| n > o.heard) else {
                     return Task::none();
@@ -516,11 +524,8 @@ impl App {
                 others.heard = n;
                 others.failed = answer.is_err();
                 if let Ok(v) = answer {
-                    let tabs = &self.tabs;
-                    others.hear(&v, |chat| {
-                        let space = format!("{id}#{}", chat.project);
-                        tabs.iter().any(|t| chat.is(t, &space))
-                    });
+                    others.hear(&v);
+                    others.reach(&id, &mut self.tabs, looks);
                     others.cache.save(id, n, v);
                 }
                 if self.palette_open() {

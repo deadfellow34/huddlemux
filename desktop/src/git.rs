@@ -395,10 +395,10 @@ impl App {
         let works = |t: &&crate::app::Tab| t.busy || t.helpers() > 0 || t.runs_there();
         let busy = self.tabs.iter().filter(works);
         let busy = busy.filter(|t| t.ssh.is_none());
-        let mut folders = busy.map(|t| t.chat.cwd.as_path());
+        let mut folders = busy.flat_map(crate::app::Tab::workplaces);
         folders.any(|at| {
             let named = !at.as_os_str().is_empty();
-            named && (at.starts_with(dir) || dir.starts_with(at))
+            named && (crate::apart::within(at, dir) || crate::apart::within(dir, at))
         })
     }
     /// The page is open for a folder of this computer.

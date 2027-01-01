@@ -12,7 +12,7 @@ use super::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     process::Command,
     sync::Arc,
@@ -173,13 +173,23 @@ fn unlisted(pairs: &BTreeMap<Vec<u8>, Pair>) -> impl Iterator<Item = FileChange>
 impl Inner {
     /// Remembers the last answer, because a patch is asked for right after the list of files.
     pub fn compare(&self, before: &Snapshot, after: &Snapshot) -> Result<Arc<Compared>, String> {
+        self.compare_paths(before, after, None)
+    }
+
+    pub(super) fn compare_paths(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+        paths: Option<&BTreeSet<String>>,
+    ) -> Result<Arc<Compared>, String> {
         let (old, new) = self.pair(before, after)?;
-        if let Some((a, b, known)) = &*guard(&self.compared)
+        if paths.is_none()
+            && let Some((a, b, known)) = &*guard(&self.compared)
             && (*a, *b) == (old.id, new.id)
         {
             return Ok(known.clone());
         }
-        let found = self.differ(old, new).map_err(|e| match e {
+        let found = self.differ(old, new, paths).map_err(|e| match e {
             Fail::Skip(Skip::TooSlow) => {
                 "Dosyalar zamanında karşılaştırılamadı. Biraz sonra yeniden dene.".into()
             }
@@ -187,13 +197,25 @@ impl Inner {
             Fail::Text(text) => text,
         })?;
         let found = Arc::new(found);
-        *guard(&self.compared) = Some((old.id, new.id, found.clone()));
+        if paths.is_none() {
+            *guard(&self.compared) = Some((old.id, new.id, found.clone()));
+        }
         Ok(found)
     }
 
-    fn differ(&self, before: &Record, after: &Record) -> Outcome<Compared> {
+    fn differ(
+        &self,
+        before: &Record,
+        after: &Record,
+        paths: Option<&BTreeSet<String>>,
+    ) -> Outcome<Compared> {
         let until = Instant::now() + TIME;
         let mut pairs = pairs(before, after)?;
+        // Filter before Git pairs additions with deletions. An unrelated copy
+        // created during confirmation must never stand in for a discarded file.
+        if let Some(paths) = paths {
+            pairs.retain(|path, _| std::str::from_utf8(path).is_ok_and(|p| paths.contains(p)));
+        }
         self.only_stored_anew(before, after, &mut pairs, until)?;
         if pairs.is_empty() {
             return Ok(Compared::default());
@@ -360,7 +382,9 @@ impl Inner {
                 }
                 Fail::Skip(_) => "Fark zamanında hazırlanamadı. Tek dosya seç.".into(),
                 // Git can also have cleaned up after the files were listed.
-                Fail::Text(_) if compared.lost || self.differ(old, new).is_ok_and(|c| c.lost) => {
+                Fail::Text(_)
+                    if compared.lost || self.differ(old, new, None).is_ok_and(|c| c.lost) =>
+                {
                     "Eski içerik artık Git deposunda yok, fark gösterilemiyor. Başka bir dosya seç."
                         .into()
                 }

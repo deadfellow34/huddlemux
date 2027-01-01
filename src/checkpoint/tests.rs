@@ -1,4 +1,5 @@
 use super::*;
+use std::process::Command;
 
 struct Place {
     root: PathBuf,
@@ -31,8 +32,7 @@ impl Place {
         self.root.join("store")
     }
     fn git(&self, args: &[&str]) {
-        let ran = Command::new("git")
-            .current_dir(self.repo())
+        let ran = crate::git::command(&self.repo())
             .args(args)
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
@@ -56,7 +56,7 @@ impl Place {
         Checkpoint::restore_in(&self.base(), &self.repo(), id)
     }
     fn list(&self) -> Vec<Checkpoint> {
-        Checkpoint::list_in(&self.base(), &self.repo())
+        Checkpoint::list_in(&self.base(), &self.repo()).unwrap()
     }
 }
 
@@ -72,6 +72,64 @@ fn captures_and_restores_working_tree_without_touching_head() {
     // Nothing of its own work stays behind beside the list.
     let left = fs::read_dir(p.base().join("checkpoints")).unwrap();
     assert_eq!(left.count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_checkpoint_in_a_canonical_windows_folder_round_trips() {
+    let p = Place::new("longpath");
+    fs::create_dir_all(p.base()).unwrap();
+    let base = p.base().canonicalize().unwrap();
+    p.write("a.txt", "v2\n");
+    let saved = Checkpoint::capture_in(&base, &p.repo(), "local").unwrap();
+    p.write("a.txt", "v3\n");
+    Checkpoint::restore_in(&base, &p.repo(), &saved.id).unwrap();
+    assert_eq!(p.read("a.txt").as_deref(), Some("v2\n"));
+}
+
+#[test]
+fn an_inherited_git_worktree_cannot_redirect_a_checkpoint_restore() {
+    const TEST_ROOT: &str = "HMUX_CHECKPOINT_TARGET_TEST";
+    if let Some(root) = std::env::var_os(TEST_ROOT) {
+        let root = PathBuf::from(root);
+        let (base, repo) = (root.join("store"), root.join("repo"));
+        let list = Checkpoint::list_in(&base, &repo).unwrap();
+        Checkpoint::restore_in(&base, &repo, &list[0].id).unwrap();
+        return;
+    }
+    // The two repositories share an initial tree, so the object exists in both.
+    let chosen = Place::new("selected");
+    let other = Place::new("inherited");
+    chosen.capture("v1");
+    chosen.write("a.txt", "selected edit\n");
+    other.write("a.txt", "unrelated edit\n");
+    let outcome = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", thread::current().name().unwrap()])
+        .env(TEST_ROOT, &chosen.root)
+        .env("GIT_DIR", other.repo().join(".git"))
+        .env("GIT_WORK_TREE", other.repo())
+        .output()
+        .unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    assert_eq!(other.read("a.txt").as_deref(), Some("unrelated edit\n"));
+    assert_eq!(chosen.read("a.txt").as_deref(), Some("v1\n"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_trailing_space_in_the_repository_name_never_targets_its_neighbour() {
+    let p = Place::new("trailing-space");
+    let other = p.root.join("repo ");
+    fs::create_dir(&other).unwrap();
+    p.git(&["init", "-q", "../repo "]);
+    let file = other.join("a.txt");
+    fs::write(&file, "other-v1").unwrap();
+    let cp = Checkpoint::capture_in(&p.base(), &other, "other").unwrap();
+    fs::write(&file, "other-v2").unwrap();
+    p.write("a.txt", "neighbour-v2");
+    Checkpoint::restore_in(&p.base(), &other, &cp.id).unwrap();
+    assert_eq!(p.read("a.txt").as_deref(), Some("neighbour-v2"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "other-v1");
 }
 
 #[test]
@@ -196,8 +254,7 @@ fn a_checkpoint_that_git_has_cleaned_up_touches_nothing() {
     let cp = p.capture("İlk");
     p.write("a.txt", "v3\n");
     p.write("b.txt", "v3\n");
-    let out = Command::new("git")
-        .current_dir(p.repo())
+    let out = crate::git::command(&p.repo())
         .args(["rev-parse", &format!("{}:b.txt", cp.tree)])
         .output()
         .unwrap();
@@ -222,7 +279,7 @@ fn snapshots_that_are_taken_at_once_all_stay_in_the_list() {
             all.spawn(move || Checkpoint::capture_in(base, repo, &format!("{n}")).unwrap());
         }
     });
-    assert_eq!(Checkpoint::list_in(&base, &repo).len(), 6);
+    assert_eq!(Checkpoint::list_in(&base, &repo).unwrap().len(), 6);
 }
 
 #[test]
@@ -308,4 +365,105 @@ fn nothing_is_restored_while_a_snapshot_is_taken() {
     drop(coming);
     p.restore(&cp.id).unwrap();
     assert_eq!(p.read("a.txt").unwrap(), "v2\n");
+}
+
+#[test]
+fn a_snapshot_holds_the_whole_worktree_but_not_a_nested_repository() {
+    let p = Place::new("siblings");
+    p.write("one/a", "1");
+    p.write("two/b", "2");
+    let base = p.base();
+    let two = p.repo().join("two");
+    let old = Checkpoint::capture_in(&base, &two, "old").unwrap();
+    p.git(&["init", "-q", "two/separate"]);
+    p.write("one/a", "3");
+    let mark = Checkpoint::coming_in(&base, &p.repo().join("one")).unwrap();
+    assert!(Checkpoint::is_taken(&base, &two));
+    assert!(Checkpoint::is_taken(&base, &p.repo()));
+    assert!(!Checkpoint::is_taken(&base, &two.join("separate")));
+    assert_eq!(
+        Checkpoint::restore_in(&base, &two, &old.id).unwrap_err(),
+        COMING
+    );
+    drop(mark);
+    assert!(!Checkpoint::is_taken(&base, &two));
+    assert_eq!(Checkpoint::list_in(&base, &two).unwrap(), [old]);
+}
+
+#[test]
+fn an_edit_while_the_restore_waits_for_the_backup_list_survives() {
+    let p = Place::new("edit");
+    let cp = p.capture("v1");
+    // The interrupted restore must not evict an older checkpoint, either.
+    let mut full = vec![cp.clone()];
+    full.extend((1..MAX_CHECKPOINTS).map(|i| Checkpoint {
+        id: format!("cp-{i}"),
+        ..cp.clone()
+    }));
+    let list = Checkpoint::store_path(&p.base(), &p.repo());
+    fs::write(&list, encode_list(&full)).unwrap();
+    assert_eq!(p.list(), full);
+    p.write("a.txt", "v2\n");
+    let blob = crate::git::command(&p.repo())
+        .args(["hash-object", "a.txt"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(blob.stdout).unwrap();
+    let blob = p
+        .repo()
+        .join(".git/objects")
+        .join(&id[..2])
+        .join(id[2..].trim());
+    // The object exists once Git took the old bytes. The list lock stops the
+    // restore before it can write, without relying on how long Git takes.
+    let lock = Checkpoint::locks(&p.base(), &p.repo()).with_extension("lock");
+    let result = thread::scope(|all| {
+        let held = system::lock(&lock, true).unwrap();
+        let work = all.spawn(|| p.restore(&cp.id));
+        let start = std::time::Instant::now();
+        while !blob.exists() && !work.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(blob.exists() && !work.is_finished());
+        let marked = Checkpoint::is_taken(&p.base(), &p.repo());
+        p.write("a.txt", "v3\n");
+        drop(held);
+        (work.join().unwrap(), marked)
+    });
+    assert_eq!(p.read("a.txt").as_deref(), Some("v3\n"));
+    assert!(result.0.is_err() && result.1);
+    assert_eq!(p.list(), full);
+    assert!(!Checkpoint::is_taken(&p.base(), &p.repo()));
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_never_replaced() {
+    let p = Place::new("unread");
+    let first = p.capture("ilk");
+    let list = Checkpoint::store_path(&p.base(), &p.repo());
+    let duplicates = encode_list(&[first.clone(), first.clone()]);
+    for text in [
+        "",
+        "{",
+        r#"{"items":"x"}"#,
+        r#"{"items":[{"id":"cp-1","tree":"beefbad","label":"one","at":0}],"items":[]}"#,
+        r#"{"items":[{"id":"cp-1","tree":"beefbad","label":"one","at":4,"at":0}]}"#,
+        r#"{"items":[{"id":"cp-1","tree":null}]}"#,
+        r#"{"items":[{"id":"cp-1","tree":"beefbad","label":"one","at":"yesterday"}]}"#,
+        &duplicates,
+    ] {
+        fs::write(&list, text).unwrap();
+        assert!(Checkpoint::capture_in(&p.base(), &p.repo(), "yeni").is_err());
+        assert!(
+            p.restore(&first.id)
+                .unwrap_err()
+                .contains("Liste okunamadı")
+        );
+        assert_eq!(fs::read_to_string(&list).unwrap(), text);
+    }
+    fs::remove_file(&list).unwrap();
+    // Neither is one that only does not open.
+    fs::create_dir(&list).unwrap();
+    assert!(Checkpoint::list_in(&p.base(), &p.repo()).is_err());
 }

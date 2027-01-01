@@ -64,7 +64,7 @@ fn a_way_to_a_server_is_there_for_as_long_as_the_server_and_its_chat() {
     let by = By::Chore(tab, "b1".into());
     let way = lead(&a, by);
     let _ = a.update(Act::Ready(way.clone()).into());
-    assert_eq!(a.leads, [way.clone()]);
+    assert_eq!(a.leads.as_slice(), std::slice::from_ref(&way));
     a.servers_follow();
     assert_eq!(a.leads.len(), 1);
     a.tab().left_running(Vec::new());
@@ -78,22 +78,41 @@ fn a_way_to_a_server_is_there_for_as_long_as_the_server_and_its_chat() {
     assert!(a.leads.is_empty(), "no such task runs there");
 }
 #[cfg(unix)]
+fn test_tunnel(of: &str) -> Tunnel {
+    // The OS can reuse a free port between selection and OpenSSH starting up.
+    for attempt in 1..=5 {
+        let port = local_for(1).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "server::tests::a_tunnel_that_nobody_needs_any_more_ends",
+        ])
+        .env("HUDDLEMUX_TEST_TUNNEL_PORT", port.to_string());
+        match Tunnel::open(of.into(), "Ofis".into(), cmd, port, 5173) {
+            Ok(tunnel) => return tunnel,
+            Err(e) if attempt < 5 && e.contains("portu kullanılıyor") => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(unix)]
 #[test]
 fn a_tunnel_that_nobody_needs_any_more_ends() {
+    // Only the child started by Tunnel::open listens, after the port check.
+    if let Ok(port) = std::env::var("HUDDLEMUX_TEST_TUNNEL_PORT") {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+        listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
     let mut a = far();
     let way = lead(&a, By::Chore(a.current().id, "b1".into()));
-    let port = local_for(1).unwrap();
+    let tunnel = test_tunnel(&way.of);
+    let port = tunnel.local_port;
     let way = Lead { local: port, ..way };
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 30"]);
-    // Somebody answers a moment later, as OpenSSH does.
-    let answers = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        let there = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        there.accept().map(drop)
-    });
-    let tunnel = Tunnel::open(way.of.clone(), "Ofis".into(), cmd, port, 5173).unwrap();
-    answers.join().unwrap().unwrap();
     a.extra.suite.tunnels.lock().unwrap().push(tunnel);
     a.leads.push(way.clone());
     assert_eq!(a.leads_to(&way.of, 5173), Some(port));

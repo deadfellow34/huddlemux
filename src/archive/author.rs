@@ -449,6 +449,6 @@ mod tests {
         let last = search.read(&log, None, over).unwrap();
         let first = search.read(&log, Some(last - 60), over).unwrap();
         assert_eq!(last - first, 24 * 3600);
-        fs::remove_dir_all(&place).unwrap()
+        crate::git::fixture::remove_project(&place).unwrap()
     }
 }

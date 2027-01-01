@@ -339,18 +339,23 @@ impl Session {
         }
     }
     /// Waits for the end of the program and gives its code. Only one may wait.
-    pub fn wait(&self) -> i32 {
+    pub fn wait_checked(&self) -> io::Result<i32> {
         let mut code = 0;
         // SAFETY: the handle stays open as long as `self` lives.
-        unsafe {
-            WaitForSingleObject(raw(&self.process), INFINITE);
-            let _ = GetExitCodeProcess(raw(&self.process), &mut code);
-        }
+        let result = unsafe {
+            if WaitForSingleObject(raw(&self.process), INFINITE) == WAIT_OBJECT_0 {
+                GetExitCodeProcess(raw(&self.process), &mut code)
+                    .map(|()| code.cast_signed())
+                    .map_err(io::Error::other)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
         thread::sleep(LAST);
         // Before the console closes: it might wait for one of them.
         self.sweep();
         self.shut();
-        code.cast_signed()
+        result
     }
     /// Ends it: first as a console does that is closed, and by force when that is not
     /// enough. Somebody has to wait for it and to read meanwhile.

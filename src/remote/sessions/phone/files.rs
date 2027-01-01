@@ -43,10 +43,8 @@ fn named(at: &str) -> Option<(String, &str)> {
             (path.to_owned(), &rest[path.len()..])
         }
     };
-    let far = |c: char| matches!(c, '/' | '\\');
     // An address of another computer would be looked for in the network.
-    let far = path.starts_with(far) && path[1..].starts_with(far);
-    (!far && Path::new(&path).is_absolute()).then_some((path, rest))
+    picture::local_path(Path::new(&path)).then_some((path, rest))
 }
 /// The files that a message names with their whole path, as the app writes it for one that
 /// lies outside of the project.
@@ -61,6 +59,27 @@ fn mentions(text: &str) -> Vec<String> {
     let paths = spots.filter_map(|(i, _)| Some(named(&text[i..])?.0));
     paths.take(MOST).collect()
 }
+/// A log and the local settings may spell the same drive as C: or \\?\C:.
+/// Compare only the drive letters that way. Keep the original path for disk access.
+fn below(path: &Path, folder: &Path) -> bool {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix::{Disk, VerbatimDisk};
+        let mut parts = path.components();
+        folder.components().all(|part| match (parts.next(), part) {
+            (Some(Component::Prefix(a)), Component::Prefix(b)) => matches!(
+                (a.kind(), b.kind()),
+                (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) if a == b
+            ),
+            (got, want) => got == Some(want),
+        })
+    }
+    #[cfg(not(windows))]
+    path.starts_with(folder)
+}
 /// The message without the line that names what came over SSH. The program wrote that line.
 fn written<'t>(text: &'t str, own: Option<&Path>) -> &'t str {
     let Some(at) = text.rfind("Ekteki dosya") else {
@@ -74,11 +93,7 @@ fn written<'t>(text: &'t str, own: Option<&Path>) -> &'t str {
         return text;
     };
     while !rest.is_empty() {
-        let brought = |path: &str| {
-            let path = Path::new(path);
-            path.starts_with(own) && !path.components().any(|c| c.as_os_str() == "..")
-        };
-        match named(rest).filter(|(path, _)| brought(path)) {
+        match named(rest).filter(|(path, _)| below(Path::new(path), own)) {
             Some((_, behind)) => rest = behind.trim_start(),
             None => return text,
         }
@@ -88,8 +103,7 @@ fn written<'t>(text: &'t str, own: Option<&Path>) -> &'t str {
 /// How large a file is that a message names. Only what lies in the folder of the user is looked
 /// at: a drive in the network that no longer answers would hold up the share.
 fn size(path: &Path, home: Option<&Path>) -> Option<u64> {
-    let up = |c: Component<'_>| c == Component::ParentDir;
-    if !path.starts_with(home?) || path.components().any(up) {
+    if !below(path, home?) {
         return None;
     }
     let about = fs::metadata(path).ok()?;

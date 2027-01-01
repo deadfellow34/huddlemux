@@ -23,8 +23,10 @@ const FEED: &str = include_str!("../../../src/remote/feed.js");
 const PERMIT_CSS: &str = include_str!("../../../src/remote/permit.css");
 const PERMIT: &str = include_str!("../../../src/remote/permit.js");
 const HERALD: &str = include_str!("../../../src/remote/herald.js");
+const ATTACH: &str = include_str!("../../../src/remote/attachments.js");
+const ATTACH_CSS: &str = include_str!("../../../src/remote/attachments.css");
 /// The scripts of both pages, in the order in which they are joined.
-const SCRIPTS: [&str; 7] = [RENDER, PARTS, STEPS, FACTS, FEED, PERMIT, HERALD];
+const SCRIPTS: [&str; 8] = [RENDER, PARTS, STEPS, FACTS, FEED, PERMIT, HERALD, ATTACH];
 /// What each page adds: its name, its markup, its look and what it does.
 const PAGES: [[&str; 4]; 2] = [
     [
@@ -117,7 +119,9 @@ fn the_pages_have_the_colours_of_the_app() {
     }
     // Everything else names a role, so that no theme can miss a colour.
     let [desktop, terminal] = PAGES.map(|page| page[2]);
-    for css in [rest, FEED_CSS, FACTS_CSS, PERMIT_CSS, desktop, terminal] {
+    for css in [
+        rest, FEED_CSS, FACTS_CSS, PERMIT_CSS, ATTACH_CSS, desktop, terminal,
+    ] {
         assert!(!css.contains(": #") && !css.contains(" #fff"));
     }
 }
@@ -225,7 +229,7 @@ fn the_server_hands_out_the_whole_page() {
         get("/style.css"),
         (
             "text/css",
-            [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css]
+            [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css, ATTACH_CSS]
                 .join("\n")
                 .as_str()
         )
@@ -254,7 +258,7 @@ fn nothing_in_the_markup_and_the_look_works_around_the_policy() {
         assert!(!html.split_whitespace().any(handler), "{name}");
         // Nothing moves by itself, so there is nothing to switch off either.
         for forbidden in ["url(", "@import", "@font-face", "animation", "transition"] {
-            for css in [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css] {
+            for css in [LOOK, FEED_CSS, FACTS_CSS, PERMIT_CSS, css, ATTACH_CSS] {
                 assert!(!css.contains(forbidden), "{name}: {forbidden}");
             }
         }
@@ -278,13 +282,14 @@ fn no_script_makes_markup_or_keeps_what_it_saw() {
         "Function(",
         "import(",
         ".href",
-        ".src",
         ".cookie",
         "sessionStorage",
         "indexedDB",
     ] {
         assert!(!all.contains(forbidden), "{forbidden}");
     }
+    assert_eq!(all.matches(".src").count(), 1);
+    assert!(ATTACH.contains(r#"url.startsWith("blob:")"#) && ATTACH.contains("image.src = url"));
     // The only address is the name of the drawing language.
     assert_eq!(all.matches("://").count(), 1);
     assert!(PARTS.contains("\"http://www.w3.org/2000/svg\""));

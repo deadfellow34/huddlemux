@@ -226,6 +226,17 @@ impl App {
                 return stack![self.scrim(Msg::Escape, false), menu].into();
             }
             Some(Popup::Chat) => {
+                let t = self.current();
+                if !t.pending.is_empty()
+                    || t.busy && t.ssh.as_ref().is_some_and(|s| !s.lost && s.key != 0)
+                {
+                    let label = if t.pending.is_empty() {
+                        "İzinleri yenile"
+                    } else {
+                        "İsteği göster"
+                    };
+                    items = items.push(entry("shield", label, Msg::ReviewRequests(t.id), false, c));
+                }
                 items = items.push(order(
                     "search",
                     "Bu sohbette ara",

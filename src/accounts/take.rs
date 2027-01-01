@@ -213,13 +213,32 @@ impl Shelf {
 fn imported(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     let path = if cfg!(windows) {
-        path.replace('\\', "/")
+        crate::editors::plain(path).replace('\\', "/")
     } else {
         path.into()
     };
     let plain = !path.contains(|c: char| c.is_control() || c == '\\');
     plain.then(|| format!("@{}\n", path.replace(' ', "\\ ")))
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_imports_use_the_drive_or_share_without_the_verbatim_prefix() {
+    for (input, expected) in [
+        (
+            r"\\?\D:\İş klasörü\CLAUDE.md",
+            "@D:/İş\\ klasörü/CLAUDE.md\n",
+        ),
+        (
+            r"\\?\UNC\server\share\CLAUDE.md",
+            "@//server/share/CLAUDE.md\n",
+        ),
+        (r"D:\work\CLAUDE.md", "@D:/work/CLAUDE.md\n"),
+    ] {
+        assert_eq!(imported(Path::new(input)).as_deref(), Some(expected));
+    }
+}
+
 /// Before a chat of a further account starts: its settings, and what the program has to be
 /// told besides them.
 pub(crate) fn prepare(chat: &Chat) -> Result<Vec<std::ffi::OsString>, String> {

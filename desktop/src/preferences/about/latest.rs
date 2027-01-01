@@ -13,7 +13,7 @@ const MOST: usize = 1024 * 1024;
 pub struct Version([u64; 3]);
 impl Version {
     /// The name of a release: "v0.9.4". Anything else is not one.
-    fn read(tag: &str) -> Option<Self> {
+    pub(super) fn read(tag: &str) -> Option<Self> {
         let mut parts = tag.strip_prefix('v')?.split('.');
         let mut next = || {
             let part = parts.next()?;

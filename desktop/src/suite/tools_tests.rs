@@ -380,8 +380,37 @@ fn an_older_host_is_not_taken_for_a_clean_project() {
     );
 }
 
+/// Use a private shell preference on Windows. Wine's PowerShell stub reports
+/// success for every command, and the shell choice is shared by worker threads.
+pub(super) fn with_test_shell(check: fn(&str)) {
+    if !cfg!(windows) {
+        return check("exit");
+    }
+    const CHILD: &str = "HUDDLEMUX_TEST_CMD";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(huddlemux_core::jobs::shell_reader().unwrap().id, "cmd");
+        return check("exit /b");
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("shell"), "cmd").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("HUDDLEMUX_HOME", home.path())
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn a_hook_that_fails_is_told_and_one_that_works_is_quiet() {
+    with_test_shell(check_hook_exit);
+}
+
+fn check_hook_exit(exit: &str) {
     let run = |line: &str| {
         let dir = tempfile::tempdir().unwrap();
         let mut a = App::new().0;
@@ -396,8 +425,8 @@ fn a_hook_that_fails_is_told_and_one_that_works_is_quiet() {
         carry(&mut a, task);
         a.toast.take().map(|t| format!("{t:?}"))
     };
-    assert_eq!(run("exit 0"), None);
-    let told = run("exit 7").unwrap();
+    assert_eq!(run(&format!("{exit} 0")), None);
+    let told = run(&format!("{exit} 7")).unwrap();
     assert!(
         told.contains("Proje kancası çalışmadı. Çıkış kodu 7."),
         "{told}"

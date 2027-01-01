@@ -288,6 +288,7 @@ Arkadaki iş bitince asistan kendisi devam etti	The assistant went on by itself 
 Asistan hedefi için kendisi devam etti	The assistant went on by itself for its goal
 yeni başladı	just started
 {n} dakikadır	for {n} minutes
+Yanıt hazır · {n} komut	Answer ready · {n} commands
 {n} komut arkada çalışıyor	{n} commands run in the background
 Arkada çalışanlar	Running in the background
 Arkada çalışıyor: {}	Running in the background: {}
@@ -393,6 +394,7 @@ Yanıta iletilir	Steers the answer
 Yanıt bitince gider. {other} onu çalışan yanıta iletir.	Goes out when the answer is done. {other} passes it to the running answer.
 Yanıt sürerken yazdığın mesaj	A message written while an answer runs
 Önceki istek sürüyor. Bitince yeniden gönder, yazdıkların duruyor.	The earlier request is still running. Send again when it is done, what you wrote is kept.
+Şu an “{real}” sürüyor. “{picked}” uygulanamadı. {why}	“{real}” is still in force. Couldn’t apply “{picked}”. {why}
 Önce sıradaki mesaj gidecek. Yazdıkların duruyor.	The queued message goes first. What you wrote is kept.
 Mesajın gönderilmedi. Yazdıkların duruyor.	Your message was not sent. What you wrote is kept.
 Proje dosyaları okunuyor…	Reading the project files…
@@ -717,6 +719,7 @@ Commit’lerin içini görmek için o bilgisayardaki Huddlemux’u güncelle.	Up
 Henüz commit yok.	No commits yet.
 İlk commit burada görünür.	The first commit appears here.
 Henüz gönderilmedi	Not pushed yet
+Teslimi denetle	Check delivery
 Bu dal buradan ayrıldı	This branch starts here
 Sormak istediğin satırları yanlarındaki + ile seç.	Choose the lines you want to ask about with the + beside them.
 {n} satır seçildi	{n} lines selected
@@ -1816,7 +1819,6 @@ Son görülme {}	Last seen {}
 Eşleşme {}	Paired {}
 Erişimi kes	Revoke access
 Tüm erişimleri kes	Revoke all access
-Başka bir Huddlemux penceresi kaydediyor, yeniden dene.	Another Huddlemux window is saving, try again.
 Tablo okunamadı.	The table could not be read.
 Tablo kaydedilemedi: {e} Dosya Excel’de açıksa önce kapat.	The table could not be saved: {e} Close the file first if it is open in Excel.
 İstem silinemedi. {why}	The prompt could not be deleted. {why}
@@ -2351,7 +2353,6 @@ Klasör: {} · {name}	Folder: {} · {name}
 Klasör: {}	Folder: {}
 Yeni sohbette seçtiğin model, çaba ve izinler geçerli. Asistan izin isterse iş seni bekler.	The model, effort and permissions you chose for new chats apply. If the assistant asks for permission the job waits for you.
 İşi değiştir	Change job
-Zamanlanmış işler okunamadı. {e}	The scheduled jobs could not be read. {e}
 Sohbet listede yok. Önce {name} bilgisayarına bağlan.	The chat is not in the list. First connect to {name}.
 Olmadı	Did not work
  · {} sürdü	 · took {}
@@ -2451,6 +2452,7 @@ Aranan yerler ve kurulum adımları Bağlantılar’da.	The places searched and 
 Ne zaman yenileneceği Kullanım sayfasında.	The Usage page shows when it resets.
 Yanıt, düşünmeyle birlikte sınırı aştı. Daha düşük bir çaba seç ya da soruyu böl.	The answer went over the limit together with the thinking. Choose a lower effort or split the question.
 Sohbeti özetlemek yer açar. Yeni bir sohbet de açabilirsin.	Summarising the chat makes room. You can also open a new chat.
+Denetim zararsız mesajlarda da yanılabilir. Amacını ve yetkini açıkça yaz, şifre ve hesap bilgisi ekleme, ya da başka bir model seç.	The check can be wrong about harmless messages too. Say clearly what you want and that you are allowed to, leave out passwords and account details, or choose another model.
 Mesajını değiştirip yeniden gönderebilirsin.	You can change your message and send it again.
 Yapılanlar yerinde duruyor. Uzun bir komut çalışıyorduysa bittiğini denetle, sonra “devam et” yazabilirsin.	What was done stays in place. If a long command was running, check that it finished, then you can write “continue”.
 Yapılanlar yerinde duruyor. Yeni mesajın programı yeniden başlatır. Sürerse Bağlantılar’da girişi ve sürümü denetle.	What was done stays in place. Your next message starts the program again. If it keeps happening, check the sign-in and the version in Connections.
@@ -3126,6 +3128,8 @@ Sona erdi	Ended
 Biraz bekleyip yeniden dene.	Wait a while and try again.
 Bu senden kaynaklanmıyor. Biraz bekleyip yeniden dene, sürerse başka bir model seç.	This is not caused by you. Wait a while and try again, and choose another model if it goes on.
 Asistanın çalıştığı bilgisayarın internet bağlantısını, varsa VPN’i denetle, sonra yeniden dene.	Check the internet connection of the computer the assistant runs on, and the VPN if there is one, then try again.
+Yapılanlar yerinde duruyor. Adımlara kendin karar vermek için “Önce sor” iznini seç, sonra devam etmesini iste.	What was done stays. To decide about the steps yourself, choose the permission “Ask first”, then ask it to go on.
+Asistanın açıklaması: {}	What the assistant said: {}
 Asistan bir neden bildirmedi.	The assistant gave no reason.
 bitmeden kesildi	cut off before the end
 Kalan kota	Remaining limits
@@ -4856,11 +4860,14 @@ Bütün klasörlerin mesajlarında ara	Search the messages of all folders
 Uzak bilgisayardaki Huddlemux’u güncelle	Update Huddlemux on the remote computer
 Uzak bilgisayarın yanıtı okunamadı.	The answer of the remote computer could not be read.
 Huddlemux son açılışta beklenmedik biçimde kapandı. Nerede olduğu kaydedildi.	Huddlemux closed unexpectedly last time. The place of the fault was noted down.
+Huddlemux son açılışta yanıt vermeyi bıraktı. Nerede takıldığı kaydedildi.	Huddlemux stopped responding last time. What it was doing was noted down.
+Ekran kartıyla bağlantı bu açılışta {} kez koptu, görüntü yeniden kuruldu.	The connection to the graphics card was lost {} times since the start, and the picture was set up again.
 Kaydı göster	Show the record
 Terminal	Terminal
 Terminali aç	Open the terminal
 Terminal aç	Open a terminal
 Terminal başlatılamadı.	The terminal could not be started.
+Terminalin çıkış kodu alınamadı.	The terminal exit code could not be read.
 Ayrı terminal penceresinde aç	Open in a separate terminal window
 Yeni terminaller bununla açılır. Otomatik: varsa PowerShell 7, yoksa Windows’un PowerShell’i.	New terminals open with it. Automatic: PowerShell 7 if installed, otherwise the PowerShell of Windows.
 Yeni terminaller bununla açılır, ! ile yazdığın satırlar da bunda çalışır.	New terminals open with it, and lines you write with ! run in it too.
@@ -6199,7 +6206,9 @@ En son hangi asistanı, modeli ve çabayı kullandıysan. SSH sohbetlerinde mode
 Her yeni sohbet aşağıda seçtiklerinle başlar, SSH ile açtıkların da.	Every new chat starts with what you choose below, also those you open over SSH.
 Her yeni sohbet aşağıda seçtiklerinle başlar.	Every new chat starts with what you choose below.
 Bir bilgisayarda kurulu değilse açık sohbetin asistanı seçilir.	Where it is not installed, the assistant of the open chat is taken.
-Hiç sormaz. Proje dışındaki dosyalar ve komutlar da serbesttir.	Never asks. Files and commands outside the project are free as well.
+Bu yanıt için Tam yetki seçimini yeniden onayla.	Confirm full access again for this reply.
+“{picked}” sonraki mesajında geçerli olur.	“{picked}” takes effect with your next message.
+Standart izinler şimdi onaylanır. Asistanın modu sonraki mesajda değişir.	Standard requests are approved now. The assistant switches modes with your next message.
 Model ve çaba	Model and effort
 Bu çaba kotanı hızlı tüketir.	This effort uses up your quota fast.
 Asistan seçer	The assistant decides
@@ -6344,3 +6353,20 @@ Alt ajan takibi	Watching subagents
 Alt ajana mesaj	Message to a subagent
 Alt ajanı durdurma	Stopping a subagent
 Codex ajanı {n}	Codex agent {n}
+Otomatik çalıştırmalar	Automatic runs
+Uzak bilgisayarın kuralları okunamadı. Orada Huddlemux’u güncelleyip yeniden dene.	The rules of the other computer could not be read. Update Huddlemux there and try again.
+Zamanlanmış işler gönderilemiyor.	Scheduled jobs cannot be sent.
+Sıra başka bir pencerede değişti. Güncel hâli aşağıda duruyor. Gitmesi için “Sırayı sürdür” düğmesine bas.	The queue was changed in another window. Its current state is shown below. Press “Resume queue” to send it.
+Giden mesaj henüz okunmadı. Okununca “Sırayı sürdür” düğmesine yeniden bas.	The message on its way has not been read yet. Press “Resume queue” again once it has.
+Önce taslağını gönder veya temizle. Bekleyen mesajın ve ekleri duruyor.	Send or clear your draft first. The waiting message and its attachments are still here.
+İsteği göster	Show request
+Mesaja dön	Back to message
+İsteği küçült	Collapse request
+{age} dk bekliyor	Waiting for {age} min
+{} · {age} dk	{} · {age} min
+{} bir dakikadır izin bekliyor.	{} has been waiting for approval for a minute.
+Uzak izin isteğinin süresi doldu.	The remote approval request expired.
+Uzak bilgisayarda bekleyen izin isteği yok.	No pending permission requests on the remote computer.
+İzin için kalan süre yaklaşık {minutes} dk	About {minutes} min left to respond
+İzinleri yenile	Refresh permissions
+Zamanlanmış işleri değiştirmek için uzak bilgisayardaki Huddlemux’u güncelle.	Update Huddlemux on the remote computer to change scheduled jobs.

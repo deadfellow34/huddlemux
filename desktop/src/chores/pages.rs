@@ -74,12 +74,13 @@ impl Tab {
 }
 impl App {
     pub(crate) fn chore_pages(&self) -> Subscription<Msg> {
-        let t = self.current();
-        let rows = t.chores().iter().filter(|c| c.log != Log::None);
-        let rows: Vec<_> = rows.filter(|_| t.ssh.is_none()).cloned().collect();
-        if rows.is_empty() {
-            return Subscription::none();
-        }
-        Subscription::run_with(Arc::new(Watch { tab: t.id, rows }), told)
+        // Also of the chats behind: only a page tells a server from work that ends.
+        let ours = self.tabs.iter().filter(|t| t.ssh.is_none());
+        Subscription::batch(ours.filter_map(|t| {
+            let rows = t.chores().iter().filter(|c| c.log != Log::None);
+            let rows: Vec<_> = rows.cloned().collect();
+            let watch = Arc::new(Watch { tab: t.id, rows });
+            (!watch.rows.is_empty()).then(|| Subscription::run_with(watch, told))
+        }))
     }
 }

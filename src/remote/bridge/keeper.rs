@@ -35,6 +35,10 @@ const KEEPER: &str = "remote-keeper.version";
 pub const FEATURE: &str = "timed";
 /// In the hello of a host that can send one only once.
 pub const ONCE: &str = "timed-once-v1";
+/// This host checks an order's revision under the same lock that saves it.
+pub const REVISIONS: &str = "timed-revisions-v1";
+pub const STALE_ORDER: &str =
+    "Zamanlanmış iş başka bir pencerede değişti veya silindi. Listeyi yenile.";
 const FILE: &str = "remote-timed.json";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// So many are kept, of all projects.
@@ -51,6 +55,7 @@ const LOOK: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Order {
     pub id: u64,
+    pub revision: u64,
     /// The host fills it in, and the next one too.
     pub project: String,
     pub provider: String,
@@ -81,6 +86,8 @@ pub struct Run {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Book {
+    /// IDs retired by deletion stay retired even when the last row is gone.
+    issued: u64,
     orders: Vec<Order>,
     runs: Vec<Run>,
     /// The version that keeps them. An older program makes room for it.
@@ -96,8 +103,9 @@ struct End {
 impl Order {
     fn write(&self) -> String {
         format!(
-            r#"{{"id":{},"project":{},"provider":{},"text":{},"edits":{},"at":{},"days":{},"once":{},"on":{},"last":{}}}"#,
+            r#"{{"id":{},"revision":{},"project":{},"provider":{},"text":{},"edits":{},"at":{},"days":{},"once":{},"on":{},"last":{}}}"#,
             self.id,
+            self.revision,
             quote(&self.project),
             quote(&self.provider),
             quote(&self.text),
@@ -118,6 +126,10 @@ impl Order {
         let days = v["days"].number::<u8>()? & timetable::ALL_DAYS;
         Some(Self {
             id: v["id"].number()?,
+            revision: match v["revision"] {
+                Value::Null => 0,
+                _ => v["revision"].number()?,
+            },
             project: v["project"].text().into(),
             provider: v["provider"].text().into(),
             text: text.into(),
@@ -140,8 +152,9 @@ impl Order {
     /// It went out, or its hour has gone by. One that goes out once is over then.
     fn goes(&mut self, now: i64) -> Option<i64> {
         let day = self.slot(now);
-        if self.once && (day.is_some() || timetable::missed(now, self.at, self.last)) {
-            self.on = false
+        if self.on && self.once && (day.is_some() || timetable::missed(now, self.at, self.last)) {
+            self.on = false;
+            self.revision = self.revision.saturating_add(1);
         }
         day
     }
@@ -193,22 +206,28 @@ fn edit<T>(home: &Path, change: impl FnOnce(&mut Book) -> T) -> Result<T, String
     let old = match fs::read(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Book::default(),
         Err(e) => return Err(said(e)),
-        Ok(data) => {
-            let v = json::parse(&data).ok_or("Zamanlanmış işler okunamadı.")?;
-            Book {
-                orders: v["orders"].items().iter().filter_map(Order::read).collect(),
-                runs: v["runs"].items().iter().filter_map(Run::read).collect(),
-                keeper: v["keeper"].text().into(),
-            }
-        }
+        Ok(data) => json::parse(&data)
+            .and_then(|v| Book::read(&v))
+            .ok_or("Zamanlanmış işler okunamadı.")?,
     };
     let mut new = old.clone();
     let out = change(&mut new);
-    let extra = new.runs.len().saturating_sub(RUNS);
-    new.runs.drain(..extra);
+    // A missing live row is also the keeper's cancellation signal. Trim
+    // completed history, never the record of a still-running worker.
+    let mut extra = new.runs.len().saturating_sub(RUNS);
+    new.runs.retain(|r| {
+        if extra == 0 || r.state == "runs" {
+            return true;
+        }
+        extra -= 1;
+        false
+    });
     if new != old {
-        system::atomic(&file, write(&new.orders, &new.runs, &new.keeper).as_bytes())
-            .map_err(said)?
+        system::atomic(
+            &file,
+            write(&new.orders, &new.runs, &new.keeper, new.issued).as_bytes(),
+        )
+        .map_err(said)?
     }
     Ok(out)
 }
@@ -216,15 +235,87 @@ fn write<'a>(
     orders: impl IntoIterator<Item = &'a Order>,
     runs: impl IntoIterator<Item = &'a Run>,
     keeper: &str,
+    issued: u64,
 ) -> String {
     let orders: Vec<_> = orders.into_iter().map(Order::write).collect();
     let runs: Vec<_> = runs.into_iter().map(Run::write).collect();
     format!(
-        r#"{{"orders":[{}],"runs":[{}],"keeper":{}}}"#,
+        r#"{{"orders":[{}],"runs":[{}],"keeper":{},"issued":{issued}}}"#,
         orders.join(","),
         runs.join(","),
         quote(keeper)
     )
+}
+impl Book {
+    fn read(v: &Value<'_>) -> Option<Self> {
+        let (Value::Array(orders), Value::Array(runs)) = (&v["orders"], &v["runs"]) else {
+            return None;
+        };
+        if !v.unique_object() || !orders.iter().chain(runs).all(Value::unique_object) {
+            return None;
+        }
+        // A wire request may lack a day since the host assigns it, but
+        // every persisted order must record the last eligible day.
+        let mut seen = std::collections::HashSet::new();
+        let orders: Vec<_> = orders
+            .iter()
+            .map(|v| {
+                let order = Order::read(v)?;
+                v["last"].number::<i64>()?;
+                (order.id != 0 && seen.insert(order.id)).then_some(order)
+            })
+            .collect::<Option<_>>()?;
+        let runs: Vec<_> = runs.iter().map(Run::read).collect::<Option<_>>()?;
+        let prior = match v["issued"] {
+            Value::Null => 0,
+            _ => v["issued"].number()?,
+        };
+        let issued = orders
+            .iter()
+            .map(|o| o.id)
+            .chain(runs.iter().map(|r| r.order))
+            .fold(prior, u64::max);
+        Some(Self {
+            issued,
+            orders,
+            runs,
+            keeper: v["keeper"].text().into(),
+        })
+    }
+
+    fn put(&mut self, mut new: Order, guarded: bool) -> Result<(), String> {
+        if let Some(old) = self
+            .orders
+            .iter_mut()
+            .find(|o| o.project == new.project && o.id == new.id)
+        {
+            if old.revision != new.revision {
+                return Err(STALE_ORDER.into());
+            }
+            new.revision = old.revision.checked_add(1).ok_or(BAD)?;
+            *old = new;
+            return Ok(());
+        }
+        // A new client always creates with zero. Older windows suggest a
+        // timestamp. It may collide with another project's live row, but
+        // must never bring a retired ID back to life.
+        let retired = new.id <= self.issued && !self.orders.iter().any(|o| o.id == new.id);
+        if new.revision != 0 || new.id != 0 && (guarded || retired) {
+            return Err(STALE_ORDER.into());
+        }
+        if self.orders.len() >= ORDERS {
+            return Err(format!("Uzak bilgisayarda en çok {ORDERS} iş tutulur."));
+        }
+        // Legacy timestamps use seconds. An arbitrary oversized suggestion
+        // cannot exhaust the server's counter.
+        if new.id > i64::MAX as u64 {
+            return Err(BAD.into());
+        }
+        self.issued = self.issued.checked_add(1).ok_or(BAD)?.max(new.id);
+        new.id = self.issued;
+        self.orders.push(new);
+        Ok(())
+    }
 }
 /// Whether this only looks.
 pub(super) fn looks(action: &str) -> bool {
@@ -247,20 +338,21 @@ pub(super) fn answer(home: &Path, project: &str, v: &Value<'_>) -> Result<String
     edit(home, |book| {
         let own = |o: &Order| o.project == project;
         if let Some(new) = new {
-            match book.orders.iter().position(|o| own(o) && o.id == new.id) {
-                Some(i) => book.orders[i] = new,
-                None if book.orders.len() >= ORDERS => {
-                    return Err(format!("Uzak bilgisayarda en çok {ORDERS} iş tutulur."));
-                }
-                None => {
-                    let last = book.orders.iter().map(|o| o.id).max().unwrap_or(0);
-                    let id = new.id.max(last + 1);
-                    book.orders.push(Order { id, ..new })
-                }
-            }
+            book.put(new, v["order"]["revision"].exists())?
         }
         match &*action {
-            "drop" => book.orders.retain(|o| !own(o) || Some(o.id) != id),
+            "drop" => {
+                if let Some(i) = book.orders.iter().position(|o| own(o) && Some(o.id) == id) {
+                    let expected = match v["revision"] {
+                        Value::Null => 0,
+                        _ => v["revision"].number().ok_or(BAD)?,
+                    };
+                    if expected != book.orders[i].revision {
+                        return Err(STALE_ORDER.into());
+                    }
+                    book.orders.remove(i);
+                }
+            }
             "clear" => book
                 .runs
                 .retain(|r| r.project != project || r.state == "runs"),
@@ -268,7 +360,7 @@ pub(super) fn answer(home: &Path, project: &str, v: &Value<'_>) -> Result<String
         }
         let orders = book.orders.iter().filter(|o| own(o));
         let runs = book.runs.iter().filter(|r| r.project == project);
-        Ok(write(orders, runs, ""))
+        Ok(write(orders, runs, "", 0))
     })?
 }
 /// Starts the program that keeps them, if there is anything to keep and nobody does it.
@@ -608,12 +700,60 @@ mod tests {
         let told = answer(&home.0, project, &json::parse(words.as_bytes()).unwrap())?;
         let v = json::parse(told.as_bytes()).unwrap();
         Ok(Book {
+            issued: 0,
             orders: v["orders"].items().iter().filter_map(Order::read).collect(),
             runs: v["runs"].items().iter().filter_map(Run::read).collect(),
             keeper: String::new(),
         })
     }
     const PUT: &str = r#"{"action":"put","order":{"id":1,"provider":"codex","text":"Testleri çalıştır\nözetle","at":600,"days":127,"on":true}}"#;
+
+    #[test]
+    fn an_invalid_run_day_or_duplicate_order_does_not_reach_the_scheduler() {
+        let home = Home::new("bad-book");
+        let original = ask(&home, "a", PUT).unwrap().orders.remove(0);
+        let orders = [original.clone(), original];
+        let broken = [
+            write(&orders, &[], VERSION, 1),
+            r#"{"orders":[{}],"orders":[],"runs":[],"issued":1}"#.to_owned(),
+            write(&orders[..1], &[], VERSION, 1).replace(
+                &format!(r#""last":{}"#, orders[0].last),
+                r#""last":5,"last":0"#,
+            ),
+            write(&orders[..1], &[], VERSION, 1).replace(
+                &format!(r#""last":{}"#, orders[0].last),
+                r#""last":"invalid""#,
+            ),
+        ];
+        for contents in broken {
+            fs::write(home.0.join(FILE), &contents).unwrap();
+            assert!(
+                ask(&home, "a", r#"{"action":"list"}"#).is_err(),
+                "{contents}"
+            );
+            assert_eq!(fs::read_to_string(home.0.join(FILE)).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn trimming_the_run_history_preserves_active_work() {
+        let home = Home::new("history-live");
+        edit(&home.0, |book| {
+            for i in 0..=RUNS {
+                book.runs.push(Run {
+                    id: i as u64 + 1,
+                    project: "a".into(),
+                    state: if i == 0 { "runs" } else { "done" }.into(),
+                    ..Run::default()
+                });
+            }
+        })
+        .unwrap();
+        let runs = ask(&home, "a", r#"{"action":"list"}"#).unwrap().runs;
+        assert_eq!(runs.len(), RUNS);
+        assert!(runs.iter().any(|r| r.id == 1 && r.state == "runs"));
+        assert!(runs.iter().any(|r| r.id == RUNS as u64 + 1));
+    }
 
     #[test]
     fn a_window_sees_and_changes_only_its_own_project() {
@@ -785,5 +925,83 @@ mod tests {
             panic!("the other one sends it")
         }
         keep_in(&home.0, Duration::from_millis(40), send).unwrap()
+    }
+    #[test]
+    fn a_stale_edit_toggle_or_delete_never_discards_a_newer_change() {
+        let home = Home::new("stale-write");
+        let mut original = ask(&home, "a", PUT).unwrap().orders.remove(0);
+        let save = |order: &Order| format!(r#"{{"action":"put","order":{}}}"#, order.write());
+        let mut edited = original.clone();
+        edited.text = "New words".into();
+        let current = ask(&home, "a", &save(&edited)).unwrap().orders.remove(0);
+        assert_ne!(original.revision, current.revision);
+        assert_eq!(ask(&home, "a", &save(&original)).unwrap_err(), STALE_ORDER);
+        original.on = false;
+        assert_eq!(ask(&home, "a", &save(&original)).unwrap_err(), STALE_ORDER);
+        let delete = |o: &Order| {
+            format!(
+                r#"{{"action":"drop","order":{},"revision":{}}}"#,
+                o.id, o.revision
+            )
+        };
+        assert_eq!(
+            ask(&home, "a", &delete(&original)).unwrap_err(),
+            STALE_ORDER
+        );
+        let list = ask(&home, "a", r#"{"action":"list"}"#).unwrap();
+        assert_eq!(list.orders.as_slice(), std::slice::from_ref(&current));
+        assert!(
+            ask(&home, "a", &delete(&current))
+                .unwrap()
+                .orders
+                .is_empty()
+        );
+        assert_eq!(ask(&home, "a", &save(&current)).unwrap_err(), STALE_ORDER);
+    }
+    #[test]
+    fn a_guarded_edit_cannot_create_an_order_in_another_project() {
+        let home = Home::new("guarded-project");
+        let old = ask(&home, "a", PUT).unwrap().orders.remove(0);
+        let edit = format!(r#"{{"action":"put","order":{}}}"#, old.write());
+        assert_eq!(ask(&home, "b", &edit).unwrap_err(), STALE_ORDER);
+        assert!(
+            ask(&home, "b", r#"{"action":"list"}"#)
+                .unwrap()
+                .orders
+                .is_empty()
+        );
+    }
+    #[test]
+    fn audit_remote_job_reappears() {
+        let home = Home::new("revive");
+        let put = PUT.replace("\"id\":1", "\"id\":0");
+        let id = ask(&home, "a", &put).unwrap().orders[0].id;
+        let stale = put.replace("\"id\":0", &format!("\"id\":{id}"));
+        let remove = format!(r#"{{"action":"drop","order":{id}}}"#);
+        assert!(ask(&home, "a", &remove).unwrap().orders.is_empty());
+        let _ = ask(&home, "a", &stale);
+        assert!(
+            ask(&home, "a", r#"{"action":"list"}"#)
+                .unwrap()
+                .orders
+                .is_empty()
+        );
+    }
+    #[test]
+    fn audit_old_delete_cannot_drop_replacement() {
+        let home = Home::new("reused");
+        let put = PUT.replace("\"id\":1", "\"id\":0");
+        let id = ask(&home, "a", &put).unwrap().orders[0].id;
+        let remove = format!(r#"{{"action":"drop","order":{id}}}"#);
+        assert!(ask(&home, "a", &remove).unwrap().orders.is_empty());
+        let new_id = ask(&home, "a", &put.replace("Testleri", "NEW"))
+            .unwrap()
+            .orders[0]
+            .id;
+        assert_eq!(
+            ask(&home, "a", &remove).unwrap().orders.len(),
+            1,
+            "old id={id} new id={new_id}"
+        );
     }
 }

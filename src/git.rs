@@ -10,6 +10,11 @@ use std::{
 pub mod branch;
 mod check;
 pub mod copy;
+mod environment;
+#[cfg(unix)]
+pub(crate) use environment::restrict_creation;
+#[cfg(windows)]
+pub(crate) use environment::storage_dir;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod focus;
@@ -51,6 +56,15 @@ fn bare(dir: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    remove_repository_env(&mut git);
+    #[cfg(test)]
+    fixture::isolate(&mut git);
+    git
+}
+
+/// Use the project selected by the caller, even when launched from a Git hook.
+/// Keep the user's general Git settings and credentials.
+pub fn remove_repository_env(git: &mut Command) {
     for k in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -63,9 +77,6 @@ fn bare(dir: &Path) -> Command {
     ] {
         git.env_remove(k);
     }
-    #[cfg(test)]
-    fixture::isolate(&mut git);
-    git
 }
 
 pub(crate) fn command(dir: &Path) -> Command {
@@ -247,26 +258,28 @@ pub fn diff(dir: &Path, arg: &str) -> Result<String> {
         "--submodule=short",
         "--unified=3",
     ];
+    // Only the first separator belongs to the option. Spaces on either
+    // side of the remaining path may distinguish it from a different file.
     let (mode, file) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
     let file = match mode {
         "--staged" => {
             args.push("--cached");
-            file.trim()
+            file
         }
         "--all" => {
             // Before the first commit that is nothing.
             head = status::base(dir, &status::tip(dir, "HEAD")?.unwrap_or_default())?;
             args.push(&head);
-            file.trim()
+            file
         }
         "--branch" => {
             let whole = log::whole(dir)?.filter(|w| w.commits > 0);
             let whole = whole.ok_or(NO_BRANCH)?;
             head = whole.base;
             args.extend([&head, "HEAD"]);
-            file.trim()
+            file
         }
-        "--" => file.trim(),
+        "--" => file,
         other if other.starts_with('-') => {
             return Err("/diff [--staged | --all | --branch] [dosya]".into());
         }
@@ -279,7 +292,8 @@ pub fn diff(dir: &Path, arg: &str) -> Result<String> {
     args.push(file);
     let patch = read(dir, &args)?;
     if patch.is_empty() {
-        return patch::listed(dir, &args, file, mode == "--staged");
+        let include_untracked = !matches!(mode, "--staged" | "--branch");
+        return patch::listed(dir, &args, file, include_untracked);
     }
     Ok(patch)
 }
@@ -450,11 +464,11 @@ impl History {
             }
         } else {
             let (hunk, file) = if let Some(rest) = arg.strip_prefix("-h ") {
-                let (n, file) = rest.trim().split_once(' ').ok_or("/undo -h NUMARA DOSYA")?;
-                (
-                    Some(n.parse().map_err(|_| "Blok numarası gerekli.")?),
-                    file.trim(),
-                )
+                let (n, file) = rest
+                    .trim_start()
+                    .split_once(' ')
+                    .ok_or("/undo -h NUMARA DOSYA")?;
+                (Some(n.parse().map_err(|_| "Blok numarası gerekli.")?), file)
             } else {
                 (None, arg)
             };
@@ -467,8 +481,7 @@ impl History {
                     "/undo [-h NUMARA] DOSYA · proje içindeki göreli dosya yolu gerekli.".into(),
                 );
             }
-            let root =
-                PathBuf::from(read(cwd, &["rev-parse", "--show-toplevel"])?.trim_end_matches('\n'));
+            let root = top(cwd)?;
             let mut path = wire::below(&root, cwd).ok_or("Proje dışında.")?;
             path.push_str(&match cfg!(windows) {
                 true => file.replace('\\', "/"),
@@ -740,6 +753,6 @@ mod tests {
         fs::write(&file, "after").unwrap();
         assert!(h.execute(&dir, "", true, yes).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "after");
-        fs::remove_dir_all(&dir).unwrap();
+        fixture::remove_project(&dir).unwrap();
     }
 }

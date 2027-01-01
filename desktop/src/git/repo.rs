@@ -92,6 +92,8 @@ pub struct Repo {
     pub(super) order: Order,
     /// All differences at once, as another computer sent them with its list.
     pub(super) all: Option<Arc<Sheet>>,
+    /// A file was fetched separately after that list. Read the whole patch again on demand.
+    pub(super) refresh_all: bool,
     /// The lines that the last look or check brought, for a file that is opened.
     pub(super) lines: Option<Arc<Sheet>>,
     pub(super) side: Side,

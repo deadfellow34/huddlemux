@@ -30,6 +30,7 @@ pub(crate) const PLAN_KEYS: &str = "Shift Tab";
 pub(super) const PLAN: &str = "Plan";
 /// What the choice is called: here, and where an ACP agent brings modes of its own.
 const NAME: &str = "İzinler";
+const UNNAMED: &str = "Asistanın modu";
 /// Letters of the name of a mode on its chip. An agent may call one as it likes.
 pub(super) const NAMED: usize = 22;
 pub(super) const OWN: &str = "Çalışma modu";
@@ -57,8 +58,8 @@ pub struct Rights {
     pub plan: bool,
     /// Full access was picked and waits for a yes.
     pub asks: bool,
-    /// Explicit consent to handle ordinary tool permissions while this turn
-    /// still runs with its original provider settings.
+    /// The turn for which this window armed full access. A provider's mode
+    /// report or a transcript alone must never grant permission.
     full_turn: Option<u64>,
     /// What the provider told last: the mode it was asked for and the one in force.
     /// None inside: one that only the provider has a name for.
@@ -68,17 +69,23 @@ pub struct Rights {
 }
 /// A mode that the host of an SSH chat was asked for in a turn, or after it, and has not
 /// taken yet.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct Asked {
     turn: u64,
     mode: Mode,
-    refused: bool,
+    /// None while the request is in flight.
+    refused: Option<String>,
 }
 impl Rights {
+    /// A provider report only describes the request that produced it.
+    fn reported(&self, mode: Mode) -> Option<Mode> {
+        self.told
+            .filter(|(asked, _)| *asked == mode)
+            .map_or(Some(mode), |(_, real)| real)
+    }
     /// The mode in force, where it is not the one the user picked.
     pub fn other(&self) -> Option<Option<Mode>> {
-        let told = self.told.filter(|(asked, _)| *asked == self.mode);
-        let real = told.map(|(_, real)| real)?;
+        let real = self.reported(self.mode);
         (real != Some(self.mode)).then_some(real)
     }
 }
@@ -109,13 +116,15 @@ impl Tab {
     }
     /// The next message goes with what the user picked.
     pub(crate) fn arm(&mut self) {
-        self.rights.full_turn = None;
         if self.awaits_yes() {
             self.rights.mode = Mode::Provider
         }
         let picked = (self.wanted(), self.rights.plan && self.plans());
         let picked = self.governed().then_some(picked);
-        (self.chat.mode, self.chat.plan) = picked.unwrap_or_default()
+        (self.chat.mode, self.chat.plan) = picked.unwrap_or_default();
+        self.rights.full_turn = (self.chat.mode == Mode::Full
+            && self.chat.connection.subscription())
+        .then_some(self.turn);
     }
     /// What the user picked, as far as the assistant of the chat has it.
     pub(crate) fn wanted(&self) -> Mode {
@@ -131,12 +140,15 @@ impl Tab {
     pub(crate) fn arm_own(&mut self) {
         self.rights.full_turn = None;
         let mode = self.wanted();
-        if !self.governed() || self.chat.mode == mode {
+        if !self.governed() {
             return;
         }
         if mode == Mode::Full && self.chat.connection.subscription() {
             self.rights.full_turn = Some(self.turn)
-        } else if self.ssh.is_none() && self.chat.connection != Connection::Codex {
+        } else if self.chat.mode != mode
+            && self.ssh.is_none()
+            && self.chat.connection != Connection::Codex
+        {
             self.chat.mode = mode
         }
     }
@@ -157,28 +169,54 @@ impl Tab {
         };
         self.busy || beside || self.helpers() > 0
     }
-    /// The mode that counts for what runs now, when that is not the one that the user has
-    /// picked since and allows more. A turn of Codex keeps its own, a host can be too old to
-    /// take another one, and the pick may still be on its way to it.
-    fn outlasts(&self) -> Option<Mode> {
+    /// The host reports its request alongside the provider's actual mode.
+    /// A different window may have sent that request.
+    fn requested_mode(&self) -> Mode {
+        self.ssh
+            .as_ref()
+            .and_then(|s| s.counts)
+            .unwrap_or(self.chat.mode)
+    }
+    /// A mode imposed by another window, or a freer one that this turn keeps
+    /// until a change takes effect. As in Rights::other, the provider can
+    /// report a mode with no local name.
+    fn outlasts(&self) -> Option<Option<Mode>> {
         let picked = self.rights.mode;
         if !self.governed() || !self.goes_on() || self.upgraded() {
             return None;
         }
-        // Another window with the same chat has picked something else.
-        let other = |real: &Mode| *real != picked && self.chat.mode == picked;
-        if let Some(real) = self.ssh.as_ref().and_then(|s| s.counts).filter(other) {
-            return Some(real);
+        let requested = self.requested_mode();
+        let real = self.rights.reported(requested);
+        if self.chat.mode == picked && requested != picked {
+            return (real != Some(picked)).then_some(real);
         }
         if self.ssh.is_none() && self.chat.connection != Connection::Codex {
             return None;
         }
-        let told = self
-            .rights
-            .told
-            .filter(|(asked, _)| *asked == self.chat.mode);
-        let real = told.map_or(Some(self.chat.mode), |(_, real)| real);
         real.filter(|real| self.chat.mode != picked && real.exceeds(picked))
+            .map(Some)
+    }
+    /// A refusal concerns only the running turn and the selection sent to the
+    /// host. The retained mode can be either narrower or freer than that choice.
+    fn refused_pick(&self) -> Option<(Option<Mode>, &str)> {
+        let s = self.ssh.as_ref()?;
+        let asked = s.asked.as_ref()?;
+        let why = asked.refused.as_deref()?;
+        if asked.turn != self.turn
+            || asked.mode != self.rights.mode
+            || !self.governed()
+            || !self.goes_on()
+        {
+            return None;
+        }
+        let real = self.rights.reported(self.requested_mode());
+        (real != Some(asked.mode)).then_some((real, why))
+    }
+    fn other_mode(&self) -> Option<Option<Mode>> {
+        self.refused_pick()
+            .map(|(real, _)| real)
+            .or_else(|| self.outlasts())
+            .or_else(|| self.rights.other())
     }
     /// What the host has to be told now, so that the mode in the box counts there. None when
     /// it knows, cannot do it, or has said no to that in this turn.
@@ -190,55 +228,80 @@ impl Tab {
         }
         let turn = self.turn;
         let s = self.ssh.as_mut()?;
-        let known = s.asked.is_some_and(|a| (a.turn, a.mode) == (turn, mode));
+        // Serialize changes. The reply carries no local selection ID. When
+        // it arrives, mode_heard records what actually went to the host,
+        // then mode_request sends the latest choice if it still differs.
+        let known = s
+            .asked
+            .as_ref()
+            .is_some_and(|a| a.turn == turn && (a.refused.is_none() || a.mode == mode));
         if s.key == 0 || s.starting || s.lost || self.busy && self.cancelled || known {
             return None;
         }
         s.asked = Some(Asked {
             turn,
             mode,
-            refused: false,
+            refused: None,
         });
         Some(serde_json::json!({"op":"modes","mode":mode.name()}))
     }
     /// The host has answered that. After a no the mode of before goes on there.
-    pub(crate) fn mode_heard(&mut self, taken: bool) {
+    pub(crate) fn mode_heard(&mut self, failure: Option<String>) {
         let Some(s) = self.ssh.as_mut() else { return };
-        let Some(asked) = &mut s.asked else { return };
-        asked.refused = !taken;
-        if taken {
+        let Some(asked) = s
+            .asked
+            .as_mut()
+            .filter(|a| a.turn == self.turn && a.refused.is_none())
+        else {
+            return;
+        };
+        if let Some(why) = failure {
+            asked.refused = Some(why);
+        } else {
             self.chat.mode = asked.mode;
             s.counts = s.counts.map(|_| asked.mode);
             s.asked = None
         }
     }
     pub(crate) fn mode_told(&mut self, real: Option<Mode>) {
-        self.rights.told = Some((self.chat.mode, real))
+        self.rights.told = Some((self.requested_mode(), real))
     }
-    fn can_upgrade(&self) -> bool {
+    fn can_handle_tools(&self) -> bool {
         self.busy
             && !self.cancelled
             && !self.chat.background
             && !self.chat.plan
-            && self.chat.mode != Mode::Full
             && self.chat.connection.subscription()
             && self.governed()
     }
-    fn upgraded(&self) -> bool {
+    fn handles_tools(&self) -> bool {
         self.rights.full_turn == Some(self.turn)
-            && self.rights.mode == Mode::Full
+            && self.wanted() == Mode::Full
             && self.rights.other().is_none()
-            && self.can_upgrade()
+            && self.can_handle_tools()
+            && self.ssh.as_ref().is_none_or(|s| {
+                !s.lost
+                    && (self.chat.mode != Mode::Full || s.counts.is_none_or(|m| m == Mode::Full))
+            })
+    }
+    fn upgraded(&self) -> bool {
+        self.chat.mode != Mode::Full && self.handles_tools()
+    }
+    fn unarmed_full(&self) -> bool {
+        self.wanted() == Mode::Full
+            && self.can_handle_tools()
+            && self.rights.full_turn != Some(self.turn)
     }
     /// Provider questions, MCP prompts and persistent grants still need a person.
     fn grants_tool(&self, r: &Request) -> bool {
-        self.upgraded()
+        self.handles_tools()
             && r.id == self.id
             && r.turn == self.turn
             && r.limit.is_none_or(|limit| r.at.elapsed() < limit)
             && r.ask.permission()
             && r.ask.fits()
             && !r.ask.lasting
+            && !r.ask.unsure
             && match self.chat.connection {
                 Connection::Codex => matches!(
                     r.ask.action.as_str(),
@@ -301,9 +364,9 @@ impl App {
     /// The mode in force and its name. None where this window does not choose it.
     pub(super) fn mode_shown(&self) -> Option<(Mode, &str)> {
         let t = self.current();
-        let shown = match t.outlasts().map(Some).or(t.rights.other()) {
+        let shown = match t.other_mode() {
             Some(Some(real)) => (real, real.label()),
-            Some(None) => (Mode::Provider, "Asistanın modu"),
+            Some(None) => (Mode::Provider, UNNAMED),
             // The mode that an agent brought says more than that it is its own.
             None if t.rights.mode == Mode::Provider && t.own_mode().is_some() => {
                 (Mode::Provider, t.own_mode().unwrap_or_default())
@@ -319,15 +382,37 @@ impl App {
         if let Some(words) = t.lacks().or_else(|| self.agents_stay()) {
             return Some(words);
         }
+        if t.unarmed_full() {
+            return Some("Bu yanıt için Tam yetki seçimini yeniden onayla.".into());
+        }
+        if t.upgraded() {
+            return Some(
+                "Standart izinler şimdi onaylanır. Asistanın modu sonraki mesajda değişir.".into(),
+            );
+        }
         let picked = t.rights.mode.label();
+        if let Some((real, why)) = t.refused_pick() {
+            let real = real.map_or(UNNAMED, Mode::label);
+            return Some(format!(
+                "Şu an “{real}” sürüyor. “{picked}” uygulanamadı. {why}"
+            ));
+        }
         if let Some(real) = t.outlasts() {
             // It takes a moment until the host has it.
-            let asked = t.ssh.as_ref().and_then(|s| s.asked);
-            let soon = asked.is_some_and(|a| a.turn == t.turn && !a.refused);
-            let real = real.label();
+            let asked = t.ssh.as_ref().and_then(|s| s.asked.as_ref());
+            let soon = asked.is_some_and(|a| a.turn == t.turn && a.refused.is_none());
+            let real = real.map_or(UNNAMED, Mode::label);
             return (!soon).then(|| {
                 format!("Şu an “{real}” sürüyor, “{picked}” sonraki mesajında geçerli olur")
             });
+        }
+        if t.busy
+            && t.chat.connection == Connection::Codex
+            && t.governed()
+            && t.chat.mode != t.rights.mode
+            && t.rights.other().is_none()
+        {
+            return Some(format!("“{picked}” sonraki mesajında geçerli olur."));
         }
         let real = t.rights.other().filter(|_| t.governed())?;
         Some(match real {
@@ -345,7 +430,7 @@ impl App {
             return vec![];
         };
         let r = &self.current().rights;
-        let another = self.current().outlasts().is_some() || r.other().is_some();
+        let another = self.current().other_mode().is_some();
         let ink = if mode == Mode::Full || another {
             c.gold
         } else {
@@ -386,12 +471,15 @@ impl App {
         if t.awaits_yes() {
             hint.push_str("\nİlk mesajında bir kez sorulur.")
         }
-        match t.outlasts().map(Some).or(r.other()) {
+        match t.other_mode() {
             Some(Some(real)) => hint.push_str(&format!("\nŞu an geçerli olan: {}", real.label())),
             Some(None) => hint.push_str("\nŞu an asistanın kendi belirlediği bir mod geçerli."),
             None => {}
         }
-        if t.upgraded() {
+        if let Some((_, why)) = t.refused_pick() {
+            hint.push('\n');
+            hint.push_str(why);
+        } else if t.upgraded() {
             hint.push_str(
                 "\nAraç izinleri otomatik onaylanır. Asistanın modu sonraki mesajda değişir.",
             )
@@ -488,10 +576,16 @@ impl App {
         let t = self.tab();
         match act {
             // Asked every time, because nothing holds the assistant back after it.
-            Act::Pick(Mode::Full) if t.rights.mode != Mode::Full || t.awaits_yes() => {
+            Act::Pick(Mode::Full)
+                if t.rights.mode != Mode::Full
+                    || t.awaits_yes()
+                    || t.unarmed_full()
+                    || t.refused_pick().is_some() =>
+            {
                 t.rights.asks = true;
                 return Task::none();
             }
+            Act::Pick(Mode::Full) => return focus(),
             Act::Pick(mode) if !offered(t.chat.connection).contains(&mode) => {}
             Act::Pick(mode) => {
                 t.set_mode(mode);
@@ -506,7 +600,7 @@ impl App {
             Act::Full(yes) if t.awaits_yes() => return self.first_answer(yes),
             Act::Full(yes) => {
                 if std::mem::take(&mut t.rights.asks) && yes {
-                    if t.can_upgrade() {
+                    if t.can_handle_tools() {
                         t.rights.full_turn = Some(t.turn);
                     }
                     t.set_mode(Mode::Full);
@@ -565,7 +659,7 @@ impl App {
         let conn = self.current().chat.connection;
         let what = "Bu sohbette neredeyse hiçbir adımı sana sormaz. Projenin dışındakiler dahil her dosyayı değiştirebilir, her komutu çalıştırabilir ve internete bağlanabilir. Terminaldeki “bypass permissions” ile aynıdır.";
         let what = text(what).size(13.5).line_height(1.5).color(c.fg);
-        let now = self.current().can_upgrade().then(|| {
+        let now = (self.current().can_handle_tools() && self.current().chat.mode != Mode::Full).then(|| {
             notice("warn", c.gold, "Bu yanıtta bekleyen ve yeni araç izinleri hemen onaylanır. Asistanın modu sonraki mesajda değişir.", c)
         });
         let there = self.far_place().map(|(_, _, name)| {
@@ -620,8 +714,11 @@ impl Tab {
             return;
         }
         if let Some(s) = &mut self.ssh {
-            // The host may have said no to this one before. `mode_request` tells it.
-            s.asked = None;
+            // An explicit retry can clear a refusal, never an outstanding RPC.
+            s.asked = s
+                .asked
+                .take()
+                .filter(|a| a.turn == self.turn && a.refused.is_none());
             return;
         }
         // Between two turns Claude Code cannot be set free. `arm_own` sees to that.

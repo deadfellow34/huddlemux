@@ -37,6 +37,7 @@ fn the_oldest_go_until_it_is_small_enough() {
     put(&home.project("-is").join("memory/MEMORY.md"), "not", 500);
     let limit = less(&home, one(&home) + 1);
     home.policy(|p| p.limit = limit);
+    let limit = Policy::read(&home.places).limit;
     let look = place::look(&home.places.projects());
     let plan = Plan::limit(&home.places, &look, limit, &HashSet::new()).unwrap();
     let done = home.sweep(&[]).unwrap();
@@ -52,6 +53,49 @@ fn the_oldest_go_until_it_is_small_enough() {
     // The second time there is nothing left to do.
     assert_eq!(home.sweep(&[]).unwrap().deleted, 0);
 }
+#[test]
+fn a_combined_plan_includes_distinct_chats_from_both_limits_only_once() {
+    let home = Home::new("both-limits");
+    days(&home, 90);
+    let first = home.chat("-is", 1, 60);
+    home.chat("-is", 2, 40);
+    home.chat("-is", 3, 20);
+    let look = place::look(&home.places.projects());
+    let change = Change {
+        days: Some(Some(30)),
+        limit: Some(less(&home, one(&home) + 1)),
+        ..Change::default()
+    };
+    // The day setting affects the oldest two. The size limit skips the
+    // first (pinned), so it affects the second and third.
+    let plan = ask::plan(&home.places, change, &HashSet::from([first])).unwrap();
+    assert_eq!((plan.chats, plan.bytes), (3, look.bytes));
+    let unpinned = ask::plan(&home.places, change, &HashSet::new()).unwrap();
+    assert_eq!(unpinned.chats, 2);
+}
+
+#[test]
+fn wrong_shaped_chat_marks_do_not_authorize_deletion_or_overwrite() {
+    use crate::{connection::Connection, marks};
+    let home = Home::new("invalid-pin");
+    let id = home.chat("-is", 1, 60);
+    home.policy(|p| p.limit = 1);
+    let marks = marks::tests::Home::here("invalid-pin");
+    fs::create_dir_all(&marks.0).unwrap();
+    let path = marks.0.join("chat-marks.json");
+    for bad in [
+        r#"{"chats":{}}"#,
+        r#"{"chats":[{"key":"claude:abc","pin":"true"}]}"#,
+        r#"{"chats":[{"pin":true}]}"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(home.sweep(&[]).unwrap_err(), sweep::BLIND);
+        assert!(home.log("-is", &id).is_file());
+        assert!(marks::set(Connection::Claude, "other", marks::Change::Pin(true)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
 #[test]
 fn with_the_archive_each_chat_that_goes_is_in_it() {
     let home = Home::new("archive");
@@ -193,6 +237,60 @@ fn a_shorter_time_is_told_to_claude_only_when_all_is_packed() {
     assert_eq!(Policy::read(&home.places).wish, Some(10));
 }
 #[test]
+fn choosing_never_while_packing_cancels_the_old_deadline() {
+    let home = Home::new("cancel-days");
+    home.chat("-is", 1, 70);
+    days(&home, 90);
+    home.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let change = Change {
+        days: Some(Some(settings::NEVER)),
+        ..Change::default()
+    };
+    let mut changed = false;
+    sweep(&home.places, &HashSet::new(), &mut |_, _| {
+        apply(&home.places, change, HashSet::new()).unwrap();
+        assert!(home.places.period().never());
+        changed = true;
+    })
+    .unwrap();
+    let start = std::time::Instant::now();
+    while step(&home.places).is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(changed && home.places.period().never());
+    assert_eq!(Policy::read(&home.places).wish, None);
+}
+#[cfg(unix)]
+#[test]
+fn an_unreadable_project_prevents_shortening_the_period_until_it_can_be_packed() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("unreadable");
+    let id = home.chat("-is", 1, 70);
+    let dir = home.project("-is");
+    days(&home, 90);
+    home.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let change = Change {
+        days: Some(Some(30)),
+        ..Change::default()
+    };
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = fs::read_dir(&dir).is_err();
+    let plan = ask::plan(&home.places, change, &HashSet::new());
+    let swept = home.sweep(&[]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if hidden {
+        assert!(plan.is_err() && swept.is_err());
+        assert_eq!(home.places.period().days, 90);
+        assert_eq!(Policy::read(&home.places).wish, Some(30));
+        let retry = ask::plan(&home.places, change, &HashSet::new()).unwrap();
+        assert_eq!(retry.chats, 1);
+        assert_eq!(home.sweep(&[]).unwrap().packed, 1);
+    }
+    assert_eq!(home.places.period().days, 30);
+    assert!(home.places.vault().card(&id).is_some());
+}
+#[test]
 fn never_needs_no_archive_and_is_told_at_once() {
     let home = Home::new("never");
     home.chat("-is", 1, 25);
@@ -229,6 +327,33 @@ fn a_limit_below_one_gigabyte_is_refused() {
         );
     }
     assert_eq!(Policy::read(&home.places), Policy::default());
+}
+#[test]
+fn turning_off_the_limit_while_the_vault_is_busy_spares_the_chat() {
+    let home = Home::new("cancel-limit");
+    let id = home.chat("-is", 1, 12);
+    home.policy(|p| p.limit = 1);
+    let dir = &home.places.own;
+    let conn = crate::connection::Connection::Claude;
+    let key = crate::takeover::key(conn, &id);
+    let mark = dir.join("locks").join(format!("{key:016x}.lock"));
+    let held = home.places.vault().lock().unwrap();
+    std::thread::scope(|s| {
+        let job = s.spawn(|| home.sweep(&[]));
+        let start = std::time::Instant::now();
+        while !mark.exists() || system::session_lock_in(dir, conn, &id).is_ok() {
+            if start.elapsed() >= Duration::from_secs(5) || job.is_finished() {
+                drop(held);
+                panic!("the sweep did not start deleting the chat");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        home.policy(|p| p.limit = 0);
+        drop(held);
+        let done = job.join().unwrap().unwrap();
+        assert_eq!((done.deleted, done.failed), (0, 0));
+    });
+    assert!(home.log("-is", &id).is_file());
 }
 #[test]
 fn turned_off_in_between_it_stops() {
@@ -489,4 +614,208 @@ fn a_note_without_the_name_of_a_chat_stops_everything() {
     // One that was left over long ago says nothing about now.
     put(&note, r#"{"pid":9,"chat":"yeni ad"}"#, 90);
     assert_eq!(home.sweep(&[]).unwrap().deleted, 1);
+}
+#[test]
+fn audit_truncated_pack_before_shortening() {
+    let home = Home::new("audit-truncated");
+    let old = home.chat("-is", 1, 25);
+    days(&home, 90);
+    home.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    home.sweep(&[]).unwrap();
+    let vault = home.places.vault();
+    let path = vault.pack_file(&old);
+    assert!(path.exists());
+    assert_eq!(home.places.period().days, 30);
+    fs::write(&path, b"broken").unwrap();
+    home.policy(|p| p.wish = Some(10));
+    let _ = home.sweep(&[]);
+    let days = home.places.period().days;
+    let opens = vault.open(&old).is_ok();
+    assert!(days == 30 || opens, "period={days}, readable={opens}");
+}
+#[test]
+fn audit_bad_policy() {
+    let home = Home::new("policy-typed");
+    let id = home.chat("-is", 1, 90);
+    let file = home.places.own.join("storage.json");
+    for bad in [
+        r#"{"limit":1,"archive":"true"}"#,
+        r#"{"limit":1,"archive":true}"#,
+        r#"{"limit":1073741824,"archive":"true"}"#,
+        r#"{"limit":1073741824,"archive":true,"archive":false}"#,
+        r#"{"limit":1073741824}"#,
+        r#"{"limit":1073741824,"archive":false,"wish":3651}"#,
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert_eq!(Policy::read(&home.places), Policy::default(), "{bad}");
+        assert!(!due(&home.places));
+        assert_eq!(home.sweep(&[]).unwrap().deleted, 0);
+        assert!(home.log("-is", &id).exists());
+    }
+    let right = r#"{"limit":1073741824,"archive":true}"#;
+    fs::write(&file, right).unwrap();
+    assert_eq!(Policy::read(&home.places).limit, GB);
+    let bad = crate::json::parse(br#"{"archive":"false"}"#).unwrap();
+    assert!(Change::parse(&bad).is_none());
+}
+
+#[test]
+fn audit_parallel_cleanup() {
+    for moved in ["-b", "-c"] {
+        let h = Home::new("parallel-cleanup");
+        h.chat("-a", 1, 90);
+        let b = h.chat("-b", 2, 80);
+        let c = h.chat("-c", 3, 70);
+        let limit = less(&h, one(&h) + 1);
+        h.policy(|p| p.limit = limit);
+        let limit = Policy::read(&h.places).limit;
+        let done = sweep(&h.places, &HashSet::new(), &mut |n, _| {
+            if n == 1 {
+                fs::rename(h.project(moved), h.dir.join("moved")).unwrap();
+                assert!(place::look(&h.places.projects()).bytes <= limit);
+            }
+        })
+        .unwrap();
+        assert_eq!(done.deleted, 1);
+        assert!(!done.over);
+        let stays = if moved == "-b" {
+            h.log("-c", &c)
+        } else {
+            h.log("-b", &b)
+        };
+        assert!(stays.exists());
+    }
+}
+
+#[test]
+fn audit_cached_empty_preview_cannot_authorize_new_content() {
+    let h = Home::new("audit-cached-plan");
+    days(&h, 90);
+    let change = Change {
+        days: Some(Some(10)),
+        ..Change::default()
+    };
+    let send = |a: Ask| {
+        let text = format!("{{{}}}", a.encode(&[]));
+        ask::answer_in(&h.places, &crate::json::parse(text.as_bytes()).unwrap())
+    };
+    let plan = || {
+        let s = send(Ask::Plan(change)).unwrap();
+        Plan::parse(&crate::json::parse(s.as_bytes()).unwrap())
+            .unwrap()
+            .chats
+    };
+    assert_eq!(plan(), 0);
+    h.chat("-is", 1, 70);
+    assert_eq!(place::look(&h.places.projects()).chats.len(), 1);
+    let cached = plan();
+    assert_eq!(cached, 1);
+    let accepted = send(Ask::Set {
+        change,
+        sure: false,
+    })
+    .is_ok();
+    let period = h.places.period().days;
+    assert!(
+        !accepted && period == 90,
+        "preview={cached}, accepted={accepted}, days={period}"
+    );
+}
+
+#[test]
+fn a_confirmation_cannot_approve_more_chats_than_were_shown() {
+    let home = Home::new("confirmed-count");
+    days(&home, 90);
+    home.chat("-is", 1, 70);
+    let change = Change {
+        days: Some(Some(10)),
+        ..Change::default()
+    };
+    let plan = ask::plan(&home.places, change, &HashSet::new()).unwrap();
+    assert_eq!(plan.chats, 1);
+    let write = |plan| {
+        let text = format!("{{{}}}", Ask::Confirmed { change, plan }.encode(&[]));
+        ask::answer_in(&home.places, &crate::json::parse(text.as_bytes()).unwrap())
+    };
+    home.chat("-is", 2, 70);
+    assert!(write(plan).is_err());
+    assert_eq!(home.places.period().days, 90);
+    let again = ask::plan(&home.places, change, &HashSet::new()).unwrap();
+    assert_eq!(again.chats, 2);
+    write(again).unwrap();
+    assert_eq!(home.places.period().days, 10);
+}
+
+#[test]
+fn unrelated_moves_can_meet_the_quota_before_the_last_candidate() {
+    let h = Home::new("early-moves");
+    h.chat("-a", 1, 90);
+    let b = h.chat("-b", 2, 80);
+    h.chat("-c", 3, 70);
+    h.chat("-d", 4, 60);
+    let limit = less(&h, 2 * one(&h) + 1);
+    h.policy(|p| p.limit = limit);
+    let done = sweep(&h.places, &HashSet::new(), &mut |n, _| {
+        if n == 1 {
+            for name in ["-c", "-d"] {
+                fs::rename(h.project(name), h.dir.join(name)).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(done.deleted, 1);
+    assert!(h.log("-b", &b).exists());
+}
+
+#[test]
+fn shortening_retention_waits_for_a_chat_imported_during_packing() {
+    let h = Home::new("retention-late-import");
+    h.chat("-a", 1, 60);
+    days(&h, 90);
+    h.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let mut incoming = None;
+    let _ = sweep(&h.places, &HashSet::new(), &mut |_, _| {
+        incoming.get_or_insert_with(|| h.chat("-b", 2, 40));
+    });
+    let id = incoming.unwrap();
+    let vault = h.places.vault();
+    assert!(
+        h.places.period().days == 90 || vault.open(&id).is_ok(),
+        "retention changed before the imported conversation had a readable backup"
+    );
+    h.sweep(&[]).unwrap();
+    assert_eq!(h.places.period().days, 30);
+    assert!(vault.open(&id).is_ok());
+}
+
+#[test]
+fn a_damaged_card_during_packing_cannot_enable_shorter_retention() {
+    let h = Home::new("card-changed");
+    let id = h.chat("-a", 1, 60);
+    days(&h, 90);
+    h.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let vault = h.places.vault();
+    let _ = sweep(&h.places, &HashSet::new(), &mut |_, _| {
+        let mut card = vault.card(&id).unwrap();
+        card.bytes = 0;
+        let file = vault.pack_file(&id).with_file_name(format!("{id}.json"));
+        fs::write(file, card.encode()).unwrap();
+    });
+    assert_eq!(h.places.period().days, 90);
+    assert_eq!(Policy::read(&h.places).wish, Some(30));
+}
+
+#[test]
+fn a_missing_pack_cannot_enable_shorter_retention() {
+    let h = Home::new("retention-disappeared");
+    let id = h.chat("-a", 1, 60);
+    days(&h, 90);
+    h.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let _ = sweep(&h.places, &HashSet::new(), &mut |_, _| {
+        fs::remove_file(h.places.vault().pack_file(&id)).unwrap();
+    });
+    assert_eq!(h.places.period().days, 90);
+    assert_eq!(Policy::read(&h.places).wish, Some(30));
+    h.sweep(&[]).unwrap();
+    assert!(h.places.vault().open(&id).is_ok());
 }

@@ -307,6 +307,29 @@ fn the_answer_stays_whole_however_it_is_cut_into_pieces() {
     }
 }
 
+/// What Claude says in front of a call looks like a thought until all of it is there.
+#[test]
+fn a_thought_that_was_none_is_taken_back() {
+    let (plan, both) = ("Önce oku.\n\n", "Önce oku.\n\nÜç uç daha var.\n\n");
+    let mut a = app(Connection::Claude);
+    for summary in [plan, both, plan] {
+        thought(&mut a, summary, Some(0))
+    }
+    assert_eq!(told(doc(&a)), [row(Kind::Thought, 0, plan)]);
+    // Behind a step it stood by itself, and nothing is left of it.
+    step(&mut a, "1", "Read", "");
+    for summary in [both, plan] {
+        thought(&mut a, summary, Some(0))
+    }
+    text(&mut a, "Üç uç daha var.");
+    let rows = told(doc(&a));
+    let found: Vec<_> = rows.iter().filter(|r| r.2.contains("Üç uç")).collect();
+    assert_eq!(found, [&row(Kind::Answer, 1, "Üç uç daha var.")]);
+    thought(&mut a, "Önce oku.\n\nSonra yaz.", Some(0));
+    let last = row(Kind::Thought, 1, "Sonra yaz.");
+    assert_eq!(told(doc(&a)).last(), Some(&last));
+}
+
 #[test]
 fn thinking_is_shown_once_and_where_it_happened() {
     let mut a = app(Connection::Claude);

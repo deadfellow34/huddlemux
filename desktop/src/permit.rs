@@ -409,6 +409,12 @@ impl App {
         if let Some(left) = r.short() {
             let words = format!("{left} sn içinde yanıtlamazsan reddedilir");
             lines.push(small(words, c.gold))
+        } else if r.ask.permission() && r.limit.is_some() && r.left() > 30 {
+            let minutes = r.left().div_ceil(60);
+            lines.push(small(
+                format!("İzin için kalan süre yaklaşık {minutes} dk"),
+                c.muted,
+            ));
         }
         Card {
             head: head.into(),
@@ -418,7 +424,13 @@ impl App {
             left: left.align_y(Center).into(),
             right: right.spacing(10).align_y(Center).into(),
             // A change has to be read before it is agreed to.
-            height: self.room(if r.wish.files.is_empty() { 0.36 } else { 0.5 }),
+            height: self.room(if t.reply.reviewing {
+                0.72
+            } else if r.wish.files.is_empty() {
+                0.36
+            } else {
+                0.5
+            }),
         }
         .view(c)
     }

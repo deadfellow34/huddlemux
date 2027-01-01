@@ -107,6 +107,7 @@ impl Store {
                 _lock: own_lock,
                 taken: vec![(file, lock)],
                 ticket: 0,
+                retry_clear: false,
             },
             kept: Some(left.into_iter().fold(kept, Kept::join)),
             aside: moved.into_iter().collect(),

@@ -87,12 +87,13 @@ pub(super) fn forget(places: &Places) {
 /// How things stand here.
 pub fn state(places: &Places, wait: Duration) -> State {
     let look = look(places, wait);
-    let state = State::new(places, look.as_deref());
+    let error = look.as_ref().and_then(|l| l.complete().err());
+    let state = State::new(places, look.as_deref().filter(|_| error.is_none()));
     let mut all = work();
     let now = all.entry(places.projects()).or_default();
     State {
         busy: now.busy,
-        failure: now.failure.clone(),
+        failure: error.unwrap_or(&now.failure).to_owned(),
         ..state
     }
 }

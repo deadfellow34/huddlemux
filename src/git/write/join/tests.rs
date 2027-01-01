@@ -358,6 +358,8 @@ fn a_branch_that_went_apart_from_its_remote_takes_that_one_too() {
     r.write("yan.txt", "yan\n");
     r.commit("yan");
     r.git(&["fetch", "-q"]);
+    // Not every Git version records origin/HEAD on fetch after a remote was added.
+    r.git(&["remote", "set-head", "origin", "main"]);
     let done = take(&r, Source::Main).unwrap();
     assert_eq!(done.message, "origin/main dalından 1 commit alındı.");
     assert_eq!(r.read("yine.txt"), "yine\n");

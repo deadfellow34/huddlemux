@@ -32,6 +32,50 @@ pub(super) fn seen(data: &[u8], own: &Prefs) -> Map<String, Value> {
     all.extend(serde_json::from_slice::<Map<_, _>>(data).unwrap_or_default());
     all
 }
+/// Only changed leaves of sparse preferences belong to this window. Missing
+/// entries can be explicit resets, including the last key in a group.
+fn apply_fields(file: &mut Value, before: &Value, now: &Value) {
+    if before == now {
+        return;
+    }
+    if !before.is_object() && !now.is_object() {
+        file.clone_from(now);
+        return;
+    }
+    let empty = Map::new();
+    let was = before.as_object().unwrap_or(&empty);
+    let new = now.as_object().unwrap_or(&empty);
+    if !file.is_object() {
+        *file = Value::Object(Map::new());
+    }
+    let out = file.as_object_mut().unwrap();
+    for key in was
+        .keys()
+        .chain(new.keys().filter(|k| !was.contains_key(*k)))
+    {
+        if was.get(key) == new.get(key) {
+            continue;
+        }
+        let entry = out.entry(key.clone()).or_insert(Value::Null);
+        apply_fields(entry, &before[key], &now[key]);
+        if !new.contains_key(key) && entry.as_object().is_none_or(Map::is_empty) {
+            out.remove(key);
+        }
+    }
+}
+fn apply(file: Map<String, Value>, said: &Said) -> Map<String, Value> {
+    let mut result = merged(file.clone(), &said.before, &said.now);
+    for key in ["agent_limits", "context_sizes"] {
+        if let (Some(before), Some(now)) = (said.before.get(key), said.now.get(key))
+            && before != now
+            && let Some(mut there) = file.get(key).cloned()
+        {
+            apply_fields(&mut there, before, now);
+            result.insert(key.into(), there);
+        }
+    }
+    result
+}
 fn store(home: &Path, all: &[Said]) -> Result<(), String> {
     system::private(home).map_err(|e| e.to_string())?;
     let _lock = shared::hold(home, "desktop-settings")?;
@@ -40,8 +84,7 @@ fn store(home: &Path, all: &[Said]) -> Result<(), String> {
     // Nobody has anything of a file that is broken.
     let there = text.and_then(|text| serde_json::from_slice(&text).ok());
     let there: Map<_, _> = there.unwrap_or_default();
-    let put = |file, said: &Said| merged(file, &said.before, &said.now);
-    let new = all.iter().fold(there.clone(), put);
+    let new = all.iter().fold(there.clone(), apply);
     if new == there {
         return Ok(());
     }
@@ -141,6 +184,25 @@ mod tests {
     }
     fn write(home: &Home, prefs: &mut Prefs) {
         store(&home.0, &[prefs.said()]).unwrap()
+    }
+
+    #[test]
+    fn windows_keep_independent_changes_to_local_and_remote_agent_limits() {
+        use huddlemux_core::connection::Connection::Codex;
+        let home = Home::new("agent-changes");
+        let (mut a, mut b) = (Prefs::default(), Prefs::default());
+        a.agent_limits.set_off(false, true);
+        b.agent_limits.set(Codex, true, 3.try_into().ok());
+        write(&home, &mut a);
+        write(&home, &mut b);
+        let on_disk = file(&home);
+        assert!(on_disk.agent_limits.off(false));
+        assert_eq!(on_disk.agent_limits.get(Codex, true).unwrap().get(), 3);
+        b.agent_limits.set(Codex, true, None);
+        write(&home, &mut b);
+        let after = file(&home);
+        assert!(after.agent_limits.off(false));
+        assert_eq!(after.agent_limits.get(Codex, true), None);
     }
 
     #[test]

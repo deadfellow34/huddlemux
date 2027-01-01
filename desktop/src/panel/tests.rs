@@ -335,7 +335,9 @@ fn a_typed_command_is_not_lost_while_the_panel_looks() {
     send(&mut a, Act::Show(Tab::Changes));
     // A turn there has ended, so the panel looks again.
     let look = a.far_ends();
-    let typed = "/run cargo test";
+    // The fixture requires Git on the simulated host. Cargo may be
+    // installed only on the machine that built these tests.
+    let typed = "/run git status";
     a.tab().draft = iced::widget::text_editor::Content::with_text(typed);
     let _ = a.update(Msg::Send);
     let t = a.current();
@@ -346,7 +348,14 @@ fn a_typed_command_is_not_lost_while_the_panel_looks() {
     run(&mut a, look, own);
     send(&mut a, Msg::Send);
     let t = a.current();
-    assert!(t.approval.is_some() && t.draft.text().trim().is_empty());
+    assert!(
+        t.approval
+            .as_ref()
+            .is_some_and(|(_, request)| request.detail.contains("status")),
+        "expected approval for the retried command, error: {}",
+        t.error
+    );
+    assert!(t.draft.text().trim().is_empty());
     assert_eq!(t.error, "");
 }
 #[test]

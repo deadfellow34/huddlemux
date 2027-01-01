@@ -88,8 +88,13 @@ impl App {
         let t = self.current();
         let f = &t.followups;
         let rows = f.queue.rows();
-        // One on its way into the answer stands in the chat, and only there.
-        let waits = || rows.iter().filter(|row| !f.goes(row.id));
+        // One on its way into the answer stands in the chat, and only there. So does the one
+        // that began it.
+        let began = t.watched_first().filter(|_| t.busy);
+        let waits = || {
+            let rows = rows.iter().filter(|row| !f.goes(row.id));
+            rows.filter(move |row| began != Some(row.id))
+        };
         let many = waits().count();
         if many == 0 {
             return None;

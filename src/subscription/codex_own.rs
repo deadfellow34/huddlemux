@@ -1,14 +1,46 @@
 //! Turns that Codex begins by itself. With a goal it goes on after its answer, turn after
 //! turn, until the goal is reached, paused or blocked. Nobody has sent a message for them.
 use super::Own;
-use crate::json::Value;
+use crate::{
+    json::Value,
+    stream::{Event, Sink},
+};
+
+/// Why Codex does not go on with a goal that is not reached.
+const STOPS: [(&str, &str); 3] = [
+    (
+        "blocked",
+        "Codex hedefte takıldı ve durdu. Son yanıtında nedenini yazmış olabilir.",
+    ),
+    (
+        "usageLimited",
+        "Codex hedefe devam edemedi, bu hesabın kotası doldu.",
+    ),
+    (
+        "budgetLimited",
+        "Codex hedefte durdu, hedefin token bütçesi bitti.",
+    ),
+];
+/// Whether a notice says that.
+pub(super) fn told(notice: &str) -> bool {
+    STOPS.iter().any(|(_, says)| *says == notice)
+}
 
 /// Whether the thread has a goal that Codex works on.
 #[derive(Default)]
-pub(super) struct Goal(bool);
+pub(super) struct Goal {
+    active: bool,
+    /// Why it has stopped, until somebody is told.
+    news: Option<&'static str>,
+}
 impl Goal {
     pub fn active(&self) -> bool {
-        self.0
+        self.active
+    }
+    pub fn tell(&mut self, out: &mut dyn Sink) {
+        if let Some(news) = self.news.take() {
+            out.event(Event::Notice(news.into()))
+        }
     }
     pub fn see(&mut self, v: &Value<'_>, thread: &str) {
         let p = &v["params"];
@@ -16,8 +48,17 @@ impl Goal {
             return;
         }
         match v["method"].text() {
-            "thread/goal/updated" => self.0 = p["goal"]["status"].text() == "active",
-            "thread/goal/cleared" => self.0 = false,
+            "thread/goal/updated" => {
+                let status = p["goal"]["status"].text();
+                let active = status == "active";
+                // Codex also tells each step of the count, with the same status.
+                if self.active || active {
+                    let stop = STOPS.iter().find(|(name, _)| *name == status);
+                    self.news = stop.map(|(_, says)| *says)
+                }
+                self.active = active
+            }
+            "thread/goal/cleared" => self.active = false,
             _ => (),
         }
     }
@@ -83,6 +124,52 @@ mod tests {
         }
         codex.idle(&mut Roster::default());
         assert!(!codex.talks() && !codex.attends(), "the goal is reached");
+    }
+
+    #[test]
+    fn a_goal_that_stops_before_its_end_says_why() {
+        let goal = |status: &str| {
+            format!(
+                r#"{{"method":"thread/goal/updated","params":{{"threadId":"d","goal":{{"status":"{status}"}}}}}}"#
+            )
+        };
+        for (status, says) in [
+            (
+                "blocked",
+                Some("Codex hedefte takıldı ve durdu. Son yanıtında nedenini yazmış olabilir."),
+            ),
+            (
+                "usageLimited",
+                Some("Codex hedefe devam edemedi, bu hesabın kotası doldu."),
+            ),
+            (
+                "budgetLimited",
+                Some("Codex hedefte durdu, hedefin token bütçesi bitti."),
+            ),
+            ("paused", None),
+            ("complete", None),
+        ] {
+            let lines = [goal("active"), goal(status), goal(status)].join("\n");
+            // During a turn, and between two of them.
+            let mut codex = conn(&format!(
+                r#"read ask; echo '{{"id":5,"result":{{"turn":{{"id":"t2"}}}}}}
+{lines}
+{{"method":"turn/completed","params":{{"threadId":"d","turn":{{"id":"t2","status":"completed"}}}}}}
+{lines}
+{{"method":"thread/goal/cleared","params":{{"threadId":"d"}}}}'; read end"#
+            ));
+            let mut window = Window::new();
+            codex.codex_turn(Some("[]"), &mut window).unwrap();
+            assert_eq!(window.take(), Vec::from_iter(says), "{status}");
+            let start = Instant::now();
+            while says.is_some() && window.told.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{status}");
+                codex.idle(&mut Roster::default());
+                codex.pass_on(&mut window);
+            }
+            assert_eq!(window.take(), Vec::from_iter(says), "{status}");
+            assert!(says.is_none_or(super::told));
+        }
     }
 
     #[test]

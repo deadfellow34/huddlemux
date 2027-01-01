@@ -163,7 +163,7 @@ fn one_that_is_gone_gives_way_to_the_others() {
     let mut a = p.app();
     open(&mut a);
     choose(&mut a, "ana");
-    fs::remove_dir_all(p.dir.join("ana")).unwrap();
+    crate::testing::remove_fixture(&p.dir.join("ana")).unwrap();
     send(&mut a, Call::Look);
     assert!(sees(&a, "Bir alt klasörde Git deposu var.") && sees(&a, "yan"));
     assert_eq!(a.current().nested(), None);
@@ -219,7 +219,7 @@ fn another_computer_tells_of_the_repositories_below_as_well() {
     send(&mut a, Move::Enter);
     assert!(sees(&a, "ana içinde değişti") && !sees(&a, "bilgi/yan"));
     // It goes away there.
-    fs::remove_dir_all(p.dir.join("ana")).unwrap();
+    crate::testing::remove_fixture(&p.dir.join("ana")).unwrap();
     send(&mut a, Call::Look);
     assert!(sees(&a, "Bir alt klasörde Git deposu var."));
 
@@ -422,7 +422,7 @@ fn there_a_late_error_does_not_close_the_new_one() {
     let p = below(&["ana", "yan", "üç"]);
     let mut a = far(&p);
     click(&mut a, "ana");
-    fs::remove_dir_all(p.dir.join("ana")).unwrap();
+    crate::testing::remove_fixture(&p.dir.join("ana")).unwrap();
     let late = a.update(Call::Look.into());
     let look = a.update(Call::Into("yan".into()).into());
     run(&mut a, late, own);
@@ -445,7 +445,7 @@ fn a_broken_repository_of_the_project_is_no_choice() {
     run(&mut a, task, own);
     assert_eq!(a.current().nested(), None);
     // There as well, also when nothing lies below it.
-    fs::remove_dir_all(p.dir.join("ana")).unwrap();
+    crate::testing::remove_fixture(&p.dir.join("ana")).unwrap();
     let a = far(&p);
     assert!(
         sees(&a, "Bu klasörde Git deposu yok."),

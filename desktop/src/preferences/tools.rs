@@ -35,6 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod line;
 mod rules;
 mod template;
 #[cfg(test)]
@@ -178,6 +179,8 @@ pub struct Tools {
     /// Whose rules these are. Only those may be changed and written back.
     rules_of: Option<String>,
     rules_failed: Option<String>,
+    /// What is on its way to the rules of each computer.
+    rules_lines: std::collections::HashMap<String, Arc<line::Line>>,
     preview: Option<Arc<template::Edit>>,
     undo: Option<Arc<template::Edit>>,
     template_idx: usize,
@@ -203,6 +206,7 @@ impl Default for Tools {
             rule_input: String::new(),
             rules_of: None,
             rules_failed: None,
+            rules_lines: Default::default(),
             preview: None,
             undo: None,
             template_idx: 0,
@@ -553,6 +557,7 @@ impl App {
                     return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
+                let was = page.rules.clone();
                 page.rule_input.clear();
                 let list = if allow {
                     &mut page.rules.allow
@@ -562,13 +567,14 @@ impl App {
                 if !list.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
                     list.push(pat);
                 }
-                return self.save_rules();
+                return self.save_rules(was);
             }
             Finds::RulePreset(allow, pat) => {
                 if let Some(why) = self.rules_write_blocked() {
                     return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
+                let was = page.rules.clone();
                 let list = if allow {
                     &mut page.rules.allow
                 } else {
@@ -576,7 +582,7 @@ impl App {
                 };
                 if !list.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
                     list.push(pat);
-                    return self.save_rules();
+                    return self.save_rules(was);
                 }
             }
             Finds::RuleRemove(allow, idx) => {
@@ -584,6 +590,7 @@ impl App {
                     return self.rules_refused(why);
                 }
                 let page = &mut self.tools;
+                let was = page.rules.clone();
                 let list = if allow {
                     &mut page.rules.allow
                 } else {
@@ -591,7 +598,7 @@ impl App {
                 };
                 if idx < list.len() {
                     list.remove(idx);
-                    return self.save_rules();
+                    return self.save_rules(was);
                 }
             }
             Finds::SelectTemplate(idx) => {

@@ -329,6 +329,7 @@ fn a_stamp_follows_the_files_and_not_the_index() {
         .open(r.path("yeni.txt"))
         .unwrap();
     file.set_modified(at).unwrap();
+    drop(file);
     let second = now(&both);
     assert_ne!(first, second);
     r.git(&["commit", "-q", "-m", "arada", "alt/b.txt"]);

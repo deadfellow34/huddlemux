@@ -575,13 +575,18 @@ mod tests {
     use super::*;
     #[test]
     fn project_mentions_use_metadata_without_leaving_the_project() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("proje");
+        std::fs::create_dir(&dir).unwrap();
+        let manifest = "[package]\nname = \"örnek\"\n";
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(base.path().join("Cargo.toml"), "outside").unwrap();
         let files = mentioned(
-            dir,
+            &dir,
             r#"@"Cargo.toml" @Cargo.toml @../Cargo.toml name@example.com @"two words.txt""#,
         );
         assert_eq!(files.len(), 3);
-        assert_eq!(files[0].1, Some(include_bytes!("../../Cargo.toml").len()));
+        assert_eq!(files[0].1, Some(manifest.len()));
         assert_eq!(files[1].1, None);
         assert_eq!(files[2].0, "two words.txt");
     }

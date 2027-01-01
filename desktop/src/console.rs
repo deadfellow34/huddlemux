@@ -202,7 +202,7 @@ impl App {
         let own = &mut self.extra.consoles;
         own.count += 1;
         let (id, wake) = (own.count, own.bell.to.clone());
-        Live::start(id, wake, move || Ok((seat.program()?, typed)))
+        Live::start(id, wake, typed, move || seat.program())
     }
     /// Opens another one in the folder of the chat.
     fn console_new(&mut self, typed: Option<Typed>) -> Task<Msg> {
@@ -365,13 +365,17 @@ impl App {
         }
     }
     fn console_again(&mut self, id: u64) -> Task<Msg> {
-        let fresh = self.console_group().and_then(|group| group.at(id));
-        // The way to the other computer may have changed since.
-        let fresh = fresh.and_then(|_| self.console_seat().ok());
-        let Some(one) = self.extra.consoles.one(id).filter(|one| one.live.over()) else {
+        let ready = self
+            .console_group()
+            .is_some_and(|g| g.at(id).is_some_and(|at| g.all[at].live.over()));
+        if !ready {
             return Task::none();
+        }
+        // The connection or its settings may have been removed in the meantime.
+        let seat = match self.console_seat() {
+            Ok(seat) => seat,
+            Err(why) => return self.toast(Toast::error(why)),
         };
-        let seat = fresh.unwrap_or_else(|| one.seat.clone());
         let live = self.console_start(seat.clone(), None);
         if let Some(one) = self.extra.consoles.one(id) {
             (one.live, one.seat, one.ask) = (live, seat, None)

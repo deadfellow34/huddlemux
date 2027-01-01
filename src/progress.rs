@@ -1,5 +1,7 @@
 //! Bounded per-turn display state. Only public summaries and tool metadata belong here.
-use crate::{json::Value, model::clean, subscription::codex_steps::script};
+use crate::{
+    chat::narration::Narration, json::Value, model::clean, subscription::codex_steps::script, time,
+};
 use std::{
     collections::{HashMap, VecDeque},
     time::Instant,
@@ -62,6 +64,8 @@ pub struct Progress {
     /// The call that Claude writes right now.
     claude_call: Option<String>,
     claude_summarized: bool,
+    /// What Claude Code tells in the block of a thought is none.
+    narration: Narration,
     part: u64,
     pub active: HashMap<String, Tool>,
     pub finished: VecDeque<String>,
@@ -268,12 +272,40 @@ pub(crate) fn summarized_model(model: &str) -> bool {
 }
 
 /// Why Claude Code asks its server once more. Without a number there was no reply at all.
-fn retries(status: Option<u16>) -> &'static str {
-    match status {
+fn retries(v: &Value<'_>, now: i64) -> String {
+    if let Some(at) = resets(v).filter(|at| *at > now && time::plausible(*at)) {
+        return format!(
+            "Claude kullanım sınırının yenilenmesini bekliyor: {}",
+            until(at, now)
+        );
+    }
+    match v["error_status"].number::<u16>() {
         None => "Claude bağlantısı koptu, yeniden deneniyor",
         Some(401 | 403) => "Claude oturumu doğrulanamadı, yeniden deneniyor",
+        Some(429) => "Claude istek sınırına takıldı, yeniden deneniyor",
         Some(_) => "Claude sunucusu yanıt veremiyor, yeniden deneniyor",
     }
+    .into()
+}
+/// When the usage limit is renewed that Claude Code waits for. It stands beside the name of
+/// the limit, in the line itself or in a part of it.
+fn resets(v: &Value<'_>) -> Option<i64> {
+    let Value::Object(fields) = v else {
+        return None;
+    };
+    let parts = fields.iter().map(|(_, part)| part);
+    std::iter::once(v)
+        .chain(parts)
+        .find_map(|part| part["resets_at"].number())
+}
+/// The clock, with the date in front when it is not today.
+fn until(at: i64, now: i64) -> String {
+    let clock = time::clock(at);
+    if time::day(at) == time::day(now) {
+        return clock;
+    }
+    let (_, month, day) = time::civil(time::day(at));
+    format!("{day:02}.{month:02} {clock}")
 }
 
 fn append(dst: &mut String, text: &str) -> usize {
@@ -318,6 +350,7 @@ impl Progress {
             claude_block: None,
             claude_call: None,
             claude_summarized: false,
+            narration: Narration::default(),
             part: 0,
             active: HashMap::new(),
             finished: VecDeque::new(),
@@ -350,7 +383,9 @@ impl Progress {
         let section = &section[..end];
         if self.section != section || self.part != part || self.summary.is_empty() {
             if !self.summary.is_empty() {
-                self.summary.push_str("\n\n");
+                // Claude ends most of its thoughts with a blank line.
+                let own = self.summary.len() - self.summary.trim_end_matches('\n').len();
+                self.summary.push_str(&"\n\n"[own.min(2)..]);
             }
             if self.section != section || self.summary.is_empty() {
                 self.section = section.to_owned();
@@ -443,6 +478,7 @@ impl Progress {
                         self.claude_call = Some(b["id"].text().into());
                         self.start(b["id"].text(), tool_name(b["name"].text()))
                     }
+                    "thinking" if self.narration.here() => self.phase = "Yanıt yazılıyor".into(),
                     "thinking" => {
                         self.thinking();
                         if self.claude_summarized
@@ -654,41 +690,73 @@ impl Progress {
             _ => {}
         }
     }
+    /// The thoughts of a line of Claude Code with a whole block.
+    fn claude_thoughts(&mut self, v: &Value<'_>) {
+        let message = &v["message"];
+        let told = self.narration.whole(v);
+        let mut key = name(message["id"].text());
+        if key.is_empty() {
+            key.clone_from(&self.claude_message);
+        }
+        if self.narration.hidden(v) {
+            if self.section == key && !key.is_empty() {
+                self.replace_section(&key);
+            }
+            self.claude_block = None;
+            return;
+        }
+        if self.level == Detail::Low || !summarized_model(message["model"].text()) {
+            return;
+        }
+        if !told.is_empty() {
+            self.claude_told(&key)
+        }
+        let parts = message["content"].items().iter().enumerate();
+        let parts = parts.filter(|(i, _)| told.iter().all(|(n, _)| n != i));
+        let visible: Vec<_> = parts
+            .filter(|(_, p)| p["type"].text() == "thinking" && !p["thinking"].text().is_empty())
+            .collect();
+        let texts = visible.iter().map(|(_, p)| p["thinking"].text());
+        // Each block comes in a copy of its own, so one that was streamed
+        // must not take the place of the blocks before it.
+        if visible.is_empty() || self.told(texts) {
+            return;
+        }
+        self.thinking = true;
+        self.replace_section(&key);
+        for (i, part) in visible {
+            self.part_delta(&key, i as u64, part["thinking"].text());
+        }
+    }
+    /// What stands in this block is said to the user. As the first one of its message it
+    /// looked like a thought until now.
+    fn claude_told(&mut self, message: &str) {
+        self.phase = "Yanıt yazılıyor".into();
+        let shown = self.claude_block.take() == Some(self.part) && self.section == message;
+        if shown && self.claude_message == message && !message.is_empty() {
+            self.back(self.part_at)
+        }
+    }
     pub fn claude(&mut self, v: &Value<'_>) {
         if CLAUDE_TURN.contains(&v["type"].text()) {
             self.heard()
         }
         let root = !v["parent_tool_use_id"].exists();
         match v["type"].text() {
-            "stream_event" if root => self.claude_event(&v["event"]),
-            "assistant" | "user" => {
-                if root
-                    && v["type"].text() == "assistant"
-                    && self.level != Detail::Low
-                    && summarized_model(v["message"]["model"].text())
-                {
-                    let visible = v["message"]["content"]
-                        .items()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| {
-                            p["type"].text() == "thinking" && !p["thinking"].text().is_empty()
-                        })
-                        .collect::<Vec<_>>();
-                    let texts = visible.iter().map(|(_, p)| p["thinking"].text());
-                    // Each block comes in a copy of its own, so one that was streamed
-                    // must not take the place of the blocks before it.
-                    if !visible.is_empty() && !self.told(texts) {
-                        self.thinking = true;
-                        let mut key = name(v["message"]["id"].text());
-                        if key.is_empty() {
-                            key.clone_from(&self.claude_message);
-                        }
-                        self.replace_section(&key);
-                        for (i, part) in visible {
-                            self.part_delta(&key, i as u64, part["thinking"].text());
-                        }
+            "stream_event" if root => {
+                self.narration.stream(v);
+                if self.narration.hidden(v) {
+                    self.claude_block = None;
+                    if v["event"]["content_block"]["type"].text() == "thinking" {
+                        self.thinking();
+                        return;
                     }
+                }
+                self.claude_event(&v["event"])
+            }
+            "assistant" | "user" => {
+                if root && v["type"].text() == "assistant" {
+                    self.claude_thoughts(v)
                 }
                 for part in v["message"]["content"].items() {
                     match part["type"].text() {
@@ -709,7 +777,7 @@ impl Progress {
                 self.start(v["tool_use_id"].text(), tool_name(v["tool_name"].text()))
             }
             "system" if root && v["subtype"].text() == "api_retry" => {
-                self.phase = retries(v["error_status"].number()).into()
+                self.phase = retries(v, time::now())
             }
             "tool_use_summary" if root && !v["summary"].text().is_empty() => {
                 self.note(v["summary"].text());

@@ -1,10 +1,10 @@
 //! What Codex says about the quota beside a turn, and once more when one has used it up.
 use super::{Backend, empty_limits};
 use crate::{
-    failure::{Failure, Kind},
+    failure::{self, Failure, Kind},
     json::{self, Value},
     quota::Quota,
-    stream::{Event, Sink},
+    stream::Sink,
 };
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ impl Backend {
     pub(super) fn codex_failed(&mut self, error: &Value<'_>, out: &mut dyn Sink) -> Kind {
         let failure = Failure::provider(error);
         let kind = failure.kind;
-        out.event(Event::Failure(failure));
+        failure::tell(failure, &failure::words(error), out);
         if kind == Kind::Quota {
             self.read_limits(WAIT, out)
         }
@@ -105,6 +105,22 @@ mod tests {
         let why = codex.codex_turn(Some("[]"), &mut window).unwrap_err();
         assert!(why.contains("usage limit"), "{why}");
         known(&mut window)
+    }
+
+    #[test]
+    fn a_reason_that_nobody_knows_comes_in_the_words_of_codex() {
+        let ends = |info: &str| {
+            let mut codex = conn(&format!(
+                r#"read ask; echo '{{"id":5,"result":{{"turn":{{"id":"t2"}}}}}}
+{{"method":"turn/completed","params":{{"threadId":"d","turn":{{"id":"t2","status":"failed","error":{{"message":"The model needs a newer version of Codex.","codexErrorInfo":"{info}"}}}}}}}}'; read end"#
+            ));
+            let mut window = Window::new();
+            assert!(codex.codex_turn(Some("[]"), &mut window).is_err());
+            let told = |e: &&String| e.contains("needs a newer version");
+            window.events.iter().filter(told).count()
+        };
+        assert_eq!(ends("badRequest"), 1);
+        assert_eq!(ends("usageLimitExceeded"), 0);
     }
 
     #[test]

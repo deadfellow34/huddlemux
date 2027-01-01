@@ -221,8 +221,7 @@ impl Shelf {
         all.retain(|e| !e.closed());
         Ok(all)
     }
-    /// The same with those that were taken away and have left their chats. Whoever has none
-    /// has no such folder either.
+    /// Includes retired accounts whose histories were kept, even if a scan found no chats.
     pub fn all(&self) -> Result<Vec<Entry>, String> {
         let root = self.root();
         if absent(&root) {
@@ -302,11 +301,22 @@ impl Shelf {
         }
         Ok(entry)
     }
+    /// This lock outlives the account directory. A rename must not write an
+    /// active card over the one that another window has just retired.
+    fn hold_account(&self, p: Provider, id: Account) -> Result<system::Lock, String> {
+        system::hold(&self.own, &format!("account-{}-{id}", p.bin()))
+    }
     /// The new name also repairs an account whose name could not be read.
     pub fn rename(&self, p: Provider, id: Account, name: &str) -> Result<Entry, String> {
+        let _account = self.hold_account(p, id)?;
         self.checked(p, id)?;
         let name = self.free(p, name, id)?;
         let old = self.entry(p, id).ok_or(GONE)?;
+        // An old rename dialog can outlive removal in another window.
+        // A broken name may be repaired, a retired account must stay closed.
+        if old.closed() {
+            return Err(CLOSED.into());
+        }
         let made = if old.made > 0 { old.made } else { time::now() };
         let entry = Entry {
             name,

@@ -500,16 +500,15 @@ impl Doc {
     pub fn final_part(&self) -> Option<usize> {
         self.last(Kind::Answer)
     }
-    /// Replaying history only needs line counts, so borrow the visible text.
-    fn spoken(&self, all: bool) -> impl Iterator<Item = &str> {
-        let last = if all { None } else { self.final_part() };
+    /// What the assistant said in the pieces that `of` picks, and what it proposed.
+    fn texts<'a>(&'a self, of: impl Fn(usize) -> bool + 'a) -> impl Iterator<Item = &'a str> {
         self.pieces
             .iter()
             .enumerate()
             .filter_map(move |(n, piece)| {
                 let text = match piece.kind {
-                    Kind::Answer if all || last == Some(n) => piece.source(&self.raw),
-                    Kind::Remark if all => &piece.text,
+                    Kind::Answer if of(n) => piece.source(&self.raw),
+                    Kind::Remark if of(n) => &piece.text,
                     Kind::Proposal => &piece.text,
                     _ => return None,
                 }
@@ -517,17 +516,21 @@ impl Doc {
                 (!text.is_empty()).then_some(text)
             })
     }
+    /// Replaying history only needs line counts, so borrow the visible text.
+    fn spoken(&self, all: bool) -> impl Iterator<Item = &str> {
+        let last = self.final_part();
+        self.texts(move |n| all || last == Some(n) || self.replies(n))
+    }
     /// What is copied: with `all` everything the assistant said in the turn,
-    /// else the part that stays when the work is folded.
+    /// else the parts that stay when the work is folded.
     pub fn said(&self, all: bool) -> String {
-        let mut text = String::new();
-        for part in self.spoken(all) {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(part);
-        }
-        text
+        self.spoken(all).collect::<Vec<_>>().join("\n\n")
+    }
+    /// How the turn ended, without what was said on the way.
+    pub fn ending(&self) -> String {
+        let last = self.final_part();
+        let texts = self.texts(|n| last == Some(n));
+        texts.collect::<Vec<_>>().join("\n\n")
     }
     /// The table with this number, counted as the code is.
     pub(crate) fn table(&self, number: usize) -> Option<Vec<Vec<String>>> {

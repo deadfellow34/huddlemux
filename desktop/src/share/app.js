@@ -2,7 +2,7 @@
 // The page a device opens when the desktop app shares chats. The computer
 // decides what the device may do. The page shows it. What it asks for happens once.
 
-const talk = new Conversation($("feed"), $("messages"), $("latest"))
+const talk = new Conversation($("feed"), $("messages"), $("latest"), pictureCount)
 const draft = $("draft")
 const fitDraft = grows(draft)
 /** What was written in chats and not sent, with their titles. It lives as long as the page. */
@@ -110,14 +110,14 @@ async function api(path, body, token = proof, patience = 20000) {
   const { status, data } = await request(`/api/v1/${path}`, post, patience).catch(() => ({ status: 0 }))
   if (data) return data
   // Any other answer comes from the network in between, not from Huddlemux.
-  throw new Refused(status === 403 || status === 409 ? status : 0)
+  throw new Refused([403, 409, 413, 429].includes(status) ? status : 0)
 }
 /** A small question to a computer that is there is answered in no time. */
 const SHORT = 8000
 /** Whether this device is still let in: 200, 403, or 0 without a connection. */
-const standing = () =>
-  api("state", undefined, proof, SHORT).then(
-    () => 200,
+const standing = (token = proof) =>
+  api("state", undefined, token, SHORT).then(
+    data => !token || data.csrf === token ? 200 : 403,
     (e) => e.status,
   )
 
@@ -136,9 +136,12 @@ function gate(name) {
   $("expiry").hidden = $("sure").hidden = true
   $("disconnect").hidden = false
   drafts.clear()
+  attachments.reset()
   hush()
   offer([])
   owed.clear()
+  newest.clear()
+  card.hide()
   draft.value = ""
   talk.open()
   tell("")
@@ -157,6 +160,7 @@ function gate(name) {
 function erased() {
   if ([...owed.values()].some(({ words }) => words === MESSAGE))
     return "Bekleyen mesajın ulaşmamış olabilir, metni bu cihazdan silindi. Eşleşince sohbete bak."
+  if (attachments.any()) return "Göndermediğin ekler ve taslaklar bu cihazdan silindi."
   const kept = drafts.size || stranded.length || (room && draft.value.trim())
   return kept ? "Göndermediğin metin bu cihazdan silindi." : ""
 }
@@ -226,13 +230,16 @@ async function claim(own, end) {
   }
 }
 async function start() {
+  const own = visit
   try {
     const since = Date.now()
     const data = await api("state")
+    if (own !== visit) return
     proof = data.csrf
     lease(data, since)
     if (!proof) return
   } catch (e) {
+    if (own !== visit) return
     return gate(e.status === 403 ? "first" : "far")
   }
   listenNews()
@@ -256,6 +263,7 @@ function leave() {
   drop()
   const { id, title, gone } = room ?? {}
   if (id && draft.value.trim()) drafts.set(id, { title, text: draft.value })
+  attachments.show(null)
   room = null
   away = false
   unknown()
@@ -298,6 +306,7 @@ async function rows(quiet = false) {
   if (own !== listed || !proof) return
   if (stale?.isConnected) problem()
   chats = found
+  attachments.retain(new Set(chats.map(chat => chat.id)))
   strand()
   resume()
   refill($("items"), chats.map(row), $("shared"))
@@ -350,14 +359,16 @@ function strip(why) {
   $("nothing").replaceChildren(why)
 }
 /** The chat as it stands, back to the oldest message that is shown. */
-async function load({ id, before: shown }, tries = 3) {
+async function load({ id, before: shown }, current, tries = 3) {
   const snap = await api(`sessions/${id}`)
   const first = Math.min(shown, snap.before)
   let { messages, before } = snap
   while (before > first) {
+    if (!current()) return
     const page = await api(`sessions/${id}/before/${before}`)
+    if (!current()) return
     // Two states of one chat do not fit together.
-    if (page.rev !== snap.rev) return tries ? load({ id, before: shown }, tries - 1) : snap
+    if (page.rev !== snap.rev) return tries ? load({ id, before: shown }, current, tries - 1) : snap
     messages = [...page.messages, ...messages]
     before = page.before
   }
@@ -366,16 +377,20 @@ async function load({ id, before: shown }, tries = 3) {
 /** Reads the chat anew. The stream stays open meanwhile and its news wait. */
 async function refresh() {
   const [own, ask] = [visit, ++asked]
+  const current = () => own === visit && ask === asked
   clearTimeout(retry)
   early ??= []
+  loadingOlder(true)
   let snap
   try {
-    snap = await load(room)
+    snap = await load(room, current)
   } catch (e) {
-    if (own === visit && ask === asked) await unread(e, own)
+    if (current()) await unread(e, own, ask)
     return
+  } finally {
+    if (current()) loadingOlder(false)
   }
-  if (own !== visit || ask !== asked) return
+  if (!current()) return
   draw(snap)
   if (!events || events.readyState === EventSource.CLOSED) listen()
   // Nothing waits when the line was given up meanwhile.
@@ -383,10 +398,14 @@ async function refresh() {
   early = null
   for (const frame of frames) take(frame)
 }
+// A new snapshot supersedes any pending page, including its loading indicator.
+function loadingOlder(yes) {
+  allow($("older"), "Önceki mesajları yükle", yes ? "Yükleniyor" : "")
+}
 /** A no may only mean that this one chat is not shared any more. */
-async function unread(e, own) {
+async function unread(e, own, ask) {
   const status = e.status ? await standing() : 0
-  if (own !== visit) return
+  if (own !== visit || ask !== asked) return
   if (status === 200) return closed()
   if (status) return gate("ended")
   offline(true)
@@ -398,6 +417,9 @@ async function unread(e, own) {
  */
 function closed(sent = "") {
   const { id, title, project, provider } = room
+  attachments.clear(id)
+  attachments.show(null)
+  $("attach").hidden = true
   const [gone, more] = ["artık paylaşılmıyor", "Görmek istersen bilgisayarında yeniden paylaş."]
   if (!draft.value.trim()) return list(`${sent} “${title || "Yeni sohbet"}” ${gone}. ${more}`.trim())
   drop()
@@ -478,16 +500,17 @@ const SILENCE = 12000
 async function pulse() {
   if (document.hidden || early || !events || Date.now() - heard < SILENCE) return
   heard = Date.now()
-  const [own, source] = [visit, events]
+  const [own, ask, source] = [visit, asked, events]
+  const current = () => own === visit && ask === asked && source === events
   try {
     const { event } = await api(`sessions/${room.id}/before/0`, undefined, proof, SHORT)
     await sleep(1500)
     // By now the stream itself should have told.
-    if (source === events && room.event < event) wake()
+    if (current() && room.event < event) wake()
   } catch (e) {
-    if (source !== events) return
+    if (!current()) return
     drop()
-    unread(e, own)
+    return unread(e, own, ask)
   }
 }
 function take(frame) {
@@ -506,10 +529,14 @@ function take(frame) {
   stage()
 }
 /** The browser asks for the stream again by itself, unless it was told no. */
+let checkingStream = 0
 async function broken(source) {
+  const attempt = ++checkingStream
   const status = await standing()
-  if (source !== events) return
+  if (source !== events || attempt !== checkingStream) return
   if (status === 403) return gate("ended")
+  // EventSource can recover on the very same object during the check.
+  if (source.readyState === EventSource.OPEN) return
   if (status === 0) offline(true)
   if (source.readyState !== EventSource.CLOSED) return
   if (status) refresh()
@@ -559,13 +586,15 @@ function unable() {
   if (owing()) return away ? "Bağlantı bekleniyor" : "Gönderiliyor"
   if (away) return "Bağlantı gelince gönderebilirsin"
   if (room.busy) return "Yanıt bitince gönderebilirsin"
-  return draft.value.trim() ? "" : "Önce bir mesaj yaz"
+  return attachments.waiting(room.id) || (draft.value.trim() || attachments.has(room.id) ? "" : "Önce bir mesaj yaz")
 }
 function controls() {
   if (!known()) return
   const stops = !!(room.busy && room.cancel)
   const active = document.activeElement
   $("compose").hidden = $("create").hidden = !room.write
+  $("attach").hidden = !room.write
+  attachments.show(room.write ? room.id : null)
   // Without a box to write in, the way to stop stands beside what goes on.
   const home = room.write ? $("compose") : $("stage")
   if ($("cancel").parentElement !== home) home.append($("cancel"))
@@ -613,21 +642,26 @@ const patience = ({ size, tries }) => Math.min(20000, (5000 + size / 20) * 2 ** 
 /** Sends an order and asks what became of it. After a break it is the same order again. */
 async function carry(task) {
   const { op, path, body } = task
+  const token = proof
+  const current = () => token === proof && owed.get(task.id) === task
   const asked = `operations/${op}`
-  const end = () => api(asked, {}, proof, SHORT)
+  const end = () => api(asked, {}, token, SHORT)
   const given = task.tries > 0 && !task.wanted()
   if (!given) task.tries++
-  const sent = given ? end() : api(path, body, proof, patience(task))
+  const sent = given ? end() : api(path, body, token, body.images ? 50000 : patience(task))
   let receipt = await sent.catch(async (e) => {
+    if (!current()) throw e
     // An earlier try may have been carried out before the chat or a right was taken back.
-    const known = e.status === 403 && task.tries > 1 ? await end() : { state: "void" }
+    const known = [403, 413, 429].includes(e.status) && task.tries > 1 ? await end() : { state: "void" }
     if (known.state === "void") throw e
     return known
   })
   for (let i = 0; i < 25 && receipt.state === "queued"; i++) {
     await sleep(250)
-    receipt = await api(asked, undefined, proof, SHORT).catch(async (e) => {
-      const status = e.status && (await standing())
+    if (!current()) return receipt
+    receipt = await api(asked, undefined, token, SHORT).catch(async (e) => {
+      if (!current()) throw e
+      const status = e.status && (await standing(token))
       if (status !== 200) throw new Refused(status)
       return { state: "unknown" }
     })
@@ -646,6 +680,7 @@ const ACT = {
   unsure: "Bunun yapılıp yapılmadığı belli değil. Yeniden denemeden önce sohbetin son durumuna bak.",
 }
 const MESSAGE = {
+  upload_failed: "Görseller kaydedilemedi. Dosyaları ve bilgisayardaki boş alanı denetle.",
   lost: "Mesajın duruyor. Ulaşmadıysa ve bağlantı on dakika içinde gelirse bir kez gönderilir.",
   late: "Bağlantı gelince mesajının ulaşıp ulaşmadığına bakılır, kendiliğinden yeniden gönderilmez.",
   void: "Bağlantı koptuğu için mesajın gitmedi. Kutudaki metin hazırsa şimdi gönder.",
@@ -693,10 +728,13 @@ async function settle(task) {
     else if (state !== "accepted") words = task.words[state] ?? task.words.unsure
   } catch (e) {
     // The device may be out. Then nobody can say what became of the order.
+    if (owed.get(task.id) !== task) return
     const status = e.status === 403 ? await standing() : e.status
     if (status === 403 && owed.get(task.id) === task) return gate("ended")
     lost = !status
     words = status === 409 ? CHANGED : RIGHTS
+    if (status === 413) words = "Görseller çok büyük. Daha az görsel ekle."
+    if (status === 429) words = "Başka görseller yükleniyor. Birazdan yeniden dene."
   }
   task.going = false
   // The device may be out by now, and its orders with it.
@@ -742,24 +780,27 @@ function refused(text) {
   return ""
 }
 async function send() {
-  if (!known() || !allowed($("send"))) return
-  const text = draft.value
+  if (!known() || !room.write || !allowed($("send")) || unable()) return
+  const original = draft.value
   const { id, model } = room
+  const upload = attachments.pack(id, original)
+  const { text } = upload
   const words = refused(text)
   if (words) return problem(words)
   // A phone shows more of the answer without its keyboard.
   if (!fine()) draft.blur()
   talk.toEnd()
-  const kept = () => (room?.id === id ? draft.value : drafts.get(id)?.text) === text
+  const kept = () => upload.unchanged() && (room?.id === id ? draft.value : drafts.get(id)?.text ?? "") === original
   const done = () => {
-    if (drafts.get(id)?.text === text) drafts.delete(id)
-    if (room?.id !== id || draft.value !== text) return
+    upload.sent()
+    if (drafts.get(id)?.text === original) drafts.delete(id)
+    if (room?.id !== id || draft.value !== original) return
     draft.value = ""
     fitDraft()
     controls()
   }
   // Whoever changes the text meanwhile does not want the old one sent.
-  await act(`sessions/${id}/messages`, { text, model }, done, MESSAGE, kept)
+  await act(`sessions/${id}/messages`, { text, model, ...upload.extra }, done, MESSAGE, kept)
 }
 async function create() {
   if (!allowed($("create"))) return
@@ -777,13 +818,13 @@ const decide = (button, yes) =>
   act(`sessions/${room.id}/approvals/${room.permit.id}`, { turn: room.turn, allow: yes })
 async function older() {
   if (!allowed($("older"))) return
-  const own = visit
+  const [own, ask] = [visit, asked]
+  const current = () => own === visit && ask === asked
   const { id, before } = room
-  const name = "Önceki mesajları yükle"
-  allow($("older"), name, "Yükleniyor")
+  loadingOlder(true)
   try {
     const page = await api(`sessions/${id}/before/${before}`)
-    if (own !== visit) return
+    if (!current()) return
     if (page.rev !== room.rev) return await refresh()
     talk.keep(() => {
       talk.before(page.messages)
@@ -793,9 +834,9 @@ async function older() {
     })
     if (!room.before) $("feed").focus({ preventScroll: true })
   } catch (e) {
-    if (own === visit) await unread(e, own)
+    if (current()) await unread(e, own, ask)
   } finally {
-    allow($("older"), name)
+    if (current()) loadingOlder(false)
   }
 }
 /** The news of all shared chats, while the user wants them. */
@@ -809,7 +850,7 @@ function listenNews() {
   if (!proof || !herald.on) return
   const source = new EventSource("/api/v1/news/now")
   news = source
-  source.onmessage = (e) => herald.tell(JSON.parse(e.data))
+  source.onmessage = (e) => source === news && herald.tell(JSON.parse(e.data))
 }
 /** Shows what the switch for the notes can do on this device. */
 function notes(words = herald.lacks()) {
@@ -826,13 +867,15 @@ async function toggleNotes() {
   if (!herald.on && proof) api("news/off", {}).catch(() => {})
 }
 async function disconnect() {
+  const token = proof
   try {
     await api("disconnect", {})
   } catch (e) {
+    if (proof !== token) return
     if (e.status) return gate("ended")
     return problem("Bilgisayarına ulaşılamadı, erişim sürüyor. Bağlantı gelince yeniden dene ya da erişimi bilgisayarından kes.")
   }
-  gate("left")
+  if (proof === token) gate("left")
 }
 
 /** The two switches are all that this device remembers. A browser may forbid even that. */
@@ -881,6 +924,9 @@ function sure(yes) {
   $(yes ? "sure" : "disconnect").scrollIntoView({ block: "nearest" })
 }
 
+const attachments = attachmentTray($("compose"), () => room?.write ? room.id : null, () => {
+  if (known()) allow($("send"), "Gönder", unable())
+})
 drawSigns()
 fitsKeyboard()
 $("none").append(empty("chat", "Bir sohbet seç", "Soldaki listeden seçtiğin sohbet burada açılır."))

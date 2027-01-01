@@ -76,12 +76,15 @@ impl Offer {
     pub fn fresh(&self) -> bool {
         self.at.elapsed() < GOOD && self.wall.elapsed().is_ok_and(|past| past < GOOD)
     }
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "test-clock"))]
+    #[doc(hidden)]
     pub fn age(&mut self, by: Duration) {
-        self.at = self
-            .at
-            .checked_sub(by)
-            .expect("a computer that ran as long")
+        if let Some(earlier) = self.at.checked_sub(by) {
+            self.at = earlier;
+        } else {
+            // A fresh boot may not have five minutes of monotonic history.
+            self.wall = self.wall.checked_sub(by).unwrap_or(SystemTime::UNIX_EPOCH);
+        }
     }
     /// The answer a device gave under `name`. `ask` is what waits now.
     pub fn answer(

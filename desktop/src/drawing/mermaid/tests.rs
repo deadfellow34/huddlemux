@@ -183,6 +183,9 @@ fn other_kinds_and_broken_ones_stay_code() {
 }
 #[test]
 fn hostile_ones_end_quickly() {
+    // This test also measures text when it runs without a window.
+    #[cfg(windows)]
+    crate::testing::prepare_fonts();
     let begin = std::time::Instant::now();
     let rows =
         |row: &dyn Fn(usize) -> String, count: usize| (0..count).map(row).collect::<String>();

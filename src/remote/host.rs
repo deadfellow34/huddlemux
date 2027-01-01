@@ -55,6 +55,11 @@ pub enum Page {
 }
 pub trait Web: Send + Sync {
     fn deadline(&self, _end: Instant) {}
+    /// Preflight the larger message budget. The handler rechecks all rights
+    /// and the exact conversation after reading the request.
+    fn allows_upload(&self, _headers: &HashMap<String, &str>) -> bool {
+        false
+    }
     fn request(&self, path: &str, headers: &HashMap<String, &str>, body: &[u8]) -> Page;
     fn revoke(&self);
 }
@@ -62,6 +67,7 @@ pub trait Web: Send + Sync {
 const LIFE: Duration = Duration::from_secs(8 * 3600);
 /// So many connections at once: two streams for each device that may be in, and what they ask.
 const OPEN: usize = 24;
+static UPLOADS: std::sync::LazyLock<shots::Turns> = std::sync::LazyLock::new(Default::default);
 /// Shows a note of the page when the browser wants that done beside the page.
 pub const WORKER: &str = include_str!("worker.js");
 pub const MANIFEST: &str = r##"{"name":"Huddlemux","short_name":"Huddlemux","start_url":"/","display":"standalone","background_color":"#1c1e20","theme_color":"#1c1e20"}"##;
@@ -354,7 +360,9 @@ const STYLE: &str = concat!(
     "\n",
     include_str!("permit.css"),
     "\n",
-    include_str!("mobile.css")
+    include_str!("mobile.css"),
+    "\n",
+    include_str!("attachments.css")
 );
 const SCRIPT: &str = concat!(
     include_str!("render.js"),
@@ -370,6 +378,8 @@ const SCRIPT: &str = concat!(
     include_str!("permit.js"),
     "\n",
     include_str!("herald.js"),
+    "\n",
+    include_str!("attachments.js"),
     "\n",
     include_str!("choose.js"),
     "\n",
@@ -394,6 +404,16 @@ fn gone(s: &TcpStream) -> bool {
     }
 }
 impl Service {
+    fn can_upload(&self, path: &str, headers: &HashMap<String, &str>) -> bool {
+        if let Some(web) = &self.web {
+            let id = path
+                .strip_prefix("POST /api/v1/sessions/")
+                .and_then(|p| p.strip_suffix("/messages HTTP/1.1"));
+            return id.is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                && web.allows_upload(headers);
+        }
+        path == "POST /rpc HTTP/1.1" && self.board.as_ref().is_some_and(|b| b.writable())
+    }
     /// Takes whoever comes next or rests for a moment. Tells whether somebody
     /// came, or None when nobody can come any more.
     fn receive(self: &Arc<Self>, listener: &TcpListener) -> Option<bool> {
@@ -597,12 +617,29 @@ impl Service {
         let Ok(len) = header("content-length").parse::<usize>() else {
             return deny(&mut s);
         };
-        if len == 0 || len > MAX_BODY || buf.len() > end + len {
+        if len == 0 || buf.len() - end > len {
             return deny(&mut s);
         }
+        let large = len > MAX_BODY;
+        let _turn = if large {
+            if len > super::attachments::MAX_BODY || !self.can_upload(path, &headers) {
+                return send(&mut s, "413 Content Too Large", "text/plain", BAD);
+            }
+            let Some(turn) = UPLOADS.take() else {
+                return send(&mut s, code::WAIT, "text/plain", code::SLOW);
+            };
+            Some(turn)
+        } else {
+            None
+        };
+        let patience = if large {
+            Duration::from_secs(40)
+        } else {
+            self.patience
+        };
         let mut body = buf[end..].to_vec();
         while body.len() < len {
-            if start.elapsed() > self.patience {
+            if start.elapsed() > patience {
                 // Not a no, which a page takes for the end of the share.
                 return send(&mut s, "408 Request Timeout", "text/plain", BAD);
             }
@@ -614,6 +651,9 @@ impl Service {
         }
         if self.stop.load(Ordering::Acquire) {
             return deny(&mut s);
+        }
+        if large && !large_message(&body, self.web.is_some()) {
+            return send(&mut s, "413 Content Too Large", "text/plain", BAD);
         }
         if let Some(web) = &self.web {
             return self.deliver(s, web.request(path, &headers, &body));
@@ -647,6 +687,20 @@ impl Service {
     }
 }
 
+/// No RPC other than a photo send gets the increased body limit. Keep
+/// non-image metadata bounded even if the request includes a tiny image.
+fn large_message(body: &[u8], desktop: bool) -> bool {
+    let Some(v) = crate::json::parse(body) else {
+        return false;
+    };
+    if !desktop && (!v["page"].yes() || v["op"].text() != "send") {
+        return false;
+    }
+    let images = v["images"].items();
+    let bytes: usize = images.iter().map(|i| i.text().len()).sum();
+    (1..=super::attachments::MAX_IMAGES).contains(&images.len())
+        && body.len().saturating_sub(bytes) <= 128 * 1024
+}
 /// Whether the time of a share is up, by either clock.
 fn over(end: Instant, wall: Option<SystemTime>, now: Instant, there: SystemTime) -> bool {
     now >= end || wall.is_some_and(|wall| there >= wall)

@@ -5,6 +5,7 @@
 pub(crate) mod all;
 pub(crate) mod along;
 mod clear;
+pub(crate) use clear::within;
 pub(crate) mod far;
 mod far_list;
 mod homes;

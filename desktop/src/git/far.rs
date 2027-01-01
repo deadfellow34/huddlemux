@@ -49,6 +49,26 @@ const UNKNOWN: &str = "Bu sohbetin kaydı uzak bilgisayarda okunamadı.";
 fn typed(line: String) -> Value {
     json!({"action":"command","line":line})
 }
+
+/// A click on a cached file does not go through ssh_work, but still replaces
+/// earlier navigation. Only the local copy of the in-flight request is marked.
+fn cached(tab: &mut Tab) {
+    let Some(link) = tab.ssh.as_mut() else { return };
+    let navigation = |v: &Value| {
+        matches!(v["action"].as_str(), Some("file" | "show" | "jump"))
+            || v["line"].as_str().and_then(|s| s.split_whitespace().next()) == Some("/diff")
+    };
+    if link.working && navigation(&link.sent) {
+        link.sent["superseded"] = json!(true);
+    }
+    if link
+        .next
+        .as_ref()
+        .is_some_and(|(command, git)| *git && navigation(command))
+    {
+        link.next = None;
+    }
+}
 /// The side that a request was about, unless it was typed.
 fn about(sent: &Value, repo: &Repo) -> Option<Side> {
     let word = |key: &str| sent[key].as_str().unwrap_or_default();
@@ -338,6 +358,11 @@ impl App {
         let t = self.tab();
         if side == Side::All {
             let other = t.far.turn(side);
+            if t.far.refresh_all {
+                t.far.sheet = None;
+                return self.far_look();
+            }
+            cached(t);
             t.far.sheet = Some(t.far.all.clone().ok_or_else(|| APART.into()));
             return if other { sheet::to(0.) } else { Task::none() };
         }
@@ -359,6 +384,8 @@ impl App {
         }
         if asks {
             tasks.push(self.far_read())
+        } else {
+            cached(self.tab())
         }
         Task::batch(tasks)
     }
@@ -405,6 +432,9 @@ impl App {
         let here = link.asked_on_git();
         let front = open && (there || !here);
         let sent = std::mem::take(&mut link.sent);
+        if sent["superseded"] == true {
+            return Task::none();
+        }
         let line = sent["line"].as_str().unwrap_or_default();
         let (all, log) = (line == LOOK, line == LOG);
         let look = all || line == NAMES;
@@ -413,6 +443,12 @@ impl App {
         let late = link.next.is_some();
         let repo = &mut t.far;
         repo.far = true;
+        // The counts can stay the same even if every changed line is new.
+        // Never mix a fresh file with an older aggregate or a staged patch.
+        if sent["action"] == "file" || sent["action"] == "jump" || line.starts_with("/diff ") {
+            repo.refresh_all |= repo.all.take().is_some();
+            repo.lines = None;
+        }
         let choosing = git.selection.is_some();
         let told = git.view.take().map(|view| *view);
         let told = told.or_else(|| (!choosing).then(|| View::plain(&git.status, &git.files)));
@@ -428,6 +464,7 @@ impl App {
             }
             if look {
                 let sheet = || Sheet::together(&git.patch, git.cut, &view.status.changes);
+                repo.refresh_all = false;
                 repo.all = all.then(|| Arc::new(sheet()));
                 repo.lines.clone_from(&repo.all)
             }

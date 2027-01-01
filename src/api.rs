@@ -4,6 +4,7 @@ use crate::{
     journal::Journal,
     json::{self, quote},
     model::{Provider, Tokens},
+    picture::{self, Picture},
     progress::Detail,
     stream::Sink,
 };
@@ -41,6 +42,7 @@ fn request(
     model: &str,
     history: &[(String, String)],
     prompt: &str,
+    pictures: &[Picture],
     effort: Option<&str>,
     summaries: bool,
 ) -> Result<String, String> {
@@ -61,8 +63,6 @@ fn request(
         return Err("Son tur bağlam sınırına sığmıyor. Yeni bir API sohbeti aç.".into());
     }
     messages.reverse();
-    messages.push(format!(r#"{{"role":"user","content":{}}}"#, quote(prompt)));
-    let messages = messages.join(",");
     let name = quote(model);
     let mut fields = Vec::new();
     if let Some(effort) = effort {
@@ -88,20 +88,20 @@ fn request(
         };
         format!(r#","{field}":{{{}}}"#, fields.join(","))
     };
-    Ok(match p {
+    let (field, flags) = match p {
         Provider::Acp(_) => return Err("ACP için API kullanılamaz.".into()),
-        Provider::Codex => {
-            format!(
-                r#"{{"model":{name},"input":[{messages}],"store":false,"stream":true{option}}}"#
-            )
-        }
-        Provider::Claude => {
-            let room = room(effort);
-            format!(
-                r#"{{"model":{name},"messages":[{messages}],"max_tokens":{room},"stream":true{option}}}"#
-            )
-        }
-    })
+        Provider::Codex => ("input", r#""store":false"#.to_owned()),
+        Provider::Claude => ("messages", format!(r#""max_tokens":{}"#, room(effort))),
+    };
+    let mut body = format!(r#"{{"model":{name},"{field}":["#);
+    for pair in messages {
+        body.push_str(&pair);
+        body.push(',');
+    }
+    body.push_str(r#"{"role":"user","content":"#);
+    body.push_str(&picture::api_content(prompt, pictures, p)?);
+    body.push_str(&format!(r#"}}],{flags},"stream":true{option}}}"#));
+    Ok(body)
 }
 
 enum Update<'a> {
@@ -118,6 +118,8 @@ enum Update<'a> {
 #[derive(Default)]
 struct Events {
     failure: Option<crate::failure::Failure>,
+    /// What the provider said about it.
+    words: String,
     pending: Vec<u8>,
     answer: String,
     tokens: Option<Tokens>,
@@ -170,6 +172,7 @@ impl Events {
                         &event
                     };
                     self.failure = Some(crate::failure::Failure::provider(error));
+                    self.words = crate::failure::words(error);
                     return Err("Model yanıtı tamamlanamadı. Kısmi yanıt kaydedilmedi.".into());
                 }
                 (
@@ -214,10 +217,19 @@ impl Events {
                         t.output = output;
                         t.total = t.input.saturating_add(t.output);
                     }
-                    if event["delta"]["stop_reason"].text() == "max_tokens" {
-                        self.failure =
-                            Some(crate::failure::Failure::of(crate::failure::Kind::Length));
-                        return Err("Çıktı sınırına ulaşıldı. Kısmi yanıt kaydedilmedi.".into());
+                    let delta = &event["delta"];
+                    match delta["stop_reason"].text() {
+                        "max_tokens" => {
+                            self.failure =
+                                Some(crate::failure::Failure::of(crate::failure::Kind::Length));
+                            return Err("Çıktı sınırına ulaşıldı. Kısmi yanıt kaydedilmedi.".into());
+                        }
+                        "refusal" => {
+                            let category = delta["stop_details"]["category"].text();
+                            self.failure = Some(crate::failure::Failure::refused(category));
+                            return Err("İstek reddedildi. Kısmi yanıt kaydedilmedi.".into());
+                        }
+                        _ => {}
                     }
                 }
                 (Provider::Claude, "message_stop") => self.complete = true,
@@ -292,6 +304,16 @@ impl Api {
         prompt: &str,
         reply: &mut (dyn Sink + '_),
     ) -> Result<Option<Tokens>, String> {
+        self.send_with(model, cwd, prompt, &[], reply)
+    }
+    pub(crate) fn send_with(
+        &mut self,
+        model: &str,
+        cwd: &Path,
+        prompt: &str,
+        pictures: &[Picture],
+        reply: &mut (dyn Sink + '_),
+    ) -> Result<Option<Tokens>, String> {
         self.journal.verify(cwd)?;
         let p = self.journal.provider;
         let key = env::var(p.key())
@@ -324,11 +346,17 @@ impl Api {
             model,
             &self.journal.history,
             prompt,
+            pictures,
             self.journal.effort.as_deref(),
             reply.state().progress.level != Detail::Low,
         )?;
         let mut s = Events::default();
         let mut decoding = Ok(());
+        // Building the request can read and encode several pictures. A stop
+        // during that work must take effect before the transport sees the body.
+        if reply.cancelled() {
+            return Err("İstek durduruldu.".into());
+        }
         reply.state().progress.phase = "Yanıt bekleniyor".into();
         let transfer = self.client.post(url, &headers, &body, &mut |b| {
             if decoding.is_err() || reply.cancelled() {
@@ -352,7 +380,13 @@ impl Api {
             s.failure = crate::http::failure(e)
         }
         if let Some(f) = s.failure.take() {
-            reply.event(crate::stream::Event::Failure(f))
+            // Provider validation errors may quote some of the submitted image.
+            let words = if pictures.is_empty() {
+                &s.words[..]
+            } else {
+                ""
+            };
+            crate::failure::tell(f, words, reply)
         }
         end?;
         s.finish()?;
@@ -364,6 +398,151 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PHOTO: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
+    struct PhotoWire;
+    impl http::Transport for PhotoWire {
+        fn post(
+            &mut self,
+            url: &std::ffi::CStr,
+            _: &[String],
+            body: &str,
+            receive: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<(), String> {
+            let data = json::parse(body.as_bytes()).unwrap();
+            let openai = url == c"https://api.openai.com/v1/responses";
+            if !openai {
+                assert_eq!(url, c"https://api.anthropic.com/v1/messages");
+            }
+            let messages = data[if openai { "input" } else { "messages" }].items();
+            assert_eq!(messages[0]["role"].text(), "user");
+            match messages.len() {
+                1 => check_images(&messages[0]["content"], openai),
+                3 => {
+                    assert!(!body.contains(PHOTO));
+                    assert_eq!(messages[0]["content"].text(), "photo");
+                    assert_eq!(messages[1]["content"].text(), "ok");
+                    assert_eq!(messages[2]["content"].text(), "next");
+                }
+                5 => {
+                    let error =
+                        format!(r#"data: {{"type":"error","error":{{"message":"{PHOTO}"}}}}"#);
+                    receive(format!("{error}\n").as_bytes());
+                    return Ok(());
+                }
+                _ => panic!("unexpected API history"),
+            }
+            let reply = if openai {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\ndata: {\"type\":\"response.completed\"}\n"
+            } else {
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\ndata: {\"type\":\"message_stop\"}\n"
+            };
+            assert!(receive(reply.as_bytes()));
+            Ok(())
+        }
+    }
+    fn check_images(content: &json::Value<'_>, openai: bool) {
+        let blocks = content.items();
+        assert_eq!(blocks.len(), 3);
+        if openai {
+            assert_eq!(blocks[0]["type"].text(), "input_text");
+            assert_eq!(blocks[0]["text"].text(), "photo");
+            for image in &blocks[1..] {
+                assert_eq!(image["type"].text(), "input_image");
+                assert_eq!(
+                    image["image_url"].text(),
+                    format!("data:image/png;base64,{PHOTO}")
+                );
+            }
+        } else {
+            for image in &blocks[..2] {
+                assert_eq!(image["type"].text(), "image");
+                assert_eq!(image["source"]["type"].text(), "base64");
+                assert_eq!(image["source"]["media_type"].text(), "image/png");
+                assert_eq!(image["source"]["data"].text(), PHOTO);
+            }
+            assert_eq!(blocks[2]["type"].text(), "text");
+            assert_eq!(blocks[2]["text"].text(), "photo");
+        }
+    }
+
+    struct Screen(crate::hud::Hud, String);
+    impl Sink for Screen {
+        fn state(&mut self) -> &mut crate::hud::Hud {
+            &mut self.0
+        }
+        fn push(&mut self, text: &str) {
+            self.1.push_str(text);
+        }
+        fn event(&mut self, event: crate::stream::Event) {
+            if let crate::stream::Event::Reason(reason) = event {
+                panic!("unexpected provider text: {} bytes", reason.len());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_current_phone_turn_includes_images_on_both_api_transports() {
+        use crate::{
+            chat::Chat, connection::Connection, engine::Engine, remote::attachments::Upload,
+        };
+        use std::{fs, process, thread};
+        const CHILD: &str = "HUDDLEMUX_TEST_PHONE_INLINE";
+        if env::var_os(CHILD).is_none() {
+            let home = env::temp_dir().join(format!(
+                "hmux-api-{}",
+                crate::remote::random_code().unwrap()
+            ));
+            fs::create_dir(&home).unwrap();
+            let mut child = process::Command::new(env::current_exe().unwrap());
+            child
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .env("HUDDLEMUX_HOME", &home)
+                .current_dir(&home);
+            for p in Provider::ALL {
+                child.env(p.key(), process::id().to_string());
+            }
+            let done = child.status().unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(done.success());
+            return;
+        }
+        let home = env::current_dir().unwrap();
+        for connection in [Connection::OpenAI, Connection::Anthropic] {
+            let mut engine = Engine::default();
+            engine.transport = Some(|| Box::new(PhotoWire));
+            let mut chat = Chat::at(connection, home.clone(), None).unwrap();
+            let mut screen = Screen(
+                crate::hud::Hud::new(&chat, &Default::default()),
+                String::new(),
+            );
+            let upload = Upload::decode(&[PHOTO, PHOTO]).unwrap();
+            let pictures = upload.pictures();
+            // PhotoWire would see this cancelled message in place of the first real one.
+            let mut cancelled = crate::subscription::window::Window::new();
+            cancelled.stopped = true;
+            let stopped = engine
+                .send_with(&mut chat, &home, "cancelled", pictures, &mut cancelled)
+                .unwrap_err();
+            assert_eq!(stopped, "İstek durduruldu.");
+            assert!(chat.id.is_none());
+            engine
+                .send_with(&mut chat, &home, "photo", pictures, &mut screen)
+                .unwrap();
+            engine.send(&mut chat, &home, "next", &mut screen).unwrap();
+            let err = engine
+                .send_with(&mut chat, &home, "third", pictures, &mut screen)
+                .unwrap_err();
+            assert!(!err.contains(PHOTO));
+            assert_eq!(screen.1, "okok");
+            drop(engine);
+            let saved = fs::read_to_string(chat.source.unwrap()).unwrap();
+            assert_eq!(saved.lines().count(), 2);
+            assert!(!saved.contains(PHOTO) && !saved.contains("phone-files"));
+        }
+    }
     #[test]
     fn arbitrary_boundaries_and_cached_tokens() {
         let stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"İşte ☀\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n";
@@ -400,6 +579,26 @@ data: {"type":"message_delta","usage":{"output_tokens":8}}
         s.finish().unwrap();
         assert_eq!(s.tokens.unwrap().total, 25);
     }
+    /// The safety check can stop an answer in the middle. The status of the request is 200.
+    #[test]
+    fn a_refused_answer_is_no_finished_one_and_says_why() {
+        for (details, code) in [
+            (r#","stop_details":{"category":"cyber"}"#, "refused_cyber"),
+            ("", "refused_safety"),
+        ] {
+            let stream = format!(
+                r#"data: {{"type":"content_block_delta","delta":{{"type":"text_delta","text":"yarım"}}}}
+data: {{"type":"message_delta","delta":{{"stop_reason":"refusal"{details}}}}}
+data: {{"type":"message_stop"}}
+"#
+            );
+            let mut s = Events::default();
+            let end = s.push(Provider::Claude, stream.as_bytes(), &mut |_| {});
+            // Only what came to a good end goes into the journal.
+            assert!(end.is_err());
+            assert_eq!(s.failure.map(|f| f.code), Some(code));
+        }
+    }
     #[test]
     fn summaries_are_opt_in_and_not_saved_as_assistant_text() {
         for (p, model, level, show, expected) in [
@@ -410,7 +609,7 @@ data: {"type":"message_delta","usage":{"output_tokens":8}}
             (Provider::Codex, "custom", None, true, false),
             (Provider::Claude, "sonnet", Some("high"), true, false),
         ] {
-            let body = request(p, model, &[], "hello", level, show).unwrap();
+            let body = request(p, model, &[], "hello", &[], level, show).unwrap();
             let parsed = json::parse(body.as_bytes()).unwrap();
             assert_eq!(parsed["reasoning"]["summary"].text() == "auto", expected);
             assert!(!parsed["output_config"]["summary"].exists());
@@ -462,7 +661,7 @@ data: {"type":"message_stop"}
     #[test]
     fn claude_has_room_to_think_before_it_answers() {
         let room = |effort| {
-            let body = request(Provider::Claude, "m", &[], "hello", effort, true).unwrap();
+            let body = request(Provider::Claude, "m", &[], "hello", &[], effort, true).unwrap();
             json::parse(body.as_bytes()).unwrap()["max_tokens"].number::<u64>()
         };
         for effort in [None, Some("low"), Some("medium"), Some("high")] {
@@ -471,7 +670,7 @@ data: {"type":"message_stop"}
         for effort in [Some("xhigh"), Some("max")] {
             assert_eq!(room(effort), Some(64_000), "{effort:?}");
         }
-        let body = request(Provider::Codex, "m", &[], "hello", Some("max"), true).unwrap();
+        let body = request(Provider::Codex, "m", &[], "hello", &[], Some("max"), true).unwrap();
         let body = json::parse(body.as_bytes()).unwrap();
         assert!(!body["max_tokens"].exists() && !body["max_output_tokens"].exists());
     }
@@ -483,6 +682,7 @@ data: {"type":"message_stop"}
                 "model",
                 &[("a\nb".into(), "\"".into())],
                 "\\test",
+                &[],
                 Some("high"),
                 true,
             )

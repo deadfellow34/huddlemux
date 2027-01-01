@@ -12,6 +12,8 @@ impl Drop for Lab {
 impl Lab {
     fn new() -> Self {
         let base = std::env::temp_dir().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = PathBuf::from(crate::editors::plain(base.to_str().unwrap()));
         let lab = Self(base.join(format!("huddlemux-turns-{}", random_code().unwrap())));
         fs::create_dir_all(lab.dir()).unwrap();
         fs::write(lab.dir().join("oku.txt"), "bir\niki\n").unwrap();
@@ -54,6 +56,7 @@ impl Lab {
         let id = watch.id().to_owned();
         let (turn, _) = watch.end("codex", session);
         assert_eq!(turn.id, id);
+        assert!(turn.unknown.is_empty(), "{}", turn.unknown);
         turn
     }
 }
@@ -61,15 +64,21 @@ impl Lab {
 #[test]
 fn a_turn_is_found_again_and_goes_back() {
     let lab = Lab::new();
+    let new = if cfg!(windows) {
+        "yeni 'a'.txt"
+    } else {
+        "yeni \"a\".txt"
+    };
     let turn = lab.turn("s-1", |dir| {
         fs::write(dir.join("oku.txt"), "bir\nüç\n").unwrap();
-        fs::write(dir.join("yeni \"a\".txt"), "x\n").unwrap();
+        fs::write(dir.join(new), "x\n").unwrap();
     });
     assert!(turn.kept && turn.unknown.is_empty());
     let shelf = lab.shelf();
     let found = shelf.find(&turn.id, &lab.dir()).unwrap();
     assert_eq!(found, turn);
     assert_eq!(found.files.len(), 2);
+    assert_eq!(found.files[1].path, new);
     assert_eq!(
         (found.files[0].added, found.files[0].removed),
         (Some(1), Some(1))
@@ -86,6 +95,21 @@ fn a_turn_is_found_again_and_goes_back() {
     found.back.insert("oku.txt".into());
     shelf.write(&found).unwrap();
     assert_eq!(shelf.find(&turn.id, &lab.dir()).unwrap().back.len(), 1);
+}
+#[cfg(windows)]
+#[test]
+fn a_turn_can_be_read_from_a_canonical_windows_store() {
+    let lab = Lab::new();
+    let home = lab.0.canonicalize().unwrap();
+    let shelf = Shelf::of(&home);
+    let store = Arc::new(Store::open(&home.join("depo")).unwrap());
+    let watch = Watch::with(shelf.clone(), Ok(store.clone()), &lab.dir()).unwrap();
+    put(&lab.dir(), "oku.txt", "son\n");
+    let (turn, _) = watch.end("codex", "s-1");
+    assert!(turn.kept, "{}", turn.unknown);
+    let (before, after) = shelf.recall(&store, &turn).unwrap();
+    let patch = store.patch(&before, &after, Some("oku.txt")).unwrap();
+    assert!(patch.contains("-bir") && patch.contains("+son"));
 }
 #[test]
 fn only_the_own_project_and_a_true_name_find_a_turn() {

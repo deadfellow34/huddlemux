@@ -433,23 +433,25 @@ impl App {
         if behind || self.page != Page::Chat || paths.is_empty() {
             return focus();
         }
+        self.tab().opening.cancel_send();
         self.take_files(paths)
     }
     /// The same for files that belong to the message whatever is in view.
     pub(crate) fn take_files(&mut self, paths: &[PathBuf]) -> Task<Msg> {
         if self.current().ssh.is_some() {
-            return self.add_pictures(paths.to_vec());
+            return self.read_for_box(paths.to_vec());
         }
         // An agent that takes no pictures can still read the file.
         let blind = self.no_pictures().is_some() && self.reads_files();
         let shown = |p: &&PathBuf| pictures::named(p) && !blind;
         let (shots, paths): (Vec<_>, Vec<_>) = paths.iter().partition(shown);
-        let added = self.add_pictures(shots.into_iter().cloned().collect());
+        let added = self.read_for_box(shots.into_iter().cloned().collect());
         if paths.is_empty() {
             return Task::batch([focus(), added]);
         }
         if let Some(why) = self.no_files() {
             self.tab().error = why;
+            self.tab().opening.cancel_send();
             return added;
         }
         self.name_files(paths);
@@ -637,6 +639,8 @@ mod tests {
             rows(&a),
             [
                 ANY,
+                #[cfg(windows)]
+                pictures::snip::TITLE,
                 "Projeden dosya seç…",
                 talk::TITLE,
                 "Bağlam boyutu ve alıntılar"
@@ -644,7 +648,16 @@ mod tests {
         );
         a.tab().chat.cwd = PathBuf::new();
         // A picture is read here, wherever it lies.
-        assert_eq!(rows(&a), [ANY, talk::TITLE, "Bağlam boyutu ve alıntılar"]);
+        assert_eq!(
+            rows(&a),
+            [
+                ANY,
+                #[cfg(windows)]
+                pictures::snip::TITLE,
+                talk::TITLE,
+                "Bağlam boyutu ve alıntılar"
+            ]
+        );
         let _ = a.update(Msg::Dropped(vec!["/proje/b.rs".into()]));
         assert!(a.current().draft.is_empty() && !a.current().error.is_empty());
     }
@@ -665,6 +678,12 @@ mod tests {
         let _ = a.update(Msg::Menu(Menu::Add));
         assert_eq!(rows(&a)[0], ANY);
         let _ = a.update(Msg::Navigate(true));
+        #[cfg(windows)]
+        {
+            assert!(matches!(a.chosen(), Some(Msg::Do(Do::Snip))));
+            let _ = a.update(Msg::Navigate(true));
+        }
+        assert!(matches!(a.chosen(), Some(Msg::Attach(true))));
         let _ = a.update(Msg::Send);
         assert_eq!(a.current().draft.text(), "Bak: @");
         assert_eq!(rows(&a), ["ana.rs"]);

@@ -117,6 +117,8 @@ struct Window {
     asked: Vec<Ask>,
     /// What the user picks as soon as a request is open.
     pick: Option<Mode>,
+    /// What happens elsewhere right before that.
+    meanwhile: fn(),
     text: String,
     notices: Vec<String>,
     steps: Vec<Tool>,
@@ -180,7 +182,8 @@ impl Sink for Window {
         }
     }
     fn take_mode(&mut self) -> Option<Mode> {
-        self.pick.take_if(|_| !self.open.is_empty())
+        let picked = self.pick.take_if(|_| !self.open.is_empty());
+        picked.inspect(|_| (self.meanwhile)())
     }
     fn decision(&mut self) -> Option<(u64, Answer)> {
         let due = |(_, at, say): &(u64, Instant, Say)| match say {
@@ -211,6 +214,7 @@ impl Window {
             open: vec![],
             asked: vec![],
             pick: None,
+            meanwhile: || (),
             text: String::new(),
             notices: vec![],
             steps: vec![],

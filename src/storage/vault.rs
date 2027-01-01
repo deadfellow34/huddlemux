@@ -87,6 +87,24 @@ impl Vault {
         (card.id == id && self.pack_file(id).is_file()).then_some(card)
     }
 
+    /// Restoring the pack uses the sizes from its card. A successful
+    /// comparison against the live files alone cannot validate those sizes.
+    fn matches_card(&self, card: &Card, project: &str, files: &Files) -> bool {
+        card.project == project
+            && card.bytes == files.bytes()
+            && card.log == files.log().map_or(0, |log| log.len)
+            && card.stamp == stamp(files)
+            && fs::symlink_metadata(self.pack_file(&card.id))
+                .is_ok_and(|m| m.is_file() && m.len() == card.packed)
+    }
+
+    /// Recheck the published pack under the vault lock before relying on it as
+    /// the only copy. Its size and modification time can survive corruption.
+    pub(super) fn covers(&self, card: &Card, project: &str, spot: &Spot, files: &Files) -> bool {
+        self.matches_card(card, project, files)
+            && same(spot, files, &self.pack_file(&card.id)).is_ok()
+    }
+
     /// Packs a chat, reads the pack again and compares it with every file. The chat itself
     /// stays where it is. Whoever calls this has the lock of the session. A pack that is
     /// there already is compared again if the chat is to go after this.
@@ -99,7 +117,7 @@ impl Vault {
     ) -> io::Result<(Card, Files)> {
         let mut files = spot.files()?;
         if let Some(old) = self.card(id) {
-            if old.stamp != stamp(&files) {
+            if old.project != project || old.stamp != stamp(&files) {
                 files = self.merged(spot, project, &old)?
             }
             if old.stamp == stamp(&files) && self.has(id) {
@@ -109,13 +127,20 @@ impl Vault {
                 };
                 match sound {
                     Err(e) if broken(&e) => self.aside(id)?,
+                    Ok(()) if !self.matches_card(&old, project, &files) => {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
                     sound => return sound.map(|()| (old, files)),
                 }
             }
+        } else if regular(&self.pack_file(id))?.is_some() {
+            // Try to restore a missing card without replacing the pack.
+            let card = self.write(spot, project, id, &files, None)?;
+            return Ok((card, files));
         }
         system::private(&self.packs())?;
         let new = self.file(id, &fresh("tar.gz"));
-        let done = self.write(spot, project, id, &files, &new);
+        let done = self.write(spot, project, id, &files, Some(&new));
         if done.is_err() {
             let _ = fs::remove_file(&new);
         }
@@ -127,26 +152,69 @@ impl Vault {
         project: &str,
         id: &str,
         files: &Files,
-        new: &Path,
+        new: Option<&Path>,
     ) -> io::Result<Card> {
-        packed(spot, files, new)?;
-        same(spot, files, new)?;
+        if let Some(new) = new {
+            packed(spot, files, new)?;
+            same(spot, files, new)?;
+        }
         let logs = super::card::logs(spot, id, files)?;
+        let _lock = self.lock()?;
+        let pack = self.pack_file(id);
+        let info = self.file(id, "json");
+        let previous = regular(&pack)?;
+        let size = match (new, &previous) {
+            // An orphan may be the last copy of a different chat. Only an
+            // exact match can replace a missing card, never an unreadable one.
+            (None, Some(meta)) if regular(&info)?.is_none() => {
+                same(spot, files, &pack)?;
+                meta.len()
+            }
+            (Some(path), None) => path.metadata()?.len(),
+            (Some(path), Some(_)) if self.card(id).is_some_and(|c| c.project == project) => {
+                path.metadata()?.len()
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
         // Somebody may have gone on with it meanwhile.
         if spot.files()? != *files {
             return Err(busy("Sohbet bu sırada değişti."));
         }
-        let card = Card::new(&logs, project, files, stamp(files), new.metadata()?.len());
-        let _lock = self.lock()?;
+        // The stamp covers names, sizes and times. Different contents may
+        // keep it. Leave open readers their files but retire the old mark
+        // before publishing the pack or a recovered card.
+        let copy = self.copy(id);
+        if copy.is_symlink() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        gone(fs::remove_file(copy.join(USED)))?;
+        let card = Card::new(&logs, project, files, stamp(files), size);
         let calls = self.calls_file(id);
         match crate::cache::save(&calls, (0..).zip(&logs)) {
             // Without it only the numbers of the chat are missing.
             Err(_) if calls.exists() => fs::remove_file(&calls)?,
             _ => {}
         }
-        fs::rename(new, self.pack_file(id))?;
-        system::atomic(&self.file(id, "json"), card.encode().as_bytes())?;
+        // On first publication the card alone cannot open a chat. Writing
+        // it first prevents a failed card write from leaving an orphan.
+        if let Some(new) = new
+            && previous.is_some()
+        {
+            fs::rename(new, &pack)?;
+        }
+        system::atomic(&info, card.encode().as_bytes())?;
+        if let Some(new) = new
+            && previous.is_none()
+        {
+            fs::rename(new, &pack)?;
+        }
         settled(&self.packs())?;
+        if !self
+            .card(id)
+            .is_some_and(|saved| self.matches_card(&saved, project, files))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(card)
     }
 
@@ -167,14 +235,24 @@ impl Vault {
         let card = self.card(id).ok_or(io::ErrorKind::NotFound)?;
         let (copy, log) = (self.copy(id), self.log(id));
         let mark = copy.join(USED);
-        let stamp = card.stamp.to_string();
-        if log.is_file() && fs::read_to_string(&mark).is_ok_and(|text| text == stamp) {
+        let cached = |stamp: &str| {
+            log.is_file() && fs::read_to_string(&mark).is_ok_and(|text| text == stamp)
+        };
+        if cached(&card.stamp.to_string()) {
             // Not at every look: a page of the chat may be read many times in a second.
             let old = mark.metadata().and_then(|m| m.modified()).ok();
             let old = old.and_then(|at| at.elapsed().ok());
-            if old.is_none_or(|age| age.as_secs() > 3600) {
-                fs::write(&mark, &stamp)?
+            if old.is_some_and(|age| age.as_secs() <= 3600) {
+                return Ok(log);
             }
+        }
+        // A refresh or extraction of the old pack must not put its mark
+        // back after a replacement. Recheck both files after waiting.
+        let _lock = self.lock()?;
+        let card = self.card(id).ok_or(io::ErrorKind::NotFound)?;
+        let stamp = card.stamp.to_string();
+        if cached(&stamp) {
+            fs::write(&mark, &stamp)?;
             return Ok(log);
         }
         system::private(&self.copies())?;
@@ -192,10 +270,7 @@ impl Vault {
         });
         if let Err(e) = done {
             let _ = fs::remove_dir_all(&new);
-            // Somebody else may have opened it at the same moment.
-            if !log.is_file() {
-                return Err(e);
-            }
+            return Err(e);
         }
         Ok(log)
     }
@@ -312,6 +387,15 @@ impl Vault {
     }
 }
 
+/// Only a missing path is safe to treat as absent when publishing a backup.
+fn regular(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 /// Whether something has this name, a broken link too.
 pub(super) fn there(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
@@ -338,7 +422,7 @@ fn settled(dir: &Path) -> io::Result<()> {
 }
 /// In the name of a file that waits to be put back.
 const LEFT: &str = ".back.tmp-";
-fn stamp(files: &Files) -> u64 {
+pub(super) fn stamp(files: &Files) -> u64 {
     let all = files.0.iter().map(|f| (&f.name, f.len, f.at));
     crate::cache::hash(all.collect::<Vec<_>>())
 }

@@ -28,6 +28,9 @@ pub struct Ask {
     pub plan: bool,
     /// Which sub-agent asks, when it is one that Huddlemux itself runs. Only for the eyes.
     pub by: String,
+    /// Nobody can say whether a deny rule of the user forbids it. So only the user says yes to
+    /// it, also where the mode of the chat would.
+    pub unsure: bool,
     pub questions: Vec<Question>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

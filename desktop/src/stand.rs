@@ -1,12 +1,17 @@
 //! How a chat stands, the same for the list, the small window, the icons outside the window
 //! and the list of those that wait for the user. An answer that is there is not the end:
-//! sub-agents and workflows can go on after it, and then the chat still works.
+//! sub-agents, workflows and commands can go on after it, and then the chat still works.
 use crate::{
     app::Tab,
+    chores::many,
     sidebar::{LAMP, Standing},
     theme::Ink,
 };
-use huddlemux_core::{model::Provider, stands::Mood, time};
+use huddlemux_core::{chores::Chore, model::Provider, stands::Mood, time};
+use std::time::Duration;
+
+/// A command that runs for longer may have no end at all.
+const HOURS: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// From what needs the user most to what needs nobody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,6 +56,14 @@ pub(crate) fn want(mood: Mood) -> Option<crate::permit::Want> {
     }
 }
 
+/// `n` commands go on. `fresh`: beside an answer that nobody has read.
+pub(crate) fn job_words(n: usize, fresh: bool) -> Option<String> {
+    (n > 0).then(|| match fresh {
+        true => format!("Yanıt hazır · {n} komut"),
+        false => many(n),
+    })
+}
+
 impl Tab {
     /// The sub-agents that work for this chat, whoever has begun them. Those of an assistant
     /// that is gone do not.
@@ -66,12 +79,19 @@ impl Tab {
             seconds: crew.seconds.max(row.millis() / 1000),
         })
     }
-    /// A workflow of the assistant goes on. A server that was left running is no work.
-    fn flows(&self) -> bool {
+    /// What the assistant has left running and what comes to an end by itself, such as a build
+    /// or a test. A server does not: it is known by the page that it shows. What is only
+    /// planned for later does not run yet.
+    fn jobs(&self) -> impl Iterator<Item = &Chore> {
         let lost = self.ssh.as_ref().is_some_and(|s| s.lost);
-        !lost && self.chores().iter().any(|c| c.workflow)
+        let all = if lost { &[] } else { self.chores() };
+        let runs = |c: &&Chore| !c.planned && self.page_of(c).is_none();
+        all.iter().filter(runs)
     }
-    /// Something goes on in the chat after its answer that comes to an end by itself.
+    fn flows(&self) -> bool {
+        self.jobs().any(|c| c.workflow)
+    }
+    /// Sub-agents or a workflow go on, and the answer is only ready with the last of them.
     pub(crate) fn goes_on_after(&self) -> bool {
         self.crew_at_work().agents > 0 || self.flows()
     }
@@ -83,9 +103,23 @@ impl Tab {
             _ => Some(crew.words()),
         }
     }
+    /// Commands go on beside an answer that can be read already. A server may be among them
+    /// that nobody has recognised, so they hold no news back.
+    pub(crate) fn runs_jobs(&self) -> bool {
+        self.jobs().next().is_some()
+    }
+    /// One of them began not long ago, so it is likely to have an end. Nobody can tell that of
+    /// one that has run for hours.
+    pub(crate) fn soon_done(&self) -> bool {
+        self.jobs().any(|c| c.since.elapsed() < HOURS)
+    }
+    /// What the list says about them.
+    pub(crate) fn job_words(&self) -> Option<String> {
+        job_words(self.jobs().count(), self.fresh)
+    }
     /// An answer is written, or something goes on after it.
     pub(crate) fn at_work(&self) -> bool {
-        self.busy || self.runs_there() || self.makes() || self.goes_on_after()
+        self.busy || self.runs_there() || self.makes() || self.goes_on_after() || self.runs_jobs()
     }
     /// None for a chat with nothing to say.
     pub(crate) fn how(&self) -> Option<Stand> {
@@ -97,6 +131,7 @@ impl Tab {
             _ if self.unread => Stand::Failed,
             _ if self.goes_on_after() => Stand::Runs,
             _ if self.fresh => Stand::Ready,
+            _ if self.runs_jobs() => Stand::Runs,
             _ => return None,
         })
     }
@@ -106,7 +141,7 @@ impl Tab {
 mod tests {
     use super::*;
     use crate::app::App;
-    use huddlemux_core::{agents::Agent, chores::Chore};
+    use huddlemux_core::agents::Agent;
 
     pub(crate) fn agent(number: u64, ms: u64) -> Agent {
         let text = format!(
@@ -158,24 +193,68 @@ mod tests {
         assert_eq!(a.current().how(), Some(Stand::Runs));
     }
     #[test]
-    fn a_server_that_was_left_running_is_no_work_and_a_workflow_is() {
+    fn commands_and_workflows_go_on_after_the_answer_and_a_server_is_no_work() {
         let (mut a, _) = App::new();
         a.tab().worker = Some(crate::worker::Handle::idle().0);
         a.tab().fresh = true;
-        let chore = |workflow| Chore {
-            id: "b1".into(),
-            title: "Sunucu".into(),
+        let chore = |id: &str, workflow| Chore {
+            id: id.into(),
+            title: "Komut".into(),
             command: String::new(),
             log: Default::default(),
             since: std::time::Instant::now(),
             ends: true,
             workflow,
+            planned: false,
         };
-        a.tab().left_running(vec![chore(false)]);
+        let words = |a: &App| a.current().standing(a.ink()).unwrap().words;
+        a.tab()
+            .left_running(vec![chore("b1", false), chore("b2", false)]);
+        // The answer is no secret meanwhile.
         assert_eq!(a.current().how(), Some(Stand::Ready));
+        assert_eq!(words(&a), "Yanıt hazır · 2 komut");
+        assert!(a.current().at_work(), "it stands among the active ones");
+        // With the last of them it leaves that place, and the list has to notice.
+        let key = a.standing_key();
+        a.tab().left_running(Vec::new());
+        assert_eq!(a.current().how(), Some(Stand::Ready));
+        assert!(a.standing_key() != key && !a.current().at_work());
+        a.tab()
+            .left_running(vec![chore("b1", false), chore("b2", false)]);
+        a.tab().fresh = false;
+        assert_eq!(a.current().how(), Some(Stand::Runs));
+        assert!(!a.current().lined(), "the line of the commands says it");
+        assert_eq!(words(&a), "2 komut arkada çalışıyor");
+        // One of them turns out to be a server.
+        let page = |a: &mut App, id: &str| {
+            a.tab()
+                .shows_page(id.into(), "http://localhost:5173/".into())
+        };
+        page(&mut a, "b1");
+        assert_eq!(words(&a), "1 komut arkada çalışıyor");
+        a.tab().left_running(vec![chore("b1", false)]);
+        assert_eq!(a.current().how(), None);
+        assert!(!a.current().at_work());
         assert!(a.current().works(), "closing it would still stop it");
-        a.tab().left_running(vec![chore(true)]);
+        a.tab().left_running(vec![chore("b3", true)]);
         assert_eq!(a.current().how(), Some(Stand::Runs));
         assert_eq!(a.current().after_words().unwrap(), "İş akışı çalışıyor");
+        // What Claude Code has planned for later is no work now.
+        a.tab().left_running(vec![Chore {
+            planned: true,
+            ..chore("ScheduleWakeup", false)
+        }]);
+        assert_eq!(a.current().how(), None);
+        assert!(!a.current().at_work() && !a.current().soon_done());
+        // One without an end is still at work, but it is no reason to stay awake for ever.
+        let long = std::time::Instant::now().checked_sub(HOURS);
+        let since = long.unwrap();
+        a.tab().left_running(vec![Chore {
+            since,
+            ..chore("b4", false)
+        }]);
+        assert!(a.current().at_work() && !a.current().soon_done());
+        a.tab().left_running(vec![chore("b5", false)]);
+        assert!(a.current().soon_done());
     }
 }

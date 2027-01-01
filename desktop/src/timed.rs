@@ -42,6 +42,9 @@ const FIELD: &str = "timed-text";
 #[derive(Default)]
 pub struct Timetable {
     all: Vec<Timed>,
+    ticket: u64,
+    /// Why the file could not be read, as it was said last.
+    unread: String,
     pub open: Option<Window>,
     past: past::Past,
     there: there::There,
@@ -54,6 +57,10 @@ pub enum Window {
 }
 pub struct Form {
     old: Option<u64>,
+    original: Option<Box<Timed>>,
+    /// Revision and enabled state as shown when the remote editor opened.
+    remote: Option<(u64, bool)>,
+    saving: Option<u64>,
     dir: String,
     far: Option<(String, String)>,
     connection: Connection,
@@ -83,6 +90,7 @@ pub enum Act {
     Leave,
     /// What stands in the file now, and what goes out.
     Read(Result<(Vec<Timed>, Vec<Timed>), String>),
+    Saved(u64, Result<Vec<Timed>, String>),
     Past,
     PastRead(Result<crate::stored::Both, String>),
     /// Unfolds what one has answered, or folds it.
@@ -139,6 +147,9 @@ impl App {
                 };
                 self.timed.open = Some(Window::Form(Form {
                     old: None,
+                    original: None,
+                    remote: None,
+                    saving: None,
                     dir,
                     far,
                     connection: Some(own)
@@ -158,6 +169,9 @@ impl App {
                 if let Some(old) = self.timed.all.iter().find(|t| t.id == id) {
                     self.timed.open = Some(Window::Form(Form {
                         old: Some(id),
+                        original: Some(Box::new(old.clone())),
+                        remote: None,
+                        saving: None,
                         dir: old.dir.clone(),
                         far: old.far.clone(),
                         connection: old.connection,
@@ -178,14 +192,7 @@ impl App {
             Act::Day(bit) => self.timed_form(|f| f.days ^= bit),
             Act::To(conn) => self.timed_form(|f| f.connection = conn),
             Act::Keep => return self.timed_keep(),
-            Act::On(id, on) => {
-                let old = self.timed.all.iter().find(|t| t.id == id).cloned();
-                if let Some(mut order) = old {
-                    order.on = on;
-                    order.begin(time::now());
-                    return self.timed_edit(Edit::Put(order));
-                }
-            }
+            Act::On(id, on) => return self.timed_edit(Edit::On(id, on, time::now())),
             Act::Drop(id) => return self.timed_edit(Edit::Drop(id)),
             Act::Back => self.timed.open = Some(Window::List(None)),
             Act::Leave => {
@@ -210,15 +217,38 @@ impl App {
                 return Task::batch([there, self.past_edit(Vec::clear)]);
             }
             Act::There(to) => return self.there_act(to),
-            Act::Where(there) => self.timed_form(|f| f.there = there),
+            Act::Where(there) => self.timed_form(|f| {
+                if f.old.is_none() {
+                    f.there = there
+                }
+            }),
             Act::Edits(edits) => self.timed_form(|f| f.edits = edits),
+            Act::Saved(ticket, result) => {
+                if let Some(Window::Form(f)) = &mut self.timed.open
+                    && f.saving == Some(ticket)
+                {
+                    f.saving = None;
+                    if let Err(why) = result {
+                        f.wrong = Some(why);
+                        return Task::none();
+                    }
+                    self.timed.open = Some(Window::List(None));
+                }
+                return self.timed_act(Act::Read(result.map(|all| (all, Vec::new()))));
+            }
             Act::Read(Err(why)) => {
                 if let Some(Window::List(wrong)) = &mut self.timed.open {
                     *wrong = Some(why)
+                } else if self.timed.unread != why {
+                    // It is looked at every minute, and once is enough.
+                    self.timed.unread.clone_from(&why);
+                    let title = "Zamanlanmış işler gönderilemiyor.";
+                    return self.toast(crate::toast::Toast::error(format!("{title} {why}")));
                 }
             }
             Act::Read(Ok((all, due))) => {
                 self.timed.all = all;
+                self.timed.unread.clear();
                 let sent: Vec<_> = due.into_iter().map(|t| self.timed_goes(t)).collect();
                 return Task::batch(sent);
             }
@@ -226,18 +256,25 @@ impl App {
         Task::none()
     }
     fn timed_form(&mut self, change: impl FnOnce(&mut Form)) {
-        if let Some(Window::Form(f)) = &mut self.timed.open {
+        if let Some(Window::Form(f)) = &mut self.timed.open
+            && f.saving.is_none()
+        {
             f.wrong = None;
             change(f)
         }
     }
     fn timed_keep(&mut self) -> Task<Msg> {
         let full = self.timed.all.len() >= KEPT;
+        let destination = self.far_place().filter(|_| self.sends_there());
         let shut = !self.ssh_link().is_some_and(|l| l.write);
         let older = !self.ssh_link().is_some_and(|l| l.knows(ONCE));
+        let versioned = self.versioned_orders();
         let Some(Window::Form(f)) = &mut self.timed.open else {
             return Task::none();
         };
+        if f.saving.is_some() {
+            return Task::none();
+        }
         let words = f.text.text().trim().to_owned();
         let at = minutes(&f.at);
         let wrong = if words.is_empty() {
@@ -252,8 +289,16 @@ impl App {
             Some("Önce bir projede sohbet aç, iş o klasörde çalışır.".into())
         } else if f.there && shut {
             Some("Önce mesaj kutusunun üstünden yazmayı aç.".into())
+        } else if f.there
+            && !destination.as_ref().is_some_and(|(space, dir, _)| {
+                f.far.as_ref().is_some_and(|(key, _)| key == space) && &f.dir == dir
+            })
+        {
+            Some("Proje değişti. Yeniden bağlan.".into())
         } else if f.there && older && f.how == How::Once {
             Some("“Bir kez” için önce uzak bilgisayardaki Huddlemux’u güncelle.".into())
+        } else if f.there && f.old.is_some() && !versioned {
+            Some(there::UPDATE.into())
         } else if full && f.old.is_none() && !f.there {
             Some(format!("En çok {KEPT} iş tutulur."))
         } else {
@@ -264,25 +309,29 @@ impl App {
             return Task::none();
         }
         if f.there {
+            let (revision, on) = f.remote.unwrap_or((0, true));
             let order = Order {
-                id: f.old.unwrap_or(1),
+                // The keeper updates matching IDs. Zero asks it to allocate one.
+                id: f.old.unwrap_or(0),
+                revision,
                 provider: f.connection.provider().bin().into(),
                 text: words,
                 edits: f.edits,
                 at: at.unwrap_or(0),
                 days: f.days,
                 once: f.how == How::Once,
-                on: true,
+                on,
                 ..Order::default()
             };
-            self.timed.open = Some(Window::List(None));
-            return self.there_keep(&order);
+            self.timed.ticket += 1;
+            let ticket = self.timed.ticket;
+            f.saving = Some(ticket);
+            return self.there_keep(&order, Some(ticket));
         }
         let now = time::now();
-        let next = self.timed.all.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let original = f.original.clone();
         let mut order = Timed {
-            // Two windows may add one at the same time.
-            id: f.old.unwrap_or_else(|| next.max(now.unsigned_abs())),
+            id: f.old.unwrap_or_else(|| now.unsigned_abs()),
             dir: f.dir.clone(),
             far: f.far.clone(),
             connection: f.connection,
@@ -290,12 +339,25 @@ impl App {
             at: at.unwrap_or(0),
             days: f.days,
             once: f.how == How::Once,
-            on: true,
+            on: original.as_ref().is_none_or(|old| old.on),
             last: 0,
         };
         order.begin(now);
-        self.timed.open = Some(Window::List(None));
-        self.timed_edit(Edit::Put(order))
+        let edit = match original {
+            None => Edit::Add(order),
+            Some(before) => Edit::Put(before, order),
+        };
+        if !keeps() {
+            self.timed.open = Some(Window::List(None));
+            return self.timed_edit(edit);
+        }
+        self.timed.ticket += 1;
+        let ticket = self.timed.ticket;
+        f.saving = Some(ticket);
+        blocking(
+            move || file::store(&edit).map(|saved| saved.unwrap_or_default().0),
+            move |saved| Act::Saved(ticket, saved).into(),
+        )
     }
     /// Sends one in a new chat behind the open one, as the user would have done it.
     fn timed_goes(&mut self, order: Timed) -> Task<Msg> {
@@ -426,7 +488,11 @@ impl App {
                 ],
                 bar: row![
                     press("Geri", Look::Outline, Some(Act::Back.into())),
-                    press("Kaydet", Look::Primary, Some(Act::Keep.into()))
+                    press(
+                        "Kaydet",
+                        Look::Primary,
+                        f.saving.is_none().then(|| Act::Keep.into())
+                    )
                 ],
                 width: 560.,
                 leave: Act::Back.into(),

@@ -19,6 +19,13 @@ Durduruldu. Yapılan dosya değişiklikleri korunur.	Stopped. File changes alrea
 Token sınırına ulaşıldı.	The token limit was reached.
 Tur istek sınırına ulaşıldı.	The request limit of the turn was reached.
 Asistan isteği reddetti.	The assistant refused the request.
+Güvenlik denetimi isteği siber güvenlik konusu sayıp durdurdu.	The safety check took the request for a cybersecurity topic and stopped it.
+Güvenlik denetimi isteği riskli biyoloji konusu sayıp durdurdu.	The safety check took the request for a risky biology topic and stopped it.
+Güvenlik denetimi, istek modelin iç düşünmesini istiyor sanıp durdurdu.	The safety check took the request for one that asks for the model’s inner thinking and stopped it.
+Güvenlik denetimi isteği yapay zekâ modeli geliştirme konusu sayıp durdurdu.	The safety check took the request for one about developing AI models and stopped it.
+Güvenlik denetimi, asistanın yapacağını kurallara aykırı bulup durdurdu.	The safety check found that what the assistant was about to do breaks the rules and stopped it.
+Otomatik denetim art arda birçok adımı reddedip turu bitirdi.	The automatic review declined many steps in a row and ended the turn.
+Güvenlik denetimi isteği durdurdu, hangi kurala takıldığını bildirmedi.	The safety check stopped the request and did not say which rule it met.
 Asistanın “{}” seçeneği kullanılır. Neler için yeniden sorulmayacağına o karar verir. Bu izin sohbet kapandıktan sonra da geçerli kalabilir.	The assistant’s option “{}” is used. It decides what it will not ask about again. This permission may stay valid after the chat is closed.
 İzin verildi	Permission given
 Bu kopyada bir görev çalışıyor. Önce onu durdur.	A task is running in this copy. Stop it first.
@@ -544,6 +551,9 @@ Uzak depo bağlandı.	The remote was connected.
 Dosyalar bu arada değişti, hiçbirine dokunulmadı. Listeye bakıp tekrar dene.	The files changed meanwhile, none was touched. Look at the list and try again.
 bu arada yeniden değişti	changed again meanwhile
 {} ayrı bir Git deposu. Onun değişikliklerini kendi klasöründe at.	{} is a separate Git repository. Discard its changes in its own folder.
+{} geri gelirse hazırlık alanındaki başka bir dosya kaybolur. Önce o değişikliği kaydet.	Restoring {} would remove another staged file. Save that change first.
+{} yalnızca git add -N ile işaretlenmiş. Değişikliği atmadan önce bu işareti kaldır.	{} is marked with git add -N. Remove that mark before discarding the change.
+İşlem sonrası dosyalar denetlenemedi. Geri alma kopyası korunuyor. {why}	The files could not be checked after the operation. Your undo copy is still available. {why}
 {} klasörünün yerinde artık başka bir şey var. Önce onu taşı.	Something else is in the place of the folder {} now. Move it first.
 {} adında artık bir klasör var ve içinde seçmediğin dosyalar duruyor. Önce onu taşı.	There is a folder called {} now with files you did not choose. Move it first.
 Dosyaların kopyası alınamadığı için hiçbir şey atılmadı. {why}	Nothing was discarded because the files could not be copied. {why}
@@ -740,7 +750,7 @@ Codex içindeki ayarların geçerli olur.	Your settings in Codex apply.
 Yalnızca okur ve izinli olanları yapar, gerisini önce sorar.	Only reads and does what is allowed, asks first for the rest.
 Projede kalan değişiklik ve komutları sormayabilir, gerisini sorar.	May skip asking for changes and commands inside the project, asks for the rest.
 Sana sormaz, riskli adımlara asistanın kendi denetimi karar verir.	Does not ask you, the assistant’s own check decides on risky steps.
-Bypass permissions: hiç sormaz, proje dışı da serbesttir.	Bypass permissions: never asks, outside the project is allowed too.
+Standart araç izinlerini onaylar, proje dışı da serbesttir.	Approves standard tool requests, including outside the project.
 Asistan olarak codex, claude, agy, opencode veya copilot seç.	Choose codex, claude, agy, opencode or copilot as the assistant.
 Oturum kimliği eksik veya geçersiz	The session ID is missing or invalid
 Asistandan uzun süre hiç ses çıkmadı, Huddlemux beklemeyi bıraktı. Tekrar göndermeden önce yapılanları denetle.	The assistant was silent for a long time, Huddlemux stopped waiting. Check what was done before you send it again.
@@ -778,13 +788,31 @@ Bir mesajın görselleri birlikte en çok {} MB olabilir.	The images of a messag
 Görünüm seviyesi off, on, low, medium, high veya full olmalı.	The view level must be off, on, low, medium, high or full.
 Düşünüyor	Thinking
 Claude bağlantısı koptu, yeniden deneniyor	The connection of Claude was lost, trying again
+Claude istek sınırına takıldı, yeniden deneniyor	Claude has reached the limit for requests, trying again
+Claude kullanım sınırının yenilenmesini bekliyor: {}	Claude is waiting for the usage limit to be renewed: {}
 Claude oturumu doğrulanamadı, yeniden deneniyor	The sign-in of Claude could not be verified, trying again
 Claude sunucusu yanıt veremiyor, yeniden deneniyor	The server of Claude cannot answer, trying again
 Ara açıklama	Interim note
 Codex bağlantısı koptu, yeniden deneniyor	The connection of Codex was lost, trying again
 Bağlantı koptu, yanıt baştan yazılıyor.	The connection was lost, the answer is being written again from the start.
 OpenAI bu yanıtı başka bir modelle yazıyor: {model}	OpenAI is writing this answer with another model: {model}
+Bu yanıt başka bir modelden geliyor	Another model gives this answer
+Bu yanıt başka bir modelden geliyor: {}	Another model gives this answer: {}
+Codex hedefte takıldı ve durdu. Son yanıtında nedenini yazmış olabilir.	Codex is stuck with the goal and has stopped. It may have written the reason in its last answer.
+Codex hedefe devam edemedi, bu hesabın kotası doldu.	Codex could not go on with the goal, the quota of this account is used up.
+Codex hedefte durdu, hedefin token bütçesi bitti.	Codex stopped working on the goal, its token budget is used up.
 Codex ayarlarıyla ilgili uyardı: {}	Codex warned about its settings: {}
+Codex’in otomatik denetimi uyardı: {}	The automatic review of Codex warned: {}
+Claude konuşmayı özetleyemedi, sohbet olduğu gibi duruyor	Claude could not summarise the conversation, the chat is as it was
+Claude konuşmayı özetleyemedi, sohbet olduğu gibi duruyor: {}	Claude could not summarise the conversation, the chat is as it was: {}
+Bir hook mesajını durdurdu, asistan onu okumadı	A hook stopped your message, the assistant did not read it
+Bir hook mesajını durdurdu, asistan onu okumadı: {}	A hook stopped your message, the assistant did not read it: {}
+Bir hook Codex’i durdurdu	A hook stopped Codex
+Bir hook Codex’i durdurdu: {}	A hook stopped Codex: {}
+Bir hook Codex’in bir adımını engelledi	A hook blocked a step of Codex
+Bir hook Codex’in bir adımını engelledi: {}	A hook blocked a step of Codex: {}
+Claude Code uyardı	Claude Code warned
+Claude Code uyardı: {}	Claude Code warned: {}
 “{}” adlı MCP sunucusu açılamadı, araçları bu sohbette yok	The MCP server “{}” could not be started, its tools are missing in this chat
 “{}” adlı MCP sunucusu açılamadı, araçları bu sohbette yok: {}	The MCP server “{}” could not be started, its tools are missing in this chat: {}
 MCP sunucuları açılamadı, araçları bu sohbette yok: {}	MCP servers could not be started, their tools are missing in this chat: {}
@@ -1212,6 +1240,8 @@ Yama bu dosyalara uygulanamadı. İptal et ya da yalnızca bu yamayı atlamak i�
 Bu bilgisayarda {local_port} portu kullanılıyor. Başka bir yerel port seç.	Port {local_port} is in use on this computer. Choose another local port.
 SSH tüneli açılamadı: karşı bilgisayar yanıt vermedi.	The SSH tunnel could not be opened: the other computer did not answer.
 SSH tüneli açılamadı: {why}	The SSH tunnel could not be opened: {why}
+Windows tüneli uygulamayla birlikte kapatamadığı için bağlantı açılmadı.	The connection was not opened because Windows could not ensure that the tunnel closes with the app.
+Sohbet klasörlerinin tümü okunamadı. İzinleri denetleyip yeniden dene.	Some chat folders could not be read. Check their permissions and try again.
 Proje dışındaki dosyalar için yazma izni gerekir.	Files outside the project need the right to write.
 PostgreSQL sorgusunda noktalı virgül yalnızca sonda durabilir.	In a PostgreSQL query a semicolon can only stand at the end.
 Claude in Chrome açık. Sonraki mesajda bağlanır.	Claude in Chrome is on. It connects with the next message.
@@ -1231,6 +1261,7 @@ Claude’un ayarları bu sırada değişti. Yeniden dene.	Claude’s settings ch
 Claude’un ayar dosyasına yazılamadı. Dosyanın izinlerini denetle.	Claude’s settings file could not be written. Check the permissions of the file.
 Ayar kaydedilemedi. {}	The setting could not be saved. {}
 {} sohbet sıkıştırılamadı. Hiçbiri kaybolmasın diye gün sınırı değiştirilmedi.	{} chats could not be compressed. The time was not changed, so that none is lost.
+Sohbetler veya yedekleri değişti. Gün sınırı korunuyor, arşivleme yeniden denenecek.	Chats or backups changed. The retention period is unchanged and archiving will be retried.
 Sıkıştırılmış sohbet yerine konamadı, sıkıştırılmış hali duruyor. {}	The compressed chat could not be put back to its place, its compressed copy is still there. {}
 Diskte yer kalmamış.	The disk is full.
 Klasöre yazma izni yok.	There is no permission to write to the folder.
@@ -1344,3 +1375,18 @@ Talimatların, kuralların, becerilerin ve ayarların {} hesaptan gelir. Gizli b
 {n} MCP sunucusu	{n} MCP servers
 {} ayarı	the setting {}
 {p} çıkış yapamadı. Hesabın dosyaları silindi, ama giriş bilgisi bilgisayarın anahtar deposunda kalmış olabilir.	{p} could not sign out. The files of the account were deleted, but the sign-in may still be in the key store of this computer.
+Başka bir Huddlemux penceresi kaydediyor, yeniden dene.	Another Huddlemux window is saving, try again.
+Komut kuralların okunamadı. Yeniden dene, olmazsa şu dosyayı düzelt ya da sil: {why}	Your command rules could not be read. Try again, and if that does not help, correct or delete this file: {why}
+En fazla {MAX_RULES} kural olabilir. Önce birini kaldır.	There can be at most {MAX_RULES} rules. Remove one first.
+Engelli komutların okunamadı. İstenirken sohbeti dinleyen pencere yoktu, o yüzden çalıştırılmadı. Ayarlardaki komut kurallarına bakıp yeniden denemesini iste.	Your blocked commands could not be read. No window was listening to the chat when it was asked for, so it was not run. Look at the command rules in the settings and ask for another try.
+Liste okunamadı. Yeniden dene, olmazsa şu dosyayı düzelt ya da sil: {why}	The list could not be read. Try again, and if that does not help, correct or delete this file: {why}
+Zamanlanmış işler okunamadı. {e}	The scheduled jobs could not be read. {e}
+Bu penceredeki Huddlemux eski, komut kurallarını değiştirmek için önce onu güncelle.	The Huddlemux of this window is old. Update it first to change the command rules.
+Komut kurallarındaki değişiklik eksik geldi, hiçbir şey değişmedi. Huddlemux’u güncelleyip yeniden dene.	The change of the command rules arrived incomplete, nothing was changed. Update Huddlemux and try again.
+Görsel eklenemedi. Bilgisayardaki boş alanı ve dosya izinlerini denetle.	Unable to attach the picture. Check disk space and file permissions on the computer.
+Görsel açılamadı. Fotoğrafı yeniden seç.	The image could not be opened. Select the photo again.
+En çok 4 görsel gönderilebilir. Hazırlanan görsellerin toplamı 3 MB’ı geçmemeli.	You can send up to 4 images. The processed images must total 3 MB or less.
+Telefon görselleri için ayrılan 512 MB doldu.	The 512 MB available for phone images is full.
+Görseller API isteğine sığmıyor. Daha az veya daha küçük görsel ekle.	The images are too large for the API request. Attach fewer or smaller images.
+SSH izin isteği 30 dakikalık süresi dolduğu için reddedildi.	The SSH permission request was denied because its 30-minute time limit expired.
+Zamanlanmış iş başka bir pencerede değişti veya silindi. Listeyi yenile.	The scheduled job was changed or deleted in another window. Refresh the list.

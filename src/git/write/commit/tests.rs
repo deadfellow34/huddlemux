@@ -652,14 +652,15 @@ fn other_kinds_of_repositories() {
     // A submodule is one line in the list: the commit it is on.
     let r = Repo::new();
     let part = Repo::new();
-    let args = [
-        "-c",
-        "protocol.file.allow=always",
-        "submodule",
-        "--quiet",
-        "add",
-    ];
-    r.git(&[&args[..], &["--", part.dir.to_str().unwrap(), "parça"]].concat());
+    let add = crate::git::fixture::ADD_MODULE;
+    r.git(
+        &[
+            &["-c", "protocol.file.allow=always"][..],
+            &add,
+            &["--", part.dir.to_str().unwrap(), "parça"],
+        ]
+        .concat(),
+    );
     r.commit("parça");
     let inside = |args: &[&str]| r.git(&[&["-C", "parça"], args].concat());
     inside(&["config", "user.name", "Deneme"]);

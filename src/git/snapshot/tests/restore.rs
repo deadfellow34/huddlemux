@@ -13,7 +13,9 @@ fn prepare(lab: &Lab, store: &Store, before: &Snapshot, after: &Snapshot) -> Res
 fn files(lab: &Lab) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     let git = lab.path(".git");
     // Empty folders stay where the file system does not tell how old they are.
-    let ages = fs::metadata(&git).unwrap().created().is_ok();
+    let ages = super::super::age::Moment::now(&lab.root.join("time"))
+        .knew(&git)
+        .is_some();
     let all = listing(&lab.repo).into_keys();
     all.filter(|p| !p.starts_with(&git) && (ages || !p.is_dir()))
         .map(|path| {
@@ -416,11 +418,11 @@ fn files_that_only_moved_here_stay() {
         lab.write("çıktı/rapor.md", "tek kopya\n");
         let outside = lab.root.join("ayarlar.txt");
         fs::write(&outside, "tek kopya\n").unwrap();
-        if fs::metadata(&outside).unwrap().created().is_err() {
-            return;
-        }
         let store = lab.store();
         let before = lab.take(&store);
+        if before.0.at.knew(&outside).is_none() {
+            return;
+        }
         fs::rename(lab.path("çıktı/rapor.md"), lab.path("rapor.md")).unwrap();
         fs::rename(&outside, lab.path("oku.txt")).unwrap();
         lab.write("kaynak/ana dosya.rs", "fn main() { ajan(); }\n");

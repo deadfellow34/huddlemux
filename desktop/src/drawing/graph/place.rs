@@ -7,6 +7,8 @@ const ROUNDS: usize = 160;
 /// A line that goes aside less than this looks like a mistake.
 const KINK: f32 = 16.;
 
+type Positions = (Vec<f32>, Vec<(f32, f32)>);
+
 pub struct Pads {
     /// Room in a group before and behind what is in it.
     pub start: f32,
@@ -109,7 +111,7 @@ impl Across<'_> {
     /// The middles of the cells, and the edges of the groups. None when the gaps go round in
     /// a circle, which the order of the rows leaves no way for. `before` are places to begin
     /// with, or nothing.
-    pub fn places(&self, before: &[f32]) -> Option<(Vec<f32>, Vec<(f32, f32)>)> {
+    pub fn places(&self, before: &[f32]) -> Option<Positions> {
         let gaps = self.gaps();
         let count = self.cells.len() + 2 * self.pads.len();
         let sorted = sorted(count, &gaps)?;

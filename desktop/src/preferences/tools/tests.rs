@@ -237,6 +237,40 @@ fn existing_instructions_require_choice_and_undo_checks_contents() {
 }
 
 #[test]
+fn inherited_git_environment_cannot_exclude_a_local_template_in_another_project() {
+    const TARGET: &str = "HMUX_TEMPLATE_TARGET_TEST";
+    if let Some(root) = std::env::var_os(TARGET) {
+        let preview = template::Edit::preview(root.into(), 0).unwrap();
+        preview.apply(false, true).unwrap();
+        return;
+    }
+    let chosen = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for repo in [&chosen, &other] {
+        let mut cmd = std::process::Command::new("git");
+        huddlemux_core::git::remove_repository_env(&mut cmd);
+        let git = cmd
+            .current_dir(repo.path())
+            .args(["init", "-q", "--template="])
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{git:?}");
+    }
+    let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(TARGET, chosen.path())
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .output()
+        .unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    assert!(!other.path().join(".git/info/exclude").exists());
+    let exclude = fs::read_to_string(chosen.path().join(".git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|line| line == "AGENTS.md"));
+    assert!(chosen.path().join("AGENTS.md").is_file());
+}
+
+#[test]
 fn local_templates_refuse_tracked_files_and_failed_exclusions() {
     let root = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
@@ -351,6 +385,26 @@ fn only_rules_that_were_read_from_that_computer_are_written_back() {
     assert!(block(&mut a).is_empty());
     let _ = a.update(Finds::RulesLoaded(of, Ok(rules("uzak"))).into());
     assert_eq!(block(&mut a), ["uzak", "sudo"]);
+}
+
+#[test]
+fn a_change_goes_to_another_computer_with_the_list_that_it_was_made_in() {
+    let list = |deny: &[&str]| huddlemux_core::rules::Rules {
+        allow: Vec::new(),
+        deny: deny.iter().map(|r| r.to_string()).collect(),
+    };
+    let sent = super::rules::asked("p", &list(&["sudo"]), &list(&["sudo", "rm -rf"]));
+    assert_eq!(sent["was"]["deny"], serde_json::json!(["sudo"]));
+    assert_eq!(sent["rules"]["deny"], serde_json::json!(["sudo", "rm -rf"]));
+    assert_eq!(
+        super::rules::told(&sent["rules"]),
+        Ok(list(&["sudo", "rm -rf"]))
+    );
+    // An answer without the lists is not an empty one.
+    for damaged in ["", "[]", r#"{"deny":"rm"}"#] {
+        let answer = serde_json::from_str(damaged).unwrap_or_default();
+        assert!(super::rules::told(&answer).is_err(), "{damaged}");
+    }
 }
 
 #[test]

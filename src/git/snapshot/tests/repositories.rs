@@ -222,7 +222,8 @@ pub(super) fn with_submodule() -> Lab {
     lab.git_in(&module, &["add", "-A"]);
     lab.git_in(&module, &["commit", "-q", "-m", "bir"]);
     let from = module.to_str().unwrap();
-    lab.git(&["submodule", "--quiet", "add", from, "alt modül"]);
+    let add = crate::git::fixture::ADD_MODULE;
+    lab.git(&[&add[..], &["--", from, "alt modül"]].concat());
     lab.commit();
     lab
 }

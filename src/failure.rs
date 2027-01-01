@@ -1,5 +1,11 @@
 //! Structured, display-safe outcomes. Provider messages, requests and stderr never enter this type.
-use crate::json::Value;
+use crate::{
+    json::Value,
+    stream::{Event, Sink},
+    subscription::{WORDS, shown},
+};
+
+mod why;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -66,6 +72,28 @@ fn connection(info: &Value<'_>) -> Option<(Kind, Option<i64>)> {
     let code = told["httpStatusCode"].number();
     Some((code.map_or(Kind::Offline, status), code))
 }
+/// Tells that a turn failed. `words` is what the assistant said about that. It goes along only
+/// where nothing better is known.
+pub(crate) fn tell(failure: Failure, words: &str, out: &mut dyn Sink) {
+    let unknown = failure.kind == Kind::Unknown;
+    out.event(Event::Failure(failure));
+    let words = shown(words, WORDS);
+    if unknown && !words.is_empty() {
+        out.event(Event::Reason(words))
+    }
+}
+/// The words of an error that came in JSON. Some agents say more beside the message.
+pub(crate) fn words(error: &Value<'_>) -> String {
+    let data = &error["data"];
+    let parts = [&error["message"], &data["message"], &data["details"], data];
+    let mut said: Vec<&str> = Vec::new();
+    for part in parts.map(|part| part.text().trim()) {
+        if !part.is_empty() && !said.contains(&part) {
+            said.push(part)
+        }
+    }
+    said.join(" · ")
+}
 impl Failure {
     pub fn of(kind: Kind) -> Self {
         use Kind::*;
@@ -116,6 +144,7 @@ impl Failure {
         .into_iter()
         .map(Self::of)
         .find(|f| f.code == code)
+        .or_else(|| Self::stopped_code(code))
         .unwrap_or_else(|| Self::of(Unknown))
     }
     /// What the own words of Ortak say about the end of a turn. None for all other words:
@@ -180,6 +209,7 @@ impl Failure {
                 | "policyCapacityUnavailable" => Busy,
                 "contextWindowExceeded"
                 | "context_length_exceeded"
+                | "sessionBudgetExceeded"
                 | "max_output_tokens"
                 | "max_tokens"
                 | "max_turn_requests"
@@ -191,11 +221,12 @@ impl Failure {
                 | "cyberPolicy"
                 | "bioPolicy"
                 | "misalignmentPolicyViolation"
+                | "tooManyDenials"
                 | "inferenceHookDenied" => Refused,
                 "cancelled" | "interrupted" => Cancelled,
                 _ => continue,
             };
-            failure = Self::of(kind);
+            failure = Self::named(field.text()).unwrap_or_else(|| Self::of(kind));
             break;
         }
         if failure.kind == Unknown {
@@ -248,7 +279,7 @@ impl Failure {
             Length => "İçerik sınırına ulaşıldı.",
             Cancelled => "Durduruldu",
             Interrupted => "Bağlantı kesildi. Şu ana kadarki yanıt korundu.",
-            Refused => "Asistan isteği reddetti.",
+            Refused => self.why().unwrap_or("Asistan isteği reddetti."),
             Silent => "Asistandan uzun süre ses çıkmadı, Huddlemux beklemeyi bıraktı.",
             Timeout => "Asistan bağlantısı zaman aşımına uğradı.",
             Closed => "Asistanın programı yanıtı bitirmeden kapandı.",
@@ -313,6 +344,7 @@ mod tests {
             (r#""serverOverloaded""#, Kind::Busy, None),
             (r#""usageLimitExceeded""#, Kind::Quota, None),
             (r#""contextWindowExceeded""#, Kind::Length, None),
+            (r#""sessionBudgetExceeded""#, Kind::Length, None),
             (r#""modelNotFound""#, Kind::Model, None),
             (r#""cyberPolicy""#, Kind::Refused, None),
             (r#""other""#, Kind::Unknown, None),

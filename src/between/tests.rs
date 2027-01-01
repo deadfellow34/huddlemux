@@ -235,3 +235,34 @@ fn a_wake_up_that_the_assistant_has_planned_keeps_it_until_then() {
     stage.until("comes", |stage| stage.engine.chores().is_empty());
     stage.until("over", |stage| stage.rest.over());
 }
+
+#[test]
+fn a_sub_agent_that_ends_while_the_assistant_speaks_is_still_to_be_spoken_of() {
+    let limits = Limits {
+        wakes: LIMIT,
+        ..SHORT
+    };
+    let over = says(&agent("task_notification", r#","status":"completed""#));
+    let (words, ends) = (says(WORDS), says(ENDS));
+    let nap = "sleep 0.5".to_owned();
+    let wait = "exec sleep 60".to_owned();
+    let crew = Default::default();
+    // It speaks of the only one, and nothing more comes.
+    let script = [&over, &nap, &words, &nap, &ends, &wait].map(String::clone);
+    let mut stage = Stage::new(limits.deaf(), true, &script);
+    stage.until("talks", |stage| stage.engine.talks());
+    assert!(stage.rest.later());
+    stage.until("spoken", |stage| !stage.engine.unfinished(&crew));
+    stage.until("ready", |stage| !stage.rest.later());
+    // The last one ends in the middle of its words about another one.
+    let script = [&words, &nap, &over, &nap, &ends, &wait].map(String::clone);
+    let mut stage = Stage::new(limits.deaf(), true, &script);
+    stage.until("talks", |stage| stage.engine.talks());
+    stage.until("silent", |stage| {
+        !stage.engine.unfinished(&stage.hud.progress.agents)
+    });
+    for _ in 0..3 {
+        stage.look();
+        assert!(stage.rest.later(), "it speaks of that one as well");
+    }
+}

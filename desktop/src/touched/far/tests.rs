@@ -12,12 +12,12 @@ use huddlemux_core::{
 use std::{fs, sync::Arc};
 
 /// A turn that runs over there in this folder, as the program there keeps it.
-fn ran(p: &Project, session: &str, work: impl FnOnce()) -> String {
+fn ran(p: &Project, session: &str, work: impl FnOnce()) -> Turn {
     let home = far_home(&p.dir);
     let store = Store::open(&home.join("kayıt")).map(Arc::new);
     let watch = Watch::with(Shelf::of(&home), store, &p.dir).unwrap();
     work();
-    watch.end("claude", session).0.id
+    watch.end("claude", session).0
 }
 fn app(p: &Project) -> App {
     let (mut a, _) = App::new();
@@ -47,7 +47,7 @@ fn turn(a: &mut App, p: &Project, work: impl FnOnce()) -> At {
         tab: t.id,
         turn: t.turn,
     };
-    let id = ran(p, "s-1", work);
+    let id = ran(p, "s-1", work).id;
     let end = a.far_tells_of(false, json!({"turn":id,"changed":2}));
     follow(a, end);
     at
@@ -144,17 +144,24 @@ fn from_the_log(t: &mut Tab, times: &[(i64, i64)]) {
 fn a_chat_that_is_opened_again_knows_its_files() {
     let p = Project::new();
     let mut a = app(&p);
-    let id = ran(&p, "s-1", || two(&p));
+    let turn = ran(&p, "s-1", || two(&p));
     ran(&p, "baska", || p.write("baska.txt", "x\n"));
-    let now = huddlemux_core::time::now();
-    from_the_log(a.tab(), &[(now - 900, now - 800), (now, now)]);
+    // Reading another session can take longer than the clock tolerance.
+    // The two times in this transcript belong to the original session.
+    from_the_log(
+        a.tab(),
+        &[
+            (turn.began - 900, turn.began - 800),
+            (turn.began, turn.ended),
+        ],
+    );
     let known = a.finds_turns(a.current().id);
     follow(&mut a, known);
     let ids = a.current().docs.iter().filter_map(|d| d.attempt.as_ref());
     let ids: Vec<_> = ids
         .map(|a| a.touched.as_ref().map(|t| t.id.clone()))
         .collect();
-    assert_eq!(ids, [None, Some(id)]);
+    assert_eq!(ids, [None, Some(turn.id)]);
     assert!(sees(&a, "2 dosya değişti") && sees(&a, "Geri al"));
 }
 #[test]

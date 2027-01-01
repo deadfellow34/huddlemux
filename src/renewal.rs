@@ -218,7 +218,7 @@ fn run(
     cmd.env("NO_COLOR", "1").env("TERM", "dumb");
     let mut child = quiet::spawn(cmd.args(words), false, true).map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    let tree = crate::process_tree::Tree::attach(&child);
+    let tree = crate::process_tree::Tree::attach_lasting(&child);
     let (tell, told) = mpsc::channel();
     for pipe in [child.output(), child.errors()].into_iter().flatten() {
         let tell = tell.clone();

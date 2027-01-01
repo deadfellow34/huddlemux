@@ -32,6 +32,49 @@ fn has(a: &App, words: &str) -> bool {
 }
 
 #[test]
+fn the_separator_counts_when_combining_held_messages() {
+    let log = Terminal::new();
+    let (mut a, asked) = app(&log);
+    write(&mut a, "one");
+    let over = "a".repeat(crate::composer::MOST - 4);
+    a.tab().draft = Content::with_text(&over);
+    let _ = a.hold();
+    let t = a.current();
+    assert_eq!(t.held.as_ref().unwrap().message.text, "one");
+    assert_eq!(t.draft.text(), over);
+    assert!(!t.error.is_empty());
+    a.tab().draft = Content::with_text(&over[1..]);
+    let _ = a.hold();
+    let t = a.current();
+    assert_eq!(
+        t.held.as_ref().unwrap().message.text.len(),
+        crate::composer::MOST
+    );
+    assert!(t.draft.text().is_empty() && t.error.is_empty());
+    assert!(asked.try_recv().is_err());
+}
+#[test]
+fn an_extra_batch_of_attachments_cannot_overfill_a_held_message() {
+    let log = Terminal::new();
+    let (mut a, asked) = app(&log);
+    let most = huddlemux_core::picture::MOST;
+    let paths = (0..most).map(|i| format!("{i}.png").into()).collect();
+    a.tab().pictures = crate::pictures::kept(paths);
+    a.tab().draft = Content::with_text("one");
+    let _ = a.hold();
+    a.tab().pictures = crate::pictures::kept(vec!["next.png".into()]);
+    a.tab().draft = Content::with_text("two");
+    let _ = a.hold();
+    let t = a.current();
+    let first = &t.held.as_ref().unwrap().message;
+    assert_eq!(first.text, "one");
+    assert_eq!(first.pictures.len(), most);
+    assert_eq!(t.draft.text(), "two");
+    assert_eq!(t.pictures.len(), 1);
+    assert!(!t.error.is_empty());
+    assert!(asked.try_recv().is_err());
+}
+#[test]
 fn a_message_goes_out_when_the_terminal_is_done() {
     let log = Terminal::new();
     let (mut a, asked) = app(&log);
@@ -82,6 +125,17 @@ fn a_terminal_that_goes_on_after_a_stop_is_waited_for() {
     assert_eq!(sent(asked.try_recv().unwrap()), "Bir de şu");
 }
 #[test]
+fn typing_again_cannot_redirect_a_message_already_bound_for_a_copy() {
+    let log = Terminal::new();
+    let (mut a, asked) = app(&log);
+    write(&mut a, "for the copy");
+    a.tab().hold_at(Stage::Copied(Instant::now()));
+    write(&mut a, "next");
+    assert_eq!(a.current().draft.text(), "next");
+    assert_eq!(a.tab().goes_along().unwrap().text, "for the copy");
+    assert!(asked.try_recv().is_err());
+}
+#[test]
 fn a_message_that_goes_along_with_a_copy_does_not_go_out_here() {
     let log = Terminal::new();
     let (mut a, asked) = app(&log);
@@ -97,6 +151,26 @@ fn a_message_that_goes_along_with_a_copy_does_not_go_out_here() {
     let _ = a.let_go();
     assert_eq!(sent(asked.try_recv().unwrap()), "Bir de şu");
 }
+#[test]
+fn cancelling_into_a_full_draft_never_resumes_automatic_delivery() {
+    let log = Terminal::new();
+    let (mut a, asked) = app(&log);
+    write(&mut a, "Bekliyor");
+    let draft = "x".repeat(crate::composer::MOST);
+    a.tab().draft = Content::with_text(&draft);
+    let id = a.current().id;
+    let _ = a.update(Act::Back(id).into());
+    log.says("end_turn", "Bitti.");
+    look(&mut a);
+    let _ = a.let_go();
+    assert!(asked.try_recv().is_err());
+    assert_eq!(a.current().draft.text(), draft);
+    assert_eq!(a.current().held.as_ref().unwrap().message.text, "Bekliyor");
+    a.tab().draft = Content::default();
+    let _ = a.update(Act::Back(id).into());
+    assert_eq!(a.current().draft.text(), "Bekliyor");
+}
+
 #[test]
 fn it_can_come_back_and_nothing_goes_out() {
     let log = Terminal::new();

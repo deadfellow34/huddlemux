@@ -40,6 +40,8 @@ pub struct Tunnel {
     pub local_port: u16,
     pub remote_port: u16,
     child: Child,
+    #[cfg(windows)]
+    _tree: crate::process_tree::Tree,
 }
 
 /// How long the other computer may take for the login.
@@ -92,6 +94,14 @@ impl Tunnel {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("SSH tüneli açılamadı: {e}"))?;
+        #[cfg(windows)]
+        let Some(tree) = crate::process_tree::Tree::tunnel(&child) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "Windows tüneli uygulamayla birlikte kapatamadığı için bağlantı açılmadı.".into(),
+            );
+        };
         let said = listens(&mut child);
         // Dropping it ends the login.
         let mut tunnel = Self {
@@ -100,6 +110,8 @@ impl Tunnel {
             local_port,
             remote_port,
             child,
+            #[cfg(windows)]
+            _tree: tree,
         };
         let begun = Instant::now();
         while tunnel.alive() {

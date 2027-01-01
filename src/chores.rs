@@ -39,6 +39,8 @@ pub struct Chore {
     pub log: Log,
     /// Several agents that work after a plan. Each names it as its `flow`.
     pub workflow: bool,
+    /// It only comes later, and nothing of it runs yet.
+    pub planned: bool,
 }
 impl Chore {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
@@ -50,6 +52,7 @@ impl Chore {
             command: String::new(),
             log: Log::None,
             workflow: false,
+            planned: false,
         }
     }
 }

@@ -84,6 +84,7 @@ fn told(end: Result<Ended, Cut>) -> (Outcome, Option<(u64, bool)>) {
 }
 fn keep(dir: &Path, command: &str, sample: Option<(u64, bool)>) {
     if let Some((ms, ok)) = sample {
+        // Only the comparison with the next run lacks it. The check itself has its result.
         let _ = record_build_sample(dir, command, ms, ok);
     }
 }

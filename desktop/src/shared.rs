@@ -2,52 +2,12 @@
 //! chats and the other computers. A window hands in what was changed in it. That
 //! goes into what the file says at this moment, so nothing is lost that another
 //! window has written.
-use huddlemux_core::system::{self, Lock};
+pub(crate) use huddlemux_core::system::{hold, text};
 use serde_json::{Map, Value};
 use std::{
-    fs, io, mem,
-    path::Path,
+    mem,
     sync::{Mutex, MutexGuard, PoisonError},
-    thread,
-    time::Duration,
 };
-
-/// How often a file is tried that another window has at this moment, and the
-/// pause between two tries.
-const TRIES: u32 = 400;
-const PAUSE: Duration = Duration::from_millis(5);
-
-/// Keeps the other windows from a file until it is written. They need it for a
-/// moment only.
-pub(crate) fn hold(home: &Path, name: &str) -> Result<Lock, String> {
-    let locks = home.join("locks");
-    system::private(&locks).map_err(|e| e.to_string())?;
-    let lock = locks.join(format!("{name}.lock"));
-    for _ in 0..TRIES {
-        if let Ok(lock) = system::lock(&lock, false) {
-            return Ok(lock);
-        }
-        thread::sleep(PAUSE)
-    }
-    Err("Başka bir Huddlemux penceresi kaydediyor, yeniden dene.".into())
-}
-/// None when there is no such file. Nobody may write a new one in place of a file
-/// that only could not be read.
-pub(crate) fn text(file: &Path) -> io::Result<Option<Vec<u8>>> {
-    let mut tries = 0;
-    loop {
-        match fs::read(file) {
-            Ok(text) => return Ok(Some(text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            // Windows refuses it while another program puts a new one there.
-            Err(_) if tries < 10 => {
-                tries += 1;
-                thread::sleep(PAUSE)
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
 
 /// Changes on their way into a file, in the order in which they were made.
 pub(crate) struct Changes<T> {
@@ -136,8 +96,11 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::{
+        fs,
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        thread,
+        time::Duration,
     };
 
     /// A folder like the one of Ortak, which leaves nothing behind. It is not there yet.
@@ -196,7 +159,7 @@ pub(crate) mod tests {
         assert!(hold(&home.0, "iki").is_ok(), "another file");
         let dir = home.0.clone();
         let second = thread::spawn(move || hold(&dir, "bir").map(drop));
-        thread::sleep(PAUSE * 4);
+        thread::sleep(Duration::from_millis(20));
         assert!(!second.is_finished());
         drop(first);
         second.join().unwrap().unwrap();

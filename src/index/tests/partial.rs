@@ -34,9 +34,10 @@ fn a_claude_chat_from_the_list_has_used_what_its_whole_log_says() {
     let home = home("partial");
     let project = home.0.join("claude/projects/-proje");
     fs::create_dir_all(project.join("a/subagents")).unwrap();
+    let cwd = json::quote(home.0.to_str().unwrap());
     let says = |id: u32, fresh: u32, read: u32, written: u32, output: u32, more: &str| {
         format!(
-            r#"{{"type":"assistant","sessionId":"a","cwd":"/proje",{more}"timestamp":"2026-12-20T07:{id:02}:00.000Z","message":{{"id":"m{id}","model":"claude-haiku-5-5","usage":{{"input_tokens":{fresh},"cache_read_input_tokens":{read},"cache_creation_input_tokens":{written},"output_tokens":{output}}},"content":[{{"type":"text","text":"Tamam"}}]}}}}
+            r#"{{"type":"assistant","sessionId":"a","cwd":{cwd},{more}"timestamp":"2026-12-20T07:{id:02}:00.000Z","message":{{"id":"m{id}","model":"claude-haiku-5-5","usage":{{"input_tokens":{fresh},"cache_read_input_tokens":{read},"cache_creation_input_tokens":{written},"output_tokens":{output}}},"content":[{{"type":"text","text":"Tamam"}}]}}}}
 "#
         )
     };
@@ -72,9 +73,10 @@ fn a_codex_chat_from_the_list_counts_on_where_codex_does() {
     let home = home("partial-codex");
     let day = home.0.join("codex/sessions/2026/12/20");
     fs::create_dir_all(&day).unwrap();
+    let cwd = json::quote(home.0.to_str().unwrap());
     let head = |id: &str, more: &str| {
         format!(
-            r#"{{"timestamp":"2026-12-20T07:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/proje"{more}}}}}
+            r#"{{"timestamp":"2026-12-20T07:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":{cwd}{more}}}}}
 "#
         )
     };

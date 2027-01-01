@@ -227,6 +227,100 @@ fn a_plan_is_received_but_not_begun() {
     }
 }
 
+/// A project with rules of its own, and the file that says what the user has approved of them.
+#[cfg(unix)]
+struct Project {
+    dir: std::path::PathBuf,
+    grant: std::path::PathBuf,
+}
+#[cfg(unix)]
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hmux-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let grants = crate::system::own().unwrap().join("profile-rules");
+        crate::system::private(&grants).unwrap();
+        let name = crate::cache::hash(dir.to_str().unwrap());
+        let grant = grants.join(format!("{name:016x}.json"));
+        Self { dir, grant }
+    }
+    /// Claude Code and Codex each want to run `ls`. Why it did not happen without the user.
+    fn runs_ls(
+        &self,
+        window: &mut crate::subscription::window::Window,
+        claude: bool,
+    ) -> Option<Why> {
+        use crate::subscription::{codex_ask, codex_stop::tests::conn};
+        let mut pipe = conn("cat > /dev/null").pipe;
+        pipe.dir = self.dir.clone();
+        if claude {
+            let asks = event("Bash", r#"{"command":"ls"}"#);
+            let asks = parse(asks.as_bytes()).unwrap();
+            return match control(&mut pipe, &asks, Some(window)).unwrap() {
+                End::Refused(why) => Some(why),
+                _ => None,
+            };
+        }
+        let asks = br#"{"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"u","itemId":"c","command":"ls"}}"#;
+        codex_ask::control(&mut pipe, &parse(asks).unwrap(), Some(window), None).unwrap()
+    }
+}
+#[cfg(unix)]
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.grant);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A window that has full access says yes by itself, but not to these.
+#[cfg(unix)]
+#[test]
+fn a_command_that_the_rules_cannot_judge_is_for_the_user_alone() {
+    use crate::subscription::window::Window;
+    let project = Project::new("unread");
+    for claude in [true, false] {
+        let mut window = Window::new();
+        project.runs_ls(&mut window, claude);
+        assert_eq!(window.unsure, [false]);
+        std::fs::write(&project.grant, "{").unwrap();
+        project.runs_ls(&mut window, claude);
+        assert_eq!(window.unsure, [false, true], "it is asked, and says so");
+        std::fs::remove_file(&project.grant).unwrap();
+        // It could still be judged when its card came up, but not any more.
+        let mut window = Window::new();
+        window.allows = true;
+        let grant = project.grant.clone();
+        window.meanwhile = Some(Box::new(move || std::fs::write(grant, "{").unwrap()));
+        assert_eq!(project.runs_ls(&mut window, claude), None);
+        assert_eq!(window.unsure, [false, true], "the card comes once again");
+        std::fs::remove_file(&project.grant).unwrap();
+    }
+}
+#[cfg(unix)]
+#[test]
+fn a_command_that_was_blocked_while_its_card_was_open_does_not_run() {
+    use crate::{profile::ProjectProfile, rules::Rules, subscription::window::Window};
+    for claude in [true, false] {
+        let project = Project::new(if claude { "late-claude" } else { "late-codex" });
+        let mut window = Window::new();
+        window.allows = true;
+        assert_eq!(project.runs_ls(&mut window, claude), None);
+        let dir = project.dir.clone();
+        window.meanwhile = Some(Box::new(move || {
+            std::fs::write(dir.join("huddlemux.toml"), "deny = [\"ls\"]").unwrap();
+            let profile = ProjectProfile::load(&dir).encode();
+            Rules::approve_project(&dir, &profile, true).unwrap()
+        }));
+        assert_eq!(project.runs_ls(&mut window, claude), Some(refusal::RULE));
+        assert_eq!(window.asked.len(), 2);
+        // From now on nobody is asked.
+        assert_eq!(project.runs_ls(&mut window, claude), Some(refusal::RULE));
+        assert_eq!(window.asked.len(), 2);
+    }
+}
+
 #[test]
 fn the_wait_ends_with_the_request_or_its_turn() {
     let event = parse(br#"{"request_id":"r"}"#).unwrap();

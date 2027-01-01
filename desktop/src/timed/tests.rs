@@ -2,6 +2,24 @@ use super::*;
 use crate::testing::Window as Screen;
 
 #[test]
+fn a_rejected_edit_keeps_the_form_and_its_text() {
+    let mut a = App::new().0;
+    let _ = a.update(Act::New.into());
+    let Some(Window::Form(form)) = &mut a.timed.open else {
+        panic!()
+    };
+    form.text = Content::with_text("my unsaved job");
+    form.saving = Some(42);
+    let _ = a.update(Act::Saved(42, Err("changed".into())).into());
+    let Some(Window::Form(form)) = &a.timed.open else {
+        panic!()
+    };
+    assert_eq!(form.text.text().trim(), "my unsaved job");
+    assert_eq!(form.wrong.as_deref(), Some("changed"));
+    assert!(form.saving.is_none());
+}
+
+#[test]
 fn an_order_is_written_down_and_goes_out_in_a_chat_of_its_own() {
     let _profile = crate::platform::memory_profile();
     let mut a = App::new().0;
@@ -159,6 +177,41 @@ fn an_order_for_another_computer_begins_a_chat_there() {
     assert!(a.timed.open.is_none() && a.current().chat.id.as_deref() == Some("s9"))
 }
 #[test]
+fn remote_history_is_only_visible_in_the_project_that_sent_it() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let space = a.far_place().unwrap().0;
+    let row =
+        huddlemux_core::json::parse(br#"{"id":1,"title":"Old project","state":"done"}"#).unwrap();
+    let run = huddlemux_core::remote::bridge::keeper::Run::read(&row).unwrap();
+    let _ = a.there_act(there::To::Told(space, Ok((Vec::new(), vec![run]))));
+    assert_eq!(a.past_rows().count(), 1);
+    a.far("Ev", std::env::temp_dir());
+    assert_eq!(a.past_rows().count(), 0);
+}
+
+#[test]
+fn a_remote_order_never_follows_the_form_to_a_different_project() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let _ = a.update(Act::New.into());
+    let Some(Window::Form(form)) = &mut a.timed.open else {
+        panic!()
+    };
+    assert!(form.there);
+    form.text = Content::with_text("keep this here");
+    form.far.as_mut().unwrap().0.push_str("-other");
+    let _ = a.update(Act::Keep.into());
+    let Some(Window::Form(form)) = &a.timed.open else {
+        panic!()
+    };
+    assert!(form.wrong.is_some());
+    assert_eq!(form.text.text().trim(), "keep this here");
+}
+
+#[test]
 fn the_other_computer_sends_by_itself_what_was_put_there() {
     let mut a = App::new().0;
     a.ssh_saved();
@@ -196,6 +249,10 @@ fn the_other_computer_sends_by_itself_what_was_put_there() {
         (&"timed".into(), &"put".into())
     );
     assert_eq!(put["order"]["edits"], true);
+    assert_eq!(
+        put["order"]["id"], 0,
+        "the host assigns a fresh ID for new orders"
+    );
     assert!(sees(&a, "Testleri çalıştır"));
     send(&mut a, Act::Past);
     send(&mut a, Act::Show(5));
@@ -206,4 +263,104 @@ fn the_other_computer_sends_by_itself_what_was_put_there() {
     a.far_from("Ofis", std::env::temp_dir(), true);
     let _ = a.update(Act::New.into());
     assert!(sees(&a, "uzak bilgisayardaki Huddlemux’u güncelle"))
+}
+#[test]
+fn a_remote_edit_keeps_the_disabled_state_and_the_revision_from_when_it_opened() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let space = a.far_place().unwrap().0;
+    let sent = a.far_says(|_| Err("offline".into()));
+    let order = Order {
+        id: 11,
+        revision: 2,
+        provider: "codex".into(),
+        text: "draft".into(),
+        days: ALL_DAYS,
+        on: false,
+        ..Order::default()
+    };
+    let refresh = |a: &mut App, o| {
+        let _ = a.there_act(there::To::Told(space.clone(), Ok((vec![o], vec![]))));
+    };
+    refresh(&mut a, order.clone());
+    let _ = a.there_act(there::To::Change(order.id));
+    refresh(
+        &mut a,
+        Order {
+            revision: 3,
+            on: true,
+            ..order
+        },
+    );
+    let save = a.update(Act::Keep.into());
+    let Some(Window::Form(f)) = &a.timed.open else {
+        panic!()
+    };
+    assert!(f.saving.is_some());
+    let _ = crate::testing::answers(a.update(Act::Keep.into()));
+    let replies = crate::testing::answers(save);
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["order"]["revision"], 2);
+    assert_eq!(sent[0]["order"]["on"], false);
+    drop(sent);
+    a.far("Ev", std::env::temp_dir());
+    for msg in replies {
+        if matches!(msg, Msg::Timed(_)) {
+            let _ = a.update(msg);
+        }
+    }
+    let Some(Window::Form(f)) = &a.timed.open else {
+        panic!()
+    };
+    assert!(f.saving.is_none() && f.wrong.is_some());
+    assert_eq!(f.text.text().trim(), "draft");
+}
+
+#[test]
+fn audit_failed_remote_save_keeps_form() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let heard = a.far_says(|_| Err("offline".into()));
+    let _ = a.update(Act::New.into());
+    let Some(Window::Form(form)) = &mut a.timed.open else {
+        panic!("form missing")
+    };
+    form.text = Content::with_text("my unsaved job");
+    let task = a.update(Act::Keep.into());
+    for msg in crate::testing::answers(task) {
+        if matches!(msg, Msg::Timed(_)) {
+            let _ = a.update(msg);
+        }
+    }
+    assert!(heard.lock().unwrap().iter().any(|v| v["action"] == "put"));
+    assert!(
+        matches!(&a.timed.open,Some(Window::Form(f)) if f.text.text().trim()=="my unsaved job")
+    );
+}
+
+#[test]
+fn audit_edit_of_disabled_schedule_stays_disabled() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    let _ = a.update(Act::New.into());
+    let Some(Window::Form(f)) = &mut a.timed.open else {
+        panic!()
+    };
+    f.text = Content::with_text("draft");
+    let _ = a.update(Act::Keep.into());
+    let id = a.timed.all[0].id;
+    let _ = a.update(Act::On(id, false).into());
+    assert!(!a.timed.all[0].on);
+    let _ = a.update(Act::Change(id).into());
+    let Some(Window::Form(f)) = &mut a.timed.open else {
+        panic!()
+    };
+    f.text = Content::with_text("changed");
+    let _ = a.update(Act::Keep.into());
+    assert_eq!(a.timed.all[0].text, "changed");
+    assert!(!a.timed.all[0].on);
 }

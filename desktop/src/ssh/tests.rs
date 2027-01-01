@@ -6,6 +6,51 @@ use crate::{app::Menu, testing::Window};
 mod steer;
 
 #[test]
+fn a_completed_receipt_finds_a_new_chat_missing_from_the_reconnect_list() {
+    use super::follow::tests::{app, settle};
+    use iced::widget::text_editor::Content;
+
+    let (mut a, host) = app(true);
+    let t = a.tab();
+    let (id, turn) = (t.id, t.turn);
+    t.chat.id = None;
+    t.draft = Content::with_text("next");
+    let s = t.ssh.as_mut().unwrap();
+    let space = s.space.clone();
+    let mut receipt = json!({"op":"send", "state":"done", "delivery":"accepted",
+        "provider":"claude", "session":"later"});
+    s.delivery.issue(&mut receipt, true).unwrap();
+    s.uncertain = true;
+    assert!(!moved::rejoin(t, &space, &[]));
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    let generation = link.generation;
+    link.features
+        .push(huddlemux_core::remote::bridge::search::FEATURE.into());
+    link.rows.clear();
+    host.says(json!({"sessions":[
+        {"provider":"codex","session":"later","key":9},
+        {"provider":"claude","session":"later","key":10,"revision":2}
+    ]}));
+    host.says(json!({"v":1,"messages":[{"user":true,"text":"first"}],"revision":2,
+        "older":"","active":false,"offset":0,"notice":"","delta":"","sessions":[],"writable":false}));
+    let task = a.ssh_reply(generation, &space, id, turn, Op::Receipt, Ok((1, receipt)));
+    settle(&mut a, task);
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    assert_eq!(t.chat.id.as_deref(), Some("later"));
+    assert_eq!((s.key, s.revision, s.uncertain), (10, 2, false));
+    assert_eq!(t.draft.text().trim(), "next");
+    let asked = host.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|v| v["op"] == "list" && v["query"] == "later")
+    );
+    assert!(asked.iter().any(|v| v["op"] == "read" && v["key"] == 10));
+    assert!(!asked.iter().any(|v| v["op"] == "send"));
+}
+
+#[test]
 fn automatic_selection_failure_releases_the_connection_and_keeps_backoff() {
     for (reply, tries) in [(Err("offline".into()), 1), (Ok(json!({})), GIVEN_UP)] {
         let mut a = app();

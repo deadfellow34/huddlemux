@@ -153,7 +153,7 @@ impl Tab {
     /// It was over meanwhile, or belongs to somebody else. Nothing of it is in doubt.
     pub(super) fn not_taken_up(&mut self) {
         if let Some(s) = &mut self.ssh {
-            s.delivery.queue_went = false;
+            (s.delivery.queue_went, s.left) = (false, None);
             s.uncertain &= !s.delivery.gives_up()
         }
     }
@@ -161,7 +161,9 @@ impl Tab {
     /// connection.
     pub(super) fn queue_goes(&self) -> bool {
         let f = &self.followups;
-        let waits = !f.queue.paused && !f.queue.rows().is_empty();
+        // A pending pause, removal or reorder may never reach the host.
+        // Its unchanged snapshot cannot grant permission to send the old head.
+        let waits = !f.queue.paused && !f.queue.rows().is_empty() && f.pending.is_none();
         let alone = self
             .ssh
             .as_ref()
@@ -170,15 +172,26 @@ impl Tab {
     }
     /// The answer is followed again after a break. Its queue goes on as before, unless
     /// something in it is in doubt or was changed: then the user looks at it first.
-    pub(super) fn queue_again(&mut self, there: &Value, claims: bool) {
+    pub(super) fn queue_again(&mut self, there: &Value, safe: bool, unchanged: bool) {
         let Some(s) = &mut self.ssh else { return };
         let went = std::mem::take(&mut s.delivery.queue_went);
-        let doubt = s.delivery.queue_pending() || there["paused"] != false || !claims;
+        // The host shows the queue as paused as long as nobody has read the message that it
+        // has reserved, and tells beside it whether the queue goes on behind that one.
+        let runs = match there["claimed"].as_str() {
+            Some(id) if !id.is_empty() => there["resume"] == true,
+            _ => there["paused"] == false,
+        };
+        let doubt = s.delivery.queue_uncertain() || !runs || !safe;
         let f = &mut self.followups;
         let open = f.editing.is_some() || f.pending.is_some();
         let lacks = f.queue.rows().iter().any(|row| f.missing_files(row));
         if went && self.busy && !self.cancelled && !doubt && !open && !lacks {
-            f.queue.paused = false
+            if unchanged {
+                f.queue.paused = false
+            } else if !f.queue.rows().is_empty() {
+                f.show = true;
+                self.error = ahead::CHANGED.into();
+            }
         }
     }
 }

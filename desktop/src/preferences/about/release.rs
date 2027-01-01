@@ -68,8 +68,9 @@ fn digest(hex: &str) -> Option<Digest> {
     if hex.len() != 64 {
         return None;
     }
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+        *byte = (digit(high)? * 16 + digit(low)?) as u8;
     }
     Some(out)
 }

@@ -151,6 +151,24 @@ fn send(a: &mut App, msg: impl Into<Msg>) {
 fn open(a: &mut App) {
     send(a, Msg::Page(Page::Git))
 }
+
+#[cfg(unix)]
+#[test]
+fn a_typed_undo_does_not_target_the_name_without_a_final_space() {
+    let p = Project::new();
+    p.write("a.txt ", "original\n");
+    p.commit("neighbour");
+    p.write("a.txt ", "target\n");
+    p.write("a.txt", "nearby\n");
+    let mut a = p.app();
+    a.tab().draft = Content::with_text("/undo -h 1 a.txt ");
+    send(&mut a, Msg::Send);
+    let key = a.current().approval.as_ref().expect("approval").0;
+    let id = a.current().id;
+    send(&mut a, Msg::Decide(id, key, true));
+    assert_eq!(p.read("a.txt"), "nearby\n");
+    assert_eq!(p.read("a.txt "), "original\n");
+}
 fn repo(a: &App) -> &Repo {
     a.repo().expect("a folder that was looked at")
 }

@@ -5,6 +5,8 @@
 //! records until the first frame (warnings after it), a zero-size probe in
 //! `layer::background` reports the renderer variant, and the result is
 //! written to `desktop.log` and shown in Ayarlar > Hakkında.
+pub(crate) mod repair;
+
 use crate::app::{App, Msg, blocking};
 use iced::{Task, advanced::graphics::color::GAMMA_CORRECTION};
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -32,7 +34,8 @@ pub enum Backend {
 impl Backend {
     pub fn of(renderer: &iced::Renderer) -> Self {
         match renderer {
-            iced::Renderer::Primary(_) => Self::Wgpu,
+            // The card of a blank one is on its way back.
+            iced::Renderer::Primary(_) | iced::Renderer::Blank(_) => Self::Wgpu,
             iced::Renderer::Secondary(_) => Self::TinySkia,
         }
     }
@@ -337,7 +340,9 @@ impl State {
         facts.extend(code.map(|name| ("Kod yazısı", name)));
         facts.push(("Renk karışımı", self.blending().into()));
         let notes = overrides().into_iter().chain(crate::fonts::notes());
-        let notes = notes.chain(self.capture_problem.clone());
+        let notes = notes
+            .chain(repair::note())
+            .chain(self.capture_problem.clone());
         facts.extend(notes.chain(self.problem.clone()).map(|note| ("Not", note)));
         facts
     }

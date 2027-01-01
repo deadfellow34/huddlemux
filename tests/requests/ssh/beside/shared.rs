@@ -255,7 +255,9 @@ fn a_message_after_an_update_works_or_the_window_hears_what_to_do() {
         c.key = c.call("new", r#","provider":"claude""#, new);
         let send = |n: u64| format!(r#","revision":0,"text":"dene"{}"#, number(n));
         let why = c.call("send", &send(1), |v| v["error"].text().to_owned());
-        if works {
+        // Linux may keep launching the original binary via /proc/self/exe
+        // after a rename. In that case it still owes exactly one answer.
+        if works || cfg!(target_os = "linux") && why.is_empty() {
             assert_eq!(why, "");
             assert_eq!(c.sees(1, |s| !s.active).text, "Tamam");
             assert_eq!(messages(&f), 1);

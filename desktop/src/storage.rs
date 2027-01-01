@@ -377,10 +377,18 @@ impl App {
             Act::Sure(archive) => {
                 if let Some(extra::Card::Storage(sure)) = self.extra.card.take() {
                     let change = Change {
-                        archive: archive.then_some(true).or(sure.change.archive),
+                        archive: (archive || sure.archive)
+                            .then_some(true)
+                            .or(sure.change.archive),
                         ..sure.change
                     };
-                    return self.storage_set(&sure.place, change, true);
+                    return self.storage_state(
+                        &sure.place,
+                        &Ask::Confirmed {
+                            change,
+                            plan: sure.plan,
+                        },
+                    );
                 }
             }
             Act::Days(place, text) => {

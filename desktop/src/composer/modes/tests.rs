@@ -18,6 +18,8 @@ use iced::{
 };
 use std::sync::mpsc::Receiver;
 
+mod full;
+
 fn app(conn: Connection) -> (App, Receiver<Input>) {
     let (mut a, _) = App::new();
     let _ = a.update(Msg::Size(WINDOW));
@@ -109,6 +111,10 @@ fn full_access_mid_turn_is_limited_to_this_turn_and_ordinary_permissions() {
     r.ask.lasting = true;
     assert!(!t.grants_tool(&r));
     r.ask.lasting = false;
+    // The deny rules of the user could not be read, or nobody can say what the command does.
+    r.ask.unsure = true;
+    assert!(!t.grants_tool(&r) && !t.lets_pass(&r));
+    r.ask.unsure = false;
     r.limit = Some(std::time::Duration::ZERO);
     assert!(!t.grants_tool(&r));
     r.limit = None;
@@ -338,12 +344,24 @@ fn an_assistant_without_this_plan_mode_keeps_its_own_command() {
 fn only_claude_takes_another_mode_while_it_answers() {
     for (conn, now) in [(Connection::Claude, true), (Connection::Codex, false)] {
         let (mut a, asked) = app(conn);
+        let _ = a.update(Act::Pick(Mode::Ask).into());
         let _ = send(&mut a, &asked, "bir");
         assert!(a.current().busy);
         let _ = a.update(Act::Pick(Mode::Edits).into());
         assert_eq!(a.current().rights.mode, Mode::Edits);
         assert_eq!(a.current().chat.mode == Mode::Edits, now, "{conn:?}");
         assert_eq!(a.mode_hint().contains("sonraki mesajda"), !now, "{conn:?}");
+        told(&mut a, Some(Mode::Ask));
+        let line = a.mode_refused().unwrap();
+        if now {
+            assert_eq!(a.mode_shown().unwrap().0, Mode::Ask);
+            assert!(line.contains("kabul etmedi"));
+            told(&mut a, Some(Mode::Edits));
+            assert_eq!(a.mode_refused(), None);
+        } else {
+            assert_eq!(a.mode_shown().unwrap().0, Mode::Edits);
+            assert!(line.contains("sonraki mesajında"));
+        }
         end(&mut a);
         assert_eq!(send(&mut a, &asked, "iki").mode, Mode::Edits);
     }
@@ -509,6 +527,29 @@ fn an_older_host_decides_how_freely_the_assistant_works() {
     a.tab().arm();
     let chat = &a.current().chat;
     assert_eq!((chat.mode, chat.plan), (Mode::Provider, false));
+}
+
+#[test]
+fn a_refused_mode_change_is_visible_even_while_the_footer_is_loading() {
+    let (mut a, _) = App::new();
+    a.far("Ofis", "/srv/proje".into());
+    let _asked = a.far_says(|_| Err("Oturum değişti.".into()));
+    let t = a.tab();
+    t.ssh.as_mut().unwrap().key = 7;
+    (t.chat.mode, t.rights.mode, t.busy) = (Mode::Ask, Mode::Ask, true);
+    let task = a.update(Act::Pick(Mode::Edits).into());
+    crate::testing::run(&mut a, task, |msg| matches!(msg, Msg::Ssh(_)));
+    assert!(a.current().response.is_none());
+    assert_eq!(a.mode_shown().unwrap().0, Mode::Ask);
+    let hint = a.mode_hint();
+    assert!(
+        hint.contains("Önce sor") && hint.contains("Oturum değişti."),
+        "{hint}"
+    );
+    assert!(a.mode_refused().unwrap().contains("Oturum değişti."));
+    a.tab().mode_told(None);
+    assert_eq!(a.mode_shown().unwrap().1, "Asistanın modu");
+    assert!(a.mode_hint().contains("Oturum değişti."));
 }
 
 #[test]

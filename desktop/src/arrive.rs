@@ -279,7 +279,14 @@ impl App {
     /// The settings are there, so what this run was started for can be done.
     pub(crate) fn arrived(&mut self) -> Task<Msg> {
         let wants = std::mem::take(&mut self.place.wants);
-        Task::batch(wants.into_iter().map(|errand| self.run_errand(errand)))
+        // A second launch can reach a hidden startup window before it is ready.
+        let show = !wants.is_empty() && self.away();
+        let tasks = Task::batch(wants.into_iter().map(|errand| self.run_errand(errand)));
+        if show {
+            Task::batch([tasks, self.come_forward()])
+        } else {
+            tasks
+        }
     }
     /// Another run was started, and this is the window for it.
     pub(crate) fn called(&mut self, errand: Errand) -> Task<Msg> {

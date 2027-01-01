@@ -14,6 +14,8 @@ use std::{
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const MAX_DECISIONS: usize = 60;
+/// Commands that a project may ask to run without a question.
+const ALLOWED: usize = 32;
 const MAX_DECISION_LEN: usize = 400;
 
 /// Per-project defaults parsed from `<project>/huddlemux.toml`.
@@ -55,6 +57,8 @@ impl ProjectProfile {
     }
 
     pub fn parse(text: &str) -> Self {
+        // Some editors of Windows put a mark in front of the text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut p = Self {
             present: true,
             verify_retries: 1,
@@ -95,7 +99,7 @@ impl ProjectProfile {
                     }
                 }
                 "allow" => p.allow = parse_array(val),
-                "deny" => p.deny = parse_array(val),
+                "deny" => p.deny = denied(val),
                 "on_turn_done" => p.on_turn_done = clean(&unquote(val)).chars().take(240).collect(),
                 "on_error" => p.on_error = clean(&unquote(val)).chars().take(240).collect(),
                 "on_checkpoint" => {
@@ -161,11 +165,11 @@ impl ProjectProfile {
     }
 
     pub fn decode(v: &Value<'_>) -> Self {
-        let list = |key: &str| {
+        let list = |key: &str, most: usize| {
             v[key]
                 .items()
                 .iter()
-                .take(32)
+                .take(most)
                 .map(|x| clean(x.text()))
                 .filter(|s| !s.is_empty())
                 .collect()
@@ -179,8 +183,8 @@ impl ProjectProfile {
             held_mode: clean(v["held_mode"].text()),
             verify: clean(v["verify"].text()),
             verify_retries: v["verify_retries"].number::<u64>().unwrap_or(1).min(5) as u8,
-            allow: list("allow"),
-            deny: list("deny"),
+            allow: list("allow", ALLOWED),
+            deny: list("deny", usize::MAX),
             on_turn_done: clean(v["on_turn_done"].text()),
             on_error: clean(v["on_error"].text()),
             on_checkpoint: clean(v["on_checkpoint"].text()),
@@ -239,22 +243,31 @@ fn statements(text: &str) -> Vec<String> {
         }
         let whole = all.last().map_or("", |line| line);
         let list = whole.split_once('=').map(|(_, v)| v.trim());
-        open = list.is_some_and(|v| v.starts_with('[') && !v.ends_with(']'));
+        let ends = |v: &str| v.trim_end_matches(',').ends_with(']');
+        open = list.is_some_and(|v| v.starts_with('[') && !ends(v));
     }
     all
 }
 
+/// The commands that a project asks for. The rest of a longer list is only asked about.
 fn parse_array(raw: &str) -> Vec<String> {
     let s = raw.trim();
     let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Vec::new();
     };
-    pieces(inner, ',')
-        .into_iter()
-        .map(|part| clean(&unquote(&part)))
-        .filter(|item| !item.is_empty())
-        .take(32)
-        .collect()
+    entries(inner).take(ALLOWED).collect()
+}
+/// All that a project blocks. Nothing of it may get lost without a word, so only the size of
+/// the file ends the list, and a single command need not stand in brackets.
+fn denied(raw: &str) -> Vec<String> {
+    let s = raw.trim().trim_end_matches(',').trim_end();
+    let inner = s.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+    entries(inner.unwrap_or(s)).collect()
+}
+fn entries(list: &str) -> impl Iterator<Item = String> {
+    let parts = pieces(list, ',').into_iter();
+    let parts = parts.map(|part| clean(&unquote(&part)));
+    parts.filter(|item| !item.is_empty())
 }
 
 /// One architectural / technical decision recorded for a project.
@@ -469,6 +482,30 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[test]
+    fn a_project_loses_none_of_the_commands_that_it_blocks() {
+        let many: Vec<_> = (0..40).map(|n| format!("komut {n}")).collect();
+        let list = many
+            .iter()
+            .map(|c| quote(c))
+            .collect::<Vec<_>>()
+            .join(",\n  ");
+        let read = ProjectProfile::parse(&format!("allow = [{list}]\ndeny = [{list}]"));
+        assert_eq!((read.allow.len(), &read.deny), (ALLOWED, &many));
+        // The same for a window on another computer, which shows them before they count.
+        let told = read.encode();
+        let there = ProjectProfile::decode(&json::parse(told.as_bytes()).unwrap());
+        assert_eq!(there.deny, many);
+        // One command need not stand in brackets, but nothing is allowed by such a slip.
+        let one = ProjectProfile::parse("deny = \"rm -rf\"\nallow = \"ls\"");
+        assert_eq!((one.deny, one.allow), (vec!["rm -rf".into()], vec![]));
+        // Nor does a mark in front, or a comma behind, take anything away.
+        let slip = "\u{feff}deny = [\"rm -rf\"],\nverify = \"make\"\n[hooks]";
+        let slip = ProjectProfile::parse(slip);
+        assert_eq!((slip.deny, &*slip.verify), (vec!["rm -rf".into()], "make"));
+        assert!(ProjectProfile::parse("deny = []").deny.is_empty());
+        assert!(ProjectProfile::parse("deny =").deny.is_empty());
+    }
     #[test]
     fn parses_project_profile_and_blocks_full_mode() {
         let toml = r#"

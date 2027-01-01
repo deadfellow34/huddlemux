@@ -139,10 +139,24 @@ impl App {
     }
     /// What was stopped here leaves a log that ends in the middle and looks as if it still ran.
     pub(super) fn settle_logs(&mut self, now: i64) {
-        let ours = |t: &&Tab| t.worker.is_some() && t.log.is_none() && !t.at_work();
+        // Commands in the background write nothing into the log of the chat.
+        let rests = |t: &Tab| !(t.busy || t.runs_there() || t.makes() || t.goes_on_after());
+        let ours = |t: &&Tab| t.worker.is_some() && t.log.is_none() && rests(t);
         for t in self.tabs.iter().filter(ours) {
             if let Some(key) = notes::key(&t.chat) {
                 self.live.rests(&key, now)
+            }
+        }
+    }
+    /// The chat is closed, and its assistant with all that still worked for it ends too.
+    pub(crate) fn closes_log(&mut self, i: usize) {
+        let t = &self.tabs[i];
+        let ours = t.worker.is_some() && t.log.is_none() && t.ssh.is_none();
+        if let Some(key) = notes::key(&t.chat).filter(|_| ours) {
+            self.live.rests(&key, time::now());
+            // The logs are only told again when something is written.
+            if let Some(log) = self.live.logs.get_mut(&key) {
+                (log.runs, log.agents) = (false, 0)
             }
         }
     }
@@ -160,7 +174,7 @@ impl App {
         let here = Some(self.current()).filter(|t| t.ssh.is_none() && self.page == Page::Chat);
         let here = here.and_then(|t| notes::key(&t.chat));
         let mut fresh = self.live.hear(named);
-        fresh.retain(|key| Some(key) != here.as_ref());
+        fresh.retain(|key| Some(key) != here.as_ref() && !self.automatic(key));
         for key in &fresh {
             self.notes.mark(key, true)
         }

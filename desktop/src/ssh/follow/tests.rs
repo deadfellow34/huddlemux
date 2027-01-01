@@ -14,6 +14,10 @@ impl Host {
     pub(in crate::ssh) fn asked(&self) -> Vec<Value> {
         std::mem::take(&mut self.0.lock().unwrap().0)
     }
+    /// For a computer that answers by itself.
+    pub(in crate::ssh) fn hears(&self, v: &Value) {
+        self.0.lock().unwrap().0.push(v.clone())
+    }
 }
 /// The messages of a minute ago, by the clock over there.
 fn page(texts: &[(bool, &str)], now: i64) -> Value {

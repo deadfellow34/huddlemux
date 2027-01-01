@@ -156,7 +156,7 @@ impl App {
         for (n, piece) in d.pieces.iter().enumerate() {
             let running = |g: &Agent| g.status == Status::Running;
             let stays = match piece.kind {
-                Kind::Answer => Some(n) == last,
+                Kind::Answer | Kind::Remark => Some(n) == last || d.replies(n),
                 Kind::Word | Kind::Reply | Kind::Proposal => true,
                 // They can go on after the turn has ended.
                 Kind::Agents => a.agents.iter().any(running),

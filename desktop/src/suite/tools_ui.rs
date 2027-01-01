@@ -130,7 +130,7 @@ impl App {
                             .unwrap_or(huddlemux_core::json::Value::Null);
                         Ok(huddlemux_core::checkpoint::decode_list(&p))
                     },
-                    |dir| Ok(Checkpoint::list(&dir)),
+                    |dir| Checkpoint::list(&dir),
                     move |res| Act::CpLoaded(origin.clone(), res).into(),
                 );
             }
@@ -153,7 +153,7 @@ impl App {
                     },
                     move |dir| {
                         Checkpoint::capture(&dir, &l2)?;
-                        Ok(Checkpoint::list(&dir))
+                        Checkpoint::list(&dir)
                     },
                     move |res| Act::CpCaptured(origin.clone(), res).into(),
                 );
@@ -191,7 +191,7 @@ impl App {
                     },
                     move |dir| {
                         Checkpoint::restore(&dir, &id2)?;
-                        Ok(Checkpoint::list(&dir))
+                        Checkpoint::list(&dir)
                     },
                     move |res| Act::CpRestored(origin.clone(), res).into(),
                 );

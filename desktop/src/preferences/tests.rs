@@ -625,7 +625,6 @@ fn subagent_limits_are_independent_and_reset_with_chat_preferences() {
 #[test]
 fn what_has_no_effect_rests_and_keeps_its_place() {
     let mut a = app();
-    // All the rows are in view.
     let size = Size::new(1280., 1100.);
     let _ = a.update(Msg::Size(size));
     let mut w = Window::of(size);
@@ -638,8 +637,25 @@ fn what_has_no_effect_rests_and_keeps_its_place() {
         "Alt ajanları göster",
     ];
     let places = |w: &mut Window, a: &App| rows.map(|row| w.spot(a, row).expect(row));
+    let dialog = w.place(&a, "settings-dialog").unwrap();
+    // Some font metrics wrap the provider list below the viewport. A click
+    // there would dismiss the dialog instead of exercising the disabled chip.
+    let target = w.spot(&a, "Copilot").unwrap();
+    if target.y + target.height > dialog.y + dialog.height - 36. {
+        w.wheel(&mut a, -138.);
+    }
     let before = places(&mut w, &a);
-    assert!(!w.clicked(&a, "Copilot").is_empty() && a.prefs.show_summary(Connection::Codex));
+    let target = w.spot(&a, "Copilot").unwrap();
+    let active = w.clicked(&a, "Copilot");
+    assert!(
+        dialog.contains(target.center()),
+        "{target:?} outside {dialog:?}"
+    );
+    assert!(
+        matches!(active.as_slice(), [Msg::Set(Set::Thoughts(..))]),
+        "{active:?} at {target:?}"
+    );
+    assert!(a.prefs.show_summary(Connection::Codex));
     let _ = a.update(Set::Detail(Detail::High).into());
     // Open chats follow at once.
     assert_eq!(a.current().chat.thinking, Detail::High);
@@ -647,7 +663,8 @@ fn what_has_no_effect_rests_and_keeps_its_place() {
     let hint = "Yalnızca durum, süre ve izin istekleri görünür.";
     assert!(!a.prefs.show_summary(Connection::Codex) && has(&w.texts(&a), hint));
     assert_eq!(places(&mut w, &a), before);
-    assert!(w.clicked(&a, "Copilot").is_empty());
+    let pressed = w.clicked(&a, "Copilot");
+    assert!(pressed.is_empty(), "{pressed:?}");
     // The level comes back as it was, and nothing else has changed.
     assert_eq!(a.prefs.detail, Detail::High);
     w.click(&mut a, "Orta");

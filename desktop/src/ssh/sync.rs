@@ -14,6 +14,7 @@ const SILENT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct SyncStatus {
+    pub(super) requested: bool,
     pub(super) chat: Option<Instant>,
     pub(super) agents: Option<Instant>,
     pub(super) permissions: Option<Instant>,
@@ -121,6 +122,32 @@ impl SyncStatus {
 }
 
 impl App {
+    /// Reopen the request without accepting it, changing the draft, or
+    /// resending the message. A poll already on the wire will do just as well.
+    pub(crate) fn review_requests(&mut self, id: u64) -> Task<Msg> {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return Task::none();
+        };
+        let pending = !self.tabs[i].pending.is_empty();
+        if !pending && (!self.tabs[i].busy || self.tabs[i].ssh.is_none()) {
+            return Task::none();
+        }
+        self.active = i;
+        let open = self.activate();
+        self.tasks = false;
+        self.right = false;
+        let t = self.tab();
+        t.follow_card(false);
+        t.reply.reviewing = t.pending.first().is_some_and(|r| r.ask.permission());
+        if let Some(s) = &mut t.ssh {
+            s.last_poll = None;
+            s.quiet_polls = 0;
+            s.sync.requested = !pending;
+            return Task::batch([open, self.ssh_pulse()]);
+        }
+        open
+    }
+
     pub(super) fn sync_now(&mut self, id: u64, history: bool) -> Task<Msg> {
         let t = self.current();
         let Some(s) = &t.ssh else { return Task::none() };

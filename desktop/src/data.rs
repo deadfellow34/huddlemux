@@ -1,14 +1,15 @@
+use crate::sidebar::series::{Run, find};
 use huddlemux_core::{
     archive::fold,
     catalog::Catalog,
     chat::Chat,
     connection::Connection,
-    index::{Filter, Index, Lively, Pulse},
+    index::{Filter, Index, Lively, Pulse, Session},
     model::clean,
     system, time,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -38,8 +39,34 @@ pub struct Library {
     pub day: i64,
     /// The same for each chat up to now, by its key.
     pub spent: HashMap<String, f64>,
+    /// The chats of programs that begin over and over with the same words.
+    pub series: HashSet<String>,
 }
 pub type Store = Arc<Mutex<Option<Index>>>;
+/// Those that programs began over and over. Whatever Huddlemux has worked on is the user's.
+fn series(sessions: &[Session<'_>]) -> HashSet<String> {
+    let key = |s: &Session<'_>| format!("{}:{}", s.log.connection, s.log.id);
+    let runs: Vec<_> = sessions.iter().filter(|s| s.log.program).collect();
+    let keys: Vec<_> = runs.iter().map(|s| key(s)).collect();
+    let runs = runs.iter().zip(&keys).map(|(s, key)| Run {
+        key,
+        dir: &s.log.cwd,
+        name: &s.log.title,
+        words: match s.log.first.as_str() {
+            "" => &s.log.title,
+            first => first,
+        },
+    });
+    let mut series = find(runs);
+    let ours = |s: &Session<'_>| system::worked_on(s.log.connection, &s.log.id);
+    for s in sessions.iter().filter(|s| s.log.program) {
+        let key = key(s);
+        if series.contains(&key) && ours(s) {
+            series.remove(&key);
+        }
+    }
+    series
+}
 pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
     let mut guard = store.lock().map_err(|_| "Arşiv kilitli.")?;
     if guard.is_none() {
@@ -65,6 +92,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         (key, s.usage.usd)
     });
     let spent = spent.collect();
+    let series = series(&report.sessions);
     let (silent, rows): (Vec<_>, Vec<_>) = report.sessions.iter().partition(|s| s.silent());
     let [silent, rows] = [silent, rows].map(|sessions| {
         let row = |s: &huddlemux_core::index::Session<'_>| {
@@ -108,6 +136,7 @@ pub fn scan(store: Store, full: bool) -> Result<Arc<Library>, String> {
         today,
         day,
         spent,
+        series,
     }))
 }
 /// What has come to the logs since the last look. None while a scan is under way.

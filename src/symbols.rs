@@ -472,14 +472,10 @@ pub fn expand_template(template: &str, dir: &Path, active_file: Option<&str>) ->
 }
 
 fn git_quick(dir: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new("git");
-    system::background(&mut cmd)
-        .current_dir(dir)
+    crate::git::command(dir)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    cmd.output()
+        .stderr(Stdio::null())
+        .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -489,6 +485,30 @@ fn git_quick(dir: &Path, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_git_environment_cannot_supply_another_projects_prompt() {
+        const TARGET: &str = "HMUX_PROMPT_TARGET_TEST";
+        if let Some(root) = std::env::var_os(TARGET) {
+            let text = expand_template("{{branch}} {{diff}}", Path::new(&root), None);
+            assert!(text.starts_with("main a.txt"), "{text}");
+            assert!(!text.contains("alt/b.txt"), "{text}");
+            return;
+        }
+        let chosen = crate::git::fixture::Repo::new();
+        chosen.write("a.txt", "edit\n");
+        let other = crate::git::fixture::Repo::new();
+        other.git(&["branch", "-m", "unrelated"]);
+        other.write("alt/b.txt", "another edit\n");
+        let outcome = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(TARGET, &chosen.dir)
+            .env("GIT_DIR", other.path(".git"))
+            .env("GIT_WORK_TREE", &other.dir)
+            .output()
+            .unwrap();
+        assert!(outcome.status.success(), "{outcome:?}");
+    }
 
     #[test]
     fn a_page_that_was_cut_says_so_to_whoever_reads_it() {

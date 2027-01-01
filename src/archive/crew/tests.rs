@@ -41,6 +41,11 @@ impl Disk {
     fn goes_on(&self, id: &str, text: &str) {
         self.add(&format!("a/subagents/agent-{id}.jsonl"), text)
     }
+    fn workflow_agent(&self, run: &str, id: &str, log: &str) {
+        let path = format!("a/subagents/workflows/{run}/agent-{id}");
+        self.add(&format!("{path}.meta.json"), &about(id));
+        self.add(&format!("{path}.jsonl"), log)
+    }
     fn follow(&self) -> Follow {
         Follow::open(&self.0.join("a.jsonl"), &chat(Connection::Claude)).unwrap()
     }
@@ -145,6 +150,27 @@ fn the_agents_of_a_terminal_are_seen_while_they_work_and_after_its_turn() {
     // A message wakes one again.
     disk.goes_on("a2", &asks(0, "Bir de şu"));
     assert_eq!(seen(&mut follow).unwrap()[0], row("Belgeleri oku", Running));
+}
+
+/// Most of what a sub-agent says while it works stands in the block of a thought.
+#[test]
+fn an_agent_is_heard_also_in_the_block_of_a_thought() {
+    let mut member = Member::new(PathBuf::new(), 0, 1);
+    for (more, text) in [
+        ("", "GİZLİ düşünce"),
+        (
+            r#","staysIfReplyIsCut":true"#,
+            r"\nÜç uç daha var.\nSonra bakarım.",
+        ),
+        // Claude Code does not mark it in this log.
+        (r#","apiBlockIndex":0,"thinkingDurationMs":1"#, "Deniyorum."),
+    ] {
+        let row = format!(
+            r#"{{"type":"assistant"{more},"message":{{"id":"a","model":"claude-opus-5-6","content":[{{"type":"thinking","thinking":"{text}"}}]}}}}"#
+        );
+        member.row(Path::new("/proje"), &json::parse(row.as_bytes()).unwrap())
+    }
+    assert_eq!(member.agent.history, ["Üç uç daha var.", "Deniyorum."]);
 }
 
 #[test]
@@ -264,6 +290,70 @@ fn agents_of_a_workflow_end_with_their_result() {
     assert_eq!(seen(&mut follow).unwrap(), left);
     add("b3", "oku:üç");
     assert_eq!(seen(&mut follow).unwrap().len(), 3);
+}
+
+#[test]
+fn a_workflow_result_waits_for_its_own_log() {
+    let disk = Disk::new();
+    disk.chat(&asks(60, "Denetle"));
+    disk.workflow_agent("wf_1", "first", &asks(50, "İş"));
+    let journal = "a/subagents/workflows/wf_1/journal.jsonl";
+    let other = "{\"type\":\"result\",\"agentId\":\"other\"}\n";
+    disk.add(journal, "{\"type\":\"result\",\"agentId\":\"late\"}\n");
+    disk.add(journal, other);
+    let mut follow = disk.follow();
+    assert_eq!(seen(&mut follow).unwrap(), [row("first", Running)]);
+
+    disk.workflow_agent("wf_1", "late", &asks(40, "İş"));
+    disk.workflow_agent("wf_2", "other", &asks(30, "İş"));
+    let rows = [
+        row("first", Running),
+        row("other", Running),
+        row("late", Complete),
+    ];
+    assert_eq!(seen(&mut follow).unwrap(), rows);
+    // Even after discovery a different workflow cannot end this agent.
+    disk.add(journal, other);
+    assert_eq!(seen(&mut follow), None);
+}
+
+#[test]
+fn tied_logs_without_starts_get_stable_numbers_by_folder_and_id() {
+    let disk = Disk::new();
+    disk.chat(&asks(60, "Denetle"));
+    let log = asks(50, "İş");
+    disk.workflow_agent("wf_2", "b", &log);
+    disk.workflow_agent("wf_1", "z", &log);
+    disk.workflow_agent("wf_1", "a", &log);
+    let mut follow = disk.follow();
+    let rows = [row("a", Running), row("z", Running), row("b", Running)];
+    assert_eq!(seen(&mut follow).unwrap(), rows);
+    // A later discovery sorts before them by name but takes the next number.
+    disk.workflow_agent("wf_1", "0", &log);
+    let _ = seen(&mut follow).unwrap();
+    let names = [1, 2, 3, 4].map(|n| follow.member(n).unwrap().title.as_str());
+    assert_eq!(names, ["a", "z", "b", "0"]);
+}
+
+#[test]
+fn workflow_starts_break_ties_without_renumbering() {
+    let disk = Disk::new();
+    disk.chat(&asks(60, "Denetle"));
+    let log = asks(50, "İş");
+    let journal = "a/subagents/workflows/wf_1/journal.jsonl";
+    disk.add(journal, "{\"type\":\"started\",\"agentId\":\"z\"}\n");
+    disk.add(journal, "{\"type\":\"started\",\"agentId\":\"a\"}\n");
+    disk.workflow_agent("wf_1", "a", &log);
+    let mut follow = disk.follow();
+    assert_eq!(seen(&mut follow).unwrap(), [row("a", Running)]);
+    assert_eq!(follow.member(1).unwrap().title, "a");
+
+    disk.workflow_agent("wf_1", "z", &log);
+    let rows = [row("z", Running), row("a", Running)];
+    assert_eq!(seen(&mut follow).unwrap(), rows);
+    assert_eq!(follow.member(1).unwrap().title, "a");
+    assert_eq!(follow.member(2).unwrap().title, "z");
+    assert_eq!(seen(&mut disk.follow()).unwrap(), rows);
 }
 
 #[test]

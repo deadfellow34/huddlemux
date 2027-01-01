@@ -288,6 +288,66 @@ fn a_project_there_without_a_repository_says_so() {
 }
 
 #[test]
+fn a_cached_selection_supersedes_both_pending_and_queued_diffs() {
+    let p = Project::new();
+    p.write("a.txt", "first\n");
+    p.write("b.js", "second\n");
+    p.write("c.js", "third\n");
+    let mut a = far(&p);
+    for all in [false, true] {
+        let first = a.update(Msg::Work("/diff -- a.txt".into()));
+        assert!(working(&a));
+        let _ = a.update(Msg::Work("/diff --all c.js".into()));
+        let selected = if all {
+            Call::All
+        } else {
+            Call::Open("b.js".into())
+        };
+        let _ = a.update(selected.into());
+        let expected = if all {
+            Side::All
+        } else {
+            Side::File("b.js".into())
+        };
+        assert_eq!(page(&a).side, expected);
+        run(&mut a, first, |m| {
+            matches!(m, Msg::Worked(..) | Msg::Ssh(_))
+        });
+        assert_eq!(page(&a).side, expected);
+        assert!(sees(&a, "second") && !working(&a));
+    }
+}
+
+#[test]
+fn a_manual_diff_replaces_the_lines_in_both_views() {
+    let p = Project::new();
+    p.write("a.txt", "Alpha\n");
+    p.write("b.js", "Other\n");
+    let mut a = far(&p);
+    assert!(sees(&a, "Alpha"));
+    for all_first in [true, false] {
+        let (old, new) = if all_first {
+            ("Alpha", "Bravo")
+        } else {
+            ("Bravo", "Delta")
+        };
+        p.write("a.txt", &format!("{new}\n"));
+        send(&mut a, Msg::Work("/diff --all a.txt".into()));
+        assert!(sees(&a, new));
+        for all in [all_first, !all_first] {
+            let pick = if all {
+                Call::All
+            } else {
+                Call::Open("a.txt".into())
+            };
+            send(&mut a, pick);
+            assert!(sees(&a, new) && !sees(&a, old));
+            assert_eq!(sees(&a, "Other"), all);
+        }
+    }
+}
+
+#[test]
 fn the_file_that_was_pressed_last_is_shown() {
     let p = Project::new();
     for (name, text) in [

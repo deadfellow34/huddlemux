@@ -399,6 +399,57 @@ fn change(path: &Path, change: impl FnOnce(&mut Vec<u8>)) {
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
     file.set_modified(at).unwrap()
 }
+
+#[test]
+fn a_replacement_pack_with_the_same_stamp_invalidates_the_old_copy() {
+    let home = Home::new("replaced-copy");
+    let id = home.chat("-is", 1, 40);
+    let vault = pack(&home, "-is", &id).unwrap();
+    let stamp = vault.card(&id).unwrap().stamp;
+    let log = home.log("-is", &id);
+    let original = fs::read_to_string(vault.open(&id).unwrap()).unwrap();
+    let at = original.find("Kargo").unwrap();
+    change(&log, |data| data[at] = b'B');
+    pack(&home, "-is", &id).unwrap();
+    assert_eq!(vault.card(&id).unwrap().stamp, stamp);
+    remove(&home, "-is", &id);
+    assert_eq!(
+        fs::read_to_string(vault.open(&id).unwrap()).unwrap(),
+        original.replacen("Kargo", "Bargo", 1)
+    );
+}
+
+#[test]
+fn a_failed_extraction_cannot_return_an_outdated_copy() {
+    let home = Home::new("stale-copy");
+    let id = home.chat("-is", 1, 40);
+    let vault = pack(&home, "-is", &id).unwrap();
+    let copy = vault.open(&id).unwrap();
+    let original = fs::read_to_string(&copy).unwrap();
+    put(&home.log("-is", &id), &original.repeat(2), 30);
+    pack(&home, "-is", &id).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), original);
+    change(&vault.pack_file(&id), |data| data[0] ^= 1);
+    assert!(vault.open(&id).is_err());
+}
+
+#[test]
+fn a_failed_cache_invalidation_stops_replacement() {
+    let home = Home::new("blocked-marker");
+    let id = home.chat("-is", 1, 40);
+    let vault = pack(&home, "-is", &id).unwrap();
+    let copy = vault.open(&id).unwrap();
+    let mark = copy.with_file_name("used");
+    fs::remove_file(&mark).unwrap();
+    fs::create_dir(&mark).unwrap();
+    let original = fs::read_to_string(&copy).unwrap();
+    let log = home.log("-is", &id);
+    put(&log, &original.repeat(2), 30);
+    assert!(pack(&home, "-is", &id).is_err());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), original);
+    assert_eq!(fs::read_to_string(&log).unwrap(), original.repeat(2));
+}
+
 fn aside(home: &Home) -> usize {
     let packs = fs::read_dir(home.places.own.join("old-chats/packs")).unwrap();
     let names = packs.map(|f| f.unwrap().file_name().to_string_lossy().into_owned());
@@ -582,4 +633,134 @@ fn another_folder_of_claude_has_its_own_choices_and_archive() {
     // The name stands on disks, so it must be the same in every version.
     let fixed = mark_of(Path::new("/yok/claude"), Path::new("/yok"));
     assert_eq!(fixed, "-8fa7e0defea97a4a");
+}
+
+#[test]
+fn unreadable_cards_cannot_silently_replace_a_different_chats_only_pack() {
+    for missing in [false, true] {
+        let home = Home::new(if missing { "card-gone" } else { "card-broken" });
+        let chat = home.chat("-original", 45, 40);
+        let vault = pack(&home, "-original", &chat).unwrap();
+        let bytes = fs::read(vault.pack_file(&chat)).unwrap();
+        let info = vault
+            .pack_file(&chat)
+            .with_file_name(format!("{chat}.json"));
+        remove(&home, "-original", &chat);
+        if missing {
+            fs::remove_file(info).unwrap();
+        } else {
+            fs::write(info, b"{").unwrap();
+        }
+        assert_eq!(home.chat("-other", 45, 40), chat);
+        assert!(pack(&home, "-other", &chat).is_err());
+        assert_eq!(fs::read(vault.pack_file(&chat)).unwrap(), bytes);
+        assert!(home.log("-other", &chat).is_file());
+    }
+}
+
+#[test]
+fn quota_rechecks_the_pack_under_lock_after_packing() {
+    let home = Home::new("quota-recheck");
+    let id = home.chat("-is", 1, 60);
+    let spot = Spot::new(&home.places.projects(), "-is", &id).unwrap();
+    let vault = home.places.vault();
+    let (_, files) = vault.pack(&spot, "-is", &id, true).unwrap();
+    // Corruption between the first comparison and quota cleanup keeps the size and age.
+    change(&vault.pack_file(&id), |data| data[0] ^= 1);
+    let _lock = vault.lock().unwrap();
+    let card = vault.card(&id).unwrap();
+    assert!(!vault.covers(&card, "-is", &spot, &files));
+}
+
+#[test]
+fn retention_rechecks_the_pack_even_with_unchanged_size_and_age() {
+    let home = Home::new("retention-recheck");
+    let id = home.chat("-is", 1, 60);
+    settings::write(&home.places.claude, &home.places.managed, Some(90)).unwrap();
+    home.policy(|p| (p.archive, p.wish) = (true, Some(30)));
+    let vault = home.places.vault();
+    let done = sweep(&home.places, &Default::default(), &mut |_, _| {
+        change(&vault.pack_file(&id), |data| data[0] ^= 1);
+    });
+    assert!(done.is_err());
+    assert_eq!(home.places.period().days, 90);
+    assert_eq!(Policy::read(&home.places).wish, Some(30));
+    home.sweep(&[]).unwrap();
+    assert_eq!(home.places.period().days, 30);
+    assert!(vault.open(&id).is_ok());
+}
+
+#[test]
+fn a_failed_first_card_write_allows_retry_after_the_chat_grows() {
+    let home = Home::new("first-card-write");
+    let id = home.chat("-is", 1, 60);
+    let vault = home.places.vault();
+    let card = vault.pack_file(&id).with_file_name(format!("{id}.json"));
+    fs::create_dir_all(&card).unwrap();
+    assert!(pack(&home, "-is", &id).is_err());
+    fs::remove_dir(card).unwrap();
+    let log = home.log("-is", &id);
+    let longer = fs::read_to_string(&log).unwrap() + "{}\n";
+    put(&log, &longer, 40);
+    pack(&home, "-is", &id).unwrap();
+    assert_eq!(
+        fs::read_to_string(vault.open(&id).unwrap()).unwrap(),
+        longer
+    );
+}
+
+#[test]
+fn an_identical_orphan_can_recover_a_missing_but_not_a_corrupt_card() {
+    let home = Home::new("orphan-retry");
+    let id = home.chat("-is", 1, 60);
+    let vault = pack(&home, "-is", &id).unwrap();
+    let pack_file = vault.pack_file(&id);
+    let bytes = fs::read(&pack_file).unwrap();
+    let card = pack_file.with_file_name(format!("{id}.json"));
+    fs::write(&card, b"{").unwrap();
+    assert!(pack(&home, "-is", &id).is_err());
+    assert_eq!(fs::read(&card).unwrap(), b"{");
+    fs::remove_file(card).unwrap();
+    pack(&home, "-is", &id).unwrap();
+    assert_eq!(fs::read(pack_file).unwrap(), bytes);
+    let original = all(&home.project("-is"));
+    remove(&home, "-is", &id);
+    vault.back(&home.places.projects(), &id).unwrap();
+    assert_eq!(all(&home.project("-is")), original);
+}
+
+#[test]
+fn the_only_live_copy_is_kept_if_the_pack_cannot_be_read_using_its_card() {
+    let home = Home::new("card-too-small");
+    let id = home.chat("-is", 46, 80);
+    let vault = pack(&home, "-is", &id).unwrap();
+    let mut card = vault.card(&id).unwrap();
+    card.bytes = 0;
+    let file = vault.pack_file(&id).with_file_name(format!("{id}.json"));
+    fs::write(file, card.encode()).unwrap();
+    home.policy(|p| (p.archive, p.limit) = (true, 1));
+    let _ = home.sweep(&[]);
+    assert!(home.log("-is", &id).is_file() || vault.open(&id).is_ok());
+}
+
+#[test]
+fn identical_files_in_a_different_project_cannot_share_an_archive_identity() {
+    let h = Home::new("archive-moved-project");
+    let id = h.chat("-original", 7001, 60);
+    let vault = pack(&h, "-original", &id).unwrap();
+    fs::rename(h.project("-original"), h.places.projects().join("-another")).unwrap();
+    assert!(pack(&h, "-another", &id).is_err());
+    assert_eq!(vault.card(&id).unwrap().project, "-original");
+    assert!(h.log("-another", &id).is_file());
+}
+
+#[test]
+fn a_recently_read_chat_is_protected_independently_for_each_account() {
+    let h = Home::new("separate-read-notes");
+    let b = h.dir.join("second-account");
+    let id = h.chat("-a", 7002, 60);
+    super::super::note(&h.places.own, &id);
+    super::super::note(&b, &id);
+    assert!(h.places.own.join(SEEN).join(&id).is_file());
+    assert!(b.join(SEEN).join(&id).is_file());
 }

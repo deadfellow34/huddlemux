@@ -98,6 +98,7 @@ pub(crate) fn asks(desk: Arc<Desk>, number: u32) {
 }
 
 /// For the tests of a connection: a chat with one sub-agent.
+#[cfg(unix)]
 pub(crate) fn one(run: fn(Arc<desk::Desk>, u32)) -> Hands {
     let (hands, ear) = Hands::open_with(&lead(&std::env::temp_dir()), |_| (), run).unwrap();
     assert!(ear.takes(line("start_agent", r#"{"title":"Bir","task":"a"}"#).as_bytes()));
@@ -259,6 +260,169 @@ fn what_makes_no_sense_is_told_to_the_assistant() {
     let mut crew = Roster::default();
     assert!(!scene.hands.report(&mut crew) && crew.rows.is_empty());
 }
+#[test]
+fn a_size_for_claude_is_converted_to_the_window_that_codex_needs() {
+    let mut chat = lead(&std::env::temp_dir());
+    chat.requested_window = Some(128_000);
+    let scene = Scene::new(&chat, patient);
+    scene.start("A", "a");
+    let child = scene.hands.0.with(1, |m| m.chat.clone()).unwrap();
+    assert_eq!(child.requested_window, Some(134_737));
+    let mut cmd = std::process::Command::new("codex");
+    crate::context_size::tell(&mut cmd, &child);
+    assert!(cmd.get_args().any(|a| a == "model_context_window=134737"));
+}
+
+fn mixed_scene() -> Scene {
+    let mut chat = lead(&std::env::temp_dir());
+    chat.hands.by = By::Both;
+    chat.subagent_limit = NonZeroU8::new(1);
+    Scene::new(&chat, patient)
+}
+
+fn hook(scene: &Scene, id: &str) -> String {
+    let line = format!(
+        r#"{{"type":"control_request","request_id":"req-{id}","request":{{"subtype":"hook_callback","callback_id":"huddlemux-room","tool_use_id":"{id}","input":{{"hook_event_name":"PreToolUse","tool_name":"Agent"}}}}}}"#
+    );
+    assert!(scene.ear.takes(line.as_bytes()));
+    let reply = scene.hear();
+    let response = crate::json::parse(reply.as_bytes()).unwrap();
+    let body = &response["response"]["response"];
+    body["hookSpecificOutput"]["permissionDecision"]
+        .text()
+        .to_owned()
+}
+
+#[test]
+fn proposed_agents_take_a_place_only_when_admitted_and_a_long_result_frees_it() {
+    let scene = mixed_scene();
+    let announce = br#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Agent"},{"type":"tool_use","id":"b","name":"Task"}]}}"#;
+    assert!(!scene.ear.takes(announce));
+    assert_eq!(hook(&scene, "a"), "");
+    assert_eq!(hook(&scene, "b"), "deny");
+    let end = format!(
+        r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"a","content":"{}"}}]}},"tool_use_result":{{"status":"completed"}}}}"#,
+        "x".repeat(LINE + 1)
+    );
+    assert!(!scene.ear.takes(end.as_bytes()));
+    assert_eq!(hook(&scene, "b"), "");
+    let failure = br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true}]}}"#;
+    assert!(!scene.ear.takes(failure));
+    assert_eq!(hook(&scene, "c"), "");
+}
+
+#[test]
+fn cancel_unstarted_grants_only_and_count_native_starts_without_a_hook() {
+    let scene = mixed_scene();
+    assert_eq!(hook(&scene, "a"), "");
+    let cancel = |id| format!(r#"{{"type":"control_cancel_request","request_id":"req-{id}"}}"#);
+    assert!(!scene.ear.takes(cancel("other").as_bytes()));
+    assert_eq!(hook(&scene, "b"), "deny");
+    assert!(!scene.ear.takes(cancel("a").as_bytes()));
+    assert_eq!(hook(&scene, "c"), "");
+    let begin = br#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","tool_use_id":"c"}"#;
+    assert!(!scene.ear.takes(begin));
+    assert!(!scene.ear.takes(cancel("c").as_bytes()));
+    assert_eq!(hook(&scene, "d"), "deny");
+    let scene = mixed_scene();
+    assert!(!scene.ear.takes(begin));
+    assert_eq!(hook(&scene, "e"), "deny");
+}
+
+#[test]
+fn a_late_end_of_the_first_run_does_not_release_the_second() {
+    let scene = mixed_scene();
+    for line in [
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","run_id":"a","tool_use_id":"old"}"#,
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","run_id":"b"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"t","tool_use_id":"old","status":"failed"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"t","run_id":"a","status":"failed"}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"old","is_error":true}]}}"#,
+    ] {
+        assert!(!scene.ear.takes(line.as_bytes()));
+    }
+    assert_eq!(hook(&scene, "next"), "deny");
+    let end = br#"{"type":"system","subtype":"task_updated","task_id":"t","run_id":"b","patch":{"status":"completed"}}"#;
+    assert!(!scene.ear.takes(end));
+    assert_eq!(hook(&scene, "next"), "");
+}
+
+#[test]
+fn a_delayed_completion_with_only_the_old_call_does_not_end_the_new_run() {
+    let scene = mixed_scene();
+    for line in [
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","run_id":"a","tool_use_id":"old"}"#,
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","run_id":"b","tool_use_id":"new"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"t","tool_use_id":"old","status":"failed"}"#,
+    ] {
+        assert!(!scene.ear.takes(line.as_bytes()));
+    }
+    assert_eq!(hook(&scene, "next"), "deny");
+    let end = br#"{"type":"system","subtype":"task_notification","task_id":"t","tool_use_id":"new","status":"completed"}"#;
+    assert!(!scene.ear.takes(end));
+    assert_eq!(hook(&scene, "next"), "");
+}
+
+#[test]
+fn a_late_start_of_a_finished_run_does_not_hold_a_place() {
+    for granted in [true, false] {
+        let scene = mixed_scene();
+        if granted {
+            assert_eq!(hook(&scene, "first"), "");
+        }
+        for line in [
+            r#"{"type":"system","subtype":"task_notification","task_id":"t","run_id":"a","status":"completed"}"#,
+            r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","run_id":"a","tool_use_id":"first"}"#,
+        ] {
+            assert!(!scene.ear.takes(line.as_bytes()));
+        }
+        assert_eq!(hook(&scene, "next"), "");
+    }
+}
+
+#[test]
+fn an_early_completion_without_a_run_id_is_not_undone_by_a_late_start() {
+    for end in [
+        r#"{"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"first"}]},"tool_use_result":{"status":"completed"}}"#,
+    ] {
+        let scene = mixed_scene();
+        assert_eq!(hook(&scene, "first"), "");
+        assert!(!scene.ear.takes(end.as_bytes()));
+        let begin = br#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t","tool_use_id":"first"}"#;
+        assert!(!scene.ear.takes(begin));
+        assert_eq!(hook(&scene, "next"), "");
+    }
+}
+
+#[test]
+fn a_mixed_chat_shares_one_place_in_both_directions() {
+    let scene = mixed_scene();
+    let check = |id| hook(&scene, id);
+    assert_eq!(check("native"), "");
+    for line in [
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"native","name":"Agent"}]}}"#,
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t1","tool_use_id":"native"}"#,
+    ] {
+        assert!(!scene.ear.takes(line.as_bytes()));
+    }
+    scene.start("A", "a");
+    let mut crew = Roster::default();
+    let state = |roster: &Roster| roster.rows.first().map(|a| a.status);
+    // A second request passes through the same thread after the launch decision.
+    scene.call("wait_agents", r#"{"agents":[99]}"#);
+    scene.hands.report(&mut crew);
+    assert_eq!(state(&crew), Some(Status::Waiting));
+    let end =
+        br#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"completed"}"#;
+    assert!(!scene.ear.takes(end));
+    scene.until(&mut crew, |c| state(c) == Some(Status::Running));
+    assert_eq!(check("other"), "deny");
+    scene.call("stop_agent", r#"{"agent":1}"#);
+    scene.until(&mut crew, |c| state(c) == Some(Status::Stopped));
+    assert_eq!(check("again"), "");
+}
+
 #[test]
 fn no_more_work_at_once_than_the_user_wants_and_one_wakes_the_assistant() {
     let mut chat = lead(&std::env::temp_dir());
@@ -459,6 +623,17 @@ fn a_folder_has_to_belong_to_the_project() {
     let real = crate::editors::plain(real.to_str().unwrap());
     assert_eq!(folder(&tree), Ok(PathBuf::from(&real)));
     assert!(folder(&top).is_err());
+    // The window has to know it: nobody else may write there meanwhile.
+    let (scene, mut crew) = (Scene::new(&lead(&project), echo), Roster::default());
+    for at in [&project, &tree] {
+        let at = quote(&at.to_string_lossy());
+        let (said, bad) = scene.call("start_agent", &format!(r#"{{"task":"Yaz","folder":{at}}}"#));
+        assert!(!bad, "{said}")
+    }
+    scene.until(&mut crew, |crew| crew.rows.len() == 2);
+    let places: Vec<_> = crew.rows.iter().map(|row| row.place.clone()).collect();
+    assert_eq!(places, [None, Some(PathBuf::from(&real))]);
+    drop(scene);
     // From there the first one is not open to it, and neither is the whole repository from
     // one of its folders.
     let from = |at: &Path, asked: &Path| place::folder(at, &asked.to_string_lossy());
@@ -490,7 +665,7 @@ fn a_folder_has_to_belong_to_the_project() {
         std::os::unix::fs::symlink(&home, project.join("src")).unwrap();
         assert!(desk.stands(&chat).is_err());
     }
-    fs::remove_dir_all(&top).unwrap();
+    crate::git::fixture::remove_project(&top).unwrap();
 }
 #[test]
 fn a_project_cannot_take_the_repository_of_another_one() {
@@ -529,7 +704,7 @@ fn a_project_cannot_take_the_repository_of_another_one() {
     git(&load, &["init", "-q"]);
     fs::write(load.join(".git/commondir"), hidden.to_str().unwrap()).unwrap();
     assert!(!open(&load));
-    fs::remove_dir_all(&top).unwrap();
+    crate::git::fixture::remove_project(&top).unwrap();
 }
 #[test]
 fn a_step_shows_the_task_and_not_the_words_of_the_tool() {
@@ -569,4 +744,39 @@ fn a_typed_choice_is_read_and_named() {
     ] {
         assert_eq!(Choice::read(odd), Err(UNREAD), "{odd}");
     }
+}
+
+#[test]
+fn audit_reused_task_distinct_call_still_counts() {
+    let s = mixed_scene();
+    assert_eq!(hook(&s, "first"), "");
+    for msg in [
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"same","tool_use_id":"first"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"same","tool_use_id":"first","status":"completed"}"#,
+    ] {
+        assert!(!s.ear.takes(msg.as_bytes()));
+    }
+    assert_eq!(hook(&s, "second"), "");
+    assert!(!s.ear.takes(br#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"same","tool_use_id":"second"}"#));
+    assert_eq!(hook(&s, "third"), "deny");
+}
+
+#[test]
+fn audit_nonexecution_releases_a_reserved_slot() {
+    let s = mixed_scene();
+    assert_eq!(hook(&s, "a"), "");
+    assert!(!s.ear.takes(br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]},"tool_result_meta":[{"id":"a","non_execution_kind":"cancelled"}]}"#));
+    assert_eq!(hook(&s, "b"), "");
+}
+#[test]
+fn audit_no_call_id_reservation_finishes() {
+    let s = mixed_scene();
+    assert_eq!(hook(&s, "first"), "");
+    for line in [
+        r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"t"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}"#,
+    ] {
+        assert!(!s.ear.takes(line.as_bytes()));
+    }
+    assert_eq!(hook(&s, "second"), "");
 }

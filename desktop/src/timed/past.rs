@@ -110,7 +110,7 @@ impl App {
         }
     }
     pub(super) fn past_rows(&self) -> impl Iterator<Item = &Value> {
-        self.timed.past.all.iter().chain(&self.timed.there.runs)
+        self.timed.past.all.iter().chain(self.there_runs())
     }
     fn past_state(&self, v: &Value, c: Ink) -> (&'static str, Color) {
         match word(v, "state") {

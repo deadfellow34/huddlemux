@@ -48,6 +48,18 @@ fn line(a: &App) -> String {
 }
 
 #[test]
+fn a_ready_answer_is_told_also_while_commands_go_on() {
+    let mut a = app();
+    away(&mut a);
+    look(&mut a);
+    a.tabs[1].worker = Some(crate::worker::Handle::idle().0);
+    let build = huddlemux_core::chores::Chore::new("b1", "cargo build");
+    a.tabs[1].left_running(vec![build]);
+    done(&mut a, true);
+    assert!(a.tabs[1].runs_jobs() && a.tabs[1].at_work());
+    assert_eq!(notes(&a), [(2, Kind::Ready, "Yanıt hazır.")]);
+}
+#[test]
 fn a_ready_answer_is_told_once_to_a_user_who_is_away() {
     let mut a = app();
     away(&mut a);
@@ -134,6 +146,65 @@ fn what_the_user_looks_at_is_not_told() {
     assert_eq!(notes(&a), [(2, Kind::Failed, "Yanıt tamamlanamadı.")]);
     let _ = a.update(Msg::Window(true));
     assert!(notes(&a).is_empty() && !a.current().unread);
+}
+
+#[test]
+fn a_long_wait_reminds_once_even_on_the_active_tab() {
+    let mut a = app();
+    let _ = a.update(Msg::Focus(2));
+    ask(&mut a, 7);
+    a.tabs[1].pending[0].at = Instant::now() - std::time::Duration::from_secs(65);
+    a.toast = None;
+    look(&mut a);
+    assert!(line(&a).contains("İsteği göster"));
+    a.toast = None;
+    look(&mut a);
+    assert!(line(&a).is_empty());
+}
+
+#[test]
+fn simultaneous_reminders_wait_for_the_window_and_for_each_other() {
+    let mut a = app();
+    ask(&mut a, 7);
+    let t = a.tab();
+    t.pending
+        .push(Request::of(t.id, t.turn, 8, Ask::new("Komut", "ls"), None));
+    for t in &mut a.tabs {
+        t.pending[0].at = Instant::now() - std::time::Duration::from_secs(65);
+    }
+    a.toast = None;
+    let _ = a.update(crate::mini::Act::Seen(false, None).into());
+    assert!(a.is_mini());
+    look(&mut a);
+    assert!(a.alerts.reminded.is_empty());
+    let _ = a.update(crate::mini::Act::Turn.into());
+    look(&mut a);
+    let first = line(&a);
+    assert!(first.contains("İsteği göster"));
+    look(&mut a);
+    assert_eq!(first, line(&a));
+    assert_eq!(a.alerts.reminded.len(), 1);
+    a.toast = None;
+    look(&mut a);
+    assert_ne!(first, line(&a));
+    assert_eq!(a.alerts.reminded.len(), 2);
+}
+
+#[test]
+fn a_background_reminder_respects_muted_notifications_and_withdrawal() {
+    for level in [Level::Off, Level::Needed] {
+        let mut a = app();
+        a.prefs.alerts = level;
+        away(&mut a);
+        ask(&mut a, 9);
+        a.alerts.notes.clear();
+        a.tabs[1].pending[0].at = Instant::now() - std::time::Duration::from_secs(70);
+        look(&mut a);
+        assert_eq!(a.alerts.notes.len(), usize::from(level != Level::Off));
+        a.tabs[1].pending.clear();
+        look(&mut a);
+        assert!(a.alerts.notes.is_empty() && a.alerts.reminded.is_empty());
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! are never modified. Works both locally and over SSH.
 use crate::{
     cache::hash,
-    json::{self, Value, quote},
+    json::{Value, quote},
     model::{clean, safe_id},
     system, time,
 };
@@ -11,11 +11,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
 };
+
+mod replace;
 
 const MAX_CHECKPOINTS: usize = 30;
 /// Its files would change under the hands of an assistant, or it would write over them.
@@ -54,9 +56,13 @@ impl Checkpoint {
         let name = list.file_stem().unwrap_or_default().to_string_lossy();
         base.join("locks").join(format!("checkpoint-{name}"))
     }
-    /// Where the snapshots of a folder that are not there yet have their marks.
+    /// The list still belongs to the folder that requested the snapshot. Git
+    /// reads the entire worktree, though. Find its nearest .git (directory or
+    /// worktree file) without waiting for a Git process on the window thread.
     fn marks(base: &Path, dir: &Path) -> PathBuf {
-        Self::locks(base, dir).with_extension("coming")
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        let root = dir.ancestors().find(|p| p.join(".git").exists());
+        Self::locks(base, root.unwrap_or(&dir)).with_extension("coming")
     }
     /// Says that a snapshot is asked for, before anybody begins with it.
     pub fn coming(dir: &Path) -> Result<Coming, String> {
@@ -68,7 +74,7 @@ impl Checkpoint {
         let code = crate::remote::random_code()?;
         // Nobody sees it before it is locked. It would count as left behind until then, and
         // one whose lock failed would stay.
-        let begun = Self::locks(base, dir).with_extension(&code);
+        let begun = marks.with_extension(&code);
         let path = marks.join(code);
         let held = system::lock(&begun, false).and_then(|held| {
             fs::rename(&begun, &path).map_err(|e| e.to_string())?;
@@ -122,21 +128,39 @@ impl Checkpoint {
         ))
     }
 
-    pub fn list(dir: &Path) -> Vec<Self> {
-        let Ok(base) = system::own() else {
-            return Vec::new();
-        };
-        Self::list_in(&base, dir)
+    /// Only a missing file has none. One that cannot be read or is damaged is an error, else the
+    /// next snapshot would take the place of all the others.
+    pub fn list(dir: &Path) -> Result<Vec<Self>, String> {
+        Self::list_in(&system::own()?, dir)
     }
 
-    pub fn list_in(base: &Path, dir: &Path) -> Vec<Self> {
-        let Ok(data) = fs::read(Self::store_path(base, dir)) else {
-            return Vec::new();
-        };
-        let Some(v) = json::parse(&data) else {
-            return Vec::new();
-        };
-        decode_list(&v)
+    pub fn list_in(base: &Path, dir: &Path) -> Result<Vec<Self>, String> {
+        let mut all = Vec::new();
+        system::record(&Self::store_path(base, dir), |v| {
+            let Value::Array(rows) = &v["items"] else {
+                return false;
+            };
+            let mut ids = std::collections::HashSet::new();
+            if !v.unique_object()
+                || rows.len() > MAX_CHECKPOINTS
+                || !rows.iter().all(|row| {
+                    let id = row["id"].text();
+                    let tree = row["tree"].text();
+                    row.unique_object()
+                        && safe_id(id)
+                        && ids.insert(id)
+                        && row["at"].number::<i64>().is_some()
+                        && matches!(row["label"], Value::String(_))
+                        && (7..=64).contains(&tree.len())
+                        && tree.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                return false;
+            }
+            all = decode_list(v);
+            true
+        })?;
+        Ok(all)
     }
 
     /// Captures a clean Git tree snapshot of the working tree without touching HEAD or `.git/index`.
@@ -146,10 +170,17 @@ impl Checkpoint {
     }
 
     pub fn capture_in(base: &Path, dir: &Path, label: &str) -> Result<Self, String> {
+        let _mark = Self::coming_in(base, dir)?;
         let top = git_root(dir)?;
+        let _guard = system::lock(&Self::locks(base, &top).with_extension("tree"), true)?;
         let index = Index::new(base, &top)?;
         let tree = index.work_tree()?;
-        Self::keep(base, dir, label, tree, None)
+        Self::keep(base, dir, label, tree, None, Self::lock_list(base, dir)?)
+    }
+
+    fn lock_list(base: &Path, dir: &Path) -> Result<system::Lock, String> {
+        system::private(&base.join("locks")).map_err(|e| e.to_string())?;
+        system::lock(&Self::locks(base, dir).with_extension("lock"), true)
     }
 
     /// Puts a state at the top of the list. The oldest falls out, but never `spare`.
@@ -159,12 +190,10 @@ impl Checkpoint {
         label: &str,
         tree: String,
         spare: Option<&str>,
+        _list: system::Lock,
     ) -> Result<Self, String> {
         let now = time::now();
-        // Two that are taken at once both stay in the list.
-        system::private(&base.join("locks")).map_err(|e| e.to_string())?;
-        let _list = system::lock(&Self::locks(base, dir).with_extension("lock"), true)?;
-        let mut all = Self::list_in(base, dir);
+        let mut all = Self::list_in(base, dir)?;
         let nth = all.len();
         let cp = Self {
             id: format!(
@@ -199,15 +228,20 @@ impl Checkpoint {
         if !safe_id(id) {
             return Err("Geçersiz anlık görüntü kimliği.".into());
         }
-        if Self::is_taken(base, dir) {
+        // Publish first, so a second restore cannot pass the same check.
+        // A capture arriving after the check must wait for the tree lock.
+        let mark = Self::coming_in(base, dir)?;
+        if Self::all_marks(base, dir).any(|p| p != mark.path && Self::is_coming(&p)) {
             return Err(COMING.into());
         }
-        let all = Self::list_in(base, dir);
+        let all = Self::list_in(base, dir)?;
         let cp = all
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| "Anlık görüntü bulunamadı.".to_owned())?;
         let top = git_root(dir)?;
+        let _guard = system::lock(&Self::locks(base, &top).with_extension("tree"), false)
+            .map_err(|e| if e == system::HELD { COMING.into() } else { e })?;
         let index = Index::new(base, &top)?;
         let now = index.work_tree()?;
         let moves = index.moves(&now, &cp.tree)?;
@@ -219,16 +253,14 @@ impl Checkpoint {
             return Err(why);
         }
         index.complete(&moves)?;
-        let label = format!("{BEFORE} · {}", cp.label);
-        Self::keep(base, dir, &label, now, Some(id))?;
         index.git(&["read-tree", &cp.tree], None)?;
-        let names = moves.iter().flat_map(|m| [m.path.as_bytes(), &[0]]);
-        let names = names.flatten().copied().collect::<Vec<_>>();
-        index
-            .git(&["checkout-index", "-f", "-z", "--stdin"], Some(&names))
-            .map_err(|why| {
-                format!("Bazı dosyalar geri alınamadı. Önceki halin listenin başında. {why}")
-            })?;
+        // A save while this lock was held by another process must cancel the
+        // restore before even the oldest entry of a full list is replaced.
+        let list = Self::lock_list(base, dir)?;
+        replace::checked(base, &index, &now, &cp.tree, &moves, || {
+            let label = format!("{BEFORE} · {}", cp.label);
+            Self::keep(base, dir, &label, now.clone(), Some(id), list).map(|_| ())
+        })?;
         Ok(cp)
     }
 }
@@ -245,6 +277,7 @@ impl Drop for Index<'_> {
 }
 
 /// One file that a checkpoint would write.
+#[derive(PartialEq, Eq)]
 struct Move {
     path: String,
     /// Mode in the working tree now. All zeros: Git does not see a file there.
@@ -309,6 +342,8 @@ impl<'a> Index<'a> {
         static NTH: AtomicU64 = AtomicU64::new(0);
         let folder = base.join("checkpoints");
         system::private(&folder).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let folder = crate::git::storage_dir(folder);
         let nth = NTH.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}-{nth}-{:x}.idx", std::process::id(), time::now());
         let path = folder.join(name);
@@ -358,6 +393,13 @@ impl<'a> Index<'a> {
             }
             let path = String::from_utf8(path.to_vec())
                 .map_err(|_| "Geri alınmadı: bir dosyanın adı okunamıyor.".to_owned())?;
+            if path.is_empty()
+                || !Path::new(&path).components().all(|part| {
+                    matches!(part, std::path::Component::Normal(n) if !n.eq_ignore_ascii_case(".git"))
+                })
+            {
+                return Err("Geri alınmadı: bir dosyanın adı okunamıyor.".into());
+            }
             moves.push(Move {
                 path,
                 old,
@@ -417,20 +459,22 @@ impl<'a> Index<'a> {
 }
 
 fn git_root(dir: &Path) -> Result<PathBuf, String> {
-    let mut cmd = Command::new("git");
-    system::background(&mut cmd)
-        .current_dir(dir)
+    // A caller such as a Git hook can export a different worktree. Resolve
+    // the folder and run the private index with the same clean environment.
+    let out = crate::git::command(dir)
         .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = cmd
         .output()
         .map_err(|e| format!("Git çalıştırılamadı: {e}"))?;
     if !out.status.success() {
         return Err("Anlık görüntü için klasör bir Git deposu olmalı.".into());
     }
-    let root = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    // Only the final line ending belongs to Git. Removing a space from
+    // the directory name can silently select a different repository.
+    let root = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "Geri alınmadı: bir dosyanın adı okunamıyor.".to_owned())?;
+    let root = root.strip_suffix('\n').unwrap_or(root);
+    #[cfg(windows)]
+    let root = root.strip_suffix('\r').unwrap_or(root);
     Ok(PathBuf::from(root))
 }
 
@@ -441,25 +485,25 @@ fn git_cmd(
     input: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let failed = |e: std::io::Error| format!("Git çalıştırılamadı: {e}");
-    let mut cmd = Command::new("git");
-    system::background(&mut cmd)
-        .current_dir(root)
+    let mut child = crate::git::command(root)
         .env("GIT_INDEX_FILE", index)
         .args(args)
         .stdin(match input {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(failed)?;
+        .spawn()
+        .map_err(failed)?;
     let pipe = child.stdin.take().zip(input);
     let out = thread::scope(|scope| {
         // Git answers while it still reads, so both have to go on at the same time.
         let feed = pipe.map(|(mut pipe, input)| scope.spawn(move || pipe.write_all(input)));
         let out = child.wait_with_output();
         if let Some(feed) = feed {
-            let _ = feed.join();
+            let fed = feed.join().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            if out.as_ref().is_ok_and(|out| out.status.success()) {
+                fed?;
+            }
         }
         out
     });

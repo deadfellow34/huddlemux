@@ -41,6 +41,7 @@ const EARLIER: usize = 64 * 1024;
 
 pub(crate) enum Word {
     Line(Vec<u8>),
+    Native(super::native::Event),
     /// Something about a sub-agent has changed.
     Moved,
 }
@@ -94,6 +95,8 @@ struct Asked {
 }
 pub(super) struct State {
     lead: Chat,
+    /// Native tasks, kept in order with the requests that launch Codex.
+    native: super::native::Seats,
     /// How freely they may work now.
     mode: Mode,
     members: Vec<Member>,
@@ -124,6 +127,7 @@ pub(super) fn attend(
                         say(&answer)
                     }
                 }
+                Ok(Word::Native(event)) => desk.lock().native.observe(event),
                 Ok(Word::Moved) | Err(mpsc::RecvTimeoutError::Timeout) => (),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -156,6 +160,7 @@ impl Desk {
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             state: Mutex::new(State {
                 lead: lead.clone(),
+                native: Default::default(),
                 mode: at_first(lead),
                 members: Vec::new(),
                 calls: Vec::new(),
@@ -200,6 +205,9 @@ impl Desk {
     pub(super) fn lead(&self, chat: &Chat) {
         self.lock().lead = chat.clone()
     }
+    pub(super) fn mixed(&self) -> bool {
+        super::mixed(&self.lock().lead)
+    }
     pub(super) fn rule(&self, mode: Mode) {
         self.lock().mode = mode
     }
@@ -228,6 +236,9 @@ impl Desk {
     fn hear(&self, v: &Value<'_>) -> Option<String> {
         let message = &v["request"]["message"];
         let request = v["request_id"].encode();
+        if v["request"]["subtype"].text() == "hook_callback" {
+            return Some(self.before_agent(&request, &v["request"]));
+        }
         let choice = self.lock().lead.hands.clone();
         let id = message["id"].encode();
         let result = match message["method"].text() {
@@ -248,6 +259,27 @@ impl Desk {
             }
         };
         Some(reply(&request, &id, &result))
+    }
+    /// Empty means that Claude Code still makes every normal permission check.
+    /// Refuse a full queue instead of blocking the pipe that delivers completions.
+    fn before_agent(&self, request: &str, hook: &Value<'_>) -> String {
+        let input = &hook["input"];
+        let mut id = hook["tool_use_id"].text();
+        if id.is_empty() {
+            id = input["tool_use_id"].text();
+        }
+        let mut state = self.lock();
+        let room = state.room_for_native();
+        let own = input["hook_event_name"].text() == "PreToolUse"
+            && matches!(input["tool_name"].text(), "Agent" | "Task");
+        let response = if !own || state.native.reserve(id, request, room) {
+            "{}"
+        } else {
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The shared sub-agent limit is full. Wait for a sub-agent to finish, then try again."}}"#
+        };
+        format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{request},"response":{response}}}}}"#
+        )
     }
     /// None: the answer comes when its sub-agents are done.
     fn call(&self, request: String, id: String, params: &Value<'_>) -> Option<String> {
@@ -403,10 +435,7 @@ impl Desk {
     /// Begins those for which there is a place.
     fn launch(self: &Arc<Self>) {
         let mut state = self.lock();
-        let limit = state.lead.subagent_limit;
-        let limit = limit.map_or(AT_ONCE, |n| n.get().into());
-        let busy = state.members.iter().filter(|m| m.status == Status::Running);
-        let room = limit.saturating_sub(busy.count());
+        let room = state.room_for_native().saturating_sub(state.native.count());
         let next = state.members.iter_mut();
         let next = next.filter(|m| m.status == Status::Waiting).take(room);
         let mut begun = Vec::new();
@@ -433,13 +462,15 @@ impl Desk {
     }
     pub(super) fn report(&self, crew: &mut Roster) -> bool {
         let mut state = self.lock();
+        let State { lead, members, .. } = &mut *state;
         let mut changed = false;
-        for m in state.members.iter_mut().filter(|m| m.told != m.version) {
+        for m in members.iter_mut().filter(|m| m.told != m.version) {
             m.told = m.version;
             crew.hired(&Hired {
                 key: self.key(m.number),
                 id: m.chat.id.as_deref().unwrap_or_default(),
                 by: Provider::Codex,
+                place: Some(m.chat.cwd.as_path()).filter(|dir| *dir != lead.cwd),
                 title: &m.title,
                 task: &m.task,
                 model: &m.seen.model,
@@ -562,6 +593,11 @@ impl Desk {
     }
 }
 impl State {
+    fn room_for_native(&self) -> usize {
+        let limit = self.lead.subagent_limit.map_or(AT_ONCE, |n| n.get().into());
+        let busy = self.members.iter().filter(|m| m.status == Status::Running);
+        limit.saturating_sub(busy.count())
+    }
     /// What these report, and from now on the assistant knows it.
     fn reports(&mut self, agents: &[u32]) -> String {
         let each = (REPORTS / agents.len().max(1)).min(REPORT);
@@ -683,6 +719,16 @@ fn hire(lead: &Chat, mode: Mode, input: &Value<'_>) -> Result<Chat, String> {
     let folder = place::folder(&lead.cwd, input["folder"].text())?;
     let model = wish(input["model"].text(), model)?;
     let mut chat = Chat::at(crate::connection::Connection::Codex, folder, model)?;
+    if let Some(tokens) = lead.requested_window {
+        // A Claude window is already the usable size. Codex reserves a model-specific share.
+        let catalog = if cfg!(test) {
+            crate::catalog::Catalog::default()
+        } else {
+            crate::catalog::Catalog::load(&crate::index::Index::new()?)
+        };
+        chat.requested_window = crate::context_size::Limits::of(&catalog, &chat, None)
+            .and_then(|limits| limits.program(crate::context_size::Size::Tokens(tokens)));
+    }
     chat.effort = wish(input["effort"].text(), effort)?;
     chat.mode = mode;
     chat.persona = lead.persona.clone();

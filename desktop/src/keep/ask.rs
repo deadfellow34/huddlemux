@@ -146,6 +146,13 @@ impl Tab {
         let live = |a: &Attempt| a.agents.iter().filter(|r| r.status.live()).count();
         all.map(live).sum()
     }
+    /// The folder of the chat, and those of the sub-agents that work in another worktree.
+    pub(crate) fn workplaces(&self) -> impl Iterator<Item = &std::path::Path> {
+        let crew = self.own_chain().flat_map(|a| &a.agents);
+        let crew = crew.filter(|r| r.status.live());
+        let apart = crew.filter_map(|r| r.place.as_deref());
+        std::iter::once(self.chat.cwd.as_path()).chain(apart)
+    }
     /// What goes on in the chat, in a few words.
     fn doing(&self, c: Ink) -> (String, Color) {
         let tone = c.provider(self.chat.connection.provider());
@@ -182,13 +189,22 @@ impl App {
         let lost = (self.renewal_wanted() || self.keep.leaves) && self.loses_text();
         self.runs() || self.remote.hosted() || self.owes() || lost
     }
+    /// Keep retrying failed saves, but do not promise recovery until one succeeds.
+    fn drafts_kept(&self) -> bool {
+        self.saves() && self.keep.trouble.is_empty()
+    }
     /// Something was written that the next start would not bring back. Whoever ends the program
     /// knows that, but an update ends it as well.
     fn loses_text(&self) -> bool {
         let written = |t: &Tab| {
-            !t.draft.text().trim().is_empty() || t.laden() || !t.followups.queue.rows().is_empty()
+            !t.draft.text().trim().is_empty()
+                || t.laden()
+                || t.held.is_some()
+                || !t.followups.queue.rows().is_empty()
         };
-        !self.saves() && self.tabs.iter().any(written)
+        !self.drafts_kept()
+            && (self.tabs.iter().any(written)
+                || self.keep.shelf.iter().any(|entry| !entry.words.is_empty()))
     }
     /// The setup of another version wants this window to end. It asks again while the question
     /// is open, and that is no yes: only the user can give one.
@@ -504,24 +520,30 @@ impl App {
     }
     fn what_happens(&self, wish: Wish) -> String {
         let Some(id) = wish.chat() else {
+            let lost = if self.prefs.resume {
+                super::UNSAVED
+            } else {
+                FORGOTTEN
+            };
             if self.is_far() {
-                let back = match self.saves() {
+                let back = match self.drafts_kept() {
                     true => " Yazdıkların bu sunucuya yeniden bağlanınca geri gelir.",
                     false => "",
                 };
                 let stops = match self.runs() {
                     true => "Kapatırsan bunlar durur ve yarım kalır.",
-                    false => LATE,
+                    false if self.owes() => LATE,
+                    false => lost,
                 };
                 return format!("{stops}{back} Öteki Huddlemux pencereleri açık kalır.");
             }
-            let back = if self.saves() {
+            let back = if self.drafts_kept() {
                 " Açık sohbetlerin ve yazdıkların sonraki açılışta geri gelir."
             } else {
                 ""
             };
             let stops = match (self.runs(), self.remote.hosted()) {
-                (false, false) if !self.owes() => FORGOTTEN,
+                (false, false) if !self.owes() => lost,
                 (false, false) => LATE,
                 (false, _) if self.owes() => {
                     "Çıkarsan paylaşım durur, bağlı cihazların erişimi kesilir ve mesajın kota yenilenince gönderilmez."

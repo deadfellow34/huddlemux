@@ -77,7 +77,7 @@
 }
 .step > summary {
   align-items: center;
-  min-height: 36px;
+  min-height: 44px;
   border-radius: 6px;
   list-style: none;
   cursor: pointer;
@@ -89,9 +89,15 @@
   margin: 0;
 }
 .step > summary > span {
+  display: flex;
+  gap: 0.25em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.step > summary > span > code {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .step > summary > .turn {
   width: 0.75rem;

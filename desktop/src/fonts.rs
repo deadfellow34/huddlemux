@@ -81,6 +81,12 @@ impl Small {
 }
 
 static RESOLVED: OnceLock<Resolved> = OnceLock::new();
+static WINDOWS_FACE: OnceLock<Font> = OnceLock::new();
+
+/// Selected during preparation so layout can ask for the default without taking the lock.
+pub fn windows_face() -> Font {
+    WINDOWS_FACE.get().copied().unwrap_or(Font::DEFAULT)
+}
 
 fn small_setting() -> Option<String> {
     std::env::var("HUDDLEMUX_SMALL")
@@ -117,8 +123,12 @@ pub fn prepare(text: &str, code: &str) {
         code: code.into(),
     });
     if let Ok(mut fs) = font_system().write() {
-        leave_out(fs.raw().db_mut(), ENDLESS);
-        ensure_inter(fs.raw().db_mut());
+        let db = fs.raw().db_mut();
+        leave_out(db, ENDLESS);
+        ensure_inter(db);
+        if cfg!(windows) {
+            WINDOWS_FACE.get_or_init(|| offer::windows_face(db));
+        }
     }
     RESOLVED.get_or_init(|| {
         resolve(&wish(
@@ -136,8 +146,17 @@ pub fn prepare(text: &str, code: &str) {
 /// Registers bundled Inter static weights once so Inter is always selectable on every OS.
 pub(crate) fn ensure_inter(db: &mut fontdb::Database) {
     #[cfg(feature = "inter")]
-    if !db.faces().any(|f| has_family(f, "Inter")) {
-        let _ = load_inter(db);
+    {
+        let missing: Vec<_> = INTER
+            .into_iter()
+            .filter(|(weight, _)| !offer::keep_inter(db, *weight))
+            .collect();
+        // A working system regular can be a variable font. Keep its own weights.
+        if missing.iter().any(|(weight, _)| *weight == REGULAR) {
+            for (_, bytes) in missing {
+                db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+            }
+        }
     }
     #[cfg(not(feature = "inter"))]
     let _ = db;
@@ -185,9 +204,24 @@ pub fn mono() -> Font {
 pub fn system_mono() -> Font {
     static MONO: OnceLock<Font> = OnceLock::new();
     *MONO.get_or_init(|| match font_system().write() {
-        Ok(mut fs) => installed(fs.raw().db(), CODE).map_or(Font::MONOSPACE, Font::with_name),
+        Ok(mut fs) => code_face(fs.raw().db()),
         Err(_) => Font::MONOSPACE,
     })
+}
+fn code_face(db: &fontdb::Database) -> Font {
+    if let Some(name) = installed(db, CODE).or_else(|| offer::other_code(db)) {
+        return Font::with_name(name);
+    }
+    // The console also lays out non-uniform fonts one cell at a time.
+    // Without an installed monospace face the generic fallback can be an icon font.
+    if db
+        .faces()
+        .any(|f| f.monospaced && f.style == fontdb::Style::Normal && !has_family(f, "Iced-Icons"))
+    {
+        Font::MONOSPACE
+    } else {
+        offer::windows_face(db)
+    }
 }
 /// Whether the face for code has this style too. Asked for one that it lacks, the text library
 /// would take another face.
@@ -336,20 +370,16 @@ fn synthesize(db: &mut fontdb::Database, family: &str) -> Vec<fontdb::ID> {
 }
 
 #[cfg(feature = "inter")]
-const INTER: [&[u8]; 4] = [
-    include_bytes!("../fonts/inter/Inter-Regular.ttf"),
-    include_bytes!("../fonts/inter/Inter-Medium.ttf"),
-    include_bytes!("../fonts/inter/Inter-SemiBold.ttf"),
-    include_bytes!("../fonts/inter/Inter-Bold.ttf"),
+const INTER: [(u16, &[u8]); 4] = [
+    (REGULAR, include_bytes!("../fonts/inter/Inter-Regular.ttf")),
+    (500, include_bytes!("../fonts/inter/Inter-Medium.ttf")),
+    (600, include_bytes!("../fonts/inter/Inter-SemiBold.ttf")),
+    (700, include_bytes!("../fonts/inter/Inter-Bold.ttf")),
 ];
 
 #[cfg(feature = "inter")]
 fn load_inter(db: &mut fontdb::Database) -> Result<String, String> {
-    if !db.faces().any(|f| has_family(f, "Inter")) {
-        for bytes in INTER {
-            db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
-        }
-    }
+    ensure_inter(db);
     Ok("Inter".into())
 }
 #[cfg(not(feature = "inter"))]
@@ -706,6 +736,9 @@ mod tests {
     /// but must not add faces to the shared database.
     #[test]
     fn default_and_diagnostics_leave_the_font_database_unchanged() {
+        // The window is prepared before its first frame. The settings test can also
+        // register Inter on another thread, so take the baseline after preparation.
+        prepare("", "");
         let count = || font_system().write().unwrap().raw().db().len();
         let before = count();
         let r = resolve(&Choice::Default);
@@ -719,6 +752,13 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(feature = "inter")]
+    fn a_computer_without_a_single_monospace_face_still_has_readable_code() {
+        let mut fonts = empty();
+        ensure_inter(fonts.db_mut());
+        assert_eq!(code_face(fonts.db()), Font::with_name("Inter"));
+    }
     #[test]
     fn code_gets_the_first_face_the_system_has() {
         let mut fs = empty();
@@ -797,7 +837,10 @@ mod tests {
     #[test]
     fn inter_faces() {
         let mut fs = empty();
+        // Startup, an explicit choice and the settings page all share this database.
+        ensure_inter(fs.db_mut());
         let r = apply(&Choice::Inter, &mut fs);
+        ensure_inter(fs.db_mut());
         assert_eq!(r.font, Some(Font::with_name("Inter")));
         assert!(r.synthetic.is_empty(), "static faces need no synthesis");
         let mut weights: Vec<u16> = fs
@@ -808,7 +851,7 @@ mod tests {
             .collect();
         weights.sort();
         assert_eq!(weights, vec![400, 500, 600, 700]);
-        for bytes in INTER {
+        for (_, bytes) in INTER {
             let font = FontRef::new(bytes).unwrap();
             for ch in "İıŞşĞğÇçÖöÜü…↓·›−".chars() {
                 assert!(font.charmap().map(ch).is_some(), "{ch}");

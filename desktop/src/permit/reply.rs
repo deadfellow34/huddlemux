@@ -59,6 +59,8 @@ pub enum Act {
 /// The card in front, as far as the user has got with it.
 #[derive(Clone, Debug, Default)]
 pub struct Reply {
+    /// The user explicitly opened this request above the draft.
+    pub(crate) reviewing: bool,
     /// Turn and number of its request.
     of: Option<(u64, u64)>,
     /// Since when it can be seen. None while something covers it.

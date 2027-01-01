@@ -430,7 +430,8 @@ impl App {
     /// The connections to the copy in this folder of the computer that `by` leads to.
     fn far_at(&self, by: &str, dir: &Path) -> Vec<String> {
         let host = by.split('#').next().unwrap_or_default();
-        let within = |l: &Link| l.profile.id() == host && Path::new(&l.dir).starts_with(dir);
+        let within =
+            |l: &Link| l.profile.id() == host && super::clear::within(Path::new(&l.dir), dir);
         let links = self.ssh.links.iter().filter(|(_, l)| within(l));
         links.map(|(space, _)| space.clone()).collect()
     }
@@ -439,8 +440,14 @@ impl App {
         let spaces = self.far_at(by, dir);
         let there = |t: &&Tab| t.ssh.as_ref().is_some_and(|s| spaces.contains(&s.space));
         let works = |t: &Tab| t.works() || t.makes() || t.runs_there();
-        let waits =
-            |t: &Tab| !t.draft.is_empty() || t.laden() || !t.followups.queue.rows().is_empty();
+        let waits = |t: &Tab| {
+            !t.draft.is_empty()
+                || t.laden()
+                || t.held.is_some()
+                || !t.followups.saved_rows().is_empty()
+                || t.followups.editing.is_some()
+                || t.ssh.as_ref().is_some_and(|s| s.delivery.needs_recovery())
+        };
         if self.tabs.iter().filter(there).any(works) {
             return Some(BUSY);
         }
@@ -503,5 +510,47 @@ impl App {
         let link = self.ssh.links.get(&space)?;
         let copy = self.is_copy(&ground(&space));
         copy.then(|| (space, PathBuf::from(&link.dir)))
+    }
+}
+
+#[cfg(test)]
+mod paths {
+    use super::super::clear::within;
+    use super::*;
+
+    #[test]
+    fn git_and_the_host_can_spell_a_windows_copy_differently() {
+        for (folder, top, expected) in [
+            (r"\\?\C:\proje\kopya", "C:/proje/kopya", true),
+            (r"c:\proje\kopya\src", r"\\?\C:\proje\kopya", true),
+            (
+                r"\\?\UNC\server\share\work\src",
+                "//server/share/work",
+                true,
+            ),
+            (r"C:\proje\kopya-b", "C:/proje/kopya", false),
+            ("/srv/copy/sub", "/srv/copy", true),
+            (r"/srv/copy\sub", "/srv/copy", false),
+            ("/srv/COPY/sub", "/srv/copy", false),
+        ] {
+            assert_eq!(
+                within(Path::new(folder), Path::new(top)),
+                expected,
+                "{folder:?} and {top:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recovery_card_keeps_its_worktree_until_it_is_read() {
+        let (mut a, _) = App::new();
+        a.far("Test", "/srv/copy".into());
+        let by = a.current().ssh.as_ref().unwrap().space.clone();
+        let folder = PathBuf::from(&a.ssh.links[&by].dir);
+        a.tab().recover_held(crate::worker::Message {
+            text: "check".into(),
+            pictures: vec![],
+        });
+        assert_eq!(a.far_held(&by, &folder), Some(WAITS));
     }
 }

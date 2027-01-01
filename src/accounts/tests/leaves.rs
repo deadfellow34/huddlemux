@@ -59,6 +59,36 @@ fn the_chats_of_an_account_stay_when_it_goes() {
     place.add(CLAUDE, "İş");
 }
 #[test]
+fn keeping_chats_never_depends_on_recognizing_their_filenames() {
+    let place = Place::new("unrecognized");
+    for (provider, file) in [
+        (CLAUDE, "projects/-is/new-format.jsonl"),
+        (Provider::Codex, "session_index.jsonl"),
+    ] {
+        let id = place.add(provider, "İş");
+        let home = place.home(provider, id);
+        put(home.join(file), "history");
+        put(home.join("auth.json"), "discard");
+        assert_eq!(place.shelf.holds(provider, id).chats, 0);
+        place.shelf.remove(provider, id, true).unwrap();
+        assert_eq!(fs::read_to_string(home.join(file)).unwrap(), "history");
+        assert!(!home.join("auth.json").exists());
+        assert!(place.shelf.entry(provider, id).unwrap().closed());
+    }
+}
+
+#[test]
+fn a_stale_window_cannot_reopen_or_erase_an_account_that_only_keeps_chats() {
+    let (place, id) = used("stale");
+    remove(&place, id, true);
+    let home = place.home(CLAUDE, id);
+    let before = all(&home);
+    assert!(place.shelf.rename(CLAUDE, id, "Yeni").is_err());
+    assert!(place.shelf.remove(CLAUDE, id, false).is_err());
+    assert!(place.shelf.list().unwrap().is_empty());
+    assert_eq!(all(&home), before);
+}
+#[test]
 fn an_account_goes_with_everything_when_the_user_wants_that() {
     let (place, id) = used("erases");
     put(

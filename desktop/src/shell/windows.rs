@@ -64,29 +64,38 @@ const MOMENT: u32 = 1500;
 const TRIES: u32 = 40;
 
 /// Returns at once. What it returns takes the orders.
-pub fn start(tells: impl Fn(Event) + Send + 'static) -> super::Line {
+pub fn start(tells: impl Fn(Event) + Send + 'static) -> Option<super::Line> {
     let (tx, orders) = channel();
     let place = Arc::new(OnceLock::new());
     let window = place.clone();
     let run = move || {
         if let Err(e) = run(&orders, &window, &tells) {
             log::warn!("task bar: {e}");
+            tells(Event::Lost);
             // Nobody waits for an icon that will not come.
             for order in orders {
-                if matches!(order, Order::Icon(Some(_))) {
-                    tells(Event::Icon(false))
+                if let Order::Icon {
+                    reply: Some(request),
+                    ..
+                } = order
+                {
+                    tells(Event::Icon(request, false))
                 }
             }
         }
     };
-    let _ = thread::Builder::new().name("shell".into()).spawn(run);
-    Box::new(move |order| {
+    thread::Builder::new()
+        .name("shell".into())
+        .spawn(run)
+        .inspect_err(|e| log::warn!("task bar: {e}"))
+        .ok()?;
+    Some(Box::new(move |order| {
         let _ = tx.send(order);
         // Before there is a window its thread looks for orders by itself.
         if let Some(window) = place.get() {
             post(*window, WAKE)
         }
-    })
+    }))
 }
 fn post(window: isize, message: u32) {
     let window = HWND(window as *mut _);
@@ -235,11 +244,12 @@ impl Desk<'_> {
                         log::info!("jump list: {e}")
                     }
                 }
-                Order::Icon(icon) => {
-                    let wanted = icon.is_some();
+                Order::Icon { icon, reply } => {
                     let there = self.tray.show(icon);
-                    if wanted {
-                        (self.tells)(Event::Icon(there))
+                    // At logon Explorer may need time. Only report a background
+                    // failure after retry() has exhausted its attempts.
+                    if let Some(request) = reply {
+                        (self.tells)(Event::Icon(request, there))
                     }
                     self.wait_for_icon()
                 }

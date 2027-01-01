@@ -56,6 +56,55 @@ fn while_it_runs_it_says_one_sentence_and_the_window_stays() {
 }
 
 #[test]
+fn a_concurrent_update_returns_to_the_current_version_prompt() {
+    let mut app = working();
+    app.renews = true;
+    end(
+        &mut app,
+        Err(Failure {
+            code: 1,
+            phase: install::CHANGED,
+            left: Default::default(),
+            text: String::new(),
+        }),
+    );
+    assert!(app.work.is_none() && !app.renews && !app.probed);
+    let newer = EnvInfo {
+        has_gui: true,
+        gui_version: Some("999.0.0".into()),
+        ..Default::default()
+    };
+    let _ = act(&mut app, Action::EnvReady(newer));
+    assert_eq!(app.deed(), Deed::Downgrade);
+    assert_eq!(app.primary().unwrap().0, "Eski sürüme dön");
+}
+
+#[test]
+fn a_partial_rollback_keeps_its_recovery_information_until_the_user_returns() {
+    let mut app = working();
+    app.env.has_gui = true;
+    app.env.gui_version = Some("0.1.0".into());
+    end(
+        &mut app,
+        Err(Failure {
+            code: 1,
+            phase: "Geri yükleme doğrulanamadı",
+            left: install::Left::Files,
+            text: "Önceki dosyanın yedeği".into(),
+        }),
+    );
+    // A file that could not be put back changes the result of the next probe.
+    let _ = act(&mut app, Action::EnvReady(EnvInfo::default()));
+    assert!(app.details && app.work.is_some());
+    assert!(app.lines()[0].text.contains("geri konamadı"));
+    let _ = act(&mut app, Action::CopyLog);
+    assert!(app.work.as_ref().unwrap().copied);
+    assert!(matches!(app.primary(), Some((_, Action::Back))));
+    let _ = act(&mut app, Action::Back);
+    assert!(app.options && app.work.is_none() && !app.env.has_gui);
+}
+
+#[test]
 fn an_error_opens_its_log_and_can_be_tried_again() {
     let mut app = working();
     let failure = Failure {

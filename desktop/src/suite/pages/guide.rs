@@ -153,10 +153,15 @@ impl App {
             let why = reasons(tab);
             let why = why.into_iter().map(say).collect::<Vec<_>>().join(" · ");
             let go = Some(event(Action::Focus(tab.id)));
+            let label = if tab.pending.is_empty() {
+                "Sohbete git"
+            } else {
+                "İsteği göster"
+            };
             let item = Item::own(tab.title.clone())
                 .sign("chat", c.muted)
                 .own_note(why.clone(), c)
-                .act(press_small("Sohbete git", Look::Outline, go));
+                .act(press_small(label, Look::Outline, go));
             (!why.is_empty()).then(|| item.view(c))
         });
         let found: Vec<_> = found.collect();

@@ -4,6 +4,7 @@ use super::{Pipe, questions};
 use crate::{
     json::{Value, quote},
     refusal::{self, Why, card},
+    rules::Ruling,
     stream::{Answer, Ask, Question, Sink, ask::known, visible},
 };
 mod rules;
@@ -155,6 +156,20 @@ pub(super) enum End {
     /// The user could not answer it.
     Refused(Why),
 }
+/// Shows the card of a request, and says what comes of the answer to it.
+fn card_of(pipe: &mut Pipe, out: &mut dyn Sink, event: &Value<'_>, mut ask: Ask) -> (String, End) {
+    let input = &event["request"]["input"];
+    let Some(answer) = pipe.judged(out, &mut ask, input, &|line| over(event, line)) else {
+        let no = deny(refusal::RULE, &Answer::Deny);
+        return (no, End::Refused(refusal::RULE));
+    };
+    let edits = || rules::offer(&event["request"]).is_some_and(|offer| offer.edits);
+    let end = match answer == Answer::Session && edits() {
+        true => End::Edits,
+        false => End::Answered,
+    };
+    (reply(event, &ask, &answer), end)
+}
 /// What the user says to a request, as the line for Claude Code.
 pub(super) fn answer(
     pipe: &mut Pipe,
@@ -163,8 +178,8 @@ pub(super) fn answer(
 ) -> (String, End) {
     let mut response = deny(DENIED, &Answer::Deny);
     let mut end = End::Answered;
-    let blocked = || pipe.refusal(&event["request"]["input"]);
-    let ruled = active.is_some().then(blocked).flatten();
+    let ruled = || pipe.ruling(&event["request"]["input"]);
+    let ruling = active.is_some().then(ruled).unwrap_or_default();
     match (read(event), active) {
         (Err(reason), _) => end = End::Refused(reason),
         (Ok(ask), Some(out)) if !ask.permission() && !out.questions() => {
@@ -174,19 +189,14 @@ pub(super) fn answer(
                 refusal::CLAUDE_QUESTION
             })
         }
-        (Ok(_), Some(_)) if ruled.is_some() => {
-            let why = ruled.unwrap_or(refusal::RULE);
-            response = deny(why, &Answer::Deny);
-            end = End::Refused(why)
+        (Ok(_), Some(_)) if ruling == Ruling::Blocked => {
+            response = deny(refusal::RULE, &Answer::Deny);
+            end = End::Refused(refusal::RULE)
         }
         (Ok(ask), Some(out)) if ask.exceeds(out.room()) => end = End::Refused(refusal::LONG),
         (Ok(ask), Some(out)) => {
-            let answer = pipe.ask(out, &ask, &|line| over(event, line));
-            let edits = || rules::offer(&event["request"]).is_some_and(|offer| offer.edits);
-            if answer == Answer::Session && edits() {
-                end = End::Edits
-            }
-            response = reply(event, &ask, &answer)
+            let unsure = ruling == Ruling::Unsure;
+            (response, end) = card_of(pipe, out, event, Ask { unsure, ..ask })
         }
         // A request of a sub-agent or of another session is turned down.
         (Ok(_), None) => {}

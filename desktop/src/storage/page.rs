@@ -215,7 +215,7 @@ impl App {
         let bar = match sure.archive {
             true => row![
                 press("Vazgeç", Look::Outline, Some(leave.clone())),
-                press("Sıkıştır", Look::Primary, yes(false))
+                press("Sıkıştır", Look::Primary, yes(true))
             ],
             false => row![
                 press("Vazgeç", Look::Outline, Some(leave.clone())),

@@ -130,6 +130,24 @@ fn names_and_offers_are_taken_with_care() {
     assert_eq!(still.0.said().offer, None);
 }
 #[test]
+fn a_program_ending_during_synchronized_output_shows_its_last_words() {
+    let still = Still::new(20, 4);
+    still.hears(&[b"old\x1b[?2026h\x1b[2J\x1b[Hlast"]);
+    assert_eq!(still.shown(), "last");
+}
+#[test]
+fn manual_input_supersedes_a_line_that_has_not_been_typed_yet() {
+    let still = Still::new(20, 4);
+    still.0.line(Typed {
+        line: "pending".into(),
+        runs: true,
+    });
+    still.0.keys(b"own".to_vec());
+    *lock(&still.0.heard) = Instant::now().checked_sub(PATIENCE);
+    still.0.types(Instant::now().checked_sub(PATIENCE));
+    assert_eq!(still.answers(), "own");
+}
+#[test]
 fn changes_that_belong_together_are_shown_together() {
     let still = Still::new(20, 4);
     still.hears(&[b"eski\x1b[?2026h\x1b[2J\x1b[Hyeni\x1b[?2026l"]);

@@ -78,6 +78,12 @@ fn pick(t: &mut Tab, (model, effort): Picks) {
 fn give(t: &mut Tab, words: Words) -> String {
     let mut text = words.text;
     let mut shots = words.pictures;
+    for held in words.held {
+        t.recover_held(Message {
+            text: held.text,
+            pictures: pictures::restore(held.pictures),
+        });
+    }
     if words.staged && t.ssh.is_some() && t.followups.queue.rows().is_empty() {
         let f = &mut t.followups;
         for row in words.remote.into_iter().rev() {
@@ -114,8 +120,11 @@ fn give(t: &mut Tab, words: Words) -> String {
             text: more.clone(),
             pictures: pictures::restore(pictures.clone()),
         };
-        // The bounds are the same, so this is only for a queue that is not empty.
-        if t.followups.admit(message, t.turn).is_err() {
+        // Earlier versions stored an unanswered SSH message as a local row.
+        // Giving it a host row number would lose it on the next queue read.
+        if t.ssh.is_some() {
+            t.recover_held(message);
+        } else if t.followups.admit(message, t.turn).is_err() {
             text = format!("{more}\n\n{text}");
             shots.splice(0..0, pictures);
         }
@@ -132,6 +141,17 @@ fn give(t: &mut Tab, words: Words) -> String {
     }
     t.draft = Content::with_text(&text);
     t.draft.perform(Action::Move(Motion::DocumentEnd));
+    // Queue recovery and excerpt parsing above can both change the prefix.
+    // Reuse the restored shots so later removals still invalidate the group.
+    if let Some(prefix) = words.restored
+        && let Some(held) = &mut t.held
+        && prefix.matches(&text, &pictures::selections(&t.pictures))
+    {
+        held.restored = Some(Message {
+            text: text[..prefix.bytes].to_owned(),
+            pictures: t.pictures[..prefix.files].to_vec(),
+        });
+    }
     // Only a chat without a name can have begun somewhere else.
     let astray = t.chat.id.is_none() && !t.chat.connection.api();
     let told = [
@@ -764,7 +784,7 @@ impl App {
     }
 }
 fn blank_words(t: &Tab) -> bool {
-    t.draft.is_empty() && !t.laden() && t.followups.queue.rows().is_empty()
+    t.draft.is_empty() && !t.laden() && t.held.is_none() && t.followups.queue.rows().is_empty()
 }
 /// Tells which of the chats have lost their folder.
 fn missing(homes: Vec<(u64, PathBuf)>) -> Task<Msg> {

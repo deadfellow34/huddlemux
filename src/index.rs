@@ -632,12 +632,15 @@ impl Index {
         if let Some(path) = store
             && dirty
         {
-            let _ = cache::save(
+            let saved = cache::save(
                 &path,
                 self.data.iter().map(|(p, (stamp, log))| {
                     (cache::hash((p, log.connection.provider(), *stamp)), log)
                 }),
             );
+            if saved.is_ok() {
+                cache::sweep(&path)
+            }
         }
         let mut native = Vec::new();
         let base = self.own.join("sessions");

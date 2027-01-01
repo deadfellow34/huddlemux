@@ -493,7 +493,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         // The presses are counted from here on, so the one before has to end first.
         drop(stay.take());
         stay = rich.then(terminal::Stay::begin);
-        let line = line.trim();
+        let line = huddlemux_core::actions::submitted(&line);
         drop(keys.take());
         if !ours(line) {
             keys = still()
@@ -982,6 +982,18 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::ours;
+    #[test]
+    fn git_commands_preserve_literal_spaces_in_file_names() {
+        use huddlemux_core::actions::{command_parts, submitted};
+        for command in ["/undo", "/diff"] {
+            for sep in [" ", "\t"] {
+                let input = format!(" {command}{sep} x.txt \r\n");
+                assert_eq!(command_parts(submitted(&input)), (command, " x.txt "));
+            }
+        }
+        assert_eq!(submitted("  /quit \n"), "/quit");
+        assert_eq!(submitted("  hello \n"), "hello");
+    }
     #[test]
     fn a_path_at_the_beginning_is_no_command() {
         for line in [

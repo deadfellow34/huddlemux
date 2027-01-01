@@ -9,6 +9,8 @@ pub(crate) struct Hired<'a> {
     /// Its thread. Empty until that has begun.
     pub id: &'a str,
     pub by: Provider,
+    /// The folder, if it is not that of the chat.
+    pub place: Option<&'a std::path::Path>,
     pub title: &'a str,
     pub task: &'a str,
     pub model: &'a str,
@@ -22,6 +24,7 @@ pub(crate) struct Hired<'a> {
 impl Agent {
     fn hired(&mut self, now: &Hired<'_>) {
         self.by = Some(now.by);
+        self.place = now.place.map(Into::into);
         self.role = now.by.to_string();
         self.title = public(now.title);
         self.background = true;
@@ -65,6 +68,7 @@ mod tests {
             key: "hands-1".into(),
             id: "",
             by: Provider::Codex,
+            place: None,
             title: "Testleri yaz",
             task: "Bütün testleri yaz.",
             model: "",

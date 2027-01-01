@@ -78,14 +78,16 @@ fn a_copy_is_made_with_the_open_work_and_can_be_entered() {
     assert_eq!(text, "bir\niki\n");
     let roots = roots_in(&p.0.join("ev")).unwrap();
     let root = roots.iter().find(|root| root.id == made.project).unwrap();
-    assert_eq!(root.dir, made.dir);
+    assert_eq!(root.dir, made.dir.canonicalize().unwrap());
     let (home, rows) = p.read(r#""action":"list""#, read_rows).unwrap();
-    assert_eq!((home, rows.len(), rows[0].open), (p.dir(), 1, Some(1)));
+    assert_eq!(home.canonicalize().unwrap(), p.dir());
+    assert_eq!((rows.len(), rows[0].open), (1, Some(1)));
     // From the copy it is seen where it comes from.
     let v = json::parse(br#"{"action":"place"}"#).unwrap();
     let told = p.1.at_once(&v, &made.dir, false).unwrap();
     let place = told::Place::read(&json::parse(told.as_bytes()).unwrap());
-    assert_eq!((place.under, place.home), (true, Some(p.dir())));
+    assert!(place.under);
+    assert_eq!(place.home.unwrap().canonicalize().unwrap(), p.dir());
     assert!(
         roots
             .iter()
@@ -97,6 +99,9 @@ fn a_copy_that_nobody_wants_goes_with_its_branch() {
     for gone in ["drop", "hangs up", "kept"] {
         let mut p = Place::new();
         let made = p.make("");
+        // The registry keeps canonical paths. Remember this one before
+        // deletion, so a stale entry cannot look like a successful close.
+        let registered = made.dir.canonicalize().unwrap();
         match gone {
             "drop" => drop(p.ask(r#""action":"drop","copy":"k1""#).unwrap()),
             "kept" => {
@@ -107,7 +112,7 @@ fn a_copy_that_nobody_wants_goes_with_its_branch() {
         }
         let stays = gone == "kept";
         assert_eq!(made.dir.exists(), stays, "{gone}");
-        assert_eq!(p.open(&made.dir), stays, "{gone}");
+        assert_eq!(p.open(&registered), stays, "{gone}");
         assert!(p.open(&p.dir()));
     }
 }
@@ -115,6 +120,7 @@ fn a_copy_that_nobody_wants_goes_with_its_branch() {
 fn a_copy_goes_after_a_look_and_only_when_nobody_works_there() {
     let p = Place::new();
     let made = p.make("");
+    let registered = made.dir.canonicalize().unwrap();
     let ask = format!(r#""action":"prepare","dir":{}"#, quoted(&made.dir));
     let going = p.read(&ask, Going::read).unwrap();
     assert_eq!(going.branch.as_deref(), Some("odeme-hatasi"));
@@ -125,7 +131,7 @@ fn a_copy_goes_after_a_look_and_only_when_nobody_works_there() {
     let going = p.read(&ask, Going::read).unwrap();
     let told = p.ask(&clear(&going.token)).unwrap();
     assert!(told.contains("odeme-hatasi dalı duruyor"), "{told}");
-    assert!(!made.dir.exists() && !p.open(&made.dir) && p.open(&p.dir()));
+    assert!(!made.dir.exists() && !p.open(&registered) && p.open(&p.dir()));
     // Open work keeps it.
     let made = p.make("");
     fs::write(made.dir.join("yeni.txt"), "x").unwrap();
@@ -145,7 +151,8 @@ fn a_window_reaches_no_other_folder_and_needs_the_permission() {
         assert!(!p.open(dir) || *dir == p.dir());
     }
     let made = p.make("");
-    p.1.0.close(&made.dir).unwrap();
+    let registered = made.dir.canonicalize().unwrap();
+    p.1.0.close(&registered).unwrap();
     let enter = format!(r#""action":"enter","dir":{}"#, quoted(&made.dir));
     for action in [
         &enter,
@@ -155,9 +162,9 @@ fn a_window_reaches_no_other_folder_and_needs_the_permission() {
     ] {
         assert_eq!(p.asks(action, false, false), Err(READ_ONLY.into()));
     }
-    assert!(!p.open(&made.dir));
+    assert!(!p.open(&registered));
     p.ask(&enter).unwrap();
-    assert!(p.open(&made.dir));
+    assert!(p.open(&registered));
     let odd = [
         r#""action":"make","copy":"../k""#,
         r#""action":"make","copy":"k1""#,
@@ -175,22 +182,24 @@ fn a_copy_that_is_given_up_on_its_way_leaves_nothing() {
     let make = p.1.work(&v, &p.dir(), true, None, &|_| false).unwrap();
     p.ask(r#""action":"drop","copy":"k1""#).unwrap();
     assert!(make().is_err());
-    let left = p.read(r#""action":"list""#, read_rows);
-    assert_eq!(left, Some((p.dir(), vec![])));
+    let (home, left) = p.read(r#""action":"list""#, read_rows).unwrap();
+    assert_eq!(home.canonicalize().unwrap(), p.dir());
+    assert!(left.is_empty());
     assert_eq!(roots_in(&p.0.join("ev")).unwrap().len(), 1);
 }
 #[test]
 fn a_copy_that_somebody_works_in_is_not_given_up() {
     let p = Place::new();
     let made = p.make("");
+    let registered = made.dir.canonicalize().unwrap();
     let give = r#""action":"drop","copy":"k1""#;
     assert_eq!(p.asks(give, true, true), Err(BUSY.into()));
-    assert!(made.dir.exists() && p.open(&made.dir));
+    assert!(made.dir.exists() && p.open(&registered));
     // Not at the end of the connection either.
     p.1.0.kept().works = Some(|_| true);
     let mut p = p;
     p.1 = Copies::default();
-    assert!(made.dir.exists() && p.open(&made.dir));
+    assert!(made.dir.exists() && p.open(&registered));
 }
 #[test]
 fn a_part_of_a_repository_opens_only_that_part_of_a_copy() {

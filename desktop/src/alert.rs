@@ -106,6 +106,8 @@ pub struct Alerts {
     notifier: Option<Notifier>,
     /// What each chat had to say last, with the turn it was about.
     told: HashMap<u64, (u64, News)>,
+    /// Only one delayed reminder per outstanding request.
+    reminded: HashMap<u64, (u64, u64)>,
     /// The notes that are still there.
     notes: HashMap<u64, Note>,
     /// Since when.
@@ -198,11 +200,20 @@ impl App {
     }
     /// Compares what the chats have to say with what they said before.
     pub(crate) fn tell(&mut self) -> Task<Msg> {
-        let covered = self.sheet() || self.palette_open();
+        let covered = self.sheet()
+            || self.palette_open()
+            || self.chat_covered()
+            || self.tasks_whole()
+            || self.panel_whole()
+            || self.popup.is_some()
+            || self.projects;
         let front = self.focused && self.page == Page::Chat && !self.is_mini();
         let open = (front && !covered).then(|| self.current().id);
         let before = std::mem::take(&mut self.alerts.told);
         let (mut tasks, mut toast) = (Vec::new(), None);
+        let mut reminder = None;
+        let shows_toasts = self.focused && !self.is_mini() && !self.asks_stop();
+        let can_remind = shows_toasts && self.toast.is_none() && !self.sheet();
         for t in &self.tabs {
             let news = News::of(t).map(|news| (t.turn, news));
             let seen = open == Some(t.id);
@@ -212,7 +223,18 @@ impl App {
             }
             let Some((turn, news)) = news else { continue };
             self.alerts.told.insert(t.id, (turn, news));
-            if seen || !new {
+            let remind = matches!(news, News::Waiting(Want::Permission, _))
+                && t.pending.first().is_some_and(|r| {
+                    r.at.elapsed().as_secs() >= 60
+                        && r.limit.is_none_or(|limit| r.at.elapsed() < limit)
+                        && self.alerts.reminded.get(&t.id) != Some(&(turn, r.key))
+                });
+            if remind && can_remind && reminder.is_none() {
+                reminder = Some((t, turn, t.pending[0].key));
+            }
+            if remind && !self.focused {
+                self.alerts.reminded.insert(t.id, (turn, t.pending[0].key));
+            } else if seen || !new {
                 continue;
             }
             let waiting = matches!(news, News::Waiting(..));
@@ -223,9 +245,7 @@ impl App {
                     tasks.push(call_attention())
                 }
             }
-            if self.focused
-                && let News::Waiting(want, _) = news
-            {
+            if shows_toasts && let News::Waiting(want, _) = news {
                 let text = format!("{} {}", cut(&t.title, 44), want.of_chat());
                 let told = Toast::waiting(text);
                 // What lies over the open chat is closed by whoever has it open.
@@ -234,6 +254,14 @@ impl App {
                     false => told.action("Aç", Msg::Focus(t.id)),
                 })
             }
+        }
+        // A new request takes priority. Remember a reminder only once it can be shown.
+        if toast.is_none()
+            && let Some((t, turn, key)) = reminder
+        {
+            let words = format!("{} bir dakikadır izin bekliyor.", cut(&t.title, 44));
+            toast = Some(Toast::waiting(words).action("İsteği göster", Msg::ReviewRequests(t.id)));
+            self.alerts.reminded.insert(t.id, (turn, key));
         }
         // An undo that is still offered matters more: the list and the bar say
         // that a chat waits.
@@ -260,6 +288,9 @@ impl App {
             }
         }
         let here = |chat: &u64| self.tabs.iter().any(|t| t.id == *chat);
+        self.alerts.reminded.retain(|id, (turn, key)| {
+            matches!(self.alerts.told.get(id), Some((current, News::Waiting(_, k))) if current == turn && k == key)
+        });
         let gone: Vec<_> = self.alerts.notes.keys().copied().collect();
         for chat in gone.into_iter().filter(|chat| !here(chat)) {
             self.alerts.take_back(chat)

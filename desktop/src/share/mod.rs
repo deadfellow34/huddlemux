@@ -18,7 +18,7 @@ use crate::{
 use approve::Permit;
 use huddlemux_core::{
     connection::Connection,
-    remote::{Web, random_code, record},
+    remote::{Web, attachments::Upload, random_code, record},
     stream::Answer,
 };
 pub use panel::Sharing;
@@ -154,6 +154,7 @@ fn kind(agent: &str) -> &'static str {
 struct Entry {
     user: bool,
     text: String,
+    pictures: usize,
     summary: String,
     error: &'static str,
     /// What the answer used, once that is known.
@@ -161,7 +162,11 @@ struct Entry {
 }
 impl Entry {
     fn encode(&self) -> Value {
-        json!({"user":self.user,"text":self.text,"summary":self.summary,"error":self.error,"spend":self.spend})
+        let mut entry = json!({"user":self.user,"text":self.text,"summary":self.summary,"error":self.error,"spend":self.spend});
+        if self.user && self.pictures > 0 {
+            entry["pictures"] = json!(self.pictures);
+        }
+        entry
     }
 }
 struct Slot {
@@ -170,6 +175,7 @@ struct Slot {
     tab: u64,
     dir: PathBuf,
     connection: Connection,
+    session: Option<String>,
     /// The computer on which the assistant works.
     computer: String,
     project: String,
@@ -204,6 +210,7 @@ impl Slot {
             tab: t.id,
             dir: t.chat.cwd.clone(),
             connection: t.chat.connection,
+            session: t.chat.id.clone(),
             computer: record::computer(),
             project: safe_text(&t.label()),
             title: String::new(),
@@ -265,6 +272,7 @@ impl Slot {
         let busy =
             works || t.loading || t.transfer.is_some() || t.carry.is_some() || t.approval.is_some();
         if self.turn != t.turn
+            || self.session != t.chat.id
             || self.busy != busy
             || self.model != model
             || self.waiting != waiting
@@ -277,6 +285,7 @@ impl Slot {
                 self.permit = first.and_then(|r| Permit::new(t, r, &self.computer))
             }
             self.turn = t.turn;
+            self.session.clone_from(&t.chat.id);
             self.waiting = waiting;
             self.busy = busy;
             self.title = safe_text(&t.title);
@@ -335,6 +344,7 @@ impl Slot {
                 self.lines.push(Entry {
                     user: d.user,
                     text: body,
+                    pictures: d.pictures.len().max(d.unseen),
                     summary: attempt
                         .filter(|_| summary)
                         .map_or_else(String::new, |a| safe_text(&a.summary)),
@@ -394,7 +404,7 @@ impl Slot {
     }
 }
 enum Act {
-    Send(String),
+    Send(String, Option<Upload>),
     Stop,
     Answer(u64, bool),
     Approve(approve::Given),
@@ -409,7 +419,7 @@ struct Intent {
 }
 struct Receipt {
     slot: String,
-    request: String,
+    request: Option<[u8; 32]>,
     result: Value,
     at: Instant,
 }
@@ -417,6 +427,8 @@ struct Receipt {
 const RECEIPTS: usize = 256;
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    uploads: Option<Arc<tempfile::TempDir>>,
     closed: bool,
     deadline: Option<Instant>,
     slots: Vec<Slot>,
@@ -559,14 +571,30 @@ impl Hub {
     }
     pub fn consume(&self, app: &mut App) -> iced::Task<crate::app::Msg> {
         let mut tasks = Vec::new();
+        // Uncommitted files are removed after releasing the hub lock.
+        let mut discarded = Vec::new();
         let mut s = self.0.lock().unwrap();
         s.expire();
-        while let Some(q) = s.queue.pop_front() {
+        while let Some(mut q) = s.queue.pop_front() {
+            let photo = match &mut q.act {
+                Act::Send(_, upload) if upload.is_some() => {
+                    discarded.push(upload.take().unwrap());
+                    discarded.last()
+                }
+                _ => None,
+            };
+            let expired = s.deadline.is_some_and(|end| end <= Instant::now());
             let mut devices = s.devices.values();
             let device = devices.find(|d| !s.closed && d.id == q.device);
             let device = device.map(|d| (d.rights, d.kind));
             let authorized = device.is_some_and(|(rights, _)| approve::may(rights, &q.act));
             let mut told = None;
+            // Leaving the queue is final even if the shared tab disappeared.
+            // No other request sees this provisional result while we hold the lock.
+            let receipt_key = (q.device.clone(), q.op);
+            if let Some(receipt) = s.receipts.get_mut(&receipt_key) {
+                receipt.result["state"] = json!("conflict");
+            }
             let Some(at) = s.slots.iter().position(|p| p.id == q.slot) else {
                 continue;
             };
@@ -583,6 +611,7 @@ impl Hub {
             let mut ok = false;
             let mut created = None;
             if authorized
+                && !expired
                 && slot.visible_to(&q.device)
                 && slot.revision == q.rev
                 && tab.turn == slot.turn
@@ -590,17 +619,42 @@ impl Hub {
                 && slot.connection == tab.chat.connection
             {
                 match q.act {
-                    Act::Send(text)
-                        if !slot.busy && !tab.busy && slot.writable() && tab.carry.is_none() =>
+                    Act::Send(text, _)
+                        if !slot.busy
+                            && !tab.busy
+                            && slot.writable()
+                            && slot.session == tab.chat.id
+                            && tab.carry.is_none()
+                            && !tab.runs_there()
+                            && tab.chat.model.as_ref().unwrap_or(&tab.state.model)
+                                == &slot.model =>
                     {
+                        let pictures = photo
+                            .into_iter()
+                            .flat_map(Upload::pictures)
+                            .cloned()
+                            .map(crate::pictures::Shot::from_upload)
+                            .collect();
+                        let message = crate::worker::Message { text, pictures };
                         let draft = std::mem::take(&mut tab.draft);
                         let active = std::mem::replace(&mut app.active, idx);
                         let menu = app.menu.take();
-                        let _ = app.dispatch(Command::Send(text.into()), None);
+                        // Run the automatic checkpoint for this tab without
+                        // moving the desktop user's keyboard or scroll position.
+                        let behind = std::mem::replace(&mut app.behind, true);
+                        let sent = app.dispatch(Command::Send(message), None);
+                        app.behind = behind;
                         app.menu = menu;
                         app.active = active;
                         app.tabs[idx].draft = draft;
-                        ok = app.tabs[idx].turn != slot.turn;
+                        ok = app.tabs[idx].turn != slot.turn && app.tabs[idx].busy;
+                        if ok {
+                            tasks.push(sent);
+                        }
+                        if ok && photo.is_some() {
+                            discarded.pop().unwrap().commit();
+                            tasks.push(app.tabs[idx].read_pictures());
+                        }
                     }
                     Act::Stop if tab.busy && !tab.cancelled => {
                         if let Some(w) = &tab.worker {
@@ -651,8 +705,8 @@ impl Hub {
                 slot.owner = Some(q.device.clone());
                 s.slots.push(slot)
             }
-            if let Some(receipt) = s.receipts.get_mut(&(q.device, q.op)) {
-                receipt.result["state"] = json!(if ok { "accepted" } else { "conflict" });
+            if ok && let Some(receipt) = s.receipts.get_mut(&receipt_key) {
+                receipt.result["state"] = json!("accepted");
             }
             if let Some(line) = told {
                 s.tell(line)

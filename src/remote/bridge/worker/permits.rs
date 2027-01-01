@@ -44,6 +44,47 @@ fn question() -> Ask {
 }
 
 #[test]
+fn a_named_codex_turn_keeps_its_receipt_when_cancelled_before_the_first_word() {
+    for named in [false, true] {
+        let (mut slot, mut out) = turn(Provider::Codex, true);
+        let path = std::env::temp_dir().join(random_code().unwrap());
+        std::fs::create_dir(&path).unwrap();
+        let ticket = Ticket {
+            id: "a".repeat(32),
+            path: path.clone(),
+            persistent: false,
+            provider: "codex".into(),
+            revision: 1,
+            session: "session".into(),
+            account: Default::default(),
+            own: false,
+        };
+        slot.progress.lock().unwrap().delivery = Some(Tracker::begin(ticket).unwrap());
+        out.event(Event::Session("session".into()));
+        if named {
+            out.event(Event::Mark(fork::Fork::new("session", Some("turn"))));
+        }
+        out.event(Event::Mark(None));
+        slot.stop();
+        settle(
+            slot.chat.clone(),
+            Err("stop".into()),
+            &assistant(),
+            &mut out,
+            &mut None,
+        );
+        let status = std::fs::read(path.join("status")).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        let state = parse(&status).unwrap();
+        assert_eq!(state["state"].text(), "cancelled");
+        assert_eq!(
+            state["delivery"].text(),
+            if named { "accepted" } else { "unknown" }
+        );
+    }
+}
+
+#[test]
 fn an_answer_counts_once_and_only_for_its_own_request() {
     let (mut slot, mut out) = turn(Provider::Codex, true);
     assert!(out.questions());
@@ -73,6 +114,27 @@ fn an_answer_counts_once_and_only_for_its_own_request() {
     assert_eq!(out.decision(), Some((2, Answer::Deny)));
     assert_eq!(out.decision(), None);
     assert!(slot.answer(second, Answer::Allow).is_err());
+}
+
+#[test]
+fn polling_never_postpones_a_remote_command_deadline() {
+    let (mut slot, mut out) = turn(Provider::Codex, true);
+    assert!(out.request(1, &command()).is_none());
+    let deadline = slot.progress.lock().unwrap().permits[0].until;
+    assert!(deadline <= Instant::now() + Duration::from_secs(30 * 60));
+    let soon = Instant::now() + Duration::from_secs(15);
+    slot.progress.lock().unwrap().permits[0].until = soon;
+    for _ in 0..3 {
+        let result = slot.poll(0, None).unwrap();
+        let v = parse(result.as_bytes()).unwrap();
+        let token = v["permits"].items()[0]["token"].text();
+        let left = v["permit_seconds"][token].number::<u64>().unwrap();
+        assert!((1..=15).contains(&left));
+        assert_eq!(slot.progress.lock().unwrap().permits[0].until, soon);
+    }
+    slot.progress.lock().unwrap().permits[0].until = Instant::now();
+    assert_eq!(out.decision(), Some((1, Answer::Deny)));
+    assert!(out.decision().is_none());
 }
 
 #[test]
@@ -207,6 +269,40 @@ fn a_tool_server_that_does_not_start_is_told_over_ssh_too() {
 }
 
 #[test]
+fn what_keeps_an_answer_from_coming_is_told_over_ssh_too() {
+    for told in [
+        "Codex’in otomatik denetimi uyardı: too many requests",
+        "Claude konuşmayı özetleyemedi, sohbet olduğu gibi duruyor: too short",
+        "Bir hook mesajını durdurdu, asistan onu okumadı: a secret",
+        "Bu yanıt başka bir modelden geliyor: claude-b",
+        "Codex hedefte durdu, hedefin token bütçesi bitti.",
+    ] {
+        let (mut slot, mut out) = turn(Provider::Claude, true);
+        out.event(Event::Notice(told.into()));
+        let reply = slot.poll(0, None).unwrap();
+        let reply = parse(reply.as_bytes()).unwrap();
+        assert_eq!(reply["reply"]["notice"].text(), told);
+    }
+}
+
+#[test]
+fn what_the_assistant_said_about_a_failure_comes_with_its_end() {
+    for asks in [true, false] {
+        let (mut slot, mut out) = turn(Provider::Codex, asks);
+        crate::failure::tell(
+            crate::failure::Failure::of(crate::failure::Kind::Unknown),
+            "needs a newer version",
+            &mut out,
+        );
+        slot.progress.lock().unwrap().active = false;
+        let told = slot.poll(0, None).unwrap();
+        let told = parse(told.as_bytes()).unwrap();
+        let reason = if asks { "needs a newer version" } else { "" };
+        assert_eq!(told["failure_reason"].text(), reason);
+    }
+}
+
+#[test]
 fn the_plan_of_a_turn_reaches_the_window_when_the_turn_ends() {
     let plan = "# Plan\n\n1. \"Şema\"yı yaz.";
     let (mut slot, mut out) = turn(Provider::Codex, true);
@@ -224,18 +320,17 @@ fn the_plan_of_a_turn_reaches_the_window_when_the_turn_ends() {
 }
 
 #[test]
-fn a_request_waits_as_long_as_a_window_looks_at_the_chat() {
+fn an_open_question_outlives_the_permission_deadline() {
     let (mut slot, mut out) = turn(Provider::Claude, true);
     assert_eq!(out.patience(), None);
     out.request(1, &question());
-    // The time without a window is nearly over when one looks again.
+    // The permission deadline is irrelevant to a question.
     let soon = Instant::now() + Duration::from_secs(60);
     slot.progress.lock().unwrap().permits[0].until = soon;
     let told = slot.poll(0, None).unwrap();
     let told = parse(told.as_bytes()).unwrap();
     assert!(told["patient"].yes(), "the window counts nothing down");
-    let hours = slot.progress.lock().unwrap().permits[0].until - Instant::now();
-    assert!(hours > Duration::from_secs(60 * 60), "{hours:?}");
+    assert!(!told["permit_seconds"][told["permits"].items()[0]["token"].text()].exists());
     let token = told["permits"].items()[0]["token"].text();
     // Nobody but the user can answer a question, however long no window was there.
     slot.progress.lock().unwrap().permits[0].until = Instant::now();

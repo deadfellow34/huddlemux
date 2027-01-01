@@ -125,6 +125,8 @@ struct Now {
     waits: Option<Mood>,
     failed: Option<i64>,
     agents: usize,
+    /// Commands that were left running and come to an end.
+    jobs: usize,
     since: Option<i64>,
 }
 impl Now {
@@ -166,6 +168,7 @@ impl Now {
             waits: asks.map(|s| s.mood),
             failed: failed.map(|s| s.since),
             agents,
+            jobs: stand.map_or(0, |s| s.jobs),
             since: crew.since.or(begun).filter(|_| runs || agents > 0),
         }
     }
@@ -180,8 +183,10 @@ impl Now {
                 text += &format!(r#","{name}":{at}"#)
             }
         }
-        if self.agents > 0 {
-            text += &format!(r#","agents":{}"#, self.agents)
+        for (name, n) in [("agents", self.agents), ("jobs", self.jobs)] {
+            if n > 0 {
+                text += &format!(r#","{name}":{n}"#)
+            }
         }
         text
     }
@@ -431,6 +436,11 @@ pub(in crate::remote) mod tests {
         last.set(200);
         assert_eq!(more(None, &own), (false, String::new()));
         assert_eq!(more(None, &[plan]), (false, String::new()));
+        // The answer is there, and two commands go on. Nothing is written meanwhile.
+        let mut left = stand(Mood::Idle, 0, 100);
+        (left.tasks, left.jobs) = (3, 2);
+        let jobs = (false, r#","jobs":2"#.to_owned());
+        assert_eq!(more(Some(log(90, false, Some(80), 0)), &[left]), jobs);
         // What stands for another chat says nothing here.
         let other = Stand {
             session: "b1".into(),

@@ -148,6 +148,8 @@ pub enum Msg {
     BringContext(u64),
     Open(usize),
     Focus(u64),
+    ReviewRequests(u64),
+    ReturnToDraft(u64),
     Close(u64),
     /// The next open chat, or the one before.
     Cycle(bool),
@@ -985,7 +987,16 @@ impl Tab {
         {
             return self.next_told(&words);
         }
-        if self.id != wire.id || self.turn != wire.turn || !self.busy {
+        if self.id != wire.id || self.turn != wire.turn {
+            return;
+        }
+        if !self.busy {
+            // The assistant also has something to say between two turns.
+            if let Output::Notice(Event::Notice(words)) = wire.value
+                && !servers::told(&words)
+            {
+                self.notice = words
+            }
             return;
         }
         self.apply_output(wire.value)
@@ -1075,6 +1086,11 @@ impl Tab {
                         && a.failure.is_none()
                     {
                         a.failure = Some(e)
+                    }
+                }
+                Event::Reason(words) => {
+                    if let Some(a) = self.attempt() {
+                        a.reason = words
                     }
                 }
                 Event::Tool(tool) => {
@@ -1189,6 +1205,7 @@ impl Tab {
             Output::Done(chat, result) => {
                 let same_session =
                     chat.id.is_some() && self.interrupt_session() == chat.id.as_deref();
+                self.found_no_way_in(result.is_ok() && !self.cancelled);
                 self.followups.finish_steering();
                 if let Some(why) = self.unsure() {
                     self.followups.halt();
@@ -1507,6 +1524,8 @@ pub(crate) fn bottom() -> Task<Msg> {
 }
 impl App {
     pub fn new() -> (Self, Task<Msg>) {
+        #[cfg(all(test, windows))]
+        crate::testing::prepare_fonts();
         let empty = Chat::at(Connection::Codex, PathBuf::new(), None).expect("empty chat");
         let app = Self {
             ssh: Default::default(),
@@ -2844,6 +2863,10 @@ impl App {
                 return self.peer(crate::remote::Ui::Cancel);
             }
             Msg::Quit => {
+                // This includes the time spent saving, closing the share and stopping workers.
+                crate::threads::quits();
+                let hide =
+                    window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden));
                 self.leave_place();
                 self.waiting = Default::default();
                 self.ssh.close();
@@ -2871,7 +2894,7 @@ impl App {
                 let notes = self.alerts.close();
                 let icon = self.shell.close();
                 let preview = self.extra.preview.close();
-                return blocking(
+                let cleanup = blocking(
                     move || {
                         keep();
                         if let Some(over) = preview {
@@ -2900,6 +2923,7 @@ impl App {
                     },
                     |_| Msg::Closed,
                 );
+                return Task::batch([hide, cleanup]);
             }
             Msg::Keep(event) => return self.keep_event(event),
             Msg::Veil(event) => return self.veil_event(event),
@@ -3110,6 +3134,14 @@ impl App {
                 let task = self.new_tab(chat, title);
                 return Task::batch([task, self.load(true), self.ask_for_left()]);
             }
+            Msg::ReviewRequests(id) => return self.review_requests(id),
+            Msg::ReturnToDraft(id) => {
+                if self.current().id == id {
+                    self.tab().reply.reviewing = false;
+                    self.tab().follow_card(false);
+                    return focus();
+                }
+            }
             Msg::Focus(id) => {
                 self.ssh.stay();
                 let greet = self.welcome_yields();
@@ -3123,6 +3155,8 @@ impl App {
             Msg::Close(id) => {
                 let id = if id == 0 { self.current().id } else { id };
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.closes_log(i);
+                    self.parts_with(i);
                     let _ = self.take_out(i);
                     return self.activate();
                 }
@@ -3451,6 +3485,12 @@ impl App {
             }
             Msg::MenuEnter if self.menu.is_some() => return self.update(Msg::Send),
             Msg::Navigate(down) => return self.navigate(down),
+            Msg::Recall(_) | Msg::Edit(_) | Msg::Send
+                if self.request_hides_composer()
+                    && self.current().front().is_some_and(|r| r.ask.permission()) =>
+            {
+                return Task::none();
+            }
             Msg::Edit(a) => {
                 if let Some(task) = self.edit_answers(&a) {
                     return task;
@@ -3666,12 +3706,7 @@ impl App {
                 }
                 let t = self.current();
                 let reads = t.along.reads();
-                if t.loading
-                    || t.approval.is_some()
-                    || reads
-                    || self.waits_for_paste()
-                    || self.waits_for_files(&Msg::Send)
-                {
+                if t.loading || t.approval.is_some() || reads || self.waits_for_files(&Msg::Send) {
                     return Task::none();
                 }
                 if let Some(action) = self.chosen() {
@@ -3684,7 +3719,7 @@ impl App {
                 }
                 let t = self.current();
                 let text = t.draft.text();
-                let line = text.trim();
+                let line = huddlemux_core::actions::submitted(&text);
                 if line.is_empty() && !t.laden() {
                     return self.answer_card();
                 }
@@ -3771,6 +3806,7 @@ impl App {
                                     Event::Agents(_)
                                         | Event::Chores(_)
                                         | Event::Next(_)
+                                        | Event::Notice(_)
                                         | Event::Servers(_)
                                 ) | Output::Touched(_)
                             ))
@@ -4506,6 +4542,37 @@ mod tests {
         let (mut a, _) = App::new();
         a.tab().chat.cwd = PathBuf::from("/proje");
         a
+    }
+    #[test]
+    fn quit_hides_the_window_before_cleanup_finishes() {
+        use iced::futures::StreamExt;
+        use iced_runtime::{Action, task::into_stream, window::Action as Act};
+        let mut a = app();
+        let supervisor = a.work.clone();
+        let held = supervisor.lock().unwrap();
+        let mut stream = into_stream(a.update(Msg::Quit)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let hidden = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(action) = stream.next().await {
+                    match action {
+                        Action::Window(Act::GetLatest(to)) => {
+                            let _ = to.send(Some(window::Id::unique()));
+                        }
+                        Action::Window(Act::SetMode(_, window::Mode::Hidden)) => return true,
+                        Action::Output(Msg::Closed) => break,
+                        _ => (),
+                    }
+                }
+                false
+            })
+            .await
+        });
+        drop(held);
+        assert_eq!(hidden.ok(), Some(true));
     }
     #[test]
     fn concurrent_archive_refreshes_coalesce_and_preserve_full_request() {

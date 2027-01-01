@@ -85,18 +85,20 @@ fn line_endings_that_changed_after_the_turn_stay() {
 #[test]
 fn files_from_the_second_in_which_the_index_was_written() {
     let lab = Lab::new();
-    let time = SystemTime::now() - Duration::from_secs(60);
-    let stamp = |name: &str| {
+    let stamp = |name: &str, time| {
         let file = fs::File::options().write(true).open(lab.path(name));
         file.unwrap().set_modified(time).unwrap();
     };
     let add = |name: &str| {
         lab.git(&["config", "core.autocrlf", "false"]);
         lab.write(name, format!("{name}\r\niki\r\n"));
-        stamp(name);
+        // Match the index time without making a newly created file
+        // appear older than the snapshot on filesystems using mtime.
+        let time = SystemTime::now();
+        stamp(name, time);
         lab.git(&["add", name]);
         lab.git(&["config", "core.autocrlf", "true"]);
-        stamp(".git/index");
+        stamp(".git/index", time);
     };
     add("eski.txt");
     // Only for a new file our index has to be written.

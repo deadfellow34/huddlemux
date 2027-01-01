@@ -270,26 +270,65 @@ pub struct Look {
     pub bytes: u64,
     /// The one that was used last comes last.
     pub chats: Vec<Held>,
+    incomplete: bool,
 }
-/// Looks through the folder. What cannot be read is passed over, links are not followed.
+impl Look {
+    pub(super) fn complete(&self) -> Result<(), &'static str> {
+        if self.incomplete {
+            return Err("Sohbet klasörlerinin tümü okunamadı. İzinleri denetleyip yeniden dene.");
+        }
+        Ok(())
+    }
+}
+/// Only a whole listing can determine which chats are at risk.
 pub fn look(projects: &Path) -> Look {
+    scan(projects, None).unwrap_or_else(|_| Look {
+        incomplete: true,
+        ..Look::default()
+    })
+}
+/// A fresh lower bound is enough to decide whether deletion is still necessary.
+pub(super) fn over_limit(projects: &Path, limit: u64) -> io::Result<bool> {
+    Ok(scan(projects, Some(limit))?.bytes > limit)
+}
+fn scan(projects: &Path, limit: Option<u64>) -> io::Result<Look> {
     let mut look = Look::default();
-    for project in items(projects) {
-        if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
+    #[cfg(test)]
+    if projects.with_file_name("quota-padding").exists() {
+        look.bytes = super::GB;
+    }
+    let projects = match fs::read_dir(projects) {
+        // A new account may not have any chats yet. A disconnected link is different.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !projects.is_symlink() => return Ok(look),
+        entries => entries?,
+    };
+    for project in projects {
+        let project = project?;
+        if !project.file_type()?.is_dir() {
             look.bytes += size(&project.path(), DEEP).0;
             continue;
         }
         let name = project.file_name();
-        let name = name.to_str();
-        for item in items(&project.path()) {
-            let (bytes, last) = size(&item.path(), DEEP);
-            look.bytes += bytes;
+        for item in fs::read_dir(project.path())? {
+            let item = item?;
+            if let Some(limit) = limit {
+                look.bytes = look.bytes.saturating_add(size(&item.path(), DEEP).0);
+                if look.bytes > limit {
+                    return Ok(look);
+                }
+                continue;
+            }
             let own = item.file_name();
             let id = own.to_str().and_then(|own| own.strip_suffix(".jsonl"));
-            let usual = item.file_type().is_ok_and(|kind| kind.is_file());
-            let Some((project, id)) = name.zip(id).filter(|(_, id)| usual && chat_id(id)) else {
+            let usual = item.file_type()?.is_file();
+            let Some(id) = id.filter(|id| usual && chat_id(id)) else {
+                look.bytes += size(&item.path(), DEEP).0;
                 continue;
             };
+            let project = name.to_str().ok_or_else(strange)?;
+            let meta = item.metadata()?;
+            let (bytes, last) = (meta.len(), meta.modified()?);
+            look.bytes += bytes;
             let (beside, newer) = size(&item.path().with_extension(""), DEEP);
             look.chats.push(Held {
                 project: project.to_owned(),
@@ -302,7 +341,7 @@ pub fn look(projects: &Path) -> Look {
     }
     look.chats
         .sort_by(|a, b| (a.last, &a.id).cmp(&(b.last, &b.id)));
-    look
+    Ok(look)
 }
 fn items(dir: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
     fs::read_dir(dir).into_iter().flatten().flatten()

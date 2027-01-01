@@ -95,6 +95,7 @@ pub struct Restore {
 struct Content {
     file: Arc<File>,
     back: BTreeMap<String, Back>,
+    usual: [Option<u32>; 2],
 }
 
 fn names(file: &FileChange) -> impl Iterator<Item = &str> {
@@ -104,6 +105,47 @@ fn names(file: &FileChange) -> impl Iterator<Item = &str> {
 fn inside(path: &str) -> bool {
     let normal = |c| matches!(c, Component::Normal(n) if !n.eq_ignore_ascii_case(".git"));
     !path.is_empty() && Path::new(path).components().all(normal)
+}
+
+/// Keep the exact comparison that supplied the names, including any pairs
+/// that must be restored together. Other files may have changed independently.
+pub(in crate::git) struct Selection<'a> {
+    store: &'a Store,
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+    compared: Arc<Compared>,
+}
+impl Store {
+    pub(in crate::git) fn selected<'a>(
+        &'a self,
+        before: &'a Snapshot,
+        after: &'a Snapshot,
+        names: &BTreeSet<String>,
+    ) -> Result<Selection<'a>, String> {
+        let compared = self.0.compare_paths(before, after, Some(names))?;
+        Ok(Selection {
+            store: self,
+            before,
+            after,
+            compared,
+        })
+    }
+}
+impl Selection<'_> {
+    pub(in crate::git) fn changes(&self) -> &[FileChange] {
+        &self.compared.files
+    }
+
+    pub(in crate::git) fn look(&self, dir: &Path, paths: &[String]) -> Result<Restore, String> {
+        Restore::from_comparison(
+            self.store,
+            dir,
+            self.before,
+            self.after,
+            paths,
+            self.compared.clone(),
+        )
+    }
 }
 
 impl Restore {
@@ -135,9 +177,20 @@ impl Restore {
         after: &Snapshot,
         paths: &[String],
     ) -> Result<Self, String> {
+        let compared = store.0.compare(before, after)?;
+        Self::from_comparison(store, dir, before, after, paths, compared)
+    }
+
+    fn from_comparison(
+        store: &Store,
+        dir: &Path,
+        before: &Snapshot,
+        after: &Snapshot,
+        paths: &[String],
+        compared: Arc<Compared>,
+    ) -> Result<Self, String> {
         let dir = std::path::absolute(dir)
             .map_err(|e| format!("Klasör yolu geçersiz. Klasörü yeniden seç. {e}"))?;
-        let compared = store.0.compare(before, after)?;
         let mut wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
         if wanted.is_empty() {
             return Err("Geri almak için en az bir dosya seç.".into());
@@ -363,7 +416,11 @@ impl Restore {
         let look = disk.looks.get(path).cloned();
         let expected = self.merged.get(path).map(|(e, _)| e).or(new.as_ref());
         let (same, now) = match (expected, disk.files.get(name)) {
-            (Some(new), Some(now)) => (new.same(now) && look.is_some(), look),
+            (Some(new), Some(now)) => {
+                let same =
+                    new.same(now) && look.as_ref().is_some_and(|l| self.same_mode(path, new, l));
+                (same, look)
+            }
             // Something that is not recorded may lie there. See [`Self::make_room`].
             (None, None) => (true, None),
             _ => (false, None),
@@ -380,6 +437,21 @@ impl Restore {
         };
         let path = path.into();
         Ok(Step { path, now, back })
+    }
+
+    /// Git compares only the executable bit. A chmod after the snapshot
+    /// must not be lost when the old contents are installed again.
+    fn same_mode(&self, path: &str, expected: &Entry, look: &Look) -> bool {
+        if !cfg!(unix) || expected.mode == LINK {
+            return true;
+        }
+        let mode = if self.merged.contains_key(path) {
+            self.content.back.get(path).and_then(|back| back.mode)
+        } else {
+            let usual = self.content.usual[usize::from(expected.mode & 0o111 != 0)];
+            self.after.0.modes.get(path.as_bytes()).copied().or(usual)
+        };
+        mode.is_some() && mode == look.mode
     }
 }
 
@@ -419,7 +491,7 @@ impl Content {
                 }
             }
         }
-        Ok(Self { file, back })
+        Ok(Self { file, back, usual })
     }
 }
 

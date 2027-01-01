@@ -25,8 +25,9 @@ pub(super) fn field(rows: &[Chore], pages: &pages::Pages, steps: Option<Steps>) 
         // The address can hold a word that opens the page, so it goes the way of the words.
         let page = pages.of(&c.id).filter(|_| words);
         let page = page.map_or_else(String::new, |url| format!(r#","page":{}"#, quote(url)));
+        let later = if c.planned { r#","planned":true"# } else { "" };
         format!(
-            r#"{{"id":"{}","title":{},"age":{},"ends":{},"workflow":{}{page}}}"#,
+            r#"{{"id":"{}","title":{},"age":{},"ends":{},"workflow":{}{later}{page}}}"#,
             name(c),
             quote(if words { &c.title } else { "" }),
             c.since.elapsed().as_secs(),

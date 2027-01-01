@@ -32,8 +32,10 @@ pub(crate) struct Store {
     /// Files of windows that are gone. They go as soon as what they say stands
     /// in the own file, so nothing is lost when Ortak ends before that.
     taken: Vec<(PathBuf, Lock)>,
-    /// The newest state that was written.
+    /// The last successful write or requested clear. Older writes cannot pass it.
     ticket: u64,
+    /// A failed clear still blocks older writes, but shutdown may retry it.
+    retry_clear: bool,
 }
 /// What a window finds when it starts.
 #[derive(Debug)]
@@ -240,6 +242,7 @@ impl Store {
                 _lock: lock,
                 taken,
                 ticket: 0,
+                retry_clear: false,
             },
             kept: kept.into_iter().reduce(Kept::join),
             aside,
@@ -304,6 +307,7 @@ impl Store {
                 _lock: lock,
                 taken,
                 ticket: 0,
+                retry_clear: false,
             },
             kept: kept.into_iter().reduce(Kept::join),
             aside,
@@ -344,16 +348,23 @@ impl Store {
         system::private(&self.home).map_err(why)?;
         system::atomic(&self.file, kept.encode().as_bytes()).map_err(why)?;
         self.ticket = ticket;
+        self.retry_clear = false;
         // Windows removes none that somebody reads just now. It is tried with the next state.
         self.taken.retain(|(file, _)| gone(file).is_err());
         Ok(())
     }
     /// Removes the file. A state from before that is not written any more.
     pub fn clear(&mut self, ticket: u64) -> Result<(), String> {
-        self.ticket = self.ticket.max(ticket);
+        // Saving may already have been turned back on and written a newer draft.
+        if self.ticket > ticket || self.ticket == ticket && !self.retry_clear {
+            return Ok(());
+        }
+        self.ticket = ticket;
         // Now `forget` finds them.
         self.taken.clear();
-        gone(&self.file).and(forget(&self.home))
+        let done = gone(&self.file).and(forget(&self.home));
+        self.retry_clear = done.is_err();
+        done
     }
 }
 /// The computer `old` is called `id` now, and its window is not open: the file for the new
@@ -634,6 +645,30 @@ pub(super) mod tests {
         assert!(told.contains("Huddlemux klasörü"), "{told}");
         let left = ["desktop-keep-2.json", "desktop-keep-aside-1.json"];
         assert_eq!(home.files(), left);
+    }
+    #[test]
+    fn a_failed_clear_can_retry_the_same_ticket_without_allowing_stale_writes() {
+        let home = Home::new("clear-retry");
+        let mut store = home.open().store;
+        let old = draft("eski taslak", 1);
+        store.write(&old, 1).unwrap();
+        let path = home.0.join("desktop-keep.json");
+        let aside = home.0.join("paused");
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.clear(3).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        let stale = draft("geciken", 2);
+        store.write(&stale, 2).unwrap();
+        assert!(store.checkpoint(&stale, 2).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old.encode());
+        store.clear(3).unwrap();
+        assert!(!path.exists());
+        let new = draft("yeni taslak", 4);
+        store.write(&new, 4).unwrap();
+        store.clear(3).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), new.encode());
     }
     #[test]
     fn a_reason_says_what_to_do() {

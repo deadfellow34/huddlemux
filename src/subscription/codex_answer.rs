@@ -50,7 +50,18 @@ impl Answer {
     }
     /// `text` is the whole item. One that did not come in pieces is shown now.
     pub fn done(&mut self, item: &str, text: &str, out: &mut dyn Sink) {
+        // A retry can arrive whole. Treat its first words just like a delta,
+        // closing any fence in the abandoned item before showing the retry.
+        if self.broke && !self.writes(item) {
+            self.delta(item, text, out)
+        }
         if self.writes(item) {
+            // The final snapshot may contain a tail that never streamed.
+            if let Some(rest) = text.strip_prefix(&self.said)
+                && !rest.is_empty()
+            {
+                out.push(&self.pieces.next(rest))
+            }
             (self.open, self.broke) = (None, false)
         } else {
             self.pieces.split();
@@ -74,6 +85,33 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/src/subscription/codex_answer/broken.txt"
     );
+
+    #[test]
+    fn a_codex_completion_fills_only_the_missing_tail_of_its_own_item() {
+        for (final_text, expected) in [
+            ("İlk söz ve son.", "İlk söz ve son.\n"),
+            ("İlk söz", "İlk söz\n"),
+            ("Changed", "İlk söz\n"),
+        ] {
+            let (mut answer, mut window) = (Answer::default(), Window::new());
+            answer.delta("a", "İlk söz", &mut window);
+            answer.done("a", final_text, &mut window);
+            assert_eq!(window.said, expected);
+        }
+    }
+
+    #[test]
+    fn a_whole_retry_closes_the_interrupted_codex_code_block() {
+        let (mut answer, mut window) = (Answer::default(), Window::new());
+        answer.delta("a", "```rust\nfn a() {", &mut window);
+        answer.broke();
+        answer.done("b", "Yeni", &mut window);
+        answer.delta("c", "Son", &mut window);
+        assert_eq!(
+            window.said,
+            format!("```rust\nfn a() {{\n```[{AGAIN}]\n\nYeni\n\nSon")
+        );
+    }
 
     #[test]
     fn an_answer_that_codex_writes_again_does_not_stand_glued_behind_its_first_half() {

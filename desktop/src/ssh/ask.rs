@@ -54,16 +54,6 @@ fn reply(token: &str, asked: &Ask, answer: Answer, whole: bool) -> (Value, Optio
     let lost = !whole && matches!(answer, Answer::DenyWith(_));
     (request, lost.then_some(ask::UNSENT))
 }
-impl Tab {
-    /// An answer did not get there. The host names all that still waits with its next word,
-    /// and what has no card is new to this window then.
-    pub(super) fn asks_again(&mut self) {
-        let shown: Vec<_> = self.pending.iter().map(|p| p.key).collect();
-        if let Some(s) = &mut self.ssh {
-            s.tokens.retain(|key, _| shown.contains(key))
-        }
-    }
-}
 impl App {
     /// Sends the answer to a request of this tab. The host checks it again before
     /// the agent gets it.
@@ -89,7 +79,8 @@ impl App {
         if let Some(lost) = lost {
             t.notice = lost.into()
         }
-        self.ssh_request(id, Op::Decision, request)
+        t.ssh.as_mut().unwrap().deciding.insert(key);
+        self.ssh_request(id, Op::Decision(key), request)
     }
 }
 
@@ -187,6 +178,66 @@ mod tests {
         ] {
             assert!(!whole(&old));
         }
+    }
+
+    #[test]
+    fn manual_refresh_recovers_the_live_card_without_resending_or_approving() {
+        let (mut a, _) = App::new();
+        a.far("Ofis", "/srv/project".into());
+        let sent = a.far_tells_back(|v| {
+            json!({
+                "reply": {"v":1,"revision":v["revision"],"active":true,"delta":"","offset":0},
+                "permits":[{"token":"a".repeat(24),"action":"Komut","detail":"cargo test"}],
+                "patient":true
+            })
+        });
+        a.tab().busy = true;
+        a.tab().ssh.as_mut().unwrap().key = 7;
+        let initial = a.ssh_pulse();
+        crate::testing::run(&mut a, initial, |msg| matches!(msg, Msg::Ssh(_)));
+        assert_eq!(a.current().pending.len(), 1, "{:?}", sent.lock().unwrap());
+        sent.lock().unwrap().clear();
+        let t = a.tab();
+        let id = t.id;
+        let key = t.pending[0].key;
+        t.pending.clear();
+        let target = t.ssh.as_mut().unwrap();
+        target.quiet_polls = 20;
+        target.last_poll = Some(Instant::now());
+        let actions = a.update(Msg::ReviewRequests(id));
+        crate::testing::run(&mut a, actions, |msg| matches!(msg, Msg::Ssh(_)));
+        assert_eq!(a.current().pending.len(), 1);
+        assert_ne!(a.current().pending[0].key, key);
+        let calls = sent.lock().unwrap();
+        assert_eq!(calls.iter().filter(|v| v["op"] == "poll").count(), 1);
+        assert!(
+            !calls
+                .iter()
+                .any(|v| v["op"] == "answer" || v["op"] == "send")
+        );
+    }
+
+    #[test]
+    fn only_the_failed_answer_reopens_when_two_are_pending() {
+        let (mut a, _) = App::new();
+        a.far("Ofis", "/srv/project".into());
+        let _heard = a.far_hears();
+        let both = json!({"permits":[
+            {"token":"a".repeat(24),"action":"Komut","detail":"ls"},
+            {"token":"b".repeat(24),"action":"Komut","detail":"pwd"}
+        ]});
+        let _ = a.far_tells_of(true, both.clone());
+        for _ in 0..2 {
+            a.tab().reply.rest();
+            let t = a.current();
+            let key = (t.id, t.turn, t.pending[0].key);
+            let _ = a.update(Msg::Permit(key, Act::Give(Answer::Deny)));
+        }
+        assert!(a.current().pending.is_empty());
+        let _ = a.far_misses_the_answer();
+        let _ = a.far_tells_of(true, both);
+        assert_eq!(a.current().pending.len(), 1);
+        assert_eq!(a.current().pending[0].ask.detail, "pwd");
     }
 
     #[test]

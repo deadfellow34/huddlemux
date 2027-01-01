@@ -132,7 +132,7 @@ impl Asked {
         self.run(v, move || {
             let _coming = coming;
             Checkpoint::capture(&dir, &label)?;
-            Ok(checkpoint::encode_list(&Checkpoint::list(&dir)))
+            Ok(checkpoint::encode_list(&Checkpoint::list(&dir)?))
         })
     }
     /// An older window waits for the answer itself.

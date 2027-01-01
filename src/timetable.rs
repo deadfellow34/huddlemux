@@ -25,7 +25,7 @@ pub fn minutes(clock: &str) -> Option<u32> {
 pub fn due(now: i64, at: u32, days: u8, last: i64) -> Option<i64> {
     let (day, bit, minute) = moment(now);
     let late = |since: Option<u32>| since.is_some_and(|late| late <= LATE);
-    if last != day && days & bit != 0 && late(minute.checked_sub(at)) {
+    if (last == 0 || last < day) && days & bit != 0 && late(minute.checked_sub(at)) {
         return Some(day);
     }
     let before = if bit == 1 { 1 << 6 } else { bit >> 1 };
@@ -37,7 +37,7 @@ pub fn due(now: i64, at: u32, days: u8, last: i64) -> Option<i64> {
 /// set it.
 pub fn due_once(now: i64, at: u32, last: i64) -> Option<i64> {
     let late = since(now, at, last);
-    (0..=i64::from(LATE)).contains(&late).then_some(last + 1)
+    (0..=i64::from(LATE)).contains(&late).then(|| last + 1)
 }
 /// Its hour has gone by, and nobody could send it.
 pub fn missed(now: i64, at: u32, last: i64) -> bool {
@@ -46,7 +46,10 @@ pub fn missed(now: i64, at: u32, last: i64) -> bool {
 /// Minutes since the only time of such a one. Less than none: it is still to come.
 fn since(now: i64, at: u32, last: i64) -> i64 {
     let (day, _, minute) = moment(now);
-    (day - last - 1) * 24 * 60 + i64::from(minute) - i64::from(at)
+    day.saturating_sub(last)
+        .saturating_sub(1)
+        .saturating_mul(24 * 60)
+        .saturating_add(i64::from(minute) - i64::from(at))
 }
 /// What counts as the last day of a new one: a time that has gone by is meant for the next
 /// day.
@@ -59,6 +62,22 @@ pub fn begin(now: i64, at: u32) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn out_of_range_last_day_cannot_make_a_once_only_job_due() {
+        let now = time::now();
+        for last in [i64::MIN, i64::MAX] {
+            assert_eq!(due_once(now, 0, last), None);
+            assert_eq!(missed(now, 0, last), last < 0);
+        }
+    }
+
+    #[test]
+    fn a_clock_rollback_does_not_replay_a_daily_message() {
+        let now = time::now();
+        let (day, _, at) = moment(now);
+        assert_eq!(due(now, at, ALL_DAYS, day + 1), None);
+        assert_eq!(due(now, at, ALL_DAYS, day - 1), Some(day));
+    }
     #[test]
     fn a_message_of_the_evening_is_still_sent_after_midnight() {
         let evening = 23 * 60 + 30;

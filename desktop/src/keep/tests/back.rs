@@ -31,6 +31,706 @@ fn undo(a: &mut App) {
 }
 
 #[test]
+fn a_held_message_and_a_full_draft_survive_reopening_without_sending() {
+    let home = Home::new("held-draft");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "held");
+    write_in(&mut a, "first");
+    a.tab().hold();
+    let fresh = "a".repeat(file::TEXT - 6);
+    write_in(&mut a, &fresh);
+    let mut a = again(a, &home);
+    assert_eq!(a.current().draft.text().len(), fresh.len());
+    assert_eq!(a.current().draft.text(), fresh);
+    a.tab()
+        .held_hears(huddlemux_core::archive::follow::State::Runs);
+    assert!(!a.any_held(), "a later terminal turn must not release it");
+    let _ = a.keeping_box(|app| {
+        app.tab().turn += 1;
+        Task::none()
+    });
+    assert!(
+        a.current().held.is_some(),
+        "an unrelated turn cannot consume it"
+    );
+    let id = a.current().id;
+    let _ = a.held_act(crate::held::Act::Back(id));
+    assert!(a.current().held.is_some());
+    assert_eq!(a.current().draft.text(), fresh);
+    write_in(&mut a, "");
+    let _ = a.held_act(crate::held::Act::Back(id));
+    assert_eq!(a.current().draft.text(), "first");
+    assert!(a.current().held.is_none());
+}
+
+#[test]
+fn a_held_message_does_not_displace_a_new_attachment_after_reopening() {
+    let home = Home::new("held-files");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "held");
+    let paths: Vec<_> = (0..huddlemux_core::picture::MOST)
+        .map(|i| home.0.join(format!("held-{i}.png")))
+        .collect();
+    a.tab().pictures = pictures::kept(paths.clone());
+    write_in(&mut a, "first");
+    a.tab().hold();
+    let new = home.0.join("new.png");
+    a.tab().pictures = pictures::kept(vec![new.clone()]);
+    write_in(&mut a, "second");
+    let a = again(a, &home);
+    let a = again(a, &home);
+    let t = a.current();
+    assert_eq!(pictures::paths(&t.pictures), [new]);
+    assert_eq!(
+        pictures::paths(&t.held.as_ref().unwrap().message.pictures),
+        paths
+    );
+    assert_eq!(t.draft.text(), "second");
+    assert!(!a.any_held());
+}
+
+#[test]
+fn an_unconfirmed_message_and_a_draft_with_the_same_words_keep_their_own_files() {
+    for changed in [false, true] {
+        let home = Home::new("unanswered-files");
+        let mut a = start(&home);
+        open(&mut a, Connection::Codex, "kargo");
+        let first = home.0.join("first.png");
+        let later = if changed {
+            home.0.join("second.png")
+        } else {
+            first.clone()
+        };
+        send(&mut a, "Eke bak");
+        a.tab().docs[0].hold(pictures::kept(vec![first.clone()]));
+        a.tab().pictures = pictures::kept(vec![later.clone()]);
+        write_in(&mut a, "Eke bak");
+        let a = again(a, &home);
+        let t = a.current();
+        assert_eq!(t.draft.text(), "Eke bak");
+        assert_eq!(pictures::paths(&t.pictures), [later]);
+        if changed {
+            assert_eq!(waiting(t), ["Eke bak"]);
+            assert_eq!(pictures::paths(t.followups.pictures(1)), [first]);
+            assert!(t.followups.queue.paused && !t.followups.ready);
+        } else {
+            assert!(waiting(t).is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_unconfirmed_message_beside_a_full_queue_never_truncates_the_new_draft() {
+    let home = Home::new("unanswered-full");
+    let mut a = start(&home);
+    open(&mut a, Connection::Codex, "kargo");
+    send(&mut a, "İlk mesaj");
+    queue(&mut a, &["Bekleyen"; file::WAITING]);
+    let fresh = "y".repeat(file::TEXT);
+    write_in(&mut a, &fresh);
+    let a = again(a, &home);
+    let t = a.current();
+    assert_eq!(waiting(t), ["Bekleyen"; file::WAITING]);
+    assert_eq!(t.draft.text().matches('y').count(), file::TEXT);
+    assert_eq!(
+        t.held.as_ref().map(|held| held.message.text.as_str()),
+        Some("İlk mesaj")
+    );
+    assert!(!a.any_held());
+}
+
+#[test]
+fn an_unconfirmed_message_survives_an_occupied_recovery_card_and_full_draft() {
+    for remote in [false, true] {
+        let home = Home::new("recovery-overflow");
+        let open_far = |a: &mut App| {
+            a.far("Ofis", "/srv/proje".into());
+            a.tab().chat.id = Some("uzak".into());
+            look(a);
+        };
+        let mut a = start(&home);
+        if remote {
+            open_far(&mut a);
+        } else {
+            open(&mut a, Connection::Codex, "yerel");
+        }
+        let path = |n: usize| home.0.join(format!("{n}.png"));
+        a.tab().recover_held(crate::worker::Message {
+            text: "Önceki".into(),
+            pictures: pictures::kept(vec![path(1)]),
+        });
+        send(&mut a, "Onaysız");
+        a.tab().docs[0].hold(pictures::kept(vec![path(2)]));
+        if remote {
+            a.tab().ssh.as_mut().unwrap().starting = true;
+        } else {
+            queue(&mut a, &["Bekleyen"; file::WAITING]);
+        }
+        let full = "x".repeat(file::TEXT);
+        a.tab().pictures = pictures::kept(vec![path(3)]);
+        write_in(&mut a, &full);
+        for _ in 0..2 {
+            a = again(a, &home);
+            if remote {
+                open_far(&mut a);
+            } else {
+                assert_eq!(waiting(a.current()), ["Bekleyen"; file::WAITING]);
+            }
+            assert_eq!(a.current().draft.text().matches('x').count(), file::TEXT);
+            assert_eq!(pictures::paths(&a.current().pictures), [path(3)]);
+            assert!(!a.any_held());
+        }
+        let id = a.current().id;
+        for (n, text) in [(1, "Önceki"), (2, "Onaysız")] {
+            a.tab().pictures.clear();
+            write_in(&mut a, "");
+            let _ = a.held_act(crate::held::Act::Back(id));
+            assert_eq!(a.current().draft.text(), text);
+            assert_eq!(pictures::paths(&a.current().pictures), [path(n)]);
+        }
+        assert!(a.current().held.is_none());
+    }
+}
+
+#[test]
+fn recovery_cards_keep_their_click_order_and_read_their_images() {
+    for restart in [false, true] {
+        click_recovery_cards(restart);
+    }
+}
+
+fn click_recovery_cards(restart: bool) {
+    let home = Home::new("recovery-order");
+    let mut a = start(&home);
+    let path = |n: usize| home.0.join(format!("{n}.png"));
+    for (n, text) in [(1, "Bir"), (2, "İki")] {
+        image::RgbImage::new(3, 3).save(path(n)).unwrap();
+        a.tab().recover_held(crate::worker::Message {
+            text: text.into(),
+            pictures: pictures::kept(vec![path(n)]),
+        });
+    }
+    image::RgbImage::new(3, 3).save(path(3)).unwrap();
+    a.tab().pictures = pictures::kept(vec![path(3)]);
+    write_in(&mut a, "Taslak");
+    let mut a = again(a, &home);
+    for (n, text) in ["Bir\n\nTaslak", "Bir\n\nİki\n\nTaslak"]
+        .into_iter()
+        .enumerate()
+    {
+        if n == 1 && restart {
+            a = again(a, &home);
+        }
+        let id = a.current().id;
+        let task = a.held_act(crate::held::Act::Back(id));
+        run(&mut a, task, |msg| matches!(msg, Msg::Picture(_)));
+        assert_eq!(a.current().draft.text(), text);
+    }
+    let t = a.current();
+    assert_eq!(pictures::paths(&t.pictures), [path(1), path(2), path(3)]);
+    assert!(t.pictures.iter().all(|s| s.drawn()));
+    assert!(t.held.is_none() && !t.busy && waiting(t).is_empty());
+}
+
+#[test]
+fn absent_or_stale_recovery_boundaries_never_reorder_a_saved_draft() {
+    for change in ["words", "utf8", "file", "version", "count", "legacy"] {
+        let home = Home::new("recovery-stale");
+        let mut a = start(&home);
+        a.tab().recover_held(crate::worker::Message {
+            text: "Bir".into(),
+            pictures: pictures::kept(vec![home.0.join("one.png")]),
+        });
+        a.tab().recover_held("İki".into());
+        write_in(&mut a, "Taslak");
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        let mut saved = a.kept();
+        drop(a);
+        let draft = &mut saved.chats[0].words;
+        match change {
+            "words" => draft.text = "Yaz\n\nTaslak".into(),
+            "utf8" => draft.text = "Bağ\n\nTaslak".into(),
+            "file" => draft.pictures[0].path = home.0.join("two.png"),
+            "version" => draft.pictures[0].version = Some("new".into()),
+            "count" => draft.restored.as_mut().unwrap().files = usize::MAX,
+            _ => draft.restored = None,
+        }
+        let expected = format!("İki\n\n{}", draft.text);
+        let pictures = draft.pictures.clone();
+        let (saved, _) = Kept::decode(saved.encode().as_bytes()).unwrap();
+        let mut a = start(&home);
+        let _ = a.come_back(saved);
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        assert_eq!(a.current().draft.text(), expected, "{change}");
+        assert_eq!(pictures::selections(&a.current().pictures), pictures);
+    }
+}
+
+#[test]
+fn recovery_does_not_rebuild_an_edited_or_detached_prefix_after_restart() {
+    for change in ["edit", "remove", "replace", "suffix"] {
+        let home = Home::new("recovery-edited");
+        let mut a = start(&home);
+        let path = home.0.join("one.png");
+        a.tab().recover_held(crate::worker::Message {
+            text: "Bir".into(),
+            pictures: pictures::kept(vec![path.clone()]),
+        });
+        a.tab().recover_held("İki".into());
+        write_in(&mut a, "Taslak");
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        let expected = match change {
+            "edit" => {
+                write_in(&mut a, "Yaz\n\nTaslak");
+                "İki\n\nYaz\n\nTaslak"
+            }
+            "suffix" => {
+                write_in(&mut a, "Bir\n\nYeni");
+                "Bir\n\nİki\n\nYeni"
+            }
+            _ => {
+                a.tab().pictures.clear();
+                if change == "replace" {
+                    a.tab().pictures = pictures::kept(vec![path.clone()]);
+                }
+                "İki\n\nBir\n\nTaslak"
+            }
+        };
+        let mut a = again(a, &home);
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        assert_eq!(a.current().draft.text(), expected, "{change}");
+        assert_eq!(a.current().pictures.len(), usize::from(change != "remove"));
+    }
+}
+
+#[test]
+fn a_drawing_on_a_recovered_photo_survives_the_next_card() {
+    for restart in [false, true] {
+        let home = Home::new("recovery-drawing");
+        let mut a = start(&home);
+        let edited = home.0.join("drawing.png");
+        image::RgbImage::new(3, 3).save(&edited).unwrap();
+        a.tab().recover_held(crate::worker::Message {
+            text: "Bir".into(),
+            pictures: pictures::kept(vec![home.0.join("one.png")]),
+        });
+        a.tab().recover_held("İki".into());
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        let key = a.current().pictures[0].key();
+        let path = edited.clone();
+        let task = a.swap_picture(key, move || Ok(path));
+        run(&mut a, task, |msg| matches!(msg, Msg::Picture(_)));
+        assert_eq!(a.current().pictures[0].file.path, edited);
+        if restart {
+            a = again(a, &home);
+        }
+        let id = a.current().id;
+        let _ = a.held_act(crate::held::Act::Back(id));
+        assert_eq!(pictures::paths(&a.current().pictures), [edited]);
+        assert_eq!(a.current().draft.text(), "İki\n\nBir");
+    }
+}
+
+fn tracked_chat(a: &mut App) {
+    a.far("Ofis", "/srv/proje".into());
+    a.ssh
+        .links
+        .values_mut()
+        .next()
+        .unwrap()
+        .features
+        .push("delivery-v1".into());
+    a.tab().chat.id = Some("uzak".into());
+    a.tab().ssh.as_mut().unwrap().key = 7;
+    look(a);
+}
+
+fn tracked_reply(a: &App, op: Op, reply: Result<serde_json::Value, String>) -> Msg {
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    crate::ssh::message(Ui::Result(
+        0,
+        s.space.clone(),
+        t.id,
+        t.turn,
+        op,
+        reply.map(|v| (s.seq + 1, v)),
+    ))
+}
+
+fn lost_send(a: &mut App, text: &str, file: PathBuf) -> String {
+    let heard = a.far_hears();
+    // The file arrived, but the answer to the send was lost.
+    a.tab().ssh.as_mut().unwrap().files.push("a".repeat(24));
+    let message = crate::worker::Message {
+        text: text.into(),
+        pictures: pictures::kept(vec![file]),
+    };
+    let task = a.ssh_dispatch(crate::worker::Command::Send(message), None);
+    let _ = crate::testing::answers(task);
+    a.tab().ssh.as_mut().unwrap().files.clear();
+    let requests = heard.lock().unwrap();
+    let req = requests.iter().find(|v| v["op"] == "send").unwrap();
+    let ticket = req["delivery_id"].as_str().unwrap().to_owned();
+    drop(requests);
+    let _ = a.update(tracked_reply(a, Op::Run, Err("lost".into())));
+    a.tab().docs.clear();
+    assert!(!a.current().busy && a.current().ssh.as_ref().unwrap().delivery.needs_recovery());
+    ticket
+}
+
+#[test]
+fn tracked_delivery_only_outstanding_messages_survive_restart_in_send_order() {
+    use serde_json::json;
+    for accepted in [None, Some(0usize), Some(1)] {
+        let home = Home::new("tracked-restart");
+        let mut a = start(&home);
+        tracked_chat(&mut a);
+        let files = [home.0.join("one.png"), home.0.join("two.png")];
+        let tickets = [
+            lost_send(&mut a, "Aynı", files[0].clone()),
+            lost_send(&mut a, "Aynı", files[1].clone()),
+        ];
+        for (i, op) in [Op::PriorReceipt, Op::Receipt].into_iter().enumerate() {
+            let status = if accepted == Some(i) {
+                "accepted"
+            } else {
+                "received"
+            };
+            let receipt = json!({"delivery_id":tickets[i],"delivery":status,"state":"running"});
+            let _ = a.update(tracked_reply(&a, op, Ok(receipt)));
+        }
+        write_in(&mut a, "Taslak");
+        let mut a = again(a, &home);
+        tracked_chat(&mut a);
+        let t = a.current();
+        assert_eq!(t.draft.text(), "Taslak");
+        assert!(!a.any_held() && !t.busy && waiting(t).is_empty());
+        let held = t
+            .held
+            .as_ref()
+            .expect("unconfirmed uploads must stay local");
+        let cards = std::iter::once(&held.message).chain(&held.more);
+        let actual: Vec<_> = cards.flat_map(|m| pictures::paths(&m.pictures)).collect();
+        let expected: Vec<_> = files
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, file)| (accepted != Some(i)).then_some(file))
+            .collect();
+        assert_eq!(actual, expected);
+        a.page = crate::app::Page::Chat;
+        let labels = Window::new().texts(&a);
+        assert!(labels.iter().any(|word| word.contains("Kutuya yaz")));
+        assert!(
+            !labels
+                .iter()
+                .any(|word| word.contains("Henüz gönderilmedi"))
+        );
+        assert!(labels.iter().any(|word| word.contains("Teslimi denetle")));
+    }
+}
+
+#[test]
+fn tracked_delivery_final_receipts_schedule_a_save_for_current_and_prior_sends() {
+    use serde_json::json;
+    let home = Home::new("tracked-debounce");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    let old = lost_send(&mut a, "Bir", home.0.join("one.png"));
+    let new = lost_send(&mut a, "İki", home.0.join("two.png"));
+    for (op, ticket) in [(Op::PriorReceipt, old), (Op::Receipt, new)] {
+        let receipt = json!({"delivery_id":ticket, "delivery":"accepted", "state":"done"});
+        let msg = tracked_reply(&a, op, Ok(receipt));
+        assert!(a.keep_watch(&msg).touched);
+        let _ = a.update(msg);
+    }
+    assert!(words(a.current(), None).is_empty());
+}
+
+#[test]
+fn tracked_delivery_live_output_retires_the_recovery_copy_before_the_receipt() {
+    use serde_json::json;
+    for (active, delta) in [(true, "ok"), (false, "")] {
+        let home = Home::new("tracked-live");
+        let mut a = start(&home);
+        tracked_chat(&mut a);
+        let heard = a.far_hears();
+        let task = a.ssh_dispatch(crate::worker::Command::Send("İlk".into()), None);
+        let _ = crate::testing::answers(task);
+        let requests = heard.lock().unwrap();
+        let req = requests.iter().find(|v| v["op"] == "send").unwrap();
+        let ticket = req["delivery_id"].clone();
+        drop(requests);
+        assert_eq!(words(a.current(), None).held.len(), 1);
+        let ack = json!({"_key":7,"revision":1,"delivery_id":ticket,"delivery":"received"});
+        let _ = a.update(tracked_reply(&a, Op::Run, Ok(ack)));
+        assert_eq!(words(a.current(), None).held.len(), 1);
+        let poll = json!({"reply":{"v":1,"revision":1,"active":active,"offset":delta.len(),"delta":delta}});
+        let msg = tracked_reply(&a, Op::Poll, Ok(poll));
+        let touched = a.keep_watch(&msg).touched;
+        let _ = a.update(msg);
+        assert!(words(a.current(), None).is_empty(), "active {active}");
+        assert!(touched, "the previous snapshot may still include the send");
+    }
+}
+
+#[test]
+fn a_recovery_click_never_puts_a_message_in_an_assistant_answer() {
+    for answer in ["", "gizli yanıt"] {
+        let home = Home::new("recovery-asked");
+        let mut a = start(&home);
+        open(&mut a, Connection::Codex, "kargo");
+        send(&mut a, "Başla");
+        reached(&mut a);
+        let path = home.0.join("one.png");
+        a.tab().recover_held(crate::worker::Message {
+            text: "Önceki".into(),
+            pictures: pictures::kept(vec![path.clone()]),
+        });
+        asked(&mut a, false);
+        write_in(&mut a, answer);
+        assert!(a.current().answering());
+        let id = a.current().id;
+        let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+        assert_eq!(a.current().draft.text(), answer);
+        assert!(a.current().pictures.is_empty() && a.current().held_recovered());
+        a.page = crate::app::Page::Chat;
+        let labels = Window::new().texts(&a);
+        assert!(!labels.iter().any(|s| s.contains("Kutuya yaz")));
+        let mut a = again(a, &home);
+        assert!(!file(&home).contains("gizli yanıt"));
+        assert!(a.current().draft.is_empty() && a.current().held_recovered());
+        let id = a.current().id;
+        let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+        assert_eq!(a.current().draft.text(), "Önceki");
+        assert_eq!(pictures::paths(&a.current().pictures), [path]);
+    }
+}
+
+#[test]
+fn a_question_does_not_block_recovery_into_a_preexisting_draft() {
+    let home = Home::new("recovery-not-answer");
+    let mut a = start(&home);
+    send(&mut a, "Başla");
+    a.tab().recover_held("Önceki".into());
+    write_in(&mut a, "Taslak");
+    asked(&mut a, false);
+    assert!(a.current().front().is_some() && !a.current().answering());
+    let id = a.current().id;
+    let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+    assert_eq!(a.current().draft.text(), "Önceki\n\nTaslak");
+    assert!(a.current().held.is_none());
+}
+
+#[test]
+fn cancelling_a_waiting_message_during_a_question_prevents_auto_send() {
+    let home = Home::new("recovery-cancel");
+    let mut a = start(&home);
+    send(&mut a, "Başla");
+    write_in(&mut a, "Bekleyen");
+    a.tab().hold();
+    asked(&mut a, false);
+    assert!(a.current().answering() && a.any_held());
+    let id = a.current().id;
+    let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+    assert!(a.current().draft.is_empty());
+    assert!(a.current().held_recovered() && !a.any_held());
+    assert_eq!(a.current().held.as_ref().unwrap().message.text, "Bekleyen");
+}
+
+#[test]
+fn a_prior_ssh_failure_waits_on_a_card_while_the_box_holds_an_answer() {
+    use serde_json::json;
+    let home = Home::new("tracked-asked");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    let path = home.0.join("one.png");
+    let old = lost_send(&mut a, "Önceki", path.clone());
+    let heard = a.far_hears();
+    let task = a.ssh_dispatch(crate::worker::Command::Send("Başla".into()), None);
+    let _ = crate::testing::answers(task);
+    let requests = heard.lock().unwrap();
+    let ticket = requests.iter().find(|v| v["op"] == "send").unwrap()["delivery_id"].clone();
+    drop(requests);
+    let accepted = json!({"delivery_id":ticket, "delivery":"accepted", "state":"running"});
+    let _ = a.update(tracked_reply(&a, Op::Receipt, Ok(accepted)));
+    asked(&mut a, false);
+    write_in(&mut a, "gizli yanıt");
+    assert!(a.current().answering());
+    let failed = json!({"delivery_id":old, "delivery":"unknown", "state":"failed"});
+    let _ = a.update(tracked_reply(&a, Op::PriorReceipt, Ok(failed)));
+    assert_eq!(a.current().draft.text(), "gizli yanıt");
+    assert!(a.current().pictures.is_empty() && a.current().held_recovered());
+    let mut a = again(a, &home);
+    assert!(!file(&home).contains("gizli yanıt"));
+    tracked_chat(&mut a);
+    assert!(a.current().draft.is_empty() && a.current().held_recovered());
+    let id = a.current().id;
+    let _ = a.update(Msg::After(crate::held::Act::Back(id)));
+    assert_eq!(a.current().draft.text(), "Önceki");
+    assert_eq!(pictures::paths(&a.current().pictures), [path]);
+    assert!(a.current().held.is_none());
+}
+
+#[test]
+fn tracked_delivery_returned_drafts_keep_send_order_beside_a_new_draft() {
+    for reverse in [false, true] {
+        check_returned_drafts(reverse, false);
+    }
+}
+
+#[test]
+fn tracked_delivery_after_an_automatic_return_the_next_card_keeps_its_place() {
+    for reverse in [false, true] {
+        check_returned_drafts(reverse, true);
+    }
+}
+
+fn check_returned_drafts(reverse: bool, restart: bool) {
+    use serde_json::json;
+    let home = Home::new("tracked-spare");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    let path = |n: usize| home.0.join(format!("{n}.png"));
+    let old = lost_send(&mut a, "Bir", path(1));
+    let new = lost_send(&mut a, "İki", path(2));
+    a.tab().pictures = pictures::kept(vec![path(3)]);
+    write_in(&mut a, "Taslak");
+    let mut receipts = [(Op::PriorReceipt, old), (Op::Receipt, new)];
+    if reverse {
+        receipts.reverse();
+    }
+    for (i, (op, ticket)) in receipts.into_iter().enumerate() {
+        if i == 1 && restart {
+            a = again(a, &home);
+            tracked_chat(&mut a);
+            let id = a.current().id;
+            let _ = a.held_act(crate::held::Act::Back(id));
+            break;
+        }
+        let receipt = json!({"delivery_id":ticket, "delivery":"unknown", "state":"failed"});
+        let _ = a.update(tracked_reply(&a, op, Ok(receipt)));
+    }
+    let t = a.current();
+    assert_eq!(t.draft.text(), "Bir\n\nİki\n\nTaslak", "reverse={reverse}");
+    assert_eq!(pictures::paths(&t.pictures), [path(1), path(2), path(3)]);
+    assert!(t.held.is_none() && waiting(t).is_empty() && !t.busy);
+}
+
+#[test]
+fn tracked_delivery_never_undoes_edits_between_automatic_returns() {
+    use serde_json::json;
+    let home = Home::new("tracked-edit");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    let old = lost_send(&mut a, "Bir", home.0.join("one.png"));
+    let new = lost_send(&mut a, "İki", home.0.join("two.png"));
+    let failed = |id| json!({"delivery_id":id, "delivery":"unknown", "state":"failed"});
+    let _ = a.update(tracked_reply(&a, Op::PriorReceipt, Ok(failed(old))));
+    assert_eq!(a.current().draft.text(), "Bir");
+    a.tab().pictures.clear();
+    write_in(&mut a, "Düzenlendi");
+    let _ = a.update(tracked_reply(&a, Op::Receipt, Ok(failed(new))));
+    assert_eq!(a.current().draft.text(), "İki\n\nDüzenlendi");
+    assert_eq!(
+        pictures::paths(&a.current().pictures),
+        [home.0.join("two.png")]
+    );
+}
+
+#[test]
+fn tracked_delivery_late_failures_cannot_overwrite_a_full_draft() {
+    check_late_failures(false, false);
+    check_late_failures(true, false);
+}
+
+#[test]
+fn tracked_delivery_restart_between_receipts_preserves_send_order() {
+    check_late_failures(true, true);
+}
+
+fn check_late_failures(reverse: bool, restart_between: bool) {
+    use serde_json::json;
+    let home = Home::new("tracked-full");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    let old = lost_send(&mut a, "Bir", home.0.join("one.png"));
+    let new = lost_send(&mut a, "İki", home.0.join("two.png"));
+    let full = "x".repeat(file::TEXT);
+    write_in(&mut a, &full);
+    let mut receipts = [(Op::PriorReceipt, old), (Op::Receipt, new)];
+    if reverse {
+        receipts.reverse();
+    }
+    for (n, (op, ticket)) in receipts.into_iter().enumerate() {
+        let receipt = json!({"delivery_id":ticket, "delivery":"unknown", "state":"failed"});
+        let _ = a.update(tracked_reply(&a, op, Ok(receipt)));
+        if n == 0 && restart_between {
+            a = again(a, &home);
+            tracked_chat(&mut a);
+            assert_card_order(a.current(), &home);
+        }
+    }
+    assert_eq!(a.current().draft.text().len(), full.len());
+    assert!(a.current().pictures.is_empty() && !a.any_held());
+    assert_card_order(a.current(), &home);
+    let mut a = again(a, &home);
+    tracked_chat(&mut a);
+    assert_eq!(a.current().draft.text(), full);
+    assert_card_order(a.current(), &home);
+}
+
+fn assert_card_order(t: &Tab, home: &Home) {
+    let held = t.held.as_ref().unwrap();
+    assert_eq!(held.message.text, "Bir");
+    assert_eq!(
+        pictures::paths(&held.message.pictures),
+        [home.0.join("one.png")]
+    );
+    assert_eq!(held.more.len(), 1);
+    assert_eq!(held.more[0].text, "İki");
+    assert_eq!(
+        pictures::paths(&held.more[0].pictures),
+        [home.0.join("two.png")]
+    );
+}
+
+#[test]
+fn tracked_delivery_interleaved_failures_keep_older_cards_and_duplicate_sends() {
+    use serde_json::json;
+    let home = Home::new("tracked-interleaved");
+    let mut a = start(&home);
+    tracked_chat(&mut a);
+    a.tab().recover_held("Önceki".into());
+    let mut tickets = Vec::new();
+    for name in ["x", "y", "x", "z"] {
+        tickets.push(lost_send(&mut a, "Aynı", home.0.join(name)));
+    }
+    write_in(&mut a, &"x".repeat(file::TEXT));
+    for i in [2, 3, 0, 1, 2] {
+        let op = if i == 3 {
+            Op::Receipt
+        } else {
+            Op::PriorReceipt
+        };
+        let receipt = json!({"delivery_id":tickets[i], "delivery":"unknown", "state":"failed"});
+        let _ = a.update(tracked_reply(&a, op, Ok(receipt)));
+        let saved = words(a.current(), None);
+        assert_eq!(saved.held[0].text, "Önceki");
+        assert_eq!(saved.held.len(), 5);
+        for (card, name) in saved.held[1..].iter().zip(["x", "y", "x", "z"]) {
+            assert_eq!(card.text, "Aynı");
+            assert_eq!(card.pictures, [home.0.join(name)]);
+        }
+    }
+}
+
+#[test]
 fn a_chat_reads_its_history_when_it_is_shown() {
     let home = Home::new("asleep");
     let mut a = three(&home);
@@ -783,6 +1483,57 @@ fn a_message_that_another_computer_did_not_confirm_is_kept() {
     look(&mut a);
     assert_eq!(a.current().draft.text(), "Uzun uzun yazdığım soru");
     assert!(a.current().error.contains("yanıtsız kaldı"));
+}
+
+#[test]
+fn an_unconfirmed_ssh_message_survives_a_queue_refresh_beside_a_new_draft() {
+    use crate::ssh::{Op, message};
+    use serde_json::json;
+    let home = Home::new("ssh-unanswered-and-draft");
+    let mut a = start(&home);
+    let open = |a: &mut App| {
+        a.far("Ofis", "/srv/proje".into());
+        a.tab().chat.id = Some("uzak".into());
+        a.tab().ssh.as_mut().unwrap().key = 7;
+        look(a);
+    };
+    open(&mut a);
+    send(&mut a, "İlk mesaj");
+    a.tab().ssh.as_mut().unwrap().starting = true;
+    write_in(&mut a, "İkinci taslak");
+    assert_eq!(said(&a), Some("İlk mesaj"));
+    let mut a = again(a, &home);
+    open(&mut a);
+    let t = a.current();
+    assert_eq!(t.draft.text(), "İkinci taslak");
+    let space = t.ssh.as_ref().unwrap().space.clone();
+    let state = json!({"version":"v2","serial":1,"paused":false,
+        "rows":[{"id":1,"turn":1,"text":"Uzaktaki mesaj"}]});
+    let read = json!({"unchanged":true,"queue":state});
+    let _ = a.update(message(Ui::Result(
+        0,
+        space,
+        t.id,
+        t.turn,
+        Op::Read(false),
+        Ok((1, read)),
+    )));
+    let t = a.current();
+    assert_eq!(waiting(t), ["Uzaktaki mesaj"]);
+    assert!(t.followups.queue.paused && !t.followups.ready);
+    assert_eq!(t.draft.text(), "İkinci taslak");
+    assert_eq!(
+        t.held.as_ref().map(|held| held.message.text.as_str()),
+        Some("İlk mesaj")
+    );
+    assert!(!a.any_held(), "recovery must require an explicit action");
+    let mut a = again(a, &home);
+    open(&mut a);
+    assert_eq!(a.current().draft.text(), "İkinci taslak");
+    assert!(a.current().held.is_some() && !a.any_held());
+    let id = a.current().id;
+    let _ = a.held_act(crate::held::Act::Back(id));
+    assert_eq!(a.current().draft.text(), "İlk mesaj\n\nİkinci taslak");
 }
 #[test]
 fn a_new_chat_there_gets_what_was_written_in_one() {

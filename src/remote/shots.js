@@ -169,16 +169,17 @@ function bundle() {
   let known = "[[],0]"
   let place = ""
   node.hidden = true
-  const set = ({ files = [], lost = 0, place: now = "" }) => {
+  const set = ({ files = [], lost = 0, place: now = "", pictures = 0 }) => {
     // The place changes when the chat is read again, the pictures do not.
     place = now
-    const state = JSON.stringify([files, lost])
+    const state = JSON.stringify([files, lost, pictures])
     if (state === known) return
     known = state
-    node.hidden = !files.length && !lost
+    node.hidden = !files.length && !lost && !pictures
     const rows = files.map((file, i) => (file.picture ? shot(file, i, () => place) : chip(file)))
     const gone = lost > 0 ? [make("span", "chip", sign("image", "muted"), make("small", "", `${lost} görsel artık bilgisayarında yok`))] : []
-    node.replaceChildren(...rows, ...gone)
+    const sent = pictures && !files.length && !lost ? [make("span", "chip", sign("image"), pictures + " görsel")] : []
+    node.replaceChildren(...rows, ...gone, ...sent)
   }
   return { node, set }
 }

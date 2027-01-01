@@ -7,13 +7,19 @@ use crate::{
     json::{self, Value, quote},
     system, time,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const VERSION: u64 = 1;
 /// The oldest ones make room for new ones.
 const CHATS: usize = 1000;
 const BYTES: u64 = 1024 * 1024;
 const NAME: usize = 256;
+/// The window waits for the file itself, and hears nobody meanwhile.
+const PATIENCE: Duration = Duration::from_millis(400);
 const UNSAVED: &str = "Bağlam boyutu saklanamadı, yalnızca bu oturumda geçerli.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,7 +109,8 @@ impl Shelf {
     }
     fn load(&self) -> Kept {
         self.file()
-            .and_then(|file| Kept::decode(&bytes(&file)?))
+            .and_then(|file| bytes(&file).ok().flatten())
+            .and_then(|data| Kept::decode(&data, false))
             .unwrap_or_default()
     }
     /// Another window can write at the same time, so it is read again under a lock.
@@ -113,10 +120,12 @@ impl Shelf {
         };
         let write = || {
             system::private(dir).map_err(|e| e.to_string())?;
-            let _lock = system::lock(&dir.join("context-sizes.lock"), true)?;
-            let mut kept = match bytes(&file) {
-                Some(data) => match Kept::decode(&data) {
+            let _lock = system::lock_within(&dir.join("context-sizes.lock"), PATIENCE)?;
+            let mut kept = match bytes(&file).map_err(|e| e.to_string())? {
+                Some(data) => match Kept::decode(&data, true) {
                     Some(kept) => kept,
+                    // Valid JSON in an unfamiliar format can belong to a newer version.
+                    None if json::parse(&data).is_some() => return Err(UNSAVED.to_owned()),
                     None => {
                         system::keep_damaged(&file, &data)?;
                         Kept::default()
@@ -127,15 +136,24 @@ impl Shelf {
             if !edit(&mut kept) {
                 return Ok(());
             }
-            system::atomic(&file, kept.encode().as_bytes()).map_err(|e| e.to_string())
+            let encoded = kept.encode();
+            if encoded.len() as u64 > BYTES {
+                return Err(UNSAVED.to_owned());
+            }
+            system::atomic(&file, encoded.as_bytes()).map_err(|e| e.to_string())
         };
         write().map_err(|_: String| UNSAVED.into())
     }
 }
-fn bytes(file: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    let fits = meta.is_file() && meta.len() <= BYTES;
-    fits.then(|| std::fs::read(file).ok())?
+fn bytes(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => meta?,
+    };
+    if !meta.is_file() || meta.len() > BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    fs::read(file).map(Some)
 }
 impl Row {
     fn is(&self, conn: Connection, id: &str, space: &str) -> bool {
@@ -167,7 +185,7 @@ impl Kept {
             chats.collect::<Vec<_>>().join(",\n")
         )
     }
-    fn decode(data: &[u8]) -> Option<Self> {
+    fn decode(data: &[u8], for_write: bool) -> Option<Self> {
         let v = json::parse(data)?;
         if v["version"].number::<u64>()? != VERSION {
             return None;
@@ -177,18 +195,27 @@ impl Kept {
             _ => None,
         };
         let row = |v: &Value<'_>| match v.items() {
-            [c, id, space, size, at] => Some(Row {
+            [c, id, Value::String(space), size, at] if space.len() <= NAME => Some(Row {
                 conn: conn(c.text())?,
                 id: Some(id.text().to_owned()).filter(|s| !s.is_empty() && s.len() <= NAME)?,
-                space: Some(space.text().to_owned()).filter(|s| s.len() <= NAME)?,
+                space: space.to_string(),
                 size: Size::parse(size.text())?,
                 at: at.number()?,
             }),
             _ => None,
         };
-        Some(Self {
+        let kept = Self {
             usual: v["usual"].items().iter().filter_map(usual).collect(),
             chats: v["chats"].items().iter().filter_map(row).collect(),
-        })
+        };
+        // Read the rows we understand, but never discard the rest on save.
+        if for_write {
+            for (key, count) in [("usual", kept.usual.len()), ("chats", kept.chats.len())] {
+                if !matches!(&v[key], Value::Array(rows) if rows.len() == count) {
+                    return None;
+                }
+            }
+        }
+        Some(kept)
     }
 }

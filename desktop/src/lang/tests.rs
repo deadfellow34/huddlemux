@@ -86,6 +86,18 @@ fn what_a_program_says_about_its_servers_stays_in_its_own_words() {
         "Codex ayarlarıyla ilgili uyardı: Invalid configuration; using defaults. /home/a/.codex/config.toml:2:13: unclosed table",
         "Codex warned about its settings: Invalid configuration; using defaults. /home/a/.codex/config.toml:2:13: unclosed table",
     );
+    told(
+        "Claude kullanım sınırının yenilenmesini bekliyor: 24.12 14:30",
+        "Claude is waiting for the usage limit to be renewed: 24.12 14:30",
+    );
+    told(
+        "Güvenlik denetimi isteği siber güvenlik konusu sayıp durdurdu. Bu yanıt başka bir modelden geliyor: claude-b",
+        "The safety check took the request for a cybersecurity topic and stopped it. Another model gives this answer: claude-b",
+    );
+    told(
+        "Bir hook mesajını durdurdu, asistan onu okumadı: No secrets, please.",
+        "A hook stopped your message, the assistant did not read it: No secrets, please.",
+    );
 }
 #[test]
 fn a_short_pattern_does_not_take_a_text_apart() {
@@ -205,7 +217,7 @@ fn an_unknown_language_is_turkish() {
 }
 
 /// Files whose words go into the log or are examples, and nobody translates them.
-const QUIET: [&str; 13] = [
+const QUIET: [&str; 15] = [
     "graphics.rs",
     "fonts.rs",
     "typecase.rs",
@@ -218,6 +230,9 @@ const QUIET: [&str; 13] = [
     "chats.rs",
     "own.rs",
     "acts.rs",
+    "pulse.rs",
+    // The one sentence for the eyes of the user has a test of its own.
+    "repair.rs",
     // What an assistant reads about an element of a page.
     "element.rs",
 ];

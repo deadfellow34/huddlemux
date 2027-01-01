@@ -575,6 +575,118 @@ fn full_access_that_is_taken_back_after_the_answer_is_taken_back_there() {
     }
 }
 
+/// While an answer is streaming, its mode can be changed and the status
+/// line below the message box shows any reason the host gives for refusing.
+fn answering_in(conn: Connection, mode: Mode) -> (App, Host) {
+    let (mut a, host) = stage();
+    a.ssh_offers(&["claude", "agy"]);
+    let t = a.tab();
+    t.chat.connection = conn;
+    (t.chat.mode, t.rights.mode) = (mode, mode);
+    (t.busy, t.response) = (true, Some(t.docs.len() - 1));
+    (a, host)
+}
+
+fn poll_mode(a: &mut App, host: &Host, rights: Mode, reported: Option<&str>) {
+    let s = a.current().ssh.as_ref().unwrap();
+    let mut frame = poll(s.revision, true, "", "", &[]);
+    frame["reply"]["offset"] = json!(s.offset);
+    frame["rights"] = json!(rights.name());
+    if let Some(mode) = reported {
+        frame["mode"] = json!(mode);
+    }
+    host.says(frame);
+    pulse(a);
+    assert_eq!(asked(host), ["poll"]);
+}
+
+#[test]
+fn a_refused_mode_change_shows_the_retained_mode_and_reason_until_retried() {
+    for (conn, before, picked) in [
+        (Connection::Claude, Mode::Ask, Mode::Edits),
+        (Connection::Claude, Mode::Edits, Mode::Ask),
+        (AGY, Mode::Provider, Mode::Full),
+    ] {
+        let (mut a, host) = answering_in(conn, before);
+        let change = |a: &mut App| {
+            picks(a, picked);
+            if picked == Mode::Full {
+                assert!(a.asks_full());
+                let task = a.update(crate::composer::modes::Act::Full(true).into());
+                settle(a, task);
+            }
+        };
+        host.says(json!({"fails":"Oturum değişti."}));
+        change(&mut a);
+        assert_eq!(asked(&host), ["modes"]);
+        assert_eq!(
+            (a.current().chat.mode, a.current().rights.mode),
+            (before, picked)
+        );
+        let texts = crate::testing::Window::new().texts(&a);
+        assert!(texts.iter().any(|v| v == before.label()), "{texts:?}");
+        assert!(!texts.iter().any(|v| v == picked.label()), "{texts:?}");
+        assert!(shows(&a, "Oturum değişti."));
+        assert!(a.tab().mode_request().is_none());
+        host.says(json!({"rights":picked.name()}));
+        change(&mut a);
+        assert_eq!(asked(&host), ["modes"]);
+        assert_eq!(a.current().chat.mode, picked);
+        assert!(!shows(&a, "Oturum değişti."));
+    }
+}
+
+#[test]
+fn a_refused_mode_change_does_not_override_a_later_choice_or_turn() {
+    for another_turn in [false, true] {
+        let (mut a, host) = answering_in(Connection::Claude, Mode::Ask);
+        host.says(json!({"fails":"Oturum değişti."}));
+        let task = a.update(crate::composer::modes::Act::Pick(Mode::Edits).into());
+        if another_turn {
+            settle(&mut a, task);
+            a.tab().turn += 1;
+        } else {
+            picks(&mut a, Mode::Ask);
+            settle(&mut a, task);
+        }
+        assert_eq!(asked(&host), ["modes"]);
+        assert!(!shows(&a, "Oturum değişti."));
+    }
+}
+
+#[test]
+fn a_refused_mode_change_yields_to_the_hosts_current_mode() {
+    let (mut a, host) = answering_in(Connection::Claude, Mode::Edits);
+    host.says(json!({"fails":"Oturum değişti."}));
+    picks(&mut a, Mode::Ask);
+    assert_eq!(asked(&host), ["modes"]);
+    assert!(shows(&a, "Oturum değişti."));
+    // Another window changed the same chat while this one was waiting.
+    // The provider can still report that the previous mode is in force.
+    for reported in [None, Some(Mode::Edits), Some(Mode::Ask)] {
+        poll_mode(&mut a, &host, Mode::Ask, reported.map(Mode::name));
+        let real = reported.unwrap_or(Mode::Ask);
+        let texts = crate::testing::Window::new().texts(&a);
+        assert!(texts.iter().any(|s| s == real.label()), "{texts:?}");
+        assert_eq!(shows(&a, "Oturum değişti."), real != Mode::Ask);
+    }
+}
+
+#[test]
+fn a_mode_change_in_another_window_shows_what_the_provider_applied() {
+    let (mut a, host) = answering_in(Connection::Claude, Mode::Edits);
+    for (reported, label) in [
+        ("edits", Mode::Edits.label()),
+        ("?", "Asistanın modu"),
+        ("ask", Mode::Ask.label()),
+    ] {
+        poll_mode(&mut a, &host, Mode::Ask, Some(reported));
+        let texts = crate::testing::Window::new().texts(&a);
+        assert!(texts.iter().any(|s| s == label), "{texts:?}");
+        assert_eq!(a.current().rights.mode, Mode::Edits);
+    }
+}
+
 #[test]
 fn a_mode_that_the_host_does_not_take_is_not_claimed() {
     // An older host, one that goes on with an older program for this chat, and Codex.
@@ -714,4 +826,203 @@ fn what_could_come_next_is_asked_for_and_read_after_the_answer() {
     assert!(host.asked()[0]["suggests"].is_null());
     pulse(&mut a);
     assert!(!asked(&host).contains(&"poll".to_owned()));
+}
+
+const BUILD: &str = "00000000000000aa";
+/// A chat whose answer is there and has left a command running, in a process that needs no
+/// connection.
+fn builds() -> (App, Host) {
+    let (mut a, host) = app(true);
+    a.tab().docs.clear();
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.write = true;
+    let more = [lasting::RUNS, "delivery-v1"].map(String::from);
+    link.features.extend(more);
+    host.says(json!({"revision":1,"active":true}));
+    let row = json!([{"id":BUILD,"title":"cargo build","age":90,"ends":true}]);
+    host.says(with_chores(
+        poll(1, false, "Derliyorum.", "works", &[]),
+        row,
+    ));
+    says(&mut a, "Derle");
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    assert!(!t.busy && t.chores().len() == 1 && s.delivery.live_ticket().is_some());
+    assert!(!s.uncertain && s.offset == "Derliyorum.".len());
+    (a, host)
+}
+/// The connection breaks and comes back. `attach` is the answer of the host when the chat asks
+/// for its process again. Gives what the host was asked since then.
+fn breaks(a: &mut App, attach: Result<Value, String>) -> Host {
+    breaks_with(a, attach, &[(true, "Derle"), (false, "Derliyorum.")])
+}
+/// The same. `log` is what stands there when it is back.
+fn breaks_with(a: &mut App, attach: Result<Value, String>, log: &[(bool, &str)]) -> Host {
+    let old = a.ssh_link().unwrap();
+    let (profile, dir) = (old.profile.clone(), old.dir.clone());
+    old.pipe.close();
+    pulse(a);
+    let t = a.current();
+    assert!(t.ssh.as_ref().unwrap().lost && t.chores().is_empty());
+    let space = t.ssh.as_ref().unwrap().space.clone();
+    let root = space.rsplit('#').next().unwrap().to_owned();
+    a.ssh.granted.insert(space);
+    a.ssh.abort();
+    a.ssh.form = profile;
+    a.ssh.automatic = true;
+    let host = Host::default();
+    let heard = host.clone();
+    let row = json!([{"id":BUILD,"title":"cargo build","age":120,"ends":true}]);
+    let told = with_chores(poll(1, false, "", "works", &[]), row);
+    let line = |(user, text): &(bool, &str)| json!({"user":user,"text":text,"at":1_797_752_400});
+    let lines: Vec<_> = log.iter().map(line).collect();
+    let page = json!({"v":1,"writable":true,"sessions":[],"messages":lines,"older":"",
+        "revision":0,"active":false,"delta":"","offset":0,"notice":"","follow":true,"page":true});
+    a.ssh.candidate = Some(Pipe::to(move |v| {
+        heard.hears(&v);
+        match v["op"].as_str() {
+            Some("grant") => Ok(json!({"write":true})),
+            Some("attach") => attach.clone(),
+            Some("read") => Ok(page.clone()),
+            Some("poll") => {
+                let mut told = told.clone();
+                let all = "Derliyorum.";
+                let from = v["offset"].as_u64().unwrap() as usize;
+                told["reply"]["delta"] = json!(all[from..]);
+                told["reply"]["offset"] = json!(all.len());
+                Ok(told)
+            }
+            _ => Ok(json!({})),
+        }
+    }));
+    let features = ["follow", lasting::RUNS, "delivery-v1", OWN_TURNS];
+    a.ssh.hello = json!({"version":"0.23.6","features":features,
+        "projects":[{"id":root,"dir":dir}]});
+    let row = json!({"key":3,"session":"terminal","provider":"claude","title":"Derle"});
+    let claude = json!([{"bin":"claude","installed":true}]);
+    let data = json!({"dir":dir,"providers":claude,"list":{"sessions":[row]}});
+    let task = a.ssh_event(Ui::Selected(a.ssh.generation, root, Ok(data)));
+    settle(a, task);
+    host
+}
+#[test]
+fn a_command_there_is_still_seen_after_a_short_break() {
+    let (mut a, _) = builds();
+    a.tab().fresh = false;
+    let attached = json!({"key":9,"revision":1,"session":"terminal","provider":"claude",
+        "active":true,"queue":{"version":"v1","serial":0,"paused":false,"rows":[]}});
+    let host = breaks(&mut a, Ok(attached));
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    let t = a.current();
+    let words = t.standing(a.ink()).unwrap().words;
+    assert_eq!(words, "1 komut arkada çalışıyor");
+    assert!(t.works(), "closing it asks first");
+    let s = t.ssh.as_ref().unwrap();
+    assert!(!t.busy && !t.loading && !s.uncertain && !s.reattach);
+    assert_eq!((s.key, &*t.error), (9, ""));
+    // The answer stands as it was, and is no news.
+    let last = t.docs.last().unwrap();
+    assert_eq!((t.docs.len(), &*last.raw), (2, "Derliyorum."));
+    assert!(!t.fresh);
+    let asked = asked(&host);
+    let times = |op: &str| asked.iter().filter(|a| *a == op).count();
+    assert_eq!((times("read"), times("attach"), times("send")), (1, 1, 0));
+    // It can be ended from here as before.
+    let task = a.chore_act(crate::chores::Act::EndNow(BUILD.into()));
+    settle(&mut a, task);
+    let ends = host.asked();
+    assert!(ends.iter().any(|v| v["chore"] == BUILD && v["key"] == 9));
+}
+#[test]
+fn a_chat_whose_command_ended_during_the_break_is_read_again() {
+    let (mut a, _) = builds();
+    let host = breaks(&mut a, Err("Bu istek eskidi.".into()));
+    // Which answer comes first decides how soon the chat asks for its process.
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    assert!(!t.loading && !s.uncertain && !s.reattach && !t.works());
+    assert_eq!(s.key, 3);
+    let once = asked(&host);
+    let times = |op: &str| once.iter().filter(|a| *a == op).count();
+    assert!(times("read") > 0, "{once:?}");
+    assert_eq!((times("attach"), times("send")), (1, 0), "{once:?}");
+    // It is not asked for again.
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    assert!(!asked(&host).contains(&"attach".into()));
+}
+#[test]
+fn an_answer_that_nobody_heard_during_the_break_stands_in_the_chat() {
+    let (mut a, _) = builds();
+    let attached = json!({"key":9,"revision":1,"session":"terminal","provider":"claude",
+        "active":true,"queue":{"version":"v1","serial":0,"paused":false,"rows":[]}});
+    // The build ended, the assistant spoke of it, and a server still runs there.
+    let log = [
+        (true, "Derle"),
+        (false, "Derliyorum."),
+        (false, "Derleme bitti."),
+    ];
+    let host = breaks_with(&mut a, Ok(attached), &log);
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    let t = a.current();
+    let all: String = t.docs.iter().map(|d| d.raw.as_str()).collect();
+    assert_eq!(all.matches("Derleme bitti.").count(), 1, "{all}");
+    assert_eq!(all.matches("Derliyorum.").count(), 1, "{all}");
+    assert!(!t.loading && !t.busy && t.error.is_empty());
+    // It may still wait for somebody who listens, and would be told twice then.
+    let s = t.ssh.as_ref().unwrap();
+    assert!(!s.reattach && s.key == 3 && !t.works());
+    let early = asked(&host);
+    assert!(!early.contains(&"attach".into()) && !early.contains(&"send".into()));
+    // Later the server is there again, and nothing is said once more.
+    let left = a.tab().ssh.as_mut().unwrap().left.as_mut().unwrap();
+    left.grew = Some(Instant::now().checked_sub(UNHEARD).unwrap());
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    let t = a.current();
+    let all: String = t.docs.iter().map(|d| d.raw.as_str()).collect();
+    assert_eq!(all, "DerleDerliyorum.Derleme bitti.");
+    let words = t.standing(a.ink()).unwrap().words;
+    assert!(t.works() && words.contains("1 komut"), "{words}");
+    assert_eq!((t.ssh.as_ref().unwrap().key, t.loading), (9, false));
+}
+
+#[test]
+fn audit_revoke_while_full_in_flight() {
+    use crate::composer::modes::Act;
+    let (mut a, host) = stage();
+    a.ssh_offers(&["agy"]);
+    a.tab().chat.connection = AGY;
+    a.tab().busy = true;
+    assert_eq!(a.current().chat.mode, Mode::Provider);
+    let _ = a.update(Act::Pick(Mode::Full).into());
+    let sent = a.update(Act::Full(true).into());
+    host.says(json!({"rights":"full"}));
+    host.says(json!({"rights":"provider"}));
+    // Delay dispatching the first reply until after the user revokes full access.
+    let replies = crate::testing::answers(sent);
+    picks(&mut a, Mode::Provider);
+    for m in replies {
+        if matches!(m, Msg::Ssh(_)) {
+            let next = a.update(m);
+            settle(&mut a, next);
+        }
+    }
+    let modes: Vec<_> = host
+        .asked()
+        .into_iter()
+        .filter(|v| v["op"] == "modes")
+        .map(|v| get(&v, "mode"))
+        .collect();
+    assert_eq!(a.current().rights.mode, Mode::Provider);
+    assert_eq!(modes, ["full", "provider"]);
 }

@@ -4,7 +4,7 @@ use crate::{
     agents::Roster,
     chat::Chat,
     chores::{self, Chores},
-    failure::{Failure, Kind},
+    failure::{self, Failure, Kind},
     foreign, fork,
     hands::{self, Hands},
     json::{self, Value, quote},
@@ -16,7 +16,7 @@ use crate::{
     quiet::{self, Child},
     rules::{Rules, Ruling},
     servers::{Order, Server},
-    stream::{Event, Sink, Steering, Tool},
+    stream::{Answer, Ask, Event, Sink, Steering, Tool},
 };
 use std::{
     io::{BufRead, BufReader, Read},
@@ -38,6 +38,7 @@ mod claude_live;
 mod claude_mode;
 mod claude_patch;
 pub(crate) mod claude_plan;
+mod claude_stead;
 mod claude_steer;
 pub(crate) mod claude_steps;
 mod claude_text;
@@ -60,6 +61,7 @@ mod codex_work;
 mod edits;
 mod helpers;
 mod hired;
+mod hooks;
 mod in_force;
 mod questions;
 mod servers;
@@ -68,7 +70,7 @@ pub(crate) mod trace;
 #[cfg(test)]
 pub(crate) mod window;
 pub use beside::Told;
-pub(crate) use beside::{told as beside_told, told_of_servers};
+pub(crate) use beside::{WORDS, shown, told as beside_told, told_of_servers};
 use claude_ask::End;
 pub(crate) use claude_clear::told as clear_told;
 pub(crate) use codex_compact::told as summary_told;
@@ -178,10 +180,32 @@ pub(crate) struct Pipe {
     chrome: Option<bool>,
 }
 impl Pipe {
-    /// Why the command that this input runs is refused: a deny rule of the user stands in it.
-    fn refusal(&self, input: &crate::json::Value<'_>) -> Option<crate::refusal::Why> {
-        let ruling = Rules::for_project(&self.dir).ruling_of_input(input);
-        (ruling == Ruling::Blocked).then_some(crate::refusal::RULE)
+    /// What the deny rules of the user say to the command that this input runs. Where they
+    /// cannot be read nobody knows it.
+    fn ruling(&self, input: &crate::json::Value<'_>) -> Ruling {
+        Rules::for_project(&self.dir).map_or(Ruling::Unsure, |rules| rules.ruling_of_input(input))
+    }
+    /// Shows the card of a command until its answer counts, because the rules of the user can
+    /// change while it is open. None: the command is blocked by now. When nobody can judge it any
+    /// more, the card comes once again, for the user alone.
+    fn judged(
+        &mut self,
+        out: &mut dyn Sink,
+        ask: &mut Ask,
+        input: &crate::json::Value<'_>,
+        over: &dyn Fn(&crate::json::Value<'_>) -> bool,
+    ) -> Option<Answer> {
+        loop {
+            let answer = self.ask(out, ask, over);
+            if !matches!(answer, Answer::Allow | Answer::Session) {
+                return Some(answer);
+            }
+            match self.ruling(input) {
+                Ruling::Blocked => return None,
+                Ruling::Unsure if !ask.unsure => ask.unsure = true,
+                _ => return Some(answer),
+            }
+        }
     }
     fn spawn(chat: &Chat, check: bool, more: &[&str]) -> Result<Self, String> {
         let spec = crate::discovery::resolve(chat.connection.provider(), &chat.cwd)?;
@@ -249,7 +273,7 @@ impl Pipe {
                     "--permission-prompt-tool",
                     "stdio",
                 ]);
-                let deny = denied(chat);
+                let deny = if check { Vec::new() } else { denied(chat)? };
                 if let Some(settings) = claude::settings(chat, memory, &deny, check) {
                     cmd.args(["--settings", &settings]);
                 }
@@ -509,7 +533,8 @@ fn rpc(
         }
         if v["error"].exists() {
             if let Some(s) = reply.as_deref_mut() {
-                s.event(Event::Failure(Failure::provider(&v["error"])));
+                let error = &v["error"];
+                failure::tell(Failure::provider(error), &failure::words(error), s);
             }
             return Err(format!(
                 "Codex {method} başarısız. {}",
@@ -710,7 +735,7 @@ fn claude_start(
     pipe.send(&format!(
         r#"{{"type":"control_request","request_id":"huddlemux","request":{{"subtype":"initialize"{}{next}{}}}}}"#,
         words.unwrap_or_default(),
-        pipe.hands.as_ref().map_or("", |_| hands::HELLO)
+        pipe.hands.as_ref().map_or("", Hands::hello)
     ))?;
     loop {
         let wait = if reply.is_none() { 6 } else { 90 };
@@ -776,15 +801,16 @@ enum Own {
     /// No turn, only a sub-agent that asks for a permission. `listen` shows that.
     Asks,
 }
-/// The deny rules that only the process itself keeps, where it asks nobody.
-fn denied(chat: &Chat) -> Vec<String> {
+/// The deny rules that only the process itself keeps, where it asks nobody. So it must not
+/// start without them.
+fn denied(chat: &Chat) -> Result<Vec<String>, String> {
     match chat.connection.provider() {
         Provider::Claude if !chat.background => {
-            let mut all = Rules::for_project(&chat.cwd).for_claude();
+            let mut all = Rules::for_project(&chat.cwd)?.for_claude();
             all.extend(crate::subagents::claude_off(chat));
-            all
+            Ok(all)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 pub struct Backend {
@@ -874,6 +900,8 @@ impl Backend {
         })
     }
     fn open(chat: &Chat, past: Past, reply: &mut (dyn Sink + '_)) -> Result<Self, String> {
+        // Read before the start: a rule that comes meanwhile then counts as a new one.
+        let deny = denied(chat)?;
         let mut pipe = Pipe::spawn(chat, false, &claude_mode::flags(chat, &past))?;
         let mut modes = codex_mode::Modes::default();
         let mut rights = claude_mode::Modes::default();
@@ -928,7 +956,7 @@ impl Backend {
             quiet: Instant::now(),
             gone: false,
             lock: None,
-            deny: denied(chat),
+            deny,
         })
     }
     /// What the next connection of this session has to know.
@@ -965,6 +993,7 @@ impl Backend {
     /// Between two turns: tells Claude Code of such a mode, and hears its answer. A pipe that
     /// is broken is noticed by the next look.
     pub(crate) fn pass_on(&mut self, out: &mut dyn Sink) {
+        self.goal.tell(out);
         if self.provider != Provider::Claude {
             return;
         }
@@ -1032,7 +1061,8 @@ impl Backend {
             // Another size is no reason to end sub-agents or to hold the message back. It
             // comes with the first message after them.
             || self.requested_window != chat.requested_window && !crew
-            || self.deny != denied(chat)
+            // While they cannot be read, it goes on with those that it has.
+            || denied(chat).is_ok_and(|deny| deny != self.deny)
             || self.pipe.chrome != persona::chrome(chat)
             || self.pipe.hands.is_some() != hands::wanted(chat)
         {
@@ -1416,6 +1446,7 @@ impl Backend {
                 turn => turn,
             };
             self.goal.see(&v, id);
+            self.goal.tell(reply);
             if self.chores.codex(&v) {
                 reply.event(Event::Chores(self.chores.rows().to_vec()))
             }
@@ -1615,6 +1646,11 @@ impl Backend {
                 "model/rerouted" if !p["toModel"].text().is_empty() => {
                     self.stead.put(p["toModel"].text(), reply)
                 }
+                "hook/completed" => {
+                    if let Some(news) = hooks::codex(&p["run"]) {
+                        reply.event(Event::Notice(news))
+                    }
+                }
                 "thread/compacted" => {
                     reply.state().invalidate();
                     reply.refresh();
@@ -1678,6 +1714,7 @@ impl Backend {
         let mut summary = claude_compact::Summary::default();
         // The error that Claude Code named last.
         let mut named = String::new();
+        let mut safety = claude_full::Safety::default();
         self.plan.begin();
         self.crew.begin();
         self.tell_refused(reply);
@@ -1775,6 +1812,7 @@ impl Backend {
                 continue;
             }
             edits.observe(&self.cwd, &v, &mut self.reported_diff);
+            safety.observe(&v);
             let report = if v["usage_report"].exists() {
                 &v["usage_report"]
             } else {
@@ -1800,6 +1838,9 @@ impl Backend {
                 }
             }
             reply.state().progress.claude(&v);
+            if let Some(news) = hooks::claude(&v).or_else(|| claude_stead::read(&v)) {
+                reply.event(Event::Notice(news))
+            }
             // What Claude Code says about the steps it has just finished.
             if v["type"].text() == "tool_use_summary" {
                 remark(reply, "");
@@ -1859,11 +1900,9 @@ impl Backend {
                 }
                 "system" if v["subtype"].text() == "compact_boundary" => summary.see(&v, reply),
                 "assistant" => {
-                    words.whole(&v, reply);
-                    let said = v["message"]["content"].items().iter();
-                    if said
-                        .into_iter()
-                        .any(|p| !p["text"].text().trim().is_empty())
+                    let told = words.whole(&v, reply);
+                    let mut parts = v["message"]["content"].items().iter();
+                    if (told || parts.any(|p| !p["text"].text().trim().is_empty()))
                         && let Some(at) = self
                             .id
                             .as_deref()
@@ -1894,7 +1933,7 @@ impl Backend {
                     if v["event"]["delta"]["type"].text() == "text_delta" {
                         reply.state().progress.phase = "Yanıt yazılıyor".into()
                     }
-                    words.event(&v["event"], reply)
+                    words.event(&v, reply)
                 }
                 "result" if self.mail.superseded(&v) => continue,
                 "result" if self.mail.other(&v) => words.next(),
@@ -1908,15 +1947,16 @@ impl Backend {
                         self.id = Some(id.into())
                     }
                     if failed && !(cut && self.mail.unread()) {
-                        let failure = claude_full::judge(&v, &named, refused);
+                        let failure = claude_full::judge(&v, &named, refused, &safety);
                         let unbegun = self.id.is_none() && failure.kind == Kind::Unknown;
-                        reply.event(Event::Failure(failure));
+                        let why = reason(&v);
+                        failure::tell(failure, &why, reply);
                         let what = if unbegun {
                             UNBEGUN
                         } else {
                             "Claude yanıtı alınamadı."
                         };
-                        return Err(format!("{what} {}", reason(&v)));
+                        return Err(format!("{what} {why}"));
                     }
                     words.end(summary.answer(v["result"].text()), reply);
                     let h = reply.state();

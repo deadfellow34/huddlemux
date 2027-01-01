@@ -38,6 +38,8 @@ impl Home {
     pub fn open(base: &Path) -> Result<Self, String> {
         let base = std::path::absolute(base).map_err(broken)?;
         private(&base).map_err(broken)?;
+        #[cfg(windows)]
+        let base = crate::git::storage_dir(base);
         let gate = gate(&base)?;
         let dead = leftovers(&base);
         let home = Self::create(&base);

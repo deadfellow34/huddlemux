@@ -1,7 +1,11 @@
 use super::*;
 use crate::remote::bridge::story::{Kept, Steps};
 
-const DIR: &str = "/iş/kargo";
+const DIR: &str = if cfg!(windows) {
+    "C:/iş/kargo"
+} else {
+    "/iş/kargo"
+};
 
 fn tool(kind: &str, input: &str) -> Tool {
     Tool {
@@ -45,6 +49,7 @@ fn the_command_of_each_assistant_is_shown_with_what_it_printed() {
 
 #[test]
 fn a_file_is_named_from_the_folder_of_the_chat_on() {
+    let inside = format!("{DIR}/src/a b.rs");
     for kind in [
         "Read",
         "Write",
@@ -54,22 +59,27 @@ fn a_file_is_named_from_the_folder_of_the_chat_on() {
         "write",
         "imageView",
     ] {
-        assert_eq!(about(kind, "/iş/kargo/src/a b.rs"), "src/a b.rs", "{kind}")
+        assert_eq!(about(kind, &inside), "src/a b.rs", "{kind}")
     }
     // Elsewhere its name says enough. All of the path stands in the step.
-    assert_eq!(about("Read", "/başka/yer/not.md"), "not.md");
+    let outside = if cfg!(windows) {
+        r"D:\başka\yer\not.md"
+    } else {
+        "/başka/yer/not.md"
+    };
+    assert_eq!(about("Read", outside), "not.md");
     assert_eq!(about("Read", "src/a.rs"), "src/a.rs");
     assert_eq!(about("Read", DIR), "kargo");
-    let two = "/iş/kargo/a.rs → /iş/kargo/b.rs\n/iş/kargo/c.rs\n/iş/kargo/d.rs";
-    assert_eq!(about("fileChange", two), "a.rs → b.rs ve 2 dosya daha");
-    let many = "/iş/kargo/uzun bir ad.rs\n".repeat(300);
+    let two = format!("{DIR}/a.rs → {DIR}/b.rs\n{DIR}/c.rs\n{DIR}/d.rs");
+    assert_eq!(about("fileChange", &two), "a.rs → b.rs ve 2 dosya daha");
+    let many = format!("{DIR}/uzun bir ad.rs\n").repeat(300);
     assert_eq!(
         about("fileChange", &many),
         "uzun bir ad.rs ve diğer dosyalar"
     );
-    let step = told(&tool("Read", "/başka/yer/not.md"));
+    let step = told(&tool("Read", outside));
     let v = json::parse(step.as_bytes()).unwrap();
-    assert_eq!(v["input"].text(), "/başka/yer/not.md");
+    assert_eq!(v["input"].text(), outside);
     // What was read is not told, only what was read.
     assert!(!v["output"].exists());
 }
@@ -167,7 +177,7 @@ fn a_file_step_without_a_path_does_not_tell_what_was_to_be_written() {
         "Write\n{\"content\":\"GIZLI\"}",
         "*** Begin Patch\n+GIZLI\n*** End Patch",
         "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+GIZLI",
-        "/iş/kargo/a.rs\nconst GIZLI: u8 = 1;",
+        &format!("{DIR}/a.rs\nconst GIZLI: u8 = 1;"),
         "Edit\nDB_HOST=GIZLI",
         "GIZLI not",
         "// GIZLI",
@@ -179,9 +189,17 @@ fn a_file_step_without_a_path_does_not_tell_what_was_to_be_written() {
             assert!(!step.contains("about") && !step.contains("input"), "{step}")
         }
     }
-    for path in ["src/[id]/+page.svelte", "@types/a.d.ts", "C:\\iş\\a.rs"] {
+    for path in ["src/[id]/+page.svelte", "@types/a.d.ts"] {
         assert_eq!(about("Edit", path), path)
     }
+    // On Windows this is an absolute path outside the chat, on Unix a relative name.
+    let path = r"C:\iş\a.rs";
+    assert_eq!(
+        about("Edit", path),
+        if cfg!(windows) { "a.rs" } else { path }
+    );
+    let step = told(&tool("Edit", path));
+    assert_eq!(json::parse(step.as_bytes()).unwrap()["input"].text(), path);
 }
 
 #[test]

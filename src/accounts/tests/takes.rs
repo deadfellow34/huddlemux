@@ -42,7 +42,11 @@ fn the_settings_of_claude_code_go_along_without_what_signs_in() {
     );
     assert!(!v["env"].exists() && !v["apiKeyHelper"].exists());
     let words = read(home.join("CLAUDE.md"));
-    assert_eq!(words, format!("@{}\n", usual.join("CLAUDE.md").display()));
+    let path = usual.join("CLAUDE.md");
+    let path = path.to_str().unwrap();
+    #[cfg(windows)]
+    let path = crate::editors::plain(path).replace('\\', "/");
+    assert_eq!(words, format!("@{}\n", path.replace(' ', "\\ ")));
     assert_eq!(read(home.join("agents/a.md")), "ajan");
     assert_eq!(read(home.join("skills/b/SKILL.md")), "beceri");
     assert!(absent(&home.join(".credentials.json")));

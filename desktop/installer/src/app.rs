@@ -164,6 +164,9 @@ impl App {
                 Some(("Huddlemux’u aç", Action::Launch))
             }
             Ok(_) => Some(("Kapat", Action::Close)),
+            Err(failure) if failure.left == install::Left::Files => {
+                Some(("İşlemi seç", Action::Back))
+            }
             Err(_) => Some(("Yeniden dene", Action::Install)),
         }
     }
@@ -221,6 +224,7 @@ impl App {
 
     fn begin(&mut self) {
         let mode = self.mode;
+        let shown = self.env.clone();
         let folders = self.folders;
         let state = ProgressState::new(mode);
         let (label, stages) = (state.current_label.clone(), state.stages.clone());
@@ -246,7 +250,7 @@ impl App {
         self.focus = None;
         std::thread::spawn(move || {
             // An open Huddlemux of this installation is asked to close, and no other.
-            let outcome = install::run_live(mode, folders, true, shared.clone());
+            let outcome = install::run_live(mode, folders, true, &shown, shared.clone());
             if let Ok(mut state) = shared.lock() {
                 state.finished = Some(outcome);
             }
@@ -254,6 +258,12 @@ impl App {
     }
 
     fn ended(&mut self, outcome: Result<InstallSummary, Failure>) -> Task<Action> {
+        if matches!(&outcome, Err(failure) if failure.phase == install::CHANGED) {
+            self.work = None;
+            self.renews = false;
+            self.probed = false;
+            return Task::perform(async { install::probe_env() }, Action::EnvReady);
+        }
         let Some(work) = &mut self.work else {
             return Task::none();
         };
@@ -264,10 +274,11 @@ impl App {
             Err(_) => self.details = true,
         }
         let worked = outcome.is_ok();
+        let can_reopen = !matches!(&outcome, Err(f) if f.left == install::Left::Files);
         work.end = Some(outcome);
-        // After a failed update the old version is still there and goes on.
+        // Only reopen the old version if its files were restored.
         let renews = std::mem::take(&mut self.renews);
-        if (launch || renews) && spawn_gui().is_ok() {
+        if (launch || renews && can_reopen) && spawn_gui().is_ok() {
             work.opened = true;
             if renews && worked {
                 return iced::exit();
@@ -324,6 +335,17 @@ fn act(app: &mut App, action: Action) -> Task<Action> {
     let running = app.running();
     match action {
         Action::EnvReady(env) => {
+            // A retry has to show a newly discovered downgrade first. An incomplete
+            // rollback has no direct retry: keep the backup paths on screen.
+            if app
+                .work
+                .as_ref()
+                .is_some_and(|w| matches!(&w.end, Some(Err(f)) if f.left != install::Left::Files))
+                && !app.env.same_install(&env, app.mode)
+            {
+                app.work = None;
+                app.renews = false;
+            }
             app.env = env;
             app.probed = true;
             if app.renews && app.work.is_none() {
@@ -341,7 +363,7 @@ fn act(app: &mut App, action: Action) -> Task<Action> {
         Action::Opens if app.work.is_none() => app.opens ^= true,
         Action::Options if app.work.is_none() => app.options ^= true,
         Action::Details if app.work.is_some() => app.details ^= true,
-        Action::Install if !running && app.probed => app.begin(),
+        Action::Install if matches!(app.primary(), Some((_, Action::Install))) => app.begin(),
         Action::Tick => {
             if let Some(work) = &mut app.work {
                 let end = work.end.is_none().then(|| work.look()).flatten();

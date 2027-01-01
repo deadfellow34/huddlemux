@@ -92,9 +92,11 @@ fn bring(
             fresh(folder, &name)
         })
         .and_then(|made| made.ok_or(DISK.into()))
-        .and_then(|(_, path, mut file)| {
-            // What does not come whole is of no use.
+        .and_then(|(_, path, file)| {
             let half = Half(Some(path));
+            // Locals drop in reverse order. Windows needs the handle closed
+            // before Half can remove both the partial file and its directory.
+            let mut file = file;
             let (mut at, mut piece) = (0, FIRST);
             while at < size {
                 if way.stop.load(Ordering::Acquire) {

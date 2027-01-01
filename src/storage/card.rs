@@ -79,7 +79,7 @@ impl Card {
         )
     }
     pub fn parse(data: &[u8]) -> Option<Self> {
-        let v = json::parse(data).filter(|_| data.len() <= LARGE)?;
+        let v = json::parse(data).filter(|v| data.len() <= LARGE && v.unique_object())?;
         let own = |key: &str| v[key].text().to_owned();
         let (id, project) = (own("id"), own("project"));
         if !chat_id(&id) || !one_name(&project) {

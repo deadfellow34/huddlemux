@@ -18,10 +18,42 @@ pub(super) const BUSY: &str = "Bu kopyada bir sohbet çalışıyor. Önce onu du
 /// So long the programs that stand in the folder get for leaving it.
 const LEAVING: Duration = Duration::from_secs(5);
 
+/// Compare the names reported by Git and the host without touching the
+/// filesystem. A remote checkout might already be gone. Its host can also
+/// use a different path syntax than the computer displaying the chat.
+pub(crate) fn within(folder: &Path, top: &Path) -> bool {
+    let (Some(dir), Some(root)) = (folder.to_str(), top.to_str()) else {
+        return folder.starts_with(top);
+    };
+    let windows = |s: &str| {
+        s.starts_with(r"\\")
+            || s.starts_with("//")
+            || matches!(s.as_bytes(),[d,b':',b'/' | b'\\',..] if d.is_ascii_alphabetic())
+    };
+    if windows(root) && windows(dir) {
+        return under(&standard(dir), &standard(root));
+    }
+    if root.starts_with('/') {
+        return under(dir, root);
+    }
+    folder.starts_with(top)
+}
+fn standard(path: &str) -> String {
+    let mut name = huddlemux_core::editors::plain(path).replace('\\', "/");
+    if matches!(name.as_bytes(),[d,b':',..] if d.is_ascii_alphabetic()) {
+        name[..1].make_ascii_uppercase();
+    }
+    name
+}
+fn under(path: &str, root: &str) -> bool {
+    path.strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 impl App {
     pub(super) fn chats_in<'a>(&'a self, top: &'a Path) -> impl Iterator<Item = &'a Tab> {
         let here = self.tabs.iter().filter(|t| t.ssh.is_none());
-        here.filter(move |t| t.chat.cwd.starts_with(top))
+        here.filter(move |t| within(&t.chat.cwd, top))
     }
     pub(super) fn clear_copy(&mut self, dir: PathBuf) -> Task<Msg> {
         self.close_popup();
@@ -65,7 +97,7 @@ impl App {
             return self.toast(Toast::error(BUSY));
         }
         // On Windows a folder stays as long as a program works in it.
-        let here = |t: &&mut Tab| t.ssh.is_none() && t.chat.cwd.starts_with(&top);
+        let here = |t: &&mut Tab| t.ssh.is_none() && within(&t.chat.cwd, &top);
         let idle = self.tabs.iter_mut().filter(here);
         let idle: Vec<_> = idle.filter_map(|t| t.worker.take()).collect();
         let ends: Vec<_> = idle.into_iter().map(Handle::close).collect();
@@ -96,11 +128,11 @@ impl App {
             Err(why) => return self.toast(Toast::error(why)),
         };
         self.apart.all.rows.retain(|row| row.dir != top);
-        self.repos.retain(|dir, _| !dir.starts_with(&top));
-        self.branches.retain(|dir, _| !dir.starts_with(&top));
+        self.repos.retain(|dir, _| !within(dir, &top));
+        self.branches.retain(|dir, _| !within(dir, &top));
         for i in 0..self.tabs.len() {
             let t = &self.tabs[i];
-            if t.ssh.is_some() || !t.chat.cwd.starts_with(&top) {
+            if t.ssh.is_some() || !within(&t.chat.cwd, &top) {
                 continue;
             }
             let dir = t.chat.cwd.clone();

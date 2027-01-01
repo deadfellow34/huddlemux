@@ -146,12 +146,7 @@ pub struct Snapshot {
 impl Snapshot {
     pub(crate) fn capture(dir: &Path, scope: &str) -> Result<Self> {
         let root = dir.canonicalize().map_err(|_| INVALID)?;
-        if Path::new(read(dir, &["rev-parse", "--show-toplevel"])?.trim_end())
-            .canonicalize()
-            .ok()
-            .as_ref()
-            != Some(&root)
-        {
+        if super::top(dir)?.canonicalize().ok().as_ref() != Some(&root) {
             return Err("Satır seçimi için projeyi deponun kök klasöründe aç.".into());
         }
         let branch = read(
@@ -740,7 +735,7 @@ mod tests {
             let said = Question::read(&chat, args).unwrap_err();
             assert!(said.contains(words), "{args}: {said}");
         }
-        fs::remove_dir_all(dir).unwrap();
+        crate::git::fixture::remove_project(&dir).unwrap();
     }
 
     #[test]

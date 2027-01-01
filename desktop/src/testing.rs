@@ -22,6 +22,23 @@ use iced::{
 
 pub const WINDOW: Size = Size::new(900., 600.);
 
+/// Remove an owned test project. A recently closed Git process can leave
+/// a directory handle busy for a moment on Windows.
+pub(crate) fn remove_fixture(path: &std::path::Path) -> std::io::Result<()> {
+    for delay in [10, 25, 50, 100, 200, 400] {
+        match std::fs::remove_dir_all(path) {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                if !path.try_exists()? || std::fs::remove_dir(path).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    std::fs::remove_dir_all(path)
+}
+
 /// Does the work of a task, and of everything it leads to. `follows` picks
 /// the messages that the app gets to see: some would write settings.
 pub fn run(a: &mut App, task: iced::Task<Msg>, follows: impl Fn(&Msg) -> bool) {
@@ -49,8 +66,21 @@ pub fn run(a: &mut App, task: iced::Task<Msg>, follows: impl Fn(&Msg) -> bool) {
 }
 const COMPOSER: &str = "composer";
 
+/// Either the app or a standalone renderer can measure text first. On Windows,
+/// prepare the same fallback as startup before iced can measure with its icon font.
+#[cfg(windows)]
+pub fn prepare_fonts() {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| {
+        let prefs = crate::platform::Prefs::default();
+        crate::fonts::prepare(&prefs.face, &prefs.code_face);
+    });
+}
+
 /// Measures text and draws nothing.
 pub fn renderer() -> iced::Renderer {
+    #[cfg(windows)]
+    prepare_fonts();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

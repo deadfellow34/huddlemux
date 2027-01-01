@@ -191,6 +191,24 @@ fn a_thought_that_grows_is_handed_over_once_and_in_its_place() {
         ]
     );
 }
+/// What Claude says in front of a call looks like a thought until all of it is there.
+#[test]
+fn a_thought_that_was_none_is_taken_back() {
+    let (plan, both) = ("Önce oku.\n\n", "Önce oku.\n\nÜç uç daha var.\n\n");
+    let mut depth = Depth::default();
+    for summary in [plan, both, plan] {
+        depth.think(summary, 0)
+    }
+    depth.step(&step("a", "Çalışıyor", "ls", ""));
+    for summary in [both, plan] {
+        depth.think(summary, 0)
+    }
+    depth.step(&step("b", "Çalışıyor", "ls", ""));
+    assert_eq!(shown(depth.take(), 60), ["  ∴ Önce oku.", ""]);
+    depth.think("Önce oku.\n\nSonra yaz.", 0);
+    depth.end();
+    assert_eq!(shown(depth.take(), 60), ["  ∴ Sonra yaz.", ""]);
+}
 #[test]
 fn a_long_thought_is_whole_although_its_front_is_cut_off() {
     use crate::progress::{Detail, Progress};

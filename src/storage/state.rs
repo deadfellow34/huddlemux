@@ -188,11 +188,31 @@ impl Plan {
         limit: u64,
         keep: &HashSet<String>,
     ) -> Result<Self, String> {
+        Self::combined(places, look, limit, keep, None)
+    }
+    pub(super) fn combined(
+        places: &Places,
+        look: &Look,
+        limit: u64,
+        keep: &HashSet<String>,
+        days: Option<u32>,
+    ) -> Result<Self, String> {
         let safe = Safe::new(places, keep);
         if safe.blind {
             return Err(UNSURE.into());
         }
-        let all = due(look, limit, &safe);
+        let mut all = due(look, limit, &safe);
+        // Claude uses the main log's age. Our size limit skips pins and
+        // considers newer side files too, so the two sets can overlap in part.
+        if let Some(days) = days.filter(|d| *d <= settings::MOST) {
+            let since = super::policy::cutoff(days, 0);
+            let chosen: HashSet<_> = all.iter().map(|&c| (&c.project, &c.id)).collect();
+            all.extend(
+                look.chats
+                    .iter()
+                    .filter(|c| c.log < since && !chosen.contains(&(&c.project, &c.id))),
+            );
+        }
         let bytes = all.iter().map(|chat| chat.bytes).sum();
         Ok(Self {
             chats: all.len(),

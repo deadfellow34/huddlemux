@@ -71,7 +71,7 @@ pub(super) fn start(
             _ => format!("Git açılamadı. Git kurulumunu denetle. {e}"),
         })?;
     #[cfg(windows)]
-    let _tree = Tree(crate::process_tree::Tree::attach(&child));
+    let _tree = Tree(crate::process_tree::Tree::attach_lasting(&child));
     let (pipe, out, errors) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (send_out, out_rx) = mpsc::channel();
     let (send_err, err_rx) = mpsc::channel();

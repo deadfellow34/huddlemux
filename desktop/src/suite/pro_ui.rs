@@ -61,7 +61,6 @@ pub struct ProState {
     // Custom Pipeline Builder
     pub pipe_tab: u8, // 0 = presets, 1 = custom builder, 2 = council
     pub custom_pipes: Vec<CustomPipeline>,
-    pub custom_loaded: bool,
     pub new_pipe_name: String,
     // Log Watcher
     pub log_source: String,
@@ -108,7 +107,6 @@ pub struct ProState {
     pub prune_drop: HashSet<(u64, u64)>,
     // Tags & Workspaces
     pub tags: TagStore,
-    pub tags_loaded: bool,
     pub tag_input: String,
     pub tag_filter: String,
     // TTS
@@ -131,27 +129,34 @@ fn conn_from_bin(bin: &str) -> Connection {
 }
 
 impl ProState {
-    /// Keeps the steps under the name in the field, or forgets a chain.
+    /// Keeps the steps under the name in the field, or forgets a chain. `save` puts that into
+    /// the file and says which chains stand there then.
     fn commit_custom(
         &mut self,
         change: Result<Vec<CustomStep>, usize>,
-        save: impl FnOnce(&[CustomPipeline]) -> Result<(), String>,
+        save: impl FnOnce(&dyn Fn(&mut Vec<CustomPipeline>)) -> Result<Vec<CustomPipeline>, String>,
     ) -> Result<(), String> {
-        let mut next = self.custom_pipes.clone();
-        match change {
-            Err(i) if i < next.len() => drop(next.remove(i)),
-            Err(_) => return Ok(()),
+        let (name, new) = match change {
+            Err(i) => match self.custom_pipes.get(i) {
+                Some(old) => (old.name.clone(), None),
+                None => return Ok(()),
+            },
             Ok(steps) => {
                 let name = self.new_pipe_name.trim().to_owned();
                 if name.is_empty() || steps.is_empty() {
                     return Err("Zincire bir ad ver.".into());
                 }
-                next.retain(|p| !p.name.eq_ignore_ascii_case(&name));
-                next.push(CustomPipeline { name, steps });
+                let new = CustomPipeline {
+                    name: name.clone(),
+                    steps,
+                };
+                (name, Some(new))
             }
-        }
-        save(&next)?;
-        self.custom_pipes = next;
+        };
+        self.custom_pipes = save(&|all| {
+            all.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            all.extend(new.clone())
+        })?;
         Ok(())
     }
 }
@@ -176,9 +181,24 @@ fn failed_custom_writes_preserve_draft_and_previous_record() {
         assert_eq!(pro.new_pipe_name, "test");
         assert!(pro.custom_pipes[0].steps.is_empty());
     }
-    pro.commit_custom(Ok(steps), |_| Ok(())).unwrap();
-    assert_eq!(pro.custom_pipes.len(), 1);
-    assert_eq!(pro.custom_pipes[0].steps.len(), 9);
+    // Another window has kept one meanwhile. It stays, and is seen here now.
+    let mut file = pro.custom_pipes.clone();
+    file.push(CustomPipeline {
+        name: "other".into(),
+        steps: steps.clone(),
+    });
+    let mut save = |change: &dyn Fn(&mut Vec<CustomPipeline>)| {
+        change(&mut file);
+        Ok(file.clone())
+    };
+    let names = |pro: &ProState| pro.custom_pipes.iter().map(|p| p.name.clone()).collect();
+    pro.commit_custom(Ok(steps), &mut save).unwrap();
+    let all: Vec<_> = names(&pro);
+    assert_eq!(all, ["other", "test"]);
+    assert_eq!(pro.custom_pipes[1].steps.len(), 9);
+    pro.commit_custom(Err(1), &mut save).unwrap();
+    let all: Vec<_> = names(&pro);
+    assert_eq!(all, ["other"]);
 }
 
 impl ProState {
@@ -243,9 +263,11 @@ impl App {
             // Council and custom Pipeline Builder
             Act::PipeTab(t) => {
                 self.extra.suite.pro.pipe_tab = t.min(2);
-                if t == 1 && !self.extra.suite.pro.custom_loaded {
-                    self.extra.suite.pro.custom_pipes = workspace_meta::load_pipelines();
-                    self.extra.suite.pro.custom_loaded = true;
+                if t == 1 {
+                    match workspace_meta::load_pipelines() {
+                        Ok(all) => self.extra.suite.pro.custom_pipes = all,
+                        Err(why) => return self.toast(Toast::error(why)),
+                    }
                 }
             }
             Act::CustomName(s) => self.extra.suite.pro.new_pipe_name = s,
@@ -256,7 +278,7 @@ impl App {
                 };
                 let saves = change.is_ok();
                 let pro = &mut self.extra.suite.pro;
-                return match pro.commit_custom(change, workspace_meta::save_pipelines) {
+                return match pro.commit_custom(change, |c| workspace_meta::change_pipelines(c)) {
                     Err(why) => self.toast(Toast::error(why)),
                     Ok(()) if saves => self.toast(Toast::new("Zincir kaydedildi.")),
                     Ok(()) => Task::none(),
@@ -822,10 +844,10 @@ impl App {
                     let why = "Bu sohbet henüz etiketlenemez. Önce bir mesaj gönder.";
                     return self.toast(Toast::error(why));
                 }
-                self.ensure_tags_loaded();
                 let key = self.current_tag_key();
-                self.extra.suite.pro.tags.toggle_tag(&key, &tag);
-                let _ = self.extra.suite.pro.tags.save();
+                let mine = self.current_chat_tags();
+                let on = !mine.iter().any(|one| one.eq_ignore_ascii_case(&tag));
+                return self.change_tags(|all| all.set_tag(&key, &tag, on));
             }
             Act::TagAddCustom => {
                 let tag = self.extra.suite.pro.tag_input.trim().to_owned();
@@ -959,31 +981,35 @@ impl App {
             .unwrap_or_else(|| format!("tab:{}", self.current().id))
     }
 
-    pub(crate) fn ensure_tags_loaded(&mut self) {
-        if !self.extra.suite.pro.tags_loaded {
-            self.extra.suite.pro.tags = TagStore::load();
-            self.extra.suite.pro.tags_loaded = true;
+    /// Shows the tags as they are now, also those of another window.
+    pub(crate) fn load_tags(&mut self) -> Task<Msg> {
+        if !crate::platform::keeps() {
+            return Task::none();
         }
+        match TagStore::load() {
+            Ok(all) => self.extra.suite.pro.tags = all,
+            Err(why) => return self.toast(Toast::error(why)),
+        }
+        Task::none()
+    }
+
+    /// Changes the tags in their file, or only those of a run that must not write.
+    fn change_tags(&mut self, change: impl FnOnce(&mut TagStore)) -> Task<Msg> {
+        let tags = &mut self.extra.suite.pro.tags;
+        if !crate::platform::keeps() {
+            change(tags);
+            return Task::none();
+        }
+        match TagStore::change(change) {
+            Ok(all) => *tags = all,
+            Err(why) => return self.toast(Toast::error(why)),
+        }
+        Task::none()
     }
 
     /// A chat that goes on with another assistant keeps its tags.
     pub(crate) fn tags_along(&mut self, to: &str, from: &str) -> Task<Msg> {
-        if crate::platform::keeps() {
-            self.ensure_tags_loaded()
-        }
-        let tags = &mut self.extra.suite.pro.tags;
-        let has = |key: &str| tags.chat_tags.get(key).is_some_and(|own| !own.is_empty());
-        if has(to) || !has(from) {
-            return Task::none();
-        }
-        let own = tags.chat_tags[from].clone();
-        tags.chat_tags.insert(to.to_owned(), own);
-        if crate::platform::keeps()
-            && let Err(why) = tags.save()
-        {
-            return self.toast(Toast::error(why));
-        }
-        Task::none()
+        self.change_tags(|all| all.along(to, from))
     }
 
     pub(crate) fn current_chat_tags(&self) -> Vec<String> {

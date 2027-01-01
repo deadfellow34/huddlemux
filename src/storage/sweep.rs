@@ -10,13 +10,15 @@ use super::{
 };
 use crate::{connection::Connection, json::Value, system, time};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     time::{Duration, SystemTime},
 };
 
 /// After so many failures in a row the disk may be full. Another day is soon enough.
 const FAILURES: usize = 3;
+const CHANGED: &str =
+    "Sohbetler veya yedekleri değişti. Gün sınırı korunuyor, arşivleme yeniden denenecek.";
 /// How long before Claude Code deletes a chat it is packed: a third of its days, but never so
 /// short that the chat could become too old between two sweeps, which are a day apart.
 const EARLY: (Duration, Duration) = (
@@ -88,6 +90,8 @@ struct Sweep<'a> {
     failures: usize,
     /// Chats that did not work, each once.
     odd: HashSet<String>,
+    /// Only packs verified during this sweep can cover a shorter retention period.
+    verified: HashMap<String, (u64, SystemTime)>,
 }
 impl Sweep<'_> {
     fn spot(&self, chat: &Held) -> io::Result<Spot> {
@@ -95,11 +99,15 @@ impl Sweep<'_> {
         spot.ok_or_else(|| io::Error::other("Sohbetin klasörü bir bağlantı."))
     }
     /// Packs a chat. True when it is in the archive as it is now.
-    fn pack(&mut self, chat: &Held) -> bool {
+    fn pack(&mut self, chat: &Held, verify: bool) -> bool {
         let vault = self.places.vault();
         let before = vault.card(&chat.id).map(|card| card.stamp);
         let done = self.held(chat).and_then(|_lock| {
-            let (card, _) = vault.pack(&self.spot(chat)?, &chat.project, &chat.id, false)?;
+            let (card, _) = vault.pack(&self.spot(chat)?, &chat.project, &chat.id, verify)?;
+            if verify {
+                let at = fs::metadata(vault.pack_file(&chat.id))?.modified()?;
+                self.verified.insert(chat.id.clone(), (card.stamp, at));
+            }
             Ok(card)
         });
         match done {
@@ -124,7 +132,8 @@ impl Sweep<'_> {
     }
     /// Takes a chat out of the folder. Between the look at it and now it may have been
     /// opened, so everything is asked again.
-    fn delete(&mut self, chat: &Held, keep: &HashSet<String>, archive: bool) -> bool {
+    fn delete(&mut self, chat: &Held, keep: &HashSet<String>, policy: &Policy) -> bool {
+        let archive = policy.archive;
         let done = (|| {
             let _lock = self.held(chat)?;
             let vault = self.places.vault();
@@ -138,19 +147,41 @@ impl Sweep<'_> {
                 false => (spot.files()?, false),
             };
             let _vault = vault.lock()?;
+            if files.bytes() != chat.bytes || files.last() != chat.last {
+                return Err(busy("Sohbet bu sırada değişti."));
+            }
+            if archive
+                && !vault
+                    .card(&chat.id)
+                    .is_some_and(|card| vault.covers(&card, &chat.project, &spot, &files))
+            {
+                return Err(busy("Sohbet bu sırada değişti."));
+            }
             // Packing takes its time, and somebody may have opened the chat meanwhile.
             let safe = Safe::new(self.places, keep);
             if safe.blind {
                 return Err(io::Error::other(BLIND));
             }
-            if safe.holds(&chat.id, files.last()) || archive && vault.card(&chat.id).is_none() {
+            if safe.holds(&chat.id, files.last()) {
                 return Err(busy("Sohbet bu sırada açıldı."));
             }
+            // The vault can be busy long after the scan. A newer choice wins,
+            // and no preference update can slip between the check and removal.
+            let _policy = Policy::lock(self.places).map_err(io::Error::other)?;
+            let now = Policy::read(self.places);
+            if (now.limit, now.archive) != (policy.limit, archive) {
+                return Ok(None);
+            }
+            // A different process may already have freed enough space.
+            if !super::place::over_limit(&self.places.projects(), policy.limit)? {
+                return Ok(None);
+            }
             spot.delete(&files)?;
-            Ok((files.bytes(), packed))
+            Ok(Some((files.bytes(), packed)))
         })();
         match done {
-            Ok((bytes, packed)) => {
+            Ok(None) => false,
+            Ok(Some((bytes, packed))) => {
                 self.failures = 0;
                 self.done.packed += usize::from(packed);
                 self.done.deleted += 1;
@@ -203,13 +234,15 @@ pub fn sweep(
         done: Done::default(),
         failures: 0,
         odd: HashSet::new(),
+        verified: HashMap::new(),
     };
     let look = look(&places.projects());
+    look.complete()?;
     outdated(places, &look);
     if policy.archive {
         run.save(&look, policy.wish, step)
     }
-    let written = run.wish(policy.wish);
+    let written = run.wish(&policy);
     // Without the notes another window could take these chats for old ones.
     let noted = remember(&places.own, keep).map_err(|e| super::told(&e));
     let shrunk = match policy.limit > 0 && noted.is_ok() {
@@ -223,10 +256,6 @@ pub fn sweep(
     Policy::change(places, |new| {
         new.swept = done.at;
         new.last = Some(last);
-        // The user may have chosen other days meanwhile.
-        if written.is_ok() && new.wish == policy.wish {
-            new.wish = None
-        }
     })?;
     written.and(noted).and(shrunk).map(|()| done)
 }
@@ -245,23 +274,66 @@ impl Sweep<'_> {
             if self.stuck() {
                 return;
             }
-            self.pack(chat);
+            // Reusing a matching stamp is enough for routine pre-packing,
+            // but a shorter retention period can make this the only copy.
+            self.pack(chat, wish.is_some());
             step(i + 1, old.len())
         }
     }
+    /// Recheck the live set after a possibly long pack operation. A newly
+    /// imported chat or a replaced backup needs a fresh verification pass.
+    fn covered(&self, days: u32) -> Result<(), String> {
+        let cutoff = super::policy::cutoff(days, 0);
+        let vault = self.places.vault();
+        let live = look(&self.places.projects());
+        live.complete()?;
+        for chat in live.chats.iter().filter(|c| c.log < cutoff) {
+            let &(stamp, at) = self.verified.get(&chat.id).ok_or(CHANGED)?;
+            let card = vault.card(&chat.id).ok_or(CHANGED)?;
+            let meta = fs::symlink_metadata(vault.pack_file(&chat.id)).map_err(|_| CHANGED)?;
+            if card.stamp != stamp || meta.modified().ok() != Some(at) {
+                return Err(CHANGED.into());
+            }
+            let spot = self.spot(chat).map_err(|_| CHANGED)?;
+            let files = spot.files().map_err(|_| CHANGED)?;
+            if !vault.covers(&card, &chat.project, &spot, &files) {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
+    }
     /// Tells Claude Code the days that had to wait. Not while a chat could be lost by it.
-    fn wish(&mut self, wish: Option<u32>) -> Result<(), String> {
-        let Some(days) = wish else {
+    fn wish(&self, policy: &Policy) -> Result<(), String> {
+        let Some(days) = policy.wish else {
             return Ok(());
         };
-        if self.done.failed > 0 {
-            return Err(format!(
-                "{} sohbet sıkıştırılamadı. Hiçbiri kaybolmasın diye gün sınırı değiştirilmedi.",
-                self.done.failed
-            ));
-        }
-        let days = Some(days).filter(|days| *days > 0);
-        settings::write(&self.places.claude, &self.places.managed, days)
+        // Keep the same vault-before-policy order used for quota cleanup.
+        let _vault = policy
+            .archive
+            .then(|| self.places.vault().lock())
+            .transpose()
+            .map_err(|e| super::told(&e))?;
+        // A later choice can arrive while an archive is being made. Recheck under
+        // the same lock used to set the days, before changing either file.
+        Policy::edit(self.places, |new| {
+            if new.wish != policy.wish || new.archive != policy.archive {
+                return Ok(());
+            }
+            if self.done.failed > 0 {
+                return Err(format!(
+                    "{} sohbet sıkıştırılamadı. Hiçbiri kaybolmasın diye gün sınırı değiştirilmedi.",
+                    self.done.failed
+                ));
+            }
+            let days = Some(days).filter(|days| *days > 0);
+            if new.archive {
+                self.covered(days.unwrap_or(settings::USUAL))?;
+            }
+            settings::write(&self.places.claude, &self.places.managed, days)?;
+            new.wish = None;
+            Ok(())
+        })?;
+        Ok(())
     }
     fn shrink(
         &mut self,
@@ -284,8 +356,14 @@ impl Sweep<'_> {
             if left <= policy.limit || !same || self.stuck() {
                 break;
             }
-            if self.delete(chat, keep, policy.archive) {
+            if self.delete(chat, keep, policy) {
                 left = left.saturating_sub(chat.bytes)
+            } else {
+                // A different window or Claude may already have removed this
+                // chat. Do not compensate by deleting another one from a stale total.
+                let now = super::place::look(&self.places.projects());
+                now.complete()?;
+                left = left.min(now.bytes);
             }
             through += 1;
             step(through, all.len().max(through))

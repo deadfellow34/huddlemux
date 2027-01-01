@@ -10,12 +10,8 @@ pub use session::Session;
 mod unix {
     use std::{
         ffi::{CStr, c_char},
-        fs::OpenOptions,
-        io::Read,
-        os::fd::{FromRawFd, OwnedFd, RawFd},
-        process::{Command, Stdio},
+        os::fd::RawFd,
         sync::Mutex,
-        time::{Duration, Instant},
     };
 
     unsafe extern "C" {
@@ -70,64 +66,6 @@ mod unix {
             close(fd);
         }
     }
-
-    /// Runs a short-lived command attached to a real POSIX PTY and captures its output.
-    pub fn run_in_pty(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-        let (master_raw, slave_path) = open_pair()?;
-        // SAFETY: `master_raw` is a newly opened owned fd.
-        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
-        let slave_in = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&slave_path)
-            .map_err(|e| format!("PTY açılamadı: {e}"))?;
-        let slave_out = slave_in
-            .try_clone()
-            .map_err(|e| format!("PTY kopyalanamadı: {e}"))?;
-        let slave_err = slave_in
-            .try_clone()
-            .map_err(|e| format!("PTY kopyalanamadı: {e}"))?;
-
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::from(slave_in))
-            .stdout(Stdio::from(slave_out))
-            .stderr(Stdio::from(slave_err))
-            .spawn()
-            .map_err(|e| format!("Komut başlatılamadı: {e}"))?;
-
-        let mut master = std::fs::File::from(master_fd);
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                match master.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    Err(_) => break,
-                }
-            }
-            buf
-        });
-
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if start.elapsed() < timeout => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("PTY komutu zaman aşımına uğradı.".into());
-                }
-                Err(e) => return Err(format!("PTY komutu izlenemedi: {e}")),
-            }
-        }
-        let buf = reader.join().unwrap_or_default();
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
 }
 
 /// Whether this platform supports native POSIX PTY allocation.
@@ -156,7 +94,7 @@ pub fn run_in_pty(
 ) -> Result<String, String> {
     #[cfg(unix)]
     {
-        unix::run_in_pty(program, args, timeout)
+        Session::capture(program, args, timeout)
     }
     #[cfg(not(unix))]
     {
@@ -169,6 +107,27 @@ pub fn run_in_pty(
 mod tests {
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_with_the_slave_open_does_not_hold_the_capture_forever() {
+        let start = std::time::Instant::now();
+        let result = super::run_in_pty(
+            "/bin/sh",
+            &["-c", "/bin/sleep 4 & printf done"],
+            Duration::from_millis(1400),
+        );
+        assert!(start.elapsed() < Duration::from_secs(3), "{result:?}");
+        assert!(result.unwrap().contains("done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_capture_still_releases_the_terminal() {
+        let result = super::run_in_pty("/bin/sleep", &["4"], Duration::from_millis(100));
+        assert!(result.unwrap_err().contains("zaman aşımına"));
+        assert!(super::available());
+    }
 
     #[cfg(unix)]
     #[test]

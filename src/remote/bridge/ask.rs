@@ -16,6 +16,8 @@ pub const FEATURE: &str = "asks";
 /// bytes. An older one shows nothing but an error for a long one.
 pub const LONG: &str = "long-asks";
 
+/// Nobody can judge a request, and a yes to it may outlive the chat.
+const LASTS: &str = "lasting";
 /// Characters of the name of a sub-agent.
 const BY: usize = 160;
 
@@ -43,11 +45,21 @@ pub fn write(ask: &Ask) -> String {
     if let Some(session) = &ask.session {
         text.push_str(&format!(r#","session":{}"#, quote(session)))
     }
-    if ask.lasting {
+    if ask.lasting || ask.unsure {
         text.push_str(r#","lasting":true"#)
     }
     if ask.plan {
         text.push_str(r#","plan":true"#)
+    }
+    // For a window that would say yes by itself. One of 0.23.6 only knows that it must not do
+    // that to a lasting one, so each is called that, and this says whether it is true.
+    if ask.unsure {
+        let what = if ask.lasting {
+            quote(LASTS)
+        } else {
+            "true".into()
+        };
+        text.push_str(&format!(r#","unsure":{what}"#))
     }
     // Only for the title of the card. An older window names the assistant of the chat.
     if !ask.by.is_empty() {
@@ -89,7 +101,8 @@ pub fn read(v: &Value<'_>) -> Option<Ask> {
             Value::Null => None,
             text => Some(crate::stream::visible(text.text())),
         },
-        lasting: v["lasting"].yes(),
+        lasting: v["lasting"].yes() && !v["unsure"].yes(),
+        unsure: v["unsure"].yes() || v["unsure"].text() == LASTS,
         by: crate::stream::visible(v["by"].text())
             .chars()
             .take(BY)
@@ -185,12 +198,17 @@ mod tests {
     fn over(ask: &Ask) -> Option<Ask> {
         read(&parse(format!("{{{}}}", write(ask)).as_bytes()).unwrap())
     }
-    fn asks() -> [Ask; 4] {
+    fn asks() -> [Ask; 5] {
         let plain = Ask::new("Komut", "{\"command\":\"ls\t\\\"ı\\\"\"}");
         let session = Ask {
             session: Some("Aynı komut için izin istenmez.".into()),
             lasting: true,
             by: "Codex · Testleri yaz".into(),
+            unsure: true,
+            ..plain.clone()
+        };
+        let unsure = Ask {
+            unsure: true,
             ..plain.clone()
         };
         let plan = Ask::with_plan("Plan", "# Başlık\n\n1. İlk iş");
@@ -209,7 +227,7 @@ mod tests {
                 },
             ],
         );
-        [plain, session, plan, asking]
+        [plain, session, unsure, plan, asking]
     }
 
     #[test]

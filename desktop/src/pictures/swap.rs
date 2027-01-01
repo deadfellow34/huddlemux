@@ -30,6 +30,7 @@ impl App {
         else {
             return Task::none();
         };
+        t.opening.cancel_send();
         t.opening.batches.push(read);
         self.extra.drawings.begins(key, read);
         let (tab, remote) = (t.id, t.ssh.is_some());
@@ -98,6 +99,10 @@ impl App {
         front: bool,
         mut looks: Vec<Task<Msg>>,
     ) -> Task<Msg> {
+        if self.pasting.as_ref().is_some_and(|p| p.serves(tab)) {
+            return Task::batch(looks);
+        }
+        self.expire_paste();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
             return Task::batch(looks);
         };

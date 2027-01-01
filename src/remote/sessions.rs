@@ -1,5 +1,6 @@
 use super::{
     BAD, EXPIRED, Reply, Request, Session, Transport,
+    attachments::Upload,
     bridge::{ledger::Books, story::Kept},
     metrics::Metrics,
 };
@@ -47,6 +48,8 @@ const WATCH: &str =
 const LIMIT: usize = 1024 * 1024;
 pub(super) struct Board {
     scope: Filter,
+    /// Public namespace for notification links. Chat numbers restart at one.
+    notice_scope: String,
     /// Chats over an API key are neither shown nor counted.
     keyless: bool,
     write: bool,
@@ -118,7 +121,7 @@ impl Slot {
 }
 /// What is asked of an assistant.
 enum Task {
-    Send(String),
+    Send(String, Option<Upload>),
     /// The history that only an ACP assistant has. It tells its models as well.
     Load,
     /// Another model or effort of an ACP assistant.
@@ -149,6 +152,8 @@ struct Turn {
     at: i64,
     since: Instant,
     question: Option<String>,
+    /// Enough to show an attachment badge before the provider writes its log.
+    pictures: usize,
     /// The name of the chat, for whoever is asked.
     title: String,
     /// A page has begun it and may answer what its assistant asks.
@@ -164,6 +169,8 @@ struct Progress {
     /// The chat as the assistant has it now, and the name that it got.
     chat: Option<Chat>,
     session: Option<String>,
+    /// The assistant has named this turn, even if its answer stops later.
+    accepted: bool,
     text: String,
     replay: VecDeque<Message>,
     bytes: usize,
@@ -171,14 +178,30 @@ struct Progress {
     done: bool,
     /// The answer is there, and something that it left running still works.
     beside: bool,
+    /// The assistant speaks once more: of its sub-agents or of a workflow, not of a server.
+    later: bool,
     denied: bool,
     failed: bool,
     /// What waits for an answer from a page, the oldest first.
     permits: Vec<permits::Waiting>,
 }
+impl Progress {
+    /// The words of a program can hold a key, and the phone shows them somewhere else.
+    fn fails(&mut self, why: &str) {
+        self.failed = true;
+        self.notice = crate::subscription::shown(why, 480)
+    }
+}
 impl Turn {
     fn running(&self) -> bool {
         !self.output.lock().expect("turn").done
+    }
+    /// The answer is there. What it has left running goes on.
+    fn ends(&self, engine: &Engine, hud: &Hud) {
+        let mut p = self.output.lock().expect("output");
+        p.done = true;
+        p.beside = engine.works(&hud.progress.agents);
+        p.later = engine.unfinished(&hud.progress.agents)
     }
     /// Its assistant can go without ending anything.
     fn over(&self) -> bool {
@@ -244,6 +267,10 @@ pub(super) fn label(report: &Report<'_>, s: &Listed<'_>, chat: &Chat) -> String 
     clean(s.label).chars().take(180).collect()
 }
 impl Board {
+    pub(super) fn writable(&self) -> bool {
+        self.write
+    }
+
     pub fn new(
         project: PathBuf,
         all: bool,
@@ -255,6 +282,7 @@ impl Board {
         }
         let dir = project.canonicalize().map_err(|e| e.to_string())?;
         Ok(Self {
+            notice_scope: super::random_code()?,
             scope: Filter {
                 dir,
                 all,
@@ -528,9 +556,12 @@ impl Board {
         if !self.write {
             return Err(WATCH.into());
         }
-        let question = match &task {
-            Task::Send(s) => Some(s.clone()),
-            _ => None,
+        let (question, pictures) = match &task {
+            Task::Send(s, upload) => (
+                Some(s.clone()),
+                upload.as_ref().map_or(0, |u| u.pictures().len()),
+            ),
+            _ => (None, 0),
         };
         if question
             .as_ref()
@@ -551,7 +582,7 @@ impl Board {
         if !self.allowed(&slot.chat) || self.stop.load(Ordering::Acquire) {
             return Err(GONE.into());
         }
-        if !matches!(task, Task::Send(_)) && slot.chat.connection.profile().is_none() {
+        if !matches!(task, Task::Send(..)) && slot.chat.connection.profile().is_none() {
             return Err(BAD.into());
         }
         if let Some((model, effort)) = picked.clone() {
@@ -571,6 +602,7 @@ impl Board {
             at: time::now(),
             since: Instant::now(),
             question,
+            pictures,
             title,
             asks: self.approve && page,
         });
@@ -637,7 +669,9 @@ impl Board {
         match request {
             Request::List(q) => self.list(&q, &mut reply)?,
             Request::Read(k, b) => self.read(k, &b, &mut reply)?,
-            Request::Send(k, r, s) => self.launch(k, r, Task::Send(s), None, false, &mut reply)?,
+            Request::Send(k, r, s) => {
+                self.launch(k, r, Task::Send(s, None), None, false, &mut reply)?
+            }
             Request::Load(k, r) => self.launch(k, r, Task::Load, None, false, &mut reply)?,
             Request::Cancel(k, r) | Request::Poll(k, r, _) => {
                 let state = self.state.lock().map_err(|_| GONE)?;
@@ -665,6 +699,19 @@ struct RemoteSink<'a> {
     dir: PathBuf,
     stop: &'a AtomicBool,
     hud: Hud,
+}
+impl RemoteSink<'_> {
+    /// Codex records local image paths as soon as it accepts a turn. Keep those
+    /// files even if the answer fails. Release unsent files before going idle.
+    fn finish_upload(&self, task: &mut Task, completed: bool) {
+        if let Task::Send(_, upload) = task
+            && let Some(upload) = upload.take()
+            && ((completed && !self.cancelled())
+                || self.turn.output.lock().expect("output").accepted)
+        {
+            upload.commit()
+        }
+    }
 }
 impl Sink for RemoteSink<'_> {
     fn state(&mut self) -> &mut Hud {
@@ -726,6 +773,7 @@ impl Sink for RemoteSink<'_> {
             Event::Limits(cards) => p.metrics.limits = Some(cards),
             Event::Options(settings, _) => p.settings = Some(*settings),
             Event::Session(id) => p.session = Some(id),
+            Event::Mark(Some(_)) => p.accepted = true,
             Event::Plan(rows) => p.steps.plan(&phone::plan(&rows)),
             Event::Remark(text) => p.steps.remark(&text),
             Event::Tool(tool) => p.steps.step(&phone::shown(&tool)),
@@ -809,7 +857,8 @@ fn between(
             sink.agents()
         }
         if let Ok(mut p) = sink.turn.output.lock() {
-            p.beside = rest.beside != Beside::Nothing
+            p.beside = rest.beside != Beside::Nothing;
+            p.later = rest.later()
         }
         if rest.over() {
             return None;
@@ -863,7 +912,10 @@ fn worker(
                 return Err(EXPIRED.into());
             }
             match &job.task {
-                Task::Send(text) => engine.send(&mut chat, &base, text, &mut sink),
+                Task::Send(text, Some(upload)) => {
+                    engine.send_with(&mut chat, &base, text, upload.pictures(), &mut sink)
+                }
+                Task::Send(text, None) => engine.send(&mut chat, &base, text, &mut sink),
                 Task::Configure(kind, value) => {
                     if engine.local.is_none() {
                         engine.open(&mut chat, false, &mut sink)?
@@ -876,6 +928,7 @@ fn worker(
                 }
             }
         });
+        sink.finish_upload(&mut job.task, res.is_ok());
         sink.refresh();
         let hud = &sink.hud;
         if !hud.limits.is_empty() {
@@ -890,15 +943,13 @@ fn worker(
         p.chat = Some(now);
         p.permits.clear();
         if let Err(e) = res {
-            p.failed = true;
-            p.notice = clean(&e).chars().take(480).collect()
+            p.fails(&e)
         }
         if sink.cancelled() && !p.notice.contains("MiB") {
             p.notice = "Durduruldu. Yapılmış değişiklikler korunur.".into()
         }
-        p.done = true;
-        p.beside = engine.works(&sink.hud.progress.agents);
         drop(p);
+        job.turn.ends(&engine, &sink.hud);
         let Some(next) = between(&rx, &mut engine, &mut sink) else {
             return;
         };

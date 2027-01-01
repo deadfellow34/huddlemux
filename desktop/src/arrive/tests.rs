@@ -197,6 +197,25 @@ fn what_comes_before_the_settings_waits_for_them() {
     assert!(a.place.wants.is_empty());
 }
 #[test]
+fn a_call_during_quiet_startup_brings_the_window_back_after_settings() {
+    for request in [None, Some(Errand::Show), Some(Errand::New)] {
+        let home = Home::new("early-tray");
+        let mut a = App::new().0;
+        let _ = a.settle_place(with_the_session(first(&home)));
+        a.prefs.outside.stays = true;
+        let _ = a.first_look(false);
+        assert!(a.away() && !room_for_another(&home));
+        if let Some(errand) = request.clone() {
+            let _ = a.update(Msg::Arrive(errand));
+        }
+        let mut read = Box::new((crate::platform::Prefs::default(), Default::default()));
+        read.0.outside.stays = true;
+        let _ = a.update(Msg::Init(read));
+        assert_eq!(a.away(), request.is_none(), "{request:?}");
+        assert_eq!(room_for_another(&home), request.is_some());
+    }
+}
+#[test]
 fn a_folder_dropped_on_an_empty_page_becomes_the_project() {
     let home = Home::new("drop");
     let (dir, _) = folder(&home, "kargo");

@@ -353,7 +353,7 @@ fn only_what_changes_something_starts_the_timer() {
     assert!(!touched(&mut a, Msg::Tick));
     assert!(!touched(&mut a, Msg::Minute));
     assert!(!touched(&mut a, Msg::Ssh(Arc::new(Ui::Pulse))));
-    assert!(!touched(&mut a, Event::Written(Ok(())).into()));
+    assert!(!touched(&mut a, Event::Written(0, Ok(())).into()));
     assert!(touched(&mut a, Msg::Recall(true)));
     assert!(touched(&mut a, Msg::Size(Size::new(900., 700.))));
     open(&mut a, Connection::Codex, "kargo");
@@ -576,6 +576,75 @@ fn the_switch_takes_everything_away_and_starts_again() {
     run(&mut a, back, |msg| matches!(msg, Msg::Keep(_)));
     assert!(file(&home).contains("başka"));
 }
+
+#[test]
+fn save_order_a_late_clear_cannot_erase_drafts_saved_after_reenabling_resume() {
+    let home = Home::new("resume-reenabled");
+    let mut a = start(&home);
+    write_in(&mut a, "önce");
+    rest(&mut a);
+    a.prefs.resume = false;
+    let clear = a.keep_switched();
+    a.prefs.resume = true;
+    write_in(&mut a, "sonra");
+    let save = a.keep_switched();
+    run(&mut a, save, |msg| matches!(msg, Msg::Keep(_)));
+    assert!(file(&home).contains("sonra"));
+    run(&mut a, clear, |msg| matches!(msg, Msg::Keep(_)));
+    drop(a);
+    assert_eq!(start(&home).current().draft.text(), "sonra");
+}
+
+#[test]
+fn save_order_quitting_preserves_a_scheduled_but_unwritten_snapshot() {
+    let home = Home::new("quit-before-save");
+    let mut a = start(&home);
+    write_in(&mut a, "önce");
+    rest(&mut a);
+    write_in(&mut a, "sonra");
+    let pending = a.save_kept();
+    assert!(file(&home).contains("önce"));
+    a.keep_last()();
+    // The runtime shuts down without polling the older task.
+    drop(pending);
+    drop(a);
+    assert_eq!(start(&home).current().draft.text(), "sonra");
+}
+
+#[test]
+fn save_order_quitting_finishes_a_pending_clear() {
+    let home = Home::new("quit-before-clear");
+    let mut a = start(&home);
+    write_in(&mut a, "silinmeli");
+    rest(&mut a);
+    a.prefs.resume = false;
+    let pending = a.keep_switched();
+    assert!(file(&home).contains("silinmeli"));
+    a.keep_last()();
+    drop(pending);
+    drop(a);
+    assert!(home.files().is_empty());
+}
+#[test]
+fn save_order_quitting_retries_a_clear_that_previously_failed() {
+    let home = Home::new("quit-retry-clear");
+    let mut a = start(&home);
+    write_in(&mut a, "silinmeli");
+    rest(&mut a);
+    let path = home.0.join("desktop-keep.json");
+    let blocked = home.0.join("paused");
+    std::fs::rename(&path, &blocked).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    a.prefs.resume = false;
+    let clear = a.keep_switched();
+    run(&mut a, clear, |msg| matches!(msg, Msg::Keep(_)));
+    assert!(a.toast.is_some());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(blocked, &path).unwrap();
+    assert!(file(&home).contains("silinmeli"));
+    a.keep_last()();
+    assert!(home.files().is_empty());
+}
 #[test]
 fn an_ortak_that_keeps_nothing_starts_with_a_new_chat() {
     let home = Home::new("off");
@@ -631,14 +700,14 @@ fn a_disk_that_takes_nothing_is_told_once() {
     let mut a = start(&home);
     let fail = |a: &mut App| {
         a.toast = None;
-        let _ = a.update(Event::Written(Err("Disk dolu".into())).into());
+        let _ = a.update(Event::Written(a.keep.ticket, Err("Disk dolu".into())).into());
         a.toast.is_some()
     };
     assert!(fail(&mut a) && !fail(&mut a));
     assert_eq!(a.keep.trouble, "Disk dolu");
     // It is tried again, and what went well may be told of anew.
     assert!(a.keep.written.is_none());
-    let _ = a.update(Event::Written(Ok(())).into());
+    let _ = a.update(Event::Written(a.keep.ticket, Ok(())).into());
     assert!(a.keep.trouble.is_empty() && fail(&mut a));
 }
 #[test]
@@ -735,4 +804,40 @@ fn a_late_ssh_receipt_updates_the_recovery_draft_once() {
     let text = a.tab().followups.direction.take().unwrap();
     a.tab().steered(text);
     assert!(!a.keep_watch(&poll(turn, "accepted")).touched);
+}
+
+#[test]
+fn audit_oversize_queue_edit() {
+    let (mut a, _) = App::new();
+    queue(&mut a, &["original"]);
+    let f = &mut a.tab().followups;
+    let id = f.queue.rows()[0].id;
+    let path = std::env::temp_dir().join("initial.png");
+    f.insert_pictures(id, pictures::kept(vec![path.clone()]));
+    f.editing = Some((id, Content::with_text(&"x".repeat(96 * 1024 + 1))));
+    let saved = words(a.current(), None);
+    assert_eq!(saved.queue.len(), 1);
+    assert_eq!(saved.queue[0].text, "original");
+    assert_eq!(saved.queue[0].pictures, [path]);
+    assert!(saved.cut);
+}
+
+#[test]
+fn audit_queue_restart() {
+    for n in [8, 96 * 1024 + 1] {
+        let home = Home::new(&format!("audit-queue-{n}"));
+        let mut a = start(&home);
+        open(&mut a, Connection::Codex, "audit");
+        write_in(&mut a, "keep the tab");
+        queue(&mut a, &["original"]);
+        let f = &mut a.tab().followups;
+        let id = f.queue.rows()[0].id;
+        f.editing = Some((id, Content::with_text(&"x".repeat(n))));
+        let a = again(a, &home);
+        assert_eq!(
+            waiting(a.current()),
+            [if n == 8 { "xxxxxxxx" } else { "original" }],
+            "edit bytes={n}"
+        );
+    }
 }

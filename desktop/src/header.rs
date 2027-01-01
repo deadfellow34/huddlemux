@@ -65,11 +65,18 @@ pub(crate) fn flag<'a>(sign: &str, words: String, tone: Color, hint: String, msg
 
 /// Width of a digit in the number beside the branch.
 const DIGIT: f32 = 7.6;
+/// The number of changed files as the header tells it. There is room for three digits.
+fn figure(count: usize) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        _ => "999+".into(),
+    }
+}
 fn digits(count: usize) -> f32 {
-    count.min(999).to_string().len() as f32
+    figure(count).len() as f32
 }
 fn changes<'a>(count: usize, c: Ink) -> El<'a> {
-    text(count.min(999))
+    text(figure(count))
         .size(12.5)
         .font(weight(Weight::Medium))
         .color(c.fg)
@@ -298,6 +305,36 @@ impl App {
     }
     fn flags(&self, narrow: bool, c: Ink) -> Vec<El<'_>> {
         let mut flags = Vec::new();
+        let t = self.current();
+        if let Some(r) = t.pending.first() {
+            let want = crate::permit::Want::of(&r.ask);
+            let age = r.at.elapsed().as_secs() / 60;
+            let back = if self.height < 600. {
+                "İsteği küçült"
+            } else {
+                "Mesaja dön"
+            };
+            let words = match (t.reply.reviewing, age, narrow) {
+                (true, _, _) => back.to_owned(),
+                (false, 0, _) => want.state().to_owned(),
+                (false, _, true) => format!("{age} dk bekliyor"),
+                _ => format!("{} · {age} dk", want.state()),
+            };
+            let hint = if t.reply.reviewing {
+                back
+            } else {
+                "İsteği göster"
+            };
+            let msg = if t.reply.reviewing {
+                Msg::ReturnToDraft(t.id)
+            } else {
+                Msg::ReviewRequests(t.id)
+            };
+            flags.push(flag(want.sign(), words, c.gold, hint.into(), msg));
+            if narrow {
+                return flags;
+            }
+        }
         // The sidebar says so itself while it is open.
         if self.left_width() == 0. {
             let here = format!("tab:{}", self.current().id);
@@ -371,6 +408,75 @@ mod tests {
         let this = a.this_chat();
         let _ = a.update(Act::Name(this).into());
         assert!(a.left);
+    }
+
+    #[test]
+    fn more_files_than_the_header_has_room_for_are_not_told_as_999() {
+        let told = [0, 7, 999, 1000, 25_000].map(figure);
+        assert_eq!(told, ["0", "7", "999", "999+", "999+"]);
+        assert_eq!([999, 1000].map(digits), [3., 4.], "the sign has its room");
+    }
+
+    #[test]
+    fn a_hidden_draft_cannot_be_edited_or_sent_by_the_keyboard() {
+        let mut a = app(1150.);
+        let (id, turn) = (a.current().id, a.current().turn);
+        let card = Request::new(id, turn, 9, "Komut".into(), "cargo test".into());
+        a.tab().pending.push(card);
+        a.tab().draft = iced::widget::text_editor::Content::with_text("/recov");
+        let _ = a.update(Msg::Release);
+        let _ = a.update(Msg::ReviewRequests(id));
+        assert!(a.current().reply.reviewing);
+        for msg in [Msg::NextFocus(false), Msg::TypeOn("x".into()), Msg::Send] {
+            let _ = a.update(msg);
+            assert_eq!(a.current().draft.text().trim(), "/recov");
+            assert_eq!(a.current().pending.len(), 1);
+        }
+        assert!(a.picker().is_none());
+    }
+
+    #[test]
+    fn a_request_can_be_reopened_without_answering_or_losing_the_draft() {
+        for (width, height, back) in [
+            (560., 700., "Mesaja dön"),
+            (760., 520., "İsteği küçült"),
+            (1200., 700., "Mesaja dön"),
+        ] {
+            let mut a = app(width);
+            let size = Size::new(width, height);
+            let _ = a.update(Msg::Size(size));
+            a.left = false;
+            let (id, turn) = (a.current().id, a.current().turn);
+            let card = Request::new(id, turn, 9, "Komut".into(), "cargo test".into());
+            a.tab().pending.push(card);
+            a.tab().draft = iced::widget::text_editor::Content::with_text("not sent");
+            let _ = a.update(Msg::Release);
+            assert!(sees(&a, "İzin bekliyor"));
+            a.tab().reply.rest();
+            let mut window = Window::of(size);
+            window.texts(&a);
+            window.settle(&mut a);
+            let click = window.clicked(&a, "İzin bekliyor");
+            assert!(
+                click
+                    .iter()
+                    .any(|m| matches!(m, Msg::ReviewRequests(chat) if *chat == id)),
+                "width {width}, target {:?}, {} events",
+                window.spot(&a, "İzin bekliyor"),
+                click.len()
+            );
+            for msg in click {
+                let _ = a.update(msg);
+            }
+            assert!(a.current().reply.reviewing);
+            assert!(sees(&a, back));
+            let give = crate::permit::Act::Give(huddlemux_core::stream::Answer::Allow);
+            let _ = a.update(Msg::Permit((id, turn, 9), give));
+            assert_eq!(a.current().pending.len(), 1);
+            window.click(&mut a, back);
+            assert!(!a.current().reply.reviewing);
+            assert_eq!(a.current().draft.text().trim(), "not sent");
+        }
     }
 
     #[test]

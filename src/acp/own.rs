@@ -1,7 +1,11 @@
 //! What an agent says without a message. agy goes on by itself when a server or another command
 //! that it left running has ended. No answer to a request tells the end of that, only its log.
 use super::*;
-use crate::{refusal, rules::Ruling, subscription::UNENDED};
+use crate::{
+    refusal,
+    rules::{Rules, Ruling},
+    subscription::UNENDED,
+};
 
 /// So soon after the end of such a command it speaks.
 const WAKES: Duration = Duration::from_secs(60);
@@ -167,6 +171,9 @@ impl Client {
             let why = match ruling {
                 Ruling::Blocked => refusal::RULE,
                 // Else full access would have said yes.
+                Ruling::Unsure if self.free && Rules::for_project(&self.dir).is_err() => {
+                    refusal::UNREAD
+                }
                 Ruling::Unsure if self.free => refusal::TANGLED,
                 _ => refusal::UNHEARD,
             };

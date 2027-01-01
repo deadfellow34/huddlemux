@@ -1440,8 +1440,12 @@ mod tests {
     }
     #[test]
     fn setup_needs_fresh_project_approval_and_failure_or_cancel_does_not_dispatch() {
+        crate::suite::tools_tests::with_test_shell(check_setup_approval);
+    }
+
+    fn check_setup_approval(exit: &str) {
         let (_tmp, mut a) = local_pipeline();
-        let _ = a.flow_act(Flow::Text(0, 7, "exit 5".into()));
+        let _ = a.flow_act(Flow::Text(0, 7, format!("{exit} 5")));
         let _ = a.suite_act(Act::PipeStart);
         assert!(!a.extra.suite.pipeline.running);
         let _ = a.flow_act(Flow::ApproveSetup(0));
@@ -1454,10 +1458,11 @@ mod tests {
         finish_prep(&mut a, task);
         assert!(!a.extra.suite.pipeline.running);
         assert_eq!(a.tabs.len(), 1);
+        let p = &a.extra.suite.pipeline;
         assert!(
-            a.extra.suite.pipeline.steps[0].failed,
+            p.steps[0].failed && p.flow.blockers.iter().any(|why| why.contains("(5)")),
             "{:?}",
-            a.extra.suite.pipeline.flow.blockers
+            p.flow.blockers
         );
         let _ = a.flow_act(Flow::Text(0, 7, String::new()));
         assert!(a.extra.suite.pipeline.flow.settings[0].approval.is_none());

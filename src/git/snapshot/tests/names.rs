@@ -3,6 +3,14 @@
 use super::*;
 use crate::git::snapshot::names::{folded, words};
 
+/// Some case-insensitive filesystems accept a move onto the identical
+/// directory entry without updating the stored spelling.
+fn respell(lab: &Lab, old: &str, new: &str) {
+    let temp = lab.root.join("rename-in-progress");
+    fs::rename(lab.path(old), &temp).unwrap();
+    fs::rename(temp, lab.path(new)).unwrap();
+}
+
 /// Only where the file system ignores case. Git looks for the old name there and finds it.
 #[test]
 fn a_new_spelling_is_not_a_second_file() {
@@ -18,8 +26,8 @@ fn a_new_spelling_is_not_a_second_file() {
         lab.commit();
         let store = lab.store();
         let before = lab.take(&store);
-        fs::rename(lab.path("Şablon.md"), lab.path("şablon.md")).unwrap();
-        fs::rename(lab.path("Çıktı"), lab.path("çıktı")).unwrap();
+        respell(&lab, "Şablon.md", "şablon.md");
+        respell(&lab, "Çıktı", "çıktı");
         lab.write("çıktı/ikinci.txt", "yeni\n");
         // Git sees this change under the old name as well.
         lab.write("çıktı/ğ.txt", format!("{text}9\n"));
@@ -79,7 +87,7 @@ fn spellings_that_only_the_disk_knows() {
         lab.commit();
         let store = lab.store();
         let before = lab.take(&store);
-        fs::rename(lab.path(old), lab.path(new)).unwrap();
+        respell(&lab, old, new);
         let after = lab.take(&store);
         let changes = store.changes(&before, &after).unwrap();
         assert_eq!(show(&changes).concat(), expected);

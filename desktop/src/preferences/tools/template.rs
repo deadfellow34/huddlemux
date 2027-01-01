@@ -80,12 +80,9 @@ impl FileChange {
 fn protect(project: &Path, rel: &str) -> Result<Option<FileChange>, String> {
     let git = |args: &[&str]| {
         let mut cmd = Command::new("git");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        cmd.current_dir(project)
+        huddlemux_core::git::remove_repository_env(&mut cmd);
+        huddlemux_core::system::background(&mut cmd)
+            .current_dir(project)
             .args(["-c", "core.fsmonitor=false", "--no-optional-locks"])
             .args(args)
             .output()

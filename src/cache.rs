@@ -9,7 +9,15 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// Earlier indexes took "/clear" and notes of Claude Code for the first message of a chat, and
+/// quick ones the first call for all that a chat has used. Those of version 5 do not know that
+/// somebody has gone on with a chat of a program.
+const VERSION: u32 = 6;
+/// A program that is not updated yet writes an index of an older version at least that often.
+const LEFT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn hash(value: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -20,9 +28,29 @@ pub fn path(cx: &Path, cl: &Path) -> Option<PathBuf> {
     if env::var_os("HUDDLEMUX_NO_CACHE").is_some() || env::var_os("ORTAK_NO_CACHE").is_some() {
         return None;
     }
-    // Earlier indexes took "/clear" and notes of Claude Code for the first message of a chat,
-    // and quick ones the first call for all that a chat has used.
-    Some(crate::system::cache_dir()?.join(format!("v5-{:016x}.idx", hash((cx, cl)))))
+    Some(crate::system::cache_dir()?.join(format!("v{VERSION}-{:016x}.idx", hash((cx, cl)))))
+}
+/// The version of an index with this name.
+fn version(name: &str) -> Option<u32> {
+    let (number, rest) = name.strip_prefix('v')?.split_once('-')?;
+    let (of, kind) = rest.split_once('.')?;
+    let ours = of.len() == 16 && of.bytes().all(|b| b.is_ascii_hexdigit());
+    (ours && matches!(kind, "idx" | "preview"))
+        .then(|| number.parse().ok())
+        .flatten()
+}
+/// Takes away the indexes beside this one that nobody reads any more. Each can be as large as
+/// this one.
+pub fn sweep(path: &Path) {
+    let files = path.parent().and_then(|dir| fs::read_dir(dir).ok());
+    for file in files.into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let old = name.to_str().and_then(version).is_some_and(|v| v < VERSION);
+        let written = || file.metadata().and_then(|m| m.modified()).ok();
+        if old && written().is_some_and(|at| at.elapsed().is_ok_and(|ago| ago > LEFT)) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -148,4 +176,41 @@ pub fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn indexes_of_older_versions_go_when_nobody_writes_them_any_more() {
+        let dir = env::temp_dir().join(format!("hmux-sweep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let of = "0123456789abcdef";
+        let put = |name: String, days: u64| {
+            let file = fs::File::create(dir.join(&name)).unwrap();
+            let age = Duration::from_secs(days * 24 * 60 * 60);
+            file.set_modified(SystemTime::now() - age).unwrap();
+            name
+        };
+        let gone = [
+            put(format!("v1-{of}.idx"), 8),
+            put(format!("v5-{of}.preview"), 30),
+        ];
+        let kept = [
+            // A program of before is still in use.
+            put(format!("v5-{of}.idx"), 2),
+            put(format!("v{VERSION}-{of}.idx"), 90),
+            put(format!("v{}-{of}.idx", VERSION + 1), 90),
+            // Not one of these.
+            put("v1-notes.idx".into(), 90),
+            put(format!("v1-{of}.txt"), 90),
+            put("window.json".into(), 90),
+        ];
+        sweep(&dir.join(format!("v{VERSION}-{of}.idx")));
+        assert!(gone.iter().all(|name| !dir.join(name).exists()));
+        assert!(kept.iter().all(|name| dir.join(name).exists()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

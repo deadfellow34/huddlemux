@@ -24,6 +24,8 @@ pub struct Picture {
     mime: &'static str,
     size: u64,
     selected: Option<FileVersion>,
+    // Only set by the phone upload handler, never restored from paths or the journal.
+    phone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,11 +88,20 @@ impl Picture {
             mime: "",
             size: 0,
             selected: None,
+            phone: false,
         }
     }
     /// Looks at the file. The words of an error are for the user.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::kept(path.to_owned()).reopen()
+    }
+    pub(crate) fn from_phone(path: &Path) -> Result<Self, String> {
+        let mut picture = Self::open(path)?;
+        picture.phone = true;
+        Ok(picture)
+    }
+    pub(crate) fn is_from_phone(&self) -> bool {
+        self.phone
     }
     fn reopen(&self) -> Result<Self, String> {
         let path = &self.path;
@@ -103,8 +114,9 @@ impl Picture {
         }
         let mut file = File::open(&path).map_err(lost)?;
         self.verify_selection(&file.metadata().map_err(lost)?)?;
-        let picture = Self::inspect(&path, &mut file)?;
+        let mut picture = Self::inspect(&path, &mut file)?;
         self.verify_selection(&file.metadata().map_err(lost)?)?;
+        picture.phone = self.phone;
         Ok(picture)
     }
     /// Validate the header on the same open file that will be uploaded.
@@ -128,6 +140,7 @@ impl Picture {
             mime,
             size,
             selected: Some((&about).into()),
+            phone: false,
         })
     }
     /// Remember a non-image selected for upload, without counting it as image data.
@@ -240,15 +253,34 @@ pub enum Sent {
     /// PNG, JPEG, GIF or WebP by its first bytes.
     Data(Arc<[u8]>),
 }
+
+/// A fully qualified path on this computer. A canonical Windows drive path
+/// starts with two backslashes too, but does not name a network share.
+pub(crate) fn local_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        !path.as_os_str().as_encoded_bytes().starts_with(b"//")
+            && !path.as_os_str().as_encoded_bytes().starts_with(b"/\\")
+    }
+}
+
 impl Named<'_> {
     /// Nothing is ever fetched for it: neither an address in the web nor a folder of
     /// another computer.
     pub(crate) fn sent(self) -> Option<Sent> {
         match self {
             Self::Path(path) => {
-                let far = path.starts_with(['/', '\\']) && path[1..].starts_with(['/', '\\']);
                 let path = Path::new(path);
-                let here = !far && path.is_absolute() && path.is_file();
+                let here = local_path(path) && path.is_file();
                 here.then(|| Sent::File(path.to_owned()))
             }
             Self::Address(address) => {
@@ -322,6 +354,43 @@ pub(crate) fn claude(text: &str, pictures: &[Picture]) -> Result<String, String>
     }
     Ok(out + r#"{"type":"text","text":"# + &quote(text) + "}]")
 }
+/// Inline images are only for the current phone message. Budget the bytes
+/// before expanding them to base64 or allocating the request body.
+pub(crate) fn api_content(
+    text: &str,
+    pictures: &[Picture],
+    provider: crate::model::Provider,
+) -> Result<String, String> {
+    use crate::model::Provider;
+    if pictures.is_empty() {
+        return Ok(quote(text));
+    }
+    fit(pictures)?;
+    if !pictures.iter().all(Picture::is_from_phone) {
+        return Err("Doğrudan API sohbetleri yalnızca metin taşır, görsel eklenemez.".into());
+    }
+    if pictures.iter().map(|p| p.size).sum::<u64>() > LARGEST
+        || provider == Provider::Claude && pictures.iter().any(|p| p.size > 5_000_000)
+    {
+        return Err("Görseller API isteğine sığmıyor. Daha az veya daha küçük görsel ekle.".into());
+    }
+    match provider {
+        Provider::Claude => claude(text, pictures),
+        Provider::Acp(_) => Err("ACP için API kullanılamaz.".into()),
+        Provider::Codex => {
+            let mut out = format!(r#"[{{"type":"input_text","text":{}}}"#, quote(text));
+            for p in pictures {
+                out.push_str(r#",{"type":"input_image","image_url":"data:"#);
+                out.push_str(p.mime);
+                out.push_str(";base64,");
+                encode(&p.bytes()?, &mut out);
+                out.push_str(r#""}"#);
+            }
+            out.push(']');
+            Ok(out)
+        }
+    }
+}
 /// `words` go along behind the message, in a frame by which they are known again.
 pub(crate) fn acp(text: &str, pictures: &[Picture], words: Option<&str>) -> Result<String, String> {
     let mut out = String::from("[");
@@ -378,6 +447,60 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn log_pictures_with_a_canonical_local_path_are_available() {
+        let f = Folder::new("canonical");
+        let file = f.write("kare 1.png", PNG).canonicalize().unwrap();
+        assert_eq!(
+            Named::Path(file.to_str().unwrap()).sent(),
+            Some(Sent::File(file))
+        );
+    }
+
+    #[test]
+    fn local_log_pictures_exclude_shares_devices_and_relative_names() {
+        for name in [
+            "photo.png",
+            "//server/share/photo.png",
+            r"\\server\share\photo.png",
+            r"\\?\UNC\server\share\photo.png",
+            r"\\.\pipe\image",
+            r"/\server\share",
+        ] {
+            assert!(!local_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_phone_selection_only_survives_rechecking_the_same_file() {
+        let f = Folder::new("phone-selection");
+        let path = f.write("photo.png", PNG);
+        let photo = Picture::from_phone(&path).unwrap();
+        let checked = again(std::slice::from_ref(&photo)).unwrap();
+        assert!(checked[0].is_from_phone());
+        let restored =
+            Picture::restore_selection(path.clone(), photo.selection().map(str::to_owned));
+        assert!(!again(&[restored]).unwrap()[0].is_from_phone());
+        assert!(!Picture::open(&path).unwrap().is_from_phone());
+        assert!(api_content("test", &checked, crate::model::Provider::Codex).is_ok());
+        f.write("photo.png", b"GIF89a-changed");
+        assert!(again(&[photo]).is_err());
+        assert!(api_content("test", &checked, crate::model::Provider::Claude).is_err());
+    }
+
+    #[test]
+    fn oversized_phone_photos_never_reach_api_encoding() {
+        let f = Folder::new("phone-size");
+        let path = f.write("photo.png", PNG);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(5_000_001).unwrap();
+        let photo = Picture::from_phone(&path).unwrap();
+        assert!(api_content("test", &[photo], crate::model::Provider::Claude).is_err());
+        file.set_len(4_500_000).unwrap();
+        let photo = Picture::from_phone(&path).unwrap();
+        assert!(api_content("test", &vec![photo; 5], crate::model::Provider::Codex).is_err());
     }
 
     #[test]

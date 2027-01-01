@@ -1,4 +1,5 @@
 //! Explicit, short-lived Tailscale Serve sharing. No listener is created on app startup.
+pub mod attachments;
 pub mod bridge;
 mod code;
 pub mod folders;

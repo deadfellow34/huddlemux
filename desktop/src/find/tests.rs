@@ -256,6 +256,25 @@ fn older_messages_are_read_until_the_words_stand_in_one() {
 }
 
 #[test]
+fn reopening_search_ignores_the_cancelled_workers_result() {
+    let mut a = app(&[(true, "latest")]);
+    let t = a.tab();
+    t.end = Some(500);
+    t.chat.source = Some("/proje/yok.jsonl".into());
+    let id = t.id;
+    look_for(&mut a, "old search");
+    let old = bar(&a).turn.load(Ordering::Relaxed);
+    let _ = a.update(Ask::Close.into());
+    let _ = a.update(Ask::Open.into());
+    look_for(&mut a, "new search");
+    assert!(bar(&a).looking);
+    a.popup = Some(crate::app::Popup::Message(0));
+    let _ = a.update(Ask::Older(id, old, 500, Ok(None)).into());
+    assert!(bar(&a).looking && !bar(&a).done);
+    assert!(a.popup.is_some());
+}
+
+#[test]
 fn nothing_older_is_said_once_and_then_the_way_goes_around() {
     let mut a = app(&[(true, "bir iğne"), (false, "iki iğne")]);
     let t = a.tab();

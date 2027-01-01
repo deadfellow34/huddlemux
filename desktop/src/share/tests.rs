@@ -1,6 +1,8 @@
 use super::*;
 use huddlemux_core::{chat::Chat, remote::Page};
 
+mod photos;
+
 pub(super) fn room(connection: Connection) -> (Hub, String, Tab) {
     let mut tab = Tab::new(
         12,
@@ -444,7 +446,10 @@ fn a_web_device_never_starts_an_agent_and_picks_no_mode() {
         let (t, x) = pair(&h, every);
         let agent = !connection.api();
         let asks = [
-            (format!("sessions/{id}/messages"), Act::Send("dene".into())),
+            (
+                format!("sessions/{id}/messages"),
+                Act::Send("dene".into(), None),
+            ),
             (format!("projects/{id}/sessions"), Act::New("yeni".into())),
         ];
         // An agent gets neither, and of the API only the new chat matters here.

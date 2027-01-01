@@ -46,6 +46,7 @@ pub(super) fn rejoin(tab: &mut Tab, space: &str, rows: &[Value]) -> bool {
         previous_agents,
         effort_known: old.effort_known,
         uncertain: old.uncertain,
+        left: old.left.take().filter(|_| same_space).map(own::Left::anew),
         unsure: !old.delivery.tracked()
             && old.delivery.claimed.is_none()
             && (old.unsure || old.starting),

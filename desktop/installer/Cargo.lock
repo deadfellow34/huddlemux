@@ -638,7 +638,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "huddlemux-setup"
-version = "0.23.6"
+version = "0.23.7"
 dependencies = [
  "iced",
  "semver",

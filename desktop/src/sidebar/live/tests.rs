@@ -120,6 +120,45 @@ fn an_answer_in_a_terminal_leaves_a_mark_until_the_chat_is_opened() {
 }
 
 #[test]
+fn a_chat_that_is_closed_with_its_sub_agents_rests_at_once() {
+    let mut a = app(&["bir", "iki"]);
+    let crew = || Lively {
+        crew: huddlemux_core::archive::working::Crew {
+            agents: 3,
+            since: Some(time::now() - 60),
+            heard: time::now(),
+        },
+        ..log("iki", false, None)
+    };
+    hear(&mut a, vec![crew()]);
+    assert!(a.live.works(&a.library.rows[1].key));
+    open(&mut a, "iki");
+    a.tab().log = None;
+    a.tab().worker = Some(crate::worker::Handle::idle().0);
+    let at = a.active;
+    a.closes_log(at);
+    let _ = a.take_out(at);
+    let key = a.library.rows[1].key.clone();
+    assert!(!a.live.works(&key), "nobody is left who works");
+    // Its log still ends in the middle.
+    hear(&mut a, vec![crew()]);
+    assert!(!a.live.works(&key));
+}
+
+#[test]
+fn a_chat_rests_also_while_its_commands_go_on() {
+    let mut a = app(&["bir", "iki"]);
+    open(&mut a, "iki");
+    a.tab().log = None;
+    a.tab().worker = Some(crate::worker::Handle::idle().0);
+    let server = huddlemux_core::chores::Chore::new("b1", "sunucu");
+    a.tab().left_running(vec![server]);
+    a.arrange();
+    let key = a.library.rows[1].key.clone();
+    assert!(a.live.over.contains_key(&key) && a.current().at_work());
+}
+
+#[test]
 fn an_answer_that_was_in_view_leaves_no_mark() {
     let mut a = app(&["bir", "iki"]);
     a.focused = true;

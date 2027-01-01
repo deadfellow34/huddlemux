@@ -264,6 +264,17 @@ fn a_line_from_elsewhere_waits_for_enter_unless_the_button_said_run() {
     assert_eq!(desk.count(), 2);
 }
 #[test]
+fn successive_button_commands_do_not_share_a_pending_line() {
+    let mut desk = Desk::new("reserved");
+    desk.types("echo keep");
+    desk.does(Act::Type(Ok("echo first".into()), false).into());
+    let first = desk.live();
+    assert!(first.used());
+    desk.does(Act::Type(Ok("echo second".into()), false).into());
+    assert_ne!(desk.live().id, first.id);
+    assert_eq!(desk.count(), 3);
+}
+#[test]
 fn a_terminal_of_another_computer_begins_in_the_project_there() {
     let mut desk = Desk::new("uzak");
     let place = desk.dir.display().to_string();
@@ -286,11 +297,29 @@ fn a_terminal_of_another_computer_begins_in_the_project_there() {
     assert_eq!(desk.a.no_console(), Some("Önce bağlan"));
 }
 #[test]
+fn a_restart_does_not_use_an_old_ssh_route_after_disconnection() {
+    let mut desk = Desk::new("yeniden");
+    desk.a.ssh_saved();
+    desk.a.far("Ofis", desk.dir.clone());
+    desk.a.ssh.links.values_mut().next().unwrap().dir = desk.dir.display().to_string();
+    desk.does(panel::Act::Show(Tab::Console).into());
+    desk.types("exit");
+    desk.enter();
+    desk.until("exit", |desk| desk.live().over());
+    let id = desk.live().id;
+    desk.a.ssh.links.clear();
+    desk.does(Act::Again(id).into());
+    assert_eq!(desk.live().id, id);
+    assert!(desk.live().over());
+}
+#[test]
 fn many_lines_are_pasted_only_after_a_yes() {
     let mut desk = Desk::new("yapistir");
-    // A shell without brackets around what is pasted.
+    // Before the shell starts, both the terminal driver and the shell may
+    // echo the queued input. Paste only once cat owns the terminal.
     desk.types("cat");
     desk.enter();
+    desk.until("cat in the foreground", |desk| desk.live().busy());
     let id = desk.live().id;
     desk.does(Act::Pasted(id, "bir\niki\n".into()).into());
     assert!(desk.sees("2 satır yapıştırılsın mı?"));

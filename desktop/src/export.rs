@@ -18,7 +18,6 @@ use huddlemux_core::{
 use iced::Task;
 use std::{
     borrow::Cow,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -54,11 +53,14 @@ struct Sheet {
     /// What the window holds.
     said: Vec<Said>,
     /// Up to where the log has messages before those.
-    older: Option<(Chat, u64)>,
+    older: Option<(Chat, Option<u64>)>,
+    /// The pages skipped by search immediately before each displayed message.
+    gaps: Vec<(usize, Vec<u64>)>,
     cut: bool,
 }
 struct Said {
     user: bool,
+    assistant: Option<&'static str>,
     text: String,
     at: Option<i64>,
     pictures: usize,
@@ -69,6 +71,7 @@ impl From<Message> for Said {
     fn from(m: Message) -> Self {
         Self {
             user: m.user,
+            assistant: None,
             text: m.text,
             at: m.at,
             pictures: m.pictures,
@@ -86,6 +89,7 @@ impl From<&Doc> for Said {
         };
         Self {
             user: d.user,
+            assistant: d.attempt.as_ref().map(|a| short_name(a.connection)),
             text: d.handed().into_owned(),
             at: d.at,
             pictures: d.pictures.iter().filter(|s| !s.plain()).count() + d.unseen,
@@ -140,12 +144,23 @@ impl Sheet {
         if let Some((chat, end)) = self.older.take() {
             let path = chat.source.as_deref();
             let path = path.ok_or("Geçmiş dosyası bulunamadı.")?;
-            let mut end = Some(end);
+            let mut end = end;
             while let Some(at) = end {
                 let page = Archive::page(path, &chat, "", Some(at));
                 let (page, older) = page.map_err(|e| e.to_string())?;
                 end = older.filter(|older| *older < at);
                 pages.push(page)
+            }
+            // Search uses whole-turn boundaries. Read exactly those pages, from
+            // oldest to newest. Insert right to left to keep all positions valid.
+            for (index, offsets) in self.gaps.iter().rev() {
+                let mut gap = Vec::new();
+                for &at in offsets.iter().rev() {
+                    let (docs, _) = crate::story::past::read(path, &chat, Some(at))
+                        .map_err(|e| e.to_string())?;
+                    gap.extend(docs.iter().map(Said::from));
+                }
+                self.said.splice(*index..*index, gap);
             }
         }
         let old = pages.into_iter().rev().flatten().map(Said::from);
@@ -181,14 +196,16 @@ impl Sheet {
         let mut day = None;
         for m in &said {
             // Notes along the way and the answer after them are one answer.
-            if m.user || before.is_none_or(|b| b.user) {
+            let author = m.assistant.unwrap_or(self.name);
+            if m.user || before.is_none_or(|b| b.user || b.assistant.unwrap_or(self.name) != author)
+            {
                 if m.user || before.is_none() {
                     parts.push("---".into())
                 }
                 let name = match m.user {
                     true if recap(&m.text) => "Konuşma özeti",
                     true => "Sen",
-                    false => self.name,
+                    false => author,
                 };
                 let when = m.at.map(|at| match day == Some(time::day(at)) {
                     true => format!(", {}", time::clock(at)),
@@ -213,7 +230,8 @@ impl Sheet {
     }
     fn write(self, path: PathBuf) -> Result<Kept, String> {
         let cut = self.cut;
-        fs::write(&path, self.text()?).map_err(|e| e.to_string())?;
+        huddlemux_core::system::overwrite(&path, self.text()?.as_bytes())
+            .map_err(|e| e.to_string())?;
         Ok(Kept { path, cut })
     }
 }
@@ -227,15 +245,22 @@ impl App {
     fn to_file(&self) -> Sheet {
         let t = self.current();
         let far = t.ssh.is_some();
-        let older = t.end.filter(|_| !far);
+        let gaps = t
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| t.skipped_pages.get(&d.key).map(|ends| (i, ends.clone())))
+            .collect::<Vec<_>>();
+        let older = t.end.is_some() || !gaps.is_empty();
         Sheet {
             title: t.title.clone(),
             project: self.project_name(t),
             name: short_name(t.chat.connection),
             model: titles::model(&t.state.model),
             said: t.docs.iter().map(Said::from).collect(),
-            older: older.map(|end| (t.chat.clone(), end)),
-            cut: far && t.end.is_some() || t.lacks_earlier(),
+            older: (!far && older).then(|| (t.chat.clone(), t.end)),
+            gaps,
+            cut: far && older || t.lacks_earlier(),
         }
     }
     pub(crate) fn export_act(&mut self, act: Act) -> Task<Msg> {

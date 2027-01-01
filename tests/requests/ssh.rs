@@ -882,12 +882,10 @@ fn a_queued_message_that_failed_before_an_answer_leaves_the_queue_when_the_windo
 }
 #[test]
 fn a_claim_survives_ssh_loss_until_the_agent_accepts_it() {
-    for accepted in [false, true] {
-        let reply = if accepted {
-            r#"{"type":"stream_event","session_id":"terminal","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}}"#
-        } else {
-            ""
-        };
+    let text = r#"{"type":"stream_event","session_id":"terminal","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}}"#;
+    // With a long chat it can think for a minute before it says a word.
+    let thought = r#"{"type":"stream_event","session_id":"terminal","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#;
+    for (accepted, reply) in [(false, ""), (true, text), (true, thought)] {
         let f = Fixture::new(&format!(
             r#"{reply}
 {{"type":"control_request","request_id":"1","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"u1","input":{{"command":"ls"}}}}}}
@@ -1139,6 +1137,107 @@ fn a_queued_direction_is_claimed_before_delivery_and_reconciles_without_a_client
             .count(),
         1
     );
+}
+
+/// What a window sees that wants a message in the answer before anybody has read the one that
+/// began it. It waits and asks again, so this is a promise.
+#[test]
+fn a_direction_is_refused_until_the_message_that_began_the_turn_was_read() {
+    let f = Fixture::new("");
+    let program = f.0.join("bin/claude");
+    fs::remove_file(&program).unwrap();
+    let peer = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mode_peer.py");
+    symlink(peer, program).unwrap();
+    let play = r#"{"scenes":[[
+        {"type":"command_lifecycle","command_uuid":"$message","state":"started","session_id":"$session"},
+        {"init":{"model":"claude-x"}},
+        {"until":"go"},
+        {"type":"stream_event","session_id":"$session","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}},
+        {"wait":"user"},
+        {"type":"command_lifecycle","command_uuid":"$steer","state":"started","session_id":"$session"},
+        {"type":"result","subtype":"success","session_id":"$session","result":"done","user_message_uuids":["$message","$steer"]}
+    ]]}"#;
+    fs::write(f.0.join("play"), play).unwrap();
+    let log = follow::Terminal::new(&f);
+    log.asks(follow::CHAT, "prior");
+    log.says(follow::CHAT, "end_turn", "prior response");
+    let mut c = Client::open(&f, follow::HELLO);
+    c.finds();
+    let mut version = String::new();
+    for text in ["first", "second"] {
+        let add = format!(
+            r#","revision":0,"session":"terminal","change":"add","turn":4,"text":"{text}","version":"{version}""#
+        );
+        version = c.call("queue", &add, |v| {
+            ok(v);
+            v["data"]["version"].text().to_owned()
+        });
+    }
+    let run = format!(
+        r#","revision":0,"session":"terminal","entry":1,"text":"first","version":"{version}","persistent":true,"delivery_id":"{}""#,
+        "a".repeat(32)
+    );
+    let version = c.call("send", &run, |v| {
+        ok(v);
+        v["data"]["queue"]["version"].text().to_owned()
+    });
+    let start = Instant::now();
+    while !c.poll(|v| v["steering"].text() == "ready") {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The first message is reserved, and the queue behind it can be paused and go on.
+    let mut version = version;
+    for (change, goes) in [("pause", false), ("resume", true)] {
+        let ask = format!(
+            r#","revision":1,"session":"terminal","entry":0,"version":"{version}","change":"{change}""#
+        );
+        version = c.call("queue", &ask, |v| {
+            ok(v);
+            let q = &v["data"];
+            assert_eq!((q["resume"].yes(), q["paused"].yes()), (goes, !goes));
+            assert_eq!(q["claimed"].text(), "a".repeat(32));
+            q["version"].text().to_owned()
+        });
+    }
+    let steer = |id: char| {
+        format!(
+            r#","revision":1,"session":"terminal","turn":4,"entry":2,"serial":0,"delivery_id":"{}","version":"{version}","text":"second""#,
+            id.to_string().repeat(32)
+        )
+    };
+    c.call("queue-steer-v1", &steer('b'), |v| {
+        assert!(
+            v["error"].text().starts_with("Uzak sıra değişti"),
+            "{}",
+            v.encode()
+        )
+    });
+    let look = r#","revision":1,"change":"snapshot""#;
+    c.call("queue", look, |v| {
+        ok(v);
+        let q = &v["data"];
+        // The version is still the one that was sent, so only the claim is in the way.
+        assert_eq!(q["version"].text(), version);
+        assert_eq!(q["claimed"].text(), "a".repeat(32));
+        assert!(q["resume"].yes() && !q["steering"].yes());
+        let rows: Vec<_> = q["rows"].items().iter().map(|r| r["text"].text()).collect();
+        assert_eq!(rows, ["first", "second"]);
+    });
+    fs::write(f.0.join("go"), "").unwrap();
+    let start = Instant::now();
+    while c.call("queue", look, |v| !v["data"]["claimed"].text().is_empty()) {
+        assert!(
+            start.elapsed() < LIMIT,
+            "a thought is a sign that it was read"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The same version still counts: nothing was changed by somebody else.
+    c.call("queue-steer-v1", &steer('c'), |v| {
+        ok(v);
+        assert_eq!(v["data"]["queue_from"].text(), version);
+    });
 }
 
 #[test]

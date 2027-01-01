@@ -46,8 +46,27 @@ fn told(line: &Value<'_>, named: &str) -> Kind {
         code => failure::status(code),
     }
 }
+/// What the safety check took a request for, from the lines before the last one.
+#[derive(Default)]
+pub(super) struct Safety(String);
+impl Safety {
+    /// The end of the message has it, and newer versions send a line of its own too.
+    pub fn observe(&mut self, line: &Value<'_>) {
+        let delta = &line["event"]["delta"];
+        if delta["stop_reason"].text() == "refusal" {
+            self.0 = delta["stop_details"]["category"].text().into()
+        }
+        let own = line["api_refusal_category"].text();
+        if line["subtype"].text() == "model_refusal_no_fallback" && !own.is_empty() {
+            self.0 = own.into()
+        }
+    }
+}
 /// Why a turn failed, from its last line. `refused`: the quota was refused during the turn.
-pub(super) fn judge(line: &Value<'_>, named: &str, refused: bool) -> Failure {
+pub(super) fn judge(line: &Value<'_>, named: &str, refused: bool, safety: &Safety) -> Failure {
+    if line["stop_reason"].text() == "refusal" && told(line, named) == Kind::Refused {
+        return Failure::refused(&safety.0);
+    }
     let mut failure = Failure::provider(line);
     if failure.kind == Kind::Unknown {
         failure = Failure {
@@ -67,7 +86,13 @@ mod tests {
     use crate::json;
 
     fn kind(line: &str, refused: bool) -> Kind {
-        judge(&json::parse(line.as_bytes()).unwrap(), "", refused).kind
+        judge(
+            &json::parse(line.as_bytes()).unwrap(),
+            "",
+            refused,
+            &Safety::default(),
+        )
+        .kind
     }
     fn says(words: &str) -> Kind {
         let line = format!(
@@ -97,6 +122,29 @@ mod tests {
             "Prompt is too long",
         ] {
             assert_eq!(says(words), Kind::Unknown, "{words}");
+        }
+    }
+    #[test]
+    fn a_refusal_says_what_the_safety_check_took_it_for() {
+        let end = r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"bio","explanation":"SECRET"}}}}"#;
+        let own = r#"{"type":"system","subtype":"model_refusal_no_fallback","api_refusal_category":"cyber","api_refusal_explanation":"SECRET"}"#;
+        let bare = r#"{"type":"system","subtype":"model_refusal_no_fallback","api_refusal_category":null}"#;
+        let retried = r#"{"type":"system","subtype":"model_refusal_fallback","api_refusal_category":"cyber"}"#;
+        let last = r#"{"type":"result","subtype":"success","is_error":true,"stop_reason":"refusal","result":"SECRET"}"#;
+        for (lines, code) in [
+            (vec![end], "refused_bio"),
+            (vec![own], "refused_cyber"),
+            (vec![end, own], "refused_cyber"),
+            (vec![end, bare], "refused_bio"),
+            (vec![retried], "refused_safety"),
+            (vec![], "refused_safety"),
+        ] {
+            let mut safety = Safety::default();
+            for line in lines {
+                safety.observe(&json::parse(line.as_bytes()).unwrap())
+            }
+            let f = judge(&json::parse(last.as_bytes()).unwrap(), "", false, &safety);
+            assert_eq!((f.kind, f.code), (Kind::Refused, code));
         }
     }
     #[test]
@@ -149,12 +197,19 @@ mod tests {
                 r#"{{"type":"result","subtype":"success","is_error":true,{fields},"result":"API Error"}}"#
             );
             let line = json::parse(line.as_bytes()).unwrap();
-            assert_eq!(judge(&line, named, false).kind, kind, "{fields}");
+            assert_eq!(
+                judge(&line, named, false, &Safety::default()).kind,
+                kind,
+                "{fields}"
+            );
         }
         // A used-up quota has the status of any other refused request.
         let line = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"api_error_type":"rate_limit_error","result":"You've hit your limit · resets 3pm"}"#;
         let line = json::parse(line.as_bytes()).unwrap();
-        assert_eq!(judge(&line, "rate_limit", false).kind, Kind::Quota);
+        assert_eq!(
+            judge(&line, "rate_limit", false, &Safety::default()).kind,
+            Kind::Quota
+        );
     }
     #[test]
     fn a_refusal_counts_unless_the_line_names_another_reason() {

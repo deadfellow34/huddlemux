@@ -43,6 +43,50 @@ pub(crate) struct Waiting {
     pub text: String,
     pub pictures: Vec<Selection>,
 }
+/// The part of the box already restored by earlier clicks. Keep only the
+/// boundary and a fingerprint of its exact words and file selections.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+pub(super) struct Prefix {
+    pub bytes: usize,
+    pub files: usize,
+    stamp: u64,
+}
+impl Prefix {
+    pub fn new(text: &str, pictures: &[Selection]) -> Self {
+        Self {
+            bytes: text.len(),
+            files: pictures.len(),
+            stamp: super::number((text, pictures)),
+        }
+    }
+    pub fn matches(self, text: &str, pictures: &[Selection]) -> bool {
+        let Some((head, rest)) = text.split_at_checked(self.bytes) else {
+            return false;
+        };
+        !head.trim().is_empty()
+            && head.trim_end() == head
+            && (rest.is_empty() || rest.starts_with("\n\n"))
+            && pictures
+                .get(..self.files)
+                .is_some_and(|files| self == Self::new(head, files))
+    }
+    fn encode(self) -> String {
+        format!(
+            r#","restored":[{},{},{}]"#,
+            self.bytes, self.files, self.stamp
+        )
+    }
+    fn decode(value: &Value<'_>) -> Option<Self> {
+        let [bytes, files, stamp] = value.items() else {
+            return None;
+        };
+        Some(Self {
+            bytes: bytes.number()?,
+            files: files.number()?,
+            stamp: stamp.number()?,
+        })
+    }
+}
 /// The host owns the text of an SSH row. These local files may only return
 /// to the same row. Keep them separate from messages to enqueue.
 #[derive(Clone, Debug, Hash, PartialEq)]
@@ -109,6 +153,9 @@ pub(crate) struct Words {
     pub pictures: Vec<Selection>,
     /// What goes with it besides: notes on lines.
     pub along: Along,
+    /// Manual recovery cards, separate from the draft and automatic queue.
+    pub held: Vec<Waiting>,
+    pub(super) restored: Option<Prefix>,
     /// Messages that wait, in their order.
     pub queue: Vec<Waiting>,
     pub remote: Vec<Attached>,
@@ -232,16 +279,26 @@ fn paths(v: &Value<'_>) -> Vec<Selection> {
 impl Words {
     pub fn is_empty(&self) -> bool {
         let box_ = self.text.trim().is_empty() && self.pictures.is_empty();
-        box_ && self.along.is_empty() && self.queue.is_empty() && self.remote.is_empty()
+        box_ && self.along.is_empty()
+            && self.held.is_empty()
+            && self.queue.is_empty()
+            && self.remote.is_empty()
     }
     /// Keeps the bounds. The beginning of a text says more than its end.
     pub fn bounded(mut self) -> Self {
         // What stands beside the text may be too long to be sent. That is the user's to
         // shorten, so it is kept as long as the file has room.
-        let cut = self.cut || self.text.len() > TEXT;
+        self.cut |= self.text.len() > TEXT;
         let queue = self.queue.into_iter();
         let sound = |m: &Waiting| !m.text.trim().is_empty() && m.text.len() <= TEXT;
+        // Recovery cards count toward the file budget, independently of
+        // the follow-up queue's row limit.
+        self.held.retain(sound);
         self.pictures.truncate(picture::MOST);
+        self.text = head(self.text);
+        self.restored = self
+            .restored
+            .filter(|p| !self.held.is_empty() && p.matches(&self.text, &self.pictures));
         self.remote.retain(|a| sound(&a.message));
         for a in &mut self.remote {
             if let Some(edit) = &mut a.edit {
@@ -252,9 +309,7 @@ impl Words {
         self.short |= self.remote.len() > WAITING;
         self.remote.truncate(WAITING);
         Self {
-            text: head(self.text),
             queue: queue.filter(sound).take(WAITING).collect(),
-            cut,
             ..self
         }
     }
@@ -272,6 +327,12 @@ impl Words {
             text = &text[..text.floor_char_boundary(text.len() / 2)]
         }
         let pictures = fits(files(&self.pictures).len());
+        let held: Vec<_> = self
+            .held
+            .iter()
+            .take_while(|m| fits(m.encode().len() + 1))
+            .cloned()
+            .collect();
         let first = usize::from(self.sent && !self.queue.is_empty());
         let order = (0..first).chain((first..self.queue.len()).rev());
         let mut kept: Vec<usize> = order
@@ -285,6 +346,12 @@ impl Words {
             .cloned()
             .collect();
         let along = fits(self.along.encode().len());
+        let restored = self.restored.filter(|p| {
+            !held.is_empty()
+                && (pictures || p.files == 0)
+                && p.matches(text, &self.pictures)
+                && fits(p.encode().len())
+        });
         Self {
             text: text.to_owned(),
             pictures: self.pictures.iter().filter(|_| pictures).cloned().collect(),
@@ -294,6 +361,8 @@ impl Words {
                 Along::default()
             },
             sent: self.sent && (first == 0 || kept.first() == Some(&0)),
+            held,
+            restored,
             queue: kept.into_iter().map(|i| self.queue[i].clone()).collect(),
             remote,
             short: true,
@@ -309,6 +378,12 @@ impl Words {
         };
         let mut pictures = self.pictures;
         let mut queue = self.queue;
+        let mut held = self.held;
+        for message in other.held {
+            if !held.contains(&message) {
+                held.push(message);
+            }
+        }
         let mut remote = self.remote;
         for item in other.remote {
             if !remote.contains(&item) {
@@ -336,6 +411,8 @@ impl Words {
             text,
             pictures,
             along: self.along.join(other.along),
+            held,
+            restored: self.restored.or(other.restored),
             queue,
             remote,
             cut: self.cut || other.cut,
@@ -413,6 +490,10 @@ impl Entry {
         let maybe = |s: &Option<String>| quote(s.as_deref().unwrap_or_default());
         let words = &self.words;
         let queue = words.queue.iter().map(Waiting::encode);
+        // Keep the original single card readable by earlier versions.
+        let mut held = words.held.iter().map(Waiting::encode);
+        let first = held.next().unwrap_or_else(|| "null".into());
+        let restored = words.restored.map_or_else(String::new, Prefix::encode);
         let limit = self
             .agent_limit
             .map_or_else(String::new, |n| format!(r#","agent_limit":{n}"#));
@@ -428,7 +509,7 @@ impl Entry {
             false => format!(r#","account":"{}""#, self.account),
         };
         format!(
-            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit}{hands}{size}{account},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
+            r#"{{"connection":{},"id":{},"dir":{},"space":{},"model":{},"effort":{}{limit}{hands}{size}{account},"title":{},"named":{},"place":{},"open":{},"active":{},"at":{},"cut":{},"short":{},"sent":{},"carried":{},"unchanged":{},"staged":{},"held":{first},"more_held":[{}]{restored},"queue":[{}],"remote":[{}],"pictures":{},"along":{},"text":{}}}"#,
             quote(&self.connection.command()),
             maybe(&self.id),
             quote(&self.dir.to_string_lossy()),
@@ -447,6 +528,7 @@ impl Entry {
             words.carried,
             words.unchanged,
             words.staged,
+            held.collect::<Vec<_>>().join(","),
             queue.collect::<Vec<_>>().join(","),
             words
                 .remote
@@ -474,6 +556,13 @@ impl Entry {
             text: v["text"].text().to_owned(),
             pictures: paths(v),
             along: Along::decode(&v["along"]),
+            restored: Prefix::decode(&v["restored"]),
+            held: v["held"]["text"]
+                .exists()
+                .then(|| Waiting::decode(&v["held"]))
+                .into_iter()
+                .chain(v["more_held"].items().iter().map(Waiting::decode))
+                .collect(),
             queue: v["queue"].items().iter().map(Waiting::decode).collect(),
             remote: if staged || id.is_some() && space.is_some() {
                 v["remote"]
@@ -718,6 +807,8 @@ mod tests {
                 text: "  Satır\r\n\t\"tırnak\" \\ \u{1} 🙂\n".into(),
                 pictures: vec![picture("ekran \"1\".png"), picture("ş.jpg")],
                 along: crate::along::sample("Bu \"satır\" ne?"),
+                held: vec!["Önceki".into(), "Sonraki".into()],
+                restored: None,
                 remote: vec![Attached {
                     id: 12,
                     turn: 8,

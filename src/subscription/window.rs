@@ -13,6 +13,8 @@ pub(crate) struct Window {
     pub stopped: bool,
     /// Notices and modes in the order they came.
     pub told: Vec<String>,
+    /// All events as they came.
+    pub events: Vec<String>,
     /// The answer, with each remark in brackets where it came.
     pub said: String,
     /// What the user says into the turn.
@@ -21,6 +23,10 @@ pub(crate) struct Window {
     /// The cards, and whether the user says yes to them.
     pub asked: Vec<String>,
     pub allows: bool,
+    /// Which of them only the user may answer, whatever the mode is.
+    pub unsure: Vec<bool>,
+    /// What happens while the first of them is open.
+    pub meanwhile: Option<Box<dyn FnOnce()>>,
     /// The servers as they were told last, and what the user wants of one.
     pub servers: Vec<Server>,
     pub order: Option<Order>,
@@ -32,11 +38,14 @@ impl Window {
             hud: Hud::new(&chat, &Default::default()),
             stopped: false,
             told: vec![],
+            events: vec![],
             said: String::new(),
             direction: None,
             steers: vec![],
             asked: vec![],
             allows: false,
+            unsure: vec![],
+            meanwhile: None,
             servers: vec![],
             order: None,
         }
@@ -66,12 +75,17 @@ impl Sink for Window {
     }
     fn ask(&mut self, ask: &Ask, _: &mut dyn FnMut() -> bool) -> Answer {
         self.asked.push(ask.detail.clone());
+        self.unsure.push(ask.unsure);
+        if let Some(happens) = self.meanwhile.take() {
+            happens()
+        }
         match self.allows {
             true => Answer::Allow,
             false => Answer::Deny,
         }
     }
     fn event(&mut self, e: Event) {
+        self.events.push(format!("{e:?}"));
         match e {
             Event::Mode(mode) => self.told.push(mode.map_or("?", Mode::name).into()),
             Event::Notice(text) => self.told.push(text),
@@ -81,3 +95,18 @@ impl Sink for Window {
         }
     }
 }
+
+/// One turn of Claude Code that says these lines, and what the window hears of it.
+#[cfg(unix)]
+pub(super) fn claude(lines: &[&str]) -> (Result<(), String>, Window) {
+    let script = format!("read ask; printf '%s\\n' '{}'; read end", lines.join("' '"));
+    let mut claude = super::codex_stop::tests::conn(&script);
+    claude.provider = super::Provider::Claude;
+    let mut window = Window::new();
+    let result = claude.claude_turn("dene", r#""dene""#, &mut window);
+    (result, window)
+}
+/// The last line of a turn that went well and has said nothing.
+#[cfg(unix)]
+pub(super) const DONE: &str =
+    r#"{"type":"result","subtype":"success","is_error":false,"session_id":"d","result":""}"#;

@@ -176,6 +176,13 @@ pub struct FileChange {
 #[derive(Clone, Debug)]
 pub struct Snapshot(Arc<Record>);
 
+/// Staged file contents retained by a pending discard and its undo.
+#[derive(Clone, Debug)]
+pub(super) struct SavedBlobs {
+    pack: Arc<place::File>,
+    ids: Arc<str>,
+}
+
 /// The answer of [`Store::attempt`].
 #[derive(Clone, Debug)]
 pub enum Attempt {

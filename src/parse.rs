@@ -14,6 +14,9 @@ use std::{
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 /// Letters of a first message that are kept until it is clear that the chat has no name.
 const FIRST: usize = 8000;
+/// Of the positions of a chat of Claude: the row with which somebody took it over from the
+/// program that had begun it. For Codex the same place names its quota.
+const TAKEN: usize = 3;
 
 /// Skip oversized records without ever collecting their entire contents.
 pub fn lines(path: &Path, visit: impl FnMut(u64, &[u8])) -> io::Result<usize> {
@@ -296,6 +299,8 @@ impl Codex {
 #[derive(Default)]
 struct Claude {
     rank: u8,
+    /// Who began the chat is known.
+    begun: bool,
 }
 impl Claude {
     fn event(&mut self, log: &mut Log, row: &Value<'_>, at: i64) {
@@ -306,6 +311,12 @@ impl Claude {
         }
         if log.cwd.as_os_str().is_empty() && !row["cwd"].text().is_empty() {
             log.cwd = row["cwd"].text().into();
+        }
+        let entry = row["entrypoint"].text();
+        if !entry.is_empty() {
+            // Whoever goes on with it in a terminal has made it a chat of their own.
+            let first = !std::mem::replace(&mut self.begun, true);
+            log.program = entry.starts_with("sdk") && (first || log.program)
         }
         let message = &row["message"];
         let (rank, label): (u8, std::borrow::Cow<'_, str>) = match kind {
@@ -562,6 +573,7 @@ pub fn read(
             log.last = log.last.max(t);
         }
         let at = stamp.unwrap_or(modified);
+        let program = log.program;
         let before = (
             !cx.meta,
             log.cwd.as_os_str().is_empty(),
@@ -593,9 +605,14 @@ pub fn read(
         if new_title || fallback || edited {
             log.positions[2] = pos;
         }
+        if program && !log.program {
+            log.positions[TAKEN] = pos;
+        }
     };
     if let Some(saved) = cache {
         let mut points = saved.positions;
+        // Where somebody has gone on with a chat of a program. That it is there says it all.
+        let taken = provider == Provider::Claude && std::mem::take(&mut points[TAKEN]) != 0;
         points.sort_unstable();
         let mut f = BufReader::new(File::open(path)?);
         let mut prev = 0;
@@ -615,6 +632,7 @@ pub fn read(
         log.last = saved.last;
         log.model = saved.model;
         log.positions = saved.positions;
+        log.program &= !taken;
     } else {
         let oversized = lines(path, visit)?;
         log.skipped += oversized;
@@ -678,6 +696,47 @@ mod tests {
         );
         assert_eq!(child.all().len(), 1);
         assert_eq!(child.all()[0].tokens.total, 15);
+    }
+
+    #[test]
+    fn it_is_known_whether_a_program_began_the_chat() {
+        let row = |entry: &str, text: &str| {
+            format!(
+                r#"{{"type":"user","sessionId":"s1","cwd":"/p",{entry}"message":{{"role":"user","content":"{text}"}}}}"#
+            )
+        };
+        let [typed, run] = ["cli", "sdk-cli"].map(|by| format!(r#""entrypoint":"{by}","#));
+        let dir = std::env::temp_dir().join(format!("hmux-began-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.jsonl");
+        for (rows, program) in [
+            (vec![row(&run, "Bir")], true),
+            (vec![row(&typed, "Bir"), row(&run, "İki")], false),
+            // Somebody went on with it in a terminal, and a program after them.
+            (vec![row(&run, "Bir"), row(&typed, "İki")], false),
+            (
+                vec![row(&run, "Bir"), row(&typed, "İki"), row(&run, "Üç")],
+                false,
+            ),
+            (vec![row(&run, "Bir"), row(&run, "İki")], true),
+            // Older versions do not say it.
+            (vec![row("", "Bir")], false),
+        ] {
+            std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+            let log = read(&path, Provider::Claude, 1, None, None, false).unwrap();
+            assert_eq!(log.program, program);
+            // Of a chat that is known already only a few rows are read again.
+            let known = crate::cache::Cached {
+                positions: log.positions,
+                model: log.model,
+                last: log.last,
+                calls: log.calls,
+                partial: log.partial,
+            };
+            let again = read(&path, Provider::Claude, 1, None, Some(known), false).unwrap();
+            assert_eq!(again.program, program);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
