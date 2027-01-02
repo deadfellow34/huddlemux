@@ -22,6 +22,7 @@ use std::{
 
 const NO_WAY: &str = "Sayfayı açmak için önce bu bilgisayara bağlan.";
 const LATE: &str = "Bağlantı kesildi. Yeniden bağlanınca bir daha dene.";
+const ELSEWHERE: &str = "Sunucunun sayfası öteki sohbette hazır.";
 
 /// What shows the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +39,8 @@ pub enum Act {
     Task(usize, String),
     /// A port of this computer leads there now.
     Ready(Lead),
+    /// The page of a chat that was not in view when the way to it was there.
+    Show(u64, String),
     Failed(String),
 }
 impl From<Act> for Msg {
@@ -103,11 +106,24 @@ impl App {
             // The server may have ended while the way to it was opened. `servers_follow`
             // closes that way.
             Act::Ready(lead) => {
+                let (By::Chore(chat, _) | By::Task(chat, _)) = lead.by;
                 let (lives, url) = (self.serves(&lead.by), lead.url.clone());
                 self.leads.push(lead);
-                match lives {
-                    true => self.open_server(url),
-                    false => Task::none(),
+                if !lives {
+                    return Task::none();
+                }
+                // The user may be in another chat by now, which has a page of its own.
+                if chat != tab {
+                    let show = Act::Show(chat, url).into();
+                    return self.toast(Toast::new(ELSEWHERE).action("Aç", show));
+                }
+                self.open_server(url)
+            }
+            Act::Show(chat, url) => {
+                let there = self.update(Msg::Focus(chat));
+                match self.current().id == chat {
+                    true => Task::batch([there, self.open_server(url)]),
+                    false => there,
                 }
             }
             Act::Failed(why) => self.toast(Toast::error(why)),

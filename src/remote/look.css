@@ -533,11 +533,17 @@ textarea {
 /* Below the messages: what happens now, what waits, and the box to write in. */
 .dock {
   position: relative;
-  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   width: 100%;
   max-width: var(--column);
   margin: 0 auto;
   padding: 0 max(16px, env(safe-area-inset-right)) var(--below) max(16px, env(safe-area-inset-left));
+}
+/* When the height is short, only a request gives way: it can be scrolled. */
+.dock > * {
+  flex: none;
 }
 .dock > .place > * {
   margin-bottom: 8px;

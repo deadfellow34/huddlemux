@@ -195,6 +195,19 @@ impl Do {
     }
 }
 
+/// The sign of a dead key that was followed by a key without a letter. Windows hands it over
+/// with the text of that key: "~" with Space, "^\r" with Enter.
+pub(crate) fn waited<'a>(key: &Key, text: Option<&'a str>, held: Modifiers) -> Option<&'a str> {
+    let ends = matches!(key, Key::Named(Named::Space | Named::Enter | Named::Tab));
+    // Ctrl and Alt together are AltGr, which may still be down.
+    if !ends || held.control() != held.alt() || held.logo() {
+        return None;
+    }
+    let sign = text?.trim_end_matches(char::is_control);
+    let plain = !sign.trim().is_empty() && !sign.contains(char::is_control);
+    plain.then_some(sign)
+}
+
 /// `key` is the key without modifiers, `typed` what it means with Shift.
 fn hits(combo: &str, key: &Key, typed: &Key, m: Modifiers) -> bool {
     let (mut command, mut control, mut shift) = (false, false, false);

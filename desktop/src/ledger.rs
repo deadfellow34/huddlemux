@@ -41,6 +41,8 @@ pub enum Act {
     Told(u64, String, Option<Box<Ledger>>),
     /// The same for one that the chat has left, by its key.
     Before(u64, String, past::Told),
+    /// Shows all that was asked at this time, or puts it away again.
+    Words(i64),
     /// Shows the numbers of this assistant alone, or those of all again.
     Pick(huddlemux_core::connection::Connection),
 }
@@ -63,6 +65,8 @@ pub struct Book {
     pub(crate) before: Vec<past::Before>,
     chain: Option<past::Stamp>,
     pub(crate) picked: Option<huddlemux_core::connection::Connection>,
+    /// The time of the question whose words are in view in the panel.
+    pub(crate) unfolded: Option<i64>,
     seek: Option<(i64, usize)>,
     /// The chat that it is about, whether an answer was written, and how many messages
     /// there were when that was looked at last.
@@ -232,6 +236,7 @@ impl Tab {
         };
         let before = self.book.anew();
         (self.book.base, self.book.seek) = (base, before.seek);
+        self.book.unfolded = before.unfolded;
         let Some(from) = before.base.filter(|_| !live) else {
             return;
         };
@@ -274,6 +279,11 @@ impl App {
     pub(crate) fn ledger_act(&mut self, act: Act) -> Task<Msg> {
         let act = match act {
             Act::Before(id, key, told) => return self.past_told(id, &key, told),
+            Act::Words(at) => {
+                let open = &mut self.tab().book.unfolded;
+                *open = (*open != Some(at)).then_some(at);
+                return Task::none();
+            }
             Act::Pick(conn) => {
                 self.picks_spender(conn);
                 return Task::none();

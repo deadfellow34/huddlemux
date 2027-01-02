@@ -120,6 +120,8 @@ pub enum Errand {
         /// Those of which only some blocks go in.
         parts: Vec<Part>,
         branch: Option<String>,
+        /// The branch that the page shows. Empty: it shows that none is open.
+        on: Option<String>,
         /// It takes the place of the last one, which has this id.
         amend: Option<String>,
     },
@@ -174,9 +176,11 @@ impl Errand {
                 message,
                 paths,
                 parts,
+                on,
                 amend: Some(oid),
                 ..
             } => Commit::amend(dir, &oid, &message, &paths)?
+                .on(on.as_deref())?
                 .with(&parts)?
                 .run_reviewed(review.as_deref(), report, cancel),
             Self::Commit {
@@ -185,8 +189,10 @@ impl Errand {
                 paths,
                 parts,
                 branch,
+                on,
                 ..
             } => Commit::prepare(dir, &message, &paths, branch.as_deref())?
+                .on(on.as_deref())?
                 .with(&parts)?
                 .run_reviewed(review.as_deref(), report, cancel),
             Self::Plan(plan) => plan.run(report, cancel),
@@ -383,7 +389,8 @@ impl App {
     }
     /// What Git would leave half done if Ortak ended now.
     pub(crate) fn git_work(&self) -> impl Iterator<Item = &'static str> {
-        let far = self.tabs.iter().map(|t| &t.far);
+        let tabs = self.tabs.iter();
+        let far = tabs.flat_map(|t| std::iter::once(&t.far).chain(t.far_parked.values()));
         let runs = self.repos.values().chain(far);
         let runs = runs.filter_map(|r| r.run.as_ref());
         let work = runs.map(|run| run.what).filter(|w| *w != What::Fetch);
@@ -526,7 +533,8 @@ impl App {
             r.hub.stop();
             [r.run.take().map(stop), r.desk.end()]
         };
-        let far = self.tabs.iter_mut().map(|t| &mut t.far);
+        let far = self.tabs.iter_mut();
+        let far = far.flat_map(|t| std::iter::once(&mut t.far).chain(t.far_parked.values_mut()));
         let all = self.repos.values_mut().chain(far).flat_map(both);
         all.flatten().collect()
     }

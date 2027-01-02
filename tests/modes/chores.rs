@@ -467,6 +467,70 @@ fn a_claude_total_can_arrive_after_both_the_child_and_the_turn_ended() {
     assert_eq!(hud.progress.agents.rows[0].tokens, Some(981));
 }
 
+#[test]
+fn the_parts_of_a_sub_agent_of_claude_are_counted_from_its_log() {
+    let name = "chores::the_parts_of_a_sub_agent_of_claude_are_counted_from_its_log";
+    let first = [&*begun(), &text("Selam"), &asked()];
+    let next = [
+        &*begun(),
+        &told("a1", "task_started", ""),
+        &told("a1", "task_progress", r#","usage":{"total_tokens":124}"#),
+        r#"{"until":"seen"}"#,
+        &asked(),
+        r#"{"until":"go"}"#,
+        &told(
+            "a1",
+            "task_notification",
+            r#","status":"completed","usage":{"total_tokens":158}"#,
+        ),
+    ];
+    let Some(mut stage) = Stage::new(name, Connection::Claude, &scenes(&[&first, &next])) else {
+        return;
+    };
+    stage.engine.heeds = true;
+    stage.send("dene").unwrap();
+    let id = stage.chat.id.clone().unwrap();
+    let cwd = json::quote(stage.chat.cwd.to_str().unwrap());
+    let logs = stage.home.join(".claude/projects/p");
+    let log = logs.join(&id).join("subagents/agent-a1.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let head = format!(
+        r#"{{"type":"user","sessionId":"{id}","cwd":{cwd},"message":{{"role":"user","content":"dene"}}}}"#
+    );
+    fs::write(logs.join(format!("{id}.jsonl")), head + "\n").unwrap();
+    let call = |id: &str, input: u64, read: u64, output: u64| {
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"{id}","usage":{{"input_tokens":{input},"cache_read_input_tokens":{read},"output_tokens":{output}}}}}}}"#
+        ) + "\n"
+    };
+    let before = call("m1", 100, 0, 9) + &call("m2", 10, 100, 5);
+    fs::write(&log, &before).unwrap();
+    let seen = stage.home.join("seen");
+    let turn = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(seen, "").unwrap()
+    });
+    stage.send("devam").unwrap();
+    turn.join().unwrap();
+    let row = |stage: &Stage| {
+        let a = &stage.window.hud.as_ref().unwrap().progress.agents.rows[0];
+        let parts = a.steps.map(|t| (t.input, t.read, t.output));
+        (a.status, a.tokens, parts)
+    };
+    let during = (Status::Running, Some(124), Some((210, 100, 14)));
+    assert_eq!(row(&stage), during);
+    // It goes on without the turn.
+    fs::write(&log, before + &call("m3", 20, 110, 14)).unwrap();
+    fs::write(stage.home.join("go"), "").unwrap();
+    let after = (Status::Complete, Some(158), Some((340, 210, 28)));
+    let start = Instant::now();
+    while row(&stage) != after {
+        assert!(start.elapsed() < LIMIT, "{:?}", row(&stage));
+        stage.engine.idle(stage.window.hud.as_mut().unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// What Claude Code says of a sub-agent.
 fn told(id: &str, kind: &str, more: &str) -> String {
     format!(

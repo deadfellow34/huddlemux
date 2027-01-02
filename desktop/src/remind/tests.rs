@@ -68,6 +68,19 @@ fn a_message_comes_back_here_and_over_ssh() {
     }
 }
 #[test]
+fn a_reminder_that_was_deleted_comes_back_at_its_place() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    let all = [1, 2, 3].map(|id| json!({"id":id,"at":time::now() + 600,"title":"Rapor"}));
+    a.extra.reminders.all = all.to_vec();
+    let task = a.update(Act::Drop(2).into());
+    take(&mut a, task);
+    assert_eq!(a.extra.reminders.all.len(), 2);
+    let task = a.update(Msg::ToastAction);
+    take(&mut a, task);
+    assert_eq!(a.extra.reminders.all, all);
+}
+#[test]
 fn a_window_tells_only_of_its_own_computer_unless_nobody_else_does() {
     let v = json!({"at":1000,"computer":"ofis"});
     assert!(due(&v, 1000, Some("ofis")) && !due(&v, 999, Some("ofis")));

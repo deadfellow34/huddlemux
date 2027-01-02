@@ -204,14 +204,14 @@ impl App {
                 );
             }
             Ask::Ready(dir, removal) => {
-                let busy = self.chats_in(&dir).any(|t| t.works() || t.makes());
+                let busy = self.copy_at_work(&dir);
                 let removal = if busy { Err(BUSY.into()) } else { *removal };
                 self.apart.all.asked = Some((dir, removal))
             }
             Ask::Answer(yes) => {
                 let asked = list.asked.take().filter(|_| yes);
                 if let Some((dir, Ok(removal))) = asked {
-                    if self.chats_in(&dir).any(|t| t.works() || t.makes()) {
+                    if self.copy_at_work(&dir) {
                         self.apart.all.asked = Some((dir, Err(BUSY.into())));
                         return Task::none();
                     }

@@ -174,6 +174,8 @@ impl Tab {
         let (mut leaving, mut moved) = (Leaving::default(), Vec::new());
         for a in self.crews() {
             if !ours {
+                // What a command has started goes on, and is found again for this message.
+                a.agents.retain(|row| !(row.outside && row.status.live()));
                 a.agents.iter_mut().for_each(Agent::lost);
                 continue;
             }

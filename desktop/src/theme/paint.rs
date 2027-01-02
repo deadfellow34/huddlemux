@@ -151,6 +151,21 @@ impl Ink {
         let on = [self.bg, self.panel, self.layer, self.sunken, self.active];
         reach(c, &on, 4.6, self.dark)
     }
+    /// The copper for the words of a badge, which stand on a tint of their own colour. The
+    /// badge can be on the card of another computer, which has a tint as well.
+    pub(crate) fn copper_text(&self) -> Color {
+        let plain = [self.bg, self.panel, self.layer, self.sunken];
+        let cards = plain.map(|under| mix(under, self.copper, 0.1));
+        let end = if self.dark {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        towards(self.copper, end, |c| {
+            let mut on = plain.iter().chain(&cards);
+            on.all(|under| contrast(c, mix(*under, c, crate::kit::TINT)) >= 4.6)
+        })
+    }
     /// The same theme with the colours of the user.
     pub fn painted(self, paint: Paint) -> Self {
         if paint.plain() {
@@ -229,6 +244,11 @@ mod tests {
                 let ratio = contrast(tone, *ground);
                 assert!(ratio >= 4.5, "{name}: {role} on {i} is {ratio:.2}");
             }
+        }
+        for ground in &on[..4] {
+            let tone = c.copper_text();
+            let ratio = contrast(tone, mix(*ground, tone, crate::kit::TINT));
+            assert!(ratio >= 4.5, "{name}: copper is {ratio:.2}");
         }
         assert!(contrast(c.send, c.bg) >= 4.5, "{name}: button");
         assert!(contrast(c.strong, c.layer) >= 3., "{name}: strong");

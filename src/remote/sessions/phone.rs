@@ -435,14 +435,21 @@ impl Board {
         // The log knows the effort of Codex and how full the chat is.
         let logged = chat.clone().restore().unwrap_or_else(|_| chat.clone());
         let hud = Hud::new(&logged, &catalog);
-        let (context, works, settings) = {
+        let (context, works, settings, crew) = {
             let state = self.state.lock().map_err(|_| GONE)?;
             let slot = state.slots.get(&key).ok_or(GONE)?;
             let turn = slot.turn.as_ref().and_then(|turn| turn.output.lock().ok());
             let context = turn.as_ref().and_then(|p| p.metrics.context());
             let works = turn.as_ref().is_some_and(|p| !p.done);
-            (context, works, slot.settings.clone())
+            // Those of the last answer. What a script has started may go on after it, and
+            // no answer tells of that any more.
+            let crew = turn.as_ref().map(|p| crate::agents::encode(&p.agents));
+            (context, works, slot.settings.clone(), crew)
         };
+        let crew = crew.map_or(String::new(), |rows| format!(r#","agents":[{rows}]"#));
+        // What an ACP assistant says later stands nowhere else.
+        let place = self.page(key, "", &mut Reply::default());
+        let log = place.is_ok_and(|place| place.is_some());
         let context = filled(context, works, hud.snapshot());
         let mut cards = self.cards()?;
         cards.retain(|c| c.owner() == (provider, chat.account));
@@ -477,7 +484,7 @@ impl Board {
             None => String::new(),
         };
         Ok(format!(
-            r#","facts":{{"connection":{},"model":{},"effort":{},"picked":{},"dir":{},"context":{},"quota":[{}],"asked":{},"asks":{},"book":{},"models":[{}],"now":{now}{offers}}}"#,
+            r#","facts":{{"connection":{},"model":{},"effort":{},"picked":{},"dir":{},"context":{},"quota":[{}],"asked":{},"asks":{},"book":{},"models":[{}],"log":{log},"now":{now}{crew}{offers}}}"#,
             quote(chat.connection.label()),
             quote(&hud.model),
             quote(&hud.effort),

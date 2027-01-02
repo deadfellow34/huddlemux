@@ -28,6 +28,8 @@ pub(crate) enum Stand {
 pub(crate) struct Crew {
     pub agents: usize,
     pub seconds: u64,
+    /// Those of them that a command has started. The assistant does not wait for these.
+    pub apart: usize,
 }
 impl Crew {
     /// "10 ajan çalışıyor · 7dk"
@@ -77,6 +79,7 @@ impl Tab {
         live.fold(Crew::default(), |crew, row| Crew {
             agents: crew.agents + 1,
             seconds: crew.seconds.max(row.millis() / 1000),
+            apart: crew.apart + usize::from(row.outside),
         })
     }
     /// What the assistant has left running and what comes to an end by itself, such as a build
@@ -93,7 +96,12 @@ impl Tab {
     }
     /// Sub-agents or a workflow go on, and the answer is only ready with the last of them.
     pub(crate) fn goes_on_after(&self) -> bool {
-        self.crew_at_work().agents > 0 || self.flows()
+        let crew = self.crew_at_work();
+        crew.agents > crew.apart || self.flows()
+    }
+    /// What its commands have started goes on, beside an answer that can be read already.
+    pub(crate) fn runs_apart(&self) -> bool {
+        self.crew_at_work().apart > 0
     }
     /// The words for that.
     pub(crate) fn after_words(&self) -> Option<String> {
@@ -106,7 +114,13 @@ impl Tab {
     /// Commands go on beside an answer that can be read already. A server may be among them
     /// that nobody has recognised, so they hold no news back.
     pub(crate) fn runs_jobs(&self) -> bool {
-        self.jobs().next().is_some()
+        self.jobs().next().is_some() || self.runs_apart()
+    }
+    /// An answer that nobody has read, and beside it only what its commands have started.
+    pub(crate) fn ready_words(&self) -> Option<String> {
+        let n = self.crew_at_work().apart;
+        let ready = self.fresh && n > 0 && !self.goes_on_after();
+        ready.then(|| format!("Yanıt hazır · {n} ajan"))
     }
     /// One of them began not long ago, so it is likely to have an end. Nobody can tell that of
     /// one that has run for hours.
@@ -181,6 +195,65 @@ mod tests {
         let t = a.current();
         assert_eq!(t.how(), Some(Stand::Ready));
         assert_eq!(t.standing(c).unwrap().words, "Yanıt hazır");
+    }
+    #[test]
+    fn what_a_command_has_started_keeps_no_answer_back() {
+        let apart = |number| {
+            let mut row = agent(number, 0);
+            row.outside = true;
+            row
+        };
+        let mut a = after(vec![apart(1), apart(2)]);
+        let c = a.ink();
+        let t = a.current();
+        // The assistant does not wait for them, so the answer is no secret.
+        assert_eq!(t.how(), Some(Stand::Ready));
+        assert_eq!(t.standing(c).unwrap().words, "Yanıt hazır · 2 ajan");
+        assert!(t.at_work() && t.lined() && !t.goes_on_after());
+        // Nothing of it ends with the chat.
+        assert!(t.helpers() == 0 && !t.live_helpers() && !t.works());
+        a.tab().fresh = false;
+        let t = a.current();
+        assert_eq!(t.how(), Some(Stand::Runs));
+        assert_eq!(t.standing(c).unwrap().words, "2 ajan çalışıyor");
+        // One of its own is waited for.
+        a.tab().fresh = true;
+        let rows = vec![apart(1), agent(2, 0)];
+        a.tab().docs.last_mut().unwrap().agents(rows);
+        let t = a.current();
+        assert_eq!((t.how(), t.helpers()), (Some(Stand::Runs), 1));
+        assert!(t.live_helpers());
+    }
+    #[test]
+    fn only_the_folders_where_something_works_are_kept_from_git() {
+        let (mut a, _) = App::new();
+        let t = a.tab();
+        t.worker = Some(crate::worker::Handle::idle().0);
+        t.chat.cwd = "/proje".into();
+        t.turn = 1;
+        t.begin_attempt("Başlat".into(), None);
+        let turn = |a: &mut App, rows: Vec<Agent>| {
+            let doc = a.tab().docs.last_mut().unwrap();
+            doc.attempt.as_mut().unwrap().finish(false, false, false);
+            doc.agents(rows)
+        };
+        let mut row = agent(1, 0);
+        (row.outside, row.place) = (true, Some("/ajanlar/harita".into()));
+        turn(&mut a, vec![row.clone()]);
+        let works = |a: &App, dir: &str| a.at_work(std::path::Path::new(dir));
+        assert!(works(&a, "/ajanlar") && !works(&a, "/proje"));
+        let busy = |a: &App, dir: &str| a.copy_at_work(std::path::Path::new(dir));
+        assert!(busy(&a, "/ajanlar/harita") && !busy(&a, "/proje"));
+        row.place = None;
+        turn(&mut a, vec![row.clone(), agent(2, 0)]);
+        assert!(works(&a, "/proje"));
+        // The next message finds what goes on again, so it is not lost here.
+        a.tab().worker = None;
+        a.tab().crew_leaves();
+        let left = &a.current().docs.last().unwrap().attempt;
+        let left = &left.as_ref().unwrap().agents;
+        assert_eq!((left.len(), left[0].number), (1, 2));
+        assert_eq!(left[0].status, huddlemux_core::agents::Status::Lost);
     }
     #[test]
     fn a_lost_connection_takes_its_sub_agents_with_it() {

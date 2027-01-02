@@ -127,7 +127,7 @@ async function login() {
     allow($("refresh"), "Listeyi yenile")
     $("code").value = ""
     peek(false)
-    list()
+    list(true)
     openNote(linkedChat())
   } catch (e) {
     code = ""
@@ -195,9 +195,9 @@ function nothing() {
 }
 /** Says that the list is an old one. Goes when it could be read after all. */
 let stale
-async function rows() {
+async function rows(quiet = false) {
   const session = pairing
-  allow($("refresh"), "Listeyi yenile", "Yenileniyor")
+  if (!quiet) allow($("refresh"), "Listeyi yenile", "Yenileniyor")
   try {
     await take()
     if (session !== pairing) return
@@ -206,9 +206,9 @@ async function rows() {
     if (session !== pairing) return
     // The network may only be gone for a moment. The code stays.
     if (e.why === "ended") logout(e.message)
-    else if (code) stale = problem(e.message)
+    else if (code && !quiet) stale = problem(e.message)
   } finally {
-    if (session === pairing) allow($("refresh"), "Listeyi yenile")
+    if (session === pairing && !quiet) allow($("refresh"), "Listeyi yenile")
   }
 }
 const rowOf = (key) => $("rows").querySelector(`button[data-chat="${key}"]`)
@@ -216,13 +216,15 @@ const rowOf = (key) => $("rows").querySelector(`button[data-chat="${key}"]`)
 function current() {
   for (const { key } of chats) rowOf(key)?.setAttribute("aria-current", String(key === room?.key))
 }
-function list() {
+/** Shows the chats as they were read last and reads them again. `fresh`: that was just now. */
+function list(fresh = false) {
   const from = room?.key
   leave()
   current()
   show("list")
   const spot = rowOf(from) ?? $("shared")
   spot.focus()
+  if (!fresh) rows(true)
 }
 
 /* One chat. */
@@ -244,6 +246,7 @@ async function enter(chat) {
   // The way back on a phone closes the chat, not the page.
   if (!history.state?.chat) history.pushState({ chat: true }, "")
   show("room")
+  fitDraft()
   $("title").focus()
   named()
   const own = visit
@@ -271,6 +274,8 @@ async function read(words = "") {
       if (result.revision === late.revision) return read(words)
     }
     offline(false)
+    // What was asked may have been answered elsewhere.
+    if (!result.active) waits()
     room = { ...room, revision: result.revision, older: result.older }
     approves = !!result.approves
     if (looking) looks()
@@ -571,10 +576,13 @@ function finish(op, message, { messages, notice, now, later }) {
   if (later) heed()
 }
 let heeds = 0
+/** What ended with the answer leaves the list. What a script has started may go on. */
 function clearAgents() {
   if (!live?.agents) return
-  live = { ...live, agents: undefined }
+  const kept = live.agents.filter((one) => one.outside)
+  live = { ...live, agents: kept.length ? kept : undefined }
   redraw()
+  if (kept.length) learnSoon()
 }
 /** The assistant speaks once more when its sub-agents are done. Only its log has that. */
 async function heed() {
@@ -595,8 +603,8 @@ async function heed() {
     if (!here()) return
   }
   clearAgents()
-  // An ACP assistant keeps its history to itself.
-  if (!room.acp) await read()
+  // An ACP assistant keeps its history to itself, unless the computer has its log.
+  if (!room.acp || facts?.log) await read()
   if (!here()) return
   learnSoon()
   if (id === `${revision}.end`) tell("Yanıt hazır")
@@ -730,7 +738,11 @@ $("composer").onsubmit = (e) => {
 sendsOnEnter(draft, () => allowed($("submit")) && begin("send"))
 draft.addEventListener("input", () => room && allow($("submit"), "Gönder", unable()))
 addEventListener("online", () => hurry())
-document.addEventListener("visibilitychange", () => (document.hidden ? look() : hurry()))
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return look()
+  hurry()
+  follow()
+})
 /** How the chats stood when somebody looked last. The browser itself remembers the permission. */
 let stood = null
 async function look() {
@@ -787,53 +799,21 @@ addEventListener("popstate", () => room && list())
 // The code must not outlive the page, not even in the memory for "back".
 addEventListener("pagehide", () => logout())
 
-/* Language toggle (TR / EN), initialized from browser locale without writing to storage. */
-const UI_TR = {
-  lead: "Bilgisayarına bağlan",
-  codeLabel: "Paylaşım kodu",
-  enter: "Bağlan",
-  shared: "Sohbetler",
-  exit: "Çıkış",
-  query: "Başlık, proje ya da asistan",
-  older: "Önceki mesajları yükle",
-  draft: "Mesaj yaz…",
-  now: "Şimdi dene",
+/* The language: that of the browser until somebody taps the button. Nothing of it is stored. */
+function speaks(yes) {
+  speak(yes)
+  for (const id of ["lang", "lang-gate"]) $(id).textContent = yes ? "TR" : "EN"
 }
-const UI_EN = {
-  lead: "Connect to your computer",
-  codeLabel: "Pairing code",
-  enter: "Connect",
-  shared: "Chats",
-  exit: "Sign out",
-  query: "Title, project or assistant",
-  older: "Load older messages",
-  draft: "Write a message…",
-  now: "Try now",
-}
-let uiLang = (navigator.language || "").toLowerCase().startsWith("en") ? "en" : "tr"
-function applyLang(lang) {
-  uiLang = lang === "en" ? "en" : "tr"
-  const t = uiLang === "en" ? UI_EN : UI_TR
-  document.documentElement.lang = uiLang
-  if ($("lead")) $("lead").textContent = t.lead
-  const lbl = document.querySelector('label[for="code"]')
-  if (lbl) lbl.textContent = t.codeLabel
-  if ($("enter")) $("enter").textContent = t.enter
-  if ($("shared")) $("shared").textContent = t.shared
-  if ($("exit")) $("exit").textContent = t.exit
-  if ($("query")) $("query").placeholder = t.query
-  if ($("older")) $("older").textContent = t.older
-  if ($("draft")) $("draft").placeholder = t.draft
-  if ($("now")) $("now").textContent = t.now
-  const nextLabel = uiLang === "en" ? "TR" : "EN"
-  if ($("lang")) $("lang").textContent = nextLabel
-  if ($("lang-gate")) $("lang-gate").textContent = nextLabel
-}
-applyLang(uiLang)
-for (const id of ["lang", "lang-gate"]) {
-  if ($(id)) $(id).onclick = () => applyLang(uiLang === "en" ? "tr" : "en")
-}
+speaks(speaksEnglish())
+for (const id of ["lang", "lang-gate"]) $(id).onclick = () => speaks(!english)
 
+/** Why nothing was heard, by the name that the browser has for it. */
+const UNHEARD = {
+  "not-allowed": "Mikrofona izin verilmedi. Tarayıcının site ayarlarından aç.",
+  "service-not-allowed": "Mikrofona izin verilmedi. Tarayıcının site ayarlarından aç.",
+  "no-speech": "Ses duyulmadı. Mikrofona dokunup yeniden konuş.",
+  "network": "Sesli yazma için internet bağlantısı gerekiyor. Bağlantına bakıp yeniden dene.",
+}
 /* Browser Web Speech API dictation on phone (no storage, no markup). */
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
 if (SpeechRec && $("mic")) {
@@ -854,10 +834,11 @@ if (SpeechRec && $("mic")) {
     const key = room.key
     const current = new SpeechRec()
     rec = current
-    current.lang = uiLang === "en" ? "en-US" : "tr-TR"
+    current.lang = english ? "en-US" : "tr-TR"
     current.interimResults = false
     current.maxAlternatives = 1
     mic.setAttribute("aria-pressed", "true")
+    problem()
     current.onresult = (ev) => {
       if (own !== visit || room?.key !== key || rec !== current || !writable) return
       const spoken = ev.results?.[0]?.[0]?.transcript || ""
@@ -867,10 +848,15 @@ if (SpeechRec && $("mic")) {
         allow($("submit"), "Gönder", unable())
       }
     }
-    current.onend = current.onerror = () => {
+    current.onend = () => {
       if (rec !== current) return
       rec = null
       mic.setAttribute("aria-pressed", "false")
+    }
+    current.onerror = ({ error = "" } = {}) => {
+      if (rec !== current) return
+      current.onend()
+      problem(UNHEARD[error] ?? "Sesli yazma çalışmadı. Yeniden dene.")
     }
     try {
       current.start()

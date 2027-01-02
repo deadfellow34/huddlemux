@@ -101,8 +101,14 @@ fn a_message_is_written_anew_in_a_chat_beside_the_old_one() {
 #[test]
 fn a_new_chat_goes_on_after_the_answer() {
     let mut a = app(Connection::Claude, &SAID);
+    a.tab().agent_limit = std::num::NonZeroU8::new(3);
+    a.tab().hands = Some(huddlemux_core::hands::By::Codex);
+    a.tab().rights.plan = true;
     begin(&mut a, 2, false, true);
     let t = a.current();
+    assert_eq!(t.agent_limit, std::num::NonZeroU8::new(3));
+    assert_eq!(t.hands, Some(huddlemux_core::hands::By::Codex));
+    assert!(t.rights.plan, "it was to change nothing yet");
     assert_eq!((t.docs.len(), &t.chat.fork), (4, &at("u4")));
     assert!(t.draft.text().trim().is_empty());
     // A question without an answer is no place where Claude Code can stop.

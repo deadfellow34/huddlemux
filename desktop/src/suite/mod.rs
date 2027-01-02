@@ -193,8 +193,10 @@ pub struct Suite {
     pub checkpoint_busy: bool,
     /// The one whose button has been pressed once.
     pub checkpoint_sure: Option<String>,
-    /// Why the automatic one failed last. The same reason is told only once.
+    /// Why the automatic one failed last, or what was missing in it, and when that was told.
+    /// The same reason is not told at every message.
     pub checkpoint_failed: String,
+    pub checkpoint_told: Option<Instant>,
     /// Loaded `huddlemux.toml` profile per project key (#10 & #24).
     pub profiles: HashMap<String, ProjectProfile>,
     /// Interactive MCP & Skills inventory (#11).
@@ -1170,7 +1172,7 @@ mod tests {
                 ..Stats::default()
             },
             turns: vec![make_turn(30_000, 2), make_turn(120_000, 9)],
-            words: vec![(100, "Testleri düzelt".into())],
+            words: vec![(100, "Testleri düzelt\nve sonra hepsini çalıştır".into())],
             whole: true,
             ..Ledger::default()
         };
@@ -1183,6 +1185,18 @@ mod tests {
         for words in ["En çok harcayan mesajlar", "Testleri düzelt", "120K · %80"] {
             assert!(texts.iter().any(|t| t == words), "{words}: {texts:?}");
         }
+        // All of it is a press away.
+        let rest = "Testleri düzelt\nve sonra hepsini çalıştır";
+        assert!(!texts.iter().any(|t| t == rest));
+        let _ = a.ledger_act(crate::ledger::Act::Words(100));
+        let open = Window::new().texts(&a);
+        assert!(open.iter().any(|t| t == rest), "{open:?}");
+        // A chat without a log of its own, which shows those of earlier assistants, looks
+        // at its counts after every message.
+        a.tab().turns_page(true);
+        assert_eq!(a.current().book.unfolded, Some(100));
+        let _ = a.ledger_act(crate::ledger::Act::Words(100));
+        assert!(!Window::new().texts(&a).iter().any(|t| t == rest));
         // Nothing runs out, so nothing is said.
         let calm = HostHealth {
             load: "1.4".into(),

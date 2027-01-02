@@ -77,6 +77,56 @@ fn the_settings_of_claude_code_go_along_without_what_signs_in() {
     assert_eq!(after.len(), 4);
 }
 #[test]
+fn rules_stay_while_the_file_they_come_from_cannot_be_read() {
+    let broken = b"{\"model\":\"\xff\xfe\"}";
+    let place = Place::new("locked");
+    let usual = place.home(CLAUDE, Account::default());
+    let rules = r#"{"permissions":{"deny":["Read(.env)"]}}"#;
+    put(usual.join("settings.json"), rules);
+    put(
+        usual.join(".claude.json"),
+        r#"{"mcpServers":{"açık":{"command":"npx"}}}"#,
+    );
+    let id = place.add(CLAUDE, "İş");
+    place.shelf.take(CLAUDE, id).unwrap();
+    let servers = || place.shelf.servers(id, &place.dir).unwrap();
+    let (home, known) = (place.home(CLAUDE, id), servers());
+    let before = read(home.join("settings.json"));
+    assert!(before.contains("Read(.env)") && known.is_some());
+    fs::write(usual.join("settings.json"), broken).unwrap();
+    fs::write(usual.join(".claude.json"), broken).unwrap();
+    place.shelf.take(CLAUDE, id).unwrap();
+    assert_eq!(read(home.join("settings.json")), before);
+    assert_eq!(servers(), known);
+    // What is gone or empty says that there is none any more.
+    put(usual.join("settings.json"), "");
+    fs::remove_file(usual.join(".claude.json")).unwrap();
+    place.shelf.take(CLAUDE, id).unwrap();
+    assert!(!read(home.join("settings.json")).contains("deny"));
+    assert_eq!(servers(), None);
+
+    let usual = place.home(CODEX, Account::default());
+    let names = ["config.toml", "AGENTS.md", "rules/default.rules"];
+    for name in names {
+        put(usual.join(name), "approval_policy = \"untrusted\"\n")
+    }
+    let id = place.add(CODEX, "İş");
+    let home = place.home(CODEX, id);
+    place.shelf.take(CODEX, id).unwrap();
+    for name in names {
+        fs::write(usual.join(name), broken).unwrap()
+    }
+    place.shelf.take(CODEX, id).unwrap();
+    for name in names {
+        assert!(read(home.join(name)).contains("untrusted"), "{name}")
+    }
+    for name in names {
+        fs::remove_file(usual.join(name)).unwrap()
+    }
+    place.shelf.take(CODEX, id).unwrap();
+    assert!(names.iter().all(|name| absent(&home.join(name))));
+}
+#[test]
 fn a_tool_server_with_a_key_stays_behind() {
     let place = Place::new("servers");
     let usual = place.home(CLAUDE, Account::default());

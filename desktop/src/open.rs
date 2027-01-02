@@ -73,6 +73,8 @@ pub enum Open {
     File(String, Option<u32>),
     /// What an answer links to: a file of the project, or something else.
     Link(String),
+    /// More than one file has this name. The user picks one.
+    Many(Many),
     /// A report clicked in a chat, or its completed local download.
     Reveal(PathBuf),
     /// A file on this computer that Ortak has found itself.
@@ -82,6 +84,15 @@ pub enum Open {
     /// The copy of a file from another computer, and what became of it.
     Copy(PathBuf, Option<u32>),
     Copied(PathBuf, Result<There, String>),
+}
+/// A name that more than one file of the project has, as the chat `tab` has it.
+#[derive(Clone, Debug)]
+pub struct Many {
+    pub(crate) tab: u64,
+    pub(crate) name: String,
+    pub(crate) line: Option<u32>,
+    /// What is said where the files cannot be offered.
+    pub(crate) why: String,
 }
 /// Where a file is that an answer names with its whole path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -503,10 +514,21 @@ impl App {
                         };
                     }
                     let chat = inside.then(|| self.current().chat.clone());
+                    let (tab, name) = (self.current().id, path.clone());
                     return blocking(
                         move || report_path(chat.as_ref(), &path),
-                        |found| match found {
+                        move |found| match found {
                             Ok(path) => Open::Reveal(path).into(),
+                            Err(why) if named::many(&why) => {
+                                let (name, line) = (name.clone(), None);
+                                Open::Many(Many {
+                                    tab,
+                                    name,
+                                    line,
+                                    why,
+                                })
+                                .into()
+                            }
                             Err(why) => Msg::Say(Toast::error(why)),
                         },
                     );
@@ -518,6 +540,15 @@ impl App {
                 } else {
                     self.visit(path, line)
                 }
+            }
+            Open::Many(many) => {
+                // Another chat may have been opened meanwhile. An older host has no list.
+                let here = self.current();
+                if many.tab == here.id && (here.ssh.is_none() || self.names_files()) {
+                    return self.picks_file(many.name, many.line);
+                }
+                let copy = Msg::CopyLink(many.name);
+                self.toast(Toast::error(many.why).action("Yolu kopyala", copy))
             }
             Open::Reveal(path) => {
                 let name = path.display().to_string();
@@ -647,6 +678,7 @@ impl App {
         if chat.cwd.as_os_str().is_empty() {
             return self.toast(Toast::error("Önce proje klasörünü seç."));
         }
+        let (tab, named) = (self.current().id, file.clone());
         blocking(
             move || {
                 let file = file.as_ref().map(|(path, line)| (path.as_str(), *line));
@@ -654,6 +686,16 @@ impl App {
             },
             move |started| match started {
                 Ok(Some(pdf)) => crate::pdf::Act::Open(pdf).into(),
+                Err(why) if named::many(&why) => match named.clone() {
+                    Some((name, line)) => Open::Many(Many {
+                        tab,
+                        name,
+                        line,
+                        why,
+                    })
+                    .into(),
+                    None => done(Err(why)),
+                },
                 started => done(started.map(|_| ())),
             },
         )

@@ -126,6 +126,8 @@ fn a_new_chat_moves_to_another_project_with_everything_in_it() {
     t.chat.model = Some("sonnet".into());
     t.chat.effort = Some("high".into());
     t.worker = Some(Handle::idle().0);
+    t.agent_limit = std::num::NonZeroU8::new(3);
+    t.hands = Some(huddlemux_core::hands::By::Codex);
     let _ = a.update(modes::Act::Pick(Mode::Ask).into());
     let _ = a.update(modes::Act::Plan.into());
     let id = a.current().id;
@@ -141,6 +143,8 @@ fn a_new_chat_moves_to_another_project_with_everything_in_it() {
     assert_eq!(t.chat.model.as_deref(), Some("sonnet"));
     assert_eq!(t.chat.effort.as_deref(), Some("high"));
     assert!(t.rights.plan && t.rights.mode == Mode::Ask);
+    assert_eq!(t.agent_limit, std::num::NonZeroU8::new(3));
+    assert_eq!(t.hands, Some(huddlemux_core::hands::By::Codex));
     // What needs trust was meant for the other folder.
     for mode in [Mode::Auto, Mode::Full] {
         a.tab().rights.mode = mode;

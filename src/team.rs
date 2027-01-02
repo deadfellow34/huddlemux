@@ -48,7 +48,11 @@ pub struct TeamMessage {
 }
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new(crate::discovery::tool(bin, dir));
+    let mut cmd = match bin {
+        // The settings of a project can name programs that Git would run for a mere look.
+        "git" => crate::git::command(dir),
+        _ => Command::new(crate::discovery::tool(bin, dir)),
+    };
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -318,6 +322,7 @@ fn inspect_team(
         &[
             "log",
             "--all",
+            "--no-show-signature",
             "-n",
             "10",
             "--pretty=format:%h\t%an\t%ar\t%s",
@@ -638,6 +643,24 @@ mod tests {
         assert_eq!(messages[0].text, "6");
         assert_eq!(messages[39].text, "45");
         assert_eq!(fs::read_to_string(&private).unwrap().lines().count(), 45);
+    }
+
+    #[test]
+    fn a_look_at_the_team_runs_no_program_of_the_project() {
+        let r = crate::git::fixture::Repo::new();
+        let spy = r.beside("casus.sh");
+        fs::write(&spy, "#!/bin/sh\ntouch ../çalıştı\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r.git(&["config", "core.fsmonitor", "../casus.sh"]);
+        r.write("a.txt", "yeni\n");
+        let (status, _) = inspect_team(&r.dir, false, "").unwrap();
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.changed_files, ["M a.txt"]);
+        assert!(!r.beside("çalıştı").exists());
     }
 
     #[test]

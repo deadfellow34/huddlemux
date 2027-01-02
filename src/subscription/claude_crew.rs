@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+mod spent;
 
 const ID: &str = "huddlemux-effort";
 const ASK: &str = r#"{"type":"control_request","request_id":"huddlemux-effort","request":{"subtype":"get_settings"}}"#;
@@ -37,6 +38,7 @@ pub(super) struct Crew {
     asked: bool,
     /// The effort of the chat, as Claude Code names it.
     level: String,
+    logs: spent::Logs,
 }
 impl Crew {
     /// The next message can have another effort.
@@ -98,6 +100,11 @@ impl Crew {
     }
 }
 impl super::Backend {
+    /// Counts on what the sub-agents have used, also between two turns.
+    pub(crate) fn count_crew(&mut self, crew: &mut Roster) -> bool {
+        let counts = self.provider == Provider::Claude && !self.background;
+        counts && self.crew.count(self.id.as_deref(), &self.cwd, crew)
+    }
     /// A line about the sub-agents while a turn runs.
     pub(super) fn claude_crew(
         &mut self,

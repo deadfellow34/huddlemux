@@ -2,13 +2,14 @@
 //! to be connected to it then.
 use super::{
     Act, Form, Window,
+    left::{SURE, Sure},
     past::word,
     when::{self, How},
 };
 use crate::lang::text;
 use crate::{
     app::{App, Msg},
-    kit::switch,
+    kit::{Look, press_small, switch},
     navigation::tool,
     ssh::list::note_key,
     theme::Ink,
@@ -133,15 +134,9 @@ impl App {
     pub(super) fn there_act(&mut self, to: To) -> Task<Msg> {
         match to {
             To::Saved(space, ticket, result) => {
-                if let Some(Window::Form(f)) = &mut self.timed.open
-                    && f.saving == Some(ticket)
-                {
-                    f.saving = None;
-                    if let Err(why) = result {
-                        f.wrong = Some(why);
-                        return Task::none();
-                    }
-                    self.timed.open = Some(Window::List(None));
+                let wrong = result.as_ref().err().map(String::as_str);
+                if let Some(told) = self.timed_saved(ticket, wrong) {
+                    return told;
                 }
                 return self.there_act(To::Told(space, result));
             }
@@ -176,7 +171,8 @@ impl App {
                     return Task::none();
                 };
                 let conn = crate::ssh::provider(&order.provider);
-                self.timed.open = Some(Window::Form(Form {
+                let form = Form {
+                    first: None,
                     old: Some(id),
                     original: None,
                     remote: Some((order.revision, order.on)),
@@ -191,7 +187,8 @@ impl App {
                     there: true,
                     edits: order.edits,
                     wrong: None,
-                }))
+                };
+                self.timed.open = Some(form.opens())
             }
             To::On(..) | To::Drop(..) if !self.versioned_orders() => {
                 return self.toast(crate::toast::Toast::error(UPDATE));
@@ -210,6 +207,9 @@ impl App {
             To::Drop(id, revision) => {
                 if self.there_order(id).is_none_or(|o| o.revision != revision) {
                     return self.toast(crate::toast::Toast::error(STALE_ORDER));
+                }
+                if !self.timed_sure(Sure::Order(id, revision)) {
+                    return Task::none();
                 }
                 return self.there_ask(json!({"action":"drop","order":id,"revision":revision}));
             }
@@ -242,10 +242,15 @@ impl App {
                 .padding([6, 8])
                 .style(|theme, status| crate::theme::control(theme, status, false))
                 .on_press(To::Change(o.id).into());
+            let drop = To::Drop(o.id, o.revision).into();
+            let asks = self.timed.sure == Some(Sure::Order(o.id, o.revision));
             row![
                 face,
                 switch(o.on, To::On(o.id, o.revision, !o.on).into(), c),
-                tool("close", "Sil", To::Drop(o.id, o.revision).into(), c)
+                match asks {
+                    true => press_small(SURE, Look::Danger, Some(drop)),
+                    false => tool("close", "Sil", drop, c),
+                }
             ]
             .spacing(8)
             .align_y(Center)

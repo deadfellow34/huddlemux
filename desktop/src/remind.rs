@@ -63,6 +63,9 @@ pub enum Act {
     Keep,
     At(When),
     Drop(u64),
+    Dropped(Result<Both, String>),
+    /// Undoes that.
+    Bring(Value),
     Go(u64),
     Read(Result<Both, String>),
 }
@@ -192,8 +195,24 @@ impl App {
             }
             Act::At(when) => return self.remind_at(when.at(time::now())),
             Act::Drop(id) => {
+                return stored::edit(
+                    FILE,
+                    &self.extra.reminders.all,
+                    move |all| stored::take_out(all, id),
+                    |read| Act::Dropped(read).into(),
+                );
+            }
+            Act::Dropped(Ok((all, gone))) => {
+                self.extra.reminders.all = all;
+                if let Some(gone) = gone.into_iter().next() {
+                    let toast = Toast::new("Hatırlatma silindi.");
+                    return self.toast(toast.action("Geri al", Act::Bring(gone).into()));
+                }
+            }
+            Act::Dropped(Err(why)) => return self.remind_act(Act::Read(Err(why))),
+            Act::Bring(gone) => {
                 return self.remind_edit(move |all| {
-                    all.retain(|v| v["id"].as_u64() != Some(id));
+                    stored::put_back(all, &gone);
                     Vec::new()
                 });
             }
@@ -283,7 +302,10 @@ impl App {
         self.extra.reminders.seek = Some((key.to_owned(), words, Instant::now()));
         let tasks = [
             self.save_notes(),
-            self.remind_act(Act::Drop(id)),
+            self.remind_edit(move |all| {
+                stored::take_out(all, id);
+                Vec::new()
+            }),
             self.update(open),
         ];
         Task::batch(tasks)

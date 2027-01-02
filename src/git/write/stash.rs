@@ -1,9 +1,10 @@
 //! Puts all open changes aside, so that another branch can be opened, and brings them back.
 //! Git keeps them in its own list, where `git stash` finds them as well.
-use super::super::branch::{Switch, ready};
+use super::super::branch::{Switch, occupant, ready};
 use super::super::run::{self, Limit, Place};
 use super::super::status::lines::renames;
 use super::super::status::{Kind, Row, Take, scan, some, tip};
+use super::join::{changed, unknown};
 use super::{Done, Failure, Job, Path, Phase, Result, Step, WRITING, halt};
 use crate::model::clean;
 use std::{collections::HashSet, sync::atomic::AtomicBool};
@@ -235,11 +236,27 @@ impl Aside {
         self.number()?;
         self.fits()?;
         // With what was prepared for a commit, or else without. Git refuses the first way
-        // before it touches a file.
-        let mut answer = git(root, &["stash", "apply", "--index", "--quiet", &self.id])?;
-        if answer.code != Some(0) && halt::files(&self.place)?.torn.is_empty() {
-            answer = git(root, &["stash", "apply", "--quiet", &self.id])?;
+        // before it touches a file, but what is staged here is gone from the index by then.
+        let apply = |how: &[&str]| {
+            // A file goes where it was put aside, and not into a folder that got another name
+            // since: nobody has looked what is there.
+            let args = ["-c", "merge.directoryRenames=false", "stash", "apply"];
+            git(root, &[&args[..], how, &["--quiet", &self.id]].concat())
+        };
+        let mut lost = Vec::new();
+        let mut answer = None;
+        if halt::files(&self.place)?.staged.is_empty() {
+            let whole = apply(&["--index"])?;
+            let over = whole.code == Some(0) || !halt::files(&self.place)?.torn.is_empty();
+            answer = over.then_some(whole)
         }
+        let answer = match answer {
+            Some(answer) => answer,
+            None => {
+                lost = self.only_staged()?;
+                apply(&[])?
+            }
+        };
         let torn = halt::files(&self.place)?.torn;
         if !torn.is_empty() {
             let names = halt::names(&torn);
@@ -261,6 +278,15 @@ impl Aside {
             .into());
         }
         let done = format!("{} dosyadaki değişiklik geri geldi.", self.total);
+        if !lost.is_empty() {
+            let names = some(&lost.iter().map(String::as_str).collect::<Vec<_>>());
+            return Ok(Done::new(
+                format!(
+                    "{done} Şunların commit’e hazırlanmış sürümü buraya uymadı: {names}. Kaybolmaması için kopyası kenarda duruyor."
+                ),
+                "",
+            ));
+        }
         Ok(Done::new(
             match self.drop() {
                 Ok(()) => done,
@@ -269,15 +295,34 @@ impl Aside {
             "",
         ))
     }
+    /// The files whose staged version is neither what was committed nor what was saved. No
+    /// other place has it.
+    fn only_staged(&self) -> Result<Vec<String>> {
+        let (root, staged) = (&self.place.root, format!("{}^2", self.id));
+        let prepared = changed(root, &format!("{}^1", self.id), &staged, "AMT")?;
+        let other = changed(root, &staged, &self.id, "AMTD")?;
+        let mut names: Vec<_> = prepared.intersection(&other).cloned().collect();
+        names.sort_unstable();
+        Ok(names)
+    }
     /// Git would write the tracked files first and only then notice that a new one has no room.
+    /// And over a file that it ignores here it would write without a word.
     fn fits(&self) -> Result<()> {
         let root = &self.place.root;
         let mut taken = Vec::new();
         fresh(root, &self.id, &mut |name| {
-            if root.join(name).symlink_metadata().is_ok() && taken.len() < NAMES {
-                taken.push(name.to_owned())
+            if let Some(there) = occupant(root, name)
+                && taken.len() < NAMES
+            {
+                taken.push(there.to_owned())
             }
         })?;
+        let old = format!("{}^1", self.id);
+        let mut written = changed(root, &old, &self.id, "AMT")?;
+        written.extend(changed(root, &old, &format!("{}^2", self.id), "AMT")?);
+        taken.extend(unknown(root, written.iter().map(String::as_str))?);
+        taken.sort_unstable();
+        taken.dedup();
         if taken.is_empty() {
             return Ok(());
         }

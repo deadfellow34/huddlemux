@@ -66,6 +66,14 @@ pub(super) fn shares(report: &Dashboard) -> Vec<(Provider, u64)> {
     all.sort_by_key(|part| std::cmp::Reverse(part.1));
     all
 }
+/// "–" when nothing has a known price, "en az 12,40 $" when something has none.
+pub(super) fn price(cost: f64, unpriced: bool) -> String {
+    match (cost > 0., unpriced) {
+        (false, _) => "–".into(),
+        (true, false) => dollars(cost),
+        (true, true) => format!("en az {}", dollars(cost)),
+    }
+}
 /// "12,40 $"
 pub(super) fn dollars(cost: f64) -> String {
     if cost < 0.01 {
@@ -393,11 +401,7 @@ impl App {
                 1 => crate::titles::model(&p.name).to_string(),
                 _ => p.name.clone(),
             };
-            let price = match (p.cost > 0., p.unpriced) {
-                (false, _) => "–".into(),
-                (true, false) => dollars(p.cost),
-                (true, true) => format!("en az {}", dollars(p.cost)),
-            };
+            let price = price(p.cost, p.unpriced);
             let words = row![
                 p.provider.map(|provider| mark(provider, 15., c)),
                 crate::fit::own(name).size(13.).color(c.fg).width(Fill),

@@ -323,6 +323,30 @@ fn files_do_not_change_under_an_answer() {
 }
 
 #[test]
+fn an_answer_in_another_folder_of_the_repository_counts_as_well() {
+    let p = both();
+    p.write("web/bir.txt", "bir\n");
+    p.write("api/bir.txt", "bir\n");
+    p.commit("iki klasör");
+    let mut a = p.app();
+    a.tab().chat.cwd = p.dir.join("web");
+    let web = a.current().id;
+    let chat = Chat::at(Connection::Claude, p.dir.join("api"), None).unwrap();
+    let _ = a.new_tab(chat, "Api".into());
+    open(&mut a);
+    let dir = a.git_folder().unwrap();
+    assert!(dir.ends_with("api"));
+    assert!(a.current().id != web && !a.at_work(&dir));
+    a.tabs[0].busy = true;
+    assert!(a.at_work(&dir));
+    send(&mut a, Call::Take(picked("refs/heads/main")));
+    assert!(!asks(&a) && last(&a) == (BUSY, true));
+    // A chat of another project holds nothing up.
+    a.tabs[0].chat.cwd = p.base.join("başka");
+    assert!(!a.at_work(&dir));
+}
+
+#[test]
 fn the_folder_of_the_main_branch_changes_as_well() {
     let p = Project::new();
     let copy = p.base.join("proje-iş");

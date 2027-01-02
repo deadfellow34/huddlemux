@@ -137,18 +137,18 @@ fn active_photo_turn_can_be_reopened_and_cancelled(board: &Board) {
     let chat = board.snapshot(1).unwrap();
     board.holds(2, chat.clone());
     // Hold the job in the worker channel until the page has rejoined and cancelled.
-    let (tx, rx) = mpsc::sync_channel(1);
-    let (resume, paused) = mpsc::channel();
+    let (tx, rx) = line::line();
+    let (resume, paused) = std::sync::mpsc::channel();
     let stop = board.stop.clone();
     let handle = thread::spawn(move || {
         if paused.recv().is_ok() {
             worker(
                 chat,
                 system::own().unwrap(),
-                rx.recv().unwrap(),
+                rx.next().unwrap(),
                 rx,
                 stop,
-                None,
+                || assistant(None),
             );
         }
     });
@@ -629,4 +629,48 @@ fn a_page_is_told_that_the_last_answer_is_still_to_come() {
     // While it is written itself, nothing else is waited for.
     running.output.lock().unwrap().done = false;
     assert!(!read(&ask(&board, page).unwrap())["later"].yes());
+}
+
+#[test]
+fn the_facts_tell_how_the_agents_stand_after_the_answer() {
+    let (_place, board) = board("phone-agents", false);
+    let facts = || ask(&board, "{'page':true,'op':'facts','key':1}").unwrap();
+    // Nobody here knows of any, which is not the same as none.
+    assert!(!read(&facts())["facts"]["agents"].exists());
+    let ended = Arc::new(turn(true));
+    let mut agent = crate::agents::Agent::new(1);
+    (agent.outside, agent.status) = (true, crate::agents::Status::Running);
+    ended.output.lock().unwrap().agents = vec![agent];
+    board.state.lock().unwrap().slots.get_mut(&1).unwrap().turn = Some(ended.clone());
+    let stands = || {
+        let facts = facts();
+        let told = read(&facts);
+        let row = &told["facts"]["agents"].items()[0];
+        (row["outside"].yes(), row["status"].text().to_owned())
+    };
+    assert_eq!(stands(), (true, "Çalışıyor".into()));
+    ended.output.lock().unwrap().agents[0].status = crate::agents::Status::Complete;
+    assert_eq!(stands(), (true, "Tamamlandı".into()));
+}
+
+#[test]
+fn the_facts_tell_whether_the_computer_has_a_log_of_an_acp_chat() {
+    use crate::connection::Profile;
+    let (_place, board) = board("phone-log", false);
+    let log = || {
+        let facts = ask(&board, "{'page':true,'op':'facts','key':1}").unwrap();
+        read(&facts)["facts"]["log"].yes()
+    };
+    assert!(log());
+    let change = |profile, kept: bool| {
+        let mut state = board.state.lock().unwrap();
+        let chat = &mut state.slots.get_mut(&1).unwrap().chat;
+        chat.connection = Connection::LocalAcp(profile);
+        chat.remote = Some("phone-log-of-nobody".into());
+        chat.source = chat.source.take().filter(|_| kept);
+    };
+    change(Profile::Antigravity, true);
+    assert!(log());
+    change(Profile::OpenCode, false);
+    assert!(!log());
 }

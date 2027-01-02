@@ -1,13 +1,28 @@
 /* The card on which an assistant asks, in both pages. The colours come from look.css. */
 .permit {
-  display: grid;
-  gap: 10px;
+  --high: 14px;
+  --wide: 16px;
+  --gap: 10px;
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  gap: var(--gap);
+  min-height: 0;
+  max-height: calc(var(--view, var(--tall)) * 0.64);
   margin-bottom: 8px;
-  padding: 14px 16px;
+  padding: var(--high) var(--wide);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 4.5rem;
+  scrollbar-color: var(--strong) transparent;
+  scrollbar-width: thin;
   border: 1px solid var(--gold);
   border-color: color-mix(in srgb, var(--gold) 60%, transparent);
   border-radius: 16px;
   background: var(--layer);
+}
+.permit > * {
+  flex: none;
 }
 .permit > h2 {
   display: flex;
@@ -17,10 +32,20 @@
   font-weight: 600;
   line-height: 1.4;
 }
+/* All of a request can be read, however long it is. The answer stays in reach below it. */
 .acts {
+  position: sticky;
+  /* What sticks stops at the padding, which belongs to this row. */
+  bottom: calc(-1 * var(--high));
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  margin: calc(-1 * var(--gap)) calc(-1 * var(--wide)) calc(-1 * var(--high));
+  padding: var(--gap) var(--wide) var(--high);
+  background: var(--layer);
+}
+.acts > .quiet {
+  flex-basis: 100%;
 }
 .acts > .first {
   margin-left: auto;
@@ -39,14 +64,9 @@
   color: var(--gold);
   font-weight: 500;
 }
-/* All of a request can be read, however long it is. The answer stays below it. */
 .wish {
   display: grid;
-  align-content: start;
   gap: 10px;
-  max-height: calc(var(--view, var(--tall)) * 0.42);
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 .exact,
 .change {
@@ -156,13 +176,28 @@
   border: 5px solid var(--fg);
 }
 .permit .field {
-  max-height: 30vh;
+  max-height: calc(var(--view, var(--tall)) * 0.3);
   resize: none;
   field-sizing: content;
 }
 @media (max-height: 30rem) {
   .permit {
-    gap: 6px;
-    padding: 8px 12px;
+    --high: 8px;
+    --wide: 12px;
+    --gap: 6px;
+  }
+  .permit:not([hidden]) ~ .note {
+    display: none;
+  }
+  /* With the keyboard open nothing else has room. */
+  .typing .room:has(.permit:not([hidden])) > .bar,
+  .typing .acts > .quiet {
+    display: none;
+  }
+}
+@media (max-height: 15rem) {
+  .room:has(.permit:not([hidden])) > .bar,
+  .acts > .quiet {
+    display: none;
   }
 }

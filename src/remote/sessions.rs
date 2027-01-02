@@ -1,7 +1,11 @@
 use super::{
     BAD, EXPIRED, Reply, Request, Session, Transport,
     attachments::Upload,
-    bridge::{ledger::Books, story::Kept},
+    bridge::{
+        ledger::Books,
+        line::{self, Refused},
+        story::Kept,
+    },
     metrics::Metrics,
 };
 use crate::{
@@ -27,11 +31,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -82,7 +85,7 @@ struct Slot {
     /// Its name in the list. Empty for one that began here.
     title: String,
     revision: u64,
-    worker: Option<(mpsc::SyncSender<Job>, thread::JoinHandle<()>)>,
+    worker: Option<(line::Sender<Job>, thread::JoinHandle<()>)>,
     turn: Option<Arc<Turn>>,
     /// What an ACP assistant offers to choose from. It says so when it was started.
     settings: Settings,
@@ -618,23 +621,23 @@ impl Board {
         };
         // Reopen for explicit replay on the same worker, after releasing the previous guard.
         let spawn = if let Some((sender, _)) = &slot.worker {
-            match sender.try_send(job) {
+            match sender.hand(job) {
                 Ok(()) => None,
-                Err(mpsc::TrySendError::Full(_)) => return Err(STALE.into()),
-                Err(mpsc::TrySendError::Disconnected(returned)) => Some(returned),
+                Err(Refused::Full) => return Err(STALE.into()),
+                Err(Refused::Shut(returned)) => Some(returned),
             }
         } else {
             Some(job)
         };
         if let Some(job) = spawn {
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = line::line();
             let chat = slot.chat.clone();
             let transport = self.transport;
             let stop = self.stop.clone();
             let base = system::own()?;
             let handle = thread::Builder::new()
                 .name("huddlemux-remote".into())
-                .spawn(move || worker(chat, base, job, rx, stop, transport))
+                .spawn(move || worker(chat, base, job, rx, stop, || assistant(transport)))
                 .map_err(|e| e.to_string())?;
             slot.worker = Some((tx, handle));
         }
@@ -834,15 +837,14 @@ impl Last {
 /// Waits for the next message as long as the assistant may stay. What the last answer left
 /// running would end with the assistant, so that goes on for as long as it takes.
 fn between(
-    rx: &mpsc::Receiver<Job>,
+    rx: &line::Receiver<Job>,
     engine: &mut Engine,
     sink: &mut RemoteSink<'_>,
 ) -> Option<Job> {
     let mut rest = Between::new(REST);
     loop {
-        match rx.recv_timeout(LOOK) {
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
-            next => return next.ok(),
+        if let Some(next) = rx.within(LOOK) {
+            return next;
         }
         if sink.stop.load(Ordering::Acquire) {
             return None;
@@ -868,20 +870,36 @@ fn between(
 /// How long the assistant of a chat stays when nothing works for it any more.
 const REST: Limits = Limits::resting(45).deaf();
 
+fn assistant(transport: Transport) -> Engine {
+    let mut engine = Engine::default();
+    engine.transport = transport;
+    engine.heeds = true;
+    engine
+}
 fn worker(
     mut chat: Chat,
     base: PathBuf,
-    mut job: Job,
-    rx: mpsc::Receiver<Job>,
+    job: Job,
+    rx: line::Receiver<Job>,
     stop: Arc<AtomicBool>,
-    transport: Transport,
+    create: impl Fn() -> Engine,
 ) {
-    let create = || {
-        let mut engine = Engine::default();
-        engine.transport = transport;
-        engine.heeds = true;
-        engine
-    };
+    let mut next = Some(job);
+    while let Some(job) = next {
+        serve(&mut chat, &base, job, &rx, &stop, &create);
+        // Its assistant has ended by now, which takes a while.
+        next = rx.last()
+    }
+}
+/// The messages for one assistant, from the first one until it has rested for a while.
+fn serve(
+    chat: &mut Chat,
+    base: &Path,
+    mut job: Job,
+    rx: &line::Receiver<Job>,
+    stop: &AtomicBool,
+    create: &impl Fn() -> Engine,
+) {
     let mut engine = create();
     let mut last: Option<Last> = None;
     loop {
@@ -892,7 +910,7 @@ fn worker(
             restored.restrain();
             Ok(restored)
         });
-        let mut hud = Hud::new(restored.as_ref().unwrap_or(&chat), &Default::default());
+        let mut hud = Hud::new(restored.as_ref().unwrap_or(chat), &Default::default());
         if let Some(last) = last.take() {
             last.give(&mut hud)
         }
@@ -900,12 +918,12 @@ fn worker(
         let mut sink = RemoteSink {
             turn: &job.turn,
             dir: chat.cwd.clone(),
-            stop: &stop,
+            stop,
             hud,
         };
         sink.agents();
         let res = restored.and_then(|restored| {
-            chat = restored;
+            *chat = restored;
             chat.requested_window = job.window;
             chat.persona = Some(crate::persona::unwatched().into());
             if sink.cancelled() {
@@ -913,18 +931,18 @@ fn worker(
             }
             match &job.task {
                 Task::Send(text, Some(upload)) => {
-                    engine.send_with(&mut chat, &base, text, upload.pictures(), &mut sink)
+                    engine.send_with(chat, base, text, upload.pictures(), &mut sink)
                 }
-                Task::Send(text, None) => engine.send(&mut chat, &base, text, &mut sink),
+                Task::Send(text, None) => engine.send(chat, base, text, &mut sink),
                 Task::Configure(kind, value) => {
                     if engine.local.is_none() {
-                        engine.open(&mut chat, false, &mut sink)?
+                        engine.open(chat, false, &mut sink)?
                     }
-                    engine.configure(&mut chat, kind, value, &mut sink)
+                    engine.configure(chat, kind, value, &mut sink)
                 }
                 Task::Load => {
-                    engine = create();
-                    engine.open(&mut chat, true, &mut sink)
+                    engine.renew(create());
+                    engine.open(chat, true, &mut sink)
                 }
             }
         });
@@ -950,7 +968,7 @@ fn worker(
         }
         drop(p);
         job.turn.ends(&engine, &sink.hud);
-        let Some(next) = between(&rx, &mut engine, &mut sink) else {
+        let Some(next) = between(rx, &mut engine, &mut sink) else {
             return;
         };
         last = Some(Last::of(&sink.hud));

@@ -1,6 +1,6 @@
 //! The week in one look: what was done, what it has cost, and how that is against the week
 //! before. For this computer, for one project, or for the open project over SSH.
-use super::{chart, history::dollars};
+use super::{chart, history::price};
 use crate::lang::{say, text};
 use crate::{
     app::{App, Msg, blocking},
@@ -27,6 +27,7 @@ use iced::{
 use serde_json::json;
 
 pub(crate) const TITLE: &str = "Haftalık özet";
+const UNPRICED: &str = "Fiyatı bilinmeyen modeller harcamaya katılmadı.";
 /// So many chats and commits are shown.
 const ROWS: usize = 8;
 
@@ -52,9 +53,14 @@ impl From<Act> for Msg {
         extra::Act::Week(act).into()
     }
 }
-/// "%20 az", "%35 çok"
-fn against(cost: f64, before: f64) -> Option<String> {
-    if before < 0.01 {
+/// What the week has cost, as far as the prices are known.
+fn spent(week: &Week) -> String {
+    price(week.used.cost, !week.used.unpriced.is_empty())
+}
+/// "%20 az", "%35 çok". None when a part of the week has no known price.
+fn against(week: &Week) -> Option<String> {
+    let (cost, before) = (week.used.cost, week.before);
+    if before < 0.01 || !week.used.unpriced.is_empty() {
         return None;
     }
     let part = ((cost - before) / before * 100.).round();
@@ -87,18 +93,24 @@ fn written(form: &Form, week: &Week) -> String {
             span(used.at)
         )),
         String::new(),
-        said(format!("- Harcama (API karşılığı): {}", dollars(used.cost))),
+        said(format!("- Harcama (API karşılığı): {}", spent(week))),
         said(format!("- Token: {}", amount(used.split[0].unwrap_or(0)))),
         said(format!("- Çalışılan sohbet: {}", used.worked())),
         said(format!("- Commit: {}", week.count)),
     ];
+    if !used.unpriced.is_empty() {
+        all.extend([String::new(), said(UNPRICED.into())])
+    }
     let list = |all: &mut Vec<String>, head: &str, rows: Vec<String>| {
         if !rows.is_empty() {
             all.extend([String::new(), format!("## {}", say(head)), String::new()]);
             all.extend(rows.into_iter().map(|row| format!("- {row}")))
         }
     };
-    let cost = |part: &Part| format!("{}: {}", title(part), say(&dollars(part.cost)));
+    let cost = |part: &Part| {
+        let price = price(part.cost, part.unpriced);
+        format!("{}: {}", title(part), say(&price))
+    };
     list(
         &mut all,
         "Sohbetler",
@@ -216,7 +228,7 @@ impl App {
                 .width(Fill)
         };
         let figures = row![
-            figure(dollars(used.cost), "harcama (API karşılığı)"),
+            figure(spent(week), "harcama (API karşılığı)"),
             figure(
                 crate::busy_line::tokens(used.split[0].unwrap_or(0)),
                 "token"
@@ -224,8 +236,7 @@ impl App {
             figure(amount(used.worked() as u64), "sohbet"),
             figure(amount(week.count as u64), "commit")
         ];
-        let against = against(used.cost, week.before);
-        let when = match against {
+        let when = match against(week) {
             Some(words) => format!("{} · {words}", span(used.at)),
             None => span(used.at),
         };
@@ -236,7 +247,7 @@ impl App {
                     .size(13.5)
                     .color(c.fg)
                     .width(Fill),
-                small(dollars(part.cost), c.muted)
+                small(price(part.cost, part.unpriced), c.muted)
             ]
             .spacing(12)
             .align_y(Center)
@@ -270,8 +281,7 @@ impl App {
             commits.collect(),
             week.count,
         );
-        let unpriced = (!used.unpriced.is_empty())
-            .then(|| small("Fiyatı bilinmeyen modeller harcamaya katılmadı.", c.muted));
+        let unpriced = (!used.unpriced.is_empty()).then(|| small(UNPRICED, c.muted));
         column![
             small(when, c.muted),
             figures,
@@ -320,9 +330,33 @@ mod tests {
     }
     #[test]
     fn the_week_is_put_against_the_one_before() {
+        let against = |cost, before| {
+            let mut week = Week { before, ..sample() };
+            week.used.cost = cost;
+            against(&week)
+        };
         assert_eq!(against(6., 12.).unwrap(), "geçen haftadan %50 az");
         assert_eq!(against(12., 6.).unwrap(), "geçen haftadan %100 çok");
         assert!(against(5., 0.).is_none())
+    }
+    #[test]
+    fn a_model_without_a_price_gets_no_amount_and_no_comparison() {
+        let mut week = sample();
+        week.used.unpriced = vec!["yeni-model".into()];
+        week.used.parts[2][0].unpriced = true;
+        (week.used.parts[2][1].unpriced, week.used.parts[2][1].cost) = (true, 0.);
+        assert_eq!(against(&week), None);
+        let text = written(&Form::default(), &week);
+        for line in [
+            "- Harcama (API karşılığı): en az 6,00 $",
+            "- Faturayı düzelt: en az 5,00 $",
+            "- Adsız sohbet: –",
+            UNPRICED,
+        ] {
+            assert!(text.lines().any(|own| own == line), "{line}: {text}")
+        }
+        week.used.cost = 0.;
+        assert_eq!(spent(&week), "–");
     }
     #[test]
     fn the_week_of_a_project_over_ssh_is_shown_and_can_be_copied() {

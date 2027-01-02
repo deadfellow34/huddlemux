@@ -123,3 +123,22 @@ fn a_tunnel_that_nobody_needs_any_more_ends() {
     a.servers_follow();
     assert!(a.extra.suite.tunnels.lock().unwrap().is_empty());
 }
+#[test]
+fn a_page_does_not_open_in_another_chat_that_is_in_view_by_now() {
+    let mut a = far();
+    let first = a.current().id;
+    let way = lead(&a, By::Chore(first, "b1".into()));
+    a.tab().chat.id = Some("ilk".into());
+    let _ = a.update(Msg::New(huddlemux_core::connection::Connection::Claude));
+    assert_ne!(a.current().id, first);
+    let _ = a.update(Act::Ready(way.clone()).into());
+    assert!(!a.extra.preview.shows(&way.url));
+    assert_eq!(a.leads.as_slice(), std::slice::from_ref(&way));
+    let texts = Window::new().texts(&a);
+    let told = "Sunucunun sayfası öteki sohbette hazır.";
+    assert!(texts.iter().any(|t| t == told), "{texts:?}");
+    // The button leads there, and the page is beside its own chat.
+    let _ = a.update(Act::Show(first, way.url.clone()).into());
+    assert_eq!(a.current().id, first);
+    assert!(a.extra.preview.shows(&way.url));
+}

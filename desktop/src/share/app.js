@@ -75,7 +75,7 @@ function expiry() {
   $("copyDrafts").hidden = $("saveDrafts").hidden = none
   const words = soon ? "Erişim iki dakikadan kısa süre içinde sona erecek." : "Erişim sona erecek."
   const line = none ? words : words + " Taslaklarını şimdi al."
-  if ($("expiryWords").textContent !== line) $("expiryWords").textContent = line
+  if ($("expiryWords").textContent !== say(line)) $("expiryWords").textContent = line
 }
 /** Requests that this device may answer itself. */
 const card = new PermitCard($("ask"), (id, answer) => {
@@ -548,7 +548,7 @@ function offline(yes) {
   const more = task && ((!task.wanted() && task.words.late) || task.words.lost)
   const words = [lostWords(), more].filter(Boolean).join(" ")
   // It is read out again whenever it is written.
-  if (yes && $("lostwords").textContent !== words) $("lostwords").textContent = words
+  if (yes && $("lostwords").textContent !== say(words)) $("lostwords").textContent = words
   if (away === yes) return
   away = yes
   $("lost").hidden = !yes
@@ -592,9 +592,12 @@ function controls() {
   if (!known()) return
   const stops = !!(room.busy && room.cancel)
   const active = document.activeElement
+  const opens = $("compose").hidden && room.write
   $("compose").hidden = $("create").hidden = !room.write
   $("attach").hidden = !room.write
   attachments.show(room.write ? room.id : null)
+  // The box may still have the height of another text. One that is hidden has none at all.
+  if (opens) fitDraft()
   // Without a box to write in, the way to stop stands beside what goes on.
   const home = room.write ? $("compose") : $("stage")
   if ($("cancel").parentElement !== home) home.append($("cancel"))
@@ -1003,4 +1006,5 @@ addEventListener("popstate", () => {
   if (next) enter(next)
   else if (room) list()
 })
+speak(speaksEnglish())
 start()

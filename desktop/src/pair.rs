@@ -275,11 +275,11 @@ impl App {
     }
     pub(crate) fn rival_title(&self) -> String {
         let to = self.rival();
-        let also = match to_name(to).ends_with('a') {
-            true => "da",
-            false => "de",
-        };
-        format!("Aynı soruyu {} {also} sor", to_name(to))
+        let to = to_name(to);
+        match to.ends_with('a') {
+            true => format!("Aynı soruyu {to} da sor"),
+            false => format!("Aynı soruyu {to} de sor"),
+        }
     }
     /// Why the question cannot go to another assistant.
     pub(crate) fn no_rival(&self) -> Option<&'static str> {

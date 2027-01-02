@@ -99,7 +99,7 @@ pub const TRAVELS: &[Part] = &[
     ),
     part(
         "auto-update",
-        "Açılışta güncellemeyi denetle",
+        "Güncellemeleri kendiliğinden denetle",
         &["auto_update"],
     ),
 ];

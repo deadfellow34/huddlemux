@@ -51,6 +51,19 @@ pub fn edit(
     }
     blocking(move || change_in(&system::own()?, name, change), done)
 }
+/// Takes the entry with this number out, and hands it on with its place for `put_back`.
+pub fn take_out(all: &mut Vec<Value>, id: u64) -> Vec<Value> {
+    let place = all.iter().position(|v| v["id"].as_u64() == Some(id));
+    let gone = place.map(|i| json!({"place":i,"entry":all.remove(i)}));
+    gone.into_iter().collect()
+}
+pub fn put_back(all: &mut Vec<Value>, gone: &Value) {
+    let entry = &gone["entry"];
+    if all.iter().all(|v| v["id"] != entry["id"]) {
+        let place = gone["place"].as_u64().unwrap_or(0) as usize;
+        all.insert(place.min(all.len()), entry.clone())
+    }
+}
 /// A new number for an entry. Two windows may add one at the same time.
 pub fn number(all: &[Value]) -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

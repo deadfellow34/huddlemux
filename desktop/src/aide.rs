@@ -448,7 +448,7 @@ impl Tab {
         let ours = ours && !self.shows_crew(turn);
         // One of a workflow ends with the whole of it.
         let alone = row.flow().is_empty();
-        ours && alone && self.chat.connection.subscription() && row.status.live()
+        ours && alone && self.chat.connection.subscription() && row.bound()
     }
     /// The other computer does not say what it calls its sub-agents.
     fn name_of(&self, row: &Agent) -> String {
@@ -688,7 +688,7 @@ impl App {
         let keeps = t.chat.connection.subscription()
             && !matches!(t.chat.connection.provider(), Provider::Acp(_));
         let source = match &t.ssh {
-            Some(_) if !t.tells_aides(turn) => Source::None(EARLIER),
+            Some(_) if !t.tells_aides(turn) && row.alias().is_none() => Source::None(EARLIER),
             _ if !keeps => Source::None(UNKEPT),
             None if row.id().is_empty() && !row.status.live() => Source::None(LOST),
             None if row.id().is_empty() => Source::Yet,

@@ -379,6 +379,8 @@ pub struct History {
     pub chat: Chat,
     pub docs: past::Page,
     pub end: Option<u64>,
+    /// The folder of the chat is gone, so it can only be read.
+    pub homeless: bool,
     /// What comes to the log after this page.
     pub log: Option<crate::elsewhere::Source>,
 }
@@ -691,6 +693,9 @@ pub struct Tab {
     pub(crate) patch: Vec<crate::diff::File>,
     /// The repository of a project on another computer.
     pub(crate) far: crate::git::Repo,
+    /// Those that were on the page before, by their path below the project: a message that is
+    /// not finished waits there, and so does what runs.
+    pub(crate) far_parked: std::collections::HashMap<String, crate::git::Repo>,
     /// The repositories in the folders below the project, when it is in none itself.
     pub(crate) below: crate::git::Below,
     /// The repository that the question in `approval` is about. For one on another computer
@@ -813,6 +818,7 @@ impl Tab {
             git: Git::default(),
             patch: Vec::new(),
             far: Default::default(),
+            far_parked: Default::default(),
             below: Default::default(),
             about: None,
             wrap: true,
@@ -918,6 +924,7 @@ impl Tab {
             && !self.loading
             && !self.makes()
             && !self.goes_on_after()
+            && !self.runs_apart()
             && self.transfer.is_none()
             && self.followups.direction.is_none()
             && self.followups.queue.rows().is_empty()
@@ -2060,13 +2067,14 @@ impl App {
         blocking(
             move || {
                 // An older page changes nothing that was picked since the first one.
-                let chat = if reset { chat.restore()? } else { chat };
+                let chat = if reset { chat.recall() } else { chat };
                 let path = chat.source.as_deref().ok_or("Geçmiş dosyası bulunamadı.")?;
                 let log = reset.then(|| crate::elsewhere::Source::open(path, &chat));
                 let log = log.flatten();
                 let end = log.as_ref().map(|log| log.at()).or(end);
                 let (docs, end) = past::read(path, &chat, end).map_err(|e| e.to_string())?;
                 Ok(Box::new(History {
+                    homeless: reset && !chat.cwd.is_dir(),
                     chat,
                     docs: past::Page::new(docs),
                     end,
@@ -2225,17 +2233,8 @@ impl App {
         }
         subs.extend(self.install_beat());
         if self.menu.is_some() && !self.settings_open() {
-            subs.push(iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: Key::Named(k @ (Named::ArrowDown | Named::ArrowUp)),
-                    ..
-                }) => Some(Msg::Navigate(k == Named::ArrowDown)),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Enter),
-                    repeat: false,
-                    ..
-                }) => Some(Msg::MenuEnter),
-                _ => None,
+            subs.push(iced::event::listen_with(|event, status, _| {
+                crate::composer::menu::key(&event, status)
             }));
         }
         subs.extend(self.ledger_pulse());
@@ -2912,6 +2911,7 @@ impl App {
                         for closed in handles {
                             let _ = closed.recv_timeout(left(deadline));
                         }
+                        huddlemux_core::subscription::quits();
                         // Git gets time to take its locks away.
                         let deadline = deadline + Duration::from_secs(2);
                         for over in runs {
@@ -3203,10 +3203,13 @@ impl App {
             Msg::Escape if self.sketches() => return self.sketch_leaves(),
             Msg::Escape if self.welcome_front() => return self.welcome_escape(self.mild),
             Msg::Escape => {
-                if self.labels.take().is_some()
-                    || self.rounds.take().is_some()
-                    || self.timed.open.take().is_some()
-                    || self.extra.card.take().is_some()
+                if self.labels.take().is_some() || self.rounds.take().is_some() {
+                    return focus();
+                }
+                if let Some(left) = self.timed_escape() {
+                    return left;
+                }
+                if self.extra.card.take().is_some()
                     || self.naming.take().is_some()
                     || self.picked.clear()
                 {
@@ -3451,6 +3454,7 @@ impl App {
                     self.storage_remind(),
                     self.eyes_open(),
                     self.alike_minute(),
+                    self.update_look(),
                 ]);
             }
             Msg::Act(act) => return self.act(act),
@@ -3899,11 +3903,17 @@ impl App {
                             let docs = page.docs.take();
                             let none = docs.is_empty();
                             t.put_before(docs);
+                            if page.homeless && t.error.is_empty() {
+                                t.notice = format!(
+                                    "Bu sohbetin klasörü artık yok: {}. Geçmişi okuyabilirsin. Devam etmek için klasörü geri koy.",
+                                    crate::platform::tilde(&t.chat.cwd)
+                                )
+                            }
                             // This part of the file held nothing to show.
                             if none && t.end.is_some() {
                                 return Self::load_history(t, false);
                             }
-                            if t.docs.is_empty() && !t.runs_there() {
+                            if t.docs.is_empty() && !t.runs_there() && !page.homeless {
                                 t.notice = "Bu bölümde mesaj yok.".into()
                             }
                             let looks = t.read_pictures();
@@ -4800,6 +4810,7 @@ mod tests {
         let t = a.tab();
         let (id, seq) = (t.id, t.history_gen);
         let page = History {
+            homeless: false,
             chat: t.chat.clone(),
             docs: Default::default(),
             end: Some(2048),
@@ -4810,6 +4821,7 @@ mod tests {
         assert_eq!(a.current().end, Some(2048));
         let seq = a.current().history_gen;
         let page = History {
+            homeless: false,
             chat: a.current().chat.clone(),
             docs: Default::default(),
             end: None,

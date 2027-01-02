@@ -19,7 +19,7 @@ pub mod history;
 mod hunt;
 pub mod keeper;
 pub mod ledger;
-mod line;
+pub(super) mod line;
 #[cfg(unix)]
 pub mod persistent;
 mod queue;
@@ -439,6 +439,25 @@ impl Project {
         self.slots.values().any(|s| s.active() || s.works())
             || delivery::busy(dir)
             || live::works_in(dir)
+            || self.apart_in(dir)
+    }
+    /// What a command of a chat has started works there, maybe long after the answer.
+    fn apart_in(&self, dir: &Path) -> bool {
+        let places = self.places_apart();
+        !places.is_empty() && {
+            let near = live::near(dir);
+            places.iter().any(|at| near(at))
+        }
+    }
+    /// The same in this folder or below it.
+    fn apart_below(&self, dir: &Path) -> bool {
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        self.places_apart().iter().any(|at| at.starts_with(&real))
+    }
+    fn places_apart(&self) -> Vec<PathBuf> {
+        let real = |at: PathBuf| at.canonicalize().unwrap_or(at);
+        let places = self.slots.values().flat_map(Slot::places_apart);
+        places.map(real).collect()
     }
     /// The repository that a request is about: that of the project, or one below it.
     fn repo(&self, v: &Value<'_>) -> Result<PathBuf, String> {
@@ -621,9 +640,9 @@ impl Project {
             copies::FEATURE => {
                 let chat = branch::source(self, v);
                 let at_work = |dir: &Path| {
-                    let here = dir.canonicalize();
-                    let here = here.is_ok_and(|dir| self.root.dir.starts_with(dir));
-                    here && self.at_work(dir) || copies::busy(dir)
+                    let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+                    let here = self.root.dir.starts_with(&real);
+                    here && self.at_work(dir) || copies::busy(dir) || self.apart_below(dir)
                 };
                 let (dir, write) = (&self.root.dir, self.write);
                 let work = self.copies.work(v, dir, write, chat, &at_work)?;
@@ -907,7 +926,7 @@ impl Project {
                     | CHORE_LOG
                     | MCP
                     | worker::MODES
-            ) || op == aide::FEATURE && !v["there"].yes())
+            ) || op == aide::FEATURE && aide::needs_owner(v))
         {
             return persistent::proxy(slot, v, self.write);
         }

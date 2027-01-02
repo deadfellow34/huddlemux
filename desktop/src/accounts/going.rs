@@ -159,9 +159,15 @@ impl App {
         let begun = last.is_some_and(|d| d.answered());
         let again = last.and_then(|d| d.attempt.as_ref()).map(|a| a.id);
         let again = again.filter(|_| !begun).and_then(|a| t.retry(a));
-        match again {
-            Some((input, message)) => self.dispatch(Command::Send(message), Some(input)),
-            None => self.dispatch(Command::Send(crate::lang::say(ON).as_ref().into()), None),
-        }
+        let (message, retry) = match again {
+            Some((input, message)) => (message, Some(input)),
+            None => (crate::lang::say(ON).as_ref().into(), None),
+        };
+        // A message that waits for a terminal is not the one that goes out here.
+        let held = self.tab().held.take();
+        let sent = self.keeping_box(|app| app.dispatch(Command::Send(message), retry));
+        let t = self.tab();
+        t.held = held.or(t.held.take());
+        sent
     }
 }

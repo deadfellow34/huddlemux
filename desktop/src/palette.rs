@@ -248,6 +248,9 @@ pub struct Palette {
     pub at: usize,
     /// How many more were found than are shown.
     pub rest: usize,
+    /// An answer has named a file, maybe at a line, and more than one has that name. The one
+    /// that is picked opens as if all of its path had stood there.
+    pub(crate) picks: Option<(String, Option<u32>)>,
     offset: f32,
     /// The words are looked for in messages too.
     hunt: Option<Hunt>,
@@ -377,6 +380,14 @@ impl App {
         }
         Task::none()
     }
+    /// Shows the files that a name can mean.
+    pub(crate) fn picks_file(&mut self, name: String, line: Option<u32>) -> Task<Msg> {
+        self.toast = None;
+        let shown = self.palette_event(Move::Open(Level::Files, name.clone()));
+        self.palette.picks = Some((name, line));
+        self.refill();
+        shown
+    }
     fn palette_top(&mut self) -> Task<Msg> {
         self.palette.offset = 0.;
         operation::scroll_to(LIST, scrollable::AbsoluteOffset { x: 0., y: 0. })
@@ -394,6 +405,7 @@ impl App {
         let (level, typed) = before.unwrap_or_default();
         let left = self.palette.level;
         self.palette.remote_hunt = None;
+        self.palette.picks = None;
         self.palette.level = level;
         self.palette.typed = typed;
         let hunt = self.hunt();

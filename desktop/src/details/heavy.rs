@@ -3,27 +3,50 @@ use super::{many, spent};
 use crate::{
     app::{App, Msg},
     fit,
-    kit::{Look, mark, press_small, tip},
+    kit::{Look, mark, press_small, scroll, tip},
     ledger::{self, past::Heavy},
     suite::{Act as Suite, DialogKind},
-    theme::{Ink, control},
-    view::{El, short_name, small},
+    theme::{Ink, control, surface},
+    view::{El, glyph, short_name, small},
 };
-use huddlemux_core::time;
+use huddlemux_core::{archive::ledger::asked_words, time};
 use iced::{
     Alignment::Center,
-    Length::Fill,
-    widget::{Column, button, column, row, space, tooltip},
+    Length::{Fill, Shrink},
+    Padding,
+    widget::{Column, button, column, container, row, space, text, tooltip},
 };
 
 const TITLE: &str = "En çok harcayan mesajlar";
 /// Letters of a message in the hint.
 const WORDS: usize = 72;
+/// The words of a long question scroll below this height.
+const TALL: f32 = 280.;
 
 /// The first line that says something.
 fn first(raw: &str) -> Option<&str> {
     let own = huddlemux_core::handoff::own(raw);
     own.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// All that was asked, and the ways to go on from there.
+fn question(whole: &str, jump: Option<Msg>, c: Ink) -> El<'static> {
+    let words = crate::lang::own(asked_words(whole))
+        .size(12.5)
+        .color(c.fg)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .width(Fill);
+    let words = container(words).padding(Padding::ZERO.right(10));
+    let words = container(scroll(words).height(Shrink)).max_height(TALL);
+    let copy = Msg::CopyText(whole.to_owned());
+    let copy = press_small("Kopyala", Look::Outline, Some(copy));
+    let jump = jump.map(|jump| press_small("Mesaja git", Look::Outline, Some(jump)));
+    let ways = row![jump, copy].spacing(6);
+    container(column![words, ways].spacing(8))
+        .padding(10)
+        .width(Fill)
+        .style(move |_| surface(c.active, c.edge, 8.))
+        .into()
 }
 
 impl App {
@@ -59,13 +82,17 @@ impl App {
         let when = time::told(turn.at, time::now());
         // A message that is not loaded is named by its log, and by its time when that does
         // not say either.
-        let said = doc.and_then(|doc| first(&doc.raw)).or(one.words);
+        let own = doc.map(|doc| huddlemux_core::handoff::own(&doc.raw).trim());
+        let whole = own.filter(|own| !own.is_empty()).or(one.words);
+        let said = whole.and_then(first);
         let name = said.map_or_else(|| when.clone(), str::to_owned);
         let share = used as f64 * 100. / all as f64;
         let meta = small(format!("{} · %{share:.0}", many(used)), c.muted);
         let sign = signs.then(|| mark(one.conn.provider(), 13., c));
         let name = fit::own(name).size(12.5).color(c.fg).width(Fill);
-        let head = row![sign, name, meta].spacing(7).align_y(Center);
+        let open = whole.is_some() && t.book.unfolded == Some(turn.at);
+        let arrow = whole.map(|_| glyph(if open { "down" } else { "next" }, c.muted, 11.));
+        let head = row![sign, name, meta, arrow].spacing(7).align_y(Center);
         let face = column![head, super::gauge(share, c.copper, c.edge)].spacing(4);
         let mut lines = vec![match signs {
             true => format!("{} · {when}", short_name(one.conn)),
@@ -78,10 +105,14 @@ impl App {
             None if t.has_older() && !t.busy => Some(ledger::Act::Seek(t.id, turn.at).into()),
             None => None,
         };
-        let row = match jump {
+        let press = match whole {
+            Some(_) => Some((ledger::Act::Words(turn.at).into(), "Tıkla, tamamını gör")),
+            None => jump.clone().map(|jump| (jump, "Tıkla, mesaja git")),
+        };
+        let row = match press {
             None => face.into(),
-            Some(jump) => {
-                lines.push("Tıkla, mesaja git".into());
+            Some((jump, hint)) => {
+                lines.push(hint.into());
                 let face = button(face)
                     .width(Fill)
                     .padding([4, 6])
@@ -90,6 +121,10 @@ impl App {
                 crate::bleed::bleed(crate::layer::focusable(face.into(), jump), 6.)
             }
         };
-        tip(row, lines.join("\n"), tooltip::Position::Left)
+        let row = tip(row, lines.join("\n"), tooltip::Position::Left);
+        match whole.filter(|_| open) {
+            Some(whole) => column![row, question(whole, jump, c)].spacing(6).into(),
+            None => row,
+        }
     }
 }

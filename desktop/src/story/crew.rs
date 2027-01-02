@@ -12,6 +12,7 @@ use crate::{
 };
 use huddlemux_core::{
     agents::{Agent, Status},
+    model::Tokens,
     time,
 };
 use iced::{
@@ -121,10 +122,27 @@ fn exact(n: u64) -> String {
     }
 }
 
-/// Three disjoint counts, in the same order as the chat's usage card.
-pub(super) fn token_parts(agent: &Agent) -> Option<[String; 3]> {
-    let usage = agent.breakdown.filter(|t| Some(t.total) == agent.tokens)?;
-    Some([
+/// The parts of the reported number, or else of all steps that the log of the agent names.
+fn processed(agent: &Agent) -> Option<Tokens> {
+    let reported = agent.breakdown.filter(|t| Some(t.total) == agent.tokens);
+    reported.or(agent.steps)
+}
+
+/// Three disjoint counts, in the same order as the chat's usage card. Their sum stands before
+/// them when it is not the number in the row.
+pub(super) fn token_parts(agent: &Agent) -> Option<Vec<String>> {
+    let usage = processed(agent)?;
+    let sum = match agent.tokens {
+        Some(n) if n == usage.total => None,
+        // The log can be behind, or hold less than the assistant has counted.
+        Some(n) if n > usage.total => Some("Günlüğüne yazılan adımlarda işlenen"),
+        _ => Some("Bütün adımlarda işlenen"),
+    };
+    let mut parts = Vec::new();
+    if let Some(name) = sum {
+        parts.push(format!("{}: {}", say(name), exact(usage.total)))
+    }
+    parts.extend([
         format!(
             "{} {}",
             say("Önbellek dışı girdi"),
@@ -132,18 +150,24 @@ pub(super) fn token_parts(agent: &Agent) -> Option<[String; 3]> {
         ),
         format!("{} {}", say("Önbellekten okunan"), exact(usage.read)),
         format!("{} {}", say("Çıktı"), exact(usage.output)),
-    ])
+    ]);
+    Some(parts)
 }
 
 fn usage_hint(agent: &Agent, total: u64) -> String {
-    let mut lines = vec![format!("{} {}", say("Toplam işlenen token"), exact(total))];
-    if let Some(parts) = token_parts(agent) {
-        lines.extend(parts);
-        lines.push(say("Önbellek toplamın içindedir.").into_owned());
-    } else {
-        lines.push(say("Girdi ve çıktı dağılımı bildirilmedi.").into_owned());
+    let parts = token_parts(agent).unwrap_or_default();
+    if processed(agent).is_some_and(|t| t.total != total) {
+        // Claude Code names one number, which is not the sum of its calls.
+        let reported = format!("{}: {}", say("Claude Code’un bildirdiği"), exact(total));
+        return [vec![reported], parts].concat().join("\n");
     }
-    lines.join("\n")
+    let last = match parts.is_empty() {
+        true => "Girdi ve çıktı dağılımı bildirilmedi.",
+        false => "Önbellek toplamın içindedir.",
+    };
+    let first = format!("{} {}", say("Toplam işlenen token"), exact(total));
+    let lines = [vec![first], parts, vec![say(last).into_owned()]];
+    lines.concat().join("\n")
 }
 
 impl App {
@@ -300,4 +324,59 @@ fn about(agent: &Agent, c: Ink) -> El<'_> {
     container(column![facts, history(agent, c)].spacing(6))
         .padding(Padding::ZERO.top(1).bottom(8).right(SIDE))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::{Language, choose};
+    use huddlemux_core::json;
+
+    fn agent(tokens: u64, more: &str) -> Agent {
+        let row = format!(
+            r#"{{"number":1,"title":"Denetle","status":"Çalışıyor","ms":5000,"tokens":{tokens}{more}}}"#
+        );
+        Agent::decode(&json::parse(row.as_bytes()).unwrap()).unwrap()
+    }
+    const STEPS: &str =
+        r#","steps":{"inputTokens":4763322,"cachedInputTokens":4702118,"outputTokens":49008}"#;
+
+    #[test]
+    fn the_hint_tells_the_reported_number_and_the_sum_of_all_steps() {
+        let a = agent(286_797, STEPS);
+        let words = [
+            "Claude Code’un bildirdiği: 286.797",
+            "Bütün adımlarda işlenen: 4.812.330",
+            "Önbellek dışı girdi 61.204",
+            "Önbellekten okunan 4.702.118",
+            "Çıktı 49.008",
+        ];
+        assert_eq!(usage_hint(&a, 286_797), words.join("\n"));
+        assert_eq!(token_parts(&a).unwrap(), words[1..]);
+        choose(Language::English);
+        let words = usage_hint(&a, 286_797);
+        choose(Language::Turkish);
+        let first = "Reported by Claude Code: 286,797\nProcessed in all steps: 4,812,330\n";
+        assert!(words.starts_with(first), "{words}");
+        let behind = usage_hint(&agent(5_000_000, STEPS), 5_000_000);
+        let line = "\nGünlüğüne yazılan adımlarda işlenen: 4.812.330\n";
+        assert!(behind.contains(line), "{behind}");
+    }
+    #[test]
+    fn the_hint_stays_when_the_numbers_are_the_same_or_nothing_is_known() {
+        let words = [
+            "Toplam işlenen token 120",
+            "Önbellek dışı girdi 30",
+            "Önbellekten okunan 70",
+            "Çıktı 20",
+            "Önbellek toplamın içindedir.",
+        ];
+        let parts = r#""inputTokens":100,"cachedInputTokens":70,"outputTokens":20"#;
+        let steps = format!(r#","steps":{{{parts}}}"#);
+        for more in [&format!(",{parts}"), &steps] {
+            assert_eq!(usage_hint(&agent(120, more), 120), words.join("\n"));
+        }
+        let none = "Toplam işlenen token 120\nGirdi ve çıktı dağılımı bildirilmedi.";
+        assert_eq!(usage_hint(&agent(120, ""), 120), none);
+    }
 }

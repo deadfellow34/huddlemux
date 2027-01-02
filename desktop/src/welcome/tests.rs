@@ -147,6 +147,18 @@ fn leaving_everything_as_it_comes_changes_nothing() {
     assert_eq!(changed(&before, &a), [""; 0]);
 }
 #[test]
+fn after_a_change_nobody_is_told_that_everything_stays_as_it_comes() {
+    let mut a = first();
+    act(&mut a, Act::Next);
+    act(&mut a, Act::Back);
+    assert!(has(&texts(&a), "Hepsini varsayılan bırak"));
+    let _ = a.update(Set::Zoom(125).into());
+    let seen = texts(&a);
+    assert!(has(&seen, "Kapat") && !has(&seen, "Hepsini varsayılan bırak"));
+    act(&mut a, Act::Close);
+    assert_eq!((step(&a), &a.prefs.welcome), (None, &Mark::Done));
+}
+#[test]
 fn each_step_changes_only_the_settings_it_shows() {
     let own: [(&str, &[&str]); 8] = [
         ("look", &["language", "theme", "zoom"]),

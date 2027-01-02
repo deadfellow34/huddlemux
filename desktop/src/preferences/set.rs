@@ -332,6 +332,7 @@ impl App {
             self.extra.typed = None;
         }
         let before = self.prefs.clone();
+        self.extra.welcome.touched |= self.welcome_open();
         self.prefs.put(what);
         let kept = match before.bypass_policy == 2 && self.prefs.bypass_policy != 2 {
             true => self.forget_full(),

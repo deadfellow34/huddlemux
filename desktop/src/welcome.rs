@@ -45,6 +45,8 @@ pub struct Own {
     step: Option<usize>,
     /// It was opened from the settings, so it leads nowhere and can be closed.
     again: bool,
+    /// Something was picked since it opened, here or before the last start.
+    pub touched: bool,
     /// The computer whose old chats are shown, when more than one is connected.
     place: Option<String>,
 }
@@ -93,7 +95,10 @@ impl App {
         match std::mem::take(&mut self.extra.welcome.start) {
             Start::Quiet => Task::none(),
             Start::First => self.welcome_go(0),
-            Start::On(key) => self.welcome_go(steps::at(&key)),
+            Start::On(key) => {
+                self.extra.welcome.touched = true;
+                self.welcome_go(steps::at(&key))
+            }
             waits @ (Start::Updated | Start::Rests) => {
                 self.extra.welcome.start = waits;
                 self.welcome_note()
@@ -144,6 +149,7 @@ impl App {
         self.extra.welcome.step = None;
         // Whoever opened it again has seen it, however far it got the first time.
         let again = std::mem::take(&mut self.extra.welcome.again);
+        self.extra.welcome.touched = false;
         self.prefs.welcome = if again { Mark::Done } else { mark };
         Task::batch([self.save(), crate::app::focus()])
     }
@@ -157,6 +163,7 @@ impl App {
                 self.welcome_go(0)
             }
             (Act::Resume, _) => {
+                self.extra.welcome.touched = true;
                 let step = steps::at(self.prefs.welcome.key());
                 self.welcome_go(step)
             }

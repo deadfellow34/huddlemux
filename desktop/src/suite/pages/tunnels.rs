@@ -107,7 +107,7 @@ impl App {
                 .sign("globe", c.success)
                 .own_note(one.host_label.clone(), c);
             let stop = press_small("Kapat", Look::Remove, Some(Act::TunnelClose(i).into()));
-            let open = Some(Msg::OpenLink(preview::url(one.local_port)));
+            let open = Some(Msg::OpenLink(one.url()));
             item.act(press_small("Aç", Look::Outline, open))
                 .act(stop)
                 .view(c)

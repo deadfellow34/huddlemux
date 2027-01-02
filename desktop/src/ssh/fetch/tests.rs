@@ -198,6 +198,15 @@ fn what_does_not_come_is_told_and_what_runs_can_be_stopped() {
         Err("a.md projede yok.".into()),
     )));
     assert!(sees(&a, "a.md projede yok.") && sees(&a, "Yolu kopyala"));
+    // Of several files with this name the user picks one. An older host says the same words.
+    let _ = a.update(click("handoff.rs:12"));
+    let number = a.ssh.fetching.as_ref().unwrap().number;
+    let many = "handoff.rs adında birden çok dosya var: src/handoff.rs, src/alt/handoff.rs.";
+    let _ = a.update(message(Ui::Fetched(number, Err(many.into()))));
+    assert!(a.palette_open() && !sees(&a, "birden çok dosya"));
+    assert_eq!(a.palette.typed, "handoff.rs");
+    assert_eq!(a.palette.picks, Some(("handoff.rs".into(), Some(12))));
+    let _ = a.update(Msg::Escape);
     let _ = a.update(click("b.md"));
     let way = a.ssh.fetching.as_ref().unwrap().way.clone();
     let _ = a.update(message(Ui::FetchStop));
@@ -207,6 +216,33 @@ fn what_does_not_come_is_told_and_what_runs_can_be_stopped() {
     let way = a.ssh.fetching.as_ref().unwrap().way.clone();
     let _ = a.update(click("/baska/yer/d.md"));
     assert!(way.stop.load(Ordering::Acquire) && sees(&a, "d.md getiriliyor…"));
+}
+
+#[test]
+fn the_choice_is_not_offered_where_nothing_could_be_picked() {
+    let f = Folder::new("choice");
+    let many = "handoff.rs adında birden çok dosya var: src/handoff.rs, src/alt/handoff.rs.";
+    let answer = |a: &mut App| {
+        let number = a.ssh.fetching.as_ref().unwrap().number;
+        let _ = a.update(message(Ui::Fetched(number, Err(many.into()))));
+        assert!(!a.palette_open());
+        assert!(sees(a, "birden çok dosya") && sees(a, "Yolu kopyala"));
+    };
+    // Another chat has been opened meanwhile. Its project has other files.
+    let mut a = f.far();
+    let _ = a.update(click("handoff.rs:12"));
+    let (first, chat) = (a.current().id, a.current().chat.clone());
+    a.tabs
+        .push(crate::app::Tab::new(first + 9, chat, "Öbürü".into()));
+    a.active = a.tabs.len() - 1;
+    answer(&mut a);
+    // An older host cannot list its files.
+    let mut a = f.far();
+    let space = a.current().ssh.as_ref().unwrap().space.clone();
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.features.retain(|f| f != "project-files-v1");
+    let _ = a.update(click("handoff.rs:12"));
+    answer(&mut a);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! A key press as the browser wants to hear it.
+use crate::shortcuts::waited;
 use iced::keyboard::{
     Key as Pressed, Modifiers,
-    key::{Code, Named, Physical},
+    key::{Code, Named, NativeCode, Physical},
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -79,6 +80,27 @@ fn code(key: Physical) -> String {
         _ => String::new(),
     }
 }
+/// What a press says to the page. A sign that a dead key has kept back until Enter comes
+/// before it, as a press of its own.
+pub fn pressed(
+    typed: &Pressed,
+    physical: Physical,
+    text: Option<&str>,
+    m: Modifiers,
+    repeat: bool,
+) -> Vec<Key> {
+    let Some(sign) = waited(typed, text, m) else {
+        return vec![key(true, typed, physical, text, m, repeat)];
+    };
+    let m = m & Modifiers::SHIFT;
+    let own = key(true, typed, physical, text, m, repeat);
+    if *typed == Pressed::Named(Named::Space) {
+        return vec![own];
+    }
+    let letter = Pressed::Character(sign.into());
+    let nowhere = Physical::Unidentified(NativeCode::Unidentified);
+    vec![key(true, &letter, nowhere, Some(sign), m, false), own]
+}
 /// `typed`: the key with Shift and AltGr. `text`: what it writes.
 pub fn key(
     down: bool,
@@ -90,7 +112,7 @@ pub fn key(
 ) -> Key {
     let written = match typed {
         Pressed::Named(Named::Enter) => Some("\r"),
-        Pressed::Named(Named::Space) => Some(" "),
+        Pressed::Named(Named::Space) => waited(typed, text, m).or(Some(" ")),
         Pressed::Named(_) => None,
         _ => text,
     };
@@ -153,6 +175,35 @@ mod tests {
             Modifiers::SHIFT,
         );
         assert_eq!((own.held, own.text.as_deref()), (SHIFT, Some("A")));
+    }
+
+    #[test]
+    fn a_sign_that_waited_for_the_next_key_is_written() {
+        let altgr = Modifiers::CTRL | Modifiers::ALT;
+        let told = |named, code, text, m| {
+            let all = pressed(
+                &Pressed::Named(named),
+                Physical::Code(code),
+                Some(text),
+                m,
+                false,
+            );
+            let each = all.into_iter().map(|k| (k.key, k.held, k.text.unwrap()));
+            each.collect::<Vec<_>>()
+        };
+        let one = |key: &str, text: &str| (key.to_owned(), 0, text.to_owned());
+        for m in [Modifiers::empty(), altgr] {
+            for sign in ["~", "^", "`"] {
+                let space = told(Named::Space, Code::Space, sign, m);
+                assert_eq!(space, [one(" ", sign)]);
+            }
+            let enter = told(Named::Enter, Code::Enter, "^\r", m);
+            assert_eq!(enter, [one("^", "^"), one("Enter", "\r")]);
+        }
+        let none = Modifiers::empty();
+        assert_eq!(told(Named::Space, Code::Space, " ", none), [one(" ", " ")]);
+        let enter = told(Named::Enter, Code::Enter, "\r", none);
+        assert_eq!(enter, [one("Enter", "\r")]);
     }
 
     #[test]

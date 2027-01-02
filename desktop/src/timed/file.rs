@@ -164,11 +164,14 @@ pub enum Edit {
     Add(Timed),
     Put(Box<Timed>, Timed),
     On(u64, bool, i64),
+    /// Takes one out and gives it back.
     Drop(u64),
+    /// Puts one back at its place.
+    Bring(usize, Timed),
     /// Takes what is due at this time, so that no other window sends it.
     Take(i64, Reach),
 }
-/// Changes the orders and gives back those that were taken.
+/// Changes the orders and gives back those that were taken, or the one that was deleted.
 pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
     match edit {
         Edit::Look => {}
@@ -191,7 +194,15 @@ pub(super) fn change(all: &mut Vec<Timed>, edit: &Edit) -> Vec<Timed> {
                 order.begin(*now);
             }
         }
-        Edit::Drop(id) => all.retain(|t| t.id != *id),
+        Edit::Drop(id) => {
+            let place = all.iter().position(|t| t.id == *id);
+            return place.map(|i| all.remove(i)).into_iter().collect();
+        }
+        Edit::Bring(place, order) => {
+            if all.iter().all(|t| t.id != order.id) {
+                all.insert((*place).min(all.len()), order.clone())
+            }
+        }
         Edit::Take(now, reach) => {
             let due = all.iter_mut().filter(|t| reach.has(t));
             let taken = due.filter_map(|t| {
@@ -234,7 +245,7 @@ pub(super) fn store_in(home: &Path, edit: &Edit) -> Result<(Vec<Timed>, Vec<Time
     let _lock = shared::hold(home, "desktop-timed")?;
     let file = home.join(FILE);
     let (old, mut issued) = read_book(&file)?;
-    if matches!(edit, Edit::Add(_)) && old.len() >= KEPT {
+    if matches!(edit, Edit::Add(_) | Edit::Bring(..)) && old.len() >= KEPT {
         return Err(format!("En çok {KEPT} iş tutulur."));
     }
     if let Edit::Put(before, _) = edit
@@ -262,8 +273,8 @@ pub(super) fn store_in(home: &Path, edit: &Edit) -> Result<(Vec<Timed>, Vec<Time
     }
     Ok((all, taken))
 }
-/// All of them, and those whose time has come.
-type Kept = (Vec<Timed>, Vec<Timed>);
+/// All of them, and those whose time has come. After `Edit::Drop` the one that is gone.
+pub(super) type Kept = (Vec<Timed>, Vec<Timed>);
 /// None in a run that must not write into the home folder of Ortak.
 pub(super) fn store(edit: &Edit) -> Result<Option<Kept>, String> {
     if !keeps() {
@@ -393,6 +404,22 @@ mod tests {
         let _ = store_in(&home.0, &Edit::Drop(old.id));
         assert_eq!(store_in(&home.0, &Edit::Look).unwrap().0, added);
         assert_ne!(added[0].id, old.id);
+    }
+
+    #[test]
+    fn a_deleted_order_goes_back_to_its_place_with_its_number() {
+        let home = crate::shared::tests::Home::new("timed-back");
+        for at in ["10:40", "11:40", "12:40"] {
+            store_in(&home.0, &Edit::Add(order(at))).unwrap();
+        }
+        let all = store_in(&home.0, &Edit::Look).unwrap().0;
+        let (_, mut gone) = store_in(&home.0, &Edit::Drop(all[1].id)).unwrap();
+        assert_eq!(gone, all[1..2]);
+        let bring = Edit::Bring(1, gone.remove(0));
+        // A second press changes nothing.
+        for _ in 0..2 {
+            assert_eq!(store_in(&home.0, &bring).unwrap().0, all);
+        }
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Toast {
     kind: Kind,
     action: Option<(&'static str, Box<Msg>)>,
     until: Option<Instant>,
+    /// Waits for the user to press or close it.
+    standing: bool,
     hovered: bool,
     focused: bool,
 }
@@ -53,6 +55,7 @@ impl Toast {
             kind: Kind::Done,
             action: None,
             until: None,
+            standing: false,
             hovered: false,
             focused: false,
         }
@@ -99,7 +102,16 @@ impl Toast {
         self.action = Some((name, Box::new(msg)));
         self
     }
-    /// What its button does, for pictures.
+    /// It does not leave by itself: whoever was away still finds it.
+    pub fn stays(mut self) -> Self {
+        self.standing = true;
+        self
+    }
+    /// What its button does.
+    pub(crate) fn does(&self) -> Option<&Msg> {
+        self.action.as_ref().map(|(_, msg)| &**msg)
+    }
+    /// The same, for pictures.
     #[cfg(feature = "visual-test")]
     pub fn pressed(self) -> Option<Msg> {
         self.action.map(|(_, msg)| *msg)
@@ -110,7 +122,8 @@ impl Toast {
             Kind::Done => SHOWN,
             Kind::Error | Kind::Waiting | Kind::Low | Kind::Note | Kind::Working => SHOWN_LONG,
         };
-        self.until = (!held && self.kind != Kind::Working).then(|| Instant::now() + shown)
+        let goes = !held && !self.standing && self.kind != Kind::Working;
+        self.until = goes.then(|| Instant::now() + shown)
     }
     fn over(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now >= until)
@@ -157,6 +170,13 @@ impl App {
             self.toast = Some(toast);
         }
         Task::none()
+    }
+    /// Takes back a standing message that is no longer true.
+    pub(crate) fn withdraw_standing(&mut self) {
+        self.waiting_toasts.retain(|t| !t.standing);
+        if self.toast.as_ref().is_some_and(|t| t.standing) {
+            self.dismiss_toast();
+        }
     }
     pub(crate) fn hold_toast(&mut self, held: bool) {
         if let Some(t) = &mut self.toast {

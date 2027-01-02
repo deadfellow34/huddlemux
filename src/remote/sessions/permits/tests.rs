@@ -286,7 +286,7 @@ fn stood(name: &str, helper: bool, script: &[&str]) -> Vec<(String, Duration)> {
     let start = Instant::now();
     let script = crate::subscription::scripted(crate::model::Provider::Claude, &script.join("; "));
     let mut engine = Engine::with(script);
-    let (_next, rx) = mpsc::sync_channel(1);
+    let (_next, rx) = crate::remote::bridge::line::line();
     thread::scope(|scope| {
         let looks = scope.spawn(|| {
             // The answer ends with the first look, as `worker` tells it.
@@ -334,4 +334,44 @@ fn a_command_that_was_left_running_does_not_hold_the_answer_back() {
     let last = seen.last().map(|(kind, _)| kind.as_str());
     assert!(last == Some("ready") && seen.len() <= 2, "{seen:?}");
     assert!(seen.last().unwrap().1 < Duration::from_secs(1), "{seen:?}");
+}
+
+/// A phone chat rests and its assistant ends, which takes half a second. A message that comes
+/// in that moment was taken, so it has to be answered.
+#[cfg(unix)]
+#[test]
+fn a_message_that_comes_while_the_assistant_ends_is_not_lost() {
+    let desk = Desk::new("permits-late", true, true);
+    let marker = desk.dir.join("ends");
+    let script = format!("cat > /dev/null; : > '{}'; exec sleep 60", marker.display());
+    let create = move || {
+        let claude = crate::model::Provider::Claude;
+        Engine::with(crate::subscription::scripted(claude, &script))
+    };
+    let job = |turn: &Arc<Turn>| Job {
+        turn: turn.clone(),
+        task: Task::Send("Devam et".into(), None),
+        picked: None,
+        capacity: None,
+        window: None,
+    };
+    let late = Desk::new("permits-late-next", true, true);
+    let (first, second) = (desk.turn.clone(), late.turn.clone());
+    // Every answer and every rest is over at once.
+    let stop = Arc::new(AtomicBool::new(true));
+    let chat = Chat::at(Connection::Claude, desk.dir.clone(), None).unwrap();
+    let (tx, rx) = crate::remote::bridge::line::line();
+    let (begun, base) = (job(&first), desk.dir.clone());
+    let handle = thread::spawn(move || worker(chat, base, begun, rx, stop, create));
+    let since = Instant::now();
+    while !marker.exists() && since.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(5))
+    }
+    assert!(!first.running() && !handle.is_finished());
+    assert!(tx.hand(job(&second)).is_ok());
+    handle.join().unwrap();
+    // A job that nobody takes says "Yanıt yarıda kaldı".
+    let notice = second.output.lock().unwrap().notice.clone();
+    assert!(notice.starts_with("Durduruldu"), "never begun: {notice}");
+    assert!(tx.hand(job(&second)).is_err(), "nobody reads any more");
 }

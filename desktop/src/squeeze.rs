@@ -1,4 +1,4 @@
-//! A column in which one part takes only the room that the others leave.
+//! Parts that give way when there is not enough room for all of them.
 use crate::{app::Msg, view::El};
 use iced::{
     Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
@@ -10,17 +10,119 @@ use iced::{
 
 struct Squeeze<'a> {
     parts: Vec<El<'a>>,
-    soft: usize,
+    way: Way,
     gap: f32,
+}
+enum Way {
+    /// Below each other. The part with this number takes only what the others leave.
+    Below(usize),
+    /// Two parts at the ends of a line, or the second one below the first.
+    Ends,
+    /// One line in which the first part keeps this width, as far as it needs it.
+    Line(f32),
 }
 /// Puts the parts below each other. The one with the number `soft` gives way when
 /// there is not enough room for all of them, so it should scroll.
 pub fn squeeze<'a, const N: usize>(parts: [El<'a>; N], soft: usize, gap: f32) -> El<'a> {
     El::new(Squeeze {
         parts: parts.into(),
-        soft,
+        way: Way::Below(soft),
         gap,
     })
+}
+/// Puts two groups of buttons at the ends of a line. Where both do not fit, the second one
+/// takes a line of its own, so no button loses its words.
+pub fn ends<'a>(left: El<'a>, right: El<'a>, gap: f32) -> El<'a> {
+    El::new(Squeeze {
+        parts: vec![left, right],
+        way: Way::Ends,
+        gap,
+    })
+}
+/// Puts the others behind `first` in one line. `first` takes what is left and keeps at least
+/// `least`: from the first one that would take more, the others are left out.
+pub fn line<'a>(first: El<'a>, others: Vec<El<'a>>, least: f32, gap: f32) -> El<'a> {
+    El::new(Squeeze {
+        parts: std::iter::once(first).chain(others).collect(),
+        way: Way::Line(least),
+        gap,
+    })
+}
+impl Squeeze<'_> {
+    fn below(
+        &mut self,
+        soft: usize,
+        tree: &mut Tree,
+        r: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let Size { width, height } = limits.max();
+        let count = self.parts.len();
+        let mut left = height - self.gap * count.saturating_sub(1) as f32;
+        let mut nodes = vec![layout::Node::default(); count];
+        let firm = (0..count).filter(|i| *i != soft);
+        for i in firm.chain([soft]) {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(width, left.max(0.)));
+            let part = self.parts[i].as_widget_mut();
+            nodes[i] = part.layout(&mut tree.children[i], r, &limits);
+            left -= nodes[i].size().height
+        }
+        let mut y = 0.;
+        for node in &mut nodes {
+            node.move_to_mut(Point::new(0., y));
+            y += node.size().height + self.gap
+        }
+        layout::Node::with_children(Size::new(width, (y - self.gap).max(0.)), nodes)
+    }
+    /// Each part as large as it wants to be in this room.
+    fn free(&mut self, tree: &mut Tree, r: &Renderer, room: Size) -> Vec<layout::Node> {
+        let limits = layout::Limits::new(Size::ZERO, room);
+        let parts = self.parts.iter_mut().zip(&mut tree.children);
+        parts
+            .map(|(part, tree)| part.as_widget_mut().layout(tree, r, &limits))
+            .collect()
+    }
+    fn ends(&mut self, tree: &mut Tree, r: &Renderer, room: Size) -> layout::Node {
+        let mut nodes = self.free(tree, r, room);
+        let [left, right] = [nodes[0].size(), nodes[1].size()];
+        let beside = left.width + self.gap + right.width <= room.width;
+        let (top, low, height) = if beside {
+            let height = left.height.max(right.height);
+            let middle = |part: Size| (height - part.height) / 2.;
+            (middle(left), middle(right), height)
+        } else {
+            let low = left.height + self.gap;
+            (0., low, low + right.height)
+        };
+        nodes[0].move_to_mut(Point::new(0., top));
+        nodes[1].move_to_mut(Point::new((room.width - right.width).max(0.), low));
+        layout::Node::with_children(Size::new(room.width, height), nodes)
+    }
+    fn line(&mut self, least: f32, tree: &mut Tree, r: &Renderer, room: Size) -> layout::Node {
+        let mut nodes = self.free(tree, r, room);
+        let least = nodes[0].size().width.min(least);
+        let mut left = room.width;
+        let fits = |node: &&layout::Node| {
+            left -= node.size().width + self.gap;
+            left >= least
+        };
+        // What is left out has no place, and so nobody draws or asks it.
+        let shown = 1 + nodes[1..].iter().take_while(fits).count();
+        nodes.truncate(shown);
+        let others = nodes[1..].iter().map(|n| n.size().width + self.gap);
+        let first = room.width - others.sum::<f32>();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(first.max(0.), room.height));
+        let part = self.parts[0].as_widget_mut();
+        nodes[0] = part.layout(&mut tree.children[0], r, &limits);
+        let height = nodes.iter().map(|n| n.size().height).fold(0., f32::max);
+        let mut x = 0.;
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let size = node.size();
+            node.move_to_mut(Point::new(x, (height - size.height) / 2.));
+            x += self.gap + if i == 0 { first } else { size.width }
+        }
+        layout::Node::with_children(Size::new(room.width, height), nodes)
+    }
 }
 impl Widget<Msg, Theme, Renderer> for Squeeze<'_> {
     fn children(&self) -> Vec<Tree> {
@@ -33,23 +135,11 @@ impl Widget<Msg, Theme, Renderer> for Squeeze<'_> {
         Size::new(Length::Fill, Length::Shrink)
     }
     fn layout(&mut self, tree: &mut Tree, r: &Renderer, limits: &layout::Limits) -> layout::Node {
-        let Size { width, height } = limits.max();
-        let count = self.parts.len();
-        let mut left = height - self.gap * count.saturating_sub(1) as f32;
-        let mut nodes = vec![layout::Node::default(); count];
-        let firm = (0..count).filter(|i| *i != self.soft);
-        for i in firm.chain([self.soft]) {
-            let limits = layout::Limits::new(Size::ZERO, Size::new(width, left.max(0.)));
-            let part = self.parts[i].as_widget_mut();
-            nodes[i] = part.layout(&mut tree.children[i], r, &limits);
-            left -= nodes[i].size().height
+        match self.way {
+            Way::Below(soft) => self.below(soft, tree, r, limits),
+            Way::Ends => self.ends(tree, r, limits.max()),
+            Way::Line(least) => self.line(least, tree, r, limits.max()),
         }
-        let mut y = 0.;
-        for node in &mut nodes {
-            node.move_to_mut(Point::new(0., y));
-            y += node.size().height + self.gap
-        }
-        layout::Node::with_children(Size::new(width, (y - self.gap).max(0.)), nodes)
     }
     fn draw(
         &self,

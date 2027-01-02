@@ -194,7 +194,7 @@ fn lost(t: &mut Tab) {
     }
 }
 fn fail(t: &mut Tab, reason: &str, uncertain: bool) {
-    let following = t.crew_goes_on();
+    let following = t.crew_bound();
     // What the assistant said by itself stands in the log, and no message is in doubt.
     let sent = t.busy && !t.open_attempt().is_some_and(|a| a.own);
     let queue_goes = uncertain && t.queue_goes();

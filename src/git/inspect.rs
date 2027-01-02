@@ -2,6 +2,7 @@
 //! and nothing leaves this computer.
 use super::tear;
 use crate::model::clean;
+use std::collections::HashMap;
 
 /// The number of the first new line of a block.
 pub(super) fn header(line: &str) -> Option<usize> {
@@ -105,6 +106,11 @@ pub fn review(patch: &str) -> String {
     inspect_patch(patch).0
 }
 pub fn inspect_patch(patch: &str) -> (String, Vec<Finding>) {
+    inspect_marked(patch, &HashMap::new())
+}
+/// `rows` has the files whose marks of a conflict have another length than usual.
+pub(super) fn inspect_marked(patch: &str, rows: &HashMap<String, usize>) -> (String, Vec<Finding>) {
+    let size = |file: &str| rows.get(file).copied().unwrap_or(tear::ROW);
     let mut targets = Vec::new();
     let mut hunk = 0;
     if patch.is_empty() {
@@ -139,7 +145,7 @@ pub fn inspect_patch(patch: &str) -> (String, Vec<Finding>) {
             };
             added += 1;
             let value = text.trim();
-            let mark = tear::mark(text.as_bytes());
+            let mark = tear::mark_of(text.as_bytes(), size(file));
             let known = torn && mark.is_some_and(|sign| sign != b'<');
             torn = mark.map_or(torn, |sign| sign == b'<' || torn && sign != b'>');
             let reason = if known {

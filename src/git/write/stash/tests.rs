@@ -112,3 +112,125 @@ fn without_a_branch_the_changes_go_aside_as_well() {
     assert_eq!(PutAside::for_branch(&r.dir, "iş").unwrap(), None);
     assert!(PutAside::prepare(&Repo::empty().dir).is_err());
 }
+
+#[test]
+fn what_comes_back_never_writes_over_an_ignored_file() {
+    // Tracked on one branch, and ignored on the other.
+    let r = Repo::new();
+    r.write("ayar.env", "ANAHTAR=ortak\n");
+    r.commit("ayar");
+    r.git(&["switch", "-q", "-c", "iş"]);
+    r.git(&["rm", "-q", "--cached", "ayar.env"]);
+    r.write(".gitignore", "ayar.env\n*.gizli\n");
+    r.git(&["add", ".gitignore"]);
+    r.git(&["commit", "-q", "-m", "ayar yok sayılıyor"]);
+    r.remove("ayar.env");
+    r.git(&["switch", "-q", "main"]);
+    let keeps = |name: &str| {
+        r.git(&["switch", "-q", "iş"]);
+        r.write(name, "tek kopya\n");
+        let why = back(&r).unwrap_err().message;
+        assert!(why.contains(name), "{why}");
+        assert_eq!(r.read(name), "tek kopya\n");
+        assert_eq!(porcelain(&r), "");
+        assert!(Aside::find(&r.dir).unwrap().is_some());
+        // Without it everything comes.
+        r.remove(name);
+        r.git(&["switch", "-q", "main"]);
+        back(&r).unwrap();
+        assert_eq!(Aside::find(&r.dir).unwrap(), None);
+    };
+    r.write("ayar.env", "ANAHTAR=yarım\n");
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    keeps("ayar.env");
+    assert_eq!(r.read("ayar.env"), "ANAHTAR=yarım\n");
+    r.git(&["checkout", "-q", "--", "ayar.env"]);
+    // Staged as a new file.
+    r.write("yeni.gizli", "hazır\n");
+    r.git(&["add", "yeni.gizli"]);
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    keeps("yeni.gizli");
+    assert_eq!(r.read("yeni.gizli"), "hazır\n");
+    r.git(&["rm", "-q", "-f", "yeni.gizli"]);
+    // A new file that needs a folder where an ignored file is.
+    r.write("x.gizli/yeni.txt", "yeni\n");
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    keeps("x.gizli");
+    assert_eq!(r.read("x.gizli/yeni.txt"), "yeni\n");
+}
+
+#[test]
+fn a_staged_version_that_is_nowhere_else_stays_aside() {
+    let r = Repo::new();
+    r.git(&["switch", "-q", "-c", "iş"]);
+    r.write("a.txt", "iş\niki\nüç\n");
+    r.commit("iş");
+    r.git(&["switch", "-q", "main"]);
+    // The staged version does not fit on the other branch, but the saved one does.
+    r.write("a.txt", "hazır\niki\nüç\n");
+    r.git(&["add", "a.txt"]);
+    r.write("a.txt", "bir\niki\nson\n");
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    let id = Aside::find(&r.dir).unwrap().unwrap().id;
+    r.git(&["switch", "-q", "iş"]);
+    let done = back(&r).unwrap();
+    assert!(!done.halted);
+    assert!(
+        done.message.contains("a.txt") && done.message.contains("kenarda duruyor"),
+        "{done:?}"
+    );
+    assert_eq!(r.read("a.txt"), "iş\niki\nson\n");
+    assert_eq!(Aside::find(&r.dir).unwrap().unwrap().id, id);
+    assert_eq!(r.git(&["show", &format!("{id}^2:a.txt")]), "hazır\niki\nüç");
+    r.git(&["checkout", "-q", "--", "a.txt"]);
+    Aside::find(&r.dir).unwrap().unwrap().forget().unwrap();
+
+    // What was staged is what was saved, so nothing is lost.
+    r.git(&["switch", "-q", "main"]);
+    r.write("a.txt", "bir\niki\nson\n");
+    r.git(&["add", "a.txt"]);
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    r.git(&["switch", "-q", "iş"]);
+    back(&r).unwrap();
+    assert_eq!(Aside::find(&r.dir).unwrap(), None);
+}
+
+#[test]
+fn what_comes_back_does_not_follow_a_folder_to_its_new_name() {
+    let r = Repo::new();
+    r.git(&["switch", "-q", "-c", "iş"]);
+    r.git(&["mv", "alt", "yeni"]);
+    r.write(".gitignore", "*.gizli\n");
+    r.commit("yeni ad");
+    r.git(&["switch", "-q", "main"]);
+    r.write("alt/not.gizli", "kenardaki\n");
+    r.git(&["add", "alt/not.gizli"]);
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    r.git(&["switch", "-q", "iş"]);
+    r.write("yeni/not.gizli", "tek kopya\n");
+    assert!(!back(&r).unwrap().halted);
+    assert_eq!(r.read("yeni/not.gizli"), "tek kopya\n");
+    assert_eq!(r.read("alt/not.gizli"), "kenardaki\n");
+}
+
+#[test]
+fn what_is_staged_here_stays_when_changes_come_back() {
+    let r = two();
+    r.write("y.txt", "ilk\n");
+    r.commit("y");
+    r.write("a.txt", "kenarda hazır\n");
+    r.git(&["add", "a.txt"]);
+    run(PutAside::prepare(&r.dir).unwrap()).unwrap();
+    // Only a part of it is staged, and no other place has that version.
+    r.write("y.txt", "hazır\n");
+    r.write("tek.txt", "yalnız indekste\n");
+    r.git(&["add", "y.txt", "tek.txt"]);
+    r.write("y.txt", "hazır\nve sonrası\n");
+    std::fs::remove_file(r.dir.join("tek.txt")).unwrap();
+    assert!(!back(&r).unwrap().halted);
+    assert_eq!(r.read("a.txt"), "kenarda hazır\n");
+    assert_eq!(r.git(&["show", ":y.txt"]), "hazır");
+    assert_eq!(r.git(&["show", ":tek.txt"]), "yalnız indekste");
+    assert_eq!(r.read("y.txt"), "hazır\nve sonrası\n");
+    assert_eq!(Aside::find(&r.dir).unwrap(), None);
+}

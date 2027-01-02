@@ -163,6 +163,20 @@ impl<'a> Parser<'a> {
         self.rest = &self.rest[4..];
         u32::from_str_radix(part, 16).ok()
     }
+    /// What stands behind `\u`. JavaScript can cut a sign such as an emoji in two. Half of
+    /// one is no text, so another sign takes its place, and what follows it stays.
+    fn escape(&mut self) -> Option<char> {
+        let code = self.hex()?;
+        let next = self.rest;
+        if (0xd800..=0xdbff).contains(&code)
+            && self.take("\\u")
+            && let Some(low @ 0xdc00..=0xdfff) = self.hex()
+        {
+            return char::from_u32(0x10000 + ((code - 0xd800) << 10) + low - 0xdc00);
+        }
+        self.rest = next;
+        Some(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
+    }
     fn string(&mut self) -> Option<Cow<'a, str>> {
         self.take("\"").then_some(())?;
         let mut decoded = None::<String>;
@@ -193,18 +207,7 @@ impl<'a> Parser<'a> {
                 b'r' => '\r',
                 b'n' => '\n',
                 b't' => '\t',
-                b'u' => {
-                    let mut code = self.hex()?;
-                    if (0xd800..=0xdbff).contains(&code) {
-                        self.take("\\u").then_some(())?;
-                        let low = self.hex()?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return None;
-                        }
-                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
-                    }
-                    char::from_u32(code)?
-                }
+                b'u' => self.escape()?,
                 _ => return None,
             });
         }
@@ -328,9 +331,30 @@ mod tests {
         assert!(Value::Null.entry("x").is_none());
     }
     #[test]
+    fn half_a_sign_does_not_take_the_record_away() {
+        for (json, text) in [
+            (r#""a\ud83c""#, "a\u{fffd}"),
+            (r#""\udf0d b""#, "\u{fffd} b"),
+            (r#""\ud83c b""#, "\u{fffd} b"),
+            (r#""\ud83c\n\ud83c\u0041""#, "\u{fffd}\n\u{fffd}A"),
+            (r#""\ud83c\ud83c\udf0d""#, "\u{fffd}🌍"),
+            (r#""\udf0d\ud83c""#, "\u{fffd}\u{fffd}"),
+        ] {
+            let line = format!(r#"{{"text":{json},"tokens":7}}"#);
+            let v = parse(line.as_bytes()).unwrap();
+            assert_eq!(v["text"].text(), text, "{json}");
+            assert_eq!(v["tokens"].number(), Some(7));
+            // What goes back to a program is what was shown.
+            assert_eq!(parse(v.encode().as_bytes()).unwrap().encode(), v.encode());
+        }
+    }
+    #[test]
     fn invalid_records_are_rejected() {
         for s in [
-            r#""\ud800""#,
+            r#""\ud8""#,
+            r#""\ud83c\u00""#,
+            r#""\ud83c\x""#,
+            r#""\ud83c"#,
             r#"{"a":2"#,
             r#""\ü""#,
             "1.",

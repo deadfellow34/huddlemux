@@ -341,6 +341,103 @@ fn an_open_card_or_a_message_comes_before_what_the_assistant_adds() {
     drop(host);
 }
 
+/// The rows with what a newer host calls the log of each.
+fn aliased(mut v: Value) -> Value {
+    for row in v["agents"].as_array_mut().unwrap() {
+        row["alias"] = json!(format!("{:016x}", row["number"].as_u64().unwrap()))
+    }
+    v
+}
+/// The questions for the sheet in view, after a second has gone by for it.
+fn reads(a: &mut App, host: &Host) -> Vec<Value> {
+    if let Some(sheet) = &mut a.tab().aides.open {
+        sheet.far.rested()
+    }
+    let ask = a.aide_due().map(|(id, op, req)| a.ssh_request(id, op, req));
+    settle(a, ask.unwrap_or_else(Task::none));
+    let _ = a.follow_aides();
+    let asked = host.asked().into_iter();
+    asked.filter(|v| v["op"] == "aide").collect()
+}
+fn read(a: &App) -> Vec<&str> {
+    let sheet = a.current().aides.open.as_ref().unwrap();
+    sheet.docs.iter().map(|d| d.raw.as_str()).collect()
+}
+#[test]
+fn a_sub_agent_of_an_earlier_answer_is_read_on_until_it_ends() {
+    let (mut a, host) = stage();
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.features.push("aide".into());
+    let turn = a.current().turn;
+    host.says(aliased(poll(
+        1,
+        false,
+        "",
+        "works",
+        &[(1, LIVE), (2, LIVE)],
+    )));
+    pulse(&mut a);
+    let _ = a.update(crate::aide::Act::Open(turn, 2).into());
+    host.asked();
+    let task = json!({"user":true,"text":"Kargoya bak"});
+    host.says(json!({"entries":[task]}));
+    let ask = &reads(&mut a, &host)[0];
+    assert!(ask["alias"].is_null() && ask["first"] == true);
+    assert_eq!(read(&a), ["Kargoya bak"]);
+
+    // The other one has ended, and the assistant says so in a turn of its own.
+    let speaks = poll(1, false, "", "speaks", &[(1, DONE), (2, LIVE)]);
+    host.says(aliased(speaks));
+    host.says(json!({"revision":2,"active":true}));
+    let says = poll(2, true, "Biri bitti.", "", &[(1, DONE), (2, LIVE)]);
+    host.says(aliased(says));
+    pulse(&mut a);
+    assert_eq!(a.current().turn, turn + 1);
+    host.asked();
+    // A question that was on its way comes too late for the turn before.
+    let sheet = a.tab().aides.open.as_mut().unwrap();
+    let serial = sheet.serial();
+    sheet.far.sent_in(turn);
+    let id = a.current().id;
+    a.aide_told(id, serial, Err("stale".into()));
+    let said = json!({"user":false,"text":"Paket 1 temiz"});
+    host.says(json!({"entries":[task, said]}));
+    let ask = &reads(&mut a, &host)[0];
+    assert_eq!(ask["alias"], format!("{:016x}", 2));
+    assert_eq!((&ask["first"], &ask["revision"]), (&json!(true), &json!(2)));
+    assert_eq!(read(&a), ["Kargoya bak", "Paket 1 temiz"]);
+    host.says(json!({"entries":[{"user":false,"text":"Paket 2 temiz"}]}));
+    assert_eq!(reads(&mut a, &host)[0]["first"], false);
+    assert_eq!(read(&a).len(), 2);
+
+    // It has ended. Whoever opens it now reads all of it once.
+    let done = poll(2, true, "", "", &[(1, DONE), (2, DONE)]);
+    host.says(aliased(done));
+    pulse(&mut a);
+    let _ = a.update(crate::aide::Act::Open(turn, 1).into());
+    host.asked();
+    host.says(json!({"entries":[{"user":true,"text":"Depoya bak"}]}));
+    let ask = &reads(&mut a, &host)[0];
+    assert_eq!(ask["alias"], format!("{:016x}", 1));
+    assert_eq!(read(&a), ["Depoya bak"]);
+    assert!(reads(&mut a, &host).is_empty());
+}
+#[test]
+fn an_older_host_is_not_asked_for_a_sub_agent_of_an_earlier_answer() {
+    let (mut a, host) = stage();
+    let link = a.ssh.links.values_mut().next().unwrap();
+    link.features.push("aide".into());
+    let turn = a.current().turn;
+    host.says(poll(1, false, "", "speaks", &[(1, DONE), (2, LIVE)]));
+    host.says(json!({"revision":2,"active":true}));
+    host.says(poll(2, true, "Biri bitti.", "", &[(1, DONE), (2, LIVE)]));
+    pulse(&mut a);
+    host.asked();
+    let _ = a.update(crate::aide::Act::Open(turn, 2).into());
+    assert!(reads(&mut a, &host).is_empty());
+    assert!(shows(&a, "yalnızca son mesajın alt ajanlarını okur"));
+}
+
 #[test]
 fn one_agent_there_is_stopped_from_its_sheet() {
     let (mut a, host) = stage();
@@ -348,6 +445,10 @@ fn one_agent_there_is_stopped_from_its_sheet() {
     let turn = a.current().turn;
     let row = a.current().docs[1].attempt.as_ref().unwrap().agents[1].clone();
     assert!(a.current().may_stop(turn, &row));
+    // What a command has started is nobody's to end.
+    let mut apart = row.clone();
+    apart.outside = true;
+    assert!(!a.current().may_stop(turn, &apart));
     let id = a.current().id;
     let task = a.far_ends_agent(id, row.number);
     settle(&mut a, task);
@@ -832,6 +933,15 @@ const BUILD: &str = "00000000000000aa";
 /// A chat whose answer is there and has left a command running, in a process that needs no
 /// connection.
 fn builds() -> (App, Host) {
+    builds_beside(json!([]))
+}
+/// A run of Codex that a script over there has started. It ends neither with the answer nor
+/// with the assistant.
+fn scripted() -> Value {
+    json!([{"number":1,"title":"Harita","status":LIVE,"ms":10,"by":"codex","outside":true}])
+}
+/// The same while these agents work there.
+fn builds_beside(crew: Value) -> (App, Host) {
     let (mut a, host) = app(true);
     a.tab().docs.clear();
     let link = a.ssh.links.values_mut().next().unwrap();
@@ -840,10 +950,9 @@ fn builds() -> (App, Host) {
     link.features.extend(more);
     host.says(json!({"revision":1,"active":true}));
     let row = json!([{"id":BUILD,"title":"cargo build","age":90,"ends":true}]);
-    host.says(with_chores(
-        poll(1, false, "Derliyorum.", "works", &[]),
-        row,
-    ));
+    let mut told = with_chores(poll(1, false, "Derliyorum.", "works", &[]), row);
+    told["agents"] = crew;
+    host.says(told);
     says(&mut a, "Derle");
     let t = a.current();
     let s = t.ssh.as_ref().unwrap();
@@ -934,6 +1043,49 @@ fn a_command_there_is_still_seen_after_a_short_break() {
     settle(&mut a, task);
     let ends = host.asked();
     assert!(ends.iter().any(|v| v["chore"] == BUILD && v["key"] == 9));
+}
+#[test]
+fn a_run_of_a_script_brings_no_answer_back_after_a_short_break() {
+    let (mut a, _) = builds_beside(scripted());
+    assert!(a.current().crew_goes_on());
+    a.tab().fresh = false;
+    let attached = json!({"key":9,"revision":1,"session":"terminal","provider":"claude",
+        "active":true,"queue":{"version":"v1","serial":0,"paused":false,"rows":[]}});
+    let host = breaks(&mut a, Ok(attached));
+    for _ in 0..3 {
+        pulse(&mut a)
+    }
+    let t = a.current();
+    let s = t.ssh.as_ref().unwrap();
+    assert!(!t.busy && !t.loading && !s.uncertain && !s.reattach);
+    assert_eq!((s.key, &*t.error, t.fresh), (9, "", false));
+    let last = t.docs.last().unwrap();
+    assert_eq!((t.docs.len(), &*last.raw), (2, "Derliyorum."));
+    let asked = asked(&host);
+    let times = |op: &str| asked.iter().filter(|a| *a == op).count();
+    assert_eq!((times("read"), times("attach"), times("send")), (1, 1, 0));
+}
+#[test]
+fn a_cancelled_answer_is_not_in_doubt_because_a_script_goes_on() {
+    let (mut a, _) = builds_beside(scripted());
+    let t = a.tab();
+    let s = t.ssh.as_mut().unwrap();
+    // Nothing of the assistant itself works any more.
+    s.beside = Beside::Nothing;
+    let (id, turn, space) = (t.id, t.turn, s.space.clone());
+    let ticket = s.delivery.live_ticket().unwrap().to_owned();
+    let link = a.ssh_link().unwrap();
+    let generation = link.generation;
+    link.pipe.close();
+    pulse(&mut a);
+    let s = a.tab().ssh.as_mut().unwrap();
+    assert!(s.lost && !s.uncertain);
+    s.lost = false;
+    let receipt = json!({"provider":"claude","session":"terminal","delivery_id":ticket,
+        "delivery":"accepted","state":"cancelled"});
+    let _ = a.ssh_reply(generation, &space, id, turn, Op::Receipt, Ok((9, receipt)));
+    let t = a.current();
+    assert!(!t.ssh.as_ref().unwrap().uncertain && t.notice.is_empty());
 }
 #[test]
 fn a_chat_whose_command_ended_during_the_break_is_read_again() {

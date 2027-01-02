@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A record that is longer holds pictures or files. Only its time is read.
+/// A record that is longer holds pictures or files. Only its time and its words are read.
 const RECORD: usize = 4 * 1024 * 1024;
 /// No picture is longer.
 const LINE: usize = 64 * 1024 * 1024;
@@ -38,9 +38,10 @@ const CHATS: usize = 6;
 const TWICE: i64 = 2;
 /// So long a message waits until what the chat has used before is counted.
 const SOON: Duration = Duration::from_secs(2);
-/// The turns that used the most are told with so many letters of what was asked.
+/// The turns that used the most are told with what was asked, as far as it has no more
+/// letters than that.
 pub const HEAVY: usize = 5;
-const WORDS: usize = 90;
+const WORDS: usize = 8000;
 /// The assistant does not work while it waits for the answer to these.
 const WAITS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
@@ -92,14 +93,43 @@ pub fn heaviest(turns: &[Turn], most: usize) -> Vec<usize> {
     }
     top
 }
-/// The first line of what the user wrote, without what was handed over with it.
+/// What the user wrote, without what was handed over with it.
 fn opening(text: &str) -> String {
-    let own = crate::handoff::own(crate::handoff::new_message(text));
-    let line = own.lines().map(str::trim).find(|line| !line.is_empty());
-    clean(line.unwrap_or_default())
-        .chars()
-        .take(WORDS)
-        .collect()
+    asked_words(crate::handoff::own(crate::handoff::new_message(text)))
+}
+/// A question with its lines, as it can be shown.
+pub fn asked_words(text: &str) -> String {
+    let plain = |c: char| match c {
+        '\n' | '\t' => Some(c),
+        '\r' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+        c if c.is_control() => Some(' '),
+        c => Some(c),
+    };
+    let mut signs = text.trim().chars().filter_map(plain);
+    let mut words: String = signs.by_ref().take(WORDS).collect();
+    if signs.next().is_some() {
+        words.push('…')
+    }
+    words
+}
+/// The text in a record that is too long to be read as a whole, because of its pictures.
+fn beside_pictures(line: &str, provider: Provider) -> Option<String> {
+    let mark = match provider {
+        Provider::Codex => r#""message":""#,
+        _ => r#""type":"text","text":""#,
+    };
+    let (_, rest) = line.split_once(mark)?;
+    let mut hidden = false;
+    let end = rest.bytes().position(|b| {
+        let ends = b == b'"' && !hidden;
+        hidden = b == b'\\' && !hidden;
+        ends
+    })?;
+    let quoted = format!("\"{}\"", &rest[..end]);
+    let Value::String(text) = json::parse(quoted.as_bytes())? else {
+        return None;
+    };
+    Some(text.into_owned())
 }
 
 /// The chat that was looked at last comes last.
@@ -405,7 +435,9 @@ impl Log {
         let asked = asked && !self.sub && !(codex && self.again(at));
         self.passes(at, works && !asked);
         if asked {
-            self.starts.push((at, String::new()))
+            let words = beside_pictures(line, self.provider);
+            let words = words.map(|text| opening(&text)).unwrap_or_default();
+            self.starts.push((at, words))
         }
     }
     /// The question stands there already.

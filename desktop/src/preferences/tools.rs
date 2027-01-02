@@ -12,6 +12,7 @@ use crate::{
     open::Open,
     platform::tilde,
     probes::programs,
+    seek::plain,
     suite::{Act as SuiteAct, DialogKind},
     theme::{Ink, colors, mono, surface, weight},
     view::{El, glyph, provider_name, short_name, small},
@@ -1143,7 +1144,7 @@ impl App {
                 row![
                     heading(tpl.title, c),
                     space().width(Fill),
-                    badge(tpl.rel_path, c.copper),
+                    badge(tpl.rel_path, c.copper_text()),
                 ]
                 .align_y(Center),
                 preview,
@@ -1203,7 +1204,7 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Fill),
-                (total > 0).then(|| badge(format_bytes(total), c.copper)),
+                (total > 0).then(|| badge(format_bytes(total), c.copper_text())),
                 scan_btn,
             ]
             .spacing(10)
@@ -1266,7 +1267,7 @@ impl App {
                             .font(weight(Weight::Semibold))
                             .color(c.fg),
                         badge(&item.kind, if item.is_cache { c.mint } else { c.muted }),
-                        badge(format_bytes(item.bytes), c.copper),
+                        badge(format_bytes(item.bytes), c.copper_text()),
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1299,12 +1300,12 @@ impl App {
         (!names.is_empty()).then(|| small(words, c.muted))
     }
     fn tools_card<'a>(&'a self, tools: &'a tools::Tools, project: Option<&Path>, c: Ink) -> El<'a> {
-        let q = self.tools.query.trim().to_lowercase();
+        let q = plain(self.tools.query.trim());
         let matches_query = |r: &&Row| {
             q.is_empty()
-                || r.name.to_lowercase().contains(&q)
-                || r.about.to_lowercase().contains(&q)
-                || r.path.to_string_lossy().to_lowercase().contains(&q)
+                || plain(&r.name).contains(&q)
+                || plain(&r.about).contains(&q)
+                || plain(&r.path.to_string_lossy()).contains(&q)
         };
         let total = tools.rows.len();
         let name = row![

@@ -356,7 +356,7 @@ impl Handle {
                     break;
                 }
                 let input = if let Some(old) = hud.as_mut()
-                    && (old.progress.agents.running() || engine.attends() || engine.tends())
+                    && (old.progress.agents.live() || engine.attends() || engine.tends())
                 {
                     let result = rx.recv_timeout(LOOK);
                     if matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)) {

@@ -7,7 +7,7 @@ use crate::{
     diff,
     kit::{Look, field, keys, mark, more_below, press, scroll, tip},
     shortcuts::Do,
-    squeeze::squeeze,
+    squeeze::{ends, squeeze},
     theme::{Ink, surface, weight},
     view::{El, cut, small, to_name},
     worker::Request,
@@ -20,7 +20,7 @@ use iced::{
     Alignment::Center,
     Length::{Fill, Shrink},
     font::Weight,
-    widget::{Column, Row, column, container, row, space, tooltip},
+    widget::{Column, Row, column, container, row, tooltip},
 };
 mod local;
 mod own;
@@ -293,10 +293,7 @@ impl<'a> Card<'a> {
     fn view(self, c: Ink) -> El<'a> {
         let body = scroll(container(self.body).padding([0., SIDE])).height(Shrink);
         let body = more_below(body, BODY, SIDE, c.layer, c);
-        let bar = row![self.left, space().width(Fill), self.right]
-            .spacing(10)
-            .align_y(Center);
-        let foot = column![self.lines, bar].spacing(12);
+        let foot = column![self.lines, ends(self.left, self.right, 10.)].spacing(12);
         let parts = [
             container(column![self.head, self.under].spacing(4)).padding([0., SIDE]),
             container(body).max_height(self.height).clip(true),
@@ -387,6 +384,12 @@ impl App {
                 row![press("Reddet ve ilet", Look::Primary, send)],
             )
         } else {
+            if r.ask.unsure && r.ask.permission() {
+                lines.push(small(
+                    "Komut kuralları doğrulanamadı. Bu işlem için onayın gerekiyor.",
+                    c.gold,
+                ));
+            }
             if let Some(text) = &r.ask.session {
                 lines.push(session(text, r.ask.lasting, c))
             }
@@ -422,7 +425,7 @@ impl App {
             body: r.wish.view(true, self.chat_width() - 2. * SIDE, c),
             lines: stacked(lines),
             left: left.align_y(Center).into(),
-            right: right.spacing(10).align_y(Center).into(),
+            right: right.spacing(10).align_y(Center).wrap().into(),
             // A change has to be read before it is agreed to.
             height: self.room(if t.reply.reviewing {
                 0.72

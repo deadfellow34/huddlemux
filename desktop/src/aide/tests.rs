@@ -567,6 +567,11 @@ fn fifteen_agents_filter_one_permission_without_reordering_the_open_row() {
     roster.select(&rows, "İzin bekliyor");
     roster.query = "wORkeR 15".into();
     assert_eq!(roster.tree(&rows), [(14, 0)]);
+    (rows[2].title, rows[3].title) = ("İş takibi".into(), "IŞIK".into());
+    for (query, found) in [("iş t", 2), ("is t", 2), ("ışık", 3), ("ISIK", 3)] {
+        roster.query = query.into();
+        assert_eq!(roster.tree(&rows), [(found, 0)], "{query}");
+    }
     roster.query.clear();
     rows[1].parent = Some(1);
     rows[2].parent = Some(2);

@@ -190,6 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn a_working_run_stays_in_the_folder() {
+        let mut a = app();
+        let said = |n: usize| Lively {
+            path: format!("/kayit/c{n}.jsonl").into(),
+            last: time::now(),
+            end: End {
+                runs: true,
+                answered: None,
+            },
+            crew: Default::default(),
+        };
+        let pulse = Pulse {
+            grown: None,
+            lively: Some(vec![said(1), said(4)]),
+        };
+        let _ = a.update(Event::Grew(pulse).into());
+        a.arrange();
+        assert_eq!(heads(&a), [(FOLDER.to_owned(), 4, false)]);
+        assert_eq!(listed(&a), [4], "the chat of the user is still in view");
+    }
+
+    #[test]
     fn an_answer_in_a_series_is_no_news() {
         let mut a = app();
         let at = time::now() + 5;

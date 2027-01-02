@@ -28,6 +28,12 @@ pub const HEADER_H: f32 = 52.;
 /// From this width on there is room for words in the field of a name.
 const ROOMY: f32 = 900.;
 const NAME_W: f32 = 560.;
+/// The title keeps this much of the bar beside everything that wants to be told in it.
+const TITLE_W: f32 = 80.;
+/// Most room for the name of the project, and what stands around it: the edges of its button
+/// and the line behind it.
+const PROJECT_W: f32 = 152.;
+const AROUND: f32 = 26.;
 /// Below this width the bar keeps the title and what needs attention.
 pub const NARROW: f32 = 640.;
 const FLAG_H: f32 = 28.;
@@ -106,11 +112,16 @@ impl App {
                 bar = bar.push(crate::navigation::search_tool(c))
             }
         }
-        bar = bar.push(container(self.place(narrow, c)).width(Fill).clip(true));
         let show_tasks = !narrow || t.welcome() && flags.len() < 2;
-        for flag in flags {
-            bar = bar.push(container(flag).padding(Padding::ZERO.right(6)))
-        }
+        let place = container(self.place(narrow, c)).clip(true);
+        let apart = |flag| container(flag).padding(Padding::ZERO.right(6)).into();
+        let flags = flags.into_iter().map(apart).collect();
+        bar = bar.push(crate::squeeze::line(
+            place.into(),
+            flags,
+            self.place_least(narrow),
+            2.,
+        ));
         if !narrow && let Some(open) = self.open_button(self.pane_width() >= ROOMY, c) {
             bar = bar.push(container(open).padding(Padding::ZERO.right(6)))
         }
@@ -175,6 +186,22 @@ impl App {
         let count = self.changed().map_or(0., |n| 6. + digits(n) * DIGIT);
         12. + icons * 34. + count + (icons - 1.) * 2. + 8.
     }
+    /// The room that the project and the title need, however much there is to tell.
+    fn place_least(&self, narrow: bool) -> f32 {
+        let t = self.current();
+        let project = self.project_name(t);
+        let title = TITLE_W + 14.;
+        if narrow || project.is_empty() {
+            return title;
+        }
+        let name = fit::measure_raw(&project, 12., crate::theme::face()).min(PROJECT_W);
+        let sign = if self.is_copy(&self.chat_ground(t)) {
+            19.
+        } else {
+            0.
+        };
+        title + name + sign + AROUND
+    }
     /// The project and the title. The title turns into a field in its place.
     fn place(&self, narrow: bool, c: Ink) -> El<'_> {
         let t = self.current();
@@ -212,7 +239,7 @@ impl App {
             };
             let name = row![
                 sign,
-                container(label.size(12.).color(c.muted)).max_width(152)
+                container(label.size(12.).color(c.muted)).max_width(PROJECT_W)
             ];
             let face = button(name.spacing(5).align_y(Center))
                 .padding([6, 7])
@@ -259,7 +286,8 @@ impl App {
         let more = waiting.count();
         // The title of the open chat comes before that of another one.
         // Without its name it must not read as the state of the open chat.
-        let words = match (more, first.row.want, self.pane_width() < ROOMY) {
+        let brief = self.pane_width() < ROOMY || !self.current().pending.is_empty();
+        let words = match (more, first.row.want, brief) {
             (0, Some(want), false) => format!("{} {}", cut(&first.row.title, 24), want.of_chat()),
             (n, _, true) => format!("{} sohbet bekliyor", n + 1),
             (n, _, false) => format!("{} sohbet seni bekliyor", n + 1),
@@ -304,7 +332,9 @@ impl App {
         }
     }
     fn flags(&self, narrow: bool, c: Ink) -> Vec<El<'_>> {
+        // The most important one comes first: the last ones give way to the title.
         let mut flags = Vec::new();
+        let mut news = None;
         let t = self.current();
         if let Some(r) = t.pending.first() {
             let want = crate::permit::Want::of(&r.ask);
@@ -341,7 +371,7 @@ impl App {
             let mut others = self.in_window();
             others.retain(|said| said.row.key != here && said.row.calls());
             flags.extend(self.waiting_flag(&others, c));
-            flags.extend(self.news_flag(&others, narrow, c))
+            news = self.news_flag(&others, narrow, c)
         }
         // The name stands over the list and in the title bar. Without both it stands here.
         let hidden = self.left_width() == 0. && !self.extra.bar.on;
@@ -354,8 +384,12 @@ impl App {
             let tone = if offline { c.red } else { c.fg };
             flags.push(flag("server", words, tone, hint, Msg::Projects))
         }
+        let asked = self.remote.live.asked();
+        if !asked {
+            flags.extend(news.take())
+        }
         if self.remote.hosted() {
-            let (words, tone, hint) = match (self.remote.live.asked(), narrow) {
+            let (words, tone, hint) = match (asked, narrow) {
                 (true, true) => ("Eşleşme", c.gold, ASKED),
                 (true, _) => ("Eşleşme isteği", c.gold, ASKED),
                 (_, true) => ("Paylaşım", c.success, SHARED),
@@ -364,6 +398,7 @@ impl App {
             let msg = crate::ssh::page(crate::ssh::Access::Share);
             flags.push(flag("phone", words.into(), tone, hint.into(), msg))
         }
+        flags.extend(news);
         flags
     }
 }
@@ -408,6 +443,55 @@ mod tests {
         let this = a.this_chat();
         let _ = a.update(Act::Name(this).into());
         assert!(a.left);
+    }
+
+    #[test]
+    fn flags_leave_the_title_and_the_menu_in_the_bar() {
+        let size = Size::new(900., 600.);
+        for (reviewing, panel) in [(false, false), (true, false), (false, true)] {
+            let mut a = app(size.width);
+            let _ = a.update(Msg::Size(size));
+            a.left = false;
+            // Two other chats wait, one has failed and one is ready.
+            for (title, ask) in [("Depo", true), ("Fatura", false), ("Hata", false)] {
+                let _ = a.update(Msg::New(Connection::Claude));
+                let t = a.tab();
+                t.title = title.into();
+                t.add_doc(Doc::new(true, "Soru".into()));
+                (t.fresh, t.unread) = (title == "Fatura", title == "Hata");
+                if ask {
+                    let (id, detail) = (t.id, r#"{"command":"ls"}"#);
+                    t.pending
+                        .push(Request::new(id, 0, 1, "Bash".into(), detail.into()));
+                }
+            }
+            let open = a.tabs[1].id;
+            let _ = a.update(Msg::Focus(open));
+            let turn = a.current().turn;
+            let card = Request::new(open, turn, 9, "Komut".into(), "cargo test".into());
+            a.tab().pending.push(card);
+            a.tab().reply.reviewing = reviewing;
+            a.share_open();
+            if panel {
+                a.prefs.tab = crate::panel::Tab::Changes;
+                a.right = true;
+            }
+            let mut w = Window::of(size);
+            let title = w.spot(&a, "Rapor taslağı").expect("the title");
+            assert!(title.width >= 80., "{reviewing} {panel}: {title:?}");
+            // Both edges of the last button open the menu.
+            let end = a.pane_width() - 12.;
+            for x in [end - 33., end - 1.] {
+                let at = iced::mouse::Cursor::Available(iced::Point::new(x, HEADER_H / 2.));
+                let click = [
+                    iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+                    iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+                ];
+                let told = click.map(|event| w.send(&a, &iced::Event::Mouse(event), at));
+                let menu = |msg: &Msg| matches!(msg, Msg::Popup(Some(Popup::Chat)));
+                assert!(told.iter().flatten().any(menu), "{reviewing} {panel}: {x}");
+            }
+        }
     }
 
     #[test]

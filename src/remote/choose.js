@@ -18,6 +18,9 @@ let asks = false
 const OLD = 600
 /** How often the numbers move while an answer is written. */
 const MOVES = 6000
+/** What goes on without an answer, as what a script has started, is asked for so often. */
+const FOLLOWS = 12000
+const goesOn = ({ status }) => status === GOING || status === "Bekliyor"
 
 const standing = () => ({ ...facts, context: live?.context?.used ? live.context : facts.context, agents: live?.agents })
 function forget() {
@@ -42,14 +45,29 @@ async function learn(fresh = false) {
   if (own !== visit) return
   if (fresh) asks = false
   facts = result?.facts ?? facts
-  // After an answer the chat can go on elsewhere. Then only the computer knows how full it is.
-  if (result?.facts && !busy && live) live = { ...live, context: null }
+  if (result?.facts && !busy) rested(result.facts.agents)
+  if (outlives()) learns = setTimeout(follow, FOLLOWS)
   if (!facts) return
   redraw()
   const { book, now, asks: may } = facts
   // A long log is read in parts.
-  if (result && !book.whole) learns = setTimeout(learn, 700)
+  if (result && !book.whole) {
+    clearTimeout(learns)
+    learns = setTimeout(learn, 700)
+  }
   if (may && !asked.has(room.connection) && now - facts.asked > OLD) learn(true)
+}
+/** After an answer the chat can go on elsewhere, so only the computer knows how full it is. It
+ * tells how the sub-agents stand as well. When it does not, nobody follows them any more. */
+function rested(rows) {
+  const lost = (one) => (goesOn(one) ? { ...one, status: "Son durum bilinemiyor" } : one)
+  const agents = rows ?? live?.agents?.map(lost)
+  if (live || agents) live = { ...live, context: null, agents }
+}
+const outlives = () => !busy && !!live?.agents?.some(goesOn)
+/** Goes on asking for them while somebody looks at the page. */
+function follow() {
+  if (outlives() && !document.hidden) learn()
 }
 /** The end of an answer reaches the log a moment later. */
 function learnSoon() {
@@ -83,7 +101,7 @@ function looks() {
   const place = [fact("Bilgisayar", location.hostname.split(".")[0]), make("p", "quiet", words)]
   const active = document.activeElement?.title
   looking.querySelector(".scroll").replaceChildren(...all, part("Paylaşım", null, ...place))
-  if (active === again.title) again.focus({ preventScroll: true })
+  if (active === say(again.title)) again.focus({ preventScroll: true })
 }
 function details() {
   if (looking) return

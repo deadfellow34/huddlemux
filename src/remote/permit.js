@@ -135,7 +135,7 @@ function fieldParts(fields) {
   if (isText(fields.content)) parts.push(changeOf(take("content").split("\n").map((line) => `+${line}`)))
   if (Array.isArray(fields.edits) && fields.edits.every(isObject)) for (const edit of take("edits")) parts.push(...fieldParts(edit))
   if (Array.isArray(fields.changes)) parts.push(...changeParts(take("changes")))
-  for (const [key, value] of left) parts.push(labelled(FIELDS[key] ?? key, exact(plainly(value), "value")))
+  for (const [key, value] of left) parts.push(labelled(FIELDS[key] ?? key, exact(plainly(value), typeof value === "boolean" ? "value said" : "value")))
   return parts
 }
 /** The files that Codex wants to change: a place, a kind and a patch or the whole text. */
@@ -196,6 +196,7 @@ class QuestionPart {
     list.setAttribute("aria-label", text || title)
     if (free && options.length) {
       this.words = this.choice("Kendi yanıtın", "", changed)
+      this.words.lastChild.className = "said"
       list.append(this.words)
     }
     if (!free) this.own.hidden = true
@@ -259,7 +260,7 @@ class PermitCard {
     this.body = body
     this.asked = JSON.parse(body)
     this.since = performance.now()
-    this.read = this.sure = false
+    this.read = this.sure = this.drawn = false
     this.noting = false
     const { questions = [], plan, careful, computer, chat, folder, outside, local } = this.asked
     const title = make("h2", "", sign(mark, "who"), unhidden(wishTitle(name, this.asked)))
@@ -271,11 +272,7 @@ class PermitCard {
     if (plan) render(text, unhidden(this.asked.detail, "\n\t"))
     const inside = questions.length ? this.parts.map(({ node }) => node) : plan ? [text] : wishParts(this.asked)
     if (local) inside.push(make("p", "quiet", "Bu yanıt gizli kalmalı, telefondan verilmez. Bilgisayarında yanıtla."))
-    this.scroll = make("div", "wish scroll", ...inside)
-    this.scroll.tabIndex = 0
-    this.scroll.setAttribute("role", "region")
-    this.scroll.setAttribute("aria-label", "İsteğin tamamı")
-    this.scroll.onscroll = () => this.follow()
+    const wish = make("div", "wish", ...inside)
     const care = careful && make("p", "care", sign("warn", "wait"), make("span", "", careful))
     this.note = make("textarea", "field")
     for (const [key, value] of [["rows", "2"], ["autocomplete", "off"], ["spellcheck", "false"], ["aria-label", "Neden"], ["placeholder", `${name} ne yapsın?`]])
@@ -292,18 +289,25 @@ class PermitCard {
     this.back = button("Vazgeç", "", () => this.reason(false))
     this.yes = button("", "first", () => this.agree())
     this.hint = make("p", "quiet")
-    const acts = make("div", "acts", this.no, this.why_not, this.back, this.yes)
-    this.box.replaceChildren(...[title, place, this.scroll, care, this.note, this.hint, acts].filter(Boolean))
+    const acts = make("div", "acts", this.hint, this.no, this.why_not, this.back, this.yes)
+    this.box.replaceChildren(...[title, place, wish, care, this.note, acts].filter(Boolean))
     this.box.setAttribute("aria-label", title.textContent)
+    // The card itself is what scrolls, so it has to begin at its top again.
+    this.box.tabIndex = 0
+    this.box.onscroll = () => this.follow()
     this.box.hidden = false
-    // Its height is known only after it stands on the page.
-    requestAnimationFrame(() => this.follow())
+    this.box.scrollTop = 0
+    // Its height is known only after it stands on the page, in the language of the page.
+    requestAnimationFrame(() => {
+      this.drawn = true
+      this.follow()
+    })
   }
   /** Whether the end of the request was in view. */
   seen() {
-    const { scrollTop, clientHeight, scrollHeight } = this.scroll
+    const { scrollTop, clientHeight, scrollHeight } = this.box
     this.long ||= scrollHeight > clientHeight + 4
-    this.read ||= clientHeight > 0 && scrollTop + clientHeight >= scrollHeight - 4
+    this.read ||= this.drawn && clientHeight > 0 && scrollTop + clientHeight >= scrollHeight - 4
     return this.read
   }
   /** Asks a second time for what is long or can do harm. */

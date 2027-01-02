@@ -20,6 +20,8 @@ use std::{
 mod replace;
 
 const MAX_CHECKPOINTS: usize = 30;
+/// Names of missing files that the list keeps.
+const MISSING: usize = 20;
 /// Its files would change under the hands of an assistant, or it would write over them.
 pub const AT_WORK: &str = "Bu klasörde bir asistan ya da alt ajan çalışıyor. Bitince veya onu durdurunca geri alabilirsin.";
 /// It would hold a part of what the restore brings back.
@@ -34,6 +36,20 @@ pub struct Checkpoint {
     pub label: String,
     /// Git tree OID captured with a private index.
     pub tree: String,
+    /// What is not in it, because Git could not read it. A folder ends with a slash. The list
+    /// on disk has only the first ones.
+    pub missing: Vec<String>,
+}
+/// The state of the folder as a tree, and what is missing in that.
+#[derive(Clone, PartialEq, Eq)]
+struct Taken {
+    tree: String,
+    missing: Vec<String>,
+}
+/// Whether a file is one of these, or lies in a folder that is.
+fn among(missing: &[String], path: &str) -> bool {
+    let holds = |name: &String| name.ends_with('/') && path.starts_with(name.as_str());
+    missing.iter().any(|name| name == path || holds(name))
 }
 
 /// A snapshot that was asked for and is not there yet. An answer that is asked for after it
@@ -174,8 +190,40 @@ impl Checkpoint {
         let top = git_root(dir)?;
         let _guard = system::lock(&Self::locks(base, &top).with_extension("tree"), true)?;
         let index = Index::new(base, &top)?;
-        let tree = index.work_tree()?;
-        Self::keep(base, dir, label, tree, None, Self::lock_list(base, dir)?)
+        let taken = index.work_tree()?;
+        Self::keep(base, dir, label, taken, None, Self::lock_list(base, dir)?)
+    }
+    /// The first of these files of the folder that it lacks. Nothing could bring that one back.
+    pub fn lacks<'a>(
+        &self,
+        dir: &Path,
+        mut files: impl Iterator<Item = &'a str>,
+    ) -> Result<Option<&'a str>, String> {
+        if self.missing.is_empty() {
+            return Ok(None);
+        }
+        let plain = |path: PathBuf| path.canonicalize().unwrap_or(path);
+        let (top, dir) = (plain(git_root(dir)?), plain(dir.to_owned()));
+        // Part by part: a long path of Windows knows no other separator than its own.
+        let at = |base: &Path, name: &str| -> PathBuf {
+            let parts = name.split('/').filter(|part| !part.is_empty());
+            base.iter().chain(parts.map(AsRef::as_ref)).collect()
+        };
+        let gone: Vec<_> = self.missing.iter().map(|name| at(&top, name)).collect();
+        let lacks = |file: &&str| gone.iter().any(|gone| at(&dir, file).starts_with(gone));
+        Ok(files.find(lacks))
+    }
+    /// The words for what is missing in it. Empty when nothing is.
+    pub fn told_missing(&self) -> String {
+        if self.missing.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<_> = self.missing.iter().take(3).map(|n| clean(n)).collect();
+        if self.missing.len() > names.len() {
+            names.push("…".into())
+        }
+        let names = names.join(", ");
+        format!("Git’in okuyamadığı şunlar içinde yok: {names}")
     }
 
     fn lock_list(base: &Path, dir: &Path) -> Result<system::Lock, String> {
@@ -188,7 +236,7 @@ impl Checkpoint {
         base: &Path,
         dir: &Path,
         label: &str,
-        tree: String,
+        Taken { tree, missing }: Taken,
         spare: Option<&str>,
         _list: system::Lock,
     ) -> Result<Self, String> {
@@ -203,6 +251,7 @@ impl Checkpoint {
             at: now,
             label: clean(label).chars().take(120).collect(),
             tree,
+            missing,
         };
         all.retain(|c| c.id != cp.id);
         all.insert(0, cp.clone());
@@ -244,10 +293,16 @@ impl Checkpoint {
             .map_err(|e| if e == system::HELD { COMING.into() } else { e })?;
         let index = Index::new(base, &top)?;
         let now = index.work_tree()?;
-        let moves = index.moves(&now, &cp.tree)?;
+        let moves = index.moves(&now.tree, &cp.tree)?;
         let moves = index.changed(moves);
         if moves.is_empty() {
             return Err("Dosyalar zaten bu anlık görüntüdeki gibi.".into());
+        }
+        if let Some(m) = moves.iter().find(|m| among(&now.missing, &m.path)) {
+            return Err(format!(
+                "Geri alınmadı: {} şu an saklanamıyor. Ya okunamıyor ya da içinde commit’i olmayan bir Git deposu var. Hiçbir dosyaya dokunulmadı.",
+                clean(&m.path)
+            ));
         }
         if let Some(why) = moves.iter().find_map(|m| m.obstacle(&top)) {
             return Err(why);
@@ -304,6 +359,20 @@ fn runs(file: &Path) -> Option<bool> {
     }
 }
 
+/// Two names of one file on disk.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino()));
+        matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
 impl Move {
     /// Why this one would cost a file that nobody has saved.
     fn obstacle(&self, top: &Path) -> Option<String> {
@@ -353,17 +422,53 @@ impl<'a> Index<'a> {
         git_cmd(self.top, &self.path, args, input)
     }
     /// The tree of what lies in the folder now, without the files that Git ignores.
-    fn work_tree(&self) -> Result<String, String> {
+    fn work_tree(&self) -> Result<Taken, String> {
         // A repository without a commit has no HEAD, and then the index begins empty.
         let _ = self.git(&["read-tree", "HEAD"], None);
-        self.git(&["add", "-A"], None)?;
+        let missing = self.add()?;
         let tree = String::from_utf8_lossy(&self.git(&["write-tree"], None)?)
             .trim()
             .to_owned();
         if tree.len() < 7 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Geçersiz anlık görüntü ağacı.".into());
         }
-        Ok(tree)
+        Ok(Taken { tree, missing })
+    }
+    /// Takes in all files, and tells which ones Git could not: another program holds one, its
+    /// rights forbid it, or there is a repository without a commit. Those are in the index in
+    /// no version at all, so a restore leaves them alone.
+    fn add(&self) -> Result<Vec<String>, String> {
+        let out = crate::git::command(self.top)
+            .env("GIT_INDEX_FILE", &self.path)
+            .args(["add", "-A", "--ignore-errors"])
+            .output()
+            .map_err(|e| format!("Git çalıştırılamadı: {e}"))?;
+        match out.status.code() {
+            Some(0) => return Ok(Vec::new()),
+            // It went on after what it could not read. Anything else is a real failure.
+            Some(1) => {}
+            _ => return Err(refused(&out.stderr)),
+        }
+        // Of a file that HEAD has, the index still holds that version and not the one on disk.
+        let differ = ["diff-files", "-z", "--name-only", "--ignore-submodules=all"];
+        let stale = self.git(&differ, None)?;
+        self.git(
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            Some(&stale),
+        )?;
+        let new = ["ls-files", "-z", "--others", "--exclude-standard"];
+        let new = self.git(&new, None)?;
+        let names = stale.split(|b| *b == 0).chain(new.split(|b| *b == 0));
+        let names = names.filter(|name| !name.is_empty());
+        let names: std::collections::BTreeSet<_> = names
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        // Nobody knows what is ignored then, and a secret would be taken in.
+        let rules = |name: &String| name.rsplit('/').next() == Some(".gitignore");
+        if names.iter().any(rules) {
+            return Err(refused(&out.stderr));
+        }
+        Ok(names.into_iter().collect())
     }
     /// What differs, without the files that are only there now.
     fn moves(&self, now: &str, then: &str) -> Result<Vec<Move>, String> {
@@ -381,12 +486,16 @@ impl<'a> Index<'a> {
             None,
         )?;
         let mut words = out.split(|b| *b == 0);
-        let mut moves = Vec::new();
+        let (mut moves, mut gone) = (Vec::new(), Vec::new());
         while let (Some(head), Some(path)) = (words.next(), words.next()) {
             let head = String::from_utf8_lossy(head);
             let mut head = head.trim_start_matches(':').split(' ');
             let mut word = || head.next().unwrap_or_default().to_owned();
-            let (old, new, _, blob, kind) = (word(), word(), word(), word(), word());
+            let (old, new, was, blob, kind) = (word(), word(), word(), word(), word());
+            if kind == "D" && old != MODULE {
+                gone.push((String::from_utf8_lossy(path).into_owned(), old, was));
+                continue;
+            }
             // Git keeps the files of a submodule in its own repository.
             if kind == "D" || new == MODULE {
                 continue;
@@ -407,7 +516,32 @@ impl<'a> Index<'a> {
                 blob,
             });
         }
+        if !gone.is_empty() && moves.iter().any(|m| m.old == NOTHING) && self.folds() {
+            self.pair(&mut moves, &gone);
+        }
         Ok(moves)
+    }
+    /// Names that differ only in small and capital letters are the same file here.
+    fn folds(&self) -> bool {
+        let told = self.git(&["config", "--type=bool", "core.ignoreCase"], None);
+        told.is_ok_and(|told| told.trim_ascii() == b"true")
+    }
+    /// A file whose name has only got other small and capital letters since is the same file.
+    /// It is in the state before the restore, under its present name.
+    fn pair(&self, moves: &mut Vec<Move>, gone: &[(String, String, String)]) {
+        moves.retain_mut(|m| {
+            let name = m.path.to_lowercase();
+            let mut now = gone.iter().filter(|(path, ..)| path.to_lowercase() == name);
+            let (Some((path, mode, blob)), None) = (now.next(), now.next()) else {
+                return true;
+            };
+            if m.old != NOTHING || !same_file(&self.top.join(path), &self.top.join(&m.path)) {
+                return true;
+            }
+            m.old.clone_from(mode);
+            // With the same content the present name stays.
+            *blob != m.blob || *mode != m.new
+        });
     }
     /// Without the files that Git ignores by now and that still are as in the checkpoint.
     fn changed(&self, mut moves: Vec<Move>) -> Vec<Move> {
@@ -509,18 +643,25 @@ fn git_cmd(
     });
     let out = out.map_err(failed)?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Git hatası: {}", clean(&err)));
+        return Err(refused(&out.stderr));
     }
     Ok(out.stdout)
+}
+fn refused(err: &[u8]) -> String {
+    format!("Git hatası: {}", clean(&String::from_utf8_lossy(err)))
 }
 
 pub fn encode_list(items: &[Checkpoint]) -> String {
     let rows = items
         .iter()
         .map(|c| {
+            let missing: Vec<_> = c.missing.iter().take(MISSING).map(|n| quote(n)).collect();
+            let missing = match missing.is_empty() {
+                true => String::new(),
+                false => format!(r#","missing":[{}]"#, missing.join(",")),
+            };
             format!(
-                r#"{{"id":{},"at":{},"label":{},"tree":{}}}"#,
+                r#"{{"id":{},"at":{},"label":{},"tree":{}{missing}}}"#,
                 quote(&c.id),
                 c.at,
                 quote(&c.label),
@@ -545,6 +686,10 @@ pub fn decode_list(v: &Value<'_>) -> Vec<Checkpoint> {
                 at: x["at"].number().unwrap_or(0),
                 label: clean(x["label"].text()),
                 tree,
+                missing: {
+                    let names = x["missing"].items().iter().take(MISSING);
+                    names.map(|n| n.text().to_owned()).collect()
+                },
             })
         })
         .collect()

@@ -149,6 +149,18 @@ fn named(key: Named, held: Modifiers, mode: TermMode) -> Option<String> {
         _ => return None,
     })
 }
+/// A sign that a dead key has kept back, and then what the key after it says itself.
+fn late(p: &Press, mode: TermMode) -> Option<String> {
+    let sign = crate::shortcuts::waited(p.key, p.text, p.held)?;
+    match p.key {
+        Key::Named(Named::Space) => Some(sign.to_owned()),
+        Key::Named(key) => {
+            let own = named(*key, p.held & Modifiers::SHIFT, mode)?;
+            Some(format!("{sign}{own}"))
+        }
+        _ => None,
+    }
+}
 /// The number block, for a program that wants to tell it from the other keys. Its digits
 /// stay digits: whoever has switched them on means them.
 fn block(p: &Press) -> Option<String> {
@@ -225,8 +237,9 @@ fn on(p: &Press, mode: TermMode, marked: bool, mac: bool) -> Means {
     if p.held.logo() {
         return Means::Nothing;
     }
-    let pad = mode.contains(TermMode::APP_KEYPAD).then(|| block(p));
-    let signs = pad.flatten().or_else(|| match p.key {
+    let pad = || mode.contains(TermMode::APP_KEYPAD).then(|| block(p));
+    let signs = late(p, mode).or_else(|| pad().flatten());
+    let signs = signs.or_else(|| match p.key {
         Key::Named(key) => named(*key, p.held, mode),
         _ => None,
     });
@@ -346,6 +359,32 @@ mod tests {
         }
         // Nothing is typed by it, so it is Ctrl and Alt.
         assert_eq!(bytes(char("a"), "", altgr, TermMode::NONE), "\x1b\x01");
+    }
+    #[test]
+    fn a_sign_that_waited_for_the_next_key_is_typed() {
+        let altgr = Modifiers::CTRL | Modifiers::ALT;
+        let (space, enter) = (Key::Named(Named::Space), Key::Named(Named::Enter));
+        let lines = TermMode::LINE_FEED_NEW_LINE;
+        for (key, text, held, mode, wanted) in [
+            (&space, "~", NONE, TermMode::NONE, "~"),
+            (&space, "^", NONE, TermMode::NONE, "^"),
+            (&space, "`", NONE, TermMode::NONE, "`"),
+            (&space, "~", altgr, TermMode::NONE, "~"),
+            (&enter, "^\r", NONE, TermMode::NONE, "^\r"),
+            (&enter, "^\r", NONE, lines, "^\r\n"),
+            (&enter, "~\r", altgr, TermMode::NONE, "~\r"),
+            // Nothing waited.
+            (&space, " ", NONE, TermMode::NONE, " "),
+            (&space, " ", altgr, TermMode::NONE, "\x1b\0"),
+            (&space, " ", Modifiers::ALT, TermMode::NONE, "\x1b "),
+            (&space, "\0", Modifiers::CTRL, TermMode::NONE, "\0"),
+            (&enter, "\r", NONE, TermMode::NONE, "\r"),
+            (&enter, "\r", NONE, lines, "\r\n"),
+            (&enter, "\r", Modifiers::ALT, TermMode::NONE, "\x1b\r"),
+        ] {
+            let told = bytes(key.clone(), text, held, mode);
+            assert_eq!(told, wanted, "{key:?} {text:?} {held:?}");
+        }
     }
     #[test]
     fn letters_with_ctrl_become_their_signs() {

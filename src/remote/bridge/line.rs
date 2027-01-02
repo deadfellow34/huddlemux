@@ -5,23 +5,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 type Shut = Arc<Mutex<bool>>;
-pub(super) struct Sender<T> {
+pub(in crate::remote) struct Sender<T> {
     jobs: mpsc::SyncSender<T>,
     shut: Shut,
 }
-pub(super) struct Receiver<T> {
+pub(in crate::remote) struct Receiver<T> {
     jobs: mpsc::Receiver<T>,
     shut: Shut,
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Refused<T> {
+pub(in crate::remote) enum Refused<T> {
     /// One already waits there.
     Full,
     /// Nobody reads it any more, and this needs a new line.
     Shut(T),
 }
 
-pub(super) fn line<T>() -> (Sender<T>, Receiver<T>) {
+pub(in crate::remote) fn line<T>() -> (Sender<T>, Receiver<T>) {
     let (send, receive) = mpsc::sync_channel(1);
     let shut = Shut::default();
     let sender = Sender {

@@ -283,6 +283,17 @@ pub fn stop_speaking() {
     }
 }
 
+/// The text comes from an assistant, and PowerShell knows more signs than one that end a text in
+/// quotes. So the script is always the same, and it reads the text from its environment.
+#[cfg(any(windows, test))]
+fn windows_reader(spoken: &str) -> Command {
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; \
+        (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:HUDDLEMUX_SPEAK)";
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("HUDDLEMUX_SPEAK", spoken);
+    c
+}
 pub fn speak(text: &str) -> Result<(), String> {
     stop_speaking();
     let spoken: String = clean(text).chars().take(1200).collect();
@@ -296,7 +307,8 @@ pub fn speak(text: &str) -> Result<(), String> {
     let child = {
         let mut c = Command::new("say");
         system::background(&mut c)
-            .arg(&spoken)
+            // A text that begins with a dash is no option.
+            .args(["--", &spoken])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -305,14 +317,8 @@ pub fn speak(text: &str) -> Result<(), String> {
     };
     #[cfg(windows)]
     let child = {
-        let safe = spoken.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; \
-             (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"
-        );
-        let mut c = Command::new("powershell");
+        let mut c = windows_reader(&spoken);
         system::background(&mut c)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -323,7 +329,8 @@ pub fn speak(text: &str) -> Result<(), String> {
     let child = {
         let mut c = Command::new("spd-say");
         system::background(&mut c)
-            .arg(&spoken)
+            // A text that begins with a dash is no option.
+            .args(["--", &spoken])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -551,6 +558,24 @@ fn make_salt() -> [u8; 16] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_is_read_aloud_is_never_a_part_of_the_script() {
+        // PowerShell ends a text in quotes at each of these signs.
+        for quote in [
+            '\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '"', '`', '$',
+        ] {
+            let spoken = format!("Claude{quote}un yanıtı{quote}); Get-Date; ({quote}son");
+            let c = windows_reader(&spoken);
+            let script: Vec<_> = c.get_args().map(|a| a.to_string_lossy()).collect();
+            let script = script.join(" ");
+            assert!(
+                !script.contains("Get-Date") && !script.contains("Claude"),
+                "{script}"
+            );
+            let mut given = c.get_envs().filter_map(|(_, value)| value);
+            assert!(given.any(|value| value.to_string_lossy() == spoken));
+        }
+    }
     #[test]
     fn trusted_projects_stay_when_their_list_cannot_be_read() {
         let base = std::env::temp_dir().join(format!("hm-trusted-{}", std::process::id()));

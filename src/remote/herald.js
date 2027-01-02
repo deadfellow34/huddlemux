@@ -37,8 +37,8 @@ const herald = {
   /** One note for each chat: the newest news of it takes the place of the last. */
   async tell({ chat, title, kind }) {
     if (!this.on || !document.hidden) return
-    const options = { body: kind, tag: `chat-${chat}`, renotify: true, data: { chat } }
-    await this.worker.showNotification(title || "Yeni sohbet", options).catch(() => {})
+    const options = { body: say(kind), tag: `chat-${chat}`, renotify: true, data: { chat } }
+    await this.worker.showNotification(title || say("Yeni sohbet"), options).catch(() => {})
   },
 }
 /** Hears from the worker which chat was chosen on a note. */

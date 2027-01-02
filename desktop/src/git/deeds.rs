@@ -198,6 +198,7 @@ impl App {
             paths: repo.chosen().map(|c| c.path.clone()).collect(),
             parts: repo.parts(),
             branch: repo.branch.as_deref().map(branch_name),
+            on: repo.on(),
             amend: repo.amend.as_ref().map(|a| a.oid.clone()),
         };
         if !is_far(&dir) {
@@ -208,6 +209,9 @@ impl App {
         ask["message"] = json!(repo.message.text().trim());
         ask["branch"] = json!(repo.branch.as_deref().map(branch_name));
         ask["amend"] = json!(repo.amend.as_ref().map(|a| &a.oid));
+        if let Some(on) = repo.on() {
+            ask["on"] = json!(on)
+        }
         if let Some(review) = review {
             ask["review"] = json!(review)
         }

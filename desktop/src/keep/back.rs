@@ -443,11 +443,13 @@ impl App {
             return Task::none();
         };
         t.loading = false;
-        if !t.docs.is_empty() {
+        let mark = self.keep.marks.entry(id).or_default();
+        if t.docs.iter().any(crate::app::Doc::sent_here)
+            || !t.docs.is_empty() && mark.gone.is_empty()
+        {
             // It was used meanwhile, and the history would take that away.
             return Task::none();
         }
-        let mark = self.keep.marks.entry(id).or_default();
         let gone = std::mem::take(&mut mark.gone);
         if !gone.is_empty() {
             if !look.folder {
@@ -470,7 +472,8 @@ impl App {
         );
         self.keep.say(t, &words);
         self.keep.marks.entry(id).or_default().gone = words;
-        Task::none()
+        // What was said in it can be read all the same.
+        Self::load_history(t, true)
     }
     /// The folder of the chat in view was gone. The user was somewhere else and
     /// may have put it back. Nothing moves until it is found.
@@ -479,7 +482,7 @@ impl App {
         let mark = self.keep.marks.get(&t.id);
         let gone = mark.is_some_and(|m| !m.gone.is_empty());
         // Whoever writes in it nevertheless sees what became of that.
-        if !gone || t.busy || !t.docs.is_empty() {
+        if !gone || t.busy || t.docs.iter().any(crate::app::Doc::sent_here) {
             return Task::none();
         }
         let (id, chat) = (t.id, t.chat.clone());
@@ -709,7 +712,7 @@ impl App {
             tab.cancelled = true;
             tab.apply_output(Output::Done(Box::new(tab.chat.clone()), Err(String::new())))
         }
-        self.keep.stash = Some(Stash {
+        self.keep.stash.push(Stash {
             tab: Box::new(tab),
             place,
             told: false,
@@ -723,27 +726,33 @@ impl App {
         {
             self.shelve(entry)
         }
-        let open = |id: u64| self.tabs.iter().position(|t| t.id == id);
-        match &mut self.keep.stash {
-            Some(s) if !s.told => {
-                if let Some(i) = open(s.tab.id) {
-                    if let Some(s) = self.keep.stash.take() {
-                        self.tabs[i] = *s.tab
-                    }
-                    return;
+        for mut s in std::mem::take(&mut self.keep.stash) {
+            let id = s.tab.id;
+            if s.told {
+                if self.offers_back(id) {
+                    self.keep.stash.push(s)
                 }
-                s.told = true;
-                let words = if s.tab.docs.is_empty() {
-                    "Gönderilmemiş sohbet kapatıldı."
-                } else {
-                    "Yanıtsız kalan sohbet kapatıldı."
-                };
-                let toast = Toast::new(words).action("Geri al", Event::Back.into());
-                let _ = self.toast(toast);
+                continue;
             }
-            Some(_) if self.toast.is_none() => self.keep.stash = None,
-            _ => {}
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.tabs[i] = *s.tab;
+                continue;
+            }
+            s.told = true;
+            let words = if s.tab.docs.is_empty() {
+                "Gönderilmemiş sohbet kapatıldı."
+            } else {
+                "Yanıtsız kalan sohbet kapatıldı."
+            };
+            self.keep.stash.push(s);
+            let toast = Toast::new(words).action("Geri al", Event::Back(id).into());
+            let _ = self.toast(toast);
         }
+    }
+    /// A message over the page, or one that waits for its turn there, can bring this chat back.
+    fn offers_back(&self, id: u64) -> bool {
+        let mut all = self.toast.iter().chain(&self.waiting_toasts);
+        all.any(|t| matches!(t.does(), Some(Msg::Keep(Event::Back(i))) if *i == id))
     }
     /// The computer `old` is called `id` now. What was written in its chats goes along.
     pub(crate) fn keep_follows(&mut self, old: &str, id: &str) -> Task<Msg> {
@@ -765,11 +774,11 @@ impl App {
         shelf.push(new);
         *shelf = bounded(std::mem::take(shelf))
     }
-    pub(super) fn bring_back(&mut self) -> Task<Msg> {
-        self.toast = None;
-        let Some(Stash { tab, place, .. }) = self.keep.stash.take() else {
+    pub(super) fn bring_back(&mut self, id: u64) -> Task<Msg> {
+        let Some(i) = self.keep.stash.iter().position(|s| s.tab.id == id) else {
             return focus();
         };
+        let Stash { tab, place, .. } = self.keep.stash.remove(i);
         let far = |t: &Tab| t.ssh.as_ref().map(|s| s.space.clone());
         let t = self.current();
         if blank(t) && far(t) == far(&tab) {

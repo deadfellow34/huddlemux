@@ -13,6 +13,7 @@ use crate::{
 };
 use huddlemux_core::{
     accounts::Account,
+    agents::Agent,
     chat::Chat,
     connection::Connection,
     handoff::{Topic, Transfer},
@@ -366,7 +367,7 @@ impl Tab {
             || self.docs.iter().any(|d| {
                 d.attempt
                     .as_ref()
-                    .is_some_and(|a| a.agents.iter().any(|x| x.status.live()))
+                    .is_some_and(|a| a.agents.iter().any(Agent::bound))
             })
     }
 

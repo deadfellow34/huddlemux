@@ -70,8 +70,11 @@ struct Taken {
     settings: BTreeMap<String, String>,
 }
 impl Taken {
-    fn read(dir: &Path) -> Self {
-        let data = small_or_large(&dir.join(TAKEN), LARGEST).unwrap_or_default();
+    fn read(dir: &Path) -> io::Result<Self> {
+        let data = match small_or_large(&dir.join(TAKEN), LARGEST) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            data => data?,
+        };
         let v = json::parse(&data).unwrap_or(Value::Null);
         let mut taken = Self::default();
         if let Value::Object(all) = &v["files"] {
@@ -86,7 +89,7 @@ impl Taken {
                 .map(|(name, value)| (name.to_string(), value.encode()));
             taken.settings = all.collect()
         }
-        taken
+        Ok(taken)
     }
     fn encode(&self) -> String {
         let files = self.files.iter();
@@ -137,13 +140,19 @@ fn sum(text: &[u8]) -> String {
     });
     format!("{sum:016x}")
 }
-/// The text of a file of the ordinary folder. None when there is none, or none to be read.
-fn text(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() <= LARGEST)?;
-    let text = fs::read_to_string(path).ok()?;
-    (meta.len() > 0).then_some(text)
+/// The text of a file of the ordinary folder. None when there is none, or nothing in it. One
+/// that cannot be read at this moment is an error: it does not say that something is gone.
+fn text(path: &Path) -> io::Result<Option<String>> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > LARGEST {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let text = fs::read_to_string(path)?;
+    Ok((!text.is_empty()).then_some(text))
 }
 
 impl Shelf {
@@ -157,7 +166,10 @@ impl Shelf {
         let failed = |e: io::Error| format!("Hesabın ayarları hazırlanamadı. {e}");
         // Two chats can begin at the same time.
         let _lock = system::lock(&dir.join("lock"), true)?;
-        let mut taken = Taken::read(&dir);
+        // Without it our own words would count as those of somebody else from now on.
+        let Ok(mut taken) = Taken::read(&dir) else {
+            return Ok(Left::default());
+        };
         let before = taken.encode();
         let mut left = Left::default();
         match p {
@@ -170,10 +182,12 @@ impl Shelf {
                 );
                 links::each(&usual, &home, "skills", &mut left);
                 let words = usual.join("CLAUDE.md");
-                let words = words.is_file().then(|| imported(&words)).flatten();
-                taken
-                    .file(&home, "CLAUDE.md", words.as_deref())
-                    .map_err(failed)?;
+                if words.try_exists().is_ok() {
+                    let words = words.is_file().then(|| imported(&words)).flatten();
+                    taken
+                        .file(&home, "CLAUDE.md", words.as_deref())
+                        .map_err(failed)?
+                }
                 settings::take(&usual, &home, &mut taken, &mut left).map_err(failed)?;
                 left.servers = servers::read(&usual, None).left
             }
@@ -191,15 +205,17 @@ impl Shelf {
     }
     /// The file with the tool servers of the user for this folder, for Claude Code only. It
     /// keeps them among notes of its own, so they are told with each start.
-    fn servers(&self, id: Account, cwd: &Path) -> Result<Option<PathBuf>, String> {
+    pub(super) fn servers(&self, id: Account, cwd: &Path) -> Result<Option<PathBuf>, String> {
         let Some(usual) = &self.claude else {
-            return Ok(None);
-        };
-        let Some(text) = servers::read(usual, Some(cwd)).text else {
             return Ok(None);
         };
         let dir = self.dir(Provider::Claude, id).join("servers");
         let file = dir.join(format!("{}.json", sum(cwd.as_os_str().as_encoded_bytes())));
+        let found = servers::read(usual, Some(cwd));
+        let Some(text) = found.text else {
+            // The last ones go on while nobody can say which there are.
+            return Ok(Some(file).filter(|file| found.unclear && file.is_file()));
+        };
         let known = small_or_large(&file, LARGEST).is_ok_and(|old| old == text.as_bytes());
         if !known {
             let done = system::private(&dir).and_then(|()| system::atomic(&file, text.as_bytes()));

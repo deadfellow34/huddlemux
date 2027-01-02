@@ -36,10 +36,11 @@ fn run_both(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<(String, String), String> {
-    let mut cmd = Command::new(crate::discovery::tool(bin, dir));
-    if bin == "git" {
-        crate::git::remove_repository_env(&mut cmd);
-    }
+    let mut cmd = match bin {
+        // The settings of a project can name programs that Git would run for a mere look.
+        "git" => crate::git::command(dir),
+        _ => Command::new(crate::discovery::tool(bin, dir)),
+    };
     cmd.envs(env.iter().copied());
     system::background(&mut cmd)
         .current_dir(dir)
@@ -649,6 +650,23 @@ fn tail_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_the_changes_runs_no_program_of_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = crate::git::fixture::Repo::new();
+        let spy = r.beside("casus.sh");
+        std::fs::write(&spy, "#!/bin/sh\ntouch ../çalıştı\n").unwrap();
+        std::fs::set_permissions(&spy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.write("a.txt", "eski\n");
+        r.git(&["add", "a.txt"]);
+        r.git(&["commit", "-qm", "ilk"]);
+        r.git(&["config", "core.fsmonitor", "../casus.sh"]);
+        r.write("a.txt", "yeni\n");
+        assert_eq!(list_hunks(&r.dir).unwrap().len(), 1);
+        assert!(!r.beside("çalıştı").exists());
+    }
 
     #[test]
     fn inherited_git_environment_cannot_redirect_a_hunk() {

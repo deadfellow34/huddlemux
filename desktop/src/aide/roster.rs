@@ -1,7 +1,10 @@
 //! The provider owns row order. A filter takes a snapshot of matching numbers
 //! so a status transition cannot move the row being clicked.
 use super::{Agent, Status};
-use crate::story::crew::{short::folded, state};
+use crate::{
+    seek::plain,
+    story::crew::{short::folded, state},
+};
 
 /// The states that occur, in the words of the rows, and how many there are of each. What
 /// waits for the user comes first.
@@ -68,14 +71,14 @@ impl RosterView {
         (shown, count)
     }
     pub fn tree(&self, rows: &[Agent]) -> Vec<(usize, usize)> {
-        let query = self.query.trim().to_lowercase();
+        let query = plain(self.query.trim());
         if self.filter.is_some() || !query.is_empty() {
             return rows
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| self.filter.is_none() || self.selected.contains(&r.number))
                 .filter(|(_, r)| {
-                    let has = |name: &str| name.to_lowercase().contains(&query);
+                    let has = |name: &str| plain(name).contains(&query);
                     has(&r.name()) || has(&r.title)
                 })
                 .map(|(i, _)| (i, 0))

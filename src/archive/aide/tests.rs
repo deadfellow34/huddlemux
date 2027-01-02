@@ -84,6 +84,65 @@ fn a_log_is_found_only_beside_its_chat() {
         assert_eq!(beside(&log, id), None, "{id}")
     }
 }
+/// A chat of this folder with its log, and the index that knows both.
+fn kept(dir: &Dir, id: &str) -> (Index, Chat) {
+    let row = format!("{{\"sessionId\":\"{id}\",\"cwd\":{:?}}}\n", dir.0);
+    dir.write(&format!("projects/p/{id}.jsonl"), &row);
+    let mut index = Index::of(vec![]);
+    index.at(&dir.0);
+    let mut chat = Chat::at(Connection::Claude, dir.0.clone(), None).unwrap();
+    chat.id = Some(id.into());
+    (index, chat)
+}
+#[test]
+fn a_sub_agent_of_any_turn_is_found_by_its_alias_and_only_for_its_own_chat() {
+    let dir = Dir::new("alias");
+    let (index, chat) = kept(&dir, "s1");
+    let (_, other) = kept(&dir, "s2");
+    let own = dir.write("projects/p/s1/subagents/agent-a1.jsonl", "");
+    let run = dir.write("projects/p/s1/subagents/workflows/wf_1/agent-b2.jsonl", "");
+    let find = |chat: &Chat, id: &str| find_alias(&index, chat, &crate::chores::alias(id));
+    assert_eq!(find(&chat, "a1"), Some(("a1".into(), own)));
+    assert_eq!(find(&chat, "b2"), Some(("b2".into(), run)));
+    assert_eq!((find(&chat, "c3"), find(&other, "a1")), (None, None));
+    // Only the alias is a name for it here.
+    assert_eq!(find_alias(&index, &chat, "a1"), None);
+    #[cfg(unix)]
+    {
+        let secret = dir.write("geheim.jsonl", "");
+        let link = dir.0.join("projects/p/s1/subagents/agent-d4.jsonl");
+        std::os::unix::fs::symlink(secret, link).unwrap();
+        assert_eq!(find(&chat, "d4"), None);
+    }
+}
+#[test]
+fn a_sub_agent_of_codex_belongs_to_the_chat_at_the_top() {
+    let dir = Dir::new("under");
+    let add = |id: &str, more: &str| {
+        let head = format!(r#"{{"type":"session_meta","payload":{{"id":"{id}"{more}}}}}"#);
+        dir.write(&format!("2026/12/29/rollout-a-{id}.jsonl"), &(head + "\n"))
+    };
+    let child = |parent: &str| {
+        format!(r#","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent}"}}}}}}"#)
+    };
+    add("t-0", "");
+    add("t-1", &child("t-0"));
+    let deep = add("t-2", &child("t-1"));
+    let told = add("t-3", &format!(r#","session_id":"t-0"{}"#, child("t-2")));
+    let run = add("t-4", r#","originator":"codex_exec""#);
+    // Two that name each other have no chat.
+    let round = add("t-5", &child("t-6"));
+    add("t-6", &child("t-5"));
+    let of = |id: &str, path: &Path, chat: &str| under(&dir.0, id, path, chat);
+    assert!(of("t-2", &deep, "t-0") && of("t-3", &told, "t-0"));
+    assert!(!of("t-2", &deep, "t-9") && !of("t-4", &run, "t-0"));
+    assert!(!of("t-5", &round, "t-0"));
+    let find = |id: &str, chat: &str| thread_alias(&dir.0, &crate::chores::alias(id), chat);
+    assert_eq!(find("t-2", "t-0"), Some(("t-2".into(), deep)));
+    assert_eq!((find("t-2", "t-9"), find("t-7", "t-0")), (None, None));
+    assert_eq!(find("t-0", "t-0"), None, "the chat itself is no sub-agent");
+}
+
 fn codex(ordinal: u64, kind: &str, payload: &str) -> String {
     format!(
         "{{\"timestamp\":\"2026-12-01T10:00:00.000Z\",\"ordinal\":{ordinal},\"type\":\"{kind}\",\"payload\":{payload}}}\n"
@@ -340,6 +399,10 @@ fn a_thread_that_huddlemux_runs_for_another_assistant_is_one_as_well() {
     // A chat that the user has begun is none.
     fs::write(&own, head(r#","thread_source":"user""#)).unwrap();
     assert_eq!(thread(&dir.0, "t-1", 0), None);
+    // One that a command of the chat has started stands among its sub-agents.
+    let run = head(r#","thread_source":"user","originator":"codex_exec""#);
+    fs::write(&own, run).unwrap();
+    assert_eq!(thread(&dir.0, "t-1", 0), Some(own.clone()));
     let mut chat = Chat::at(crate::connection::Connection::Claude, "/".into(), None).unwrap();
     chat.id = Some("lead".into());
     assert_eq!(kept_by(&chat, None).id.as_deref(), Some("lead"));

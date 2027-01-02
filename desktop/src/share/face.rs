@@ -24,9 +24,13 @@ const PERMIT_CSS: &str = include_str!("../../../src/remote/permit.css");
 const PERMIT: &str = include_str!("../../../src/remote/permit.js");
 const HERALD: &str = include_str!("../../../src/remote/herald.js");
 const ATTACH: &str = include_str!("../../../src/remote/attachments.js");
+const WORDS: &str = include_str!("../../../src/remote/words.js");
+const SPEAK: &str = include_str!("../../../src/remote/speak.js");
 const ATTACH_CSS: &str = include_str!("../../../src/remote/attachments.css");
 /// The scripts of both pages, in the order in which they are joined.
-const SCRIPTS: [&str; 8] = [RENDER, PARTS, STEPS, FACTS, FEED, PERMIT, HERALD, ATTACH];
+const SCRIPTS: [&str; 10] = [
+    RENDER, PARTS, STEPS, FACTS, FEED, PERMIT, HERALD, ATTACH, WORDS, SPEAK,
+];
 /// What each page adds: its name, its markup, its look and what it does.
 const PAGES: [[&str; 4]; 2] = [
     [

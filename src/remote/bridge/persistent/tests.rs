@@ -85,6 +85,45 @@ fn the_page_of_a_helper_outlives_its_owner() {
 }
 
 #[test]
+fn an_owner_tells_this_computer_alone_where_something_works() {
+    let (host, _) = super::super::worker::ready(Provider::Claude);
+    let row = r#"{"number":1,"status":"Çalışıyor","outside":true,"ms":0,"history":[]}"#;
+    let mut row = Agent::decode(&json::parse(row.as_bytes()).unwrap()).unwrap();
+    row.place = Some("/ajanlar/harita".into());
+    host.progress.lock().unwrap().agents = vec![row.clone()];
+    let (mut slot, _) = super::super::worker::ready(Provider::Claude);
+    slot.detached = Some(gone());
+    let (mut client, mut owner) = UnixStream::pair().unwrap();
+    let body = format!(r#"{{"agents":[{}]}}"#, crate::agents::encode(&[row]));
+    respond(&mut owner, &host, true, Ok(body)).unwrap();
+    let told = exchange(&mut slot, &mut client, "{}", &mut false).unwrap();
+    assert!(!told.contains("harita"), "{told}");
+    assert_eq!(slot.places_apart(), [PathBuf::from("/ajanlar/harita")]);
+}
+
+#[test]
+fn an_owner_stays_for_what_a_command_has_started_and_nothing_waits_for_a_dead_one() {
+    let mut slot = Slot::new(Chat::new(Provider::Claude, None).unwrap());
+    let row = r#"{"number":1,"status":"Çalışıyor","outside":true,"ms":0,"history":[]}"#;
+    let row = Agent::decode(&json::parse(row.as_bytes()).unwrap()).unwrap();
+    slot.progress.lock().unwrap().agents = vec![row];
+    let (root, door, base) = run();
+    let release = format!(r#"{{"op":"{}"}}"#, warm::RELEASE);
+    let release = json::parse(release.as_bytes()).unwrap();
+    command(&root, &mut slot, &mut Readers::default(), &release).unwrap();
+    // Another window still looks at it.
+    assert_eq!(slot.places_apart().len(), 1);
+    assert!(!over(&slot, Instant::now()));
+
+    slot.detached = Some(gone());
+    let poll = json::parse(br#"{"op":"poll"}"#).unwrap();
+    assert!(proxy(&mut slot, &poll, false).is_err());
+    assert!(slot.places_apart().is_empty(), "nobody tells of its end");
+    drop(door);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn a_message_that_was_given_up_is_never_begun() {
     let (root, door, base) = run();
     let ticket = &door.ticket;

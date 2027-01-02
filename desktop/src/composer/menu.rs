@@ -25,8 +25,10 @@ use iced::{
     Alignment::Center,
     Length::{Fill, Shrink},
     Padding, Task,
+    event::Status,
     font::Weight,
-    widget::{Column, button, column, container, operation, row, scrollable, space},
+    keyboard::{Event::KeyPressed, Key, key::Named},
+    widget::{Column, button, column, container, operation, responsive, row, scrollable, space},
 };
 use std::borrow::Cow;
 
@@ -512,8 +514,14 @@ impl App {
     }
 
     pub fn choices(&self, c: Ink) -> Option<El<'_>> {
-        let t = self.current();
         let rows = self.picker()?;
+        // After a monitor or DPI change, the last resize event may describe
+        // a different page than the one containing the measured composer.
+        Some(responsive(move |area| self.choice_menu(c, &rows, area)).into())
+    }
+
+    fn choice_menu(&self, c: Ink, rows: &[Choice], area: iced::Size) -> El<'_> {
+        let t = self.current();
         let search = matches!(self.menu, Some(Menu::Model | Menu::Providers));
         let custom = self.menu == Some(Menu::CustomLimit);
         let title = match self.menu {
@@ -527,7 +535,7 @@ impl App {
             Some(Menu::Drafts) => "Kenardaki taslaklar",
             _ => "",
         };
-        let at = self.highlighted(&rows);
+        let at = self.highlighted(rows);
         let tall: f32 = rows.iter().map(Choice::height).sum();
         let mut list = Column::new().width(Fill);
         if rows.is_empty() {
@@ -544,7 +552,7 @@ impl App {
             };
             list = list.push(container(small(words, c.muted)).padding(12))
         }
-        for (i, choice) in rows.into_iter().enumerate() {
+        for (i, choice) in rows.iter().cloned().enumerate() {
             if !choice.head.is_empty() {
                 if i > 0 {
                     list = list.push(line(c))
@@ -562,9 +570,9 @@ impl App {
         // Without its bounds yet, the box is somewhere near the bottom.
         let b = self.in_page(t.composer_bounds);
         let top = if b.height > 0. {
-            b.y
+            b.y.min(area.height)
         } else {
-            self.height - 150.
+            area.height - 150.
         };
         let rest = self.menu.is_none() && self.some_files_missing();
         let chrome = 16.
@@ -579,25 +587,25 @@ impl App {
             _ => GAP,
         };
         let under = b.y + b.height + foot;
-        let below = self.height - under - EDGE - chrome;
+        let below = area.height - under - EDGE - chrome;
         // A list of modes is short, and one wants to see them all beside each other.
         let least = match self.menu {
-            Some(Menu::Mode) => tall.min(self.height - 2. * EDGE - chrome),
+            Some(Menu::Mode) => tall.min(area.height - 2. * EDGE - chrome),
             _ => 3. * ROW,
         };
         // A short window has too little room on both sides of the box; cover it instead.
         let (room, side) = if b.height > 0. && below > above && below >= least {
             (below, Side::Below(under))
         } else if above >= least {
-            (above, Side::Above(self.height - top + GAP))
+            (above, Side::Above(area.height - top + GAP))
         } else {
-            (self.height - 2. * EDGE - chrome, Side::Above(EDGE))
+            (area.height - 2. * EDGE - chrome, Side::Above(EDGE))
         };
         let most = match self.menu {
             Some(Menu::Mode | Menu::Place) => room,
             _ => 10.5 * ROW,
         };
-        let height = tall.max(ROW + 8.).min(room).min(most);
+        let height = tall.max(ROW + 8.).min(room).min(most).max(0.);
         let mut body = Column::new();
         if !title.is_empty() {
             body = body.push(
@@ -646,8 +654,8 @@ impl App {
             Some(Menu::Effort | Menu::Mode | Menu::AgentLimit | Menu::CustomLimit) => 300.,
             _ => 480.,
         };
-        let width = f32::min(wide, self.width - 2. * EDGE);
-        let left = b.x.clamp(EDGE, (self.width - width - EDGE).max(EDGE));
+        let width = f32::min(wide, area.width - 2. * EDGE).max(0.);
+        let left = b.x.clamp(EDGE, (area.width - width - EDGE).max(EDGE));
         let place = Padding::ZERO.left(left);
         let from = match side {
             Side::Above(_) => 10.,
@@ -655,10 +663,10 @@ impl App {
         };
         let card =
             container(self.arrives(card(body, width, c), from, crate::motion::Veil::card(c)));
-        Some(match side {
+        match side {
             Side::Above(bottom) => card.align_bottom(Fill).padding(place.bottom(bottom)).into(),
             Side::Below(top) => card.align_top(Fill).padding(place.top(top)).into(),
-        })
+        }
     }
 }
 /// Where a menu stands, by its distance from the lower or the upper edge of the window.
@@ -733,10 +741,97 @@ fn choice_row<'a>(choice: Choice, active: bool, c: Ink) -> El<'a> {
         .into()
 }
 
+/// The keys of an open menu, wherever the keyboard is. Enter counts only where nothing took
+/// it: a field or a button that has the keyboard does its own work with it.
+pub(crate) fn key(event: &iced::Event, status: Status) -> Option<Msg> {
+    match event {
+        iced::Event::Keyboard(KeyPressed {
+            key: Key::Named(k @ (Named::ArrowDown | Named::ArrowUp)),
+            ..
+        }) => Some(Msg::Navigate(*k == Named::ArrowDown)),
+        iced::Event::Keyboard(KeyPressed {
+            key: Key::Named(Named::Enter),
+            repeat: false,
+            ..
+        }) => (status == Status::Ignored).then_some(Msg::MenuEnter),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Enter as the window hears it: first the fields, then the open menu.
+    fn enter(a: &mut App, w: &mut crate::testing::Window) {
+        use iced::keyboard::{Location, Modifiers, key::NativeCode, key::Physical};
+        let listens = a.menu.is_some();
+        for msg in w.key(a, Named::Enter, Modifiers::empty()) {
+            let _ = a.update(msg);
+        }
+        let status = match w.taken {
+            true => Status::Captured,
+            false => Status::Ignored,
+        };
+        let press = KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let heard = key(&iced::Event::Keyboard(press), status).filter(|_| listens);
+        if let Some(msg) = heard {
+            let _ = a.update(msg);
+        }
+    }
+    #[test]
+    fn enter_chooses_once_wherever_the_keyboard_is() {
+        use crate::{testing::Window, toast::Toast};
+        // The list over the message box, which has the keyboard, and the menu of its button.
+        for typed in [true, false] {
+            let mut a = App::new().0;
+            let mut w = Window::new();
+            w.texts(&a);
+            match typed {
+                true => a.tab().draft = iced::widget::text_editor::Content::with_text("/mod"),
+                false => drop(a.update(Msg::Menu(Menu::Commands))),
+            }
+            let rows = a.picker().unwrap();
+            a.cursor = rows.iter().position(|row| row.title == "/model");
+            w.texts(&a);
+            w.focus(&a);
+            w.settle(&mut a);
+            enter(&mut a, &mut w);
+            assert_eq!((w.taken, a.menu), (typed, Some(Menu::Model)));
+            // The field that searches the models leaves Enter to the menu.
+            let _ = a.update(Msg::QueryModel("o".into()));
+            w.texts(&a);
+            w.settle(&mut a);
+            w.carry(&a, crate::layer::take("model-search"));
+            assert!(a.chosen().is_some());
+            enter(&mut a, &mut w);
+            assert!(!w.taken && a.menu != Some(Menu::Model));
+        }
+        // The button of a message over the page has the keyboard. Nothing is chosen behind it.
+        let mut a = App::new().0;
+        let mut w = Window::new();
+        let _ = a.toast(Toast::new("Silindi").action("Geri al", Msg::Release));
+        let _ = a.update(Msg::Menu(Menu::Commands));
+        w.texts(&a);
+        w.settle(&mut a);
+        let on = |w: &mut Window| {
+            w.next(&a);
+            let heard = w.key(&a, Named::Enter, Default::default());
+            matches!(heard[..], [Msg::ToastAction])
+        };
+        assert!((0..5).any(|_| on(&mut w)));
+        enter(&mut a, &mut w);
+        assert!(a.toast.is_none());
+        assert_eq!(a.menu, Some(Menu::Commands));
+    }
     #[test]
     fn only_available_option_wins_over_an_inactive_selection() {
         let mut app = App::new().0;

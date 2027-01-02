@@ -88,6 +88,7 @@ impl Live {
         Some(Crew {
             agents: log.agents,
             seconds,
+            apart: 0,
         })
     }
     pub(crate) fn works(&self, key: &str) -> bool {

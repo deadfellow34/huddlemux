@@ -1,6 +1,6 @@
 //! Recheck the working tree after waiting for the backup list. Keep the old
 //! files until checkout has finished, never ask Git to overwrite a late save.
-use super::{Index, Move, NOTHING, clean};
+use super::{Index, Move, NOTHING, Taken, clean};
 use std::{fs, io, path::Path, time::SystemTime};
 
 const CHANGED: &str =
@@ -30,7 +30,7 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
 pub(super) fn checked(
     base: &Path,
     index: &Index<'_>,
-    before: &str,
+    before: &Taken,
     target: &str,
     moves: &[Move],
     backup: impl FnOnce() -> Result<(), String>,
@@ -44,8 +44,8 @@ pub(super) fn checked(
     // Start with a fresh index: the old one's cached timestamps could hide
     // a second save of the same size. Check ignored files again as well.
     let fresh = Index::new(base, index.top)?;
-    if fresh.work_tree()? != before
-        || fresh.changed(fresh.moves(before, target)?) != moves
+    if fresh.work_tree()? != *before
+        || fresh.changed(fresh.moves(&before.tree, target)?) != moves
         || moves.iter().any(|m| m.obstacle(index.top).is_some())
     {
         return Err(CHANGED.into());

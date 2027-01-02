@@ -341,6 +341,7 @@ impl App {
                 }
             }
             Act::Pick(place, change) => {
+                self.extra.welcome.touched |= self.welcome_open();
                 let known = self.extra.storage.0.entry(place.clone()).or_default();
                 (known.days, known.limit) = (None, None);
                 known.failure.clear();

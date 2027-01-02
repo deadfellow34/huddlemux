@@ -74,6 +74,10 @@ impl Renewal {
         }
         setup::installed()
     }
+    /// A setup is coming or has arrived.
+    pub(super) fn under_way(&self) -> bool {
+        matches!(self.step, Step::Loads { .. } | Step::Ready(_))
+    }
     fn stop(&mut self) {
         if let Step::Loads { stop, .. } = &self.step {
             stop.store(true, Relaxed)
@@ -135,6 +139,7 @@ impl App {
                     return Task::none();
                 };
                 // A toast can have led here. What happens now is on this page.
+                self.withdraw_standing();
                 let page = self.update(Msg::Preferences(SettingsTab::About));
                 let at = &mut self.about.renewal;
                 if !at.here() {

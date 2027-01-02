@@ -108,6 +108,28 @@ impl Commit {
             parts: vec![],
         })
     }
+    /// Refuses when another branch is open than the one that somebody has seen. An empty name
+    /// means that none was. Without one nothing is compared: an older window does not tell it.
+    pub fn on(self, seen: Option<&str>) -> Result<Self> {
+        let now = self.head.branch().unwrap_or_default();
+        // A window of another computer may have the name without its odd characters.
+        let Some(seen) = seen.filter(|seen| *seen != now && *seen != clean(now)) else {
+            return Ok(self);
+        };
+        let open = match &self.head {
+            Head::Branch(name) | Head::Unborn(name) => clean(name),
+            Head::Detached(id) => format!("ayrık HEAD {id}"),
+        };
+        Err(match seen {
+            "" => format!(
+                "Hiçbir dalda değilken commit edecektin, şimdi {open} açık. Listeye bakıp tekrar dene."
+            ),
+            seen => format!(
+                "{} dalına commit edecektin, şimdi {open} açık. Listeye bakıp tekrar dene.",
+                clean(seen)
+            ),
+        })
+    }
     /// The commit that the new one comes after. Empty for the first one.
     fn parent(&self) -> &str {
         self.last.as_ref().map_or(&self.oid, |last| &last.parent)

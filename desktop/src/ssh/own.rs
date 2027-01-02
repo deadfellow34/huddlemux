@@ -4,6 +4,7 @@
 use super::*;
 use crate::turn::Attempt;
 use huddlemux_core::{
+    agents::Agent,
     chores::{Chore, MAX},
     mode::Mode,
     remote::bridge::{CHORE_LOG, END_AGENT, OWN_TURNS},
@@ -162,7 +163,7 @@ impl Tab {
     pub(super) fn left_alone(&self) -> Option<Left> {
         let s = self.ssh.as_ref()?;
         let alone = s.beside != Beside::Nothing && s.delivery.live_ticket().is_some();
-        let rests = !self.busy && !s.uncertain && !self.crew_goes_on();
+        let rests = !self.busy && !s.uncertain && !self.crew_bound();
         (alone && rests).then(|| Left {
             offset: s.offset,
             changed: s.changed,
@@ -241,11 +242,20 @@ impl Tab {
         true
     }
     /// A sub-agent of the last answer, or of those that the assistant gave by itself after
-    /// it, still works.
+    /// it, still works. So does what a command there has started, and the host is asked about
+    /// that as well.
     pub(crate) fn crew_goes_on(&self) -> bool {
+        self.crew_has(|row| row.status.live())
+    }
+    /// The same without what a command has started: that is no part of the answer, which is
+    /// whole without it.
+    pub(super) fn crew_bound(&self) -> bool {
+        self.crew_has(Agent::bound)
+    }
+    fn crew_has(&self, works: impl Fn(&Agent) -> bool) -> bool {
         let last = self.docs.last().and_then(|d| d.attempt.as_deref());
-        let live = |a: &Attempt| a.agents.iter().any(|row| row.status.live());
-        last.is_some_and(|a| a.id == self.turn) && self.own_chain().any(live)
+        let any = |a: &Attempt| a.agents.iter().any(&works);
+        last.is_some_and(|a| a.id == self.turn) && self.own_chain().any(any)
     }
     /// Which mode counts there. An older host does not tell, and when an agent goes on by
     /// itself after the answer, that host goes back to the mode of the last message.

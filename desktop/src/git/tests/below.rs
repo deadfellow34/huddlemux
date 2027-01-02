@@ -453,3 +453,45 @@ fn a_broken_repository_of_the_project_is_no_choice() {
         a.current().git_error
     );
 }
+
+#[test]
+fn there_every_repository_keeps_its_message_and_its_run() {
+    let p = below(&["ana", "yan"]);
+    let mut a = far(&p);
+    let typed = |a: &App| a.current().far.message.text().trim().to_owned();
+    choose(&mut a, "ana");
+    super::there::say(&mut a, "Ana için");
+    let ana = a.git_place().unwrap();
+    choose(&mut a, "ana");
+    assert_eq!(typed(&a), "Ana için", "the same one again changes nothing");
+
+    // It is chosen while a commit in the other one is on its way.
+    let task = a.update(Call::Save.into());
+    choose(&mut a, "yan");
+    assert!(typed(&a).is_empty() && a.current().far.run.is_none());
+    assert!(a.git_work().next().is_some(), "it still runs");
+    super::there::say(&mut a, "Yan için");
+    // What follows for the first one goes to that one.
+    let wire = format!("{:?}", a.wire(&ana, false).unwrap());
+    assert!(wire.contains(r#""repo":"ana""#), "{wire}");
+    run(&mut a, task, own);
+    let last = |place: &str| p.git(&["-C", place, "log", "-1", "--format=%s"]);
+    assert_eq!(
+        (last("ana"), last("yan")),
+        ("Ana için".into(), "yan başladı".into())
+    );
+    assert!(a.git_work().next().is_none());
+    assert_eq!(typed(&a), "Yan için");
+    // The toast leads back to it, and the message is used up.
+    let there = Call::GoIn(ana, Box::new(Msg::Page(crate::app::Page::Git)));
+    send(&mut a, there);
+    assert_eq!(a.current().nested(), Some("ana"));
+    assert!(typed(&a).is_empty() && a.current().far.changes().is_empty());
+    choose(&mut a, "yan");
+    assert_eq!(typed(&a), "Yan için");
+    assert_eq!(paths_there(&a), ["a.txt"]);
+}
+fn paths_there(a: &App) -> Vec<&str> {
+    let changes = a.current().far.changes().iter();
+    changes.map(|c| c.path.as_str()).collect()
+}

@@ -182,6 +182,11 @@ impl Preview {
             engine.line.send(order)
         }
     }
+    /// Whether this is the page in view.
+    #[cfg(test)]
+    pub fn shows(&self, url: &str) -> bool {
+        self.live.url == url
+    }
     /// The keyboard writes into the page, so Tab belongs to it as well.
     pub fn typing(&self) -> bool {
         self.shared.typing.get()

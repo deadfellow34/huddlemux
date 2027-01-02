@@ -4,7 +4,7 @@ use super::patch::{inside, reached};
 use super::run::{self, Place};
 use super::{Path, PathBuf, Result};
 use crate::{cache::hash, model::clean};
-use std::{fs, ops::Range, sync::Arc};
+use std::{collections::HashMap, fs, ops::Range, sync::Arc};
 
 /// Larger texts are solved in an editor.
 const MOST: u64 = 32 * 1024 * 1024;
@@ -123,13 +123,36 @@ struct Spot {
     here: Range<usize>,
     there: Range<usize>,
 }
+/// So many signs are in a row of a mark, unless a project wants another number.
+pub(super) const ROW: usize = 7;
+/// How long the marks are in those of these files that have another length than usual.
+pub(super) fn rows(root: &Path, paths: &[&str]) -> Result<HashMap<String, usize>> {
+    let mut git = run::local(root);
+    git.args(["check-attr", "--stdin", "-z", "conflict-marker-size"]);
+    let names: String = paths.iter().map(|path| format!("{path}\0")).collect();
+    let answer = run::gather(&mut git, names.into_bytes())?;
+    if answer.code != Some(0) {
+        return Err(run::explain(&answer.err));
+    }
+    // The name of the file, that of the attribute, and its value.
+    let told: Vec<_> = answer.out.split(|b| *b == 0).collect();
+    let told = told.as_chunks().0.iter().filter_map(|[name, _, row]| {
+        let row = std::str::from_utf8(row).ok()?.parse().ok()?;
+        (row > 0).then(|| (String::from_utf8_lossy(name).into_owned(), row))
+    });
+    Ok(told.collect())
+}
 /// The sign of a line that Git writes around the versions. A longer row of the same signs is the
 /// underline of a heading, or the conflict inside of another one.
 pub fn mark(line: &[u8]) -> Option<u8> {
+    mark_of(line, ROW)
+}
+/// The same where a mark has so many signs.
+pub(super) fn mark_of(line: &[u8], size: usize) -> Option<u8> {
     let sign = *line.first()?;
     let row = line.iter().take_while(|b| **b == sign).count();
     let ends = line.get(row).is_none_or(u8::is_ascii_whitespace);
-    (b"<|=>".contains(&sign) && row == 7 && ends).then_some(sign)
+    (b"<|=>".contains(&sign) && row == size && ends).then_some(sign)
 }
 /// A conflict of which only the beginning was read.
 struct Open {
@@ -140,12 +163,12 @@ struct Open {
     there: Option<usize>,
 }
 /// Every conflict of a text, and the marks that are left over.
-fn spots(text: &[u8]) -> (Vec<Spot>, Vec<Range<usize>>) {
+fn spots(text: &[u8], size: usize) -> (Vec<Spot>, Vec<Range<usize>>) {
     let (mut found, mut loose) = (Vec::new(), Vec::new());
     let (mut open, mut at): (Option<Open>, usize) = (None, 0);
     for (number, line) in (1..).zip(text.split_inclusive(|b| *b == b'\n')) {
         let next = at + line.len();
-        match (mark(line), &mut open) {
+        match (mark_of(line, size), &mut open) {
             (Some(b'<'), old) => {
                 loose.extend(old.take().map(|o| o.first));
                 *old = Some(Open {
@@ -200,8 +223,9 @@ fn lines(text: &[u8]) -> Vec<&[u8]> {
 type Both = [Option<String>; 2];
 /// The conflicts that are left in a file, and whether there is a mark without its partners. What
 /// one of the versions has already is a part of the text: a guide can show how a conflict looks.
-fn left(root: &Path, both: &Both, text: &[u8]) -> Result<(Vec<Spot>, bool)> {
-    let (mut found, mut loose) = spots(text);
+fn left(root: &Path, path: &str, both: &Both, text: &[u8]) -> Result<(Vec<Spot>, bool)> {
+    let size = rows(root, &[path])?.remove(path).unwrap_or(ROW);
+    let (mut found, mut loose) = spots(text, size);
     if found.is_empty() && loose.is_empty() {
         return Ok((found, false));
     }
@@ -211,7 +235,7 @@ fn left(root: &Path, both: &Both, text: &[u8]) -> Result<(Vec<Spot>, bool)> {
             continue;
         }
         let known = lines(&blob.out);
-        let marks = || (0..known.len()).filter(|&i| mark(known[i]).is_some());
+        let marks = || (0..known.len()).filter(|&i| mark_of(known[i], size).is_some());
         let marks: Vec<usize> = marks().collect();
         if marks.is_empty() {
             continue;
@@ -269,7 +293,7 @@ pub fn look(dir: &Path, path: &str) -> Result<Tear> {
     }
     match held {
         Held::Text(text) => {
-            let (spots, loose) = left(&root, &both, &text)?;
+            let (spots, loose) = left(&root, path, &both, &text)?;
             tear.places = spots.iter().map(|spot| spot.line).collect();
             (tear.loose, tear.print) = (loose, hash(&text))
         }
@@ -290,7 +314,7 @@ pub fn choose(dir: &Path, path: &str, line: u32, keep: Keep, seen: &Tear) -> Res
         return Err(CHANGED.into());
     }
     let both = versions(&root, path)?.ok_or(SOLVED)?;
-    let spots = left(&root, &both, &text)?.0;
+    let spots = left(&root, path, &both, &text)?.0;
     let spot = spots.iter().find(|s| s.line == line).ok_or(CHANGED)?;
     let mut kept = Vec::new();
     if keep != Keep::There {
@@ -323,7 +347,7 @@ pub fn solve(dir: &Path, path: &str) -> Result<String> {
         return Err("Dosya çok büyük, içinde çakışma işareti kalıp kalmadığına bakılamadı. Çözdüysen terminalde git add ile işaretle.".into());
     }
     let torn = match &held {
-        Held::Text(text) => left(&root, &both, text)?,
+        Held::Text(text) => left(&root, path, &both, text)?,
         _ => Default::default(),
     };
     if !torn.0.is_empty() || torn.1 {
@@ -627,9 +651,35 @@ mod tests {
     }
 
     #[test]
+    fn marks_of_another_length_are_marks_as_well() {
+        let r = Repo::empty();
+        r.write(".gitattributes", "*.md conflict-marker-size=12\n");
+        let write = |line: &str| r.write("a.md", &format!("Başlık\n=======\n{line}\n"));
+        write("bir");
+        r.commit("ilk");
+        r.git(&["switch", "-q", "-c", "yan"]);
+        write("yan");
+        r.commit("yan");
+        r.git(&["switch", "-q", "main"]);
+        write("ana");
+        r.commit("ana");
+        assert!(r.try_git(&["merge", "yan"]).is_err());
+        assert!(r.read("a.md").contains("\n<<<<<<<<<<<< HEAD\n"));
+        let tear = look(&r.dir, "a.md").unwrap();
+        assert_eq!((&tear.places[..], tear.loose), (&[3][..], false));
+        assert!(solve(&r.dir, "a.md").unwrap_err().contains("hâlâ"));
+        // The look before a commit finds them too.
+        let found = super::super::check(&r.dir, Some("a.md")).unwrap().findings;
+        assert!(found.iter().any(|f| f.rank() == 0), "{found:?}");
+        choose(&r.dir, "a.md", 3, Keep::There, &tear).unwrap();
+        assert_eq!(r.read("a.md"), "Başlık\n=======\nyan\n");
+        assert!(solve(&r.dir, "a.md").is_ok());
+    }
+
+    #[test]
     fn marks_without_their_partners_are_no_choice() {
         let all = |text: &str| {
-            let (spots, loose) = spots(text.as_bytes());
+            let (spots, loose) = spots(text.as_bytes(), ROW);
             let part = |r: &Range<usize>| text[r.clone()].to_owned();
             let spots = spots.iter().map(|s| (part(&s.here), part(&s.there)));
             (spots.collect::<Vec<_>>(), !loose.is_empty())

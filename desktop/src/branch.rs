@@ -468,6 +468,8 @@ impl App {
             ..Default::default()
         });
         (next.show_hud, next.wrap) = (old.show_hud, old.wrap);
+        (next.agent_limit, next.hands) = (old.agent_limit, old.hands);
+        next.rights.plan = old.rights.plan;
         next.size = crate::size::State::of(old.size.picked());
         let origin = old.origin.filter(|_| instead);
         next.origin = Some(Origin {

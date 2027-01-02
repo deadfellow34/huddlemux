@@ -364,3 +364,210 @@ fn audit_edit_of_disabled_schedule_stays_disabled() {
     assert_eq!(a.timed.all[0].text, "changed");
     assert!(!a.timed.all[0].on);
 }
+
+/// A form of a new job with these words in it.
+fn typing(a: &mut App, words: &str) {
+    let _ = a.update(Act::New.into());
+    let words = std::sync::Arc::new(words.to_owned());
+    let paste = Action::Edit(iced::widget::text_editor::Edit::Paste(words));
+    let _ = a.update(Act::Text(paste).into());
+}
+fn form(a: &App) -> Option<&Form> {
+    match &a.timed.open {
+        Some(Window::Form(f)) => Some(f),
+        _ => None,
+    }
+}
+#[test]
+fn a_form_with_words_in_it_is_not_lost_by_escape_or_a_click_beside_it() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    // In the field Escape takes only the caret away.
+    typing(&mut a, "Rapor yaz");
+    let mut w = Screen::new();
+    w.texts(&a);
+    w.carry(&a, operation::focus(FIELD));
+    let escape = |w: &mut Screen, a: &App| {
+        w.key(a, iced::keyboard::key::Named::Escape, Default::default());
+        w.taken
+    };
+    assert!(escape(&mut w, &a), "the window hears that a field took it");
+    assert!(!escape(&mut w, &a), "the caret is gone");
+    let _ = a.update(Msg::Mild(Box::new(Msg::Escape)));
+    assert!(form(&a).is_some());
+    for leave in [Msg::Escape, Act::Back.into()] {
+        let _ = a.update(leave);
+        assert!(form(&a).is_none());
+        let _ = a.update(Msg::ToastAction);
+        assert_eq!(form(&a).unwrap().text.text().trim(), "Rapor yaz");
+    }
+    // It can still be saved, and then nothing is offered any more.
+    let _ = a.update(Act::Keep.into());
+    assert_eq!(a.timed.all[0].text, "Rapor yaz");
+    // One that nobody has touched goes at once.
+    let _ = a.update(Act::Change(a.timed.all[0].id).into());
+    let _ = a.update(Msg::Mild(Box::new(Msg::Escape)));
+    assert!(a.timed.open.is_none() && a.toast.is_none());
+}
+#[test]
+fn a_form_that_was_left_while_it_was_saved_comes_back_when_that_fails() {
+    let mut a = App::new().0;
+    typing(&mut a, "Rapor yaz");
+    let saves = |a: &mut App| match &mut a.timed.open {
+        Some(Window::Form(f)) => f.saving = Some(7),
+        _ => panic!(),
+    };
+    saves(&mut a);
+    let _ = a.update(Msg::Escape);
+    assert!(a.timed.open.is_none() && a.toast.is_none());
+    let _ = a.update(Act::Saved(7, Err("Disk dolu.".into())).into());
+    assert!(a.toast.as_ref().unwrap().words().contains("Disk dolu."));
+    let _ = a.update(Msg::ToastAction);
+    let f = form(&a).unwrap();
+    assert!(f.saving.is_none() && f.text.text().trim() == "Rapor yaz");
+    saves(&mut a);
+    let _ = a.update(Msg::Escape);
+    let _ = a.update(Act::Saved(7, Ok(Vec::new())).into());
+    assert!(a.timed.open.is_none() && a.toast.is_none());
+}
+#[test]
+fn a_job_that_was_deleted_comes_back_at_its_place() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    for words in ["bir", "iki", "üç"] {
+        typing(&mut a, words);
+        let _ = a.update(Act::Keep.into());
+    }
+    let all = a.timed.all.clone();
+    let tabs = a.tabs.len();
+    let _ = a.update(Act::Drop(all[1].id).into());
+    assert_eq!(a.timed.all.len(), 2);
+    assert_eq!(a.tabs.len(), tabs, "a deleted job does not run");
+    let _ = a.update(Msg::ToastAction);
+    assert_eq!(a.timed.all, all);
+}
+#[test]
+fn the_history_comes_back_after_it_was_cleared() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    let take = |a: &mut App, msg: Msg| {
+        for msg in crate::testing::answers(a.update(msg)) {
+            let _ = a.update(msg);
+        }
+    };
+    let row = |id: u64| serde_json::json!({"id":id,"title":"Rapor","state":"done","at":id});
+    a.timed.past.all = vec![row(1), row(2)];
+    take(&mut a, Act::Past.into());
+    take(&mut a, Act::Clear.into());
+    assert!(a.timed.past.all.is_empty());
+    // Another job has run meanwhile.
+    a.timed.past.all.push(row(3));
+    take(&mut a, Msg::ToastAction);
+    assert_eq!(a.timed.past.all, [row(1), row(2), row(3)]);
+}
+#[test]
+fn what_the_other_computer_keeps_is_deleted_only_by_a_second_press() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let space = a.far_place().unwrap().0;
+    let sent = a.far_says(|_| Err("offline".into()));
+    let order = |id| Order {
+        id,
+        revision: 2,
+        provider: "codex".into(),
+        text: "Yedekle".into(),
+        days: ALL_DAYS,
+        on: true,
+        ..Order::default()
+    };
+    a.timed.open = Some(Window::List(None));
+    let told = there::To::Told(space, Ok((vec![order(11), order(12)], vec![])));
+    let _ = a.update(Act::There(told).into());
+    let says = |a: &App| Screen::new().texts(a).iter().any(|t| t == "Silinsin mi?");
+    let actions = || {
+        let sent = sent.lock().unwrap();
+        let sent = sent
+            .iter()
+            .map(|v| v["action"].as_str().unwrap().to_owned());
+        sent.filter(|action| action != "list").collect::<Vec<_>>()
+    };
+    let press = |a: &mut App, act: Act| {
+        let _ = crate::testing::answers(a.update(act.into()));
+    };
+    let drop = |id| Act::There(there::To::Drop(id, 2));
+    press(&mut a, drop(11));
+    assert!(says(&a) && actions().is_empty());
+    // Another one is asked about anew, and the list that is read every minute changes nothing.
+    press(&mut a, drop(12));
+    press(&mut a, Act::Read(Ok((Vec::new(), Vec::new()))));
+    assert!(says(&a) && actions().is_empty());
+    press(&mut a, drop(12));
+    assert!(!says(&a));
+    assert_eq!(actions(), ["drop"]);
+    // The same for the history over there.
+    press(&mut a, Act::Past);
+    press(&mut a, Act::Clear);
+    press(&mut a, Act::Show(1));
+    press(&mut a, Act::Clear);
+    assert_eq!(actions(), ["drop"]);
+    press(&mut a, Act::Clear);
+    assert_eq!(actions(), ["drop", "clear"]);
+}
+#[test]
+fn a_job_for_one_time_that_is_over_runs_again_with_a_new_time() {
+    let _profile = crate::platform::memory_profile();
+    let mut a = App::new().0;
+    a.tab().chat.cwd = std::env::temp_dir();
+    typing(&mut a, "Rapor yaz");
+    let _ = a.update(Act::How(How::Once).into());
+    let _ = a.update(Act::Keep.into());
+    // It has run and switched itself off.
+    a.timed.all[0].on = false;
+    let id = a.timed.all[0].id;
+    let change = |a: &mut App, act: Act| {
+        let _ = a.update(Act::Change(id).into());
+        let _ = a.update(act.into());
+        let _ = a.update(Act::Keep.into());
+        std::mem::take(&mut a.timed.all[0].on)
+    };
+    assert!(
+        !change(&mut a, Act::To(Connection::Claude)),
+        "the same time"
+    );
+    assert!(!change(&mut a, Act::At("9:00".into())), "the same time");
+    assert!(change(&mut a, Act::At("10:30".into())));
+    assert!(change(&mut a, Act::How(How::Daily)));
+    // One that repeats was switched off by the user.
+    assert!(!change(&mut a, Act::At("11:30".into())));
+}
+#[test]
+fn such_a_job_on_the_other_computer_runs_again_too() {
+    let mut a = App::new().0;
+    a.ssh_saved();
+    a.far("Ofis", std::env::temp_dir());
+    let space = a.far_place().unwrap().0;
+    let link = a.ssh.links.get_mut(&space).unwrap();
+    link.features.push(ONCE.into());
+    let sent = a.far_says(|_| Err("offline".into()));
+    let order = Order {
+        id: 11,
+        revision: 2,
+        provider: "codex".into(),
+        text: "Yedekle".into(),
+        at: 540,
+        once: true,
+        ..Order::default()
+    };
+    let _ = a.there_act(there::To::Told(space, Ok((vec![order], vec![]))));
+    for at in ["09:00", "10:30"] {
+        let _ = a.there_act(there::To::Change(11));
+        let _ = a.update(Act::At(at.into()).into());
+        let _ = crate::testing::answers(a.update(Act::Keep.into()));
+    }
+    let sent = sent.lock().unwrap();
+    let on: Vec<_> = sent.iter().map(|v| &v["order"]["on"]).collect();
+    assert_eq!(on, [false, true]);
+}

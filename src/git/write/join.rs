@@ -84,10 +84,7 @@ impl Merge {
         }
         let covered = covered(root, &base, &oid, &new)?;
         if !covered.is_empty() {
-            return Err(format!(
-                "Dosyaların aynı kaldı, çünkü şunların üzerine yazılacaktı: {}. Önce onları başka bir yere taşı, sonra tekrar dene.",
-                covered.join(", ")
-            ));
+            return Err(spared(&covered));
         }
         let kind = if far {
             "remote-tracking branch"
@@ -373,7 +370,13 @@ fn covered(root: &Path, base: &str, old: &str, new: &str) -> Result<Vec<String>>
     }
     // What was only deleted here is not written again.
     let written = changed(root, base, new, "AMT")?;
-    let names = fresh.intersection(&written);
+    unknown(root, fresh.intersection(&written).map(String::as_str))
+}
+/// What is there in place of these files without Git knowing it.
+pub(super) fn unknown<'a>(
+    root: &Path,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<Vec<String>> {
     let mut there = names
         .filter_map(|name| occupant(root, name))
         .collect::<Vec<_>>();
@@ -416,7 +419,13 @@ fn covered(root: &Path, base: &str, old: &str, new: &str) -> Result<Vec<String>>
     }
     Ok(found)
 }
-fn changed(root: &Path, old: &str, new: &str, kinds: &str) -> Result<HashSet<String>> {
+pub(super) fn spared(names: &[String]) -> String {
+    format!(
+        "Dosyaların aynı kaldı, çünkü şunların üzerine yazılacaktı: {}. Önce onları başka bir yere taşı, sonra tekrar dene.",
+        names.join(", ")
+    )
+}
+pub(super) fn changed(root: &Path, old: &str, new: &str, kinds: &str) -> Result<HashSet<String>> {
     let mut found = HashSet::new();
     let mut git = run::local(root);
     git.args(["diff-tree", "-r", "-z", "--no-renames", "--name-only"])

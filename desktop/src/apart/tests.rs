@@ -230,6 +230,7 @@ fn a_copy_nobody_wants_leaves_nothing() {
     let task = a.update(Msg::Send);
     let told = answers(task);
     let cancel = a.current().making.as_ref().unwrap().cancel.clone();
+    let id = a.current().id;
     let _ = a.update(Msg::Close(0));
     // Git does not go on for nobody.
     assert!(cancel.load(Ordering::Relaxed));
@@ -237,7 +238,7 @@ fn a_copy_nobody_wants_leaves_nothing() {
         send(&mut a, msg);
     }
     assert_eq!(branches(&p), "main");
-    let _ = a.update(crate::keep::Event::Back.into());
+    let _ = a.update(crate::keep::Event::Back(id).into());
     let t = a.current();
     assert!(!t.makes() && t.place == Some(Place::Copy));
     assert_eq!(t.draft.text(), "Ödeme ekranını düzelt");
@@ -364,7 +365,10 @@ fn a_copy_goes_after_a_question_and_its_chats_stay_readable() {
     a.toast = None;
     a.tab().busy = true;
     send(&mut a, Act::Clear(dir.clone()));
-    assert!(a.current().approval.is_none() && sees(&a, "bir sohbet çalışıyor"));
+    assert!(
+        a.current().approval.is_none()
+            && sees(&a, "bir sohbet ya da başlattığı bir ajan çalışıyor")
+    );
     a.tab().busy = false;
     // So does a command that the assistant has left running there.
     let (worker, _inbox) = crate::worker::Handle::idle();
@@ -375,7 +379,10 @@ fn a_copy_goes_after_a_question_and_its_chats_stay_readable() {
     }]);
     a.toast = None;
     send(&mut a, Act::Clear(dir.clone()));
-    assert!(a.current().approval.is_none() && sees(&a, "bir sohbet çalışıyor"));
+    assert!(
+        a.current().approval.is_none()
+            && sees(&a, "bir sohbet ya da başlattığı bir ajan çalışıyor")
+    );
     a.tab().worker = None;
     a.tab().left_running(Vec::new());
 

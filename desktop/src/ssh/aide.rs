@@ -1,5 +1,6 @@
 //! What a sub-agent on the other computer did. The program there reads its log and is
-//! asked for the news while the sheet is open. It is told the number of the row only.
+//! asked for the news while the sheet is open. It is told the number of the row, and for one
+//! of an earlier turn the alias that came with the row.
 use super::*;
 use crate::aide::{EARLIER, Seen, Source};
 use huddlemux_core::remote::bridge::aide::FEATURE;
@@ -22,6 +23,8 @@ pub(crate) struct Asked {
     /// The question on its way asks for less than is to be seen now. Its answer counts for
     /// nothing.
     late: bool,
+    /// The last question said an alias. That is another reader over there.
+    earlier: bool,
 }
 impl Asked {
     /// More of each step is to be seen now, so it is told from the beginning. What stands
@@ -36,6 +39,11 @@ impl Asked {
     #[cfg(test)]
     pub(super) fn rested(&mut self) {
         self.at = None
+    }
+    /// A question of this turn has no answer yet.
+    #[cfg(test)]
+    pub(super) fn sent_in(&mut self, turn: u64) {
+        self.waits = Some(turn)
     }
 }
 
@@ -74,6 +82,9 @@ impl App {
         let (there, tells) = (t.shows_crew(shown), t.tells_aides(shown));
         let sheet = t.aides.open.as_mut()?;
         let task = sheet.assignment().is_none() && !sheet.recorded_assignment();
+        // An older host gives no alias, and would take the number for one of the last turn.
+        let alias = sheet.row.alias().filter(|_| !tells);
+        let tells = tells || alias.is_some();
         if !tells && sheet.source == Source::Waits {
             sheet.source = Source::None(EARLIER)
         }
@@ -86,7 +97,14 @@ impl App {
             return None;
         }
         (far.waits, far.at) = (Some(turn), Some(Instant::now()));
-        let ask = json!({"op":FEATURE,"agent":sheet.row.number,"there":there,"first":!far.begun,"task":task});
+        if std::mem::replace(&mut far.earlier, alias.is_some()) != alias.is_some() {
+            // The other reader may stand at another place, so it begins at the start.
+            far.anew |= std::mem::take(&mut far.begun)
+        }
+        let mut ask = json!({"op":FEATURE,"agent":sheet.row.number,"there":there,"first":!far.begun,"task":task});
+        if let Some(alias) = alias {
+            ask["alias"] = alias.into()
+        }
         Some((id, Op::Aide(sheet.serial()), ask))
     }
     pub(super) fn aide_told(&mut self, id: u64, serial: u64, answer: Result<Value, String>) {
@@ -97,9 +115,13 @@ impl App {
         let Some(sheet) = sheet else { return };
         let live = sheet.row.status.live();
         let far = &mut sheet.far;
-        far.waits = None;
+        let asked = far.waits.take();
         let late = std::mem::take(&mut far.late);
         let Ok(v) = answer else {
+            if asked != Some(t.turn) && sheet.row.alias().is_some() {
+                // Another turn has begun meanwhile. In that one it is asked for by its alias.
+                return;
+            }
             // A new message has begun meanwhile, or the connection is gone.
             far.over = true;
             sheet.hear(&Seen::Nothing, &t.chat);

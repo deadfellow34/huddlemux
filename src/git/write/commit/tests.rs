@@ -730,3 +730,35 @@ fn other_kinds_of_repositories() {
         assert_eq!(short_status(&r), "A  b.txt");
     }
 }
+
+#[test]
+fn a_commit_goes_to_the_branch_that_was_seen_or_nowhere() {
+    let r = Repo::new();
+    r.git(&["branch", "iş"]);
+    r.write("a.txt", "yeni\n");
+    let on = |seen| prepare(&r, "Bir", &["a.txt"], None).unwrap().on(seen);
+    // Somebody has switched in a terminal.
+    r.git(&["switch", "-q", "iş"]);
+    let before = r.state();
+    let why = on(Some("main")).unwrap_err();
+    assert!(
+        why.contains("main dalına commit edecektin") && why.contains("iş açık"),
+        "{why}"
+    );
+    assert!(on(Some("")).unwrap_err().contains("Hiçbir dalda değilken"));
+    assert_eq!(r.state(), before);
+    // An older window tells nothing.
+    assert!(on(None).is_ok());
+    finish(on(Some("iş")).unwrap()).0.unwrap();
+    // On no branch.
+    r.git(&["switch", "-q", "--detach"]);
+    r.write("a.txt", "daha yeni\n");
+    assert!(on(Some("iş")).unwrap_err().contains("ayrık HEAD"));
+    finish(on(Some("")).unwrap()).0.unwrap();
+    // On a branch without a commit.
+    let r = Repo::empty();
+    r.write("a.txt", "ilk\n");
+    let first = prepare(&r, "İlk", &["a.txt"], None).unwrap();
+    assert!(first.clone().on(Some("iş")).is_err());
+    finish(first.on(Some("main")).unwrap()).0.unwrap();
+}

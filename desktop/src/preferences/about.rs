@@ -25,6 +25,7 @@ mod load;
 mod release;
 mod renew;
 mod setup;
+mod watch;
 use latest::{PROJECT, Version};
 pub(crate) use renew::tidy;
 
@@ -41,6 +42,10 @@ pub struct About {
     safety: bool,
     asking: bool,
     checked: Option<i64>,
+    /// When it was last asked, also in vain.
+    tried: Option<i64>,
+    /// The newer version that the user has been told about.
+    announced: Option<Version>,
     /// The newest version, or why it is not known.
     latest: Option<Result<Version, String>>,
     /// Latest background measurement of the on-disk history cache.
@@ -54,7 +59,7 @@ pub enum News {
     Facts,
     Safety,
     Ask,
-    /// Silent startup check: does not show an error banner if offline.
+    /// A check by itself: does not show an error banner if offline.
     AskSilent,
     Told(Result<Version, String>),
     ToldSilent(Result<Version, String>),
@@ -124,7 +129,7 @@ impl App {
                 self.about.latest = None;
                 return blocking(latest::ask, |told| News::Told(told).into());
             }
-            News::AskSilent if !self.about.asking && self.about.latest.is_none() => {
+            News::AskSilent if !self.about.asking => {
                 self.about.asking = true;
                 return blocking(latest::ask, |told| News::ToldSilent(told).into());
             }
@@ -132,24 +137,10 @@ impl App {
             News::Told(told) => {
                 self.about.asking = false;
                 self.about.checked = Some(time::now());
+                self.about.tried = self.about.checked;
                 self.about.latest = Some(told);
             }
-            News::ToldSilent(told) => {
-                self.about.asking = false;
-                self.about.checked = Some(time::now());
-                if let Ok(v) = told {
-                    self.about.latest = Some(Ok(v));
-                    if !v.newer() || !self.prefs.auto_update {
-                        return Task::none();
-                    }
-                    let name = match self.about.renewal.here() {
-                        true => "İndir ve kur",
-                        false => "İndir",
-                    };
-                    let toast = crate::toast::Toast::new(format!("Huddlemux {v} hazır."));
-                    return self.toast(toast.action(name, renew::Act::Load.into()));
-                }
-            }
+            News::ToldSilent(told) => return self.heard(told),
             News::ClearCache => {
                 return blocking(crate::fast_cache::clear_all, |left| {
                     News::CacheCleared(left).into()
@@ -281,8 +272,8 @@ impl App {
             ),
         ];
         let auto_update = setting(
-            "Açılışta güncellemeyi denetle",
-            "Yeni sürüm çıkınca haber verir. Sen istemeden hiçbir şey indirilmez.",
+            "Güncellemeleri kendiliğinden denetle",
+            "Açılışta ve sonra iki saatte bir bakar. Sen istemeden hiçbir şey indirilmez.",
             switch(
                 self.prefs.auto_update,
                 super::Set::AutoUpdate(!self.prefs.auto_update).into(),

@@ -245,9 +245,9 @@ impl App {
     }
     /// Those whose name or place has the words of the field.
     fn found_places(&self) -> Vec<(String, String)> {
-        let words = self.ssh.places.query.trim().to_lowercase();
+        let words = crate::seek::plain(self.ssh.places.query.trim());
         let mut all = self.far_projects();
-        all.retain(|(_, dir)| dir.to_lowercase().contains(&words));
+        all.retain(|(_, dir)| crate::seek::plain(dir).contains(&words));
         all
     }
     /// None while no other computer is in view.
@@ -293,10 +293,10 @@ impl App {
             let current = id == link.root;
             items = items.push(place_row(&dir, chats, current, Act::Go(id).into(), c))
         }
-        let words = self.ssh.places.query.trim().to_lowercase();
+        let words = crate::seek::plain(self.ssh.places.query.trim());
         let computer = link.profile.id();
         let closed = self.ssh.folders.closed_names(&computer);
-        let closed = closed.filter(|(_, dir)| dir.to_lowercase().contains(&words));
+        let closed = closed.filter(|(_, dir)| crate::seek::plain(dir).contains(&words));
         let closed: Vec<_> = closed.take(SHOWN).collect();
         if !closed.is_empty() {
             items = items.push(crate::sidebar::heading("Sohbeti olan diğer klasörler", c));
@@ -407,5 +407,19 @@ mod tests {
             );
         }
         assert!(!only_home("~/projeler") && !only_home("/"));
+    }
+    #[test]
+    fn a_project_is_found_by_every_letter_of_turkish() {
+        let mut a = App::new().0;
+        a.far("Ofis", "/srv/proje".into());
+        for (dir, query) in [("/srv/İş takibi", "iş"), ("/srv/IŞIK", "ışık")] {
+            let links = a.ssh.links.values_mut();
+            links.for_each(|link| link.dir = dir.into());
+            a.ssh.places.query = query.into();
+            let found = a.found_places();
+            assert!(found.iter().any(|(_, at)| at == dir), "{query}: {found:?}");
+            a.ssh.places.query = "yok".into();
+            assert!(a.found_places().is_empty());
+        }
     }
 }

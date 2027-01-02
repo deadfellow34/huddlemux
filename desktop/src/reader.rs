@@ -356,9 +356,22 @@ impl App {
             return (Vec::new(), 0);
         };
         let room = self.ground().and_then(|dir| self.reader.rooms.get(&dir));
+        // Another name may be typed there too. That one opens here, and not at this line.
+        let last = |name: &str| name.rsplit(['/', '\\']).next().map(str::to_lowercase);
+        let meant = self.palette.picks.as_ref();
+        let meant = meant.map(|(name, line)| (last(name), *line));
         let row = |path: &str, head: &'static str| {
             let over = path.strip_suffix(tree::name(path)).unwrap_or_default();
-            let go = Go::Say(Box::new(Act::Open(path.to_owned()).into()));
+            let meant = meant.as_ref().filter(|(name, _)| *name == last(path));
+            let msg = match meant {
+                None => Act::Open(path.to_owned()).into(),
+                Some((_, line)) => {
+                    let line = line.map_or_else(String::new, |line| format!(":{line}"));
+                    let link = format!("{}{line}", path.replace('%', "%25"));
+                    crate::open::Open::Link(link).into()
+                }
+            };
+            let go = Go::Say(Box::new(msg));
             Item {
                 id: path.to_owned(),
                 head,

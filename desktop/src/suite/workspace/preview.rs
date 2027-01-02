@@ -5,7 +5,7 @@ use crate::{app::blocking, suite::automation::Project};
 use huddlemux_core::{model::clean, secrets, symbols::html_to_clean_text};
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -23,8 +23,9 @@ pub struct Preview {
     pub report: String,
     seq: u64,
 }
+/// A browser asks both addresses for this name. Some servers listen only on one of them.
 pub(in crate::suite) fn url(port: u16) -> String {
-    format!("http://127.0.0.1:{port}/")
+    format!("http://localhost:{port}/")
 }
 
 impl App {
@@ -84,15 +85,23 @@ fn wrong(e: &io::Error) -> &'static str {
 }
 
 const MAX: usize = 64 * 1024;
+/// The server behind "localhost", and when it was asked. Without one the older address says
+/// why.
+fn reach(port: u16) -> io::Result<(TcpStream, Instant)> {
+    let ask = |host: IpAddr| {
+        let start = Instant::now();
+        let tcp = TcpStream::connect_timeout(&(host, port).into(), Duration::from_secs(2))?;
+        Ok((tcp, start))
+    };
+    ask(Ipv4Addr::LOCALHOST.into()).or_else(|e| ask(Ipv6Addr::LOCALHOST.into()).map_err(|_| e))
+}
 fn probe(port: u16) -> io::Result<String> {
-    let start = Instant::now();
+    let (mut tcp, start) = reach(port)?;
     let deadline = start + Duration::from_secs(5);
-    let mut tcp =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(2))?;
     tcp.set_write_timeout(Some(Duration::from_secs(1)))?;
     write!(
         tcp,
-        "GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: text/html, text/plain, application/json\r\nConnection: close\r\n\r\n"
+        "GET / HTTP/1.0\r\nHost: localhost:{port}\r\nAccept: text/html, text/plain, application/json\r\nConnection: close\r\n\r\n"
     )?;
     let mut data = Vec::new();
     let mut buf = [0; 4096];
@@ -220,7 +229,7 @@ fn send_page(socket: &mut TcpStream, id: &str, html: &str, port: u16) -> io::Res
     }
     write!(
         socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-src http://127.0.0.1:{port}; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{html}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-src http://localhost:{port}; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{html}",
         html.len()
     )
 }
@@ -236,9 +245,56 @@ mod tests {
         assert!(summary(3000, b"bad", Duration::ZERO).is_err());
     }
     #[test]
+    fn a_server_on_the_newer_address_alone_is_found_and_shown() {
+        // A computer without that address has nothing to find there.
+        let Ok(server) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let port = server.local_addr().unwrap().port();
+        let serves = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            // The request comes in pieces.
+            let (mut asked, mut piece) = (Vec::new(), [0; 1024]);
+            while !asked.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut piece).unwrap();
+                asked.extend_from_slice(&piece[..n]);
+            }
+            let page = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h1>Kargo</h1>";
+            socket.write_all(page).unwrap();
+            String::from_utf8_lossy(&asked).into_owned()
+        });
+        let report = probe(port).unwrap();
+        assert!(report.contains("HTTP 200") && report.contains("Kargo"));
+        // A browser asks both addresses for this name.
+        let host = format!("localhost:{port}");
+        assert!(report.starts_with(&format!("http://{host}/")), "{report}");
+        assert!(
+            serves
+                .join()
+                .unwrap()
+                .contains(&format!("Host: {host}\r\n"))
+        );
+    }
+    #[test]
+    fn the_frame_may_show_the_page_that_it_names() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut browser = TcpStream::connect(addr).unwrap();
+        write!(browser, "GET /kod HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        send_page(&mut socket, "kod", &page(5173, true), 5173).unwrap();
+        drop(socket);
+        let mut told = String::new();
+        browser.read_to_string(&mut told).unwrap();
+        let origin = url(5173);
+        let policy = format!("frame-src {};", origin.trim_end_matches('/'));
+        assert!(told.contains(&policy), "{told}");
+        assert!(told.contains(&format!("frame.src='{origin}'")));
+    }
+    #[test]
     fn responsive_page_uses_only_local_port() {
         let document = page(5173, true);
-        assert!(document.contains("http://127.0.0.1:5173/"));
+        assert!(document.contains("http://localhost:5173/"));
         assert!(document.contains("sandbox=") && !document.contains("@URL@"));
     }
 }

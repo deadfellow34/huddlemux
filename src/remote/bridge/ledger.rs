@@ -2,7 +2,7 @@
 //! the requests, for the first look at long ones takes its time and a host answers nobody
 //! else meanwhile. An older host does not know the question.
 use crate::{
-    archive::ledger::{HEAVY, Ledger, Ledgers, Turn},
+    archive::ledger::{HEAVY, Ledger, Ledgers, Turn, asked_words},
     chat::Chat,
     index::Stats,
     json::{Value, quote},
@@ -130,7 +130,7 @@ pub fn decode(v: &Value<'_>) -> Option<Ledger> {
         let [at, words] = v.items() else {
             return None;
         };
-        let words: String = clean(words.text()).chars().take(90).collect();
+        let words = asked_words(words.text());
         Some((at.number()?, words)).filter(|(_, words)| !words.is_empty())
     };
     let opened = v["words"].items().iter().take(HEAVY);

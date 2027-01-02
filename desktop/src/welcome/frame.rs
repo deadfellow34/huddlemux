@@ -96,6 +96,8 @@ impl App {
         let last = at + 1 == STEPS.len();
         let left = match at {
             0 if own.again => None,
+            // What was picked is saved and stays.
+            0 if own.touched => Some(go("Kapat", Look::Plain, Act::Close)),
             0 => Some(go("Hepsini varsayılan bırak", Look::Plain, Act::Defaults)),
             _ => Some(go("Geri", Look::Plain, Act::Back)),
         };

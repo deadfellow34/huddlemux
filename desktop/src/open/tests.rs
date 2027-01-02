@@ -299,3 +299,58 @@ fn clicking_a_local_html_report_resolves_the_file_even_with_an_editor() {
             .any(|m| matches!(m, Msg::Editor(Open::Reveal(p)) if *p == file))
     );
 }
+
+#[test]
+fn of_files_with_the_same_name_the_user_picks_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    for path in ["src/handoff.rs", "src/alt %41/handoff.rs", "src/başka.rs"] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+    let mut a = app();
+    a.tab().chat.cwd = dir;
+    let task = a.update(Open::Link("handoff.rs:7".into()).into());
+    for msg in crate::testing::answers(task) {
+        let task = a.update(msg);
+        for msg in crate::testing::answers(task) {
+            let _ = a.update(msg);
+        }
+    }
+    assert!(a.palette_open() && a.toast.is_none());
+    let mut links: Vec<_> = a
+        .palette
+        .items
+        .iter()
+        .map(|item| match &item.go {
+            crate::palette::Go::Say(msg) => match &**msg {
+                Msg::Editor(Open::Link(link)) => link.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    links.sort();
+    assert_eq!(links, ["src/alt %2541/handoff.rs:7", "src/handoff.rs:7"]);
+    let root = a.tab().chat.cwd.display().to_string();
+    let first = Some(("src/alt %41/handoff.rs".into(), Some(7)));
+    assert_eq!(file_of(&links[0], &root), first);
+    // The line belongs to this name only.
+    let _ = a.update(Msg::Palette(crate::palette::Move::Typed("başka".into())));
+    let crate::palette::Go::Say(msg) = &a.palette.items[0].go else {
+        panic!("a file is opened")
+    };
+    assert!(
+        matches!(&**msg, Msg::Reader(crate::reader::Act::Open(path)) if path == "src/başka.rs"),
+        "{msg:?}"
+    );
+    let _ = a.update(Msg::Palette(crate::palette::Move::Leave));
+    assert_eq!(a.palette.picks, None);
+    // The finder opens a file in the window as before.
+    let _ = a.update(Msg::Palette(crate::palette::Move::Open(
+        crate::palette::Level::Files,
+        "başka".into(),
+    )));
+    assert_eq!(a.palette.picks, None);
+}

@@ -80,7 +80,7 @@ impl Look {
         if s.gone {
             return (named, false);
         }
-        let live = s.agents.iter().filter(|a| a.status.live());
+        let live = s.agents.iter().filter(|a| a.bound());
         let longest = live.clone().map(|a| a.millis()).max();
         let agents = live.count();
         let mood = mood(&s, agents);
@@ -92,7 +92,10 @@ impl Look {
         // What is only planned for later does not run yet.
         let runs = |c: &&crate::chores::Chore| !c.planned && s.pages.of(&c.id).is_none();
         let jobs = tasks.clone().filter(runs);
-        let (tasks, jobs) = (tasks.count(), jobs.count());
+        // What a command has started goes on like a command, and holds no answer back.
+        let apart = s.agents.iter().filter(|a| a.outside && a.status.live());
+        let apart = apart.count();
+        let (tasks, jobs) = (tasks.count() + apart, jobs.count() + apart);
         // A plan that only waits for the user is still there after a sleep.
         let busy = s.active || agents > 0 || s.unfinished || tasks > 0;
         let stand = Stand {
@@ -236,6 +239,10 @@ mod tests {
         assert_eq!(look(), (Mood::Runs, 1));
         let since = Look::of(&job).stand().0.since;
         assert!((time::now() - since - 60).abs() <= 1, "since it began");
+        // What a command has started is no reason to keep the answer back.
+        state.lock().unwrap().agents[0].outside = true;
+        assert_eq!(look(), (Mood::Idle, 0));
+        assert_eq!(Look::of(&job).stand().0.jobs, 1);
         state.lock().unwrap().agents.clear();
         assert_eq!(look(), (Mood::Idle, 0));
     }

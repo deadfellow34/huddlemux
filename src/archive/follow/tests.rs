@@ -13,7 +13,7 @@ use crate::{
 use std::io::Write;
 
 /// The time of a row that was written so many seconds ago.
-fn ago(seconds: i64) -> String {
+pub(in crate::archive) fn ago(seconds: i64) -> String {
     let at = time::now() - seconds;
     let (day, rest) = (at.div_euclid(86_400), at.rem_euclid(86_400));
     let (year, month, day) = civil(day);

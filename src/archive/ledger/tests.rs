@@ -147,10 +147,10 @@ fn a_turn_is_named_by_what_the_user_wrote_and_not_by_what_was_handed_over() {
     let rows = [(true, "Eski soru"), (false, "Eski yanıt")];
     let sent = Transfer::preview(Connection::Codex, String::new(), None, 0, 2, |i| rows[i]);
     let text = format!("{}\n  Şimdi sen sürdür\nve bitir", sent.prefix);
-    assert_eq!(opening(&text), "Şimdi sen sürdür");
+    assert_eq!(opening(&text), "Şimdi sen sürdür\nve bitir");
     let talk = crate::handoff::headed("Eski", "Codex");
     assert_eq!(opening(&format!("Buna bak\n{talk}\nalıntı")), "Buna bak");
-    assert_eq!(opening(&"ş".repeat(400)).chars().count(), WORDS);
+    assert_eq!(opening(&"ş".repeat(400)).chars().count(), 400);
 }
 
 #[test]
@@ -255,6 +255,53 @@ fn a_question_with_large_pictures_begins_its_own_turn() {
         .collect();
     assert_eq!(turns, [(0, 10), (1000, 20)]);
     assert_eq!(told.seconds, 5 + 7 + 3);
+}
+
+#[test]
+fn a_question_is_told_with_all_of_its_lines_also_beside_large_pictures() {
+    let logs = Logs::new();
+    let log = logs.log();
+    let asked = "Bunu \"düzelt\":\n\n  1. ilk iş\n  2. son iş \\";
+    let data = "y".repeat(RECORD);
+    let parts = format!(
+        r#"[{{"type":"image","source":{{"type":"base64","data":"{data}"}}}},{{"type":"text","text":{}}}]"#,
+        crate::json::quote(asked)
+    );
+    let plain = asks(0, "yer tutucu");
+    let quoted = crate::json::quote("yer tutucu");
+    assert!(plain.contains(&quoted), "{plain}");
+    let pictured = asks(1000, "yer tutucu").replace(&quoted, &parts);
+    assert!(pictured.len() > RECORD);
+    logs.add(
+        &log,
+        &[
+            plain.replace(&quoted, &crate::json::quote(asked)),
+            says(5, "m1", 10, ""),
+            pictured,
+            says(1007, "m2", 20, ""),
+        ],
+    );
+    let told = Ledgers::default()
+        .read(&log, &chat(Provider::Claude), LONG)
+        .unwrap();
+    let words: Vec<_> = told
+        .words
+        .iter()
+        .map(|(at, words)| (at - AT, &**words))
+        .collect();
+    assert_eq!(words, [(1000, asked), (0, asked)]);
+    let long = asked_words(&"a".repeat(WORDS + 5));
+    assert!(long.ends_with("a…") && long.chars().count() == WORDS + 1);
+    // Codex has the pictures behind the words.
+    let codex = format!(
+        r#"{{"type":"user_message","message":{},"images":["{}"]}}"#,
+        crate::json::quote(asked),
+        "z".repeat(9)
+    );
+    assert_eq!(
+        beside_pictures(&codex, Provider::Codex).as_deref(),
+        Some(asked)
+    );
 }
 
 /// What an older Codex wrote counts still, and a copy of another chat never.

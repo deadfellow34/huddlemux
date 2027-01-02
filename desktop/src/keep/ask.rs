@@ -143,7 +143,7 @@ impl Tab {
     pub(crate) fn helpers(&self) -> usize {
         let runs = self.ssh.is_some() || self.worker.is_some();
         let all = self.own_chain().filter(|a| runs && !self.shows_crew(a.id));
-        let live = |a: &Attempt| a.agents.iter().filter(|r| r.status.live()).count();
+        let live = |a: &Attempt| a.agents.iter().filter(|r| r.bound()).count();
         all.map(live).sum()
     }
     /// The folder of the chat, and those of the sub-agents that work in another worktree.
@@ -152,6 +152,13 @@ impl Tab {
         let crew = crew.filter(|r| r.status.live());
         let apart = crew.filter_map(|r| r.place.as_deref());
         std::iter::once(self.chat.cwd.as_path()).chain(apart)
+    }
+    /// The folders in which something works that a command of the chat has started.
+    pub(crate) fn places_apart(&self) -> impl Iterator<Item = &std::path::Path> {
+        let turns = self.own_chain().filter(|_| self.runs_apart());
+        let apart = turns.flat_map(|a| &a.agents);
+        let apart = apart.filter(|r| r.outside && r.status.live());
+        apart.map(|r| r.place.as_deref().unwrap_or(&self.chat.cwd))
     }
     /// What goes on in the chat, in a few words.
     fn doing(&self, c: Ink) -> (String, Color) {
@@ -362,8 +369,9 @@ impl App {
         };
         let far = |t: &Tab| t.id == id && t.busy && t.ssh.is_some();
         if let Some(i) = self.tabs.iter().position(far) {
-            // It is closed when the other computer has stopped.
-            self.keep.ending.push(id);
+            // It is done when the other computer has stopped. The last wish counts.
+            self.keep.ending.retain(|known| known.chat() != Some(id));
+            self.keep.ending.push(wish);
             return self.stop_there(i);
         }
         self.go_through(wish)
@@ -387,10 +395,10 @@ impl App {
     /// user gets what he wanted.
     pub(super) fn settle_wish(&mut self) -> Task<Msg> {
         let mut tasks = Vec::new();
-        for id in std::mem::take(&mut self.keep.ending) {
-            match self.tabs.iter().find(|t| t.id == id) {
-                Some(t) if t.works() => self.keep.ending.push(id),
-                Some(_) => tasks.push(self.go_through(Wish::Close(id))),
+        for wish in std::mem::take(&mut self.keep.ending) {
+            match self.tabs.iter().find(|t| Some(t.id) == wish.chat()) {
+                Some(t) if t.works() => self.keep.ending.push(wish),
+                Some(_) => tasks.push(self.go_through(wish)),
                 None => {}
             }
         }

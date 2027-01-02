@@ -121,6 +121,13 @@ impl Tab {
     /// Nobody looks after them any more.
     pub(super) fn leave_crew(&mut self) {
         let home = self.log.as_ref().and_then(|log| log.crew.home);
+        // What a command has started goes on, and is found again by who comes next.
+        let rows = self.log.iter().flat_map(|log| &log.crew.rows);
+        let apart = rows.filter(|row| row.outside && row.status.live());
+        let mut apart: Vec<_> = apart.cloned().collect();
+        if let Some(turn) = home.filter(|_| !apart.is_empty()) {
+            self.move_on(turn, &mut apart);
+        }
         if let Some(turn) = home.and_then(|id| self.turn(id)) {
             turn.agents.iter_mut().for_each(Agent::lost)
         }

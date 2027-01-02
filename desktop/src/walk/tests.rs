@@ -131,6 +131,7 @@ fn comes(a: &mut App, messages: &[(bool, &str)], end: Option<u64>) {
     let doc = |&(user, text): &(bool, &str)| Doc::new(user, text.into());
     let docs = messages.iter().map(doc).collect();
     let page = crate::app::History {
+        homeless: false,
         chat: t.chat.clone(),
         docs: crate::story::past::Page::new(docs),
         end,

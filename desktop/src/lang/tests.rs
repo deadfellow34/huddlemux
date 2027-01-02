@@ -1,4 +1,5 @@
 use super::{table::split, *};
+use std::path::{Path, PathBuf};
 
 /// The next texts are said in English, on this thread only.
 struct English;
@@ -237,7 +238,7 @@ const QUIET: [&str; 15] = [
     "element.rs",
 ];
 /// Not for the eyes of anybody either: examples, and signs that something is looked for by.
-const SIGNS: [&str; 8] = [
+const SIGNS: [&str; 9] = [
     "beş",
     "iş",
     "refs/heads/iş",
@@ -246,22 +247,80 @@ const SIGNS: [&str; 8] = [
     "TEMİZ",
     "çğıöşüÇĞİÖŞÜ",
     "Hangisi?\n- Evet\n- Hayır",
+    // Goes behind `/context`, and the row has a title of its own.
+    "en büyük",
 ];
-/// The texts between quotes, without what only tests read.
+/// How the files begin that we make for a project.
+const MADE: [&str; 3] = ["# AGENTS.md\n", "@AGENTS.md\n", "# GEMINI.md\n"];
+/// A file without the tests that stand in it. A line such as `mod tests;` near the top only
+/// names another file, and what comes after it is for everybody.
+fn shipped(file: &str) -> String {
+    let (mut own, mut lines) = (String::new(), file.lines());
+    while let Some(line) = lines.next() {
+        let test = matches!(line, "#[test]" | "#[cfg(test)]");
+        if !test && !line.starts_with("#[cfg(all(test") {
+            own.push_str(line);
+            own.push('\n');
+            continue;
+        }
+        let item = lines.find(|line| !line.starts_with("#[") && !line.starts_with("//"));
+        if item.is_some_and(|line| !line.ends_with([';', '}'])) {
+            // It ends where its first line began, at the edge of the file.
+            lines.find(|line| ["}", "};", "];", ");"].contains(line));
+        }
+    }
+    own
+}
+/// So many signs `#` stand before the quote of a raw text. None when it is no raw one.
+fn raw(before: &str) -> Option<usize> {
+    let code = before.trim_end_matches('#');
+    let word = code
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next();
+    matches!(word, Some("r" | "br")).then_some(before.len() - code.len())
+}
+/// The texts between quotes, without what only tests read, and without those that have their
+/// English beside them.
 fn quoted(file: &str) -> Vec<String> {
-    let file = file.replace("\r\n", "\n");
-    let own = file.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
-    let lines = own
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"));
-    let own = lines.collect::<Vec<_>>().join("\n");
+    let own = shipped(file);
     let (mut out, mut chars, mut open) = (vec![], own.chars().peekable(), None::<String>);
+    // The code since the last text.
+    let mut before = String::new();
     while let Some(c) = chars.next() {
         match (&mut open, c) {
-            (None, '\'') if chars.peek() == Some(&'"') => drop(chars.next()),
-            (None, '"') => open = Some(String::new()),
-            (None, _) => {}
-            (Some(_), '"') => out.extend(open.take()),
+            (None, '/') if chars.peek() == Some(&'/') => {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+            }
+            // `'"'` is a letter, and `'a` a lifetime.
+            (None, '\'') => {
+                let mut ahead = chars.clone();
+                if ahead.next() == Some('\\') {
+                    ahead.next();
+                    ahead.by_ref().find(|c| matches!(c, '\'' | '\n'));
+                    chars = ahead
+                } else if ahead.next() == Some('\'') {
+                    chars = ahead
+                }
+            }
+            (None, '"') => match raw(&before) {
+                Some(signs) => {
+                    let end = format!("\"{}", "#".repeat(signs));
+                    let mut words = String::new();
+                    while !words.ends_with(&end) {
+                        words.push(chars.next().expect("the end of a raw text"))
+                    }
+                    words.truncate(words.len() - end.len());
+                    out.push(words);
+                    before.clear()
+                }
+                None => open = Some(String::new()),
+            },
+            (None, c) => before.push(c),
+            (Some(_), '"') => {
+                let picked = before.trim_end().ends_with("pick(");
+                out.extend(open.take().filter(|_| !picked));
+                before.clear()
+            }
             (Some(words), '\\') => match chars.next() {
                 Some('n') => words.push('\n'),
                 Some('t') => words.push('\t'),
@@ -280,22 +339,72 @@ fn quoted(file: &str) -> Vec<String> {
     out
 }
 #[test]
-fn every_text_of_the_window_has_an_english_line() {
-    let known: std::collections::HashSet<_> = files()
-        .into_iter()
-        .flat_map(table::lines)
-        .map(|(turkish, _)| turkish)
-        .collect();
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (mut folders, mut missing) = (vec![source], vec![]);
+fn only_tests_within_a_file_are_left_out() {
+    let file = [
+        "#[cfg(test)]",
+        "mod tests;",
+        "f('\"', \"bir\"); // \"yorum\"",
+        "pick(\"iki\", \"two\");",
+        "#[test]",
+        "fn own() {",
+        "    f(\"üç\")",
+        "}",
+        "g(r#\"a \"b\" c\"#);",
+        "#[cfg(test)]",
+        "mod more {",
+        "    f(\"dört\")",
+    ];
+    let texts = ["bir", "two", "a \"b\" c"];
+    assert_eq!(quoted(&file.join("\n")), texts);
+    assert_eq!(quoted(&file.join("\r\n")), texts);
+}
+/// Whatever the holes are called, the same words stand around them.
+fn hollow(words: &str) -> String {
+    split(words).0.join("{}")
+}
+fn turkish(words: &str) -> bool {
+    words.contains(|c| "çğışöüÇĞİŞÖÜ".contains(c))
+}
+/// The Turkish side of the table, to look up what stands in the program.
+struct Known(std::collections::HashSet<String>);
+impl Known {
+    fn read() -> Self {
+        let all = files().into_iter().flat_map(table::lines);
+        Self(all.map(|(turkish, _)| hollow(&turkish)).collect())
+    }
+    fn one(&self, words: &str) -> bool {
+        let trimmed = words.trim();
+        let bare = trimmed.trim_end_matches(['.', '…', ':']);
+        let ends = [".", "…", ":"].map(|end| format!("{bare}{end}"));
+        let mut all = [words, trimmed, bare].into_iter();
+        all.any(|own| self.0.contains(own)) || ends.iter().any(|own| self.0.contains(own))
+    }
+    /// A text, or each of its lines: they are looked up one by one too.
+    fn has(&self, words: &str) -> bool {
+        self.one(words) || self.one(words.trim_start_matches([' ', '·'])) || {
+            let mut lines = words.lines().filter(|line| turkish(line));
+            words.contains('\n')
+                && lines.all(|line| self.one(line.trim_start_matches(['#', '-', ' '])))
+        }
+    }
+    /// A part that is put together with others. The table has the whole.
+    fn holds(&self, part: &str) -> bool {
+        let own = part.trim();
+        let begins = |c: char| c.is_lowercase() || c == '”';
+        let open = own.len() < part.len() || own.starts_with(begins);
+        open && self.0.iter().any(|known| known.contains(own))
+    }
+}
+/// The Turkish texts in the files of a folder, each behind the name of its file.
+fn texts(folder: PathBuf, aside: &dyn Fn(&Path) -> bool) -> Vec<(String, String)> {
+    let (mut folders, mut out) = (vec![folder], vec![]);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap().flatten() {
-            let (path, name) = (entry.path(), entry.file_name());
-            let name = name.to_string_lossy().into_owned();
-            let aside = ["test", "visual", "scene", "sample", "stub", "bench", "lang"];
-            if aside.iter().any(|word| name.contains(word)) || QUIET.contains(&&*name) {
+            let path = entry.path();
+            if aside(&path) {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
                 folders.push(path);
                 continue;
@@ -305,29 +414,102 @@ fn every_text_of_the_window_has_an_english_line() {
             }
             for words in quoted(&std::fs::read_to_string(&path).unwrap()) {
                 let words = words.replace(['\u{a0}'], " ").replace("{NBSP}", " ");
-                let turkish = words.contains(|c| "çğışöüÇĞİŞÖÜ".contains(c));
-                let trimmed = words.trim();
-                let bare = trimmed.trim_end_matches(['.', '…', ':']);
-                let ends = [".", "…", ":"].map(|end| format!("{bare}{end}"));
-                let found = [&words, trimmed, bare]
-                    .iter()
-                    .any(|own| known.contains(*own));
-                if turkish
-                    && !found
-                    && !SIGNS.contains(&trimmed)
-                    && !ends.iter().any(|own| known.contains(own))
-                {
-                    missing.push(format!("{name}: {words}"))
+                if turkish(&words) {
+                    out.push((name.clone(), hollow(&words)))
                 }
             }
         }
     }
+    out
+}
+fn name_of(path: &Path) -> &str {
+    path.file_name()
+        .unwrap_or_default()
+        .to_str()
+        .unwrap_or_default()
+}
+#[track_caller]
+fn none(missing: impl Iterator<Item = (String, String)>) {
+    let missing: Vec<_> = missing
+        .map(|(name, own)| format!("{name}: {own}"))
+        .collect();
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+#[test]
+fn every_text_of_the_window_has_an_english_line() {
+    let known = Known::read();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let all = texts(source, &|path| {
+        let name = name_of(path);
+        let aside = ["test", "visual", "scene", "sample", "stub", "bench", "lang"];
+        aside.iter().any(|word| name.contains(word)) || QUIET.contains(&name)
+    });
+    none(all.into_iter().filter(|(_, words)| {
+        let made = MADE.iter().any(|begin| words.starts_with(begin));
+        !known.has(words) && !SIGNS.contains(&words.trim()) && !made
+    }));
+}
+/// Parts of the core that the window does not show: a page of the terminal program, what the
+/// next assistant reads, and the page on the phone.
+const ELSEWHERE: [&str; 4] = ["job_ui.rs", "handoff.rs", "handoff", "sessions"];
+/// How texts of the core begin that no window shows as they are: words that are looked for,
+/// what goes to an assistant or a system, and sentences that the table has with their filling.
+const INNER: [&str; 15] = [
+    "varsayılan",
+    "sakın",
+    "çalışma dizini",
+    "paket yöneticisi",
+    "--why=",
+    "{{\"v\":1,",
+    "// ... (kısaltıldı)",
+    "### Referans klasör",
+    "## Öğrenilen Kurallar",
+    "Ortak ile kenara konan",
+    "Pull request #{} için son gönderilen",
+    "Günlüğü okunamadı.",
+    "Günlüğünün sonu",
+    "{} {} bu yüzden API’ye gönderilmedi.",
+    "” adlı MCP sunucusu",
+];
+/// The modules that only the terminal program has.
+fn terminal(source: &Path) -> Vec<String> {
+    let modules = |file: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(source.join(file)).unwrap();
+        let names = text.lines().filter_map(|line| line.split_once("mod "));
+        let names = names.filter_map(|(_, name)| name.strip_suffix(';'));
+        names.map(str::to_owned).collect()
+    };
+    let shared = modules("lib.rs");
+    let own = modules("main.rs").into_iter();
+    own.filter(|name| !shared.contains(name)).collect()
+}
+#[test]
+fn every_text_of_the_core_has_an_english_line() {
+    let known = Known::read();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+    let terminal = terminal(&source);
+    assert!(terminal.iter().any(|name| name == "menu"));
+    let all = texts(source.clone(), &|path| {
+        let name = name_of(path);
+        let aside = ["test", "fixture", "sample", "stub", "bench", "main.rs"];
+        let bare = name.strip_suffix(".rs").unwrap_or(name);
+        // Another module within a folder can have the same name.
+        let top = path.parent() == Some(&source);
+        aside.iter().any(|word| name.contains(word))
+            || ELSEWHERE.contains(&name)
+            || top && terminal.iter().any(|own| own == bare)
+    });
+    none(all.into_iter().filter(|(_, words)| {
+        let inner = INNER.iter().any(|begin| words.trim().starts_with(begin));
+        !known.has(words) && !known.holds(words) && !inner
+    }));
 }
 /// What stands on a button or over a row may have no letter that gives it away as Turkish.
 #[test]
 fn every_label_has_an_english_line() {
-    const MAKERS: [&str; 9] = [
+    const MAKERS: [&str; 10] = [
+        // The end of a sentence about an older version on the other computer.
+        "behind(",
         "press(",
         "press_small(",
         "setting(",
@@ -356,7 +538,7 @@ fn every_label_has_an_english_line() {
         .flat_map(table::lines)
         .map(|(turkish, _)| turkish)
         .collect();
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let (mut folders, mut missing) = (vec![source], vec![]);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap().flatten() {
@@ -376,14 +558,14 @@ fn every_label_has_an_english_line() {
                 continue;
             }
             let file = std::fs::read_to_string(&path).unwrap_or_default();
-            let own = file.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let own = shipped(&file);
             for maker in MAKERS {
                 for (at, _) in own.match_indices(maker) {
                     let Some(rest) = own[at + maker.len()..].trim_start().strip_prefix('"') else {
                         continue;
                     };
                     let words = rest.split('"').next().unwrap_or_default();
-                    let label = words.starts_with(|c: char| c.is_uppercase());
+                    let label = maker == "behind(" || words.starts_with(|c: char| c.is_uppercase());
                     if label && !known.contains(words) && !SAME.contains(&words) {
                         missing.push(format!("{name}: {words}"))
                     }

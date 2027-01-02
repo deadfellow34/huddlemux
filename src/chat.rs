@@ -159,15 +159,19 @@ impl Chat {
         Ok(chat)
     }
     pub fn restore(self) -> Result<Self, String> {
-        let mut chat = self;
-        if !chat.cwd.is_dir() {
+        if !self.cwd.is_dir() {
             return Err(format!(
                 "Proje dizini bulunamadı. {}",
-                clean(&chat.cwd.to_string_lossy())
+                clean(&self.cwd.to_string_lossy())
             ));
         }
+        Ok(self.recall())
+    }
+    /// The same to read only: what was said in it can be read without the folder as well.
+    pub fn recall(self) -> Self {
+        let mut chat = self;
         let Some(file) = chat.source.as_deref() else {
-            return Ok(chat);
+            return chat;
         };
         tail(file, |row| {
             let p = &row["payload"];
@@ -207,7 +211,7 @@ impl Chat {
         {
             chat.effort = None
         }
-        Ok(chat)
+        chat
     }
     pub fn new(provider: Provider, model: Option<String>) -> Result<Self, String> {
         Self::at(

@@ -34,6 +34,8 @@ enum Stage {
 pub struct Form {
     chat: u64,
     target: String,
+    /// The branch that the page showed.
+    on: Option<String>,
     reviewed: Option<String>,
     stage: Stage,
     /// Tells the tries apart.
@@ -90,11 +92,13 @@ impl App {
         let parts = repo.parts();
         let amend = repo.amend.as_ref().map(|a| a.oid.clone());
         let message = repo.message.text();
+        let on = repo.on();
         self.serial += 1;
         let try_ = self.serial;
         self.extra.card = Some(Card::Before(Form {
             chat: self.current().id,
             target: self.commit_target(),
+            on,
             reviewed: None,
             stage: Stage::Reads,
             try_,
@@ -196,10 +200,15 @@ impl App {
             Act::Commit => {
                 // The files are those of the chat it was begun for.
                 let here = self.current().id;
+                let on = self.shown_repo().and_then(super::Repo::on);
                 let Some(form) = self.before().filter(|f| f.chat == here) else {
                     self.extra.card = None;
                     return self.toast(Toast::error("Sohbet değişti, commit edilmedi."));
                 };
+                if form.on != on {
+                    self.extra.card = None;
+                    return self.toast(Toast::error("Dal değişti, commit edilmedi."));
+                }
                 let reviewed = form.reviewed.take();
                 self.extra.card = None;
                 self.extra.checked = true;

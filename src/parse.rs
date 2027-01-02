@@ -198,6 +198,8 @@ impl Codex {
                     log.id = p["session_id"].text().to_owned();
                 }
                 log.cwd = p["cwd"].text().into();
+                // `codex exec` is how a script or another assistant puts Codex to work.
+                log.program = p["originator"].text() == "codex_exec";
                 if let Some(parent) = codex_parent(p, &log.id) {
                     self.own_from = p["subagent_history_start_ordinal"].number().unwrap_or(0);
                     log.parent = Some(parent.to_owned());
@@ -735,6 +737,35 @@ mod tests {
             };
             let again = read(&path, Provider::Claude, 1, None, Some(known), false).unwrap();
             assert_eq!(again.program, program);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_of_codex_exec_was_begun_by_a_program() {
+        let dir = std::env::temp_dir().join(format!("hmux-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        for (originator, program) in [
+            ("codex_exec", true),
+            ("codex-tui", false),
+            ("huddlemux", false),
+        ] {
+            let row = format!(
+                r#"{{"type":"session_meta","payload":{{"id":"s1","cwd":"/p","originator":"{originator}"}}}}"#
+            );
+            std::fs::write(&path, row + "\n").unwrap();
+            let log = read(&path, Provider::Codex, 1, None, None, false).unwrap();
+            assert_eq!(log.program, program, "{originator}");
+            let known = crate::cache::Cached {
+                positions: log.positions,
+                model: log.model,
+                last: log.last,
+                calls: log.calls,
+                partial: log.partial,
+            };
+            let again = read(&path, Provider::Codex, 1, None, Some(known), false).unwrap();
+            assert_eq!(again.program, program, "{originator}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

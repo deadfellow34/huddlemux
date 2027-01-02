@@ -37,7 +37,8 @@ const AT_ONCE: usize = 8;
 const LOOKING: Duration = Duration::from_secs(90);
 /// So long the end of the program waits for Git.
 const LONGEST: Duration = Duration::from_secs(120);
-const BUSY: &str = "Bu kopyada bir sohbet çalışıyor. Önce onu durdur.";
+const BUSY: &str =
+    "Bu kopyada bir sohbet ya da başlattığı bir ajan çalışıyor. Bitmesini bekle veya onu durdur.";
 const OLD: &str = "Bu soru eskidi. Yeniden dene.";
 const STRANGE: &str = "Bu klasör projenin bir kopyası değil.";
 const MANY: &str = "Aynı anda çok fazla kopya hazırlanıyor. Biraz bekle.";

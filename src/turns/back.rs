@@ -6,6 +6,7 @@ use crate::{
     checkpoint::Checkpoint,
     git::snapshot::{FileChange, Restore, Snapshot, Store},
     json::{Value, quote},
+    model::clean,
 };
 use std::{
     collections::BTreeSet,
@@ -249,7 +250,16 @@ impl Plan {
     ) -> Result<Done, String> {
         let label = if all { BEFORE_ALL } else { BEFORE_ONE };
         let dir = self.turns.first().map(|t| t.dir.clone());
-        Checkpoint::capture_in(home, &dir.unwrap_or_default(), label).map_err(|why| {
+        let dir = dir.unwrap_or_default();
+        let files = self.restore.files().iter();
+        let names = files.flat_map(|f| f.from.iter().chain([&f.path]).map(String::as_str));
+        let saved = Checkpoint::capture_in(home, &dir, label).and_then(|saved| {
+            let lacks = saved.lacks(&dir, names)?;
+            lacks.map_or(Ok(()), |name| {
+                Err(format!("{} okunamadığı için saklanamadı.", clean(name)))
+            })
+        });
+        saved.map_err(|why| {
             format!("Önce anlık görüntü alınamadı, bu yüzden hiçbir dosyaya dokunulmadı. {why}")
         })?;
         match all {

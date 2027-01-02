@@ -261,6 +261,24 @@ impl Slot {
     pub(super) fn works(&self) -> bool {
         self.worker.is_some() && self.beside() != Beside::Nothing
     }
+    /// The folders in which something works that a command of the chat has started.
+    pub(super) fn places_apart(&self) -> Vec<PathBuf> {
+        let mut places = self.told_apart();
+        // After a new connection only the log of the chat knows of them.
+        places.extend(self.follow.iter().flat_map(Watched::places_apart));
+        places
+    }
+    /// The same, as far as the assistant of the chat here has told of it.
+    fn told_apart(&self) -> Vec<PathBuf> {
+        let Ok(s) = self.progress.lock() else {
+            return Vec::new();
+        };
+        let apart = s.agents.iter().filter(|a| a.outside && a.status.live());
+        let place = |a: &crate::agents::Agent| a.place.clone();
+        apart
+            .map(|a| place(a).unwrap_or_else(|| self.chat.cwd.clone()))
+            .collect()
+    }
     /// An answer, or what it has left running, goes on without the user and comes to an end.
     /// It would be cut off with this program. What only waits for the user is not lost.
     pub(super) fn unfinished(&self) -> bool {
@@ -294,6 +312,10 @@ impl Slot {
         }
     }
     pub(super) fn release_idle(&mut self) -> bool {
+        // Nobody else would tell of what its commands have started.
+        if !self.told_apart().is_empty() {
+            return false;
+        }
         #[cfg(unix)]
         if let Some(owner) = &self.detached {
             return super::persistent::let_go(owner);
@@ -316,10 +338,16 @@ impl Slot {
     }
     pub fn release(&mut self) {
         self.worker = None;
+        unwatched(&self.progress);
         #[cfg(unix)]
         if let Some(owner) = &self.detached {
             super::persistent::let_go(owner);
         }
+    }
+    /// The process that looked after them does not answer.
+    #[cfg(unix)]
+    pub(super) fn unwatched(&self) {
+        unwatched(&self.progress)
     }
     /// An assistant works or rests in this process.
     #[cfg(unix)]
@@ -1071,6 +1099,14 @@ fn run(rx: Receiver<Job>) {
         next = rx.last()
     }
 }
+/// Nobody looks any more after what the commands of the chat have started. It goes on, and
+/// the next message finds it again.
+fn unwatched(state: &Shared) {
+    if let Ok(mut s) = state.lock() {
+        let apart = s.agents.iter_mut().filter(|a| a.outside);
+        apart.for_each(crate::agents::Agent::lost)
+    }
+}
 /// The messages for one assistant, from the first one until it has rested for a while.
 fn serve(job: Job, rx: &Receiver<Job>, watch: &watch::Watch) {
     let mut engine = assistant();
@@ -1078,9 +1114,12 @@ fn serve(job: Job, rx: &Receiver<Job>, watch: &watch::Watch) {
     // Whoever holds the receipt of the last message says that something still works for it.
     let mut receipt: Option<Tracker> = None;
     let mut records = None;
+    // Each message has its own.
+    let mut state = job.state.clone();
     let mut next = Some(job);
     while let Some(job) = next.take() {
         watch.turn(&job);
+        state.clone_from(&job.state);
         let mut chat = job.chat;
         (chat.mode, chat.plan) = job.way.rights;
         if last.is_none() {
@@ -1147,6 +1186,7 @@ fn serve(job: Job, rx: &Receiver<Job>, watch: &watch::Watch) {
         next = between(rx, &mut engine, rest, &mut sink, &mut receipt, recoverable);
         last = Some(Last::of(&sink.hud));
     }
+    unwatched(&state)
 }
 /// The project is still one that the user has opened to other computers.
 fn allowed(project: &str, dir: &Path, chat: &Chat) -> bool {
@@ -1164,7 +1204,7 @@ fn perform(
         Action::Send(text, paths) => files::send(engine, chat, (&text, &paths), sink),
         Action::Listen => engine.listen(chat, sink),
         Action::Load => {
-            *engine = assistant();
+            engine.renew(assistant());
             engine.open(chat, true, sink)
         }
         Action::Configure(k, v) => engine.configure(chat, &k, &v, sink),
@@ -1337,6 +1377,31 @@ mod tests {
         stream::{Choice, Tool},
     };
 
+    #[test]
+    fn what_a_command_has_started_is_at_work_in_its_own_folder() {
+        let mut chat = Chat::new(Provider::Claude, None).unwrap();
+        chat.cwd = "/proje".into();
+        let slot = Slot::new(chat);
+        assert!(slot.places_apart().is_empty());
+        let row = r#"{"number":1,"status":"Çalışıyor","outside":true,"ms":0,"history":[]}"#;
+        let row =
+            crate::agents::Agent::decode(&crate::json::parse(row.as_bytes()).unwrap()).unwrap();
+        let mut other = row.clone();
+        other.place = Some("/ajanlar/harita".into());
+        slot.progress.lock().unwrap().agents = vec![row, other];
+        let places = ["/proje", "/ajanlar/harita"].map(PathBuf::from);
+        assert_eq!(slot.places_apart(), places);
+        assert!(!slot.works() && !slot.active());
+        // As long as they are looked after, the chat is not idle. Without that, nothing waits
+        // for them for ever.
+        let mut slot = slot;
+        assert!(!slot.release_idle());
+        slot.release();
+        assert!(slot.places_apart().is_empty());
+        let s = slot.progress.lock().unwrap();
+        let lost = |a: &crate::agents::Agent| a.status == crate::agents::Status::Lost;
+        assert!(s.agents.len() == 2 && s.agents.iter().all(lost));
+    }
     fn output(provider: Provider) -> Output {
         let chat = Chat::new(provider, None).unwrap();
         Output {

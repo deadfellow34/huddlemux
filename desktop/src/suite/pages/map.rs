@@ -1,6 +1,9 @@
 //! The files of the project with what is defined in them and who has changed them.
 use super::prelude::*;
-use crate::suite::map::{Action, State, msg};
+use crate::{
+    seek::plain,
+    suite::map::{Action, State, msg},
+};
 use huddlemux_core::time;
 use iced::widget::column;
 use std::collections::BTreeSet;
@@ -78,8 +81,8 @@ impl App {
     }
 }
 fn matching(s: &State) -> BTreeSet<&String> {
-    let query = s.query.trim().to_lowercase();
-    let fits = |words: &str| words.to_lowercase().contains(&query);
+    let query = plain(s.query.trim());
+    let fits = |words: &str| plain(words).contains(&query);
     let shown = |path: &&String| {
         let (hits, visits) = (s.index.get(*path), s.activity.get(*path));
         (!s.changed || visits.is_some())
@@ -157,4 +160,30 @@ fn file<'a>(s: &'a State, path: &str, c: Ink) -> Page<'a> {
     });
     let busy = s.busy.then(|| waits("Dosya okunuyor…", c));
     Page::new(column![error, busy, visits, source, hits, edges]).part(path, msg(Action::Back))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huddlemux_core::symbols::SymbolHit;
+
+    #[test]
+    fn a_file_is_found_by_every_letter_of_turkish() {
+        let hit = SymbolHit {
+            name: "IŞIK".into(),
+            kind: "fn".into(),
+            path: "b.rs".into(),
+            line: 1,
+            signature: String::new(),
+        };
+        let mut s = State {
+            index: [("İş takibi.rs".into(), vec![]), ("b.rs".into(), vec![hit])].into(),
+            ..Default::default()
+        };
+        for (query, file) in [("iş t", "İş takibi.rs"), ("ışık", "b.rs"), ("B.RS", "b.rs")] {
+            s.query = query.into();
+            let found: Vec<_> = matching(&s).into_iter().collect();
+            assert_eq!(found, [file], "{query}");
+        }
+    }
 }

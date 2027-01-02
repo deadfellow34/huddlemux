@@ -1,9 +1,10 @@
+use super::super::{Project, Root, files, worker::Slot};
 use super::{
     super::registered_in,
     told::{Going, Made, read_look, read_rows, read_start},
     *,
 };
-use crate::json;
+use crate::{connection::Connection, json, remote::sessions::Board, time};
 use std::{fs, process::Command};
 
 /// A project with Git, and a home where the open projects are listed.
@@ -230,4 +231,103 @@ fn copies_that_were_not_reached_count_as_on_their_way() {
     assert_eq!(p.ask(more), Err(MANY.into()));
     p.ask(r#""action":"keep","copy":"n0""#).unwrap();
     p.ask(more).unwrap();
+}
+
+/// A new connection knows of an agent in the copy only from the log of its chat.
+#[test]
+fn a_copy_stays_while_a_run_of_a_followed_chat_works_in_it() {
+    let shelf = crate::accounts::tests::Place::new("copies-apart");
+    let p = Place::new();
+    let made = p.make("");
+    let now = time::now();
+    let stamp = |before: i64| {
+        let (at, (y, m, d)) = (now - before, time::civil(time::day(now - before)));
+        let (h, min, s) = (at / 3600 % 24, at / 60 % 60, at % 60);
+        format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.000Z")
+    };
+    let (y, m, d) = time::civil(time::day(now));
+    let day = format!("codex/sessions/{y:04}/{m:02}/{d:02}");
+    let run = shelf.dir.join(day).join("rollout-r1.jsonl");
+    fs::create_dir_all(run.parent().unwrap()).unwrap();
+    let event = |before: i64, kind: &str| {
+        let at = stamp(before);
+        format!(
+            r#"{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"{kind}","turn_id":"t"}}}}"#
+        )
+    };
+    let (at, place) = (stamp(20), quoted(&made.dir));
+    let head = format!(
+        r#"{{"timestamp":"{at}","type":"session_meta","payload":{{"id":"r1","timestamp":"{at}","cwd":{place},"originator":"codex_exec","source":"exec"}}}}"#
+    );
+    fs::write(&run, format!("{head}\n{}\n", event(20, "task_started"))).unwrap();
+    let command = quote(&format!("cd {} && codex exec -", made.dir.display()));
+    let log = [
+        format!(
+            r#"{{"type":"user","timestamp":"{}","message":{{"content":"Başlat"}}}}"#,
+            stamp(30)
+        ),
+        format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"stop_reason":"tool_use","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":{command}}}}}]}}}}"#,
+            stamp(25)
+        ),
+        format!(
+            r#"{{"type":"user","timestamp":"{}","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":"0"}}]}}}}"#,
+            stamp(15)
+        ),
+        format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"stop_reason":"end_turn","content":[{{"type":"text","text":"Başlattım."}}]}}}}"#,
+            stamp(10)
+        ),
+    ];
+    let source = p.0.join("log.jsonl");
+    fs::write(&source, log.join("\n") + "\n").unwrap();
+
+    let mut chat = Chat::at(Connection::Claude, p.dir(), None).unwrap();
+    chat.source = Some(source);
+    let mut project = project(p.dir());
+    project.slots.insert(1, Slot::new(chat));
+    let ask = json::parse(br#"{"op":"follow","key":1}"#).unwrap();
+    let told = project.follow(1, &ask).unwrap();
+    assert!(told.contains(r#""outside":true"#), "{told}");
+    let clears = |project: &Project| {
+        let ask = format!(r#""action":"prepare","dir":{}"#, quoted(&made.dir));
+        let token = p.read(&ask, Going::read).unwrap().token;
+        let ask = format!(r#"{{"action":"clear","token":"{token}"}}"#);
+        let at_work = |dir: &Path| project.apart_below(dir);
+        let v = json::parse(ask.as_bytes()).unwrap();
+        p.1.work(&v, &p.dir(), true, None, &at_work)?()
+    };
+    assert_eq!(clears(&project), Err(BUSY.into()));
+    // It ends, and the window does not look again.
+    let text = fs::read_to_string(&run).unwrap();
+    fs::write(&run, format!("{text}{}\n", event(1, "task_complete"))).unwrap();
+    clears(&project).unwrap();
+    assert!(!made.dir.exists());
+}
+fn project(dir: PathBuf) -> Project {
+    let board = Board::new(dir.clone(), false, false, None).unwrap();
+    Project {
+        board,
+        jobs: Default::default(),
+        roads: Default::default(),
+        errands: Default::default(),
+        files: files::Files::at(dir.join("dosyalar")),
+        loans: Default::default(),
+        books: Default::default(),
+        checks: Default::default(),
+        slow: Default::default(),
+        leaves: String::new(),
+        tree: Default::default(),
+        turns: Default::default(),
+        copies: Default::default(),
+        slots: Default::default(),
+        catalog: Default::default(),
+        write: true,
+        able: Default::default(),
+        next: 1_000_000,
+        root: Root {
+            id: "a".repeat(24),
+            dir,
+        },
+    }
 }

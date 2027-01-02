@@ -36,6 +36,14 @@ impl std::fmt::Debug for Wire {
     }
 }
 impl Wire {
+    /// The same for this repository below the project, whichever one the page shows now.
+    pub(crate) fn to(mut self, nested: &str) -> Self {
+        self.about["repo"] = match nested {
+            "" => Value::Null,
+            name => json!(name),
+        };
+        self
+    }
     fn call(&self, op: &str, action: &str, mut ask: Value) -> Result<Value, String> {
         let Some(fields) = ask.as_object_mut() else {
             return Err(ODD.into());

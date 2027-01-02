@@ -405,6 +405,12 @@ impl Repo {
         }
         other
     }
+    /// The branch that stands on the button for the commit, which goes there or nowhere.
+    /// Empty: none is open. A host that tells only names does not tell it for sure.
+    pub(super) fn on(&self) -> Option<String> {
+        let status = self.status.as_ref().filter(|_| !self.bare)?;
+        Some(status.branch().unwrap_or_default().to_owned())
+    }
     /// Why nothing can be committed now.
     pub(super) fn hindrance(&self) -> Option<&'static str> {
         let same = |old: &str| self.message.text().trim() == old.trim();

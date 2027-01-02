@@ -252,7 +252,7 @@ mod tests {
     }
     #[test]
     fn a_path_in_a_sentence_is_found_with_its_blanks() {
-        let long = r"E:\11 EKIM C BACKUP\ZENSTATION\.scratch\hydra-2026-12-22\rapor-h3.md";
+        let long = r"E:\11 EKIM C BACKUP\ORNEKPROJE\.scratch\ornek-2026-12-22\rapor-h3.md";
         for (text, paths) in [
             (format!("Rapor: {long}"), vec![long]),
             (format!("Rapor {long}. Bitti."), vec![long]),

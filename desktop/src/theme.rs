@@ -615,6 +615,13 @@ pub(crate) mod tests {
                 let tint = mix(base, c.gold.scale_alpha(crate::kit::TINT));
                 let ratio = contrast(c.gold, tint);
                 assert!(ratio >= 4.5, "{name}: contrast={ratio}");
+                // The copper ones also stand on the card of another computer.
+                for under in [base, mix(base, c.copper.scale_alpha(0.1))] {
+                    let tone = c.copper_text();
+                    let tint = mix(under, tone.scale_alpha(crate::kit::TINT));
+                    let ratio = contrast(tone, tint);
+                    assert!(ratio >= 4.5, "{name}: copper={ratio}");
+                }
             }
         }
     }

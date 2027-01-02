@@ -234,6 +234,16 @@ impl Rules {
         }
         self.ruling(lines.iter().map(|line| &**line))
     }
+    /// The same for a tool with this name. PowerShell has more names for a command (`rm` is
+    /// `Remove-Item`) and signs that hide in a word, and nobody here takes that apart. Beside a
+    /// blocked command the user decides.
+    pub(crate) fn ruling_of_tool(&self, tool: &str, input: &Value<'_>) -> Ruling {
+        let ruling = self.ruling_of_input(input);
+        match tool == "PowerShell" && !self.deny.is_empty() {
+            true => ruling.max(Ruling::Unsure),
+            false => ruling,
+        }
+    }
     /// Deny rules as Claude Code knows them. It keeps to them in every mode, also where it
     /// asks nobody.
     pub(crate) fn for_claude(&self) -> Vec<String> {
@@ -383,6 +393,29 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn nobody_here_judges_powershell_beside_a_blocked_command() {
+        let input = |line: &str| format!(r#"{{"command":{}}}"#, quote(line));
+        let says = |rules: &Rules, tool: &str, line: &str| {
+            rules.ruling_of_tool(tool, &json::parse(input(line).as_bytes()).unwrap())
+        };
+        let none = Rules::default();
+        let some = Rules {
+            deny: vec!["Remove-Item -Recurse".into()],
+            ..Rules::default()
+        };
+        for line in [
+            "rm -Recurse -Force x",
+            "ri -Recurse x",
+            "Remo`ve-Item -Recurse x",
+        ] {
+            assert_eq!(says(&some, "PowerShell", line), Ruling::Unsure, "{line}");
+            assert_eq!(says(&none, "PowerShell", line), Ruling::Free, "{line}");
+        }
+        let plain = "Remove-Item -Recurse x";
+        assert_eq!(says(&some, "PowerShell", plain), Ruling::Blocked);
+        assert_eq!(says(&some, "Bash", "ls"), Ruling::Free);
+    }
     #[test]
     fn only_plain_provider_commands_take_rules() {
         use crate::{

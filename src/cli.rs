@@ -968,7 +968,7 @@ pub fn run(mut chat: Chat, data: &mut Index, dry: bool) -> Result<u8, String> {
         editor.restore(draft);
         work.after(&chat, true);
         if let Err(e) = result {
-            engine = engine_for_cli();
+            engine.renew(engine_for_cli());
             if tty {
                 transcript::warning(&e)
             } else {

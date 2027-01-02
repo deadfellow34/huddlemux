@@ -25,9 +25,9 @@ fn asleep(a: &App) -> Vec<&str> {
 fn toast(a: &App) -> String {
     a.toast.as_ref().map_or(String::new(), |t| format!("{t:?}"))
 }
-/// Runs the message behind the button of the message over the page.
+/// Presses the button of the message over the page.
 fn undo(a: &mut App) {
-    let _ = a.update(Event::Back.into());
+    let _ = a.update(Msg::ToastAction);
 }
 
 #[test]
@@ -772,6 +772,7 @@ fn page(a: &mut App, order: u64, effort: &str) {
     let mut chat = t.chat.clone();
     chat.effort = Some(effort.into());
     let page = crate::app::History {
+        homeless: false,
         chat,
         docs: Default::default(),
         end: None,
@@ -984,7 +985,8 @@ fn a_chat_that_cannot_go_on_says_why() {
     };
     let _ = a.update(Event::Looked(kargo, gone).into());
     let t = a.current();
-    assert!(t.error.contains("klasörü bulunamadı") && !t.loading);
+    // What was said in it is read all the same.
+    assert!(t.error.contains("klasörü bulunamadı") && t.loading);
     assert_eq!(t.draft.text(), "kargo taslağı");
     // A real failure after that looks like one again.
     assert!(a.keep.told(a.current()));
@@ -1232,6 +1234,37 @@ fn old_words_do_not_push_newer_ones_out_of_the_box() {
     assert_eq!(a.keep.shelf[0].words.text, "yeni\n\neski");
 }
 #[test]
+fn each_of_two_closed_chats_comes_back_by_its_own_message() {
+    let (mut a, _) = App::new();
+    let mut closed = Vec::new();
+    for words in ["birinci", "ikinci"] {
+        open(&mut a, Connection::Claude, "");
+        write_in(&mut a, words);
+        closed.push(a.current().id);
+    }
+    for id in &closed {
+        let _ = a.update(Msg::Close(*id));
+    }
+    let text = |a: &App, id: u64| {
+        let t = a.tabs.iter().find(|t| t.id == id);
+        t.map(|t| t.draft.text())
+    };
+    undo(&mut a);
+    assert_eq!(text(&a, closed[1]).as_deref(), Some("ikinci"));
+    undo(&mut a);
+    assert_eq!(text(&a, closed[0]).as_deref(), Some("birinci"));
+    assert_eq!(text(&a, closed[1]).as_deref(), Some("ikinci"));
+    // One whose message has gone is given up, and the other one is not.
+    for id in &closed {
+        let _ = a.update(Msg::Close(*id));
+    }
+    let _ = a.update(Msg::Seen);
+    look(&mut a);
+    undo(&mut a);
+    assert_eq!(text(&a, closed[0]).as_deref(), Some("birinci"));
+    assert_eq!(text(&a, closed[1]), None);
+}
+#[test]
 fn a_new_chat_that_is_closed_can_be_brought_back() {
     let home = Home::new("undo");
     let mut a = start(&home);
@@ -1251,7 +1284,7 @@ fn a_new_chat_that_is_closed_can_be_brought_back() {
     let _ = a.update(Msg::Close(id));
     a.toast = None;
     look(&mut a);
-    assert!(a.keep.stash.is_none());
+    assert!(a.keep.stash.is_empty());
     let count = a.tabs.len();
     undo(&mut a);
     assert_eq!(a.tabs.len(), count);

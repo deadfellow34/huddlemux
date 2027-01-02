@@ -5,7 +5,7 @@ use huddlemux_core::{
     chat::Chat,
     connection::Connection,
     index::{Filter, Index, Lively, Pulse, Session},
-    model::clean,
+    model::{Provider, clean},
     system, time,
 };
 use std::{
@@ -43,7 +43,8 @@ pub struct Library {
     pub series: HashSet<String>,
 }
 pub type Store = Arc<Mutex<Option<Index>>>;
-/// Those that programs began over and over. Whatever Huddlemux has worked on is the user's.
+/// Those that programs began over and over, and every run of `codex exec`: one script starts
+/// many of them, each in a folder of its own. Whatever Huddlemux has worked on is the user's.
 fn series(sessions: &[Session<'_>]) -> HashSet<String> {
     let key = |s: &Session<'_>| format!("{}:{}", s.log.connection, s.log.id);
     let runs: Vec<_> = sessions.iter().filter(|s| s.log.program).collect();
@@ -58,6 +59,8 @@ fn series(sessions: &[Session<'_>]) -> HashSet<String> {
         },
     });
     let mut series = find(runs);
+    let alone = |s: &&Session<'_>| s.log.program && s.log.connection.provider() == Provider::Codex;
+    series.extend(sessions.iter().filter(alone).map(key));
     let ours = |s: &Session<'_>| system::worked_on(s.log.connection, &s.log.id);
     for s in sessions.iter().filter(|s| s.log.program) {
         let key = key(s);
@@ -216,4 +219,38 @@ pub fn diagnose(
         _ => "Bağlantı hazır. Program, hesabın türünü bildirmiyor.".into(),
     };
     Ok(Found { version, words })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huddlemux_core::model::{Log, Provider};
+
+    #[test]
+    fn a_single_run_of_codex_exec_is_already_automatic() {
+        let log = |provider, id: &str, program| {
+            let mut log = Log::empty(provider);
+            (log.id, log.program) = (id.to_owned(), program);
+            log
+        };
+        let logs = [
+            log(Provider::Codex, "lone-exec-run", true),
+            log(Provider::Codex, "typed-by-hand", false),
+            log(Provider::Claude, "lone-claude-run", true),
+        ];
+        let sessions: Vec<_> = logs
+            .iter()
+            .map(|log| Session {
+                log,
+                label: "",
+                last: 0,
+                agents: 0,
+                partial: false,
+                usage: Default::default(),
+                period: Default::default(),
+            })
+            .collect();
+        let found: Vec<_> = series(&sessions).into_iter().collect();
+        assert_eq!(found, [format!("{}:lone-exec-run", logs[0].connection)]);
+    }
 }

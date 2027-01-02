@@ -50,9 +50,14 @@ impl App {
             true => ("Eminim, geri al", Look::Danger),
             false => ("Geri al", Look::Outline),
         };
+        let ago = time::ago(time::now().saturating_sub(point.at));
+        let note = match point.told_missing() {
+            missing if missing.is_empty() => ago,
+            missing => format!("{ago} · {missing}"),
+        };
         Item::own(point.label.clone())
             .sign("archive", c.muted)
-            .note(time::ago(time::now().saturating_sub(point.at)), c)
+            .note(note, c)
             .act(press_small(title, look, back))
             .view(c)
     }

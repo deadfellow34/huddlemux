@@ -15,18 +15,29 @@ pub(super) struct Servers {
     pub text: Option<String>,
     /// Those that stay behind.
     pub left: Vec<String>,
+    /// The file is there, but cannot be read at this moment.
+    pub unclear: bool,
 }
 /// Those that the user has everywhere, and with a folder also those only for that one.
 pub(super) fn read(usual: &Path, cwd: Option<&Path>) -> Servers {
     // An ordinary folder in its usual place has this file beside it.
     let beside = usual.with_file_name(".claude.json");
     let own = usual.join(".claude.json");
-    let known = text(&own).or_else(|| text(&beside).filter(|_| usual.ends_with(".claude")));
-    let data = known.unwrap_or_default();
-    let v = json::parse(data.as_bytes()).unwrap_or(Value::Null);
+    let known = match text(&own) {
+        Ok(None) if usual.ends_with(".claude") => text(&beside),
+        known => known,
+    };
+    let locked = known.is_err();
+    let data = known.ok().flatten().unwrap_or_default();
+    let v = json::parse(data.as_bytes());
+    let unclear = locked || v.is_none() && !data.is_empty();
+    let v = v.unwrap_or(Value::Null);
     let project = cwd.map_or(&Value::Null, |cwd| project(&v["projects"], cwd));
     let off = project["disabledMcpServers"].items();
-    let mut found = Servers::default();
+    let mut found = Servers {
+        unclear,
+        ..Servers::default()
+    };
     let mut rows: Vec<(&str, String)> = Vec::new();
     for all in [&v["mcpServers"], &project["mcpServers"]] {
         let Value::Object(all) = all else { continue };

@@ -112,7 +112,8 @@ impl Roads {
         let action = v["action"].text();
         Ok(Some(match action {
             "commit" | "reviewed" => {
-                let commit = Commit::prepare(dir, v["message"].text(), &names(v), None)?;
+                let on = v["on"].exists().then(|| v["on"].text());
+                let commit = Commit::prepare(dir, v["message"].text(), &names(v), None)?.on(on)?;
                 let expected = (action == "reviewed").then(|| v["review"].text().to_owned());
                 Box::new(move |stop| {
                     let done = commit.run_reviewed(expected.as_deref(), &mut |_| (), stop);

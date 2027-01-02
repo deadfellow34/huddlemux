@@ -79,6 +79,22 @@ fn a_message_goes_to_the_chat_in_the_panel_and_leaves_both_drafts() {
     assert!(a.pair.words.is_empty());
 }
 #[test]
+fn a_new_chat_from_the_panel_leaves_the_draft_of_the_chat_there() {
+    let (mut a, _, second) = app();
+    let _ = a.update(beside(second));
+    a.tabs[1].draft = Content::with_text("onun yarısı");
+    enters(&mut a, "/new");
+    assert_eq!(a.tabs.len(), 3);
+    assert_eq!(a.tabs[1].draft.text().trim(), "onun yarısı");
+    assert!(a.tabs[2].draft.is_empty());
+    // An empty chat makes room for the new one, and its words are not lost with it.
+    a.tabs[1] = Tab::new(second, a.tabs[2].chat.clone(), "Boş".into());
+    a.tabs[1].draft = Content::with_text("onun yarısı");
+    enters(&mut a, "/new");
+    let kept = |t: &Tab| t.draft.text().trim() == "onun yarısı";
+    assert_eq!(a.tabs.iter().filter(|t| kept(t)).count(), 1);
+}
+#[test]
 fn a_request_in_the_panel_is_answered_in_its_chat() {
     let (mut a, _, second) = app();
     let _ = a.update(beside(second));

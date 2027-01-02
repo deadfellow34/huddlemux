@@ -2,14 +2,15 @@
 use crate::{
     git::snapshot::history,
     json::{Value, quote},
+    seek::plain,
 };
 use std::path::Path;
 
 fn matching(files: &[String], query: &str) -> Vec<String> {
-    let query = query.to_lowercase();
+    let query = plain(query);
     files
         .iter()
-        .filter(|n| n.to_lowercase().contains(&query))
+        .filter(|n| plain(n).contains(&query))
         .cloned()
         .collect()
 }
@@ -19,6 +20,9 @@ fn finds_beyond_the_first_five_hundred() {
     let files: Vec<_> = (0..501).map(|i| format!("file-{i}")).collect();
     assert_eq!(matching(&files, "FILE-500"), ["file-500"]);
     assert_eq!(matching(&files, "")[500], "file-500");
+    let files = ["İş takibi.md", "IŞIK.md"].map(String::from);
+    assert_eq!(matching(&files, "iş t"), [files[0].as_str()]);
+    assert_eq!(matching(&files, "ışık"), [files[1].as_str()]);
 }
 
 pub fn handle(dir: &Path, v: &Value<'_>, remote: bool) -> Result<String, String> {

@@ -50,6 +50,8 @@ pub mod parse;
 mod patience;
 pub mod persona;
 pub mod picture;
+#[cfg(any(windows, test))]
+mod process_chain;
 #[cfg(windows)]
 mod process_tree;
 pub mod profile;

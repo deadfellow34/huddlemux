@@ -409,6 +409,80 @@ fn the_first_pull_of_an_empty_clone() {
     assert_eq!(empty.read("benim.txt"), "x\n");
 }
 
+/// A repository without a commit that follows the `main` of `origin`.
+fn unborn(origin: &Path) -> Repo {
+    let empty = Repo::empty();
+    empty.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    empty.git(&["config", "branch.main.remote", "origin"]);
+    empty.git(&["config", "branch.main.merge", "refs/heads/main"]);
+    empty.write(".git/info/exclude", ".env\n*.log\ngizli\n");
+    empty
+}
+
+#[test]
+fn the_first_pull_never_writes_over_an_ignored_file() {
+    let (r, origin) = shared();
+    elsewhere(&r, ".env", "ANAHTAR=onların\n");
+    elsewhere(&r, "gizli/b.txt", "onların\n");
+    elsewhere(&r, "sonuç.log", "onların\n");
+    pull(&r).unwrap();
+    let refuses = |empty: &Repo, name: &str| {
+        let failure = pull(empty).unwrap_err();
+        assert!(failure.message.contains(name), "{failure:?}");
+        assert!(failure.message.contains("aynı kaldı"), "{failure:?}");
+        assert!(empty.try_git(&["rev-parse", "--verify", "HEAD"]).is_err());
+        assert!(!empty.path("a.txt").exists(), "nothing was written");
+    };
+    // A file of the same name with other content.
+    let empty = unborn(&origin);
+    empty.write(".env", "ANAHTAR=benim\n");
+    refuses(&empty, ".env");
+    assert_eq!(empty.read(".env"), "ANAHTAR=benim\n");
+    // With the same content nothing is lost.
+    empty.write(".env", "ANAHTAR=onların\n");
+    pull(&empty).unwrap();
+    assert_eq!(
+        (empty.head(), empty.read("a.txt")),
+        (r.head(), r.read("a.txt"))
+    );
+
+    // A file where a folder has to be.
+    let empty = unborn(&origin);
+    empty.write("gizli", "benim\n");
+    refuses(&empty, "gizli");
+    assert_eq!(empty.read("gizli"), "benim\n");
+    // A folder where a file has to be.
+    let empty = unborn(&origin);
+    empty.write("sonuç.log/not.txt", "benim\n");
+    refuses(&empty, "sonuç.log");
+    assert_eq!(empty.read("sonuç.log/not.txt"), "benim\n");
+}
+
+#[test]
+fn the_first_pull_sees_an_ignored_file_through_small_and_capital_letters() {
+    let (r, origin) = shared();
+    elsewhere(&r, ".env", "ANAHTAR=onların\n");
+    let empty = unborn(&origin);
+    empty.write(".git/info/exclude", ".ENV\n.env\n");
+    empty.write(".ENV", "ANAHTAR=benim\n");
+    let folds = empty.path(".env").exists();
+    assert_eq!(pull(&empty).is_err(), folds);
+    assert_eq!(empty.read(".ENV"), "ANAHTAR=benim\n");
+}
+
+/// A filter can take something out of a file. Then the same commit is not the same file.
+#[test]
+fn the_first_pull_compares_files_as_they_are_on_disk() {
+    let (r, origin) = shared();
+    elsewhere(&r, ".env", "ANAHTAR=\n");
+    let empty = unborn(&origin);
+    empty.write(".git/info/attributes", ".env filter=sil\n");
+    empty.git(&["config", "filter.sil.clean", "sed 's/=.*/=/'"]);
+    empty.write(".env", "ANAHTAR=benim\n");
+    assert!(pull(&empty).unwrap_err().message.contains(".env"));
+    assert_eq!(empty.read(".env"), "ANAHTAR=benim\n");
+}
+
 #[test]
 fn a_fetch_changes_neither_files_nor_branches() {
     let r = Repo::new();

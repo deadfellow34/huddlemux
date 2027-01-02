@@ -14,7 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const BUSY: &str = "Bu kopyada bir sohbet çalışıyor. Önce onu durdur.";
+pub(super) const BUSY: &str =
+    "Bu kopyada bir sohbet ya da başlattığı bir ajan çalışıyor. Bitmesini bekle veya onu durdur.";
 /// So long the programs that stand in the folder get for leaving it.
 const LEAVING: Duration = Duration::from_secs(5);
 
@@ -39,11 +40,9 @@ pub(crate) fn within(folder: &Path, top: &Path) -> bool {
     folder.starts_with(top)
 }
 fn standard(path: &str) -> String {
-    let mut name = huddlemux_core::editors::plain(path).replace('\\', "/");
-    if matches!(name.as_bytes(),[d,b':',..] if d.is_ascii_alphabetic()) {
-        name[..1].make_ascii_uppercase();
-    }
-    name
+    let name = huddlemux_core::editors::plain(path).replace('\\', "/");
+    // There the same folder can be written in small and in capital letters.
+    name.to_lowercase()
 }
 fn under(path: &str, root: &str) -> bool {
     path.strip_prefix(root.trim_end_matches('/'))
@@ -54,6 +53,13 @@ impl App {
     pub(super) fn chats_in<'a>(&'a self, top: &'a Path) -> impl Iterator<Item = &'a Tab> {
         let here = self.tabs.iter().filter(|t| t.ssh.is_none());
         here.filter(move |t| within(&t.chat.cwd, top))
+    }
+    /// The folder of this copy cannot go now: a chat of it works, or something works in it that
+    /// a command of any chat has started.
+    pub(crate) fn copy_at_work(&self, top: &Path) -> bool {
+        let here = self.tabs.iter().filter(|t| t.ssh.is_none());
+        let mut apart = here.flat_map(Tab::places_apart);
+        self.chats_in(top).any(|t| t.works() || t.makes()) || apart.any(|at| within(at, top))
     }
     pub(super) fn clear_copy(&mut self, dir: PathBuf) -> Task<Msg> {
         self.close_popup();
@@ -68,10 +74,7 @@ impl App {
             Ok(removal) => removal,
             Err(why) => return self.toast(Toast::error(why)),
         };
-        if self
-            .chats_in(removal.path())
-            .any(|t| t.works() || t.makes())
-        {
+        if self.copy_at_work(removal.path()) {
             return self.toast(Toast::error(BUSY));
         }
         let t = self.current();
@@ -93,7 +96,7 @@ impl App {
     /// The user said yes.
     pub(crate) fn clear_now(&mut self, removal: Removal) -> Task<Msg> {
         let top = removal.path().to_owned();
-        if self.chats_in(&top).any(|t| t.works() || t.makes()) {
+        if self.copy_at_work(&top) {
             return self.toast(Toast::error(BUSY));
         }
         // On Windows a folder stays as long as a program works in it.

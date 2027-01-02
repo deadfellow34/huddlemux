@@ -252,7 +252,7 @@ impl Line {
 impl Tab {
     /// The slot over the message box has a line.
     pub(crate) fn lined(&self) -> bool {
-        self.live().is_some() || self.goes_on_after()
+        self.live().is_some() || self.goes_on_after() || self.runs_apart()
     }
     /// The answer is there, and its sub-agents or a workflow still work.
     fn after_line(&self) -> Option<Line> {

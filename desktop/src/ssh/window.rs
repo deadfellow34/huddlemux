@@ -280,7 +280,7 @@ impl App {
             .size(20.)
             .font(weight(Weight::Semibold))
             .color(c.fg);
-        let name = row![name, badge("SSH", c.copper)]
+        let name = row![name, badge("SSH", c.copper_text())]
             .spacing(10)
             .align_y(Center);
         let name = tip(name, there.hint(), tooltip::Position::Bottom);

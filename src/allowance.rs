@@ -27,6 +27,11 @@ pub struct Window {
 fn percentage(n: f64) -> Option<f64> {
     (0.0..=100.).contains(&n).then_some(n)
 }
+/// How much is used up. An assistant that lets its last answer end goes a little beyond the
+/// whole. Nothing is left then, and that must not look like no quota at all.
+pub(crate) fn spent(n: f64) -> Option<f64> {
+    (0.0..=200.).contains(&n).then(|| n.min(100.))
+}
 pub(crate) fn reset(v: &Value<'_>) -> Option<i64> {
     v.number::<i64>()
         .or_else(|| time::parse(v.text()))
@@ -50,7 +55,7 @@ impl Window {
             minutes,
             scope: String::new(),
             source: String::new(),
-            remaining: Some(100. - percentage(n)?),
+            remaining: Some(100. - spent(n)?),
             units: None,
             reset,
         })
@@ -1136,7 +1141,12 @@ mod tests {
         assert_eq!(w[1].remaining, Some(100.));
         assert!(w[1].stale(90, 3700));
         assert_eq!(c[1].windows[0].remaining, Some(0.));
-        assert!(Window::used(0, 101., None).is_none());
+        for over in [100.4, 101., 200.] {
+            assert_eq!(Window::used(0, over, None).unwrap().remaining, Some(0.));
+        }
+        for odd in [-1., 200.5, 700., f64::NAN] {
+            assert!(Window::used(0, odd, None).is_none(), "{odd}");
+        }
         let report = Dashboard {
             at: 90,
             cards: c,

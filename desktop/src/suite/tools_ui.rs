@@ -21,6 +21,8 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(20);
+/// A reason why there are no automatic snapshots is told again after this long.
+pub(super) const AGAIN: Duration = Duration::from_secs(600);
 
 impl App {
     // --- #8 Host Health (CPU load / RAM % / Disk GB) ---
@@ -202,11 +204,15 @@ impl App {
             }
             Act::CpCaptured(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
+                let saved = "Anlık görüntü kaydedildi.";
+                let toast = match list.first().map(Checkpoint::told_missing) {
+                    Some(missing) if !missing.is_empty() => {
+                        Toast::error(format!("{saved} {missing}"))
+                    }
+                    _ => Toast::new(saved),
+                };
                 self.extra.suite.checkpoints = list;
-                return Task::batch([
-                    self.checkpoint_hook(),
-                    self.toast(Toast::new("Anlık görüntü kaydedildi.")),
-                ]);
+                return Task::batch([self.checkpoint_hook(), self.toast(toast)]);
             }
             Act::CpRestored(_, Ok(list)) => {
                 self.extra.suite.checkpoint_busy = false;
@@ -216,13 +222,26 @@ impl App {
                 ));
             }
             Act::CpSilentLoaded(_, Ok(list)) => {
-                self.extra.suite.checkpoints = list;
-                self.extra.suite.checkpoint_failed.clear();
-                return self.checkpoint_hook();
+                let missing = list.first().map(Checkpoint::told_missing);
+                let missing = missing.unwrap_or_default();
+                let suite = &mut self.extra.suite;
+                suite.checkpoints = list;
+                // A file that stays locked is told once: the snapshot is there, and its row
+                // says it as well.
+                let news = !missing.is_empty() && suite.checkpoint_failed != missing;
+                suite.checkpoint_failed.clone_from(&missing);
+                suite.checkpoint_told = None;
+                let title = "Otomatik anlık görüntü eksik.";
+                let told = news.then(|| self.toast(Toast::error(format!("{title} {missing}"))));
+                let told = told.unwrap_or_else(Task::none);
+                return Task::batch([told, self.checkpoint_hook()]);
             }
             Act::CpSilentLoaded(_, Err(e)) => {
-                if !e.is_empty() && self.extra.suite.checkpoint_failed != e {
-                    self.extra.suite.checkpoint_failed = e.clone();
+                let suite = &mut self.extra.suite;
+                let told = suite.checkpoint_told.is_some_and(|at| at.elapsed() < AGAIN);
+                if !e.is_empty() && !(told && suite.checkpoint_failed == e) {
+                    suite.checkpoint_failed.clone_from(&e);
+                    suite.checkpoint_told = Some(Instant::now());
                     let title = "Otomatik anlık görüntü alınamadı.";
                     return self.toast(Toast::error(format!("{title} {e}")));
                 }

@@ -35,6 +35,25 @@ fn has(texts: &[String], words: &str) -> bool {
 }
 
 #[test]
+fn a_tool_is_found_by_every_letter_of_turkish() {
+    let (mut a, mut w) = (app(), Window::of(Size::new(1366., 768.)));
+    let at = a.current().chat.cwd.join(".mcp.json");
+    let mut rows = ["İş takibi", "IŞIK", "depo"].map(|name| row(Kind::Servers, name, at.clone()));
+    rows[2].about = "Sınır ölçer".into();
+    told(&mut a, rows.into());
+    for (query, name) in [("iş t", "İş takibi"), ("ışık", "IŞIK"), ("SINIR", "depo")] {
+        let _ = a.update(Finds::Query(query.into()).into());
+        let texts = w.texts(&a);
+        let seen = ["İş takibi", "IŞIK", "depo"].map(|one| has(&texts, one));
+        assert_eq!(
+            seen,
+            ["İş takibi", "IŞIK", "depo"].map(|one| one == name),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn a_page_says_what_was_found_and_where() {
     let (mut a, mut w) = (app(), Window::of(Size::new(1366., 768.)));
     assert!(has(&w.texts(&a), "Dosyalar okunuyor…"));

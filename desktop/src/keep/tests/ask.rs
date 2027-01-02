@@ -199,7 +199,7 @@ fn the_words_of_a_stopped_chat_are_kept() {
     let _ = a.update(Msg::Close(id));
     a.ask_answer(true);
     assert!(!there(&a, id));
-    let _ = a.update(Event::Back.into());
+    let _ = a.update(Event::Back(id).into());
     let t = a.current();
     assert!(t.id == id && !t.busy && t.docs[0].raw == "İlk mesajım");
 }
@@ -514,6 +514,26 @@ fn work_on_another_computer_is_stopped_there_first() {
         !a.runs() && a.current().works(),
         "closing the chat still stops it"
     );
+}
+#[test]
+fn work_on_another_computer_is_stopped_before_its_chat_is_put_away() {
+    let (mut a, _) = App::new();
+    a.far("Ofis", "/srv/proje".into());
+    a.tab().chat.id = Some("uzak".into());
+    send(&mut a, "Başla");
+    let id = a.current().id;
+    let which = Which {
+        tab: Some(id),
+        row: None,
+    };
+    let key = a.label_key(which).unwrap();
+    let _ = a.update(Act::PutAway(which).into());
+    a.ask_answer(true);
+    assert!(there(&a, id) && a.current().cancelled && a.toast.is_none());
+    a.tab().busy = false;
+    look(&mut a);
+    assert!(!there(&a, id) && a.keep.ending.is_empty());
+    assert!(a.notes.away(&key, 0) && a.toast.is_some());
 }
 #[test]
 fn a_setup_that_asks_twice_gets_no_yes_by_that() {

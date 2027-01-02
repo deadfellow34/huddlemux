@@ -5,7 +5,11 @@ use super::{
     files::{FIRST, Way, next},
     *,
 };
-use crate::{open::Open, platform, toast::Toast};
+use crate::{
+    open::{Many, Open},
+    platform,
+    toast::Toast,
+};
 use huddlemux_core::{
     remote::bridge::{
         fetch::{FEATURE, LARGEST},
@@ -47,6 +51,7 @@ const ODD: &str = "Uzak bilgisayar dosyayı eksik gönderdi. Yeniden dene.";
 /// The file that is on its way. There is one at most: a click on another one stops it.
 pub struct Fetching {
     number: u64,
+    tab: u64,
     /// As the answer names it.
     asked: String,
     target: Target,
@@ -304,6 +309,7 @@ impl App {
         let shown = self.toast(coming(&asked));
         self.ssh.fetching = Some(Fetching {
             number,
+            tab: self.current().id,
             asked: asked.clone(),
             target,
             space,
@@ -342,6 +348,22 @@ impl App {
                 }
                 Target::Open(line) => self.update(Open::Copy(path, line).into()),
             },
+            Err(why) if huddlemux_core::archive::named::many(&why) => {
+                let line = match fetching.target {
+                    Target::Open(line) => line,
+                    Target::Download => None,
+                };
+                let (tab, name) = (fetching.tab, fetching.asked.clone());
+                self.update(
+                    Open::Many(Many {
+                        tab,
+                        name,
+                        line,
+                        why,
+                    })
+                    .into(),
+                )
+            }
             Err(why) => {
                 let copy = Msg::CopyLink(fetching.asked.clone());
                 self.toast(Toast::error(why).action("Yolu kopyala", copy))

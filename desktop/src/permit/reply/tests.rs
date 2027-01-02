@@ -776,6 +776,62 @@ fn small_window_keeps_command_and_decisions_visible_with_a_queue() {
     assert_eq!(a.current().draft.text(), "second");
 }
 
+/// The words of a button stand in the window in their full width.
+fn whole(w: &mut Window, a: &App, words: &str) {
+    let told = crate::lang::say(words).into_owned();
+    let font = crate::theme::weight(iced::font::Weight::Medium);
+    let full = crate::fit::measure(words, 13., font);
+    let at = w.spot(a, &told).unwrap_or_else(|| panic!("{told}"));
+    assert!(at.width >= full - 1., "{told}: {at:?}, not {full}");
+    assert!(at.x + at.width <= a.pane_width(), "{told}: {at:?}");
+    assert!(at.y + at.height < a.height, "{told}: {at:?}");
+}
+#[test]
+fn a_card_beside_a_panel_keeps_every_button_whole() {
+    use crate::{lang::Language, panel};
+    for language in [Language::Turkish, Language::English] {
+        for height in [600., 416.] {
+            let (mut a, given) = app(vec![command()]);
+            let size = iced::Size::new(900., height);
+            let _ = a.update(Msg::Size(size));
+            a.prefs.language = language;
+            crate::lang::choose(language);
+            a.left = false;
+            a.tab().chat.cwd = "/projeler/notlar".into();
+            a.prefs.tab = panel::Tab::Changes;
+            a.right = true;
+            assert!(a.right_width() > 0. && a.pane_width() < 500., "docked");
+            a.tab().reply.rest();
+            let mut w = Window::of(size);
+            w.texts(&a);
+            w.settle(&mut a);
+            for words in [
+                "Reddet",
+                "Nedeniyle reddet",
+                "Bu sohbette izin ver",
+                "Bir kez izin ver",
+            ] {
+                whole(&mut w, &a, words)
+            }
+            let allow = crate::lang::say("Bir kez izin ver").into_owned();
+            w.click(&mut a, &allow);
+            assert_eq!(given.try_recv(), Ok((1, 4, Answer::Allow)));
+            let two = vec![question("Dil", &["Rust"]), question("Hedef", &["Linux"])];
+            a.tab().pending = vec![Request::of(1, 1, 5, asking(two), None)];
+            let _ = a.update(Msg::Window(true));
+            a.tab().reply.rest();
+            act(&mut a, 5, Act::Pick(0));
+            act(&mut a, 5, Act::Go);
+            w.texts(&a);
+            w.settle(&mut a);
+            for words in ["Yanıtlamadan geç", "Geri", "Yanıtla"] {
+                whole(&mut w, &a, words)
+            }
+        }
+    }
+    crate::lang::choose(Language::Turkish);
+}
+
 #[test]
 fn a_whole_new_file_stands_on_its_card_with_the_buttons_below() {
     let file = "let sayı = 1; // bir satır\\n".repeat(1500);

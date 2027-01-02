@@ -102,6 +102,7 @@ impl There {
             let crew = Crew {
                 agents: self.agents,
                 seconds: self.seconds() as u64,
+                apart: 0,
             };
             return Some(crew.standing(provider, c));
         }

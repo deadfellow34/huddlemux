@@ -56,7 +56,11 @@ pub(super) fn take(
     taken: &mut Taken,
     left: &mut Left,
 ) -> io::Result<()> {
-    let data = text(&usual.join(FILE)).unwrap_or_default();
+    // Rules that forbid something must not go because the file is locked for a moment.
+    let Ok(data) = text(&usual.join(FILE)) else {
+        return Ok(());
+    };
+    let data = data.unwrap_or_default();
     let trimmed = data.trim_start_matches('\u{feff}');
     let usual = match json::parse(trimmed.as_bytes()) {
         Some(v @ Value::Object(_)) => v,

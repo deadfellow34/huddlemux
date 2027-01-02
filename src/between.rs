@@ -63,6 +63,8 @@ pub(crate) struct Between {
     pub beside: Beside,
     /// Since when nothing works.
     quiet: Instant,
+    /// What a command has started goes on, and nobody else would tell of it.
+    apart: bool,
     worked: bool,
     /// When something worked last that comes to an end.
     unfinished: Option<Instant>,
@@ -82,6 +84,7 @@ impl Between {
             limits,
             beside: Beside::Nothing,
             quiet: Instant::now(),
+            apart: false,
             worked: false,
             unfinished: None,
             awaited: None,
@@ -107,6 +110,7 @@ impl Between {
         if engine.works(crew) {
             (self.quiet, self.worked) = (Instant::now(), true)
         }
+        self.apart = crew.live() && !crew.running();
         let (helped, talks) = (engine.helped(crew), engine.talks());
         if helped || talks {
             self.unfinished = Some(Instant::now());
@@ -144,7 +148,8 @@ impl Between {
     }
     /// Nothing works, and nobody has written for a while.
     pub fn over(&self) -> bool {
-        self.beside == Beside::Nothing && self.quiet.elapsed() >= self.limits.rest
+        let rests = self.beside == Beside::Nothing && !self.apart;
+        rests && self.quiet.elapsed() >= self.limits.rest
     }
 }
 

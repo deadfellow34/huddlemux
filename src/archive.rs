@@ -10,7 +10,7 @@ use std::{
 };
 pub mod aide;
 pub mod author;
-mod crew;
+pub(crate) mod crew;
 pub mod deeds;
 pub mod follow;
 mod given;

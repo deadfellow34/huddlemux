@@ -94,10 +94,13 @@ impl Standing {
             LAMP => Some(lamp(self.tone)),
             name => Some(glyph(name, self.tone, 14.)),
         };
-        row![sign, small(self.words, self.tone)]
-            .spacing(5)
-            .align_y(Center)
-            .into()
+        let usual = crate::fonts::small();
+        let words = fit::fit(self.words).size(usual.size()).color(self.tone);
+        let words = match usual.weight() {
+            Some(w) => words.font(weight(w)),
+            None => words,
+        };
+        row![sign, words].spacing(5).align_y(Center).into()
     }
 }
 /// One chat as the list draws it, local or on an SSH host.
@@ -312,6 +315,8 @@ impl Tab {
             Some(Standing::new("warn", reason, c.red))
         } else if self.proposed().is_some() {
             Some(Standing::new(Want::Plan.sign(), "Plan hazır", c.gold))
+        } else if let Some(words) = self.ready_words() {
+            Some(Standing::new("check", words, c.success))
         } else if let Some(words) = self.after_words() {
             let tone = c.provider(self.chat.connection.provider());
             Some(Standing::new(LAMP, words, tone))
@@ -426,10 +431,12 @@ impl App {
         }));
         for (i, r) in self.library.rows.iter().enumerate() {
             if !taken[i] && self.in_scope(&r.chat.cwd, false) {
-                let active = self.live.works(&r.key);
-                if !active && sources.contains(r.key.as_str()) {
+                let works = self.live.works(&r.key);
+                if !works && sources.contains(r.key.as_str()) {
                     continue;
                 }
+                // A script can have a dozen at work. They stay in their folder.
+                let active = works && !self.automatic(&r.key);
                 chats.push((
                     ArchiveRow::Session(i),
                     Spot {
@@ -1341,4 +1348,29 @@ fn choice<'a>(
     .style(move |t, s| control(t, s, chosen))
     .on_press(msg.clone());
     focusable(face.into(), msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Size,
+        advanced::{layout::Limits, widget::Tree},
+    };
+
+    #[test]
+    fn a_state_without_room_stays_one_line() {
+        let c = Ink::new(true);
+        let high = |room: f32| {
+            let state = Standing::new("list", "Plan onayı bekliyor", c.gold);
+            let mut all = state.view();
+            let mut tree = Tree::new(&all);
+            let limits = Limits::new(Size::ZERO, Size::new(room, 200.));
+            let r = crate::testing::renderer();
+            let size = all.as_widget_mut().layout(&mut tree, &r, &limits).size();
+            assert!(size.width <= room);
+            size.height
+        };
+        assert_eq!(high(70.), high(400.));
+    }
 }

@@ -1,5 +1,9 @@
 //! What became of the timed messages: when each went out, how it ended, the answer and its chat.
-use super::{Act, Timed, Window, there::is_there};
+use super::{
+    Act, Timed, Window,
+    left::{SURE, Sure},
+    there::is_there,
+};
 use crate::{
     app::{App, Msg},
     dialog::Dialog,
@@ -54,7 +58,13 @@ impl App {
             all.drain(..old);
             Vec::new()
         };
-        let done = |read| Act::PastRead(read).into();
+        self.past_edit_then(change, |read| Act::PastRead(read).into())
+    }
+    pub(super) fn past_edit_then(
+        &self,
+        change: impl FnOnce(&mut Vec<Value>) -> Vec<Value> + Send + 'static,
+        done: impl Fn(Result<stored::Both, String>) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
         stored::edit(FILE, &self.timed.past.all, change, done)
     }
     /// One went out, or could not. `tab` is its chat.
@@ -182,6 +192,10 @@ impl App {
             small(words, c.muted)
         });
         let clear = (!all.is_empty()).then(|| Act::Clear.into());
+        let clear = match self.timed.sure {
+            Some(Sure::Past) => press(SURE, Look::Danger, clear),
+            _ => press("Geçmişi temizle", Look::Outline, clear),
+        };
         let rows = all
             .into_iter()
             .map(|v| self.past_row(v, open == Some(number(v)), c));
@@ -196,7 +210,7 @@ impl App {
                 ],
                 bar: row![
                     tool("back", "İşler", Act::Back.into(), c),
-                    press("Geçmişi temizle", Look::Outline, clear),
+                    clear,
                     press("Kapat", Look::Outline, Some(Act::Leave.into()))
                 ],
                 width: 620.,

@@ -1,11 +1,13 @@
 //! Push, pull and fetch. None of them forces anything, and none can ask for a password.
-use super::super::branch::{SLOW, ready, stuck};
+use super::super::branch::{NAMES, SLOW, occupant, ready, stuck};
 use super::super::remotes::{Remotes, Target, is_default, page};
 use super::super::run::{self, End, Limit, Place, without_login};
 use super::super::status::{Head, head, tip};
+use super::join::spared;
 use super::{Done, Ended, Failure, Job, Path, Phase, READING, Result, Step, Temp, WRITING, listed};
 use crate::model::{clean, title};
 use std::{
+    collections::HashSet,
     env,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -268,6 +270,12 @@ impl Pull {
         if job.cancelled() {
             return stay("İptal edildi. Dosyaların aynı kaldı.".into());
         }
+        if self.oid.is_empty() {
+            let there = in_the_way(root, &new)?;
+            if !there.is_empty() {
+                return stay(spared(&there));
+            }
+        }
         self.update(&mut job, &new, theirs)
     }
     fn update(&self, job: &mut Job<'_>, new: &str, count: u32) -> Outcome {
@@ -287,6 +295,70 @@ impl Pull {
             output: merged.output,
         })
     }
+}
+
+/// What the first commit of a branch would write over. Without a commit of its own Git does not
+/// honour `--no-overwrite-ignore`. What is staged it still spares by itself.
+fn in_the_way(root: &Path, new: &str) -> Result<Vec<String>> {
+    let mut known = HashSet::new();
+    run::records(run::local(root).args(["ls-files", "-z"]), &mut |name| {
+        known.insert(name.to_owned());
+        true
+    })?;
+    let (mut found, mut alike) = (Vec::new(), Vec::new());
+    let mut git = run::local(root);
+    run::records(git.args(["ls-tree", "-r", "-z", new]), &mut |row| {
+        // Mode, kind and id, and behind a tab the name.
+        let Some(tab) = row.iter().position(|b| *b == b'\t') else {
+            return true;
+        };
+        let (about, name) = (String::from_utf8_lossy(&row[..tab]), &row[tab + 1..]);
+        if known.contains(name) {
+            return true;
+        }
+        let name = String::from_utf8_lossy(name);
+        let Some(there) = occupant(root, &name) else {
+            return true;
+        };
+        let meta = root.join(there).symlink_metadata();
+        let (file, folder) = meta.map_or((false, false), |m| (m.is_file(), m.is_dir()));
+        // `hash-object` reads one name in each line, and this sign at its start in another way.
+        let plain = !name.contains('\n') && !name.starts_with('"');
+        let whole = there == name;
+        if whole && folder && about.starts_with("160000") {
+            // The place of a submodule stays as it is.
+        } else if whole && file && plain && about.starts_with("100") {
+            let id = about.rsplit(' ').next().unwrap_or_default();
+            alike.push((name.to_string(), id.to_owned()))
+        } else {
+            found.push(clean(there))
+        }
+        true
+    })?;
+    found.extend(unlike(root, &alike)?);
+    found.sort_unstable();
+    found.dedup();
+    if found.len() > NAMES {
+        found.truncate(NAMES);
+        found.push("…".into())
+    }
+    Ok(found)
+}
+/// Those of the files whose bytes are not the ones of their blob. Filters are left out: one can
+/// take something away that only this file has.
+fn unlike(root: &Path, files: &[(String, String)]) -> Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: String = files.iter().map(|(name, _)| format!("{name}\n")).collect();
+    let mut git = run::local(root);
+    git.args(["hash-object", "--no-filters", "--stdin-paths"]);
+    let answer = run::gather(&mut git, names.into_bytes())?;
+    // One that cannot be read ends the list, and then the rest counts as different.
+    let told = String::from_utf8_lossy(&answer.out);
+    let mut ids = told.lines();
+    let other = files.iter().filter(|(_, id)| ids.next() != Some(id));
+    Ok(other.map(|(name, _)| clean(name)).collect())
 }
 
 /// Merges a commit into the open branch. Files are changing here, so a request to stop has to

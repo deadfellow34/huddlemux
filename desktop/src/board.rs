@@ -56,6 +56,9 @@ pub enum Act {
     /// Into this column.
     Move(u64, u8),
     Drop(u64),
+    Dropped(Result<Both, String>),
+    /// Undoes that.
+    Bring(Value),
     Go(u64),
     Read(Result<Both, String>),
 }
@@ -204,8 +207,23 @@ impl App {
                     (v["state"], v["moved"]) = (json!(to), json!(now))
                 })
             }
-            Act::Drop(id) => self.board_edit(move |all| {
-                all.retain(|v| number(v) != id);
+            Act::Drop(id) => stored::edit(
+                FILE,
+                &self.extra.board.all,
+                move |all| stored::take_out(all, id),
+                |read| Act::Dropped(read).into(),
+            ),
+            Act::Dropped(Ok((all, mut gone))) => {
+                self.extra.board.all = all;
+                let Some(gone) = gone.pop() else {
+                    return Task::none();
+                };
+                let toast = Toast::new("İş panodan silindi.");
+                self.toast(toast.action("Geri al", Act::Bring(gone).into()))
+            }
+            Act::Dropped(Err(why)) => self.board_act(Act::Read(Err(why))),
+            Act::Bring(gone) => self.board_edit(move |all| {
+                stored::put_back(all, &gone);
                 Vec::new()
             }),
             Act::Go(id) => self.board_go(id),
@@ -501,8 +519,17 @@ mod tests {
             assert_eq!(state(&a.extra.board.all[0]), 2);
             send(&mut a, Act::Go(id));
             assert!(a.extra.card.is_none() && a.current().id == new);
+            a.extra
+                .board
+                .all
+                .push(json!({"id":1,"text":"Öteki","state":0}));
+            let all = a.extra.board.all.clone();
             send(&mut a, Act::Drop(id));
-            assert!(a.extra.board.all.is_empty())
+            assert_eq!(a.extra.board.all, all[1..]);
+            for msg in answers(a.update(Msg::ToastAction)) {
+                let _ = a.update(msg);
+            }
+            assert_eq!(a.extra.board.all, all, "back at its place");
         }
     }
     #[test]

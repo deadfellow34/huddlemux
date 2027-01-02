@@ -40,6 +40,10 @@ pub fn find(log: &Path, end: &str) -> Option<PathBuf> {
     let mut files = places.iter().rev().filter_map(|path| whole(path));
     files.find(|path| path.is_file())
 }
+/// Whether this is what is said of a name that more than one file has, here or by a host.
+pub fn many(why: &str) -> bool {
+    why.contains(" adında birden çok dosya var: ")
+}
 /// Whether the chat has named the file with this whole path.
 pub fn knows(log: &Path, path: &str) -> bool {
     let wanted = whole(path);

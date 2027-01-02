@@ -85,7 +85,7 @@ Uygulamayı kapattıysan sohbeti yeniden aç. Yazma izni açılınca süren yan�
 
 **Yalnızca PATH sorunu yaşıyorsan** yeni Desktop ile kayıtlı cihazını tekrar dene. İstemci önce `huddlemux remote stdio` komutunu sınar. Komut ilk protokol yanıtından önce hatayla biterse kurulumların kullandığı sabit yerlere de bakar: macOS ve Linux’ta `~/.local/bin/huddlemux`, Windows’ta (CMD, PowerShell veya Git Bash) `%LOCALAPPDATA%\Programs\Huddlemux CLI\bin\huddlemux.exe`. Kabuğun hangi dilde yanıt verdiği önemli değildir. Bunun için hedefte 0.9.2 veya daha yeni CLI yeterli olabilir. Sunucu anahtarı değiştiğinde veya giriş reddedildiğinde alternatif komut denenmez. Gönderilmiş bir mesaj otomatik tekrarlanmaz.
 
-**Yeni sürüm** · **Ayarlar → Hakkında → Güncellemeyi denetle** en yeni sürümün numarasını GitHub’a sorar. Aynı sayfadaki ayar açıksa Huddlemux bunu açılışta kendisi sorar ve yeni bir sürüm varsa haber verir. Bilgisayarın hakkında bir şey göndermez. Depo herkese açık değilse Git’in bu bilgisayardaki girişi kullanılır.
+**Yeni sürüm** · **Ayarlar → Hakkında → Güncellemeyi denetle** en yeni sürümün numarasını GitHub’a sorar. Aynı sayfadaki **Güncellemeleri kendiliğinden denetle** açıksa Huddlemux bunu açılışta ve açık kaldığı sürece iki saatte bir kendisi sorar. Yeni bir sürüm varsa bir kez haber verir; bu haber sen basana ya da kapatana kadar durur. Denetim çalışan işlere dokunmaz, hiçbir şey indirmez. Bilgisayarın hakkında bir şey göndermez.
 
 **İndir ve kur** (Windows) · Yeni sürüm varken Hakkında sayfasında ve haberde bu düğme çıkar. Sen basmadan bir şey inmez. O sürümün kurulum dosyası projenin GitHub sayfasından iner; SHA-256 özeti hem GitHub’ın söylediğiyle hem de sürümün `SHA256SUMS` dosyasıyla karşılaştırılır ve kurulum başlamadan önce bir kez daha denetlenir. Biri tutmazsa dosya silinir. Çalışan bir iş, paylaşım ya da kaybolacak bir yazı varsa önce sorulur. Sonra Huddlemux kapanır, kurulum biter ve Huddlemux yeniden açılır. Daha eski bir sürüm kurulmaz. Özetler dosyanın GitHub’dakiyle aynı olduğunu gösterir; kurulum dosyası imzasızdır. Kurucuyla kurulmamış bir kopyada, macOS ve Linux’ta düğme sürüm sayfasını açar.
 
@@ -287,6 +287,8 @@ Ctrl/Cmd+K ile her şeyi tek alandan bul: komutlar, sohbetler, projeler, temalar
 
 Bir satırın **…** menüsünden sohbeti yeniden adlandır, sabitle, arşivle, klasörünü göster veya sonraya bırakmak için **Okunmadı yap**. Üst çubuktaki başlığa tıklamak da adı değiştirir. Asistanın ad vermediği sohbet, ilk mesajındaki ilk anlamlı sözle anılır. Verdiğin adlar ve arşiv yalnızca bu bilgisayarda tutulur, asistanın kaydı değişmez. Üst çubuğun **…** menüsündeki **Sohbeti dosyaya kaydet…** konuşmayı Markdown olarak yazar. Henüz yüklemediğin eski mesajlar kayıttan okunur, adımlar ve düşünme özeti dosyaya girmez. SSH sohbetinde yalnızca yüklenen bölüm yazılır ve dosya bunu söyler.
 
+**Otomatik çalıştırmalar** · Bir betiğin ya da başka bir asistanın `codex exec` ile başlattığı her Codex sohbeti, çalışırken de sol listedeki bu kapalı klasörde durur. Claude’un bir programla aynı klasörde aynı sözlerle en az üç kez başlattığı sohbetler de oraya girer. Huddlemux’ta sürdürdüğün, adlandırdığın, renklendirdiğin, sabitlediğin ya da klasöre koyduğun sohbet listede kalır. Claude’un bir komutla başlattığı ajan ayrıca [o sohbetin alt ajan listesinde](#betikle-başlatılan-codex-ajanları) görünür.
+
 **Ayrı pencerede aç** sohbeti taslağı, notları ve sıradaki mesajlarıyla ikinci bir Huddlemux penceresine taşır; sıra duraklatılmış gelir. Yanıt sürerken, bir istek beklerken ya da arka planda iş varken yapılamaz. O sohbeti ilk pencerede açmak istersen kendi penceresi öne gelir. Ayrı pencereyi kapatınca göndermediğin yazılar ilk pencereye döner. İzin seçimin ve plan modu da taşınır; **Otomatik** ve **Tam yetki** taşınmaz, yeni pencerede yeniden seçersin. SSH sohbetlerinin zaten kendi penceresi vardır.
 
 **Ayarlar → Talimatlar ve bakım** Claude ve Codex’in bu projede ve kullanıcı klasöründe bulduğu talimat dosyalarını, becerileri, alt ajanları, komutları, MCP sunucularını, eklentileri ve kalıcı izinleri listeler. Her satır geldiği dosyayı gösterir ve onu düzenleyicide açar. Huddlemux bu dosyaları yalnızca okur, gizli olabilecek değerleri göstermez.
@@ -363,7 +365,7 @@ Huddlemux’u kapatıp açtığında kaldığın yerden devam edersin: açık so
 
    Mesaj kutusundaki seçim yalnızca o sohbet içindir, diske yazılmaz ve Huddlemux kapanınca unutulur. **Tam yetki** her seçildiğinde ayrıca onay ister. **Ayarlar → Sohbet → Tam yetkiyi hatırla** bunu değiştirir: **Program kapanana kadar** ya da **Bu projede hep**. Sonuncusu proje için saklanır, bu ayarı geri alınca silinir. Asistan seçtiğin izni kabul etmezse yazma alanının altında altın renkle yazar ve düğme geçerli olanı gösterir. SSH ile açtığın sohbette de aynı seçimler vardır ve uzak bilgisayarda geçerli olur; oradaki Huddlemux eskiyse seçim görünmez, o bilgisayardaki ayarlar geçerlidir.
 
-   Codex ve Claude Code sohbetlerinde **Tam yetki** ile başlarsan Huddlemux standart komut, dosya ve ağ izinlerini tek tek otomatik onaylar. Buna dosya silme komutları da dahildir. Yanıt sürerken **Tam yetki** seçimini onaylarsan aynı işlem bekleyen ve yeni istekler için hemen başlar. Başka bir moda geçince Huddlemux otomatik onayı durdurur. Codex kendi izin modunu sonraki mesajda değiştirir. Çalışan yanıtı hemen durdurmak için **Durdur**’u kullan.
+   Codex ve Claude Code sohbetlerinde **Tam yetki** ile başlarsan Huddlemux standart komut, dosya ve ağ izinlerini tek tek otomatik onaylar. Buna dosya silme komutları da dahildir. Claude Code’un standart Bash ve PowerShell komutlarına her seferinde yalnız o işlem için izin verilir. Engellenen komutlar listen boş değilse PowerShell komutları yine sana sorulur. Yanıt sürerken **Tam yetki** seçimini onaylarsan aynı işlem bekleyen ve yeni istekler için hemen başlar. Başka bir moda geçince Huddlemux otomatik onayı durdurur. Codex kendi izin modunu sonraki mesajda değiştirir. Çalışan yanıtı hemen durdurmak için **Durdur**’u kullan.
 
    Plan modunda, kalıcı izinlerde, MCP isteklerinde ve asistanın sana yönelttiği sorularda bu otomatik onay geçerli değildir. Engellediğin komutlar engelli kalır. Kuralların denetlenemediği veya asistanın tam yetkiyi kabul etmediği durumlarda izin kartı görebilirsin. SSH bağlantısı kesikken yaptığın seçim devam eden yanıta uygulanmadıysa sohbetin izin menüsünden **Tam yetki**’yi yeniden seçip o yanıt için onaylayabilirsin.
 
@@ -637,6 +639,8 @@ Asistanın arkada bıraktığı komutlar (`npm run dev` gibi) terminalde mesaj k
 
 Masaüstünde yanıttaki alt ajan satırını veya **Ayrıntılar** panelini aç. Satıra basınca kayıtta bulunan görev bilgilerini, adımları ve yanıtı ayrı bir pencerede görebilirsin. Huddlemux’un bu bilgisayarda yönettiği ve tek başına durdurmayı destekleyen ajanlar için **Durdur** kullanılabilir. Arkada çalışan bir alt ajan sen yeni mesaj yazınca da sürer, satırı yeni yanıtın altına geçer. Her satırda ajanın modeli ve çabası yazar; ayrıca seçilmediyse ana ajanınkilerdir. Bitenler tek satırda toplanır.
 
+Satırdaki token sayısının üstüne gelince girdi, önbellekten okunan ve çıktı ayrı ayrı yazar. Claude Code ajan için tek bir sayı bildirir. Huddlemux dağılımı ajanın günlüğündeki adımlardan topladığı için iki sayı farklı olabilir, o zaman ikisi de gösterilir. SSH’ta bu dağılım ve önceki mesajların ajanları için iki bilgisayarda da 0.23.8 ya da yenisi gerekir.
+
 **Ayrıntılar → Arkada çalışanlar** listesinde veya mesaj kutusunun üstündeki **Göster** ile bir komuta bakınca tamamı ve çıktısı açılır. Çıktı saniyede bir yenilenir, uzunsa sonu gösterilir. Claude Code’un arkada başlattığı iş akışlarında (workflow) ajanlar alt ajan listesine tek tek girer; iş akışına basınca çalışan ajanın adımları açılır. Bu ajanlar tek tek durdurulamaz, **Durdur** iş akışının tamamını kapatır. Bir dakikadan uzun süren komutta ve iş akışında önce sorulur. SSH’ta bunun için uzaktaki Huddlemux da güncel olmalı.
 
 Komut yerel bir sunucunun adresini yazarsa (`http://localhost:5173` gibi) satırında, penceresinde ve mesaj kutusunun üstünde **Aç** düğmesi çıkar. SSH’ta Huddlemux bu adrese bir tünel kurar; port bu bilgisayarda doluysa boş bir port seçer. Tünel komut bitince, sohbet veya pencere kapanınca kapanır. Yalnızca o bilgisayarın kendi adresleri (`localhost`, `127.0.0.1`) açılır.
@@ -650,6 +654,20 @@ Codex’te yalnızca oturum kaydındaki üst sohbet kimliğiyle eşleşen alt aj
 **Ayarlar → Sohbet** altında ajanlar ve işlem özeti ayrı ayrı kapatılabilir. `/agents` ve **Görevler** üzerinden bağımsız Huddlemux işlerine de ulaşılır. `/stop N` sadece Huddlemux’un verdiği görev numaraları içindir.
 
 [Claude Code görev bildirimleri](https://code.claude.com/docs/en/agent-sdk/subagents), Codex’in doğrulanmış alt oturumları veya destekleyen [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) asistanının bildirimleri gerekir. Uygulama, Claude’un verdiği [Codex işleri](#claude-yönetsin-codex-yapsın) dışında ajan başlatmaz ve çocuk metnini ana yanıta katmaz. Asistan ana yanıtı bitirdiğinde açık ajanların durumu bir süre daha değişebilir. Gözlem kesilince son durum bilinmiyor olarak işaretlenir.
+
+#### Betikle başlatılan Codex ajanları
+
+Claude Code bir komutla ya da betikle `codex exec` başlatırsa bu ajanlar onları başlatan sohbetin alt ajan listesinde, klasörlerinin adıyla durur. Satıra basınca görevi, adımları ve yanıtı açılır. Codex bu ajanları kimin başlattığını yazmaz. Huddlemux bu yüzden iki şeye birlikte bakar: ajan, komut sürerken başlamış olmalı ve komutta ajanın klasörü geçmeli. Klasörün tam yolu yeter. Yalnızca adı geçiyorsa klasör sohbetin klasörüne yakın olmalı ya da ad bir betiğe verilmiş olmalı. Biri eksikse ajan yalnızca **Otomatik çalıştırmalar** klasöründe kalır.
+
+- Claude bu ajanları beklemez. Yanıt bitince **Yanıt hazır** haberi gelir, yanında kaç ajanın sürdüğü yazar.
+- Betiğin ayrı bir süreç olarak başlattığı ajan, sohbeti ya da Huddlemux’u kapatınca durmaz. Windows’ta Huddlemux çökerse ya da Görev Yöneticisi’nden kapatılırsa onun grubundaki ajanlar da kapanır. Huddlemux onu durduramadığı için satırında **Durdur** yoktur; durdurmasını Claude’dan isteyebilirsin.
+- Yarıda kapanan bir ajan bunu kaydına yazmaz. Yarım saat yeni kayıt gelmezse satırında **Son durum bilinemiyor** yazar.
+- Claude’un SSH ile başka bir bilgisayarda başlattığı ajanlar listede görünmez, kayıtları o bilgisayarda kalır.
+- Çalıştıkları klasörde geri alma ve Git işlemleri, onlar bitene kadar bekler.
+- Sohbeti yeniden açınca son iki günde başlayanlar bulunur. Claude’un kendi alt ajanlarının başlattıkları o zaman bulunmaz.
+- Aynı adlı klasörde iki sohbet aynı anda ajan başlatırsa ajanlar ikisinin listesinde de görünebilir.
+
+Ajanları tek tek durdurmak, izinlerini Huddlemux’tan vermek ve Claude’un sonuçlarını beklemesi için [Alt ajanlar → Codex](#claude-yönetsin-codex-yapsın) seç.
 
 ### İşlem ayrıntıları
 
@@ -1067,6 +1085,8 @@ Rapor varsayılan olarak bilgisayarının saatiyle bugünü ve önceki altı tak
 Codex'te yanıt başına `token_usage_record` tercih edilir. Bu kayıtlar yoksa eski `token_count` birikimli sayaçlarının farkı alınır. Claude mesajları ve kopyalanan alt ajan geçmişi mesaj kimliği üzerinden tekilleştirilir. Bunlar yerel kayıt toplamlarıdır. Fatura, ücret veya abonelik yüzdesi bu sayılardan hesaplanmaz.
 
 **Ayrıntılar** panelinde kullanım dökümü bulunduğunda ana ajan ile alt ajanların payını ayrı görebilirsin. Örneğin ana ajan 100 ve alt ajan 40 token kullandıysa toplam 140’tır. Önbellekten okunan miktarı veya alt ajanların payını bu toplama yeniden ekleme. Tarama sınırı aşılırsa **Kısmi** uyarısı görünür. Bazı alt ajanların kullanımı eksik kalabilir. Sohbet asistan değiştirdiyse toplam hepsini sayar ve altında her asistanın kendi satırı durur; kaydı silinmiş bir asistanın bilinen son sayıları gösterilir. **Bağlam** ve **Kota** yalnızca şimdiki asistanındır.
+
+Aynı paneldeki **En çok harcayan mesajlar** listesinde bir satıra basınca yazdığın metin açılır (en çok 8000 harf). Oradan **Mesaja git** ya da **Kopyala** seçebilirsin.
 
 ### Olağan dışı token tüketimi
 

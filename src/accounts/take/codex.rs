@@ -18,10 +18,15 @@ pub(super) fn take(
     left: &mut Left,
 ) -> io::Result<()> {
     for name in FILES {
-        taken.file(home, name, text(&usual.join(name)).as_deref())?
+        // One that cannot be read at this moment leaves what was taken before.
+        if let Ok(text) = text(&usual.join(name)) {
+            taken.file(home, name, text.as_deref())?
+        }
     }
     for name in rules(usual, taken) {
-        let rules = text(&usual.join(&name));
+        let Ok(rules) = text(&usual.join(&name)) else {
+            continue;
+        };
         // One line less could mean something else, so such a file stays behind as a whole.
         let secret = |text: &String| text.lines().any(|line| holds(line) || listed(line));
         let bad = rules.as_ref().is_some_and(secret);
@@ -30,8 +35,10 @@ pub(super) fn take(
         }
         taken.file(home, &name, rules.as_deref().filter(|_| !bad))?
     }
-    let config = text(&usual.join("config.toml"));
-    // One that cannot be read gives nothing, and what was taken before stays.
+    let Ok(config) = text(&usual.join("config.toml")) else {
+        return Ok(());
+    };
+    // One that makes no sense gives nothing, and what was taken before stays.
     if let Some(config) = config
         .as_deref()
         .map_or(Some(None), |text| config_of(text, left).map(Some))

@@ -1,5 +1,7 @@
 //! What the user learns when the picture was lost and came back (vendor/iced_renderer): a line
 //! in the record beside desktop.log, and one in Ayarlar > Hakkında.
+// The build for pictures has no record of crashes, so nothing listens there.
+#![cfg_attr(feature = "visual-test", allow(dead_code))]
 use iced_renderer::recover::{Event, Why};
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -42,7 +44,11 @@ fn hears(event: &Event) {
     }
     // The window is drawn on this thread, and a disk can be slow.
     let words = words(event);
+    #[cfg(not(feature = "visual-test"))]
     let writes = move || crate::crash::record(CARD, &words);
+    // A run for pictures keeps no record of faults.
+    #[cfg(feature = "visual-test")]
+    let writes = move || eprintln!("{CARD}: {words}");
     let _ = thread::Builder::new().name("record".into()).spawn(writes);
 }
 /// From now on each loss of the picture leaves a line.

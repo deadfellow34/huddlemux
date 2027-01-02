@@ -130,6 +130,7 @@ impl App {
         next.draft = std::mem::take(&mut old.draft);
         (next.pictures, next.along) = old.unload();
         next.opening = std::mem::take(&mut old.opening);
+        (next.agent_limit, next.hands) = (old.agent_limit, old.hands);
         next.show_hud = old.show_hud;
         next.wrap = old.wrap;
         next.rights.plan = old.rights.plan;

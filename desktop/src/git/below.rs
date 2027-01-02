@@ -1,7 +1,7 @@
 //! A project that is in no repository itself, with some in the folders below it. The page is
 //! then about one of them: the one that the user has chosen for the project, or in which the
 //! open chat has worked. Git runs in none that nobody has worked in or chosen.
-use super::{Call, Repo};
+use super::{Call, Repo, Side};
 use crate::lang::text;
 use crate::{
     app::{App, Msg, Page, Tab, blocking},
@@ -113,7 +113,8 @@ impl Tab {
     fn asks_below(&mut self, pick: bool) {
         let of = self.home();
         if self.below.of != of {
-            self.below = Below::default()
+            self.below = Below::default();
+            self.far_parked.clear()
         }
         let below = &mut self.below;
         // Whoever opens the list meanwhile takes nothing away from the page.
@@ -302,11 +303,20 @@ impl App {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return Task::none();
         };
-        t.below.open = Some(name).filter(|name| !name.is_empty());
+        let old = t.nested().unwrap_or_default().to_owned();
         t.git_error.clear();
-        if t.ssh.is_some() {
-            t.far = Repo::default();
+        if t.ssh.is_some() && old != name {
+            let next = t.far_parked.remove(&name).unwrap_or_default();
+            let mut left = std::mem::replace(&mut t.far, next);
+            // An answer that is on its way does not find it any more, and the answer of the
+            // chat will be about another one.
+            (left.looking, left.again) = (false, false);
+            if matches!(left.side, Side::Report(_)) {
+                left.turn(Side::Nothing);
+            }
+            t.far_parked.insert(old, left);
         }
+        t.below.open = Some(name).filter(|name| !name.is_empty());
         if !front {
             return Task::none();
         }

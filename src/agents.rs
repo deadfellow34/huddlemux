@@ -125,6 +125,9 @@ pub struct Agent {
     /// Where it works, if that is another folder than the one of the chat. Only this computer
     /// is told.
     pub place: Option<std::path::PathBuf>,
+    /// A program that the assistant has started with a command. It goes on without the
+    /// assistant and without this program, and nobody here can end it.
+    pub outside: bool,
     pub parent: Option<u64>,
     pub role: String,
     pub title: String,
@@ -141,6 +144,9 @@ pub struct Agent {
     pub tokens: Option<u64>,
     /// A matching cumulative snapshot. Cached input is part of input.
     pub breakdown: Option<Tokens>,
+    /// What all its calls have processed, counted from its log. `tokens` can be another number
+    /// that the assistant reports, so nothing may add this to it.
+    pub steps: Option<Tokens>,
     pub tools: Option<u64>,
     pub history: VecDeque<String>,
     pub updated: Instant,
@@ -150,6 +156,8 @@ pub struct Agent {
     run: String,
     aliases: Vec<String>,
     id: String,
+    /// The `alias` that another computer has told.
+    alias: String,
     flow: String,
     /// The model and the effort were only taken over from the chat.
     assumed: (bool, bool),
@@ -226,6 +234,16 @@ impl Agent {
     pub fn id(&self) -> &str {
         &self.id
     }
+    /// What another computer calls its log when it asks for that. It says nothing about the
+    /// log. None while that is not known, and for one of another assistant: nothing in such a
+    /// log tells which chat it belongs to.
+    pub fn alias(&self) -> Option<String> {
+        let known = match self.id.is_empty() {
+            true => self.alias.clone(),
+            false => crate::chores::alias(&self.id),
+        };
+        Some(known).filter(|alias| self.by.is_none() && !alias.is_empty())
+    }
     /// How it is named to whoever ends it. One that `hands` runs has no thread at first.
     pub fn handle(&self) -> &str {
         let hired = |name: &&String| self.by.is_some() && name.starts_with(HIRED);
@@ -246,6 +264,10 @@ impl Agent {
         } else {
             0
         })
+    }
+    /// It works, and ends with the assistant.
+    pub fn bound(&self) -> bool {
+        self.status.live() && !self.outside
     }
     pub fn lost(&mut self) {
         if self.status.live() {
@@ -298,6 +320,7 @@ impl Agent {
             number: n,
             by: None,
             place: None,
+            outside: false,
             parent: None,
             role: "Ajan".into(),
             title: format!("Alt ajan {n}"),
@@ -310,6 +333,7 @@ impl Agent {
             background: false,
             tokens: None,
             breakdown: None,
+            steps: None,
             tools: None,
             history: VecDeque::new(),
             updated: now,
@@ -319,6 +343,7 @@ impl Agent {
             run: String::new(),
             aliases: vec![],
             id: String::new(),
+            alias: String::new(),
             flow: String::new(),
             assumed: (false, false),
             assignment: None,
@@ -347,6 +372,7 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
+        let usage = usage + &self.steps.map(told_steps).unwrap_or_default();
         // Only of one that got lost it is said when it was last heard.
         let quiet = match self.status {
             Status::Waiting if self.permission_wait => r#""permission_wait":true,"#.into(),
@@ -357,12 +383,19 @@ impl Agent {
             true => String::new(),
             false => format!(r#""flow":"{}","#, crate::chores::alias(&self.flow)),
         };
+        let alias = self.alias().map(|name| format!(r#""alias":"{name}","#));
+        let alias = alias.unwrap_or_default();
         let by = match self.by {
             Some(by) => format!(r#""by":"{}","#, by.bin()),
             None => String::new(),
         };
+        let outside = if self.outside {
+            r#""outside":true,"#
+        } else {
+            ""
+        };
         format!(
-            r#"{{{by}{quiet}{flow}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
+            r#"{{{by}{outside}{quiet}{alias}{flow}{usage}"number":{},"parent":{},"role":{},"model":{},"effort":{},"model_requested":{},"effort_requested":{},"title":{},"status":{},"background":{},"tokens":{},"tools":{},"ms":{},"history":[{history}]}}"#,
             self.number,
             opt(self.parent),
             quote(&self.role),
@@ -393,12 +426,18 @@ impl Agent {
         a.permission_wait = a.status == Waiting && v["permission_wait"].yes();
         a.background = v["background"].yes();
         a.by = Provider::parse(v["by"].text()).ok();
+        a.outside = v["outside"].yes();
         let flow = v["flow"].text();
         if crate::chores::is_alias(flow) {
             a.flow = flow.into()
         }
+        let alias = v["alias"].text();
+        if crate::chores::is_alias(alias) {
+            a.alias = alias.into()
+        }
         a.tokens = v["tokens"].number();
         a.breakdown = breakdown(v, a.tokens);
+        a.steps = steps(&v["steps"]);
         a.tools = v["tools"].number();
         a.base = v["ms"].number()?;
         let quiet = v["quiet"].number().map(Duration::from_secs);
@@ -518,19 +557,35 @@ impl Roster {
     pub fn contains(&self, id: &str) -> bool {
         self.find(id).is_some()
     }
+    /// One works that ends with the assistant.
     pub fn running(&self) -> bool {
+        self.rows.iter().any(Agent::bound)
+    }
+    /// One works, whoever it ends with.
+    pub fn live(&self) -> bool {
         self.rows.iter().any(|a| a.status.live())
+    }
+    /// How one stands that was started with a command. `start`: it gets a row if it has none.
+    pub(crate) fn outside(&mut self, now: &Agent, start: bool) -> bool {
+        let Some(a) = self.get(&[now.id()], "", start, "") else {
+            return false;
+        };
+        let aliases = std::mem::take(&mut a.aliases);
+        *a = Agent {
+            number: a.number,
+            aliases,
+            ..now.clone()
+        };
+        true
     }
     /// None of those that work has given a sign of life for so long.
     pub(crate) fn silent(&self, limit: Duration) -> bool {
-        let mut live = self.rows.iter().filter(|a| a.status.live());
+        let mut live = self.rows.iter().filter(|a| a.bound());
         live.all(|a| a.updated.elapsed() >= limit)
     }
     pub fn disconnected(&mut self) {
-        for a in &mut self.rows {
-            if a.status.live() {
-                a.set(Status::Lost, None)
-            }
+        for a in self.rows.iter_mut().filter(|a| a.bound()) {
+            a.set(Status::Lost, None)
         }
     }
     /// A new message begins on the same connection: only what still works comes along.
@@ -546,7 +601,7 @@ impl Roster {
     }
     /// The user stopped the turn and everything that worked for it.
     pub(crate) fn stopped(&mut self) {
-        for a in self.rows.iter_mut().filter(|a| a.status.live()) {
+        for a in self.rows.iter_mut().filter(|a| a.bound()) {
             a.set(Status::Stopped, None)
         }
     }
@@ -573,12 +628,12 @@ impl Roster {
     }
     /// The running agent that goes by this name, and can be ended by it.
     pub(crate) fn works(&self, id: &str) -> bool {
-        let named = |a: &Agent| a.id == id && a.status.live() && a.flow.is_empty();
+        let named = |a: &Agent| a.id == id && a.bound() && a.flow.is_empty();
         self.rows.iter().any(named)
     }
     /// Whether an agent runs that goes by none of the known names.
     pub(crate) fn stray(&self, known: impl Fn(&str) -> bool) -> bool {
-        let mut running = self.rows.iter().filter(|a| a.status.live());
+        let mut running = self.rows.iter().filter(|a| a.bound());
         running.any(|a| !a.aliases.iter().any(|id| known(id)))
     }
     pub fn merge(&mut self, agent: Agent) {
@@ -946,6 +1001,17 @@ fn breakdown(v: &Value<'_>, total: Option<u64>) -> Option<Tokens> {
         ..Tokens::default()
     })
 }
+/// Apart from the parts of the reported number, which an older window takes only with its sum.
+fn told_steps(t: Tokens) -> String {
+    format!(
+        r#""steps":{{"inputTokens":{},"cachedInputTokens":{},"outputTokens":{}}},"#,
+        t.input, t.read, t.output
+    )
+}
+fn steps(v: &Value<'_>) -> Option<Tokens> {
+    let input = v["inputTokens"].number::<u64>()?;
+    breakdown(v, input.checked_add(v["outputTokens"].number()?))
+}
 /// Only explicit agent-level totals. Context occupancy and cached inputs
 /// are not additional tokens to add here.
 fn reported_total(v: &Value<'_>) -> Option<u64> {
@@ -1063,6 +1129,31 @@ mod tests {
         assert!(r.rows[0].breakdown.is_none());
         assert!(!r.codex_usage("root", &sample));
         assert!(r.rows[0].breakdown.is_none());
+    }
+    #[test]
+    fn the_sum_of_all_steps_goes_beside_the_reported_number() {
+        let mut a = Agent::new(1);
+        (a.tokens, a.status) = (Some(286_797), Status::Running);
+        let old = a.encode();
+        assert!(!old.contains("steps") && !old.contains("inputTokens"));
+        let copy = |wire: &str| Agent::decode(&crate::json::parse(wire.as_bytes()).unwrap());
+        assert_eq!(copy(&old).unwrap().steps, None);
+        a.steps = Some(Tokens {
+            input: 4_763_322,
+            read: 4_702_118,
+            output: 49_008,
+            total: 4_812_330,
+            ..Tokens::default()
+        });
+        let wire = a.encode();
+        let there = copy(&wire).unwrap();
+        assert_eq!((there.tokens, there.steps), (Some(286_797), a.steps));
+        assert_eq!(there.breakdown, None);
+        // An older window looks only for parts beside the number itself.
+        let v = crate::json::parse(wire.as_bytes()).unwrap();
+        assert!(!v["inputTokens"].exists());
+        let bad = wire.replace("4702118", "9702118");
+        assert_eq!(copy(&bad).unwrap().steps, None);
     }
     #[test]
     fn actual_settings_win_in_either_event_order() {
@@ -1285,6 +1376,21 @@ mod tests {
         let bad = r#"{"type":"system","subtype":"task_started","task_id":"../a","task_type":"local_agent"}"#;
         send(&mut r, bad);
         assert_eq!(r.rows[1].id(), "");
+    }
+    #[test]
+    fn another_computer_gets_an_alias_of_the_log_and_hands_it_on() {
+        let mut row = Agent::new(1);
+        assert!(row.alias().is_none() && !row.encode().contains("alias"));
+        row.call("a41f");
+        let alias = crate::chores::alias("a41f");
+        let read = |row: &Agent| {
+            let wire = row.encode();
+            Agent::decode(&crate::json::parse(wire.as_bytes()).unwrap()).unwrap()
+        };
+        let there = read(&read(&row));
+        assert_eq!((there.id(), there.alias()), ("", Some(alias)));
+        row.by = Some(Provider::Codex);
+        assert!(row.alias().is_none() && read(&row).alias().is_none());
     }
     #[test]
     fn the_oldest_that_have_ended_make_room_for_those_that_work() {

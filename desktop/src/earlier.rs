@@ -439,7 +439,7 @@ impl App {
     }
 }
 fn read(chat: Chat, at: Option<String>) -> Result<Part, String> {
-    let chat = chat.restore()?;
+    let chat = chat.recall();
     let path = chat.source.as_deref().ok_or("Geçmiş dosyası bulunamadı.")?;
     let end = at.and_then(|at| at.parse().ok());
     let (docs, older) = past::read(path, &chat, end).map_err(|e| e.to_string())?;

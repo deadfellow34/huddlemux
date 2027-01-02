@@ -321,3 +321,32 @@ fn a_file_that_stays_is_not_marked_under_its_old_name() {
     assert_eq!(marks(&first), ["z.txt".to_owned()].into());
     assert!(marks(&last).is_empty());
 }
+
+/// Its state before would be lost: the snapshot cannot hold it.
+#[cfg(unix)]
+#[test]
+fn nothing_goes_back_when_the_snapshot_before_it_lacks_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    let turn = lab.turn("s-1", |dir| put(dir, "oku.txt", "son\n"));
+    put(&lab.dir(), "başka.db", "x\n");
+    let shut = |name: &str, mode: u32| {
+        fs::set_permissions(lab.dir().join(name), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let go = || {
+        let (shelf, store) = (lab.shelf(), lab.store());
+        let turn = shelf.find(&turn.id, &lab.dir())?;
+        let ends = shelf.recall(&store, &turn)?;
+        let plan = Plan::one(&store, turn, &ends, None, false)?;
+        shut("oku.txt", 0o000);
+        let done = plan.run_safe(&lab.0, &shelf, &store, false);
+        shut("oku.txt", 0o644);
+        done
+    };
+    let why = go().unwrap_err();
+    assert!(
+        why.contains("Önce anlık görüntü alınamadı") && why.contains("oku.txt"),
+        "{why}"
+    );
+    assert_eq!(text(&lab, "oku.txt"), "son\n");
+}

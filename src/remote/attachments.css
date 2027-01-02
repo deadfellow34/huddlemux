@@ -16,6 +16,15 @@
 #composer > #mic { grid-area: 3 / 3; }
 #composer > .round { grid-area: 3 / 4; }
 #compose > textarea { grid-column: 2; padding-left: 5px; }
+/* Beside a request on a phone on its side the box is one line with its buttons. */
+@media (max-height: 30rem) {
+  #ask:not([hidden]) ~ #composer { grid-template-columns: auto minmax(0, 1fr) auto auto auto; }
+  #ask:not([hidden]) ~ #composer > textarea { grid-area: 2 / 2; padding-left: 5px; }
+  #ask:not([hidden]) ~ #composer > #attach { grid-area: 2 / 1; }
+  #ask:not([hidden]) ~ #composer > #choose { grid-area: 2 / 3; max-width: 9rem; }
+  #ask:not([hidden]) ~ #composer > #mic { grid-area: 2 / 4; }
+  #ask:not([hidden]) ~ #composer > .round { grid-area: 2 / 5; }
+}
 #attach {
   position: relative;
   color: var(--fg);

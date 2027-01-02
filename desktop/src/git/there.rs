@@ -85,15 +85,17 @@ impl App {
             None => self.git_folder(),
         }
     }
-    /// None when nobody looks after it any more: the chat is closed or has another one open.
+    /// None when nobody looks after it any more: the chat is closed.
     pub(super) fn at(&mut self, dir: &Path) -> Option<&mut Repo> {
         let Some((id, nested)) = chat_of(dir) else {
             return self.repos.get_mut(dir);
         };
-        let own = |t: &&mut crate::app::Tab| {
-            t.id == id && t.ssh.is_some() && t.nested().unwrap_or_default() == nested
-        };
-        self.tabs.iter_mut().find(own).map(|t| &mut t.far)
+        let own = |t: &&mut crate::app::Tab| t.id == id && t.ssh.is_some();
+        let t = self.tabs.iter_mut().find(own)?;
+        match t.nested().unwrap_or_default() == nested {
+            true => Some(&mut t.far),
+            false => t.far_parked.get_mut(nested),
+        }
     }
     /// The same for somebody who has just pressed something in it.
     pub(super) fn at_hand(&mut self, dir: &Path) -> Option<&mut Repo> {
@@ -126,8 +128,8 @@ impl App {
     }
     /// The way there, if the host and the connection allow it. `writes`: it changes something.
     pub(super) fn wire(&self, dir: &Path, writes: bool) -> Result<Wire, String> {
-        let (id, _) = chat_of(dir).ok_or(ODD)?;
-        self.git_wire(id, writes)
+        let (id, nested) = chat_of(dir).ok_or(ODD)?;
+        Ok(self.git_wire(id, writes)?.to(nested))
     }
     /// The host of the open chat does what the page asks, once it may write.
     pub(super) fn far_able(&self) -> bool {

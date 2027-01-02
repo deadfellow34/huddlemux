@@ -84,11 +84,43 @@ fn assert_spacers(t: &mut Tab) -> bool {
 }
 fn page(t: &Tab, rows: Vec<Message>) -> Box<History> {
     Box::new(History {
+        homeless: false,
         chat: t.chat.clone(),
         docs: past::Page::new(rows.into_iter().map(Doc::from_message).collect()),
         end: None,
         log: None,
     })
+}
+
+#[test]
+fn a_chat_can_be_read_after_its_folder_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("log.jsonl");
+    let row = |kind: &str, text: &str| {
+        format!(
+            r#"{{"type":"{kind}","uuid":"{kind}","timestamp":"2026-12-01T10:00:00Z","message":{{"id":"m","role":"{kind}","content":[{{"type":"text","text":"{text}"}}]}}}}"#
+        )
+    };
+    let rows = [row("user", "Müzik motoru"), row("assistant", "Bitti.")];
+    std::fs::write(&log, rows.join("\n") + "\n").unwrap();
+    let mut a = app();
+    let t = a.tab();
+    t.chat = huddlemux_core::chat::Chat::new(Provider::Claude, None).unwrap();
+    t.chat.id = Some("saved".into());
+    t.chat.source = Some(log);
+    t.chat.cwd = temp.path().join("silindi");
+    let task = App::load_history(a.tab(), true);
+    for msg in crate::testing::answers(task) {
+        let _ = a.update(msg);
+    }
+    let t = a.current();
+    let said: Vec<_> = t.docs.iter().map(|d| d.raw.trim()).collect();
+    assert_eq!(said, ["Müzik motoru", "Bitti."]);
+    assert!(
+        t.error.is_empty() && t.notice.contains("silindi"),
+        "{}",
+        t.notice
+    );
 }
 
 #[test]

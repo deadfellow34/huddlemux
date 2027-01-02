@@ -354,6 +354,7 @@ pub(super) mod tests {
             rights: Default::default(),
             mail: Default::default(),
             crew: Default::default(),
+            outside: Default::default(),
             background: false,
             chores: Default::default(),
             heeded: false,

@@ -97,12 +97,13 @@ fn commit(v: &Value, dir: PathBuf) -> Result<Work, String> {
     let (branch, amend) = (some(&v["branch"]), some(&v["amend"]));
     let review = v["review"].exists().then(|| v["review"].text().to_owned());
     let looks = v["what"].text() == "review";
+    let on = v["on"].exists().then(|| v["on"].text().to_owned());
     Ok(Box::new(move |report, cancel| {
         let commit = match amend {
             Some(oid) => Commit::amend(&dir, &oid, &message, &paths)?,
             None => Commit::prepare(&dir, &message, &paths, branch.as_deref())?,
         };
-        let commit = commit.with(&parts)?;
+        let commit = commit.on(on.as_deref())?.with(&parts)?;
         if looks {
             // Exactly the lines that the commit would have, for whoever reads them before.
             let (patch, cut) = commit.review()?;

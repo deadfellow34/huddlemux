@@ -68,7 +68,7 @@ impl App {
             .size(14.)
             .font(weight(Weight::Semibold))
             .color(c.fg);
-        let head = row![name, badge("SSH", c.copper)].spacing(8);
+        let head = row![name, badge("SSH", c.copper_text())].spacing(8);
         let detail = fit(words).size(crate::fonts::small().size()).color(tone);
         let body = column![head.align_y(Center), detail].spacing(2).width(Fill);
         let card = container(

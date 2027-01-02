@@ -61,7 +61,11 @@ fn told(a: &mut App, real: Option<Mode>) {
 
 #[test]
 fn full_access_mid_turn_answers_pending_and_new_tools_until_revoked() {
-    for (conn, action) in [(Connection::Codex, "Komut"), (Connection::Claude, "Bash")] {
+    for (conn, action) in [
+        (Connection::Codex, "Komut"),
+        (Connection::Claude, "Bash"),
+        (Connection::Claude, "PowerShell"),
+    ] {
         let (mut a, asked) = app(conn);
         assert_eq!(send(&mut a, &asked, "test").mode, Mode::Provider);
         let (worker, given) = Handle::asking(4);
@@ -413,6 +417,7 @@ fn every_mode_explains_itself_on_one_line() {
 /// What of a menu is out of view, and how far down its texts reach.
 #[derive(Default)]
 struct Reach {
+    choices: Option<Rectangle>,
     hidden: f32,
     low: f32,
     high: f32,
@@ -423,17 +428,41 @@ impl Operation for Reach {
     }
     fn scrollable(
         &mut self,
-        _: Option<&Id>,
+        id: Option<&Id>,
         bounds: Rectangle,
         content: Rectangle,
         _: iced::Vector,
         _: &mut dyn Scrollable,
     ) {
+        if id == Some(&Id::new("choices")) {
+            self.choices = Some(bounds);
+        }
         self.hidden = content.height - bounds.height
     }
     fn text(&mut self, _: Option<&Id>, bounds: Rectangle, _: &str) {
         self.low = self.low.max(bounds.y + bounds.height);
         self.high = self.high.min(bounds.y)
+    }
+}
+#[test]
+fn effort_menu_follows_the_box_after_a_display_change_without_a_resize_event() {
+    let (mut a, asked) = app(Connection::Codex);
+    send(&mut a, &asked, "test");
+    end(&mut a);
+    assert!(!a.starts());
+    for (old, actual) in [(1440., 900.), (720., 1200.)] {
+        let _ = a.update(Msg::Size(Size::new(1440., old)));
+        let mut window = Window::of(Size::new(1440., actual));
+        window.texts(&a);
+        window.settle(&mut a);
+        let _ = a.update(Msg::Menu(Menu::Effort));
+        window.settle(&mut a);
+        let b = a.current().composer_bounds;
+        let mut reach = Reach::default();
+        window.operate(&a, &mut reach);
+        let list = reach.choices.expect("visible effort choices");
+        let gap = b.y - list.y - list.height;
+        assert!((0.0..32.).contains(&gap), "{b:?} {list:?} gap {gap}");
     }
 }
 #[test]

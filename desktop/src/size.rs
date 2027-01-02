@@ -12,6 +12,7 @@ use crate::{
     view::short_name,
 };
 use huddlemux_core::{
+    agents::Agent,
     catalog::Catalog,
     chat::Chat,
     connection::Connection,
@@ -198,8 +199,7 @@ pub(crate) fn complete(line: &str) -> bool {
 impl Tab {
     /// Sub-agents of the last answer still work.
     fn crewed_now(&self) -> bool {
-        self.own_chain()
-            .any(|a| a.agents.iter().any(|agent| agent.status.live()))
+        self.own_chain().any(|a| a.agents.iter().any(Agent::bound))
     }
     /// What the other computer keeps for this chat.
     pub(crate) fn size_told(&mut self, v: &Value, shelf: &Shelf) {

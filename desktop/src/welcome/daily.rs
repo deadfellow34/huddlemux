@@ -105,7 +105,7 @@ pub(super) fn view(a: &App, c: Ink) -> El<'_> {
         Some(setting("Enter tuşu", "", segmented(enter, c), c)),
         stays(p, c),
         Some(setting(
-            "Açılışta güncellemeyi denetle",
+            "Güncellemeleri kendiliğinden denetle",
             "Yeni sürüm çıkınca haber verir, kendiliğinden kurmaz.",
             flip(p.auto_update, Set::AutoUpdate(!p.auto_update), c),
             c,

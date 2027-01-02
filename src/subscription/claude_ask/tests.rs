@@ -109,6 +109,11 @@ fn a_permission_goes_back_with_its_input_or_with_a_reason() {
         sent(&whole, Answer::Allow),
         r#"{"behavior":"allow","updatedInput":{"id":7,"ad":"ı\t"}}"#
     );
+    // Half of an emoji is no text. What runs is what the card has shown instead of it.
+    let half = r#"{"command":"echo \ud83c x"}"#;
+    let shown = "echo \u{fffd} x";
+    assert!(ask("Bash", half).unwrap().detail.contains(shown));
+    assert!(sent(&event("Bash", half), Answer::Allow).contains(shown));
     let no = r#"{"behavior":"deny","message":"Huddlemux izin vermedi."}"#;
     assert_eq!(sent(&whole, Answer::Deny), no);
     assert_eq!(sent(&whole, rows(&[&["Evet"]])), no);

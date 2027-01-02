@@ -89,7 +89,10 @@ impl Follow {
         let mut log = Archive::new(path, chat, "")?;
         let found = Found::look(&mut log)?;
         let head = head(&mut log)?;
-        let crew = Crew::beside(path, chat, &head);
+        let mut crew = Crew::beside(path, chat, &head);
+        if let Some(crew) = &mut crew {
+            crew.recall(&mut log, found.whole)
+        }
         let begun = crew.as_ref().is_some_and(Crew::needs_start);
         let mut follow = Self {
             path: path.to_owned(),
@@ -145,6 +148,11 @@ impl Follow {
     pub fn member(&self, number: u64) -> Option<&Agent> {
         self.crew.as_ref()?.member(number)
     }
+    /// The folders in which something still works that a command of the chat has started.
+    pub fn places_apart(&self) -> Vec<PathBuf> {
+        let crew = self.crew.as_ref();
+        crew.map(Crew::places_apart).unwrap_or_default()
+    }
     /// Asks only for the length of the log while nothing was added to it.
     pub fn read(&mut self) -> io::Result<Look> {
         let len = fs::metadata(&self.path)?.len();
@@ -185,6 +193,9 @@ impl Follow {
         }))
     }
     fn row(&mut self, row: Value<'_>, fresh: &mut Vec<Entry>) {
+        if let Some(crew) = &mut self.crew {
+            crew.hear(&row)
+        }
         let sign = sign(&row, self.chat.connection.provider());
         if matches!(sign, Some(Sign::Ends(_))) && !self.reader.matches_turn(&row) {
             return;

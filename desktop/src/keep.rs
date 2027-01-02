@@ -75,8 +75,8 @@ pub enum Event {
     Looked(u64, back::Look),
     /// These chats came back without their folder.
     Homeless(Vec<u64>),
-    /// Undoes the closing of a chat that was never sent.
-    Back,
+    /// Undoes the closing of this chat, which was never sent.
+    Back(u64),
     /// Windows that were there for one chat have left something.
     Left(over::Left),
     /// The cross of the window, or the key that does the same.
@@ -159,7 +159,8 @@ pub(crate) struct Keep {
     leaving: Vec<over::Leaving>,
     /// How often it was looked for what other windows have left.
     search: u64,
-    stash: Option<back::Stash>,
+    /// Chats that were closed and never sent, each as long as its message can undo that.
+    stash: Vec<back::Stash>,
     frame: Option<Frame>,
     /// The size of the window when the system was asked about it.
     sized: Option<Size>,
@@ -173,8 +174,8 @@ pub(crate) struct Keep {
     crossed: Option<Instant>,
     /// This chat may be closed while it works.
     sure: Option<u64>,
-    /// Chats of other computers that are closed when their work has stopped.
-    ending: Vec<u64>,
+    /// What is done with chats of other computers when their work has stopped.
+    ending: Vec<ask::Wish>,
     /// Huddlemux ends, and after that everything was said.
     over: bool,
     said: bool,
@@ -279,7 +280,7 @@ fn quiet(msg: &Msg) -> bool {
             _ => false,
         },
         Msg::Elsewhere(event) => event.quiet(),
-        Msg::Keep(event) => !matches!(event, Event::Back | Event::Homeless(_)),
+        Msg::Keep(event) => !matches!(event, Event::Back(_) | Event::Homeless(_)),
         Msg::Extra(crate::extra::Act::Console(act)) => act.quiet(),
         Msg::Tick
         | Msg::Minute
@@ -726,7 +727,7 @@ impl App {
             Event::Window(sight) => return self.window_seen(sight),
             Event::Looked(id, look) => return self.woken(id, look),
             Event::Homeless(chats) => self.homeless(&chats),
-            Event::Back => return self.bring_back(),
+            Event::Back(id) => return self.bring_back(id),
             Event::Left(left) => return self.take_left(left),
             Event::Cross => return self.leave(Instant::now()),
             Event::Answer(yes) => return self.clicked(yes, Instant::now()),

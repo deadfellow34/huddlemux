@@ -63,6 +63,8 @@ mod helpers;
 mod hired;
 mod hooks;
 mod in_force;
+#[cfg(all(test, unix))]
+mod outside_tests;
 mod questions;
 mod servers;
 mod steer;
@@ -164,7 +166,10 @@ pub(crate) struct Pipe {
     #[cfg(unix)]
     leads: bool,
     #[cfg(windows)]
-    _tree: Option<crate::process_tree::Tree>,
+    tree: Option<crate::process_tree::Tree>,
+    /// Holds the tree instead when what a script has started may outlive the child.
+    #[cfg(windows)]
+    apart: Option<crate::process_tree::Apart>,
     input: hired::Mouth,
     /// The sub-agents that Huddlemux runs for this chat.
     hands: Option<Hands>,
@@ -182,8 +187,9 @@ pub(crate) struct Pipe {
 impl Pipe {
     /// What the deny rules of the user say to the command that this input runs. Where they
     /// cannot be read nobody knows it.
-    fn ruling(&self, input: &crate::json::Value<'_>) -> Ruling {
-        Rules::for_project(&self.dir).map_or(Ruling::Unsure, |rules| rules.ruling_of_input(input))
+    fn ruling(&self, tool: &str, input: &crate::json::Value<'_>) -> Ruling {
+        let rules = Rules::for_project(&self.dir);
+        rules.map_or(Ruling::Unsure, |rules| rules.ruling_of_tool(tool, input))
     }
     /// Shows the card of a command until its answer counts, because the rules of the user can
     /// change while it is open. None: the command is blocked by now. When nobody can judge it any
@@ -200,7 +206,7 @@ impl Pipe {
             if !matches!(answer, Answer::Allow | Answer::Session) {
                 return Some(answer);
             }
-            match self.ruling(input) {
+            match self.ruling(&ask.action, input) {
                 Ruling::Blocked => return None,
                 Ruling::Unsure if !ask.unsure => ask.unsure = true,
                 _ => return Some(answer),
@@ -326,7 +332,6 @@ impl Pipe {
         }
         // A worker takes everything along that its task started. The proof of a sign-in for a
         // task runs in the app itself.
-        #[cfg(unix)]
         let leads = check && chat.background;
         #[cfg(unix)]
         if leads {
@@ -356,6 +361,11 @@ impl Pipe {
         #[cfg(unix)]
         {
             pipe.leads = leads;
+        }
+        #[cfg(windows)]
+        if provider == Provider::Claude && !leads {
+            let tree = pipe.tree.take();
+            pipe.apart = tree.map(|tree| crate::process_tree::Apart::new(tree, &pipe.child));
         }
         if !check && !chat.background && chat.connection.provider() == Provider::Codex {
             pipe.probe = Some((spec, chat.cwd.clone()));
@@ -392,7 +402,9 @@ impl Pipe {
         });
         Ok(Self {
             #[cfg(windows)]
-            _tree: crate::process_tree::Tree::attach(&child),
+            tree: crate::process_tree::Tree::attach(&child),
+            #[cfg(windows)]
+            apart: None,
             #[cfg(unix)]
             leads: false,
             chrome: None,
@@ -476,9 +488,17 @@ impl Drop for Pipe {
         for _ in 0..25 {
             self.input.close();
             if self.child.try_wait().ok().flatten().is_some() {
+                #[cfg(windows)]
+                if let Some(apart) = self.apart.take() {
+                    apart.release()
+                }
                 return;
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(windows)]
+        if let Some(apart) = self.apart.take() {
+            apart.end()
         }
         #[cfg(unix)]
         if self.leads {
@@ -493,6 +513,13 @@ impl Drop for Pipe {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Huddlemux ends, and whoever had to end the assistants has had the time for it. Agents that
+/// their scripts have started live on, which Windows needs to be told.
+pub fn quits() {
+    #[cfg(windows)]
+    crate::process_tree::Apart::end_all()
 }
 
 fn rpc(
@@ -834,6 +861,8 @@ pub struct Backend {
     mail: claude_steer::Mail,
     /// What the sub-agents of Claude Code run with.
     crew: claude_crew::Crew,
+    /// The runs of Codex that its commands have started.
+    pub(crate) outside: crate::archive::crew::Outside,
     turns: codex_stop::Turns,
     goal: codex_own::Goal,
     stead: codex_model::Stead,
@@ -942,6 +971,7 @@ impl Backend {
             rights,
             mail: Default::default(),
             crew: Default::default(),
+            outside: Default::default(),
             turns: Default::default(),
             commands,
             background: chat.background,
@@ -1253,6 +1283,8 @@ impl Backend {
                 self.chores.codex(&v);
                 changed |= self.helpers.codex(id, &v, r);
             } else {
+                // A sub-agent or a turn that nobody has asked for can start one, too.
+                self.outside.hear(&v);
                 self.chores.details(&v);
             }
             let (mut keep, mut asks) = (false, false);
@@ -1730,6 +1762,10 @@ impl Backend {
                 let id = self.id.as_deref();
                 self.rights.poll(pipe, &mut self.lock, id, sink)?;
                 pipe.hear_hands(&self.rights, sink);
+                let crew = &mut sink.state().progress.agents;
+                if self.outside.look(crew) | self.crew.count(id, &self.cwd, crew) {
+                    sink.agents()
+                }
                 self.mail.poll(pipe, id.unwrap_or_default(), sink)
             });
             if self.mail.over() {
@@ -1742,6 +1778,7 @@ impl Backend {
             let Some(v) = json::parse(&line) else {
                 continue;
             };
+            self.outside.hear(&v);
             if self.rights.answered(&v, &mut self.pipe, reply)? {
                 continue;
             }

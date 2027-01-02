@@ -266,3 +266,20 @@ fn a_sub_agent_that_ends_while_the_assistant_speaks_is_still_to_be_spoken_of() {
         assert!(stage.rest.later(), "it speaks of that one as well");
     }
 }
+
+#[test]
+fn what_a_command_has_started_is_looked_after_but_says_nothing_more() {
+    let mut stage = Stage::new(SHORT, false, &["exec sleep 60".into()]);
+    let row = r#"{"number":1,"status":"Çalışıyor","outside":true,"ms":0,"history":[]}"#;
+    let mut row = crate::agents::Agent::decode(&json::parse(row.as_bytes()).unwrap()).unwrap();
+    row.named("r1");
+    stage.hud.progress.agents.outside(&row, true);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        assert_eq!(stage.look(), Beside::Nothing);
+        assert!(!stage.rest.over(), "nobody else would tell of its end");
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    stage.hud.progress.agents.rows.clear();
+    stage.until("rest", |stage| stage.rest.over());
+}

@@ -66,6 +66,8 @@ pub struct Engine {
     busy: Option<system::Lock>,
     /// What the window has to be told of the time between two turns.
     said: Vec<Event>,
+    /// What the commands of the chat have started. It outlives the connection.
+    outside: crate::archive::crew::Outside,
 }
 /// Stands for the window between two turns.
 struct Aside<'a> {
@@ -94,8 +96,23 @@ impl Engine {
     pub(crate) fn subscription_mut(&mut self) -> &mut Backend {
         self.subscription.as_mut().unwrap()
     }
+    /// Another engine goes on with the same chat. What the commands of the chat have started
+    /// is looked after all the same.
+    pub fn renew(&mut self, next: Self) {
+        self.outside.rest();
+        let outside = std::mem::take(&mut self.outside);
+        *self = next;
+        self.outside = outside
+    }
     /// Reads what comes between two messages. True when the sub-agents have changed.
     pub fn idle(&mut self, h: &mut crate::hud::Hud) -> bool {
+        let changed = self.between(h);
+        let crew = &mut h.progress.agents;
+        let conn = self.subscription.as_mut();
+        let counted = conn.is_some_and(|conn| conn.count_crew(crew));
+        self.outside.look(crew) || counted || changed
+    }
+    fn between(&mut self, h: &mut crate::hud::Hud) -> bool {
         if let Some(local) = &mut self.local {
             local.look()
         }
@@ -344,6 +361,7 @@ impl Engine {
     }
     fn disconnect(&mut self) -> Option<Backend> {
         let conn = self.subscription.take()?;
+        self.outside.rest();
         self.past = conn.id.clone().map(|id| (id, conn.past()));
         Some(conn)
     }
@@ -385,6 +403,7 @@ impl Engine {
         let blind = past.word.is_none();
         let mut conn = Backend::connect(chat, past, out)?;
         conn.heeded = self.heeds;
+        conn.outside = self.outside.goes_on(chat);
         // A provider can resolve a stored alias to its canonical thread ID.
         // Acquire that lock before releasing the alias or sending the first prompt.
         if let Some(id) = conn.id.as_ref().filter(|s| safe_id(s))

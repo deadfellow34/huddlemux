@@ -2,7 +2,10 @@ use crate::{
     app::App,
     elsewhere::tests::{Terminal, look, texts},
 };
-use huddlemux_core::agents::Status::{self, *};
+use huddlemux_core::agents::{
+    Agent,
+    Status::{self, *},
+};
 
 /// The list of the turn that ends the chat, or of the one so many before it.
 fn list(a: &App, back: usize) -> Vec<(&str, Status)> {
@@ -151,4 +154,22 @@ fn a_place_that_nobody_needs_any_more_is_gone() {
     a.tab().leave_terminal();
     assert_eq!(list(&a, 0), [("Ödeme paketi", Lost)]);
     assert!(!a.current().crew_works());
+}
+
+#[test]
+fn what_a_command_has_started_is_not_lost_when_the_chat_goes_on_here() {
+    let log = Terminal::new();
+    log.asks("Ajanları başlat");
+    log.says("end_turn", "Başlattım.");
+    let mut a = log.open();
+    let agent = |number, outside| {
+        let text = format!(
+            r#"{{"number":{number},"title":"a","status":"Çalışıyor","outside":{outside},"ms":0,"history":[]}}"#
+        );
+        Agent::decode(&huddlemux_core::json::parse(text.as_bytes()).unwrap()).unwrap()
+    };
+    a.tab().crew(Some(vec![agent(1, true), agent(2, false)]));
+    assert_eq!(list(&a, 0).len(), 2);
+    a.tab().leave_terminal();
+    assert_eq!(list(&a, 0), [("a", Lost)], "only the one of the terminal");
 }

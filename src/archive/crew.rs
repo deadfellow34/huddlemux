@@ -23,7 +23,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 mod codex;
+mod outside;
+mod spent;
 pub(super) use codex::Rollouts;
+pub(crate) use outside::Outside;
+pub(crate) use spent::Spent;
 
 /// Logs that are asked for their length at one look: of agents that work, and of
 /// others, which can be woken again.
@@ -74,6 +78,8 @@ struct Workflow {
 pub(super) struct Crew {
     cwd: PathBuf,
     codex: Option<codex::Rollouts>,
+    /// Codex at work for a chat of Claude Code.
+    outside: Option<outside::Runs>,
     /// The one of the chat, the one with those of the workflows, and these.
     folders: Vec<Folder>,
     members: Vec<Member>,
@@ -97,9 +103,11 @@ impl Crew {
             }
             _ => return None,
         };
+        let outside = codex.is_none().then(|| outside::Runs::of(&chat.cwd));
         let mut crew = Self {
             cwd: chat.cwd.clone(),
             codex,
+            outside: outside.flatten(),
             folders,
             members: Vec::new(),
             places: HashMap::new(),
@@ -119,7 +127,10 @@ impl Crew {
     }
     /// When one of them last wrote something. None for a chat that has had none.
     pub(super) fn heard(&self) -> Option<i64> {
-        self.members.iter().map(|m| m.written).max()
+        // What a command has started may go on without the chat.
+        let waits = self.outside.as_ref().is_some_and(outside::Runs::waits);
+        let heard = self.members.iter().filter(|m| waits || !m.agent.outside);
+        heard.map(|m| m.written).max()
     }
     /// Those that worked since then, the running ones first. None while nothing
     /// new is known about them.
@@ -172,6 +183,13 @@ impl Crew {
     fn list(&mut self) -> Vec<usize> {
         if let Some(rollouts) = &mut self.codex {
             rollouts.list(&mut self.members, &mut self.places);
+            return Vec::new();
+        }
+        if let Some(runs) = &mut self.outside {
+            let found = runs.look();
+            self.take_in(found)
+        }
+        if self.folders.is_empty() {
             return Vec::new();
         }
         let works = |n: usize| {

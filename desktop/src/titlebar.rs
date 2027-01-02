@@ -453,7 +453,7 @@ fn menu_row<'a>(item: &Item, c: Ink) -> El<'a> {
     let msg = msg.map(|msg| Msg::from(Act::Run(msg)));
     let ink = if msg.is_some() { c.fg } else { c.strong };
     let keys = match (&item.end, why) {
-        (_, Some(why)) => Some(small(why, c.strong)),
+        (_, Some(why)) => Some(small(why, c.muted)),
         (End::Keys(keys), _) => Some(small(spelled(keys), c.muted)),
         _ => None,
     };

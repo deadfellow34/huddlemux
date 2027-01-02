@@ -25,6 +25,8 @@ use std::{
 const WHOLE: u64 = 24 * WINDOW;
 const END: u64 = 8 * WINDOW;
 const FRAME: &str = "[Workflow harness";
+/// So far up it is looked for the chat that a sub-agent of a sub-agent of Codex belongs to.
+const DEEP: usize = 8;
 const FRAMED: &str = "The computed task text follows:\n";
 /// Folders with the logs of workflows that are looked into.
 const RUNS: usize = 4096;
@@ -90,6 +92,73 @@ pub fn find(index: &Index, chat: &Chat, id: &str) -> Option<PathBuf> {
         _ => None,
     }
 }
+/// The same by the name that a row told to another computer (`Agent::alias`), with the one
+/// that the assistant gave it. Only the sub-agents of this very chat are looked at, also
+/// those of its earlier turns.
+pub fn find_alias(index: &Index, chat: &Chat, alias: &str) -> Option<(String, PathBuf)> {
+    let own = chat.id.as_deref()?;
+    match chat.connection.provider() {
+        Provider::Claude if chat.connection.subscription() => {
+            let log = index.transcript(Provider::Claude, own, &chat.cwd)?;
+            let id = ids_beside(&log).find(|id| goes_by(id, alias))?;
+            let path = beside(&log, &id)?;
+            Some((id, path))
+        }
+        Provider::Codex if chat.connection.subscription() => {
+            let homes = index.homes(Provider::Codex).into_iter();
+            let mut logs = homes.filter(|(account, _)| *account == chat.account);
+            logs.find_map(|(_, home)| thread_alias(&home.join("sessions"), alias, own))
+        }
+        _ => None,
+    }
+}
+fn goes_by(id: &str, alias: &str) -> bool {
+    safe_id(id) && crate::chores::alias(id) == alias
+}
+fn thread_alias(sessions: &Path, alias: &str, chat: &str) -> Option<(String, PathBuf)> {
+    // The name of the log ends with the one of the thread, which has the same sign in it.
+    let named = |stem: &str| {
+        let mut ids = stem.match_indices('-').map(|(at, _)| &stem[at + 1..]);
+        ids.find(|id| goes_by(id, alias)).map(str::to_owned)
+    };
+    let found = rollout(sessions, &named, 0);
+    found.filter(|(id, path)| under(sessions, id, path, chat))
+}
+/// What the sub-agents of a chat of Claude Code are called.
+fn ids_beside(log: &Path) -> impl Iterator<Item = String> + use<> {
+    let folder = log.with_extension("").join("subagents");
+    let runs = fs::read_dir(folder.join("workflows")).into_iter().flatten();
+    let runs = runs.flatten().take(RUNS);
+    let runs = runs.filter(|run| run.file_type().is_ok_and(|kind| kind.is_dir()));
+    let folders = std::iter::once(folder).chain(runs.map(|run| run.path()));
+    let logs = folders.flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten());
+    logs.filter_map(|log| {
+        let name = log.file_name();
+        let id = name.to_str()?.strip_prefix("agent-")?;
+        Some(id.strip_suffix(".jsonl")?.to_owned())
+    })
+}
+/// A sub-agent of Codex works for this chat, or for another sub-agent of it.
+fn under(sessions: &Path, id: &str, path: &Path, chat: &str) -> bool {
+    let (mut id, mut path) = (id.to_owned(), path.to_owned());
+    for _ in 0..DEEP {
+        let head = File::open(&path).and_then(|mut file| first(&mut file));
+        let head = head.unwrap_or_default();
+        let parent = json::parse(&head)
+            .and_then(|v| Some(crate::parse::codex_parent(&v["payload"], &id)?.to_owned()));
+        let Some(parent) = parent.filter(|parent| safe_id(parent)) else {
+            return false;
+        };
+        if parent == chat {
+            return true;
+        }
+        let Some(next) = thread(sessions, &parent, 0) else {
+            return false;
+        };
+        (id, path) = (parent, next)
+    }
+    false
+}
 /// Beside the log of a chat of Claude Code. A link is no log here.
 pub fn beside(log: &Path, id: &str) -> Option<PathBuf> {
     if !safe_id(id) {
@@ -110,6 +179,18 @@ fn file(path: &Path) -> bool {
 }
 /// The newest log of Codex with this name, if it is the one of a sub-agent.
 fn thread(dir: &Path, id: &str, depth: u8) -> Option<PathBuf> {
+    let named = |stem: &str| {
+        let before = stem.strip_suffix(id)?;
+        before.ends_with('-').then(|| id.to_owned())
+    };
+    rollout(dir, &named, depth).map(|(_, path)| path)
+}
+/// The same for one whose name is found in that of its log.
+fn rollout(
+    dir: &Path,
+    named: &dyn Fn(&str) -> Option<String>,
+    depth: u8,
+) -> Option<(String, PathBuf)> {
     let mut folders = Vec::new();
     for item in fs::read_dir(dir).ok()?.flatten() {
         let Ok(kind) = item.file_type() else { continue };
@@ -119,21 +200,23 @@ fn thread(dir: &Path, id: &str, depth: u8) -> Option<PathBuf> {
         }
         let name = item.file_name();
         let stem = name.to_str().and_then(|name| name.strip_suffix(".jsonl"));
-        let named = stem.and_then(|stem| stem.strip_suffix(id));
-        if kind.is_file() && named.is_some_and(|s| s.ends_with('-')) && owned(&item.path(), id) {
-            return Some(item.path());
+        let id = stem.filter(|_| kind.is_file()).and_then(named);
+        if let Some(id) = id.filter(|id| owned(&item.path(), id)) {
+            return Some((id, item.path()));
         }
     }
     folders.sort_unstable();
     let mut folders = folders.iter().rev();
-    folders.find_map(|dir| thread(dir, id, depth + 1))
+    folders.find_map(|dir| rollout(dir, named, depth + 1))
 }
 fn owned(path: &Path, id: &str) -> bool {
     let line = File::open(path).and_then(|mut file| first(&mut file));
     let line = line.unwrap_or_default();
     json::parse(&line).is_some_and(|v| {
         let p = &v["payload"];
-        let hired = p["thread_source"].text() == "subagent";
+        // One that a command of the chat has started is no sub-agent for Codex.
+        let hired =
+            p["thread_source"].text() == "subagent" || p["originator"].text() == "codex_exec";
         p["id"].text() == id && (hired || p["source"]["subagent"].exists())
     })
 }

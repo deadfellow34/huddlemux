@@ -266,9 +266,11 @@ impl Screen<'_> {
                     Some(Wish::Leave) => shell.publish(crate::extra::Act::Leave.into()),
                     None => {
                         let text = text.as_deref();
-                        let own =
-                            keys::key(true, modified_key, *physical_key, text, *modifiers, *repeat);
-                        self.send(Order::Key(own))
+                        let all =
+                            keys::pressed(modified_key, *physical_key, text, *modifiers, *repeat);
+                        for own in all {
+                            self.send(Order::Key(own))
+                        }
                     }
                 }
             }

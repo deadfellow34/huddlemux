@@ -9,6 +9,7 @@ fn point(id: &str) -> Checkpoint {
         at: huddlemux_core::time::now(),
         label: "İlk hal".into(),
         tree: "0123456789abcdef".into(),
+        missing: vec![],
     }
 }
 fn with_points() -> App {
@@ -128,6 +129,41 @@ fn a_failed_automatic_checkpoint_is_told_once() {
     assert!(fail(&mut a, "disk dolu"));
     assert!(!fail(&mut a, "disk dolu"));
     assert!(fail(&mut a, "yetki yok"));
+}
+#[test]
+fn snapshots_that_keep_failing_are_told_again_after_a_while() {
+    let mut a = with_points();
+    let key = a.profile_key();
+    let fail = |a: &mut App| {
+        let _ = a.checkpoint_act(Act::CpSilentLoaded(key.clone(), Err("disk dolu".into())));
+        a.toast.take().is_some()
+    };
+    assert!(fail(&mut a) && !fail(&mut a));
+    let past = std::time::Instant::now().checked_sub(super::tools_ui::AGAIN);
+    a.extra.suite.checkpoint_told = Some(past.unwrap());
+    assert!(fail(&mut a) && !fail(&mut a));
+}
+#[test]
+fn a_snapshot_names_the_files_that_it_lacks() {
+    let mut a = with_points();
+    let key = a.profile_key();
+    let mut lacks = point("cp-3");
+    lacks.missing = vec!["veri/kilitli.db".into()];
+    let silent = |a: &mut App| {
+        let list = vec![lacks.clone(), point("cp-1")];
+        let _ = a.checkpoint_act(Act::CpSilentLoaded(key.clone(), Ok(list)));
+        a.toast.take().map(|t| t.words())
+    };
+    assert!(silent(&mut a).unwrap().contains("veri/kilitli.db"));
+    assert!(silent(&mut a).is_none(), "told once");
+    let texts = Window::of(Size::new(1280., 800.)).texts(&a);
+    assert!(
+        texts.iter().any(|t| t.contains("veri/kilitli.db")),
+        "{texts:?}"
+    );
+    let list = vec![lacks.clone()];
+    let _ = a.checkpoint_act(Act::CpCaptured(key.clone(), Ok(list)));
+    assert!(a.toast.take().unwrap().words().contains("veri/kilitli.db"));
 }
 
 /// It is promised for every message, also for a queued one and one that goes by itself.

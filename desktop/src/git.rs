@@ -371,10 +371,15 @@ impl App {
             return self.update(msg);
         }
         if there::is_far(dir) {
-            return match self.at(dir).is_some().then(|| there::chat(dir)).flatten() {
-                Some(id) => Task::batch([self.update(Msg::Focus(id)), self.update(msg)]),
-                None => self.toast(Toast::error("O projenin açık sohbeti kalmadı.")),
+            let Some(id) = self.at(dir).is_some().then(|| there::chat(dir)).flatten() else {
+                return self.toast(Toast::error("O projenin açık sohbeti kalmadı."));
             };
+            let name = there::nested(dir).unwrap_or_default();
+            let open = self.tabs.iter().find(|t| t.id == id);
+            if open.is_some_and(|t| t.nested().unwrap_or_default() != name) {
+                return self.go_in_nested(id, name.to_owned(), msg);
+            }
+            return Task::batch([self.update(Msg::Focus(id)), self.update(msg)]);
         }
         let of = |t: &&crate::app::Tab| t.git_dir().as_deref() == Some(dir);
         let Some(id) = self.tabs.iter().find(of).map(|t| t.id) else {
@@ -388,17 +393,36 @@ impl App {
     pub(crate) fn repo(&self) -> Option<&Repo> {
         self.repos.get(&self.git_folder()?)
     }
-    /// An assistant works on the files of this folder, or of one above or below it, here or
-    /// in a terminal.
+    /// The top of the repository that this folder is in, as far as the page knows it. Git is
+    /// not asked. It can go by two names: the one that Git tells, and the one that the folder
+    /// of the chat begins with, which a link can lead to.
+    fn known_tops(&self, dir: &Path) -> Vec<PathBuf> {
+        let Some(repo) = self.repos.get(dir) else {
+            return Vec::new();
+        };
+        let Some(status) = &repo.status else {
+            return Vec::new();
+        };
+        let own = dir.ancestors().nth(repo.below.matches('/').count());
+        let own = own.map(Path::to_owned);
+        own.into_iter().chain([status.root.clone()]).collect()
+    }
+    /// An assistant works on the files of this folder or of its repository, or of a folder
+    /// above or below that, here or in a terminal.
     pub(crate) fn at_work(&self, dir: &Path) -> bool {
+        let mut tops = self.known_tops(dir);
+        tops.push(dir.to_owned());
         // A sub-agent can go on after the answer.
         let works = |t: &&crate::app::Tab| t.busy || t.helpers() > 0 || t.runs_there();
-        let busy = self.tabs.iter().filter(works);
-        let busy = busy.filter(|t| t.ssh.is_none());
-        let mut folders = busy.flat_map(crate::app::Tab::workplaces);
+        let here = || self.tabs.iter().filter(|t| t.ssh.is_none());
+        let folders = here().filter(works).flat_map(crate::app::Tab::workplaces);
+        // The folder of the chat is free when they work somewhere else.
+        let mut folders = folders.chain(here().flat_map(crate::app::Tab::places_apart));
         folders.any(|at| {
             let named = !at.as_os_str().is_empty();
-            named && (crate::apart::within(at, dir) || crate::apart::within(dir, at))
+            let meets =
+                |top: &PathBuf| crate::apart::within(at, top) || crate::apart::within(top, at);
+            named && tops.iter().any(meets)
         })
     }
     /// The page is open for a folder of this computer.

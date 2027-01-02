@@ -68,7 +68,10 @@ fn opened(part: &str) -> String {
     let ends = (0..=12).filter_map(|n| part.get(..part.len().checked_sub(n)?));
     let mut texts = ends.filter_map(|part| {
         let whole = format!("{part}\"");
-        Some(json::parse(whole.as_bytes())?.text().to_owned())
+        let whole = json::parse(whole.as_bytes())?;
+        let text = whole.text();
+        // Half of an emoji at the end is where the text was cut.
+        Some(text.strip_suffix('\u{fffd}').unwrap_or(text).to_owned())
     });
     texts.next().unwrap_or_else(|| part.to_owned())
 }

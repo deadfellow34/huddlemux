@@ -523,6 +523,7 @@ mod paths {
         for (folder, top, expected) in [
             (r"\\?\C:\proje\kopya", "C:/proje/kopya", true),
             (r"c:\proje\kopya\src", r"\\?\C:\proje\kopya", true),
+            (r"C:\Proje\KOPYA\src", "c:/proje/kopya", true),
             (
                 r"\\?\UNC\server\share\work\src",
                 "//server/share/work",

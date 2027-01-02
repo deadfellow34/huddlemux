@@ -41,6 +41,10 @@ impl Watched {
     pub(super) fn member(&self, number: u64) -> Option<&Agent> {
         self.log.member(number)
     }
+    /// The folders in which something works that a command of the chat has started.
+    pub(super) fn places_apart(&self) -> Vec<PathBuf> {
+        self.log.places_apart()
+    }
     fn hear(&mut self, news: News) {
         self.left.extend(news.fresh);
         (self.state, self.last) = (news.state, news.last)

@@ -47,6 +47,8 @@ impl Time {
         (u64::from(self.high) << 32) | u64::from(self.low)
     }
 }
+// Here a handle is a number. process_tree.rs has some of these with handles that are owned.
+#[allow(clashing_extern_declarations)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(m: *mut Memory) -> i32;

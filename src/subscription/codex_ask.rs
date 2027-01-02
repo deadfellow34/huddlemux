@@ -311,7 +311,7 @@ pub(super) fn control(
     let mut body = refused(method).to_owned();
     let mut why = None;
     let command = method == COMMAND && active.is_some();
-    let ruled = command.then(|| pipe.ruling(params));
+    let ruled = command.then(|| pipe.ruling("", params));
     match (read(method, params, patch), active) {
         (Err(reason), _) => why = Some(reason),
         (Ok(ask), Some(out)) if !ask.permission() && !out.questions() => {

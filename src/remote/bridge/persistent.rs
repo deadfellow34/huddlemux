@@ -310,7 +310,13 @@ pub(super) fn proxy(slot: &mut Slot, v: &Value<'_>, write: bool) -> Result<Strin
         Err(_) if v["op"].text() == "poll" && slot.over && former::went_on(slot) => {
             return former::last(slot, v);
         }
-        body => body?,
+        Err(why) => {
+            if v["op"].text() == "poll" && !slot.active() {
+                slot.unwatched()
+            }
+            return Err(why);
+        }
+        Ok(body) => body,
     };
     if v["op"].text() == "listen" {
         // The owner counts the turns that its assistant begins by itself as well.
@@ -325,6 +331,12 @@ pub(super) fn proxy(slot: &mut Slot, v: &Value<'_>, write: bool) -> Result<Strin
 fn names(rows: &[Agent]) -> String {
     let rows: Vec<_> = rows.iter().map(|a| quote(a.id())).collect();
     rows.join(",")
+}
+/// Where they work, if that is not the folder of the chat. Neither is that told to a window.
+fn places(rows: &[Agent]) -> String {
+    let place = |a: &Agent| a.place.as_ref().map(|at| at.to_string_lossy().into_owned());
+    let rows = rows.iter().map(|a| quote(&place(a).unwrap_or_default()));
+    rows.collect::<Vec<_>>().join(",")
 }
 /// The page of a helper whose owner is gone, from the row that the last poll has told.
 fn left(slot: &mut Slot, v: &Value<'_>) -> Result<String, String> {
@@ -439,6 +451,11 @@ fn exchange(
         let mut rows: Vec<_> = rows.filter_map(Agent::decode).collect();
         for (row, name) in rows.iter_mut().zip(reply["names"].items()) {
             row.call(name.text())
+        }
+        for (row, place) in rows.iter_mut().zip(reply["places"].items()) {
+            row.place = Some(place.text())
+                .filter(|at| !at.is_empty())
+                .map(Into::into)
         }
         if let Ok(mut state) = slot.progress.lock() {
             state.agents = rows
@@ -587,7 +604,10 @@ fn command(
             Ok("{}".into())
         }
         warm::RELEASE => {
-            if !slot.active() && slot.beside() == Beside::Nothing {
+            // Another window may still show what its commands have started. It goes when the
+            // last of them has ended.
+            let rests = slot.beside() == Beside::Nothing && slot.places_apart().is_empty();
+            if !slot.active() && rests {
                 slot.release()
             }
             Ok("{}".into())
@@ -656,9 +676,12 @@ fn respond(
                 .as_ref()
                 .filter(|_| polls && !slot.active());
             let proof = proof.map_or_else(|| "null".into(), |p| p.wire());
-            let names = slot.progress.lock().map(|s| names(&s.agents));
-            let names = names.ok().filter(|_| polls).unwrap_or_default();
-            format!(r#"{{"body":{body},"chat":{chat},"proof":{proof},"names":[{names}]}}"#)
+            let told = slot.progress.lock();
+            let told = told.map(|s| (names(&s.agents), places(&s.agents)));
+            let (names, places) = told.ok().filter(|_| polls).unwrap_or_default();
+            format!(
+                r#"{{"body":{body},"chat":{chat},"proof":{proof},"names":[{names}],"places":[{places}]}}"#
+            )
         }
         Err(error) => format!(r#"{{"error":{}}}"#, quote(&error)),
     };

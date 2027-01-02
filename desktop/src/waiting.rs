@@ -56,8 +56,12 @@ impl Row {
             (Stand::Failed, _) => Standing::new("warn", words("Hata"), c.red),
             (Stand::Ready, _) => Standing::new("check", words("Yanıt hazır"), c.success),
             (Stand::Runs, _) if self.agents > 0 => {
-                let (agents, seconds) = (self.agents, passed as u64);
-                Crew { agents, seconds }.standing(self.provider, c)
+                let crew = Crew {
+                    agents: self.agents,
+                    seconds: passed as u64,
+                    apart: 0,
+                };
+                crew.standing(self.provider, c)
             }
             (Stand::Runs, _) if self.state.is_empty() && self.since.is_some() => {
                 let took = match here && self.key.starts_with(TAB) {

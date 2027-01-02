@@ -1,9 +1,13 @@
 //! A look through everything that changed for what does not belong into a commit: keys, marks
 //! of a conflict, debugging aids. It reads the added lines only.
 use super::{
-    Finding, Path, Result, inspect_patch, patch,
+    Finding, Path, Result,
+    inspect::inspect_marked,
+    patch,
     status::{self, Change, Kind},
+    tear,
 };
+use std::collections::HashMap;
 
 /// Files that are compared one by one. All tracked files together need a single call.
 const SINGLE: usize = 300;
@@ -27,7 +31,7 @@ impl Checked {
     /// The same for changes that somebody else has compared.
     pub fn of(patch: &str) -> Self {
         let mut found = Self::default();
-        files(patch).for_each(|part| found.read(part));
+        files(patch).for_each(|part| found.read(part, &HashMap::new()));
         found.sorted()
     }
     /// The grave ones first, and not more than anybody would read.
@@ -39,7 +43,7 @@ impl Checked {
         self
     }
     /// The patch of one file. Anything else is a sentence about it.
-    fn read(&mut self, patch: &str) {
+    fn read(&mut self, patch: &str, rows: &HashMap<String, usize>) {
         // Every line of a file begins with a sign, so none of them can be taken for these.
         let says = |words: &str| patch.contains(&format!("\n{words}"));
         let unread = says("Binary files ") || says(status::LONG);
@@ -48,7 +52,7 @@ impl Checked {
             return;
         }
         self.files += 1;
-        self.findings.extend(inspect_patch(patch).1)
+        self.findings.extend(inspect_marked(patch, rows).1)
     }
 }
 
@@ -61,15 +65,21 @@ pub fn check(dir: &Path, only: Option<&str>) -> Result<Checked> {
         only: only.map(Into::into),
         ..Checked::default()
     };
+    let names: Vec<_> = single.iter().map(|c| &*c.path).collect();
+    // Without them the usual length has to do.
+    let rows = tear::rows(&list.root, &names).unwrap_or_default();
     if only.is_none()
         && let Some(patch) = patch::whole(&list.root, &list.oid)?
     {
-        files(&patch).for_each(|part| found.read(part));
+        files(&patch).for_each(|part| found.read(part, &rows));
         single.retain(|c| c.kind == Kind::Untracked)
     }
     for change in single.iter().take(SINGLE) {
         // A file that cannot be read now is no reason to say nothing of the others.
-        found.read(&patch::file_diff(&list.root, change).unwrap_or_default())
+        found.read(
+            &patch::file_diff(&list.root, change).unwrap_or_default(),
+            &rows,
+        )
     }
     found.skipped += single.len().saturating_sub(SINGLE);
     found.cut = list.truncated;

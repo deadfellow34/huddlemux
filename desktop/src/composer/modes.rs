@@ -307,6 +307,9 @@ impl Tab {
                     r.ask.action.as_str(),
                     "Komut" | "Dosya değişikliği" | "Ağ erişimi" | "Ek izinler"
                 ),
+                Connection::Claude if r.ask.action == "PowerShell" => {
+                    powershell_command(&r.ask.detail)
+                }
                 Connection::Claude => matches!(
                     r.ask.action.as_str(),
                     "Bash"
@@ -349,6 +352,26 @@ impl Tab {
         };
         (self.busy || beside) && self.chat.connection != Connection::Codex
     }
+}
+
+/// Older hosts forward PowerShell as an opaque tool. Only a command with
+/// the standard Claude Code fields can receive a one-time automatic answer.
+fn powershell_command(detail: &str) -> bool {
+    use huddlemux_core::json::{Value, parse};
+    let Some(input) = parse(detail.as_bytes()) else {
+        return false;
+    };
+    let Value::Object(fields) = &input else {
+        return false;
+    };
+    input.unique_object()
+        && !input["command"].text().trim().is_empty()
+        && fields.iter().all(|(key, value)| match key.as_ref() {
+            "command" | "description" => matches!(value, Value::String(_)),
+            "timeout" => value.number::<u64>().is_some(),
+            "run_in_background" => matches!(value, Value::Bool(_)),
+            _ => false,
+        })
 }
 
 pub(crate) fn sign(mode: Mode) -> &'static str {

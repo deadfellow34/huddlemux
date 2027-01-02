@@ -1,7 +1,7 @@
 //! Quota snapshots are independent of token accounting.
 use crate::{
     accounts::{self, Account},
-    allowance::Card,
+    allowance::{Card, spent},
     json::{self, Value},
     model::Provider,
     time,
@@ -43,12 +43,9 @@ impl Quota {
         let mut windows = Vec::new();
         for (key, default) in fields {
             let w = &v[key];
-            let Some(used) = w[pct].number::<f64>() else {
+            let Some(used) = w[pct].number().and_then(spent) else {
                 continue;
             };
-            if !(0.0..=100.0).contains(&used) {
-                continue;
-            }
             windows.push(Window {
                 measured: w["measured"]
                     .number::<i64>()
@@ -119,9 +116,7 @@ impl Quota {
         let mut windows = Vec::new();
         for name in ["primary", "secondary"] {
             let w = &v[name];
-            if let Some(used) = w["usedPercent"].number::<f64>()
-                && (0.0..=100.0).contains(&used)
-            {
+            if let Some(used) = w["usedPercent"].number().and_then(spent) {
                 windows.push(Window {
                     measured: time::now(),
                     used,

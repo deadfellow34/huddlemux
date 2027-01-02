@@ -232,6 +232,7 @@ fn a_chat_opens_at_the_words() {
     let path = chat.source.clone().unwrap();
     let (docs, end) = past::read(&path, &chat, None).unwrap();
     let page = History {
+        homeless: false,
         chat,
         docs: past::Page::new(docs),
         end,

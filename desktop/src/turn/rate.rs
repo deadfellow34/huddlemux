@@ -400,6 +400,20 @@ mod tests {
     }
 
     #[test]
+    fn what_all_steps_of_an_agent_have_processed_moves_no_meter() {
+        let data = r#"{"number":1,"title":"Denetle","status":"Çalışıyor","ms":5000,"tokens":500}"#;
+        let mut child = Agent::decode(&json::parse(data.as_bytes()).unwrap()).unwrap();
+        let mut rates = Rates::default();
+        let now = Instant::now();
+        for i in 0..=2 {
+            child.steps = Some(input(1 + i * 250_000, i * 90_000));
+            let at = now - Duration::from_secs(20 - 10 * i);
+            rates.agents(at, std::slice::from_ref(&child));
+        }
+        assert!(rates.0.is_empty());
+    }
+
+    #[test]
     fn a_live_agent_warns_in_its_row_and_once_in_a_toast_without_replacing_undo() {
         let mut app = App::new().0;
         app.focused = true;

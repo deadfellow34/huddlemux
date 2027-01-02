@@ -178,7 +178,8 @@ pub(super) fn answer(
 ) -> (String, End) {
     let mut response = deny(DENIED, &Answer::Deny);
     let mut end = End::Answered;
-    let ruled = || pipe.ruling(&event["request"]["input"]);
+    let request = &event["request"];
+    let ruled = || pipe.ruling(request["tool_name"].text(), &request["input"]);
     let ruling = active.is_some().then(ruled).unwrap_or_default();
     match (read(event), active) {
         (Err(reason), _) => end = End::Refused(reason),

@@ -467,3 +467,112 @@ fn a_list_that_cannot_be_read_is_never_replaced() {
     fs::create_dir(&list).unwrap();
     assert!(Checkpoint::list_in(&p.base(), &p.repo()).is_err());
 }
+
+/// Takes the right to read a file away, and gives it back.
+#[cfg(unix)]
+fn shut(p: &Place, name: &str, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if yes { 0o000 } else { 0o644 };
+    fs::set_permissions(p.repo().join(name), fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn one_file_that_cannot_be_read_does_not_stop_the_snapshot_and_is_left_alone() {
+    let p = Place::new("locked");
+    p.write("kilitli.db", "ilk\n");
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-q", "-m", "iki"]);
+    p.write("kilitli.db", "benim\n");
+    p.write("yeni.db", "yeni\n");
+    p.write("a.txt", "v2\n");
+    for name in ["kilitli.db", "yeni.db"] {
+        shut(&p, name, true);
+    }
+    p.git(&["init", "-q", "boş"]);
+    let cp = p.capture("Eksik");
+    assert_eq!(cp.missing, ["boş/", "kilitli.db", "yeni.db"]);
+    assert!(cp.told_missing().contains("kilitli.db"));
+    assert_eq!(p.list()[0], cp, "the list keeps the names");
+    assert_eq!(cp.lacks(&p.repo(), ["a.txt"].into_iter()), Ok(None));
+    let some = ["a.txt", "boş/x", "kilitli.db"];
+    assert_eq!(cp.lacks(&p.repo(), some.into_iter()), Ok(Some("boş/x")));
+
+    // Still shut, and then readable with other content: the restore leaves them as they are.
+    p.write("a.txt", "v3\n");
+    p.restore(&cp.id).unwrap();
+    assert_eq!(p.read("a.txt").unwrap(), "v2\n");
+    for name in ["kilitli.db", "yeni.db"] {
+        shut(&p, name, false);
+    }
+    p.write("a.txt", "v4\n");
+    p.restore(&cp.id).unwrap();
+    assert_eq!(p.read("a.txt").unwrap(), "v2\n");
+    assert_eq!(p.read("kilitli.db").unwrap(), "benim\n");
+    assert_eq!(p.read("yeni.db").unwrap(), "yeni\n");
+    assert!(p.repo().join("boş/.git").exists());
+
+    // A snapshot has it, but what is there now could not be saved.
+    let cp = p.capture("Tam");
+    assert_eq!(cp.missing, ["boş/"]);
+    p.write("kilitli.db", "daha yeni\n");
+    shut(&p, "kilitli.db", true);
+    let why = p.restore(&cp.id).unwrap_err();
+    assert!(
+        why.contains("kilitli.db") && why.contains("saklanamıyor"),
+        "{why}"
+    );
+    shut(&p, "kilitli.db", false);
+    assert_eq!(p.read("kilitli.db").unwrap(), "daha yeni\n");
+}
+
+#[test]
+fn another_failure_of_git_still_stops_the_snapshot() {
+    let p = Place::new("fails");
+    p.write(".gitattributes", "*.txt filter=bozuk\n");
+    p.git(&["config", "filter.bozuk.clean", "false"]);
+    p.git(&["config", "filter.bozuk.required", "true"]);
+    p.write("a.txt", "v2\n");
+    assert!(Checkpoint::capture_in(&p.base(), &p.repo(), "x").is_err());
+    assert!(p.list().is_empty());
+}
+
+#[test]
+fn a_name_with_other_small_and_capital_letters_does_not_hold_up_a_restore() {
+    let p = Place::new("letters");
+    if !p.repo().join("A.TXT").exists() {
+        return;
+    }
+    p.git(&["config", "core.ignoreCase", "true"]);
+    p.write("Oku.md", "bir\n");
+    p.write("Aynı.md", "aynı\n");
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-q", "-m", "iki"]);
+    let cp = p.capture("İlk");
+    p.git(&["mv", "Oku.md", "OKU.md"]);
+    p.git(&["mv", "Aynı.md", "AYNI.md"]);
+    p.git(&["commit", "-q", "-m", "adlar"]);
+    p.write("OKU.md", "iki\n");
+    p.write("a.txt", "v2\n");
+    p.restore(&cp.id).unwrap();
+    assert_eq!(p.read("OKU.md").unwrap(), "bir\n");
+    assert_eq!(p.read("AYNI.md").unwrap(), "aynı\n");
+    assert_eq!(p.read("a.txt").unwrap(), "v1\n");
+    // And back again.
+    let back = p.list()[0].id.clone();
+    p.restore(&back).unwrap();
+    assert_eq!(p.read("OKU.md").unwrap(), "iki\n");
+    assert_eq!(p.read("a.txt").unwrap(), "v2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn without_the_list_of_ignored_files_there_is_no_snapshot() {
+    let p = Place::new("unlisted");
+    p.write("alt/.gitignore", "*.log\n");
+    p.write("alt/gizli.log", "gizli\n");
+    shut(&p, "alt/.gitignore", true);
+    let made = Checkpoint::capture_in(&p.base(), &p.repo(), "Eksik");
+    shut(&p, "alt/.gitignore", false);
+    assert!(made.is_err(), "{made:?}");
+}

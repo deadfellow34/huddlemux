@@ -27,7 +27,11 @@ fn reselecting_full_keeps_a_remembered_choice_but_does_not_arm_unrelated_turns()
 
 #[test]
 fn starting_full_covers_the_same_command_as_switching_mid_turn() {
-    for (conn, action) in [(Connection::Codex, "Komut"), (Connection::Claude, "Bash")] {
+    for (conn, action) in [
+        (Connection::Codex, "Komut"),
+        (Connection::Claude, "Bash"),
+        (Connection::Claude, "PowerShell"),
+    ] {
         let (mut a, asked) = app(conn);
         confirm(&mut a);
         assert_eq!(send(&mut a, &asked, "test").mode, Mode::Full);
@@ -54,6 +58,64 @@ fn starting_full_covers_the_same_command_as_switching_mid_turn() {
         assert_eq!(given.try_recv(), Ok((turn, 2, Answer::Allow)));
         assert!(a.current().pending.is_empty());
     }
+}
+
+#[test]
+fn an_uncertain_command_explains_why_full_access_still_asks() {
+    let (mut a, asked) = app(Connection::Claude);
+    confirm(&mut a);
+    send(&mut a, &asked, "test");
+    let t = a.current();
+    let mut r = Request::new(
+        t.id,
+        t.turn,
+        4,
+        "PowerShell".into(),
+        r#"{"command":"ls"}"#.into(),
+    );
+    r.ask.unsure = true;
+    emit(&mut a, Output::Ask(r));
+    assert_eq!(a.current().pending.len(), 1);
+    assert!(
+        Window::new()
+            .texts(&a)
+            .iter()
+            .any(|s| s.contains("Komut kuralları doğrulanamadı"))
+    );
+}
+
+#[test]
+fn powershell_requires_a_standard_command_and_only_grants_once() {
+    let (mut a, asked) = app(Connection::Claude);
+    confirm(&mut a);
+    send(&mut a, &asked, "test");
+    let (worker, given) = Handle::asking(2);
+    a.tab().worker = Some(worker);
+    let t = a.current();
+    let make = |detail: &str| Request::new(t.id, t.turn, 4, "PowerShell".into(), detail.into());
+    for bad in [
+        "{}",
+        r#"{"command":" "}"#,
+        r#"{"command":123}"#,
+        r#"{"command":"ls","command":"pwd"}"#,
+        r#"{"command":"ls","other":"extra"}"#,
+    ] {
+        assert!(!t.grants_tool(&make(bad)), "{bad}");
+    }
+    let mut r = make(
+        r#"{"command":"foreach ($i in 1,2) { Write-Output $i }","timeout":40000,"description":"Test"}"#,
+    );
+    r.ask.unsure = true;
+    assert!(!t.grants_tool(&r));
+    r.ask.unsure = false;
+    r.ask.lasting = true;
+    assert!(!t.grants_tool(&r));
+    r.ask.lasting = false;
+    r.ask.session = Some("This chat".into());
+    let turn = t.turn;
+    emit(&mut a, Output::Ask(r));
+    assert_eq!(given.try_recv(), Ok((turn, 4, Answer::Allow)));
+    assert!(a.current().pending.is_empty());
 }
 
 #[test]

@@ -400,11 +400,14 @@ impl App {
         sent
     }
     /// Lets the held message go out, also once its files are over there (ssh/files.rs). The
-    /// box belongs to the next message and stays as it is.
+    /// box belongs to the next message and stays as it is. A command like /new opens another
+    /// chat meanwhile, which gets the words only when it took the place of this one.
     pub(crate) fn keeping_box(&mut self, send: impl FnOnce(&mut Self) -> Task<Msg>) -> Task<Msg> {
+        let id = self.current().id;
         let old = self.tab().box_aside();
         let sent = send(self);
-        self.tab().box_again(old);
+        let own = self.tabs.iter().position(|t| t.id == id);
+        self.tabs[own.unwrap_or(self.active)].box_again(old);
         sent
     }
     pub(crate) fn any_held(&self) -> bool {

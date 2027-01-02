@@ -60,7 +60,7 @@ impl Files {
         sweep(&files.dir, SystemTime::now());
         Ok(files)
     }
-    fn at(dir: PathBuf) -> Self {
+    pub(super) fn at(dir: PathBuf) -> Self {
         Self {
             dir,
             all: HashMap::new(),

@@ -10,7 +10,7 @@ use huddlemux_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{BufReader, Write},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -28,6 +28,9 @@ const LOST: &str = "SSH bağlantısı kesildi. Son isteğin sonucunu geçmişten
 const LATE: &str = "SSH yanıtı gecikti. Yeniden bağlanıp son durumu kontrol et.";
 const VERSION_ERR: &str =
     "Uzak bilgisayardaki Huddlemux CLI bu sürümle konuşmuyor. Orada güncelleyip yeniden dene.";
+const GREETS: &str = "Uzak bilgisayarın kabuğu bağlanırken metin yazdırıyor, bu da bağlantıyı bozuyor. Orada .bashrc veya .zshenv gibi dosyalarda etkileşimsiz kabuk için yazdırmayı kapatıp yeniden dene.";
+/// So many lines and bytes a shell over there may print before the program answers.
+const GREETING: (usize, usize) = (200, 64 * 1024);
 pub type Cancel = Arc<AtomicBool>;
 pub struct Pipe {
     stop: Cancel,
@@ -593,6 +596,30 @@ pub(crate) fn asleep() -> &'static str {
 pub(super) fn passes(reason: &str) -> bool {
     [QUIET, AWAY, LOST, LATE].contains(&reason)
 }
+/// The next answer. Nothing but answers may come.
+fn answer(out: &mut impl BufRead) -> Result<Value, &'static str> {
+    let line = frame(out, MAX_FRAME).map_err(|_| VERSION_ERR)?;
+    serde_json::from_slice(&line.ok_or(LOST)?).map_err(|_| VERSION_ERR)
+}
+/// The first one. The files of a shell can print something before the program begins.
+/// `greeted` tells that this has happened.
+fn first_answer(out: &mut impl BufRead, greeted: &AtomicBool) -> Result<Value, &'static str> {
+    let (mut lines, mut bytes) = GREETING;
+    loop {
+        let line = frame(out, MAX_FRAME).map_err(|_| VERSION_ERR)?;
+        let line = line.ok_or(LOST)?;
+        if let Ok(v) = serde_json::from_slice::<Value>(&line)
+            && v.is_object()
+        {
+            return Ok(v);
+        }
+        greeted.store(true, Ordering::Release);
+        if lines == 0 || line.len() > bytes {
+            return Err(GREETS);
+        }
+        (lines, bytes) = (lines - 1, bytes - line.len())
+    }
+}
 impl Pipe {
     pub fn connect(p: &Profile, stop: Cancel) -> Result<(Arc<Self>, Value), String> {
         // Another channel is eligible only before hello, when no Ortak has answered.
@@ -638,6 +665,8 @@ impl Pipe {
         let queue = Arc::new(Dispatcher::default());
         let rx = queue.clone();
         let quit = stop.clone();
+        let greeted = Cancel::default();
+        let greets = greeted.clone();
         thread::spawn(move || {
             let mut nonce = String::new();
             let mut id = 1_u64;
@@ -666,10 +695,10 @@ impl Pipe {
                         .and_then(|_| stdin.write_all(b"\n"))
                         .and_then(|_| stdin.flush())
                         .map_err(|_| LOST)?;
-                    let line = frame(&mut stdout, MAX_FRAME)
-                        .map_err(|_| VERSION_ERR)?
-                        .ok_or(LOST)?;
-                    let mut v: Value = serde_json::from_slice(&line).map_err(|_| VERSION_ERR)?;
+                    let mut v = match nonce.is_empty() {
+                        true => first_answer(&mut stdout, &greets)?,
+                        false => answer(&mut stdout)?,
+                    };
                     let server = v["server"].as_str().ok_or(VERSION_ERR)?;
                     if v["v"] != VERSION
                         || v["seq"] != id
@@ -704,9 +733,15 @@ impl Pipe {
         let peer = Arc::new(Self { stop, queue });
         let hello = match peer.exchange(super::ask::hello()) {
             Ok((_, hello)) => hello,
+            // Nothing but the words of the shell came in all that time.
+            Err(reason) if reason == LATE && greeted.load(Ordering::Acquire) => {
+                return Err(GREETS.into());
+            }
             Err(reason) if reason != LOST && !outdated(&reason) => return Err(reason.into()),
             Err(reason) => {
+                let only_greeted = reason == LOST && greeted.load(Ordering::Acquire);
                 return Err(match ended.recv_timeout(GRACE * 2) {
+                    Ok(Fault::Nobody { tries: [], .. }) if only_greeted => GREETS.into(),
                     // It answered with something, but that may have been the shell.
                     Ok(Fault::Nobody { tries: [], .. }) if reason != LOST => VERSION_ERR.into(),
                     Ok(fault) => fault,
@@ -1290,6 +1325,28 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn what_a_shell_prints_before_the_first_answer_is_passed_over() {
+        // The answer itself may be longer than all that a shell may say.
+        let hello = json!({"v":VERSION,"seq":1,"id":1,"key":0,"server":"s".repeat(24),
+            "data":{"features":["list","read","send","poll","cancel"],
+                "scope":"read","version":"0.22.0","user":"x".repeat(100_000)}});
+        let file = std::env::temp_dir().join(format!("huddlemux-hello-{}", std::process::id()));
+        std::fs::write(&file, format!("{hello}\n")).unwrap();
+        let line = format!(
+            "echo Willkommen; echo; echo 7; read a; cat '{}'; read b; echo Willkommen; cat >/dev/null",
+            file.display()
+        );
+        let cmd = shell("/bin/sh", "/".as_ref(), &line);
+        let told = Pipe::over(cmd, Cancel::default());
+        let _ = std::fs::remove_file(file);
+        let (pipe, hello) = told.map_err(Fault::words).unwrap();
+        assert_eq!(hello["version"], "0.22.0");
+        // From then on nothing but answers may come.
+        let ask = json!({"op":"poll","key":7});
+        assert_eq!(pipe.exchange(ask).unwrap_err(), VERSION_ERR);
+    }
+    #[cfg(unix)]
+    #[test]
     fn how_a_command_ends_tells_what_went_wrong() {
         let end = |line: &str| {
             let cmd = shell("/bin/sh", "/".as_ref(), line);
@@ -1310,8 +1367,13 @@ mod tests {
             AUTH
         );
         assert_eq!(end("exit 0"), SHUT);
+        // Only the shell has said something, or it says far too much.
+        let much = "i=0; while [ $i -lt 300 ]; do echo Willkommen; i=$((i+1)); done";
+        let long = "head -c 70000 /dev/zero | tr '\\0' x; echo";
+        assert_eq!(end("echo Willkommen; read a"), GREETS);
+        assert_eq!(end(&format!("{much}; cat > /dev/null")), GREETS);
+        assert_eq!(end(&format!("{long}; cat > /dev/null")), GREETS);
         // Something that answers, but not as this window needs it.
-        assert_eq!(end("echo Willkommen; cat > /dev/null"), VERSION_ERR);
         assert_eq!(
             end(r#"read a; echo '{"v":0}'; cat > /dev/null"#),
             VERSION_ERR

@@ -30,6 +30,7 @@ use iced::{
 use when::How;
 
 mod file;
+mod left;
 pub(crate) mod past;
 #[cfg(test)]
 mod tests;
@@ -48,14 +49,19 @@ pub struct Timetable {
     pub open: Option<Window>,
     past: past::Past,
     there: there::There,
+    sure: Option<left::Sure>,
+    /// A form that was left while its job was being saved.
+    parting: Option<Form>,
 }
 pub enum Window {
     List(Option<String>),
-    Form(Form),
+    Form(Box<Form>),
     /// What went out, with the entry that is unfolded.
     Past(Option<u64>, Option<String>),
 }
+#[derive(Clone, Debug)]
 pub struct Form {
+    first: Option<left::First>,
     old: Option<u64>,
     original: Option<Box<Timed>>,
     /// Revision and enabled state as shown when the remote editor opened.
@@ -86,6 +92,11 @@ pub enum Act {
     Keep,
     On(u64, bool),
     Drop(u64),
+    /// What stands in the file now, and the job that stood at this place.
+    Dropped(usize, Result<(Vec<Timed>, Vec<Timed>), String>),
+    Bring(usize, Box<Timed>),
+    /// Opens a form again that was left by mistake.
+    Again(std::sync::Arc<std::sync::Mutex<Form>>),
     Back,
     Leave,
     /// What stands in the file now, and what goes out.
@@ -97,6 +108,8 @@ pub enum Act {
     Show(u64),
     PastGo(u64),
     Clear,
+    Cleared(Result<crate::stored::Both, String>),
+    PastBack(Vec<serde_json::Value>),
     There(there::To),
     Where(bool),
     Edits(bool),
@@ -109,14 +122,21 @@ impl From<Act> for Msg {
 impl App {
     /// Changes the file, or only the list of a run that must not write.
     fn timed_edit(&mut self, edit: Edit) -> Task<Msg> {
+        self.timed_edit_then(edit, Act::Read)
+    }
+    fn timed_edit_then(
+        &mut self,
+        edit: Edit,
+        done: impl Fn(Result<file::Kept, String>) -> Act + Send + 'static,
+    ) -> Task<Msg> {
         if !keeps() {
             let due = file::change(&mut self.timed.all, &edit);
             let all = self.timed.all.clone();
-            return self.timed_act(Act::Read(Ok((all, due))));
+            return self.timed_act(done(Ok((all, due))));
         }
         blocking(
             move || Ok(file::store(&edit)?.unwrap_or_default()),
-            |read| Act::Read(read).into(),
+            move |read| done(read).into(),
         )
     }
     /// Every minute.
@@ -128,6 +148,9 @@ impl App {
         self.timed_edit(Edit::Take(time::now(), reach))
     }
     pub(crate) fn timed_act(&mut self, act: Act) -> Task<Msg> {
+        if !act.keeps_question() {
+            self.timed.sure = None
+        }
         match act {
             Act::Open => {
                 self.close_popup();
@@ -145,7 +168,8 @@ impl App {
                         (home.to_string_lossy().into_owned(), None)
                     }
                 };
-                self.timed.open = Some(Window::Form(Form {
+                let form = Form {
+                    first: None,
                     old: None,
                     original: None,
                     remote: None,
@@ -162,12 +186,14 @@ impl App {
                     there: self.sends_there(),
                     edits: false,
                     wrong: None,
-                }));
+                };
+                self.timed.open = Some(form.opens());
                 return operation::focus(FIELD);
             }
             Act::Change(id) => {
                 if let Some(old) = self.timed.all.iter().find(|t| t.id == id) {
-                    self.timed.open = Some(Window::Form(Form {
+                    let form = Form {
+                        first: None,
                         old: Some(id),
                         original: Some(Box::new(old.clone())),
                         remote: None,
@@ -182,7 +208,8 @@ impl App {
                         there: false,
                         edits: false,
                         wrong: None,
-                    }))
+                    };
+                    self.timed.open = Some(form.opens())
                 }
                 return operation::focus(FIELD);
             }
@@ -193,8 +220,12 @@ impl App {
             Act::To(conn) => self.timed_form(|f| f.connection = conn),
             Act::Keep => return self.timed_keep(),
             Act::On(id, on) => return self.timed_edit(Edit::On(id, on, time::now())),
-            Act::Drop(id) => return self.timed_edit(Edit::Drop(id)),
-            Act::Back => self.timed.open = Some(Window::List(None)),
+            Act::Drop(id) => return self.timed_drop(id),
+            Act::Dropped(place, Ok(all)) => return self.timed_dropped(place, all),
+            Act::Dropped(_, Err(why)) => return self.timed_act(Act::Read(Err(why))),
+            Act::Bring(place, order) => return self.timed_edit(Edit::Bring(place, *order)),
+            Act::Again(form) => return self.timed_again(&form),
+            Act::Back => return self.timed_leaves(Some(Window::List(None))),
             Act::Leave => {
                 self.timed.open = None;
                 return focus();
@@ -212,10 +243,10 @@ impl App {
                 }
             }
             Act::PastGo(id) => return self.past_go(id),
-            Act::Clear => {
-                let there = self.there_ask(serde_json::json!({"action":"clear"}));
-                return Task::batch([there, self.past_edit(Vec::clear)]);
-            }
+            Act::Clear => return self.past_clear(),
+            Act::Cleared(Ok(both)) => return self.past_cleared(both),
+            Act::Cleared(Err(why)) => return self.timed_act(Act::PastRead(Err(why))),
+            Act::PastBack(gone) => return self.past_back(gone),
             Act::There(to) => return self.there_act(to),
             Act::Where(there) => self.timed_form(|f| {
                 if f.old.is_none() {
@@ -224,15 +255,9 @@ impl App {
             }),
             Act::Edits(edits) => self.timed_form(|f| f.edits = edits),
             Act::Saved(ticket, result) => {
-                if let Some(Window::Form(f)) = &mut self.timed.open
-                    && f.saving == Some(ticket)
-                {
-                    f.saving = None;
-                    if let Err(why) = result {
-                        f.wrong = Some(why);
-                        return Task::none();
-                    }
-                    self.timed.open = Some(Window::List(None));
+                let wrong = result.as_ref().err().map(String::as_str);
+                if let Some(told) = self.timed_saved(ticket, wrong) {
+                    return told;
                 }
                 return self.timed_act(Act::Read(result.map(|all| (all, Vec::new()))));
             }
@@ -308,6 +333,7 @@ impl App {
             f.wrong = wrong;
             return Task::none();
         }
+        let again = f.runs_again();
         if f.there {
             let (revision, on) = f.remote.unwrap_or((0, true));
             let order = Order {
@@ -320,7 +346,7 @@ impl App {
                 at: at.unwrap_or(0),
                 days: f.days,
                 once: f.how == How::Once,
-                on,
+                on: on || again,
                 ..Order::default()
             };
             self.timed.ticket += 1;
@@ -339,7 +365,7 @@ impl App {
             at: at.unwrap_or(0),
             days: f.days,
             once: f.how == How::Once,
-            on: original.as_ref().is_none_or(|old| old.on),
+            on: again || original.as_ref().is_none_or(|old| old.on),
             last: 0,
         };
         order.begin(now);
@@ -454,6 +480,7 @@ impl App {
                 "Ne yapılsın? Örneğin: testleri çalıştır, sonucu özetle.",
             ))
             .height(96)
+            .key_binding(left::binding)
             .on_action(|a| Act::Text(a).into());
         let whom = file::WHOM.map(|conn| {
             let msg = Act::To(conn).into();

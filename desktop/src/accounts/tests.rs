@@ -214,12 +214,18 @@ fn a_turn_that_had_begun_is_not_begun_a_second_time() {
     a.tab().worker = Some(worker);
     let mut chat = a.current().chat.clone();
     chat.account = id(1);
+    // What is being written, and what waits for a terminal, is not that message.
+    a.tab().draft = iced::widget::text_editor::Content::with_text("bekleyen");
+    a.tab().hold();
+    a.tab().draft = iced::widget::text_editor::Content::with_text("yarım kalan");
     act(
         &mut a,
         Act::Moved(tab, id(1), true, Ok(Some(Box::new(chat)))),
     );
     let sent = asked.try_recv().expect("a message");
     assert!(matches!(&sent.cmd, crate::worker::Command::Send(m) if m.text.contains("devam et")));
+    assert_eq!(a.current().draft.text(), "yarım kalan");
+    assert_eq!(a.current().held.as_ref().unwrap().message.text, "bekleyen");
 }
 
 #[test]
